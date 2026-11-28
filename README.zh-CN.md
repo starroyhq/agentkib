@@ -30,7 +30,7 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.36.7 更新
+## 0.37.0 更新
 
 - 在 macOS 上，托管 Claude Code 的插话缺少启动或结果时，确认旧进程退出后可以点「核对」恢复操作，原输入不会重发。
 - Claude Code 队列派发出错时先查原回执。确认未发出的任务会按逐步拉长的间隔重试，队列不会因此暂停。

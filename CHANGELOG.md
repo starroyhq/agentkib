@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.36.7
+## 0.37.0
 
 ### Conversations and recovery
 

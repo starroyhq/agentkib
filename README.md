@@ -30,7 +30,7 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.36.7
+## What’s new in 0.37.0
 
 - On macOS, use **Verify** to recover when a message added to a running Claude Code turn is missing its start or result. AgentKib confirms that the previous process has exited and leaves the original input alone.
 - Scheduled Claude Code work checks the original receipt after a dispatch error. Work confirmed unsent can retry at increasing intervals without leaving the queue paused.

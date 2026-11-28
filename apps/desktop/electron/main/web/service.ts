@@ -486,6 +486,7 @@ type ActionAdmission = {
   control: ActionOutcome;
   permission: ReturnType<WebAccessService["codexPermission"]>;
   device: WebDevice;
+  stamp: string;
   sessionId: string;
   requestId: string;
   workspaceId: string;
@@ -2357,6 +2358,21 @@ export class WebAccessService {
   ) {
     if (stamp !== this.grantStamp(hash))
       throw new HttpError(status, REMOTE_ERROR_CODES.accessChanged);
+  }
+  private checkScopedReadGrant(
+    hash: string,
+    stamp: string,
+    original: WebDevice,
+    current: WebDevice,
+    readerScope: string,
+  ) {
+    // These readers recheck the actual workspace before replying. A control-tier
+    // downgrade keeps the same reader and does not take away its read grant.
+    if (
+      stamp !== this.grantStamp(hash) &&
+      (original.id !== current.id || readerScope !== this.readerScope())
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   }
   private validCloudBinding(binding?: AccountBinding) {
     const context = this.relay?.accountLoginContext;
@@ -4436,6 +4452,7 @@ export class WebAccessService {
     }
     const permission = lanQueueDelete ? "send" : this.codexPermission(operation);
     const device = this.grant(hash, permission);
+    const stamp = this.grantStamp(hash);
     if (operation.startsWith("goal-")) this.fullAccess(hash);
     if (operation === "fork") this.grant(hash, REMOTE_CAPABILITIES.device.organize);
     const sessionId = this.field(body.sessionId);
@@ -4492,6 +4509,7 @@ export class WebAccessService {
       control,
       permission,
       device,
+      stamp,
       sessionId,
       requestId,
       workspaceId,
@@ -5013,6 +5031,7 @@ export class WebAccessService {
       workspaceId,
       opensPicker,
       settingsControl,
+      stamp,
     } = admission;
     const current = this.grant(hash, permission);
     const scopeAllowed =
@@ -5020,11 +5039,15 @@ export class WebAccessService {
         ? (await this.queueScope(sessionId, hash, true)) === workspaceId
         : await this.workspaceAllowed(workspaceId, current, true);
     if (!scopeAllowed) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    if (this.grant(hash, permission).id !== admission.device.id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    this.grant(hash, permission);
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (dispatch.historyScopeKey)
+    this.checkGrantStamp(hash, stamp);
+    if (dispatch.historyScopeKey) {
       await this.assertHistoryScope(hash, dispatch.historyScopeKey, true);
+      if (body.bootId !== this.bootId)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      this.checkGrantStamp(hash, stamp);
+    }
     const restrictCodexNativePolicy = !this.isFullAccess(this.grant(hash, permission));
     if (requiresSend) this.grant(hash, REMOTE_CAPABILITIES.device.send);
     if (dispatch.terminalAttachments) this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
@@ -5075,6 +5098,7 @@ export class WebAccessService {
     this.grant(hash, permission);
     if (requiresSend) this.grant(hash, REMOTE_CAPABILITIES.device.send);
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    this.checkGrantStamp(hash, stamp);
     if (result.accepted !== true) {
       const reason = result.reason ?? result.error;
       const queueRefusal = serialQueueTransactionReason(operation, dispatch.executionMode, reason);
@@ -5252,15 +5276,15 @@ export class WebAccessService {
       if (!live.runtimeBootId || live.revision !== body.expectedRevision)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
       this.fullAccess(hash, "advancedControl");
-      this.checkGrantStamp(hash, stamp);
+      if (body.bootId === this.bootId) this.checkGrantStamp(hash, stamp);
       this.grant(hash, REMOTE_CAPABILITIES.device.settings);
       if (!(await this.workspaceAllowed(workspaceId, device, true)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       this.fullAccess(hash, "advancedControl");
-      this.checkGrantStamp(hash, stamp);
       this.grant(hash, REMOTE_CAPABILITIES.device.settings);
       if (body.bootId !== this.bootId)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      this.checkGrantStamp(hash, stamp);
       const params = {
         operation: "settings-prepare",
         sessionId,
@@ -6679,14 +6703,14 @@ export class WebAccessService {
     sessionId: string,
     update?: Omit<ConversationReadStateUpdate, "operation" | "sessionId" | "readerScope">,
   ) {
-    this.grant(hash);
+    const original = this.grant(hash);
     const stamp = this.grantStamp(hash);
     const boot = this.bootId;
     const readerScope = this.readerScope();
     const check = () => {
       const current = this.grant(hash);
       if (this.bootId !== boot) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      this.checkGrantStamp(hash, stamp);
+      this.checkScopedReadGrant(hash, stamp, original, current, readerScope);
       return current;
     };
     const workspaceId = await this.codexScope(sessionId, hash, true, false);
@@ -6782,13 +6806,14 @@ export class WebAccessService {
     sessionId: string,
     imageId: string,
   ) {
-    this.grant(hash);
+    const original = this.grant(hash);
     const stamp = this.grantStamp(hash);
     const boot = this.bootId;
+    const readerScope = this.readerScope();
     const check = () => {
-      this.grant(hash);
+      const current = this.grant(hash);
       if (this.bootId !== boot) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      this.checkGrantStamp(hash, stamp);
+      this.checkScopedReadGrant(hash, stamp, original, current, readerScope);
     };
     const workspace = await this.codexScope(sessionId, hash, true, false);
     check();
@@ -8753,8 +8778,8 @@ export class WebAccessService {
       // parentScope may await both catalog and workspace registration. Revocation
       // during either wait must still close this final response window.
       this.grant(hash);
-      this.checkGrantStamp(hash, stamp);
       if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      this.checkGrantStamp(hash, stamp);
       return this.json(res, 200, result);
     }
     const sessionId =

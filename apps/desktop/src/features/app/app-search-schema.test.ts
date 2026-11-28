@@ -52,6 +52,13 @@ describe("appSearchSchema", () => {
       expect(appSearchSchema.parse(search)).toMatchObject(search);
     },
   );
+  it.each(["notifications-channels", "notifications-categories", "notifications-quiet-hours"])(
+    "preserves the Notifications destination %s",
+    (settingsTarget) => {
+      const search = { settingsSection: "notifications", settingsTarget };
+      expect(appSearchSchema.parse(search)).toMatchObject(search);
+    },
+  );
   it("keeps settings Agent selection distinct from a workspace Agent", () => {
     expect(
       appSearchSchema.parse({

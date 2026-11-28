@@ -141,6 +141,45 @@ describe("GlobalSettings session preferences", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("renders Notifications under its own top-level section rather than inside Sessions", async () => {
+    const status = vi.fn(async () => ({
+      desktopEnabled: false,
+      permission: "authorized" as const,
+      policy: {
+        enabled: true,
+        categories: { approval: true, question: true, completed: true, failed: true },
+        workerResults: false,
+        onlyAway: true,
+        quietHours: null,
+      },
+    }));
+    vi.stubGlobal("agentkibDesktop", {
+      ...window.agentkibDesktop,
+      notifications: {
+        status,
+        update: vi.fn(),
+        requestPermission: vi.fn(),
+        openSettings: vi.fn(),
+        observeSession: vi.fn(),
+      },
+    });
+    try {
+      const view = render(<GlobalSettings {...baseProps} section="sessions" />);
+      expect(
+        screen.queryByRole("heading", { name: tr("settings.section.notifications") }),
+      ).toBeNull();
+      expect(status).not.toHaveBeenCalled();
+
+      view.rerender(<GlobalSettings {...baseProps} section="notifications" />);
+      expect(
+        screen.getByRole("heading", { name: tr("settings.section.notifications") }),
+      ).toBeTruthy();
+      await screen.findByRole("switch", { name: tr("settings.notifications.desktop") });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("GlobalSettings diagnostics health", () => {

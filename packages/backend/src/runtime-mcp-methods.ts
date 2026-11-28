@@ -5,12 +5,12 @@ import type { McpManager } from "./mcp";
 import type { McpConnectionBatch } from "./mcp-connection-batch";
 import type { McpManagement } from "./mcp-management";
 import { scanNativeMcp } from "./mcp-native-scan";
-import { parameters } from "./rpc";
+import { optionalString, parameters } from "./rpc";
 import { readMethod } from "./runtime-methods";
 import type { BackendStore } from "./store";
 
-const projectRequest = z.object({ project: z.string().nullable().optional() });
-const serverRequest = projectRequest.extend({ serverId: z.string() });
+const projectRequest = z.object({ project: optionalString });
+const serverRequest = z.object({ serverId: z.string(), project: optionalString });
 const policyRequest = z.object({ project: z.string().optional() }).strict();
 
 export function mcpReadMethods({

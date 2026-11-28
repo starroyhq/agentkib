@@ -164,6 +164,12 @@ describe("MCP management through TypeScriptBackend JSON-RPC dispatch", () => {
         trace: "method",
       });
 
+    const invalid = await f.raw(RUNTIME_METHODS.getMcpServer, { serverId: false, project: false });
+    expect(invalid.error).toMatchObject({
+      code: -32602,
+      data: { detail: expect.stringMatching(/"serverId"[\s\S]*"project"/) },
+    });
+
     const expected = await f.state();
     const method = RUNTIME_METHODS.mcpManagementState;
     const input = { project: f.project };

@@ -108,6 +108,7 @@ export const REMOTE_CAPABILITIES = {
     "context-doctor",
     "changesets",
     "catalog",
+    "session-scope-proof",
     "memory",
     "native-memory",
     "git",
@@ -3533,7 +3534,7 @@ export const REMOTE_ERROR_CONTRACT = {
   },
   catalogStaleDetail: {
     code: "catalog-stale",
-    retry: "unclassified",
+    retry: "after-refresh",
     ipc: {
       kind: "rpc",
       rpcCode: -32000,

@@ -139,7 +139,6 @@ import { InstructionImports } from "./instruction-adoption";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
-import type { DevinSessionProvider } from "./agents/devin/session-provider";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -210,8 +209,8 @@ import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
-import { runScopedSession } from "./sessions/session-scope";
-import { readScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
+import { checkedCatalogScope, runScopedSession } from "./sessions/session-scope";
+import { requestScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
 import { canonicalize } from "./paths";
 import {
   writePreference,
@@ -270,8 +269,8 @@ export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
   #scope = new ScopeVersions((method, params) => {
-    this.notify(method, params);
     this.#sessionStream?.scopeChanged();
+    this.notify(method, params);
   });
   #stopObservingCodexAttribution?: () => void;
   #nativeMemory?: NativeMemoryOwner;
@@ -2830,10 +2829,7 @@ export class TypeScriptBackend {
             );
           case "devin":
             return this.#withWebRead((owner) =>
-              (owner.devinSessionProvider() as DevinSessionProvider).restartWorker(
-                request,
-                beforeDispatch,
-              ),
+              owner.devinSessionProvider().restartWorker(request, beforeDispatch),
             );
         }
         return {
@@ -2932,22 +2928,26 @@ export class TypeScriptBackend {
         stamp: () => this.#scope.stamp(),
         registeredPath: (id) =>
           this.#store === store ? store.workspaces.registrationPath(id) : undefined,
-        session: (id) => this.#withWebRead((owner) => owner.catalogScope(id, this.#claudeManaged!)),
-        subscribe: (id, cursor, check) => this.#sessionStream!.subscribe(id, cursor, { check }),
-        catalog: (claim) => {
-          const { params, readerScope } = catalogRequestParams(host.request);
-          if (Object.keys(params).length !== 1) invalid("Invalid catalog parameters");
-          return readScopedCatalog(
+        session: (id) =>
+          this.#withWebRead(async (owner) =>
+            checkedCatalogScope(
+              await owner.catalogScope(id, this.#claudeManaged!),
+              store.sessions.get(id),
+              this.#claudeManaged!.savedScope(id),
+              this.#dshBridge?.boundScope(id),
+              owner.devinSessionProvider().boundScope(id),
+            ),
+          ),
+        subscribe: (id, cursor, workspaceId, check) =>
+          this.#sessionStream!.subscribe(id, cursor, { workspaceId, check }),
+        catalog: (claim) =>
+          requestScopedCatalog(
+            host.request,
             claim,
-            () => this.#scope.registry(store.workspaces, this.#dataDir!),
-            async (workspaces, agents) => {
-              const result = await this.#readCatalog(params, { workspaces, agents });
-              return readerScope && isCatalogRecord(result) && Array.isArray(result.sessions)
-                ? { ...result, sessions: this.#readStates!.project(result.sessions, readerScope) }
-                : result;
-            },
-          );
-        },
+            () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
+            (params, selection) => this.#readCatalog(params, selection),
+            (rows, readerScope) => this.#readStates!.project(rows, readerScope),
+          ),
       },
       { ...host, scope: host.scope },
       dispatch,
@@ -3362,26 +3362,18 @@ export class TypeScriptBackend {
       const catalog = await owner.request(params, checkoutDeadline, selection);
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
-      void claude.refreshExternalTurns().catch(() => undefined);
-      const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
-      const aliases = new Set(
-        records.flatMap((record) =>
-          typeof record.indexedSessionId === "string" ? [record.indexedSessionId] : [],
-        ),
+      if (!selection) void claude.refreshExternalTurns().catch(() => undefined);
+      const { records, project, aliases } = readClaudeCatalog(
+        claude,
+        this.#claudeBridge,
+        selection,
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const visible = selection
-        ? records.filter(
-            (row) =>
-              selection.workspaces.has(String(row.workspace_id)) &&
-              (!selection.agents || selection.agents.has(String(row.agent))),
-          )
-        : records;
       const merged = [
         ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
-        ...(visible.length
-          ? await owner.annotateCatalogWorktrees(visible, checkoutDeadline, selection?.workspaces)
-          : visible),
+        ...(records.length
+          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline, selection?.workspaces)
+          : records),
       ].map((row) => {
         if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
         if (row.agent === "deepseek-harness")

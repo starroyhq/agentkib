@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CONTRACT,
+  sessionCollection,
   type ScopeStamp,
   type ScopedSessionReply,
   type SessionScopeBinding,
@@ -14,7 +15,7 @@ import type { HostSessionRequest } from "./routing";
 const identifier = z.string().min(1).max(256);
 export const sessionScopeClaimSchema = z.strictObject({
   workspaces: z.union([z.literal("registered"), z.array(identifier).max(21_000)]),
-  agents: z.array(identifier).min(1).max(64).optional(),
+  agents: z.array(identifier).max(64).optional(),
   expect: z.strictObject({ workspaceId: identifier }).optional(),
 });
 
@@ -25,7 +26,7 @@ const subscriptionRequest = z.strictObject({
 });
 
 // Treat operations with secondary or machine-wide targets as unsupported until
-// they can prove those targets as well. The legacy request path owns them in the meantime.
+// they can prove those targets as well. The unscoped request path still handles them.
 const sessionReads = new Set([
   "live",
   "events",
@@ -69,7 +70,6 @@ const sessionWrites = new Set([
   "goal-clear",
   "archive",
   "unarchive",
-  "delete",
   "fork",
   "compact",
   "terminals-clean",
@@ -80,7 +80,6 @@ const sessionWrites = new Set([
   "session-pin",
   "adopt-terminal",
   "handover-terminal",
-  "return-terminal",
   "schedule-continue",
   "schedule-dispatch",
   "schedule-pause",
@@ -102,6 +101,30 @@ type ScopeRow = {
   workspaceRegistered: boolean;
 };
 
+export function checkedCatalogScope(
+  scope: { session: ScopeRow | null },
+  indexed: Pick<ScopeRow, "agent" | "workspace_id"> | null,
+  ...bound: ({ agent: string; workspace_id: string | null } | null | undefined)[]
+): { session: ScopeRow | null } {
+  const { session } = scope;
+  // Some dispatches select the provider from the exact indexed ID. Conflicting
+  // managed and indexed records can't prove that the handler will use this binding.
+  if (
+    session &&
+    ((indexed &&
+      (session.agent !== indexed.agent ||
+        (session.workspace_id !== indexed.workspace_id &&
+          !sessionCollection(indexed.workspace_id)))) ||
+      bound.some(
+        (source) =>
+          source &&
+          (session.agent !== source.agent || session.workspace_id !== source.workspace_id),
+      ))
+  )
+    return { session: null };
+  return scope;
+}
+
 type Evidence = {
   stamp: ScopeStamp;
   workspaceId: string;
@@ -117,6 +140,7 @@ interface ScopeRequestOwner {
   subscribe(
     id: string,
     cursor: string | undefined,
+    workspaceId: string,
     check: () => Promise<boolean>,
   ): Promise<SessionSubscription>;
 }
@@ -151,7 +175,7 @@ function targetFor({ target, request }: HostSessionRequest): Target {
         : request.sessionId;
     const sessionId = identifier.safeParse(requested);
     if (!sessionId.success || (sub && target)) throw unauthorized();
-    // The Claude compatibility channel also owns explicit Codex/serial scheduling.
+    // The Claude target also routes explicit Codex and serial scheduling.
     const scheduledAgent = operation.startsWith("schedule-") ? request.agent : undefined;
     if (scheduledAgent !== undefined && !identifier.safeParse(scheduledAgent).success)
       throw unauthorized();
@@ -164,12 +188,8 @@ function targetFor({ target, request }: HostSessionRequest): Target {
   }
   const workspaceRead =
     operation === "diff" ||
-    operation === "provider-options" ||
     operation === "provider-workspace-resources" ||
-    operation === "workspace-resources" ||
-    operation === "options" ||
-    operation === "dsh-options" ||
-    operation === "devin-options";
+    operation === "workspace-resources";
   const workspaceWrite =
     operation === "create" ||
     operation === "provider-create" ||
@@ -274,7 +294,7 @@ export async function runScopedSession(
 
   if (target.mode === "subscribe") {
     const { sessionId, afterCursor } = parameters(subscriptionRequest, request);
-    const result = await owner.subscribe(sessionId, afterCursor, async () => {
+    const result = await owner.subscribe(sessionId, afterCursor, before.workspaceId, async () => {
       const after = await check();
       return !!after && sameBinding(before, after) && evidenceCurrent(owner, after);
     });

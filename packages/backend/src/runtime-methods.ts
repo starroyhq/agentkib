@@ -4,7 +4,6 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
-  SESSION_SCOPE_PROOF_CAPABILITY,
   type RuntimeHandshakeResult,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
@@ -174,7 +173,7 @@ export function runtimeHandshake(
     protocolVersion: PROTOCOL_VERSION,
     runtime: { name: "agentkib-typescript", version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" },
     pid: process.pid,
-    capabilities: [...REMOTE_CAPABILITIES.runtime, SESSION_SCOPE_PROOF_CAPABILITY],
+    capabilities: [...REMOTE_CAPABILITIES.runtime],
     boot,
   };
 }

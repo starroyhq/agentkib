@@ -1,5 +1,8 @@
+import { REMOTE_CAPABILITIES } from "./generated/remote-contract";
+
 export const SCOPE_CHANGED_NOTIFICATION = "scope.changed" as const;
-export const SESSION_SCOPE_PROOF_CAPABILITY = "session-scope-proof" as const;
+export const SESSION_SCOPE_PROOF_CAPABILITY =
+  "session-scope-proof" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
 
 /** The trusted host supplies this outside the user's request and receipt fingerprint. */
 export interface SessionScopeClaim {

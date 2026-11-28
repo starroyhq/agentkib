@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,6 +11,10 @@ import {
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -18,6 +23,7 @@ import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -48,7 +54,7 @@ const readState = {
   latestResult: null,
 } satisfies ConversationReadState;
 
-async function fixture() {
+async function fixture({ collidingManifest = false } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-backend-scope-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
@@ -63,10 +69,11 @@ async function fixture() {
   try {
     for (const workspace of ["origin", "destination"])
       seed.sql.run(
-        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,'healthy',0)",
+        "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES (?,?,?,?,'healthy',0)",
         workspace,
         path.join(root, workspace),
         workspace,
+        collidingManifest && workspace === "destination" ? "origin" : null,
       );
     seed.sessions.sync("origin", native.agent, [native]);
     sessionId = seed.sessions.id(native.agent, native.native_ref);
@@ -102,11 +109,11 @@ async function fixture() {
     expectedVersion: "old-version",
     seenResultId: null,
   };
-  const request = (params: Record<string, unknown>, scope?: unknown) =>
+  const request = (params: Record<string, unknown>, scope?: unknown, target?: string) =>
     rpc(RUNTIME_METHODS.sessionRequest, {
-      host: { request: params, ...(scope !== undefined && { scope }) },
+      host: { request: params, ...(scope !== undefined && { scope }), ...(target && { target }) },
     });
-  return { request, rpc, sessionId, read, write };
+  return { request, rpc, sessionId, read, write, root, data };
 }
 
 function holdOperation(method: "get" | "update", failure?: Error) {
@@ -209,6 +216,122 @@ describe("backend session scope proofs", () => {
       stage: "not-dispatched",
     });
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a registered workspace ID that is also another workspace's manifest alias", async () => {
+    const f = await fixture({ collidingManifest: true });
+    const resources = { fixture: "workspace resources" };
+    const dispatch = vi
+      .spyOn(WebReadRequests.prototype, "sessionProviderWorkspaceResources")
+      .mockResolvedValue(resources);
+    const request = {
+      operation: "provider-workspace-resources",
+      workspaceId: "origin",
+      agent: native.agent,
+    };
+    const scoped = await f.request(request, { workspaces: ["origin"] });
+    expect(scoped.error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+    });
+    expect(scoped.result).toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((await f.request(request)).result).toEqual(resources);
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
+  it("omits an ambiguous workspace from the scoped catalog and its proof", async () => {
+    const f = await fixture({ collidingManifest: true });
+    const reply = await f.request({ operation: "catalog" }, { workspaces: ["origin"] });
+    expect(reply.error).toBeUndefined();
+    expect(reply.result).toMatchObject({
+      scope: { workspaces: [] },
+      result: { workspaces: [], sessions: [] },
+    });
+  });
+
+  it("does not dispatch to a Devin runner still bound to its previous workspace", async () => {
+    const f = await fixture();
+    vi.spyOn(DevinSessionProvider.prototype, "boundScope").mockReturnValue({
+      agent: native.agent,
+      workspace_id: "destination",
+    });
+    const dispatch = vi.spyOn(ConversationReadStates.prototype, "update");
+    const reply = await f.request(f.write, { workspaces: ["origin"] });
+    expect(reply.error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("refuses an indexed Claude proof when its exact released managed record still binds another workspace", async () => {
+    const f = await fixture();
+    const nativeId = randomUUID();
+    const seed = new BackendStore(path.join(f.data, "agentkib.db"));
+    let sessionId: string;
+    try {
+      const indexed = { ...native, agent: "claude-code", native_ref: nativeId } as const;
+      seed.sessions.sync("destination", indexed.agent, [indexed]);
+      sessionId = seed.sessions.id(indexed.agent, nativeId);
+    } finally {
+      seed.close();
+    }
+    const home = path.join(f.root, "claude");
+    const workspace = path.join(f.root, "origin");
+    const managed = path.join(f.data, "claude-managed");
+    mkdirSync(home, { mode: 0o700 });
+    mkdirSync(managed, { mode: 0o700 });
+    const record: ClaudeRecord = {
+      version: 1,
+      id: sessionId,
+      workspaceId: "origin",
+      workspace,
+      registeredWorkspace: workspace,
+      home,
+      nativeId,
+      title: "Released Claude fixture",
+      createdAt: "2026-11-29T00:00:00.000Z",
+      adopted: true,
+      released: true,
+      fresh: false,
+      fingerprint: null,
+      snapshot: {},
+      completedRequests: [],
+    };
+    writeFileSync(path.join(managed, `${sessionId}.json`), JSON.stringify(record), { mode: 0o600 });
+
+    expect((await f.request({ operation: "catalog-scope", sessionId })).result).toMatchObject({
+      session: { id: sessionId, workspace_id: "destination" },
+    });
+    const page = { events: [], next_cursor: null, warnings: [] };
+    const history = vi.spyOn(ClaudeManagedReadOwner.prototype, "events").mockResolvedValue(page);
+    const request = { operation: "events", sessionId };
+    const scoped = await f.request(request, { workspaces: ["destination"] });
+    expect(scoped.error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+    });
+    expect(scoped.result).toBeUndefined();
+    expect(history).not.toHaveBeenCalled();
+    expect((await f.request(request)).result).toEqual(page);
+    expect(history).toHaveBeenCalledOnce();
+  });
+
+  it("rejects host-wide bridge management with a session scope before dispatch", async () => {
+    const f = await fixture();
+    const status = { fixture: "bridge status" };
+    const dispatch = vi.spyOn(DshBridge.prototype, "management").mockReturnValue(status);
+    const request = { operation: "dsh-bridge-status", sessionId: f.sessionId };
+    const scoped = await f.request(request, { workspaces: "registered" }, "claude-code");
+    expect(scoped.error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+    });
+    expect(scoped.result).toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((await f.request(request, undefined, "claude-code")).result).toEqual(status);
+    expect(dispatch).toHaveBeenCalledOnce();
   });
 
   it("rejects a malformed scope without downgrading to a legacy request", async () => {

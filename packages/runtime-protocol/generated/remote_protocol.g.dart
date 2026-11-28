@@ -113,6 +113,7 @@ abstract final class AgentKibRemoteContract {
       "context-doctor",
       "changesets",
       "catalog",
+      "session-scope-proof",
       "memory",
       "native-memory",
       "git",
@@ -3717,7 +3718,7 @@ abstract final class AgentKibRemoteContract {
     },
     "catalogStaleDetail": {
       "code": "catalog-stale",
-      "retry": "unclassified",
+      "retry": "after-refresh",
       "ipc": {
         "kind": "rpc",
         "rpcCode": -32000,

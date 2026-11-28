@@ -311,6 +311,33 @@ function fixture(
 }
 
 describe("managed directory ownership", () => {
+  it("suppresses a hidden managed alias without requesting its rollout or workspace facts", async () => {
+    const f = fixture();
+    const nested = path.join(f.workspace, "nested");
+    mkdirSync(nested);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "nested",
+      nested,
+      "Nested",
+      "healthy",
+      f.owner.created_at,
+    );
+    const ref = f.owner.native_id!.toUpperCase();
+    f.saveOwners([f.owner]);
+    f.addNative(ref, "vscode", null, nested);
+    f.sync("nested");
+    expect(f.store.sessions.get(f.store.sessions.id("codex", ref))).not.toBeNull();
+
+    const native = vi.spyOn(f.readers, "verifiedCodexIndexedIdentities");
+    const catalog = await f.web.request({ operation: "catalog" }, undefined, {
+      workspaces: new Set(["nested"]),
+    });
+    expect(catalog).toMatchObject({ sessions: [], workspaces: [{ id: "nested" }] });
+    expect(native).not.toHaveBeenCalled();
+    expect((await f.localCatalog()).sessions.map(({ id }) => id)).toContain(f.owner.id);
+  });
+
   it("limits scoped index and checkout reads to the selected registered workspace", async () => {
     const checkout = vi.fn(readCatalogCheckoutFacts);
     const f = fixture(false, checkout);

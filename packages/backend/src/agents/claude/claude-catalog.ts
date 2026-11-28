@@ -1,13 +1,28 @@
 import { readUnknownManagedCommandsBySession } from "../../managed-ledger";
 import { isCatalogRecord } from "../../session-catalog-stream";
+import type { CatalogSelection } from "../../sessions/scoped-catalog";
 import type { ClaudeBridge } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 
-export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: ClaudeBridge) {
+export function readClaudeCatalog(
+  managed: ClaudeManagedReadOwner,
+  bridge?: ClaudeBridge,
+  selection?: CatalogSelection,
+) {
+  const aliases = new Set<string>();
+  if (selection && (!selection.workspaces.size || selection.agents?.has("claude-code") === false))
+    return { records: [], aliases, project: (row: Record<string, unknown>) => row };
   const unknown = readUnknownManagedCommandsBySession(managed.dataDir);
   const owners = new Set<string>();
-  const records = managed.catalog(undefined, true, { owners, commands: unknown ?? new Map() });
+  const records = managed.catalog(
+    undefined,
+    true,
+    { owners, commands: unknown ?? new Map() },
+    selection && { workspaces: selection.workspaces, hiddenAliases: aliases },
+  );
+  for (const { indexedSessionId } of records)
+    if (typeof indexedSessionId === "string") aliases.add(indexedSessionId);
   const managedIds = new Set(records.map((record) => record.id));
 
   function project(row: Record<string, unknown>, id: string) {
@@ -64,5 +79,5 @@ export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: Clau
       },
     };
   }
-  return { records, project };
+  return { records, project, aliases };
 }

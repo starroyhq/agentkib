@@ -103,14 +103,15 @@ describe("catalog scope proofs", () => {
   });
 
   it("filters related sessions, alias identifiers and source issues within the same workspaces and agents", async () => {
-    const snapshot = registry();
+    const nested = { ...workspace("two"), path: "/one/hidden" };
+    const snapshot = registry([workspace("one"), nested]);
     const sources = [
       { workspaceId: "one", agent: "codex", reasons: ["source-partial"] },
       { workspaceId: "one", agent: "claude-code", reasons: ["source-partial"] },
       { workspaceId: "two", agent: "codex", reasons: ["source-partial"] },
     ];
     const read = vi.fn(async () => ({
-      workspaces: snapshot.workspaces,
+      workspaces: [{ ...workspace("one"), checkout: { primary_path: nested.path } }, nested],
       sessions: [
         {
           ...session("visible", "one"),
@@ -120,14 +121,19 @@ describe("catalog scope proofs", () => {
           indexedSessionId: "ambiguous",
           indexedSessionIds: ["unverified", "ambiguous"],
           orchestration: { role: "worker", leadId: "hidden", name: "private-name" },
+          worktree: { path: nested.path + "/worktree" },
         },
         session("hidden", "two"),
         session("other-agent", "one", "claude-code"),
-        session("parent", "one"),
+        {
+          ...session("parent", "one"),
+          sourceSessionId: "own-native-id",
+          worktree: { path: "/one/linked" },
+        },
       ],
       incompleteSources: sources,
       sourceIssues: sources,
-      taskSummarySourceCoverage: { indexEnabled: true, sources },
+      taskSummarySourceCoverage: { indexEnabled: true, managedComplete: false, sources },
     }));
 
     await expect(
@@ -139,7 +145,7 @@ describe("catalog scope proofs", () => {
     ).resolves.toEqual({
       scope: { boot: "boot", registry: 1, attribution: 1, workspaces: ["one"] },
       result: {
-        workspaces: [workspace("one")],
+        workspaces: [{ ...workspace("one"), checkout: { primary_path: null } }],
         sessions: [
           {
             ...session("visible", "one"),
@@ -147,7 +153,11 @@ describe("catalog scope proofs", () => {
             spawned_by_session_id: "parent",
             sourceSessionId: null,
           },
-          session("parent", "one"),
+          {
+            ...session("parent", "one"),
+            sourceSessionId: "own-native-id",
+            worktree: { path: "/one/linked" },
+          },
         ],
         incompleteSources: sources.slice(0, 1),
         sourceIssues: sources.slice(0, 1),

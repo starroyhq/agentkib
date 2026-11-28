@@ -4532,7 +4532,12 @@ export class ClaudeManagedReadOwner {
   catalogScopes(sessionId: string, includeNativeAliases: boolean) {
     return this.catalog(sessionId, includeNativeAliases, "scope");
   }
-  catalog(sessionId?: string, includeNativeAliases = true, facts?: ClaudeCatalogFacts | "scope") {
+  catalog(
+    sessionId?: string,
+    includeNativeAliases = true,
+    facts?: ClaudeCatalogFacts | "scope",
+    selection?: { workspaces: ReadonlySet<string>; hiddenAliases: Set<string> },
+  ) {
     const direct =
       sessionId && !includeNativeAliases
         ? sessionIdPattern.test(sessionId) && this.#load(sessionId)
@@ -4542,6 +4547,11 @@ export class ClaudeManagedReadOwner {
     return records.flatMap<Record<string, unknown>>((record) => {
       const indexedSessionId = this.store.sessions.id("claude-code", record.nativeId);
       if (sessionId && record.id !== sessionId && indexedSessionId !== sessionId) return [];
+      if (selection && !selection.workspaces.has(record.workspaceId)) {
+        // An out-of-scope managed record can suppress its native alias without reading its workspace.
+        if (!record.released || !record.adopted) selection.hiddenAliases.add(indexedSessionId);
+        return [];
+      }
       try {
         this.#validate(record);
         if (record.released && record.adopted) return [];
@@ -4677,6 +4687,12 @@ export class ClaudeManagedReadOwner {
 
   hasManagedSession(id: string): boolean {
     return sessionIdPattern.test(id) && this.#load(id) !== null;
+  }
+
+  savedScope(id: string): { agent: string; workspace_id: string } | null {
+    if (!sessionIdPattern.test(id)) return null;
+    const record = this.#load(id);
+    return record ? { agent: "claude-code", workspace_id: record.workspaceId } : null;
   }
 
   async hasRunningNativeTerminal(id: string, shareObservation = false): Promise<boolean> {

@@ -4,6 +4,9 @@ import {
   type ScopedSessionReply,
   type SessionScopeClaim,
 } from "@agentkib/runtime-protocol";
+import path from "node:path";
+import { withinIdentity } from "../files";
+import { lexicalPathIdentity } from "../paths";
 import { invalidParams } from "../rpc";
 import { catalogRequestParams, isCatalogRecord } from "../session-catalog-stream";
 
@@ -62,7 +65,7 @@ export async function readScopedCatalog(
       if ("error" in outcome) throw outcome.error;
       return {
         scope: { boot, registry: revision, attribution, workspaces: [...workspaces] },
-        result: projectCatalog(outcome.result, { workspaces, agents }),
+        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces),
       };
     }
     if (boot !== before.boot) break;
@@ -71,7 +74,11 @@ export async function readScopedCatalog(
   throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
 }
 
-function projectCatalog(result: unknown, { workspaces, agents }: CatalogSelection) {
+function projectCatalog(
+  result: unknown,
+  { workspaces, agents }: CatalogSelection,
+  registrations: ScopeRegistry["workspaces"],
+) {
   if (
     !isCatalogRecord(result) ||
     !Array.isArray(result.workspaces) ||
@@ -81,6 +88,16 @@ function projectCatalog(result: unknown, { workspaces, agents }: CatalogSelectio
   const visibleWorkspace = (id: unknown) => typeof id === "string" && workspaces.has(id);
   const visibleAgent = (agent: unknown) =>
     typeof agent === "string" && (!agents || agents.has(agent));
+  const roots = registrations
+    .map(({ id, path }) => ({ id, path: lexicalPathIdentity(path) }))
+    .sort((left, right) => right.path.length - left.path.length);
+  const visiblePath = (location: unknown) => {
+    if (typeof location !== "string" || !path.isAbsolute(location)) return false;
+    const identity = lexicalPathIdentity(location);
+    // A registered descendant owns its paths even when its parent is visible.
+    const owner = roots.find((root) => withinIdentity(identity, root.path));
+    return visibleWorkspace(owner?.id);
+  };
   const sessions = result.sessions.filter(
     (row): row is Record<string, unknown> & { id: string } =>
       isCatalogRecord(row) &&
@@ -101,22 +118,40 @@ function projectCatalog(result: unknown, { workspaces, agents }: CatalogSelectio
   const { sourceIssues, incompleteSources, taskSummarySourceCoverage, ...other } = result;
   const issues = scopedSources(sourceIssues);
   const incomplete = scopedSources(incompleteSources);
-  return {
-    ...other,
-    workspaces: result.workspaces.filter((row) => isCatalogRecord(row) && visibleWorkspace(row.id)),
-    sessions: sessions.map((row) => scopedSessionLinks(row, visibleIds)),
-    ...(issues?.length ? { sourceIssues: issues } : {}),
-    ...(incomplete && { incompleteSources: incomplete }),
-    ...(isCatalogRecord(taskSummarySourceCoverage) && {
-      taskSummarySourceCoverage: {
+  const coverage: Record<string, unknown> | undefined = isCatalogRecord(taskSummarySourceCoverage)
+    ? {
         ...taskSummarySourceCoverage,
         sources: scopedSources(taskSummarySourceCoverage.sources) ?? [],
-      },
-    }),
+      }
+    : undefined;
+  if (coverage && (agents || workspaces.size !== registrations.length))
+    delete coverage.managedComplete;
+  return {
+    ...other,
+    workspaces: result.workspaces
+      .filter(
+        (row): row is Record<string, unknown> => isCatalogRecord(row) && visibleWorkspace(row.id),
+      )
+      .map((row) => {
+        const checkout = row.checkout;
+        return isCatalogRecord(checkout) &&
+          typeof checkout.primary_path === "string" &&
+          !visiblePath(checkout.primary_path)
+          ? { ...row, checkout: { ...checkout, primary_path: null } }
+          : row;
+      }),
+    sessions: sessions.map((row) => scopedSessionLinks(row, visibleIds, visiblePath)),
+    ...(issues?.length ? { sourceIssues: issues } : {}),
+    ...(incomplete && { incompleteSources: incomplete }),
+    ...(coverage && { taskSummarySourceCoverage: coverage }),
   };
 }
 
-function scopedSessionLinks(row: Record<string, unknown>, visibleIds: ReadonlySet<string>) {
+function scopedSessionLinks(
+  row: Record<string, unknown>,
+  visibleIds: ReadonlySet<string>,
+  visiblePath: (location: unknown) => boolean,
+) {
   // A catalog row proves its own registration. Native aliases require a separate identity check.
   const { indexedSessionId: _alias, indexedSessionIds: _aliases, ...scoped } = row;
   for (const name of ["forked_from_session_id", "spawned_by_session_id"]) {
@@ -134,5 +169,7 @@ function scopedSessionLinks(row: Record<string, unknown>, visibleIds: ReadonlySe
       !visibleIds.has(scoped.orchestration.leadId))
   )
     delete scoped.orchestration;
+  if (isCatalogRecord(scoped.worktree) && !visiblePath(scoped.worktree.path))
+    delete scoped.worktree;
   return scoped;
 }

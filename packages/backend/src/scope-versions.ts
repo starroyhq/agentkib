@@ -36,8 +36,12 @@ export class ScopeVersions {
     this.notify(SCOPE_CHANGED_NOTIFICATION, this.stamp());
   }
 
-  registry(store: WorkspaceStore, dataDir: string): ScopeRegistry {
-    const workspaces = store.registrations();
+  registry(
+    store: WorkspaceStore,
+    dataDir: string,
+    options?: { unambiguous: boolean },
+  ): ScopeRegistry {
+    const workspaces = store.registrations(options);
     const indexEnabled = indexedSessionScopeEnabled(dataDir);
     const digest = createHash("sha256")
       .update(JSON.stringify([indexEnabled, workspaces.map(({ id, path }) => [id, path])]))

@@ -163,7 +163,7 @@ export class WebReadRequests {
     return this.claudeProvider;
   }
 
-  devinSessionProvider(): SessionProviders["devin"] {
+  devinSessionProvider(): DevinSessionProvider {
     return this.#devin;
   }
 
@@ -857,7 +857,8 @@ export class WebReadRequests {
       const visibleWorkspace = (id: string) => !selection || selection.workspaces.has(id);
       const visibleAgent = (agent: unknown) =>
         !selection?.agents || (typeof agent === "string" && selection.agents.has(agent));
-      const includeCodex = visibleAgent(this.#codex.agent);
+      const includeCodex =
+        visibleAgent(this.#codex.agent) && (!selection || selection.workspaces.size > 0);
       const catalog = includeCodex
         ? readManagedCatalog(this.dataDir)
         : { records: [], complete: true };
@@ -907,12 +908,17 @@ export class WebReadRequests {
       const workspaces = allWorkspaces.filter(
         (workspace) => enabled || managedWorkspaceIds.has(workspace.id),
       );
+      const hiddenAliases = new Set<string>();
       const { aliases: aliasesByOwner, nativeByOwner } = await managedCatalogProjection(
         this.store,
         this.sessions,
         catalog,
+        selection && { workspaces: selection.workspaces, hiddenAliases },
       );
-      const aliases = new Set([...aliasesByOwner.values()].flatMap((owned) => [...owned]));
+      const aliases = new Set([
+        ...hiddenAliases,
+        ...[...aliasesByOwner.values()].flatMap((owned) => [...owned]),
+      ]);
       const sessions = sessionRows.filter(
         (session): session is { id: string; workspace_id: string } => {
           if (!isSessionSummary(session)) return false;

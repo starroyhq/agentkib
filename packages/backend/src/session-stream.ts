@@ -43,6 +43,7 @@ interface CompleteHistoryCoverage {
 type SourceKey = string | symbol;
 
 export interface SessionSubscriptionScope {
+  workspaceId: string;
   check(): Promise<boolean>;
 }
 
@@ -190,7 +191,8 @@ export class SessionStreamHub {
       : previousSource && !sessionId
         ? previousSource.snapshot
         : await this.#readSnapshot(sessionId, previousSource);
-    const valid = guard ? await this.#checkScope(guard) : true;
+    const valid =
+      !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
     if (this.#closed) throw new Error("session-stream-unavailable");
     if (!valid || (guard && revision !== this.#scopeRevision))
       return this.#terminatedSeed(sessionId);
@@ -328,6 +330,23 @@ export class SessionStreamHub {
     );
   }
 
+  #acceptPublication(
+    source: Source,
+    live?: Record<string, unknown>,
+    payloadLive?: Record<string, unknown>,
+  ): boolean {
+    const scope = source.scope;
+    if (!scope) return true;
+    // A provider can announce a move before the next indexed attribution update.
+    if (outsideWorkspace(scope.guard, live) || outsideWorkspace(scope.guard, payloadLive)) {
+      this.#terminateSource(source);
+      return false;
+    }
+    if (this.#available(source)) return true;
+    scope.needsSnapshot = true;
+    return false;
+  }
+
   async #checkScope(guard: SessionSubscriptionScope): Promise<boolean> {
     try {
       return await guard.check();
@@ -352,10 +371,7 @@ export class SessionStreamHub {
       if (this.#sources.get(source.key) !== source) return;
       scope.checking = false;
       if (!valid) {
-        for (const id of source.subscribers) {
-          this.unsubscribe(id);
-          this.notify(this.#terminate(source.sessionId, id, source.epoch, source.seq + 1));
-        }
+        this.#terminateSource(source);
         return;
       }
       if (revision !== this.#scopeRevision) {
@@ -366,6 +382,13 @@ export class SessionStreamHub {
       scope.nextCheck = Date.now() + SCOPE_RECHECK_INTERVAL_MS;
       source.nextPollAt = 0;
     });
+  }
+
+  #terminateSource(source: Source): void {
+    for (const id of source.subscribers) {
+      this.unsubscribe(id);
+      this.notify(this.#terminate(source.sessionId, id, source.epoch, source.seq + 1));
+    }
   }
 
   #terminalEvent(seed: SessionStreamEvent): SessionStreamEvent {
@@ -406,12 +429,15 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
+    const payloadLive =
+      type === "state"
+        ? payload
+        : type === "snapshot" && isRecord(payload.live)
+          ? payload.live
+          : undefined;
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
-      if (source.scope && !this.#available(source)) {
-        source.scope.needsSnapshot = true;
-        continue;
-      }
+      if (!this.#acceptPublication(source, live, payloadLive)) continue;
       this.#publishSource(sessionId, source, type, payload, live, textItem);
     }
   }
@@ -516,10 +542,7 @@ export class SessionStreamHub {
   ): void {
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
-      if (source.scope && !this.#available(source)) {
-        source.scope.needsSnapshot = true;
-        continue;
-      }
+      if (!this.#acceptPublication(source, live)) continue;
       this.#aliasSource(sessionId, source, previousId, itemId, live);
     }
   }
@@ -618,6 +641,7 @@ export class SessionStreamHub {
         source.nextPollAt = Date.now();
         return;
       }
+      if (!this.#acceptPublication(source, read.live)) return;
       if (source.catalog) {
         const payload = source.catalog.reconcile(source.snapshot.live, read.live, forceCatalog);
         source.snapshot = read;
@@ -1079,6 +1103,13 @@ export class SessionStreamHub {
     const sequence = Number(cursor.slice(prefix.length));
     return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : undefined;
   }
+}
+
+function outsideWorkspace(
+  scope: SessionSubscriptionScope,
+  live: Record<string, unknown> | undefined,
+): boolean {
+  return live?.workspaceId !== undefined && live.workspaceId !== scope.workspaceId;
 }
 
 function isNativeTool(item: Record<string, unknown>): boolean {

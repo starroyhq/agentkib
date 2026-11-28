@@ -128,6 +128,7 @@ import type {
   SessionProjectAgentCapabilities,
   SessionProviderDeclaration,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export type {
@@ -189,6 +190,7 @@ export type {
   SessionQuestionReplyFields,
   SessionQueueAction,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export {
@@ -600,6 +602,7 @@ export interface Live {
   settings?: SessionSettings;
   usage?: ContextUsage;
   goal?: SessionGoal;
+  schedule?: SessionSchedule;
   /**
    * Claude only. A `state` patch merges shallowly, so omitting this field leaves the previous
    * value in place; clearing it takes an explicit `{ mode: null }`.
@@ -729,6 +732,8 @@ export interface SessionCapabilities {
   codexDesktopVersion?: string;
   status: string;
   reason?: string;
+  /** Use with the projected reconcile and queue-resume capabilities. */
+  schedule?: SessionSchedule;
   features: Partial<
     Record<
       | SessionAction

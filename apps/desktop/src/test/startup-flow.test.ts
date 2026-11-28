@@ -56,20 +56,27 @@ describe("desktop startup flow", () => {
   });
 
   it("shows the main window after the Renderer first commits", () => {
-    const source = readFileSync(path.join(desktopRoot, "electron/main/index.ts"), "utf8");
-    const rendererCommit = source.indexOf('name === "renderer-first-commit"');
-    const showWindow = source.indexOf("mainWindow.show()", rendererCommit);
+    const mainSource = readFileSync(path.join(desktopRoot, "electron/main/index.ts"), "utf8");
+    const benchmark = readFileSync(
+      path.join(desktopRoot, "electron/main/startup-benchmark.ts"),
+      "utf8",
+    );
 
-    expect(rendererCommit).toBeGreaterThan(-1);
-    expect(showWindow).toBeGreaterThan(rendererCommit);
+    expect(mainSource).toContain("startupBenchmark.registerIpc(handle, () => mainWindow)");
+    expect(benchmark).toMatch(
+      /if \(name === "renderer-first-commit"\) \{\s*this\.mark\("window-shown"\);\s*window\.show\(\);/,
+    );
   });
 
   it("only reports the first commit from the main Renderer surface", () => {
     const rendererSource = readFileSync(path.join(desktopRoot, "src/main.tsx"), "utf8");
-    const mainSource = readFileSync(path.join(desktopRoot, "electron/main/index.ts"), "utf8");
+    const benchmark = readFileSync(
+      path.join(desktopRoot, "electron/main/startup-benchmark.ts"),
+      "utf8",
+    );
 
     expect(rendererSource).toContain("{!popover && <BenchmarkCommitMarker />}");
-    expect(mainSource).toContain("event.sender !== mainWindow.webContents");
+    expect(benchmark).toContain("event.sender !== window.webContents");
   });
 
   it("approves update quits from Electron's native updater before the Renderer closes", () => {

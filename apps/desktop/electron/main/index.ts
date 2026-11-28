@@ -149,9 +149,10 @@ let applicationInitialized = false;
 let applicationInitialization: Promise<void> | undefined;
 let ipcHandlersRegistered = false;
 let closePromptOpen = false;
-let benchmarkCompletionStarted = false;
 let rendererUnresponsive = false;
-const startupBenchmark = new StartupBenchmark();
+const startupBenchmark = new StartupBenchmark(() => {
+  quitApproved = true;
+});
 const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime: requireRuntime });
 const costObservation = new CostObservation(requireRuntime);
 const nativeMemoryObservation = new NativeMemoryObservation(requireRuntime);
@@ -657,30 +658,7 @@ function registerApplicationIpc(dataDir: string): void {
   handle("agentkib:runtime:retry", async () => {
     await requireRuntime().retry();
   });
-  handle("agentkib:benchmark:mark", async (event, name: unknown) => {
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
-    if (
-      name !== "renderer-first-commit" &&
-      name !== "home-data-ready" &&
-      name !== "home-data-failed"
-    )
-      return;
-    if (name === "home-data-failed") {
-      if (startupBenchmark.enabled) {
-        process.stderr.write("AgentKib benchmark failed because a required home query failed.\n");
-        app.exit(1);
-      }
-      return;
-    }
-    startupBenchmark.mark(name);
-    if (name === "renderer-first-commit") {
-      startupBenchmark.mark("window-shown");
-      mainWindow.show();
-    }
-    if (name === "home-data-ready") {
-      await completeStartupBenchmarkWhenReady();
-    }
-  });
+  startupBenchmark.registerIpc(handle, () => mainWindow);
   registerRuntimeIpc({
     runtime: requireRuntime,
     assertTrustedRenderer,
@@ -1424,7 +1402,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   window.once("ready-to-show", () => {
     startupBenchmark.mark("window-shown");
     if (!window.isVisible()) window.show();
-    void completeStartupBenchmarkWhenReady();
+    void startupBenchmark.completeWhenReady();
   });
   window.once("closed", () => {
     if (mainWindow === window) {
@@ -1438,23 +1416,6 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   if (initialSessionId)
     location.hash = "/sessions?" + new URLSearchParams({ sessionId: initialSessionId });
   await window.loadURL(location.href);
-}
-
-async function completeStartupBenchmarkWhenReady(): Promise<void> {
-  if (
-    benchmarkCompletionStarted ||
-    !startupBenchmark.enabled ||
-    !startupBenchmark.hasMark("window-shown") ||
-    !startupBenchmark.hasMark("home-data-ready")
-  ) {
-    return;
-  }
-  benchmarkCompletionStarted = true;
-  await startupBenchmark.complete();
-  if (process.env.AGENTKIB_BENCHMARK_EXIT_AFTER_READY === "1") {
-    quitApproved = true;
-    app.quit();
-  }
 }
 
 async function showFirstClosePrompt(window: BrowserWindow): Promise<void> {

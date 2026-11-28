@@ -138,7 +138,6 @@ import { TYPESCRIPT_INSIGHT_METHODS, TYPESCRIPT_MCP_METHODS } from "./migration"
 import { scanWorkspace, inspectWorkspace } from "./asset-scanner";
 import { defaultManifest, prepareManifest } from "./default-manifest";
 import { InstructionImports } from "./instruction-adoption";
-import { parameters } from "./rpc";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
@@ -147,7 +146,14 @@ import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
 import { BACKEND_INSPECT } from "./migration";
-import { RpcFault, rpcFailure, type RpcResponse } from "./rpc";
+import {
+  invalidParams as invalid,
+  objectParams as object,
+  parameters,
+  RpcFault,
+  rpcFailure,
+  type RpcResponse,
+} from "./rpc";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
@@ -3459,8 +3465,7 @@ export class TypeScriptBackend {
       const { WebReadRequests } = await import("./web-read");
       currentTask()?.checkpoint();
       if (this.#stopping) throw new BackendTaskError("backend-closing");
-      // Initialization or shutdown can run while the module loads. Never attach
-      // an owner to a store that has already been closed or replaced.
+      // Initialization or shutdown can run during import. Attach only to the same open store.
       if (this.#store !== store)
         throw new RpcFault(
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
@@ -3765,17 +3770,6 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
-}
-
-function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    invalid("Parameters must be an object");
-  return value as Record<string, unknown>;
-}
-
-function invalid(detail: string): never {
-  const { rpcCode } = REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc;
-  throw new RpcFault(rpcCode, "Invalid method parameters", { detail });
 }
 
 function localCostProvider(value: unknown): "codex" | "claude" {

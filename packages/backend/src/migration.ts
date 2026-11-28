@@ -15,6 +15,8 @@ export const BACKEND_INSPECT = "backend.inspectWorkspaces";
 export const NATIVE_REMOTE_SESSION_INDEX_CHANGED = "backend.remoteSessionIndexChanged";
 export const TYPESCRIPT_READ_METHODS = new Set<string>([
   RUNTIME_METHODS.listWorkspaces,
+  RUNTIME_METHODS.scopeRegistry,
+  RUNTIME_METHODS.scopeVersion,
   RUNTIME_METHODS.listActivity,
   RUNTIME_METHODS.listScanRoots,
   RUNTIME_METHODS.listExcludedWorkspaces,

@@ -1,6 +1,5 @@
 import type { OrchestrationService } from "./orchestration-service";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -24,6 +23,7 @@ import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
+import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
 import { CATALOG_CHECKOUT_TIMEOUT_MS } from "./catalog-checkout-work";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
@@ -1159,20 +1159,6 @@ export class WebReadRequests {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function indexEnabled(dataDir: string): boolean {
-  let value: unknown;
-  try {
-    value = JSON.parse(readFileSync(path.join(dataDir, "preferences.json"), "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw new Error("index-disabled");
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw new Error("index-disabled");
-  const enabled = (value as Record<string, unknown>).session_index_enabled;
-  return enabled === undefined || enabled === true;
 }
 
 function compactingRejection(

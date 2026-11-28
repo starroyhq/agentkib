@@ -300,14 +300,13 @@ export function SessionComposerControls({
     live,
   );
   const settingsExecution = useRef<string | undefined>(undefined);
-  const settingsInScope = !nativeModels || settingsSource?.execution === settingsExecutionScope;
-  const settings =
-    settingsInScope &&
-    (!desktop || (settingsSource?.scope === historyScope && settingsSource.client === client))
-      ? settingsSource?.value
-      : undefined;
+  const settings = desktop
+    ? settingsSource?.scope === historyScope && settingsSource.client === client
+      ? settingsSource.value
+      : undefined
+    : settingsSource?.value;
   const settingsUnavailable =
-    settingsAccessDenied || !settingsInScope || nativeModels?.unobserved(settings) === true;
+    settingsAccessDenied || nativeModels?.currentUnavailable(settings, live) === true;
   const settingsScopeMatches =
     settings?.sessionId === selected &&
     resourceScope.current.client === client &&

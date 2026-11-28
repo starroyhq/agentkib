@@ -13,6 +13,13 @@ export function isScopedSessionRead(operation: unknown): boolean {
   return ["desktop-events", "catalog-scope", "assignment-reply-scope"].includes(String(operation));
 }
 
+export function isWebSessionViewRead(operation: unknown): boolean {
+  return (
+    typeof operation === "string" &&
+    ["live", "events", "subagents", "subagent-events", "usage"].includes(operation)
+  );
+}
+
 export type SessionMethod =
   | typeof RUNTIME_METHODS.codexManaged
   | typeof RUNTIME_METHODS.claudeManaged

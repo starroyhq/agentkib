@@ -45,6 +45,10 @@ export default defineConfig({
           import.meta.dirname,
           "../../packages/backend/src/handoff-read-worker.ts",
         ),
+        "backend-claude-supervisor": path.resolve(
+          import.meta.dirname,
+          "../../packages/backend/src/agents/claude/claude-runner-supervisor-entry.ts",
+        ),
         "backend-antigravity-history": path.resolve(
           import.meta.dirname,
           "../../packages/backend/src/agents/antigravity/antigravity-history-worker-entry.ts",

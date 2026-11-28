@@ -8478,8 +8478,7 @@ function managedSettingsEvidenceMatches(
   record: ManagedRecord,
 ): boolean {
   if (
-    !evidence ||
-    evidence.operation !== "settings" ||
+    evidence?.operation !== "settings" ||
     evidence.executionMode === "codex-follower" ||
     !isObject(evidence.settings)
   )

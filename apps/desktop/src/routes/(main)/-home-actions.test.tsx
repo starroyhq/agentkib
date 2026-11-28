@@ -52,7 +52,7 @@ vi.mock("@/core/api", () => ({
     pickDirectory: vi.fn(),
     addWorkspace: vi.fn(),
     addScanRoot: vi.fn(),
-    requestRefresh: vi.fn(),
+    requestDiscoveryAndWait: vi.fn(),
     workspaceSessions: vi.fn(),
     refreshWorkspaceSessions: vi.fn(),
     setSessionIndexEnabled: vi.fn(),
@@ -149,9 +149,12 @@ describe("home add actions", () => {
     vi.mocked(api.pickDirectory).mockResolvedValue("/project");
     vi.mocked(api.addWorkspace).mockResolvedValue(workspace);
     vi.mocked(api.addScanRoot).mockResolvedValue(scanRoot);
-    vi.mocked(api.requestRefresh).mockResolvedValue(
-      {} as Awaited<ReturnType<typeof api.requestRefresh>>,
-    );
+    vi.mocked(api.requestDiscoveryAndWait).mockResolvedValue({
+      kind: "discovery",
+      disposition: "queued",
+      request_id: "discovery",
+      status: { kind: "discovery", state: "succeeded" },
+    });
   });
   afterEach(() => {
     cleanup();
@@ -283,7 +286,7 @@ describe("home add actions", () => {
     expect(api.pickDirectory).toHaveBeenCalledWith(tr("dialog.addWorkspace"));
     expect(api.addWorkspace).toHaveBeenCalledWith("/project");
     expect(api.addScanRoot).not.toHaveBeenCalled();
-    expect(api.requestRefresh).not.toHaveBeenCalled();
+    expect(api.requestDiscoveryAndWait).not.toHaveBeenCalled();
     expect(invalidate).toHaveBeenCalledWith({ queryKey: homeKeys.all });
     expect(useWorkspaceStore.getState().selectedWorkspace).toEqual(workspace);
   });
@@ -291,7 +294,7 @@ describe("home add actions", () => {
   it("adds a scan folder and refreshes discovery without opening a workspace", async () => {
     const { invalidate } = await renderHome();
     fireEvent.click(screen.getByRole("button", { name: tr("home.addScanRoot") }));
-    await waitFor(() => expect(api.requestRefresh).toHaveBeenCalledWith("discovery", true));
+    await waitFor(() => expect(api.requestDiscoveryAndWait).toHaveBeenCalledWith());
     expect(api.pickDirectory).toHaveBeenCalledWith(tr("dialog.addScanRoot"));
     expect(api.addScanRoot).toHaveBeenCalledWith("/project", 5);
     expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toContainEqual(
@@ -302,9 +305,9 @@ describe("home add actions", () => {
   });
 
   it("confirms the directory write before reporting that discovery is busy", async () => {
-    const refreshed = deferred<Awaited<ReturnType<typeof api.requestRefresh>>>();
+    const refreshed = deferred<Awaited<ReturnType<typeof api.requestDiscoveryAndWait>>>();
     const discoveryRequested = deferred<void>();
-    vi.mocked(api.requestRefresh).mockImplementationOnce(() => {
+    vi.mocked(api.requestDiscoveryAndWait).mockImplementationOnce(() => {
       discoveryRequested.resolve();
       return refreshed.promise;
     });
@@ -332,7 +335,7 @@ describe("home add actions", () => {
     expect(warning.mock.calls.map(([message]) => message)).toEqual(["Discovery busy"]);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(api.addScanRoot).toHaveBeenCalledOnce();
-    expect(api.requestRefresh).toHaveBeenCalledExactlyOnceWith("discovery", true);
+    expect(api.requestDiscoveryAndWait).toHaveBeenCalledExactlyOnceWith();
   });
 
   it("keeps the existing apply guard before selecting a workspace", async () => {
@@ -355,9 +358,9 @@ describe("home add actions", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("scan folder denied");
     expect(screen.getByRole("button", { name: tr("home.addScanRoot") })).toBeEnabled();
     expect(success).not.toHaveBeenCalled();
-    expect(api.requestRefresh).not.toHaveBeenCalled();
+    expect(api.requestDiscoveryAndWait).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: tr("home.addScanRoot") }));
-    await waitFor(() => expect(api.requestRefresh).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.requestDiscoveryAndWait).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

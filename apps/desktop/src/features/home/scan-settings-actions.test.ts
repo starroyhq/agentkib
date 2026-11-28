@@ -7,11 +7,22 @@ import { toast } from "sonner";
 import { api } from "@/core/api";
 import { initializeI18n } from "@/core/i18n";
 import type { RefreshReceipt } from "@/core/types";
+import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { RUNTIME_METHODS as M } from "../../../electron/generated/runtime-protocol";
+import { ElectronRefreshCoordinator } from "../../../electron/main/refresh-coordinator";
+import {
+  isRuntimeQueueFull,
+  RuntimeRequestError,
+  type RuntimeHost,
+} from "../../../electron/main/runtime-host";
 import { homeKeys } from "./home-query";
 import { scanSettingsActions } from "./scan-settings-actions";
 
 beforeAll(() => initializeI18n("en-US"));
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 const completed = {
   kind: "discovery",
@@ -38,7 +49,7 @@ it.each(["removeRoot", "restoreExcluded"] as const)(
     const first = deferred<RefreshReceipt>();
     const second = deferred<RefreshReceipt>();
     const refresh = vi
-      .spyOn(api, "requestRefresh")
+      .spyOn(api, "requestDiscoveryAndWait")
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise);
     const success = vi.spyOn(toast, "success").mockReturnValue("success");
@@ -52,7 +63,7 @@ it.each(["removeRoot", "restoreExcluded"] as const)(
     expect(success).toHaveBeenCalledExactlyOnceWith(
       action === "removeRoot" ? "Directory removed" : "Workspace restored",
     );
-    expect(refresh).toHaveBeenCalledExactlyOnceWith("discovery", true);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith();
     expect(busy).not.toHaveBeenCalled();
     await invalidated.promise;
     expect(queryClient.getQueryData(key)).toEqual([]);
@@ -73,5 +84,100 @@ it.each(["removeRoot", "restoreExcluded"] as const)(
     expect(dismiss).toHaveBeenCalledExactlyOnceWith("scan-settings-discovery");
     expect(refresh).toHaveBeenCalledTimes(2);
     expect(write).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["succeeded", "queue-full"] as const)(
+  "keeps the saved setting while following a queued discovery to %s",
+  async (outcome) => {
+    const releaseLane = deferred<void>();
+    const busy = new RuntimeRequestError({
+      code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+      message: "RPC application failure",
+      data: { detail: REMOTE_ERROR_CODES.queueFull, stage: "not-dispatched" },
+    });
+    const request = vi.fn(async (method: string) => {
+      if (method === M.refreshStorage) await releaseLane.promise;
+      if (method === M.refreshDiscovery && outcome === "queue-full") throw busy;
+      return method === M.listRemoteGateways ? [] : {};
+    });
+    const coordinator = new ElectronRefreshCoordinator({
+      runtime: () => ({ request }) as unknown as RuntimeHost,
+      isMainWindowVisible: () => true,
+      onStatus: vi.fn(),
+      onQuotaSnapshot: vi.fn(),
+    });
+    coordinator.start();
+    coordinator.setAutomaticEnabled(false);
+    try {
+      const storage = coordinator.request("storage", true);
+      const active = coordinator.request("discovery", false, true);
+      const observed = active.catch((error: unknown) => error);
+      const acknowledgment = await coordinator.requestDiscovery(true);
+      expect(acknowledgment).toMatchObject({
+        disposition: "already-running",
+        status: { state: "queued" },
+      });
+
+      // Bridge the host result back to the renderer as the preload does.
+      const refreshDiscovery = vi.fn(async (force: boolean, waitForCurrent: boolean) => {
+        const joined = coordinator.requestDiscovery(force, waitForCurrent);
+        expect(joined).toBe(active);
+        return joined.catch((error: unknown) => {
+          if (isRuntimeQueueFull(error)) throw new Error(REMOTE_ERROR_CODES.queueFull);
+          throw error;
+        });
+      });
+      vi.stubGlobal("agentkibDesktop", { home: { refreshDiscovery } });
+      const write = vi.spyOn(api, "removeScanRoot").mockResolvedValue(undefined);
+      const saved = vi.spyOn(toast, "success").mockReturnValue("saved");
+      const reported = deferred<void>();
+      const dismiss = vi.spyOn(toast, "dismiss").mockImplementation((id) => {
+        reported.resolve();
+        return id ?? "dismiss";
+      });
+      const warning = vi.spyOn(toast, "warning").mockImplementation(() => {
+        reported.resolve();
+        return "busy";
+      });
+
+      await scanSettingsActions(new QueryClient()).removeRoot("root");
+      expect(write).toHaveBeenCalledExactlyOnceWith("root");
+      expect(saved).toHaveBeenCalledExactlyOnceWith("Directory removed");
+      expect(refreshDiscovery).toHaveBeenCalledExactlyOnceWith(true, true);
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(warning).not.toHaveBeenCalled();
+      expect(request.mock.calls.filter(([method]) => method === M.refreshDiscovery)).toEqual([]);
+
+      releaseLane.resolve();
+      await storage;
+      const final = await observed;
+      await reported.promise;
+      if (outcome === "succeeded") {
+        expect(final).toMatchObject({
+          request_id: acknowledgment.request_id,
+          status: { state: "succeeded" },
+        });
+        expect(dismiss).toHaveBeenCalledExactlyOnceWith("scan-settings-discovery");
+        expect(warning).not.toHaveBeenCalled();
+      } else {
+        expect(final).toBe(busy);
+        expect(coordinator.statuses()).toContainEqual(
+          expect.objectContaining({ request_id: acknowledgment.request_id, state: "failed" }),
+        );
+        expect(warning).toHaveBeenCalledExactlyOnceWith(
+          "Discovery busy",
+          expect.objectContaining({ action: { label: "Retry", onClick: expect.any(Function) } }),
+        );
+        expect(dismiss).not.toHaveBeenCalled();
+      }
+      expect(request.mock.calls.filter(([method]) => method === M.refreshDiscovery)).toEqual([
+        [M.refreshDiscovery, {}],
+      ]);
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      releaseLane.resolve();
+      coordinator.stop();
+    }
   },
 );

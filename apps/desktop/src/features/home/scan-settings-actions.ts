@@ -9,8 +9,9 @@ import { homeKeys } from "./home-query";
 export function scanSettingsActions(queryClient: QueryClient) {
   const refreshDiscovery = async (): Promise<void> => {
     try {
-      // The host retries read-lane admission before doing any scanning.
-      await api.requestRefresh("discovery", true);
+      // The host waits for the joined task and backs off read-lane admission before scanning.
+      const result = await api.requestDiscoveryAndWait();
+      if (result.status.state === "succeeded") toast.dismiss("scan-settings-discovery");
     } catch (error) {
       if (isBusyRead(error)) {
         toast.warning(tr("workspace.discoveryBusy"), {
@@ -20,9 +21,7 @@ export function scanSettingsActions(queryClient: QueryClient) {
       } else {
         toast.error(tr("workspace.discoveryFailed"), { id: "scan-settings-discovery" });
       }
-      return;
     }
-    toast.dismiss("scan-settings-discovery");
   };
 
   function committed<Row>(message: string, queryKey: QueryKey, update: (rows: Row[]) => Row[]) {

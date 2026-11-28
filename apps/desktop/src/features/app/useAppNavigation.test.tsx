@@ -128,7 +128,7 @@ describe("useAppNavigation guards", () => {
   });
 
   it("keeps the application notice when discovery is busy after a menu write", async () => {
-    const refreshed = deferred<Awaited<ReturnType<typeof api.requestRefresh>>>();
+    const refreshed = deferred<Awaited<ReturnType<typeof api.requestDiscoveryAndWait>>>();
     const discoveryRequested = deferred<void>();
     vi.spyOn(api, "pickDirectory").mockResolvedValue("/projects");
     const add = vi.spyOn(api, "addScanRoot").mockResolvedValue({
@@ -138,7 +138,7 @@ describe("useAppNavigation guards", () => {
       max_depth: 5,
       created_at: "2026-11-28T00:00:00Z",
     });
-    const refresh = vi.spyOn(api, "requestRefresh").mockImplementationOnce(() => {
+    const refresh = vi.spyOn(api, "requestDiscoveryAndWait").mockImplementationOnce(() => {
       discoveryRequested.resolve();
       return refreshed.promise;
     });
@@ -165,7 +165,7 @@ describe("useAppNavigation guards", () => {
     expect(warning.mock.calls.map(([message]) => message)).toEqual(["Discovery busy"]);
     expect(useWorkspaceStore.getState().message).toBe("Previous error");
     expect(add).toHaveBeenCalledOnce();
-    expect(refresh).toHaveBeenCalledExactlyOnceWith("discovery", true);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith();
   });
 
   it("routes session refresh to the mounted hub instead of starting discovery", async () => {

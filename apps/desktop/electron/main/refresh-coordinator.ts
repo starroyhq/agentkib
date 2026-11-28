@@ -217,6 +217,13 @@ export class ElectronRefreshCoordinator {
     return promise;
   }
 
+  requestDiscovery(force: boolean, waitForCurrent = false): Promise<RefreshReceipt> {
+    const receipt = this.request("discovery", force);
+    // Capture the task in this IPC call. An already-running acknowledgment can
+    // reach the caller after the task's final event.
+    return waitForCurrent ? (this.#active.get("discovery") ?? receipt) : receipt;
+  }
+
   requestQuota(provider?: string, force = true): Promise<RefreshReceipt> {
     if (provider === undefined) return this.request("quota", force);
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(provider))

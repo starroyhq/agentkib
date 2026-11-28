@@ -2789,7 +2789,7 @@ export function useSessionController<Words extends ControllerWords>(
     !!access.device?.send &&
     !!live?.sendEnabled &&
     live.sessionId === selected &&
-    sessionSendStatusAllows(turnProvider, live) &&
+    sessionSendStatusAllows(turnProvider, live, capabilities, selected) &&
     live.activity !== "compacting";
   const canStop =
     controlReady &&

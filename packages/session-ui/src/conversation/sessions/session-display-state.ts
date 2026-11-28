@@ -1,4 +1,4 @@
-import { isLiveSessionAgent } from "@agentkib/web-client";
+import { isLiveSessionAgent, REMOTE_ERROR_CODES } from "@agentkib/web-client";
 import { contextUsageCopyForSurface } from "../../context-usage-copy";
 import {
   claudeTerminalDisplay,
@@ -176,6 +176,19 @@ export function sessionDisplayState(
       };
     // Capabilities can still describe the previous owner while live state changes.
     const codexStateReason = reason === "codex-owner-busy" ? live.reason : reason;
+    if (
+      codexStateReason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable ||
+      live.reason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable ||
+      capabilities.reason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable ||
+      capabilities.features.send?.reason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable ||
+      capabilities.features.stop?.reason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable
+    )
+      return {
+        label: copy.codexFollowUnavailable,
+        reason: "",
+        tone: "muted",
+        continuation: "status-unknown",
+      };
     if (
       !live.sendEnabled &&
       (live.reason === "codex-owner-busy" ||

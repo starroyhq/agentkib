@@ -5,6 +5,7 @@ import {
   sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
+  type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
@@ -22,7 +23,6 @@ import { SessionDetailHeader } from "../../session-detail-header";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
-import { ClaudeSessionReconcile } from "../../agents/claude-code/session-reconcile";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
@@ -30,6 +30,10 @@ import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
+import {
+  isSessionCodexFollowUnavailable,
+  SessionUnavailableSlot,
+} from "./session-unavailable-slot";
 
 const codexTurnStartRejected = {
   "en-US": "Codex could not start the turn.",
@@ -60,6 +64,8 @@ type ReaderSession = ReadState["session"] &
     message: string;
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
+    runSessionAction?: (action: SessionAction) => Promise<unknown>;
+    blocksOutcome?: (action: SessionAction) => boolean;
     refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
     liveContentVersion?: number;
     historySearchOpen: boolean;
@@ -190,6 +196,14 @@ export function SessionReader({
       : null;
   if (!access || !selected) return null;
   const composerSurface = sessionComposerSurface(current, access);
+  const codexFollowUnavailable = isSessionCodexFollowUnavailable({
+    sessionId: selected,
+    live: selectedLive,
+    capabilities: session.capabilities,
+    notice,
+    noticeReason,
+    actionUnavailableReason: session.actionUnavailableReason,
+  });
   return (
     <ArtifactWorkspace
       browser={
@@ -263,19 +277,23 @@ export function SessionReader({
         }
         composer={
           <>
-            <ClaudeSessionReconcile
-              key={JSON.stringify([selected, access.bootId, access.device?.id])}
-              visible={
-                banner?.reconcileOutcome === true &&
-                selectedLive?.executionMode === "claude-managed"
-              }
+            <SessionUnavailableSlot
               sessionId={selected}
               access={access}
+              live={selectedLive}
               capabilities={session.capabilities}
               client={client}
+              online={online}
+              controlReady={session.controlReady}
               busy={busy}
               locale={locale}
+              bannerReconcileOutcome={banner?.reconcileOutcome === true}
+              notice={notice}
+              noticeReason={noticeReason}
+              actionUnavailableReason={session.actionUnavailableReason}
+              blocksOutcome={session.blocksOutcome}
               refresh={() => session.refresh(true, true)}
+              runSessionAction={session.runSessionAction}
             />
             <SessionDetailComposerNotices
               agent={current?.agent}
@@ -298,9 +316,11 @@ export function SessionReader({
               notice={
                 turnStartError
                   ? "notDispatched"
-                  : notice === "uncertain" && session.selectedOutcomes?.length
+                  : codexFollowUnavailable && notice === "notDispatched"
                     ? undefined
-                    : notice
+                    : notice === "uncertain" && session.selectedOutcomes?.length
+                      ? undefined
+                      : notice
               }
               noticeSource={session.noticeSource}
               noticeReason={turnStartError?.reason ?? noticeReason}

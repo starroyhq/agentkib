@@ -596,3 +596,15 @@ export {
   type NewSessionDraft,
   type NewSessionGoalDraft,
 } from "./new-session-draft";
+export {
+  SessionStatusSlot,
+  type SessionStatusSlotAction,
+  type SessionStatusSlotProps,
+  type SessionStatusSlotTone,
+} from "./session-status-slot";
+export {
+  isSessionCodexFollowUnavailable,
+  latestSessionSchedule,
+  SessionUnavailableSlot,
+} from "./conversation/sessions/session-unavailable-slot";
+export { isCodexFollowerUnavailable } from "./agents/session-turn-controls";

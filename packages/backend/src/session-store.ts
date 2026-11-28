@@ -9,6 +9,7 @@ import {
   type SessionCollection,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import type { IndexedCodexCandidate } from "./agents/codex/indexed-scope-change";
 import { agentSchema, parameters, type AGENTS } from "./rpc";
 import { canRetrySessionSource, parseSessionSourceReasons } from "./session-source-reasons";
 import { Sql, positive, type Row } from "./sql";
@@ -116,6 +117,10 @@ export class SessionStore {
     readonly sql: Sql,
     readonly workspacePath: (id: string) => string,
     private readonly onAttributionChanged?: () => void,
+    private readonly newlyIndexedChangesScope?: (
+      workspace: string,
+      candidates: readonly IndexedCodexCandidate[],
+    ) => boolean,
   ) {}
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
@@ -334,6 +339,8 @@ export class SessionStore {
       };
     });
     const indexed = storedTime(utcNow());
+    const isCodex = agent === "codex";
+    const probe = this.newlyIndexedChangesScope;
     this.#writeAttribution(() => {
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
         ? (normalizedOwner ?? this.owner(workspace))
@@ -358,6 +365,22 @@ export class SessionStore {
           owner.id,
           agent,
         );
+      let checkCommitted: (() => boolean) | false = false;
+      if (!changed && probe && isCodex && prepared.length > 0) {
+        const existing = new Set(
+          this.sql
+            .rows(
+              `SELECT id FROM conversation_sessions WHERE id IN (SELECT value FROM json_each(?))
+               UNION ALL SELECT id FROM conversation_collection_sessions
+                 WHERE id IN (SELECT value FROM json_each(?))`,
+              preparedIds,
+              preparedIds,
+            )
+            .map(({ id }) => String(id)),
+        );
+        const newlyIndexed = prepared.filter(({ id }) => !existing.has(id));
+        if (newlyIndexed.length) checkCommitted = () => probe(workspace, newlyIndexed);
+      }
       for (const alias of owner.aliases.filter((id) => id !== owner.id)) {
         if (
           this.sql.run(
@@ -442,7 +465,7 @@ export class SessionStore {
           nested,
         );
         // A row kept by a nested workspace was not rewritten, so its marker stays.
-        if (agent === "codex")
+        if (isCodex)
           this.sql.run(
             `DELETE FROM schema_meta WHERE key=? AND EXISTS (SELECT 1 FROM ${table} WHERE id=? AND workspace_id=?)`,
             `codex_session_classification_stale:${session.id}`,
@@ -481,7 +504,7 @@ export class SessionStore {
           indexed,
           indexed,
         );
-      if (!nativeRefs && agent === "codex") {
+      if (!nativeRefs && isCodex) {
         if (complete)
           this.sql.run(
             "DELETE FROM schema_meta WHERE key=? OR (key GLOB 'codex_session_classification_stale:*' AND value=?)",
@@ -499,11 +522,12 @@ export class SessionStore {
             workspace,
           );
       }
-      return changed;
+      return changed || checkCommitted;
     });
   }
-  #writeAttribution(operation: () => boolean): void {
-    if (this.sql.transaction(operation)) this.onAttributionChanged?.();
+  #writeAttribution(operation: () => boolean | (() => boolean)): void {
+    const changed = this.sql.transaction(operation);
+    if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(
     table: string,

@@ -595,6 +595,7 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       deleteBindings?.run(id);
     }
     database.exec("COMMIT");
+    if (deleted) codexAttributionChanged(dataDir);
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -605,7 +606,6 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
   } finally {
     database.close();
   }
-  if (deleted) codexAttributionChanged(dataDir);
 }
 
 export function dispatchManagedCommandInTransaction(
@@ -709,19 +709,18 @@ export function saveManagedSettingsReceipt(
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
-  let previous: string | undefined;
   try {
     beginManagedLedgerWrite(database);
     resolvePreparedSettings(database, record.id, { requestId, result });
-    previous = upsertManagedRecord(database, record.id, record);
+    const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
+    if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
     throw error;
   } finally {
     database.close();
   }
-  if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
 }
 
 /** Add matching native completion evidence without replacing an accepted acknowledgement. */

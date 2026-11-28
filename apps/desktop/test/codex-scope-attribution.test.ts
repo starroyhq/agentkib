@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   claimManagedCommand,
@@ -136,6 +137,36 @@ it("publishes staged settings only when the receipt transaction creates or rebin
   expect(committed).toHaveBeenCalledTimes(2);
   expect(readManagedRecord(dataDir, record.id)?.cwd).toBe(cwd);
 });
+
+it.each(["delete", "settings"])(
+  "publishes committed %s even when closing the SQLite handle throws",
+  (operation) => {
+    const { dataDir, record, observe } = fixture();
+    saveManagedRecord(dataDir, record);
+    if (operation === "settings")
+      claimManagedCommand(dataDir, "settings", record.id, "settings", null, { operation });
+    const changed = observe();
+    const close = DatabaseSync.prototype.close;
+    const failure = vi
+      .spyOn(DatabaseSync.prototype, "close")
+      .mockImplementation(function (this: DatabaseSync) {
+        close.call(this);
+        throw new Error("injected SQLite close failure");
+      });
+    try {
+      expect(() => {
+        if (operation === "delete") deleteManagedSessions(dataDir, [record.id]);
+        else saveManagedSettingsReceipt(dataDir, { ...record, released: true }, "settings", {});
+      }).toThrow("injected SQLite close failure");
+    } finally {
+      failure.mockRestore();
+    }
+    expect(changed).toHaveBeenCalledOnce();
+    expect(readManagedRecord(dataDir, record.id)?.released).toBe(
+      operation === "delete" ? undefined : true,
+    );
+  },
+);
 
 it("publishes native IDs assigned by runner persistence and skips later unchanged IDs", () => {
   const { dataDir, record: source, observe } = fixture();

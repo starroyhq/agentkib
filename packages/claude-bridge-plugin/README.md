@@ -1,7 +1,7 @@
 # AgentKib Claude Code session bridge
 
 First-party local Mods plugin for Claude Code **2.1.301 or later**, using AgentKib
-bridge plugin **0.5.16**. It connects AgentKib's existing chat interface to the
+bridge plugin **0.5.17**. It connects AgentKib's existing chat interface to the
 terminal's original execution process. It never starts a replacement Claude
 process, resumes another UUID, calls a model itself, or changes the user's
 permission rules.
@@ -84,11 +84,14 @@ may be incomplete; the session page does not repeat it. Messages sent from Agent
 go through the same plugin checks on every version. `/agentkib-status` is a local
 command and does not call a model.
 
-When AgentKib still owns the session after a takeover, the terminal displays
-that status and `/agentkib-status` can check it again. Continue in AgentKib, or
-use **Return to terminal** there when available. The terminal can reconnect
-with its saved binding after release. While the session is managed, the bridge
-offers no worker tools and stale tool calls report the same status.
+When you resume a session in a new terminal, AgentKib returns it to that
+terminal once it can verify the writer and safely release its own lease.
+The bridge reconnects with its saved binding. With `terminal-lease-refusals`,
+the line above the terminal prompt, `/agentkib-status`, and refused Worker
+calls give the specific reason while the handback is pending. The session
+that AgentKib took over must be resumed from a new terminal instance.
+Older plugins can still connect and receive the existing managed-session
+refusal when a handback is blocked.
 
 ## Current capabilities
 

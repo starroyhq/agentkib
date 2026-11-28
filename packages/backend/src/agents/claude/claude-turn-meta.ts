@@ -1,5 +1,6 @@
 import type { ConversationTurnMeta } from "@agentkib/runtime-protocol";
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
+import type { ConversationEventPage } from "../../session-events";
 import { cleanTurnSummary } from "../../session-turn-summary";
 import { isClaudeToolItemId } from "./claude-frame-policy";
 
@@ -36,6 +37,10 @@ export function cleanTurnMeta(value: unknown): ConversationTurnMeta | null {
     if (summary) meta.summary = summary;
   }
   return meta.outcome !== undefined || meta.duration_ms !== undefined ? meta : null;
+}
+
+function turnMetaObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export class ClaudeTurnMetaStore {
@@ -129,4 +134,61 @@ export class ClaudeTurnMetaStore {
       database.close();
     }
   }
+
+  /** Keeps a turn end the transcript will not have, so history shows it after the live rows go. */
+  recordTerminalItem(nativeId: string, item: Record<string, unknown>): boolean {
+    if (typeof item.id !== "string" || !turnMetaObject(item.turn_meta)) return false;
+    if (
+      item.kind !== "agent-message" &&
+      !(
+        item.kind === "tool-summary" &&
+        (item.tool_status === "completed" || item.tool_status === "failed") &&
+        isClaudeToolItemId(item.id) &&
+        item.turn_meta.summary
+      )
+    )
+      return false;
+    try {
+      return this.record(nativeId, item.id, item.turn_meta);
+    } catch (error) {
+      // Display metadata only: the live row still shows it, and the turn is unaffected.
+      console.warn(
+        `Claude turn duration not stored: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /** History pages with the stored turn ends added; a duration the transcript has is kept. */
+  withTurnEnds(nativeId: string, page: ConversationEventPage): ConversationEventPage {
+    const anchors = new Set(
+      page.events.filter(
+        (event) =>
+          !event.turn_meta &&
+          (event.kind === "agent-message" ||
+            (event.kind === "tool-summary" &&
+              isClaudeToolItemId(event.id) &&
+              (event.tool_status === "completed" || event.tool_status === "failed"))),
+      ),
+    );
+    if (!anchors.size) return page;
+    let stored: Map<string, ConversationTurnMeta>;
+    try {
+      stored = this.read(
+        nativeId,
+        [...anchors].map((event) => event.id),
+      );
+    } catch {
+      return page;
+    }
+    if (!stored.size) return page;
+    return {
+      ...page,
+      events: page.events.map((event) => {
+        const meta = anchors.has(event) ? stored.get(event.id) : undefined;
+        return meta ? { ...event, turn_meta: meta } : event;
+      }),
+    };
+  }
+
 }

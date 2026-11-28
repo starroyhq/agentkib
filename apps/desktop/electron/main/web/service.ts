@@ -6076,7 +6076,10 @@ export class WebAccessService {
       params.sessionId = this.field(body.sessionId);
     }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    if (agent === "claude-code" && operation === "release") {
+    if (
+      agent === "claude-code" &&
+      (operation === "release" || (operation === "reconcile" && body.endOwnedProcess === true))
+    ) {
       if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
       const live = (await this.runtime({
@@ -6086,6 +6089,7 @@ export class WebAccessService {
       })) as { runtimeBootId?: string };
       params.expectedRevision = body.expectedRevision;
       params.runtimeBootId = this.field(live.runtimeBootId);
+      if (operation === "reconcile") params.endOwnedProcess = true;
     }
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);

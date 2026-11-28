@@ -149,9 +149,11 @@ export class ClaudeSessionOwnerProbe {
   async foregroundProcess(
     nativeId: string,
     share?: ClaudeOwnerObservationShare,
+    managedPid: number | null = null,
+    workspace?: string,
   ): Promise<ClaudeForegroundProcess | undefined> {
     const report = await (share ? (share.current ??= this.observe()) : this.observe());
-    const owner = this.#evaluate(report, nativeId, null);
+    const owner = this.#evaluate(report, nativeId, managedPid);
     if (owner.kind !== "interactive") return;
     const processRow = report.processes?.get(owner.pid);
     if (!processRow) return;
@@ -163,10 +165,12 @@ export class ClaudeSessionOwnerProbe {
         value.pidDomain === process.platform &&
         value.sessionId === nativeId &&
         value.kind === "interactive" &&
+        (workspace === undefined || value.cwd === workspace) &&
         typeof value.procStart === "string" &&
         normalizedStart(value.procStart) === processRow.start,
     );
-    if (!foreground || this.#evaluate(report, nativeId, owner.pid).kind !== "idle") return;
+    if (!foreground || this.#evaluate(report, nativeId, managedPid, owner.pid).kind !== "idle")
+      return;
     return { pid: owner.pid, start: processRow.start };
   }
 
@@ -230,12 +234,14 @@ export class ClaudeSessionOwnerProbe {
     observation: ClaudeOwnerObservation,
     nativeId: string,
     ownedPid: number | null,
+    foregroundPid?: number,
   ): ClaudeSessionOwnership {
     const { agents, processes } = observation;
     // The worker leads its own process group (detached spawn). A launcher shim can run the real
     // CLI as its child, which then registers a PID other than the one AgentKib spawned.
     const owned = (pid: number) =>
-      ownedPid !== null && (pid === ownedPid || processes?.get(pid)?.group === ownedPid);
+      pid === foregroundPid ||
+      (ownedPid !== null && (pid === ownedPid || processes?.get(pid)?.group === ownedPid));
     let uncertain = false;
     const identities: ProcessIdentities = new Map();
     const resolvedExecutable = resolveCommand("claude", this.environment);

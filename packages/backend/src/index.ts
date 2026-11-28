@@ -1115,8 +1115,10 @@ export class TypeScriptBackend {
                 return orchestration.limitEnded(sessionId);
             },
           },
-          target: (id, nativeId, activeWorkspace) =>
-            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace),
+          target: (id, nativeId, activeWorkspace, acquiring) =>
+            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
+          acquireTerminal: (target, claim, accept) =>
+            claudeOwner.acquireNativeTerminal(target, claim, accept),
           discoveryFile: path.join(
             this.environment.AGENTKIB_HOME ??
               path.join(
@@ -1128,7 +1130,7 @@ export class TypeScriptBackend {
             "claude-bridge",
             "auto-v1.json",
           ),
-          autoTarget: async (nativeId, cwd) => {
+          autoTarget: async (nativeId, cwd, acquiring) => {
             // The terminal's directory selects the innermost registered workspace.
             const directory = canonicalize(cwd);
             const workspace = (store.listWorkspaces() as { id: string; path: string }[])
@@ -1141,7 +1143,7 @@ export class TypeScriptBackend {
             if (!store.sessions.get(id))
               await this.#sessionIndex?.refresh({ workspaceId: workspace.id, force: true });
             const target = await claudeOwner
-              .nativeBridgeTarget(id, nativeId, cwd)
+              .nativeBridgeTarget(id, nativeId, cwd, acquiring)
               .catch((error) => {
                 // A managed record can resolve without an index row. Diagnose absence only
                 // after resolution fails, and keep other identity failures generic.
@@ -1156,10 +1158,10 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: (target, forControl, bindingId) => {
+          validate: (target, forControl, bindingId, acquiring) => {
             if (readPreferences(dataDir).session_index_enabled === false)
               throw new Error("session-index-disabled");
-            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId);
+            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId, acquiring);
             if (forControl) return;
             const readers = this.#sessions!;
             const source = readers.claudeControlWorkspace(

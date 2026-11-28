@@ -13,11 +13,11 @@ import { useSessionPlatform } from "../../session-platform";
 
 const copy = {
   "zh-CN": {
-    release: "交回终端",
-    released: "已交回终端",
-    unknown: "交回结果未确认",
-    check: "核对交回结果",
-    failed: "暂时无法交回终端",
+    release: "交还终端",
+    released: "已交还终端",
+    unknown: "交还结果未确认",
+    check: "核对交还结果",
+    failed: "暂时无法交还终端",
   },
   "zh-Hant": {
     release: "交還終端",
@@ -72,10 +72,10 @@ export function ClaudeReturnToTerminal({
   access: Access;
   capabilities?: SessionCapabilities;
   live: Live;
-  client: WebClient;
+  client: Pick<WebClient, "managedAction" | "receipt">;
   locale: InteractionLocale;
   busy: boolean;
-  explainReason: (reason: string) => string;
+  explainReason: (reason: string) => string | undefined;
   refresh: () => Promise<void>;
 }) {
   const {
@@ -106,14 +106,11 @@ export function ClaudeReturnToTerminal({
       ? capabilities.features.release
       : undefined;
   const canRelease =
-    feature?.available === true &&
-    live.status === "idle" &&
-    Number.isSafeInteger(live.revision) &&
-    live.revision >= 0;
+    feature?.available === true && Number.isSafeInteger(live.revision) && live.revision >= 0;
   const words = copy[locale];
   if (!canManage || live.status === "released" || (!feature && !pending && !finished)) return null;
 
-  const fail = (reason?: string) => setFailure(reason ? explainReason(reason) : words.failed);
+  const fail = (reason?: string) => setFailure((reason && explainReason(reason)) || words.failed);
 
   async function run() {
     if (active.current || finished || busy || (!pending && !canRelease)) return;

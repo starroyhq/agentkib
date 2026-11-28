@@ -17,10 +17,8 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   claudeBridgeFeatures,
   CLAUDE_BRIDGE_PATHS,
-  CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
-  missingClaudeBridgeCapabilities,
   type ClaudeBridgeConnectionFailure,
   type ClaudeBridgeIdentity,
   type ClaudeBridgeCommand,
@@ -44,10 +42,19 @@ import {
   terminalToolItems,
 } from "./claude-bridge-tool-detail";
 import { acquirePortableFileLease } from "../../managed-session-lock";
-import { privateJson, privatePath } from "./claude-bridge-files";
+import { privateJson, privatePath, readPrivateBridgeJson } from "./claude-bridge-files";
 import {
+  acceptClaudeTerminal,
   claudeBridgeManagedRefusal,
+  BridgeHandshakeError,
   publicClaudeBridgeRequestError,
+  reconnectFailureSchema,
+  reportedCliVersion,
+  reportedMissingCapabilities,
+  requireBridgeSupport,
+  supportsTerminalLeaseRefusals,
+  type AcquireClaudeTerminal,
+  type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
 import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
 import { claudeTerminalModelSettings } from "./claude-terminal-model-settings";
@@ -79,17 +86,15 @@ import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
-  fitsTerminalReport,
-  MAX_MERGED_REPORT_IDS,
-  MAX_QUEUED_REPORTS,
-  MAX_REPORT_FILE_BYTES,
-  MAX_REPORT_RECEIPTS,
+  appendReturnedTerminalReports,
+  ClaudeBridgeReportStore,
   NATIVE_REPORT_RETRY_MS,
   recordTerminalReportMessages,
-  reportQueueSchema,
-  reportReceiptsSchema,
   type QueuedReport,
+  type ReturnedTerminalReport,
 } from "./claude-bridge-reports";
+
+export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 
 const MAX_BODY = 1024 * 1024;
 const HEARTBEAT_MS = 35_000;
@@ -147,37 +152,6 @@ type ConnectionAttempt = (
   cliVersion?: string;
   missingCapabilities?: string[];
 };
-const reportedCliVersion = z
-  .string()
-  .max(64)
-  .refine((version) => claudeBridgeCompatibility(version) !== "invalid")
-  .optional();
-const reportedMissingCapabilities = z
-  .array(z.enum(CLAUDE_BRIDGE_REQUIRED_CAPABILITIES as [string, ...string[]]))
-  .max(CLAUDE_BRIDGE_REQUIRED_CAPABILITIES.length)
-  .optional();
-// Plugins of other releases report here too, an old one included, so the dialog can say why.
-const reconnectFailureSchema = z
-  .object({
-    protocol: z.literal(1),
-    pluginVersion: z
-      .string()
-      .max(64)
-      .refine((version) => claudeBridgePluginCompatibility(version) !== "invalid"),
-    bindingId: uuid,
-    nativeId: uuid,
-    cwd: z.string().min(1).max(4096),
-    instanceId: uuid,
-    connectionError: z.enum([
-      "bridge-cli-too-old",
-      "bridge-cli-unsupported",
-      "bridge-capabilities-missing",
-      "bridge-plugin-update-required",
-    ]),
-    cliVersion: reportedCliVersion,
-    missingCapabilities: reportedMissingCapabilities,
-  })
-  .strip();
 const AUTO_STATE_LIMIT = 512;
 // Kept beside, not inside, bindings-v1.json so an older Runtime can still read its registry.
 const autoStateSchema = z
@@ -229,6 +203,7 @@ type Connection = {
 export type ClaudeTerminalHandoverSource = {
   bindingId: string;
   lastLeaseId?: string;
+  lastInstanceId?: string;
   target: ClaudeBridgeTarget;
   reports: readonly QueuedReport[];
   reason: string | null;
@@ -280,9 +255,17 @@ interface BridgeOptions {
     sessionId: string,
     nativeId?: string,
     activeWorkspace?: string,
+    acquiring?: boolean,
   ): Promise<ClaudeBridgeTarget>;
   /** The binding ID only accompanies an existing row's authenticated execution or recovery. */
-  validate(target: ClaudeBridgeTarget, forControl: boolean, bindingId?: string): string | void;
+  validate(
+    target: ClaudeBridgeTarget,
+    forControl: boolean,
+    bindingId?: string,
+    acquiring?: boolean,
+  ): string | void;
+  /** Runs only for an authenticated lease request whose native identity has been verified. */
+  acquireTerminal?: AcquireClaudeTerminal;
   /** Pure verified history reads; never opens a CLI/SDK worker or changes terminal settings. */
   observation?(target: ClaudeBridgeTarget): ClaudeTranscriptObservation;
   /** Read only the native session's persisted last-wins permission-mode marker. */
@@ -291,7 +274,7 @@ interface BridgeOptions {
    * Resolves a terminal's own native identity to its registered workspace session.
    * Absent means automatic pairing is unavailable; one-time codes keep working.
    */
-  autoTarget?(nativeId: string, cwd: string): Promise<ClaudeBridgeTarget>;
+  autoTarget?(nativeId: string, cwd: string, acquiring?: boolean): Promise<ClaudeBridgeTarget>;
   /** Fixed per-user path where terminals find the broker and the current auto-pair key. */
   discoveryFile?: string;
   publish(
@@ -313,19 +296,6 @@ interface BridgeOptions {
   lead?: BridgeLead;
 }
 
-function readLegacyJson(file: string, maxBytes = MAX_BODY): unknown {
-  privatePath(file);
-  const stat = lstatSync(file);
-  if (
-    !stat.isFile() ||
-    stat.size > maxBytes ||
-    (stat.mode & 0o077) !== 0 ||
-    (process.getuid && stat.uid !== process.getuid())
-  )
-    throw new Error("unsafe-Claude-bridge-path");
-  return JSON.parse(readFileSync(file, "utf8"));
-}
-
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object")
@@ -338,27 +308,6 @@ function stable(value: unknown): string {
 }
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
-class CompatibilityError extends Error {
-  constructor(
-    reason: string,
-    readonly cliVersion?: string,
-    readonly missingCapabilities?: string[],
-  ) {
-    super(reason);
-  }
-}
-function requireCompatibility(value: unknown): void {
-  const row = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const state = claudeBridgeCompatibility(row.cliVersion);
-  const version = state === "invalid" ? undefined : (row.cliVersion as string);
-  // A plugin of another release connects too, a newer one included.
-  if (row.protocol !== 1 || claudeBridgePluginCompatibility(row.pluginVersion) !== "supported")
-    throw new CompatibilityError("bridge-plugin-update-required", version);
-  if (state === "too-old") throw new CompatibilityError("bridge-cli-too-old", version);
-  if (state === "invalid") throw new CompatibilityError("bridge-cli-unsupported");
-  const missing = missingClaudeBridgeCapabilities(row.nativeCapabilities);
-  if (missing.length) throw new CompatibilityError("bridge-capabilities-missing", version, missing);
-}
 function compatibilityStatus(connection?: Connection) {
   if (!connection) return undefined;
   const cliVersion = connection.identity.cliVersion;
@@ -374,7 +323,7 @@ export class ClaudeBridge {
   #terminalExitModels = new Map<string, string>();
   #compactStartedAt = new WeakMap<Binding, number>();
   #connections = new Map<string, Connection>();
-  #lastConnectionLease = new WeakMap<Binding, string>();
+  #lastConnectionLease = new WeakMap<Binding, { leaseId: string; instanceId: string }>();
   #challenges = new Map<string, Challenge>();
   #connectionAttempts = new Map<string, ConnectionAttempt>();
   #server?: Server;
@@ -397,12 +346,12 @@ export class ClaudeBridge {
   #legacyUnresolved = new Set<string>();
   #releaseLegacyLock?: () => void;
   /** Reports for terminal Project Agents, by session, until their plugin takes them. */
-  #reports = new Map<string, QueuedReport[]>();
-  #reportReceipts = new Map<string, Map<string, boolean>>();
+  #reportStore: ClaudeBridgeReportStore;
   #workerObserver?: WorkerObserver;
 
   constructor(readonly options: BridgeOptions) {
     this.root = path.join(options.dataDir, "claude-bridge");
+    this.#reportStore = new ClaudeBridgeReportStore(this.root);
     const registry = path.join(this.root, "bindings-v1.json");
     try {
       privatePath(registry);
@@ -448,7 +397,9 @@ export class ClaudeBridge {
     }
     try {
       const file = path.join(this.root, "context-usage-v1.json");
-      const { observations } = contextWindowRegistrySchema.parse(readLegacyJson(file));
+      const { observations } = contextWindowRegistrySchema.parse(
+        readPrivateBridgeJson(file, MAX_BODY),
+      );
       const bindings = new Set(
         [...this.#bindings.values()].filter((row) => !row.revoked).map((row) => row.bindingId),
       );
@@ -459,7 +410,7 @@ export class ClaudeBridge {
     }
     try {
       const file = path.join(this.root, "terminal-exit-models-v1.json");
-      const { models } = terminalExitModelsSchema.parse(readLegacyJson(file));
+      const { models } = terminalExitModelsSchema.parse(readPrivateBridgeJson(file, MAX_BODY));
       const current = new Set([...this.#bindings.values()].map(({ bindingId }) => bindingId));
       for (const [bindingId, model] of models)
         if (current.has(bindingId)) this.#terminalExitModels.set(bindingId, model);
@@ -497,7 +448,7 @@ export class ClaudeBridge {
    * A terminal whose plugin or CLI is rejected stops pairing by itself, so the
    * connection dialog is the only place that can ask for an update.
    */
-  async #recordAutoFailure(value: unknown, error: CompatibilityError): Promise<void> {
+  async #recordAutoFailure(value: unknown, error: BridgeHandshakeError): Promise<void> {
     const identity = z
       .object({ nativeId: z.string().uuid(), cwd: z.string().min(1).max(4096) })
       .safeParse(value);
@@ -626,10 +577,10 @@ export class ClaudeBridge {
       connection && !connection.gap && this.#online(id)
         ? connection.snapshot?.model
         : this.#terminalExitModels.get(row.bindingId);
-    const lastLeaseId = this.#lastConnectionLease.get(row);
+    const last = this.#lastConnectionLease.get(row);
     return {
       bindingId: row.bindingId,
-      ...(lastLeaseId ? { lastLeaseId } : {}),
+      ...(last ? { lastLeaseId: last.leaseId, lastInstanceId: last.instanceId } : {}),
       target: row.target,
       reports,
       reason,
@@ -711,7 +662,7 @@ export class ClaudeBridge {
     const row = this.#bindings.get(sessionId);
     if (
       row?.bindingId !== source.bindingId ||
-      this.#lastConnectionLease.get(row) !== source.leaseId
+      this.#lastConnectionLease.get(row)?.leaseId !== source.leaseId
     )
       throw new Error("native-identity-changed");
     this.#disconnect(sessionId);
@@ -740,45 +691,9 @@ export class ClaudeBridge {
     });
   }
 
-  #reportFile(bindingId: string): string {
-    return path.join(this.root, "lead-reports", `${bindingId}.json`);
-  }
-
-  #reportReceiptFile(bindingId: string): string {
-    return path.join(this.root, "lead-report-receipts", `${bindingId}.json`);
-  }
-
-  #reportReceiptIndex(row: Binding): Map<string, boolean> {
-    const sessionId = row.target.sessionId;
-    const cached = this.#reportReceipts.get(sessionId);
-    if (cached) return cached;
-    const file = this.#reportReceiptFile(row.bindingId);
-    const rows = existsSync(file)
-      ? reportReceiptsSchema.parse(readLegacyJson(file, MAX_REPORT_RECEIPTS * 64 + 2))
-      : [];
-    const receipts = new Map(rows.map(({ id, merged }) => [id, merged]));
-    this.#reportReceipts.set(sessionId, receipts);
-    return receipts;
-  }
-
   #reportQueue(sessionId: string): QueuedReport[] {
     const row = this.#bindings.get(sessionId);
-    if (!row || row.revoked) return [];
-    let queued = this.#reports.get(sessionId);
-    if (!queued) {
-      const file = this.#reportFile(row.bindingId);
-      queued = existsSync(file)
-        ? reportQueueSchema.parse(readLegacyJson(file, MAX_REPORT_FILE_BYTES))
-        : [];
-      this.#reports.set(sessionId, queued);
-    }
-    const receipts = this.#reportReceiptIndex(row);
-    return queued.filter(({ id }) => !receipts.has(id));
-  }
-
-  #saveReports(row: Binding, reports: QueuedReport[]): void {
-    privateJson(this.#reportFile(row.bindingId), reports);
-    this.#reports.set(row.target.sessionId, reports);
+    return row && !row.revoked ? this.#reportStore.queue(row.bindingId) : [];
   }
 
   #retireReports(
@@ -790,27 +705,16 @@ export class ClaudeBridge {
     const queued = this.#reportQueue(sessionId);
     const acknowledged = queued.filter(retire);
     if (!acknowledged.length) return;
-    const receipts = new Map(this.#reportReceiptIndex(row));
     const historyChanged = recordTerminalReportMessages(
       this.options.dataDir,
       sessionId,
       acknowledged,
       nativeMessages,
     );
-    for (const report of acknowledged) {
-      for (const id of report.mergedIds ?? []) receipts.set(id, true);
-      receipts.set(report.id, false);
-    }
-    const entries = [...receipts]
-      .slice(-MAX_REPORT_RECEIPTS)
-      .map(([id, merged]) => ({ id, merged }));
-    // Commit receipts before removing payloads. A crash between the two writes
-    // leaves the existing outbox readable, with the receipt taking precedence.
-    privateJson(this.#reportReceiptFile(row.bindingId), entries);
-    this.#reportReceipts.set(sessionId, new Map(entries.map(({ id, merged }) => [id, merged])));
+    this.#reportStore.acknowledge(row.bindingId, acknowledged);
     const removed = new Set(acknowledged.map(({ id }) => id));
-    this.#saveReports(
-      row,
+    this.#reportStore.saveQueue(
+      row.bindingId,
       queued.filter(({ id }) => !removed.has(id)),
     );
     if (historyChanged)
@@ -820,15 +724,6 @@ export class ClaudeBridge {
         { domains: ["history"] },
         this.live(sessionId, true),
       );
-  }
-
-  #forgetReports(row: Binding): void {
-    this.#reports.delete(row.target.sessionId);
-    this.#reportReceipts.delete(row.target.sessionId);
-    for (const file of [this.#reportFile(row.bindingId), this.#reportReceiptFile(row.bindingId)]) {
-      privatePath(file);
-      rmSync(file, { force: true });
-    }
   }
 
   #saveContextWindows(): void {
@@ -866,7 +761,9 @@ export class ClaudeBridge {
       )
         return;
       const registry = path.join(root, "bindings-v1.json");
-      let bindings = bindingRegistrySchema.parse(readLegacyJson(registry)).bindings;
+      let bindings = bindingRegistrySchema.parse(
+        readPrivateBridgeJson(registry, MAX_BODY),
+      ).bindings;
       try {
         this.#releaseLegacyLock = acquirePortableFileLease(path.join(root, "broker.lock"));
       } catch {
@@ -877,7 +774,7 @@ export class ClaudeBridge {
         return;
       }
       // Read again under the old broker lease to catch writes that won the startup race.
-      bindings = bindingRegistrySchema.parse(readLegacyJson(registry)).bindings;
+      bindings = bindingRegistrySchema.parse(readPrivateBridgeJson(registry, MAX_BODY)).bindings;
       for (const row of bindings) {
         const sessionId = sessionIdForNative(row.target.nativeId);
         try {
@@ -896,7 +793,7 @@ export class ClaudeBridge {
       }
       const autoFile = path.join(root, "auto-v1.json");
       if (existsSync(autoFile)) {
-        const { declined } = autoStateSchema.parse(readLegacyJson(autoFile));
+        const { declined } = autoStateSchema.parse(readPrivateBridgeJson(autoFile, MAX_BODY));
         this.#legacyBindings = this.#legacyBindings.filter(
           (row) => !declined.includes(row.target.nativeId),
         );
@@ -931,7 +828,7 @@ export class ClaudeBridge {
             bindingId: uuid,
             token: z.string(),
           })
-          .parse(readLegacyJson(legacyFile));
+          .parse(readPrivateBridgeJson(legacyFile, MAX_BODY));
         if (credential.nativeId !== nativeId || credential.cwd !== workspace) continue;
         const matchesCredential = (row: Binding) =>
           credential.bindingId === row.bindingId &&
@@ -1052,7 +949,7 @@ export class ClaudeBridge {
       if (row) {
         row.revoked = true;
         this.#save();
-        this.#forgetReports(row);
+        this.#reportStore.forget(row.bindingId);
         if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
         rmSync(this.#credentialPath(row.bindingId), { force: true });
         // Respect the disconnect: automatic pairing must not reconnect this session.
@@ -2090,7 +1987,12 @@ export class ClaudeBridge {
     return path.join(this.root, `${bindingId}.credential.json`);
   }
   /** Creates the binding for a verified pairing, by one-time code or automatically. */
-  #bind(target: ClaudeBridgeTarget, hello: ClaudeBridgeIdentity, auto: boolean) {
+  #bind(
+    target: ClaudeBridgeTarget,
+    hello: ClaudeBridgeIdentity,
+    auto: boolean,
+    incoming?: readonly ReturnedTerminalReport[],
+  ) {
     this.#assertLegacySettled(target.sessionId);
     const old = this.#bindings.get(target.sessionId);
     if (
@@ -2108,11 +2010,10 @@ export class ClaudeBridge {
       ) {
         this.#bindings.delete(id);
         rmSync(this.#credentialPath(binding.bindingId), { force: true });
-        this.#forgetReports(binding);
+        this.#reportStore.forget(binding.bindingId);
       }
     }
     if (auto && !old && this.#bindings.size >= 64) this.#evictAutoBinding();
-    this.#disconnect(target.sessionId);
     const row: Binding = {
       version: 1,
       bindingId: randomUUID(),
@@ -2123,12 +2024,21 @@ export class ClaudeBridge {
       inflight: null,
     };
     if (this.#bindings.size >= 64 && !old) throw new Error("claude-bridge-binding-limit");
+    if (incoming) {
+      const queued = this.#reportQueue(target.sessionId);
+      if (queued.some(({ offered }) => offered)) throw new Error("held:input-pending");
+      const receipts = old ? this.#reportStore.receipts(old.bindingId) : new Map<string, boolean>();
+      const reports = appendReturnedTerminalReports(queued, receipts, incoming);
+      if (reports.length) this.#reportStore.saveQueue(row.bindingId, reports);
+      if (receipts.size) this.#reportStore.saveReceipts(row.bindingId, receipts);
+    }
+    this.#disconnect(target.sessionId);
     this.#bindings.set(target.sessionId, row);
     this.#save();
     this.#writeCredential(row);
     if (old) {
       if (this.#contextWindows.delete(old.bindingId)) this.#saveContextWindows();
-      this.#forgetReports(old);
+      this.#reportStore.forget(old.bindingId);
       rmSync(this.#credentialPath(old.bindingId), { force: true });
       this.#autoBindings.delete(old.bindingId);
     }
@@ -2146,6 +2056,43 @@ export class ClaudeBridge {
       credentialPath: this.#credentialPath(row.bindingId),
       features: claudeBridgeFeatures(!!this.options.lead),
     };
+  }
+
+  #authorizeLease<T>(
+    target: ClaudeBridgeTarget,
+    hello: ClaudeBridgeIdentity,
+    source: ClaudeTerminalResumeClaim["source"],
+    assertGrant: () => void,
+    install: (reports?: readonly ReturnedTerminalReport[]) => T,
+  ): Promise<T> {
+    const id = target.sessionId;
+    const binding = this.#bindings.get(id);
+    const connection = this.#connections.get(id);
+    const assertAuthorized = () => {
+      if (
+        this.#closed ||
+        this.#bindings.get(id) !== binding ||
+        this.#connections.get(id) !== connection
+      )
+        throw new Error("stale-bridge-lease");
+      assertGrant();
+    };
+    assertAuthorized();
+    const bindingId = source === "reconnect" ? binding?.bindingId : undefined;
+    const acquire = this.options.acquireTerminal;
+    if (acquire) this.options.validate(target, false, bindingId, true);
+    else this.options.validate(target, false, bindingId);
+    return acceptClaudeTerminal(
+      acquire,
+      target,
+      {
+        source,
+        instanceId: hello.instanceId,
+        bindingId,
+        assertAuthorized,
+      },
+      install,
+    );
   }
 
   /** Whether this session's terminal can take a Project Agent's tools now. */
@@ -2211,45 +2158,7 @@ export class ClaudeBridge {
   queueReport(sessionId: string, text: string, reportId?: string): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
-    if (reportId !== undefined && !uuid.safeParse(reportId).success)
-      throw new Error("invalid-report-id");
-    let merged = false;
-    try {
-      if (reportId) {
-        const prior = this.#reportReceiptIndex(row).get(reportId);
-        if (prior !== undefined) return prior;
-      }
-      const queued = this.#reportQueue(sessionId);
-      if (reportId) {
-        const prior = queued.find(
-          ({ id, mergedIds }) => id === reportId || mergedIds?.includes(reportId),
-        );
-        if (prior) return prior.id !== reportId;
-      }
-      const last = queued.at(-1);
-      const combined = last ? `${last.text}\n\n${text}` : "";
-      merged =
-        !!last &&
-        !last.offered &&
-        (!reportId || (last.mergedIds?.length ?? 0) < MAX_MERGED_REPORT_IDS) &&
-        fitsTerminalReport(combined);
-      if (merged && last) {
-        queued[queued.length - 1] = {
-          ...last,
-          text: combined,
-          ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId] } : {}),
-        };
-      } else {
-        if (queued.length >= MAX_QUEUED_REPORTS)
-          throw new LeadReportNotDispatched("report-queue-full");
-        queued.push({ id: reportId ?? randomUUID(), text });
-      }
-      this.#saveReports(row, queued);
-    } catch (error) {
-      if (error instanceof LeadReportNotDispatched) throw error;
-      throw new LeadReportNotDispatched("report-storage-unavailable", { cause: error });
-    }
+    const merged = this.#reportStore.push(row.bindingId, text, reportId);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2267,7 +2176,7 @@ export class ClaudeBridge {
         continue;
       // Resuming that terminal later pairs it again automatically.
       this.#bindings.delete(id);
-      this.#forgetReports(row);
+      this.#reportStore.forget(row.bindingId);
       this.#autoBindings.delete(row.bindingId);
       if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
       rmSync(this.#credentialPath(row.bindingId), { force: true });
@@ -2410,7 +2319,7 @@ export class ClaudeBridge {
             })
             .strip()
             .parse(value);
-          throw new CompatibilityError(
+          throw new BridgeHandshakeError(
             report.connectionError === "bridge-version-mismatch"
               ? "bridge-plugin-update-required"
               : report.connectionError,
@@ -2418,33 +2327,59 @@ export class ClaudeBridge {
             report.missingCapabilities,
           );
         }
-        requireCompatibility(value);
+        requireBridgeSupport(value);
         // A newer plugin may add fields this Runtime does not know; they are dropped.
         const hello = bridgeIdentitySchema
           .extend({ ticket: z.string().regex(/^[a-f0-9]{64}$/) })
           .strip()
           .parse(value);
+        const detail = supportsTerminalLeaseRefusals(hello);
+        if (
+          hello.nativeId !== challenge.target.nativeId ||
+          hello.cwd !== challenge.target.workspace
+        )
+          throw new Error("bridge-identity-mismatch");
         let target: ClaudeBridgeTarget;
         try {
-          target = await this.options.target(challenge.target.sessionId, hello.nativeId, hello.cwd);
+          target = await this.options.target(
+            challenge.target.sessionId,
+            hello.nativeId,
+            hello.cwd,
+            !!this.options.acquireTerminal,
+          );
         } catch (error) {
           reply(409, {
             error: "bridge-identity-mismatch",
-            reason: claudeBridgeManagedRefusal(error),
+            reason: claudeBridgeManagedRefusal(error, detail),
           });
           return;
         }
-        if (this.#challenges.get(hello.ticket) !== challenge || challenge.expires < Date.now())
-          throw new Error("invalid-bridge-challenge");
-        this.options.validate(target, false);
-        if (
-          stable(target) !== stable(challenge.target) ||
-          hello.nativeId !== target.nativeId ||
-          hello.cwd !== target.workspace
-        )
+        if (stable(target) !== stable(challenge.target))
           throw new Error("bridge-identity-mismatch");
-        this.#challenges.delete(hello.ticket);
-        reply(200, this.#bind(target, hello, false));
+        try {
+          const connection = await this.#authorizeLease(
+            target,
+            hello,
+            "pair",
+            () => {
+              if (
+                this.#challenges.get(hello.ticket) !== challenge ||
+                challenge.expires < Date.now()
+              )
+                throw new Error("invalid-bridge-challenge");
+            },
+            (reports) => {
+              const installed = this.#bind(target, hello, false, reports);
+              this.#challenges.delete(hello.ticket);
+              return installed;
+            },
+          );
+          reply(200, connection);
+        } catch (error) {
+          const reason = claudeBridgeManagedRefusal(error, detail);
+          if (!reason) throw error;
+          reply(409, { error: "bridge-identity-mismatch", reason });
+        }
         return;
       }
       if (request.url === CLAUDE_BRIDGE_PATHS.autoPair) {
@@ -2461,12 +2396,13 @@ export class ClaudeBridge {
           return;
         }
         try {
-          requireCompatibility(value);
+          requireBridgeSupport(value);
         } catch (error) {
-          if (error instanceof CompatibilityError) await this.#recordAutoFailure(value, error);
+          if (error instanceof BridgeHandshakeError) await this.#recordAutoFailure(value, error);
           throw error;
         }
         const hello = bridgeIdentitySchema.extend({ autoKey: z.string() }).strip().parse(value);
+        const detail = supportsTerminalLeaseRefusals(hello);
         if (this.#declined.has(hello.nativeId)) {
           reply(409, { error: "bridge-auto-declined", reason: "session-disconnected" });
           return;
@@ -2474,7 +2410,11 @@ export class ClaudeBridge {
         let target: ClaudeBridgeTarget;
         try {
           // A brand-new session may not be indexed yet; the terminal retries later.
-          target = await this.options.autoTarget!(hello.nativeId, hello.cwd);
+          target = await this.options.autoTarget!(
+            hello.nativeId,
+            hello.cwd,
+            !!this.options.acquireTerminal,
+          );
         } catch (error) {
           const reason = error instanceof Error ? error.message : undefined;
           reply(409, {
@@ -2482,7 +2422,7 @@ export class ClaudeBridge {
             reason:
               reason === "workspace-not-registered" || reason === "session-not-indexed"
                 ? reason
-                : claudeBridgeManagedRefusal(error),
+                : claudeBridgeManagedRefusal(error, detail),
           });
           return;
         }
@@ -2490,7 +2430,6 @@ export class ClaudeBridge {
           reply(409, { error: "bridge-auto-disabled", reason: "auto-connect-disabled" });
           return;
         }
-        this.options.validate(target, false);
         if (hello.nativeId !== target.nativeId || hello.cwd !== target.workspace)
           throw new Error("bridge-identity-mismatch");
         const existing = this.#bindings.get(target.sessionId);
@@ -2498,7 +2437,28 @@ export class ClaudeBridge {
           reply(409, { error: "bridge-auto-declined", reason: "session-disconnected" });
           return;
         }
-        reply(200, this.#bind(target, hello, true));
+        try {
+          const connection = await this.#authorizeLease(
+            target,
+            hello,
+            "auto-pair",
+            () => {
+              if (!this.autoAvailable || this.#disabledWorkspaces.has(target.workspaceId))
+                throw new Error("bridge-auto-disabled");
+              if (
+                this.#declined.has(hello.nativeId) ||
+                this.#bindings.get(target.sessionId)?.revoked
+              )
+                throw new Error("bridge-auto-declined");
+            },
+            (reports) => this.#bind(target, hello, true, reports),
+          );
+          reply(200, connection);
+        } catch (error) {
+          const reason = claudeBridgeManagedRefusal(error, detail);
+          if (!reason) throw error;
+          reply(409, { error: "bridge-auto-unavailable", reason });
+        }
         return;
       }
       const token = /^Bearer ([a-f0-9]{64})$/.exec(
@@ -2517,24 +2477,6 @@ export class ClaudeBridge {
         reply(410, { error: "bridge-binding-revoked" });
         return;
       }
-      try {
-        this.options.validate(row.target, false, row.bindingId);
-      } catch (error) {
-        this.#disconnect(row.target.sessionId);
-        // The source may disappear briefly while indexing or while the shared service exits.
-        // Existing plugins already retry this response without changing the saved binding.
-        const matchedReconnect =
-          request.url === CLAUDE_BRIDGE_PATHS.reconnect &&
-          "nativeId" in value &&
-          value.nativeId === row.target.nativeId &&
-          "cwd" in value &&
-          value.cwd === row.target.workspace;
-        reply(409, {
-          error: "bridge-lease-expired",
-          reason: matchedReconnect ? claudeBridgeManagedRefusal(error) : undefined,
-        });
-        return;
-      }
       if (request.url === CLAUDE_BRIDGE_PATHS.reconnect) {
         if ("connectionError" in value) {
           if (
@@ -2545,6 +2487,15 @@ export class ClaudeBridge {
           )
             throw new Error("bridge-identity-mismatch");
           const report = reconnectFailureSchema.parse(value);
+          try {
+            this.options.validate(row.target, false, row.bindingId);
+          } catch (error) {
+            reply(409, {
+              error: "bridge-lease-expired",
+              reason: claudeBridgeManagedRefusal(error),
+            });
+            return;
+          }
           // An authenticated old terminal may explain an offline binding, but
           // cannot replace a newer lease or the user's current pairing attempt.
           const activeChallenge = [...this.#challenges.values()].some(
@@ -2569,24 +2520,60 @@ export class ClaudeBridge {
           reply(200, { reported });
           return;
         }
-        requireCompatibility(value);
+        requireBridgeSupport(value);
         const hello = bridgeIdentitySchema.extend({ bindingId: uuid }).strip().parse(value);
-        if (hello.nativeId !== row.target.nativeId || hello.cwd !== row.target.workspace)
+        if (hello.nativeId !== row.target.nativeId || hello.cwd !== row.target.workspace) {
+          try {
+            this.options.validate(row.target, false, row.bindingId);
+          } catch {
+            reply(409, { error: "bridge-lease-expired" });
+            return;
+          }
           throw new Error("bridge-identity-mismatch");
-        this.#disconnect(row.target.sessionId);
-        row.cliVersion = hello.cliVersion;
-        this.#save();
-        this.#writeCredential(row);
-        this.#connectionAttempts.delete(row.target.sessionId);
-        const connection = this.#newConnection(row, hello);
-        reply(200, {
-          protocol: 1,
-          bindingId: row.bindingId,
-          token: row.token,
-          leaseId: connection.leaseId,
-          credentialPath: this.#credentialPath(row.bindingId),
-          features: claudeBridgeFeatures(!!this.options.lead),
-        });
+        }
+
+        try {
+          const connected = await this.#authorizeLease(
+            row.target,
+            hello,
+            "reconnect",
+            () => {
+              if (row.revoked || this.#bindings.get(row.target.sessionId) !== row)
+                throw new Error("stale-bridge-lease");
+            },
+            (reports) => {
+              if (reports?.length) {
+                const existing = this.#reportQueue(row.target.sessionId);
+                const queued = appendReturnedTerminalReports(
+                  existing,
+                  this.#reportStore.receipts(row.bindingId),
+                  reports,
+                );
+                if (queued !== existing) this.#reportStore.saveQueue(row.bindingId, queued);
+              }
+              this.#disconnect(row.target.sessionId);
+              row.cliVersion = hello.cliVersion;
+              this.#save();
+              this.#writeCredential(row);
+              this.#connectionAttempts.delete(row.target.sessionId);
+              const connection = this.#newConnection(row, hello);
+              return {
+                protocol: 1,
+                bindingId: row.bindingId,
+                token: row.token,
+                leaseId: connection.leaseId,
+                credentialPath: this.#credentialPath(row.bindingId),
+                features: claudeBridgeFeatures(!!this.options.lead),
+              };
+            },
+          );
+          reply(200, connected);
+        } catch (error) {
+          reply(409, {
+            error: "bridge-lease-expired",
+            reason: claudeBridgeManagedRefusal(error, supportsTerminalLeaseRefusals(hello)),
+          });
+        }
         return;
       }
       const connection = this.#connections.get(row.target.sessionId);
@@ -2605,6 +2592,18 @@ export class ClaudeBridge {
         value.instanceId !== connection.instanceId
       ) {
         reply(410, { error: "stale-bridge-lease" });
+        return;
+      }
+      try {
+        this.options.validate(row.target, false, row.bindingId);
+      } catch (error) {
+        this.#disconnect(row.target.sessionId);
+        reply(409, {
+          error: "bridge-lease-expired",
+          reason: supportsTerminalLeaseRefusals(connection.identity)
+            ? claudeBridgeManagedRefusal(error, true)
+            : undefined,
+        });
         return;
       }
       connection.lastSeen = Date.now();
@@ -2685,8 +2684,8 @@ export class ClaudeBridge {
                   .slice(0, 4);
           if (offered.some((report) => !report.offered)) {
             const offeredIds = new Set(offered.map(({ id }) => id));
-            this.#saveReports(
-              row,
+            this.#reportStore.saveQueue(
+              row.bindingId,
               this.#reportQueue(sessionId).map((report) =>
                 offeredIds.has(report.id)
                   ? {
@@ -2921,7 +2920,7 @@ export class ClaudeBridge {
         : undefined;
       // A replaced, revoked or successfully paired code no longer owns the panel's feedback.
       const details =
-        error instanceof CompatibilityError
+        error instanceof BridgeHandshakeError
           ? { cliVersion: error.cliVersion, missingCapabilities: error.missingCapabilities }
           : {};
       if (attempt && attempt.challenge === attemptedChallenge) {
@@ -2952,7 +2951,10 @@ export class ClaudeBridge {
       publishedTools: new Map(),
     };
     this.#connections.set(row.target.sessionId, connection);
-    this.#lastConnectionLease.set(row, connection.leaseId);
+    this.#lastConnectionLease.set(row, {
+      leaseId: connection.leaseId,
+      instanceId: identity.instanceId,
+    });
     this.#publish(row.target.sessionId);
     return connection;
   }

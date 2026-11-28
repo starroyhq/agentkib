@@ -1,6 +1,7 @@
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -25,10 +26,12 @@ import {
   workerSettingsOffered,
 } from "./lead-tools.js";
 import {
+  clearManagedConnection,
   connectionStatusText,
   describeConnectionFailure,
-  SESSION_ALREADY_MANAGED,
-  SESSION_ALREADY_MANAGED_TEXT,
+  isManagedConnectionRefusal,
+  refusedManagedTool,
+  reportManagedConnection,
 } from "./connection-status.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 
@@ -359,12 +362,13 @@ export function initialState() {
 async function leadCall($, state, name, e) {
   if (
     state.handoverExit ||
+    state.needsReconnect ||
     !leadFeature(state) ||
     !state.connection ||
     state.connection.leaseId === "reconnecting"
   )
-    return state.connectionStatusReason === SESSION_ALREADY_MANAGED
-      ? refusedLeadTool(SESSION_ALREADY_MANAGED, "not-dispatched", SESSION_ALREADY_MANAGED_TEXT)
+    return isManagedConnectionRefusal(state.connectionStatusReason)
+      ? refusedManagedTool(state.connectionStatusReason)
       : refusedLeadTool("lead-unavailable");
   if (!acceptsLeadTool(name, state.connection.features)) return refusedLeadTool("tool-not-offered");
   const leadHostResources =
@@ -378,14 +382,19 @@ async function leadCall($, state, name, e) {
     requestMeta: _meta,
     ...input
   } = e;
-  return leadToolResult(name, input, () =>
-    request($, state, "/v1/lead-call", {
-      ...lease(state),
-      name,
-      input,
-      ...(leadHostResources ? { leadHostResources: true } : {}),
-    }),
-  );
+  return leadToolResult(name, input, async () => {
+    try {
+      return await request($, state, "/v1/lead-call", {
+        ...lease(state),
+        name,
+        input,
+        ...(leadHostResources ? { leadHostResources: true } : {}),
+      });
+    } catch (error) {
+      if (!isManagedConnectionRefusal(error?.message)) throw error;
+      return { isError: true, text: refusedManagedTool(error.message).deny };
+    }
+  });
 }
 
 /** Whether the Runtime takes a Project Agent on this connection (`features` of its reply). */
@@ -780,6 +789,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
+    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1156,11 +1166,14 @@ async function request($, state, path, body, authenticated = true) {
   const decoded = typeof response?.text === "string" ? JSON.parse(response.text) : null;
   if (
     response?.status === 409 &&
-    decoded?.reason === SESSION_ALREADY_MANAGED &&
-    (path === "/v1/reconnect" || path === "/v1/pair")
+    isManagedConnectionRefusal(decoded?.reason) &&
+    (path === "/v1/reconnect" || path === "/v1/pair" || decoded.error === "bridge-lease-expired")
   ) {
-    await reportManagedConnection($, state, path === "/v1/reconnect");
-    throw new Error(SESSION_ALREADY_MANAGED);
+    const reason = decoded.reason;
+    state.connection = null;
+    state.needsReconnect = path !== "/v1/pair" && reason !== "stale-instance";
+    await reportManagedConnection($, state, reason, path !== "/v1/pair");
+    throw new Error(reason);
   }
   if (
     (response?.status === 409 && decoded?.error === "bridge-lease-expired") ||
@@ -1171,6 +1184,7 @@ async function request($, state, path, body, authenticated = true) {
     throw new Error("bridge-lease-expired");
   }
   if ([401, 403, 410].includes(response?.status)) {
+    clearManagedConnection($, state);
     invalidate(state, "binding-revoked");
     if (authenticated && response.status === 410 && decoded?.error === "bridge-binding-revoked")
       state.connectionStatusReason = "session-disconnected";
@@ -1754,13 +1768,6 @@ async function note($, text) {
   }
 }
 
-async function reportManagedConnection($, state, notify = true) {
-  const changed = state.connectionStatusReason !== SESSION_ALREADY_MANAGED;
-  state.connectionFailure = null;
-  state.connectionStatusReason = SESSION_ALREADY_MANAGED;
-  if (changed && notify) await note($, SESSION_ALREADY_MANAGED_TEXT);
-}
-
 function outboxItem(command, kind, turnId) {
   return {
     // The host lists and withdraws the message under the command that sent it.
@@ -2162,6 +2169,7 @@ async function execute($, state, command) {
 }
 
 async function pump($, state, nativeEvent = false) {
+  if (state.connectionStatusReason === "stale-instance") return;
   if (!state.connection && !state.needsReconnect) {
     if (
       state.closed ||
@@ -2334,7 +2342,7 @@ async function adopt($, state, observed, response) {
   state.leadBindingId = null;
   resetLeadRateLimit(state);
   state.terminalSubagents = null;
-  state.connectionStatusReason = null;
+  clearManagedConnection($, state);
   state.modelPickerSupported = undefined;
   state.leadUnavailable = null;
   state.leadToolsKey = null;
@@ -2433,7 +2441,7 @@ async function reconnect($, state) {
     }
   } catch (error) {
     if (state.generation === generation && !state.closed) {
-      state.needsReconnect = true;
+      state.needsReconnect = error?.message !== "stale-instance";
       state.reconnectFailures = Math.min(
         state.reconnectFailures + 1,
         RECONNECT_BACKOFF_TICKS.length,
@@ -2495,7 +2503,8 @@ async function reconnectOnce($, state) {
       throw new Error("bridge-unavailable");
     }
   }
-  if (state.connectionStatusReason !== SESSION_ALREADY_MANAGED) state.connectionStatusReason = null;
+  if (!isManagedConnectionRefusal(state.connectionStatusReason))
+    state.connectionStatusReason = null;
   const observed = await probeCapabilities($, state);
   if (state.generation !== generation || state.closed) throw new Error("stale-reconnect");
   if (
@@ -2533,7 +2542,7 @@ async function reconnectOnce($, state) {
     state.leadRateLimitReported = null;
     state.modelPickerSupported = undefined;
     state.connectionFailure = null;
-    state.connectionStatusReason = null;
+    clearManagedConnection($, state);
     state.credentialPath = path;
     state.closed = false;
     state.needsReconnect = false;
@@ -2600,6 +2609,7 @@ export async function discoverAgentKib($) {
  */
 export async function autoConnect($, state) {
   if (
+    state.connectionStatusReason === "stale-instance" ||
     state.connection ||
     state.needsReconnect ||
     state.autoConnecting ||
@@ -2684,8 +2694,8 @@ export async function autoConnect($, state) {
         state.autoDone.add(nativeId);
         return;
       }
-      if (response?.status === 409 && decoded?.reason === SESSION_ALREADY_MANAGED) {
-        await reportManagedConnection($, state);
+      if (response?.status === 409 && isManagedConnectionRefusal(decoded?.reason)) {
+        await reportManagedConnection($, state, decoded.reason);
         return;
       }
       if (INCOMPATIBLE_ERRORS.includes(decoded?.error)) {
@@ -2828,6 +2838,12 @@ export function register(on) {
         state.dirty = true;
       }
     }
+    if (
+      e.surface === "terminal" &&
+      !e.props?.hasSurvey &&
+      isManagedConnectionRefusal(state.connectionStatusReason)
+    )
+      return { type: "Text", children: [connectionStatusText(state.connectionStatusReason)] };
     return next(e);
   });
   on("ui.render", { component: "ToolProgress" }, async ($, e, next) => {

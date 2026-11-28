@@ -1,3 +1,47 @@
+import { z } from "zod";
+import {
+  CLAUDE_BRIDGE_LEASE_REFUSALS,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  claudeBridgeCompatibility,
+  claudeBridgePluginCompatibility,
+  missingClaudeBridgeCapabilities,
+  type ClaudeBridgeIdentity,
+} from "@agentkib/runtime-protocol";
+import type { ClaudeBridgeTarget } from "./claude-bridge";
+import type { ReturnedTerminalReport } from "./claude-bridge-reports";
+
+export type ClaudeTerminalResumeClaim = {
+  source: "pair" | "auto-pair" | "reconnect";
+  instanceId: string;
+  bindingId?: string;
+  assertAuthorized(): void;
+};
+
+export type AcquireClaudeTerminal = (
+  target: ClaudeBridgeTarget,
+  claimant: ClaudeTerminalResumeClaim,
+  accept: (reports?: readonly ReturnedTerminalReport[]) => void,
+) => Promise<void>;
+
+export async function acceptClaudeTerminal<T>(
+  acquire: AcquireClaudeTerminal | undefined,
+  target: ClaudeBridgeTarget,
+  claimant: ClaudeTerminalResumeClaim,
+  install: (reports?: readonly ReturnedTerminalReport[]) => T,
+): Promise<T> {
+  let accepted: { value: T } | undefined;
+  const accept = (reports?: readonly ReturnedTerminalReport[]) => {
+    claimant.assertAuthorized();
+    if (accepted) throw new Error("stale-bridge-lease");
+    accepted = { value: install(reports) };
+  };
+  if (acquire) await acquire(target, claimant, accept);
+  else accept();
+  if (!accepted) throw new Error("bridge-request-rejected");
+  return accepted.value;
+}
+
 const requestReasons = new Set([
   "invalid-bridge-challenge",
   "expired-bridge-challenge",
@@ -22,9 +66,73 @@ export function publicClaudeBridgeRequestError(error: unknown) {
     : "bridge-request-rejected";
 }
 
-/** Keep the original error for plugins that only understand the old reply. */
-export function claudeBridgeManagedRefusal(error: unknown) {
-  return error instanceof Error && error.message === "session-already-managed"
-    ? "session-already-managed"
-    : undefined;
+const detailedLeaseRefusals: ReadonlySet<string> = new Set(CLAUDE_BRIDGE_LEASE_REFUSALS);
+
+export function supportsTerminalLeaseRefusals(identity: ClaudeBridgeIdentity): boolean {
+  return identity.clientFeatures?.includes(CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE) === true;
 }
+
+export function claudeBridgeManagedRefusal(error: unknown, detail = false) {
+  if (!(error instanceof Error)) return;
+  const reason = error.message;
+  if (!detailedLeaseRefusals.has(reason) && reason !== "session-already-managed") return;
+  // Legacy managed refusal keeps the optional reason understood by 0.5.16.
+  return detail ? reason : "session-already-managed";
+}
+
+export class BridgeHandshakeError extends Error {
+  constructor(
+    reason: string,
+    readonly cliVersion?: string,
+    readonly missingCapabilities?: string[],
+  ) {
+    super(reason);
+  }
+}
+
+export function requireBridgeSupport(value: unknown): void {
+  const row = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const state = claudeBridgeCompatibility(row.cliVersion);
+  const version = state === "invalid" ? undefined : (row.cliVersion as string);
+  // A plugin of another release connects too, a newer one included.
+  if (row.protocol !== 1 || claudeBridgePluginCompatibility(row.pluginVersion) !== "supported")
+    throw new BridgeHandshakeError("bridge-plugin-update-required", version);
+  if (state === "too-old") throw new BridgeHandshakeError("bridge-cli-too-old", version);
+  if (state === "invalid") throw new BridgeHandshakeError("bridge-cli-unsupported");
+  const missing = missingClaudeBridgeCapabilities(row.nativeCapabilities);
+  if (missing.length)
+    throw new BridgeHandshakeError("bridge-capabilities-missing", version, missing);
+}
+
+export const reportedCliVersion = z
+  .string()
+  .max(64)
+  .refine((version) => claudeBridgeCompatibility(version) !== "invalid")
+  .optional();
+export const reportedMissingCapabilities = z
+  .array(z.enum(CLAUDE_BRIDGE_REQUIRED_CAPABILITIES as [string, ...string[]]))
+  .max(CLAUDE_BRIDGE_REQUIRED_CAPABILITIES.length)
+  .optional();
+
+// Plugins of other releases report here too, an old one included, so the dialog can say why.
+export const reconnectFailureSchema = z
+  .object({
+    protocol: z.literal(1),
+    pluginVersion: z
+      .string()
+      .max(64)
+      .refine((version) => claudeBridgePluginCompatibility(version) !== "invalid"),
+    bindingId: z.string().uuid(),
+    nativeId: z.string().uuid(),
+    cwd: z.string().min(1).max(4096),
+    instanceId: z.string().uuid(),
+    connectionError: z.enum([
+      "bridge-cli-too-old",
+      "bridge-cli-unsupported",
+      "bridge-capabilities-missing",
+      "bridge-plugin-update-required",
+    ]),
+    cliVersion: reportedCliVersion,
+    missingCapabilities: reportedMissingCapabilities,
+  })
+  .strip();

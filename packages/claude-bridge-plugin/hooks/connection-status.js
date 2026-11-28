@@ -1,11 +1,61 @@
+import { CLAUDE_BRIDGE_LEASE_REFUSALS } from "./compatibility.js";
+import { refusedLeadTool } from "./lead-tools.js";
+
 export const SESSION_ALREADY_MANAGED = "session-already-managed";
 export const SESSION_ALREADY_MANAGED_TEXT =
   'AgentKib manages this session. Continue in AgentKib, or select "Return to terminal" there to reconnect here.';
+
+export function isManagedConnectionRefusal(reason) {
+  return reason === SESSION_ALREADY_MANAGED || CLAUDE_BRIDGE_LEASE_REFUSALS.includes(reason);
+}
+
+export function refusedManagedTool(reason) {
+  return refusedLeadTool(reason, "not-dispatched", connectionStatusText(reason));
+}
+
+function invalidateManagedStatus($) {
+  try {
+    void $.ui.invalidate("ui.render").catch(() => {});
+  } catch {
+    // The terminal still exposes /agentkib-status on hosts without repaint support.
+  }
+}
+
+export function clearManagedConnection($, state) {
+  const changed = isManagedConnectionRefusal(state.connectionStatusReason);
+  state.connectionStatusReason = null;
+  if (changed) invalidateManagedStatus($);
+}
+
+export async function reportManagedConnection($, state, reason, notify = true) {
+  const changed = state.connectionStatusReason !== reason;
+  state.connectionFailure = null;
+  state.connectionStatusReason = reason;
+  if (!changed) return;
+  invalidateManagedStatus($);
+  if (notify && reason === SESSION_ALREADY_MANAGED) {
+    try {
+      await $.ui.log(connectionStatusText(reason));
+    } catch {
+      // The status is still available through /agentkib-status.
+    }
+  }
+}
 
 export function connectionStatusText(reason) {
   switch (reason) {
     case SESSION_ALREADY_MANAGED:
       return SESSION_ALREADY_MANAGED_TEXT;
+    case "held:writer-unconfirmed":
+      return "AgentKib has not confirmed that its Claude process exited. Check the session in AgentKib.";
+    case "held:lease-pending":
+      return "AgentKib is transferring this session. This terminal will reconnect when it finishes.";
+    case "held:input-pending":
+      return "AgentKib is still handling input for this session. This terminal will reconnect after it clears.";
+    case "held:terminal-unverified":
+      return "AgentKib could not verify this terminal as the session's only native writer. Waiting to reconnect.";
+    case "stale-instance":
+      return "AgentKib already took over this terminal instance. Open a new terminal and resume the session there.";
     case "agentkib-not-found":
       return "AgentKib is not running or could not be found. Open AgentKib on this computer and wait for automatic connection.";
     case "agentkib-unreachable":
@@ -26,9 +76,8 @@ export function connectionStatusText(reason) {
 }
 
 export function describeConnectionFailure(reason, version, minimumCliVersion) {
+  if (isManagedConnectionRefusal(reason)) return connectionStatusText(reason);
   switch (reason) {
-    case SESSION_ALREADY_MANAGED:
-      return SESSION_ALREADY_MANAGED_TEXT;
     case "invalid-ticket":
     case "invalid-bridge-challenge":
       return "The connection code is invalid or already used. Generate a new connection code in AgentKib and copy the full command.";

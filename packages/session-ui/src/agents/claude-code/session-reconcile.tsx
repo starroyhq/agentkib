@@ -20,6 +20,8 @@ const recoveryCopy = {
     busy: "会话正忙",
     cleanup: "进程退出未确认，仅供查看",
     stopped: "会话已停止，仅供查看",
+    endProcess: "结束进程",
+    fork: "另开分叉继续",
   },
   "zh-Hant": {
     refresh: "重新整理狀態",
@@ -31,6 +33,8 @@ const recoveryCopy = {
     busy: "對話忙碌中",
     cleanup: "程序尚未確認結束，僅供查看",
     stopped: "對話已停止，僅供查看",
+    endProcess: "結束程序",
+    fork: "另開分支繼續",
   },
   "en-US": {
     refresh: "Refresh status",
@@ -42,6 +46,8 @@ const recoveryCopy = {
     busy: "Session is busy",
     cleanup: "Process exit unconfirmed. Read-only",
     stopped: "Session stopped. Read-only",
+    endProcess: "End process",
+    fork: "Continue in a fork",
   },
   "ja-JP": {
     refresh: "状態を更新",
@@ -53,6 +59,8 @@ const recoveryCopy = {
     busy: "セッションは処理中です",
     cleanup: "プロセスの終了は未確認です。閲覧のみ",
     stopped: "セッションは停止しました。閲覧のみ",
+    endProcess: "プロセスを終了",
+    fork: "分岐して続ける",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
@@ -80,6 +88,8 @@ export function ClaudeSessionReconcile({
   client,
   busy,
   locale,
+  revision,
+  fork,
   refresh,
 }: {
   visible: boolean;
@@ -89,6 +99,8 @@ export function ClaudeSessionReconcile({
   client: WebClient;
   busy: boolean;
   locale: InteractionLocale;
+  revision?: number;
+  fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
 }) {
   const {
@@ -117,6 +129,20 @@ export function ClaudeSessionReconcile({
     access.experimentalEnabled &&
     access.device?.manage &&
     feature?.available === true;
+  const canEnd =
+    canRefresh &&
+    access.protocolVersion === 2 &&
+    access.experimentalEnabled &&
+    access.device?.manage &&
+    capabilities?.sessionId === sessionId &&
+    capabilities?.features["end-process"]?.available === true &&
+    Number.isSafeInteger(revision);
+  const canFork =
+    canRefresh &&
+    access.device?.manage &&
+    capabilities?.sessionId === sessionId &&
+    capabilities.features.fork?.available === true &&
+    fork !== undefined;
   const copy = claudeConnectionCopy[locale];
   const recovery = recoveryCopy[locale];
   const disabledReason =
@@ -141,18 +167,20 @@ export function ClaudeSessionReconcile({
     }
   }
 
-  async function recover() {
-    if (!canRefresh || pending.current || (canReconcile && busy)) return;
+  async function recover(end = false) {
+    if (!canRefresh || pending.current || ((canReconcile || end) && busy) || (end && !canEnd))
+      return;
     pending.current = true;
     setChecking(true);
     let refusal: string | undefined;
     try {
-      if (canReconcile) {
+      if (canReconcile || end) {
         const result = await client.managedAction("reconcile", {
           agent: "claude-code",
           bootId: access.bootId,
           sessionId,
           requestId: crypto.randomUUID(),
+          ...(end ? { endOwnedProcess: true, expectedRevision: revision } : {}),
         });
         if (result.reconciled !== true) refusal = result.reason ?? "unavailable";
       }
@@ -176,17 +204,41 @@ export function ClaudeSessionReconcile({
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 px-3 text-xs text-muted-foreground">
       <span role="status">{status}</span>
-      {canRefresh && (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={checking || (canReconcile && busy)}
-          onClick={() => void recover()}
-        >
-          {canReconcile ? copy.reconcileOutcome : recovery.refresh}
-        </Button>
-      )}
+      <div className="flex flex-wrap gap-2">
+        {canRefresh && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={checking || (canReconcile && busy)}
+            onClick={() => void recover()}
+          >
+            {canReconcile ? copy.reconcileOutcome : recovery.refresh}
+          </Button>
+        )}
+        {canEnd && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy || checking}
+            onClick={() => void recover(true)}
+          >
+            {recovery.endProcess}
+          </Button>
+        )}
+        {canFork && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy || checking}
+            onClick={() => void fork()}
+          >
+            {recovery.fork}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

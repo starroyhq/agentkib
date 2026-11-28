@@ -6,15 +6,19 @@ import {
   type UnknownManagedCommands,
 } from "../../managed-ledger";
 import type { ClaudeHostWork } from "./claude-host-state";
+import { claudeCommandUnconfirmed } from "./claude-command-fences";
 
 export function claudeReleaseHasPendingInput(
   dataDir: string,
   sessionId: string,
   work: readonly ClaudeHostWork[] | undefined,
+  terminalHandover = false,
 ): boolean {
   return (
     work?.some((item) => ["claimed", "dispatched", "unknown"].includes(item.status)) === true ||
-    managedSessionHasPendingCommands(dataDir, sessionId)
+    (terminalHandover
+      ? claudeCommandUnconfirmed(dataDir, sessionId, "handback")
+      : managedSessionHasPendingCommands(dataDir, sessionId))
   );
 }
 

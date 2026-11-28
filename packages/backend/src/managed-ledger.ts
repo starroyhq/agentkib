@@ -767,8 +767,9 @@ function managedSessionHasCommand(dataDir: string, sessionId: string, includePre
 
 export type UnknownManagedCommand = { requestId: string; evidence: Record<string, unknown> | null };
 export type UnknownManagedCommands = readonly UnknownManagedCommand[];
+export type PendingManagedCommand = UnknownManagedCommand & { phase: "prepared" | "dispatched" };
 
-function queryUnknownManagedCommands(dataDir: string, sessionId?: string) {
+function queryManagedCommands(dataDir: string, sessionId?: string, includePrepared = false) {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       // Old receipts remain readable; the next actual write performs schema migration.
@@ -776,19 +777,27 @@ function queryUnknownManagedCommands(dataDir: string, sessionId?: string) {
       if (columns.size === 0) return [];
       const evidence = columns.has("evidence") ? "evidence" : "NULL AS evidence";
       const scoped = sessionId === undefined ? "" : " AND session_id=?";
+      const phases = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
       const rows = database
         .prepare(
-          `SELECT session_id,request_id,${evidence} FROM managed_commands WHERE phase='dispatched'${scoped}`,
+          `SELECT session_id,request_id,phase,${evidence} FROM managed_commands WHERE ${phases}${scoped}`,
         )
         .all(...(sessionId === undefined ? [] : [sessionId])) as Array<{
         session_id: string;
         request_id: string;
+        phase: PendingManagedCommand["phase"];
         evidence: string | null;
       }>;
       return rows.map((row) => {
-        const value: unknown = row.evidence === null ? null : JSON.parse(row.evidence);
+        let value: unknown = null;
+        try {
+          if (row.evidence !== null) value = JSON.parse(row.evidence);
+        } catch {
+          // An unreadable scope is an unclassified command and cannot be retired automatically.
+        }
         return {
           sessionId: row.session_id,
+          phase: row.phase,
           command: { requestId: row.request_id, evidence: isObject(value) ? value : null },
         };
       });
@@ -800,14 +809,18 @@ export function readUnknownManagedCommands(
   dataDir: string,
   sessionId: string,
 ): UnknownManagedCommand[] {
-  return queryUnknownManagedCommands(dataDir, sessionId).map(({ command }) => command);
+  return queryManagedCommands(dataDir, sessionId).map(({ command }) => command);
+}
+
+export function readPendingManagedCommands(dataDir: string, sessionId: string): PendingManagedCommand[] {
+  return queryManagedCommands(dataDir, sessionId, true).map(({ command, phase }) => ({ ...command, phase }));
 }
 
 /** Read the durable fences for a whole directory from one ledger snapshot. */
 export function readUnknownManagedCommandsBySession(dataDir: string) {
   const commands = new Map<string, UnknownManagedCommand[]>();
   try {
-    for (const { sessionId, command } of queryUnknownManagedCommands(dataDir)) {
+  for (const { sessionId, command } of queryManagedCommands(dataDir)) {
       const known = commands.get(sessionId);
       if (known) known.push(command);
       else commands.set(sessionId, [command]);

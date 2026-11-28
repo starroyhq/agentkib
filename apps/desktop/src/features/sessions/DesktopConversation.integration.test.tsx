@@ -992,6 +992,7 @@ describe("desktop embedded conversation", () => {
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
       configure?: (fixture: ReturnType<typeof claudeBridge>) => void,
+      initialPanel?: "terminal",
     ) {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
@@ -1007,6 +1008,7 @@ describe("desktop embedded conversation", () => {
             )
           }
           sessionId="claude-session"
+          initialPanel={initialPanel}
           locale={locale}
           onSessionChange={vi.fn()}
         />,
@@ -1020,6 +1022,7 @@ describe("desktop embedded conversation", () => {
       release: (body: ManagedActionBody) => Promise<DesktopConversationResponse>,
       receipt?: DesktopConversationBridge["request"],
     ) {
+      document.documentElement.dataset.platform = "macos";
       const initial: Live = {
         ...live(),
         revision: 7,
@@ -1028,25 +1031,33 @@ describe("desktop embedded conversation", () => {
         ownershipReason: "claude-owner-busy",
         sendEnabled: false,
       };
-      return open(initial, "zh-CN", false, ({ bridge }) => {
-        const original = vi.mocked(bridge.request).getMockImplementation()!;
-        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
-          if (path === "managed/release") return release(body as ManagedActionBody);
-          if (receipt && path.startsWith("requests/")) return receipt(path);
-          if (path.startsWith("managed/capabilities?"))
-            return {
-              status: 200,
-              body: {
-                sessionId: initial.sessionId,
-                executionMode: initial.executionMode,
-                status: initial.status,
-                ...(available === undefined ? {} : { returnToTerminal: true }),
-                features: { release: { available: available ?? true } },
-              },
-            };
-          return original(path, body);
-        });
-      });
+      const fixture = await open(
+        initial,
+        "zh-CN",
+        false,
+        ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path === "managed/release") return release(body as ManagedActionBody);
+            if (receipt && path.startsWith("requests/")) return receipt(path);
+            if (path.startsWith("managed/capabilities?"))
+              return {
+                status: 200,
+                body: {
+                  sessionId: initial.sessionId,
+                  executionMode: initial.executionMode,
+                  status: initial.status,
+                  ...(available === undefined ? {} : { returnToTerminal: true }),
+                  features: { release: { available: available ?? true } },
+                },
+              };
+            return original(path, body);
+          });
+        },
+        "terminal",
+      );
+      await screen.findByRole("dialog", { name: "连接终端" });
+      return fixture;
     }
 
     it.each([undefined, false])(
@@ -1062,9 +1073,9 @@ describe("desktop embedded conversation", () => {
           ).toBe(true),
         );
         if (available === undefined)
-          expect(screen.queryByRole("button", { name: "交回终端" })).not.toBeInTheDocument();
+          expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
         else {
-          const button = await screen.findByRole("button", { name: "交回终端" });
+          const button = await screen.findByRole("button", { name: "交还终端" });
           expect(button).toBeDisabled();
           fireEvent.click(button);
         }
@@ -1089,7 +1100,7 @@ describe("desktop embedded conversation", () => {
         };
       });
       await returnToTerminal(true, release);
-      const button = await screen.findByRole("button", { name: "交回终端" });
+      const button = await screen.findByRole("button", { name: "交还终端" });
       expect(button).toBeEnabled();
       act(() => {
         fireEvent.click(button);
@@ -1104,7 +1115,7 @@ describe("desktop embedded conversation", () => {
         requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       });
       await act(async () => finish());
-      expect(await screen.findByText("已交回终端")).toBeVisible();
+      expect(await screen.findByText("已交还终端")).toBeVisible();
       expect(release).toHaveBeenCalledTimes(1);
     });
 
@@ -1133,16 +1144,16 @@ describe("desktop embedded conversation", () => {
         };
       });
       await returnToTerminal(true, release, receipt);
-      fireEvent.click(await screen.findByRole("button", { name: "交回终端" }));
-      const check = await screen.findByRole("button", { name: "核对交回结果" });
+      fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
+      const check = await screen.findByRole("button", { name: "核对交还结果" });
       await waitFor(() => expect(check).toBeEnabled());
       expect(receipt).not.toHaveBeenCalled();
       await act(async () => fireEvent.click(check));
-      expect(screen.getByText("交回结果未确认")).toBeVisible();
+      expect(screen.getByText("交还结果未确认")).toBeVisible();
       expect(release).toHaveBeenCalledTimes(1);
       correct = true;
       await act(async () => fireEvent.click(check));
-      expect(await screen.findByText("已交回终端")).toBeVisible();
+      expect(await screen.findByText("已交还终端")).toBeVisible();
       const path = `requests/${release.mock.calls[0]![0].requestId}`;
       expect(receipt.mock.calls).toEqual([[path], [path]]);
       expect(release).toHaveBeenCalledTimes(1);

@@ -730,6 +730,7 @@ export interface SessionCapabilities {
     Record<
       | SessionAction
       | "reconcile"
+      | "end-process"
       | "release"
       | "settings-state"
       | "goal"
@@ -850,6 +851,8 @@ export interface CodexResumeCommand {
 export type SessionResumeCommand = CodexResumeCommand;
 export interface ManagedActionBody {
   expectedRevision?: number;
+  /** Verify and stop the session's own confirmed Claude runner before read-only reconciliation. */
+  endOwnedProcess?: true;
   agent?: ManagedAgent;
   bootId: string;
   requestId: string;

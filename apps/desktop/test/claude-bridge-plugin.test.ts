@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import {
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -1368,6 +1369,56 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     );
     expect(await l.call()).toEqual({ result: '{"workers":[]}' });
     expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+  });
+
+  it("shows the negotiated lease refusal at the prompt and on Worker tools until reconnect", async () => {
+    const l = await leading();
+    await l.f.tick();
+    const rejection = { error: "bridge-lease-expired", reason: "held:lease-pending" };
+    l.f.nextHttpResponse("/v1/lead-call", { status: 409, body: rejection });
+    const stateLine = (surface = "terminal", hasSurvey = false) =>
+      l.f.run(
+        "ui.render",
+        {
+          component: "AbovePrompt",
+          surface,
+          props: { hasSurvey, isWorking: false },
+        },
+        () => null,
+      );
+    const call = await l.call({ tool: "mcp__agentkib-bridge__worker_send", text: "Fixture" });
+    const detail = JSON.parse(call.deny!);
+    expect(detail).toMatchObject({ reason: rejection.reason, controlOutcome: "not-dispatched" });
+    expect(await stateLine()).toEqual({ type: "Text", children: [detail.message] });
+    expect(await stateLine("mobile")).toBeNull();
+    expect(await stateLine("terminal", true)).toBeNull();
+    expect(JSON.parse((await l.call()).deny!)).toEqual(detail);
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+
+    await l.f.tick();
+    expect(l.f.calls.find(({ url }) => url.endsWith("/reconnect"))?.body.clientFeatures).toContain(
+      CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+    );
+    expect(await stateLine()).toBeNull();
+    expect(await l.call()).toEqual({ result: '{"workers":[]}' });
+  });
+
+  it("does not reconnect the terminal instance that AgentKib already took over", async () => {
+    const l = await leading();
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/commands", { status: 409, body: { error: "bridge-lease-expired" } });
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/reconnect", {
+      status: 409,
+      body: { error: "bridge-lease-expired", reason: "stale-instance" },
+    });
+    await l.f.tick();
+    expect(JSON.parse((await l.call()).deny!)).toMatchObject({
+      reason: "stale-instance",
+      controlOutcome: "not-dispatched",
+    });
+    await l.f.tick();
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/reconnect"))).toHaveLength(1);
   });
 
   it("tells the Runtime, and the terminal, when its tools cannot be added", async () => {

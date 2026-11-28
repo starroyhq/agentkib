@@ -141,6 +141,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
           reason: stage === "resolve" ? "session-already-managed" : "held:lease-pending",
         },
       });
+      Object.assign(f.options, { target: priorTarget });
       expect(await f.manage("bridge-status")).toMatchObject({
         connectionError: "bridge-identity-mismatch",
       });

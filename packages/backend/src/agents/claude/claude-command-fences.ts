@@ -1,4 +1,8 @@
-import { readUnknownManagedCommands, type UnknownManagedCommands } from "../../managed-ledger";
+import {
+  readPendingManagedCommands,
+  readUnknownManagedCommands,
+  type UnknownManagedCommands,
+} from "../../managed-ledger";
 
 type CommandKind =
   | "send"
@@ -95,5 +99,9 @@ export function claudeCommandUnconfirmed(
   target: ClaudeCommandFence,
   context?: FenceContext,
 ): boolean {
-  return claudeCommandFences(readUnknownManagedCommands(dataDir, sessionId))(target, context);
+  const commands =
+    target === "handback"
+      ? readPendingManagedCommands(dataDir, sessionId)
+      : readUnknownManagedCommands(dataDir, sessionId);
+  return claudeCommandFences(commands)(target, context);
 }

@@ -31,6 +31,7 @@ import { WebAccessService, createWebControlState } from "../electron/main/web/se
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
@@ -1154,6 +1155,45 @@ describe.skipIf(process.platform !== "darwin")(
       });
     });
 
+    async function disconnectTerminalForAdoption() {
+      sourceBytes += [
+        {
+          type: "assistant",
+          uuid: randomUUID(),
+          parentUuid: JSON.parse(sourceBytes).uuid,
+          message: {
+            role: "assistant",
+            model: "loopback-model",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Synthetic original reply" }],
+          },
+        },
+        { type: "permission-mode", permissionMode: "plan" },
+      ]
+        .map(
+          (row) =>
+            JSON.stringify({
+              ...row,
+              sessionId: nativeId,
+              cwd: workspace,
+              timestamp: "2026-10-16T00:01:00Z",
+            }) + "\n",
+        )
+        .join("");
+      writeFileSync(source, sourceBytes);
+      await events({ type: "invalidated", reason: "native-session-ended", revision: 2 });
+    }
+
+    function mockResumedTerminal(managedRecord: string) {
+      const { terminalHandoverAt } = JSON.parse(readFileSync(managedRecord, "utf8"));
+      // lstart has second precision. Advance the observed process start without waiting.
+      const started = new Date(Date.parse(terminalHandoverAt) + 1_000).toISOString();
+      return vi.spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess").mockResolvedValue({
+        pid: process.pid,
+        start: started.slice(0, 19).replace("T", " "),
+      });
+    }
+
     it("keeps a transferred session managed despite its old binding and restores its terminal eligibility on reconnect", async () => {
       const local = "agentkib-local-owner";
       const claude = <T>(operation: string, fields: Record<string, unknown> = {}) =>
@@ -1206,32 +1246,7 @@ describe.skipIf(process.platform !== "darwin")(
         instanceId,
       };
       const reconnect = { ...identity, bindingId: priorBinding };
-      sourceBytes += [
-        {
-          type: "assistant",
-          uuid: randomUUID(),
-          parentUuid: JSON.parse(sourceBytes).uuid,
-          message: {
-            role: "assistant",
-            model: "loopback-model",
-            stop_reason: "end_turn",
-            content: [{ type: "text", text: "Synthetic original reply" }],
-          },
-        },
-        { type: "permission-mode", permissionMode: "plan" },
-      ]
-        .map(
-          (row) =>
-            JSON.stringify({
-              ...row,
-              sessionId: nativeId,
-              cwd: workspace,
-              timestamp: "2026-10-16T00:01:00Z",
-            }) + "\n",
-        )
-        .join("");
-      writeFileSync(source, sourceBytes);
-      await events({ type: "invalidated", reason: "native-session-ended", revision: 2 });
+      await disconnectTerminalForAdoption();
       expect(await claude("bridge-status", { sessionId })).toMatchObject({
         connected: false,
         hasBinding: true,
@@ -1348,7 +1363,7 @@ describe.skipIf(process.platform !== "darwin")(
       expect.soft(nativeRow?.executionMode).not.toBe("claude-managed");
       writeFileSync(managedRecord, validRecord);
 
-      // A managed receipt is a fence for another writer, not evidence that the terminal is back.
+      // A dispatched ownership change is a fence for another writer.
       const pending = randomUUID();
       const release = async () => {
         const state = await live();
@@ -1360,13 +1375,9 @@ describe.skipIf(process.platform !== "darwin")(
         });
       };
       claimManagedCommand(data, pending, sessionId, "a".repeat(64), local, {
-        operation: "send",
+        operation: "adopt-terminal",
         executionMode: "claude-managed",
       });
-      expect(await capabilities()).toMatchObject({
-        body: { returnToTerminal: true, features: { release: { available: false } } },
-      });
-      await expect(release()).rejects.toThrow("control-outcome-unconfirmed");
       dispatchManagedCommand(data, pending);
       expect.soft(await catalogRow()).toMatchObject(unconfirmed);
       expect(await live()).toMatchObject({
@@ -1498,7 +1509,7 @@ describe.skipIf(process.platform !== "darwin")(
       });
       finishManagedCommand(data, unrelated, { accepted: false, controlOutcome: "not-dispatched" });
 
-      // The released build retained this settings command separately from the finished old turn.
+      // An unresolved settings command from the current boot requires explicit reconciliation.
       const settingsId = randomUUID();
       const claim = (id: string, operation: string, runtimeBootId: string) =>
         claimManagedCommand(data, id, sessionId, "e".repeat(64), local, {
@@ -1507,7 +1518,7 @@ describe.skipIf(process.platform !== "darwin")(
           workspaceId: "workspace",
           runtimeBootId,
         });
-      claim(settingsId, "settings", "previous-runtime");
+      claim(settingsId, "settings", before.runtimeBootId);
       dispatchManagedCommand(data, settingsId);
       writeFileSync(
         managedRecord,
@@ -1706,16 +1717,33 @@ describe.skipIf(process.platform !== "darwin")(
       host.update(sessionId, (state) => {
         state.work = state.work.filter((work) => work.id !== item);
       });
+      const releaseSettingsId = randomUUID();
+      claim(releaseSettingsId, "settings", before.runtimeBootId);
+      dispatchManagedCommand(data, releaseSettingsId);
+      expect(await capabilities()).toMatchObject({
+        body: { returnToTerminal: true, features: { release: { available: true } } },
+      });
       expect(await release()).toMatchObject({ accepted: true, completed: true });
-      const reconnected = await plugin<ClaudeBridgeConnection>(
-        CLAUDE_BRIDGE_PATHS.reconnect,
-        reconnect,
-      );
+      expect(await receipt(releaseSettingsId)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+      });
+      expect(await plugin(CLAUDE_BRIDGE_PATHS.reconnect, reconnect)).toMatchObject({
+        status: 409,
+        body: { error: "bridge-lease-expired", reason: "session-already-managed" },
+      });
+      instanceId = randomUUID();
+      mockResumedTerminal(managedRecord);
+      const reconnected = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        ...reconnect,
+        instanceId,
+      });
       expect(reconnected.status).toBe(200);
       expect(reconnected.body.bindingId).toBe(priorBinding);
       binding = reconnected.body;
       seq = 0;
-      await events({ type: "snapshot", snapshot });
+      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
       expect(await live()).toMatchObject({
         executionMode: "claude-follower",
         executionLocation: "terminal",
@@ -1730,6 +1758,107 @@ describe.skipIf(process.platform !== "darwin")(
         continuation: { executionLocation: "terminal", status: "idle" },
       });
       await expectWorker("terminal");
+    });
+
+    it("retires cold settings without a proven turn and hands back only after a dispatched input settles", async () => {
+      const local = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+
+      const data = join(directory, "data");
+      const managedRecord = join(data, "claude-managed", `${sessionId}.json`);
+      const record = JSON.parse(readFileSync(managedRecord, "utf8"));
+      const claimDispatched = (operation: "send" | "settings", runtimeBootId: string) => {
+        const id = randomUUID();
+        claimManagedCommand(data, id, sessionId, "a".repeat(64), local, {
+          operation,
+          executionMode: "claude-managed",
+          workspaceId: "workspace",
+          runtimeBootId,
+        });
+        dispatchManagedCommand(data, id);
+        return id;
+      };
+      const settingsId = claimDispatched("settings", "previous-runtime");
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...record,
+          snapshot: {
+            ...record.snapshot,
+            status: "outcome-unknown",
+            turnOrigin: "host",
+            turnId: randomUUID(),
+          },
+        }),
+      );
+      expect(await live()).toMatchObject({
+        executionMode: "claude-managed",
+        status: "idle",
+        turnId: null,
+        lastOutcome: null,
+        sendEnabled: true,
+      });
+      expect(
+        await rpc(RUNTIME_METHODS.controlReceipt, { requestId: settingsId, deviceId: local }),
+      ).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+      });
+
+      const inputId = claimDispatched("send", before.runtimeBootId);
+      mockResumedTerminal(managedRecord);
+      const resumedInstance = randomUUID();
+      const reconnect = () =>
+        plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+          protocol: snapshot.protocol,
+          cliVersion: snapshot.cliVersion,
+          pluginVersion: snapshot.pluginVersion,
+          nativeCapabilities: snapshot.nativeCapabilities,
+          clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+          nativeId,
+          cwd: workspace,
+          bindingId: binding.bindingId,
+          instanceId: resumedInstance,
+        });
+      expect(await reconnect()).toMatchObject({
+        status: 409,
+        body: { error: "bridge-lease-expired", reason: "held:input-pending" },
+      });
+      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({ released: false });
+      expect(
+        await rpc(RUNTIME_METHODS.controlReceipt, { requestId: inputId, deviceId: local }),
+      ).toMatchObject({ status: "unknown", ack: null });
+
+      finishManagedCommand(data, inputId, { accepted: false, controlOutcome: "not-dispatched" });
+      const resumed = await reconnect();
+      expect(resumed.status).toBe(200);
+      expect(resumed.body.bindingId).toBe(binding.bindingId);
+      expect(resumed.body.leaseId).not.toBe(binding.leaseId);
+      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({ released: true });
+      binding = resumed.body;
+      instanceId = resumedInstance;
+      seq = 0;
+      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      expect(await live()).toMatchObject({
+        executionMode: "claude-follower",
+        execution: { owner: "terminal", observed: true },
+        status: "idle",
+        sendEnabled: true,
+      });
     });
 
     it("keeps unknown command outcomes fenced when binding status cannot validate the current target", async () => {

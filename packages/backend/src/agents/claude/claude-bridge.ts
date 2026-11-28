@@ -2916,11 +2916,11 @@ export class ClaudeBridge {
         ? this.#connectionAttempts.get(attemptedChallenge.target.sessionId)
         : undefined;
       // A replaced, revoked or successfully paired code no longer owns the panel's feedback.
-      const details = error instanceof BridgeHandshakeError ? error.details : {};
+      const details = error instanceof BridgeHandshakeError ? error.details : undefined;
       if (attempt && attempt.challenge === attemptedChallenge) {
         attempt.error = reason;
-        attempt.cliVersion = details.cliVersion;
-        attempt.missingCapabilities = details.missingCapabilities;
+        attempt.cliVersion = details?.cliVersion;
+        attempt.missingCapabilities = details?.missingCapabilities;
       }
       reply(409, { error: reason, ...details });
     }

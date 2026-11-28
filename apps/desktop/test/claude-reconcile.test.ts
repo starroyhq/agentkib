@@ -4,7 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { claudeCommandFences } from "../../../packages/backend/src/agents/claude/claude-command-fences";
+import {
+  claudeCommandFences,
+  claudeCommandUnconfirmed,
+} from "../../../packages/backend/src/agents/claude/claude-command-fences";
 import {
   claudeReconcileBlockReason,
   reconcileColdClaudeSession,
@@ -389,11 +392,13 @@ it("retirement during handback leaves the terminal and current release receipts 
     const { record, add, lookup } = createOrphanFixture(dataDir);
     const settings = add("settings", {}, true);
     const terminal = add("queue-add", { executionMode: "claude-follower" }, true);
-    const release = add("release", {}, true);
+    const release = add("release", {}, false);
+    expect(claudeCommandUnconfirmed(dataDir, record.id, "handback")).toBe(true);
     expect(retireClaudeManagedReceiptsForHandback(dataDir, record)).toBe(false);
     expect(
       readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
     ).toEqual([settings, terminal, release]);
+    dispatchManagedCommand(dataDir, release);
     expect(retireClaudeManagedReceiptsForHandback(dataDir, record, release)).toBe(true);
     expect(lookup(settings)).toMatchObject({
       status: "unknown",

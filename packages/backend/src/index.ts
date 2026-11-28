@@ -237,17 +237,8 @@ const HANDOFF_TASK_METHODS = new Set<string>([
   RUNTIME_METHODS.launchSessionHandoff,
 ]);
 
-import { NativeMemoryOwner } from "./native-memory";
+import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
-
-const nativeMemoryQuerySchema = z
-  .object({
-    workspaceId: z.string().min(1).max(256).optional(),
-    sourceId: z.string().min(1).max(256).optional(),
-    query: z.string().max(512).optional(),
-    offset: z.number().int().min(0).max(1000000).optional(),
-  })
-  .strict();
 
 const directMethodSignal = new AbortController().signal;
 

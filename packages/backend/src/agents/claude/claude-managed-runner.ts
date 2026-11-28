@@ -5,6 +5,7 @@ import { mkdirSync, chmodSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
+import { UnixProcessGroup } from "../../unix-process-group";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
 import { sanitizeSessionText } from "../../session-handoff";
@@ -1846,45 +1847,6 @@ export class ClaudeRunnerState {
 
 type ClaudeProcessTree = { terminate(child: ChildProcess): Promise<void> };
 type RunnerLease = { release: () => void };
-
-class UnixProcessGroup implements ClaudeProcessTree {
-  constructor(readonly processGroupId: number) {}
-
-  static attach(child: ChildProcess): UnixProcessGroup {
-    if (!child.pid) throw new Error("owned process has no PID");
-    return new UnixProcessGroup(child.pid);
-  }
-
-  async terminate(child: ChildProcess): Promise<void> {
-    let failure: unknown;
-    try {
-      process.kill(-this.processGroupId, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
-    }
-    try {
-      child.kill("SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
-    }
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.off("close", onClose);
-          reject(new Error("owned process group exit unconfirmed"));
-        }, 2000);
-        const onClose = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        child.once("close", onClose);
-      }).catch((error: unknown) => {
-        failure ??= error;
-      });
-    }
-    if (failure) throw failure;
-  }
-}
 
 /** Persistent Claude CLI stream-json process with an owned-process-tree fence. */
 export class ClaudeManagedRunnerProcess {

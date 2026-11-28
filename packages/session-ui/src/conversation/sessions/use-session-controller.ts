@@ -14,6 +14,7 @@ import {
 } from "../../session-controller-history";
 import {
   completedForkReceipt,
+  canRecoverByFork as canFork,
   dispatchSessionAction,
   readPendingControlReceipt,
   verifySettingsWrite,
@@ -47,7 +48,7 @@ import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
 import { unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
-import type { ResolvedHistoryReference, SessionCapabilities } from "@agentkib/web-client";
+import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
   mergeConversationItems,
@@ -2293,8 +2294,6 @@ export function useSessionController<Words extends ControllerWords>(
       state.ownerWait.dismissible === true &&
       state.ownerWait.requestId === fields.queuedSubmissionId;
     const dismissingOwnerWait = canDismissOwnerWait(live);
-    const canRecoverByFork = (state: SessionCapabilities | null | undefined) =>
-      action === "fork" && state?.features["recovery-fork"]?.available === true;
     if (
       mutating.current ||
       excludedIds.current.has(selected) ||
@@ -2304,7 +2303,7 @@ export function useSessionController<Words extends ControllerWords>(
       (settingsAction && !!sessionTurnStatus(selected, live)) ||
       (action !== "inspect" &&
         !dismissingOwnerWait &&
-        !canRecoverByFork(capabilities) &&
+        !canFork(action, capabilities) &&
         (live.status === "outcome-unknown" ||
           live.reason === "control-outcome-unconfirmed" ||
           capabilities?.reason === "control-outcome-unconfirmed")) ||
@@ -2377,7 +2376,7 @@ export function useSessionController<Words extends ControllerWords>(
       (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
       (action !== "inspect" &&
         !dismissingOwnerWait &&
-        !canRecoverByFork(checked) &&
+        !canFork(action, checked) &&
         (liveValue.current?.status === "outcome-unknown" ||
           liveValue.current?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed")) ||
@@ -2385,7 +2384,7 @@ export function useSessionController<Words extends ControllerWords>(
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
-        ((!canRecoverByFork(checked) && (refreshRequired.current || !streamReady.current)) ||
+        ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
           blocksOutcome(id, action)))
     ) {
       if (g === generation.current && selection.current === id) {

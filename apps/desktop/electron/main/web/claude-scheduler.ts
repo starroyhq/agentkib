@@ -392,15 +392,9 @@ export class ClaudeHostScheduler {
             runtimeBootId: session.runtimeBootId,
             permitId: prepared.permitId,
           };
-        if (!authorityIsCurrent()) {
-          if (recovery) recoverDispatch(recovery);
-          continue;
-        }
+        if (!authorityIsCurrent()) continue;
         const verified = await authority.authorize(session);
-        if (!authorityIsCurrent()) {
-          if (recovery) recoverDispatch(recovery);
-          continue;
-        }
+        if (!authorityIsCurrent()) continue;
         dispatched = true;
         const dispatch = this.invoke({
           operation: "schedule-dispatch",
@@ -425,7 +419,9 @@ export class ClaudeHostScheduler {
             await this.pause(session, "scheduled-dispatch-unconfirmed");
         } else if (claude) this.retries.delete(session.sessionId);
       } catch {
-        if (recovery) {
+        // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
+        // the original request still needs a receipt lookup.
+        if (recovery && (dispatched || authorityIsCurrent())) {
           recoverDispatch(recovery);
           continue;
         }

@@ -17,7 +17,8 @@ import {
   REMOTE_ROUTE_BASE,
   SESSION_OUTCOME_GRACE_MS,
 } from "@agentkib/runtime-protocol";
-import { approveLegacyBrowser, seedLegacyPending } from "./legacy-pairing-fixture";
+import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
+import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RelayManager } from "./relay/manager";
 import { SseParser } from "@agentkib/web-client";
 
@@ -138,6 +139,30 @@ describe("WebAccessService loopback security boundary", () => {
   async function pair(send = false, approve = false) {
     return approveLegacyBrowser(service, cookie, { send, approve });
   }
+  async function pairWithCode() {
+    const code = (await service.request({ operation: "generate-code" })).code!.value;
+    const result = await http("/api/web/v1/pair", {
+      method: "POST",
+      body: { code, name: "Epoch test phone" },
+    });
+    expect(result.status).toBe(200);
+    runtime.mockImplementation(async (params) =>
+      (params as { operation: string }).operation === "catalog"
+        ? {
+            workspaces: [{ id: "workspace", name: "Workspace", path: dir }],
+            sessions: [{ id: "s", workspace_id: "workspace", agent: "codex" }],
+          }
+        : { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true, events: [] },
+    );
+    return result.json().device.id as string;
+  }
+  const invalidatingSchedule = () =>
+    vi.spyOn(
+      service as unknown as {
+        invalidateScheduledDevice(id: string, source: ScheduleInvalidationSource): Promise<void>;
+      },
+      "invalidateScheduledDevice",
+    );
   function openStream(
     streamCookie = cookie,
     sessionId = "s",
@@ -147,6 +172,8 @@ describe("WebAccessService loopback security boundary", () => {
   ) {
     const chunks: string[] = [];
     const events = new EventEmitter();
+    let markEnded!: () => void;
+    const ended = new Promise<void>((resolve) => (markEnded = resolve));
     let parser: SseParser | undefined;
     const query = new URLSearchParams({ protocolVersion: "2" });
     if (sessionId) query.set("sessionId", sessionId);
@@ -162,6 +189,7 @@ describe("WebAccessService loopback security boundary", () => {
       },
       (res) => {
         res.setEncoding("utf8");
+        res.on("end", markEnded);
         res.on("data", (chunk: string) => {
           chunks.push(chunk);
           parser?.push(chunk);
@@ -172,6 +200,7 @@ describe("WebAccessService loopback security boundary", () => {
     req.end();
     return {
       chunks,
+      ended,
       nextFrame: async (name: string): Promise<unknown> => {
         parser ??= new SseParser((event, data) => events.emit(event, data));
         const [data] = await once(events, name);
@@ -306,6 +335,126 @@ describe("WebAccessService loopback security boundary", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it.each(["pairing code", "desktop approval"] as const)(
+    "advances the device epoch when granting access by %s",
+    async (method) => {
+      await bootstrap();
+      const before = readGrantEpochs(service, cookie);
+      const id = method === "pairing code" ? await pairWithCode() : await pair();
+      const after = readGrantEpochs(service, cookie);
+      expect(after).toEqual([before[0], before[1], before[2] + 1, before[3]]);
+      const persisted = JSON.parse(await readFile(join(dir, "web-access.json"), "utf8"));
+      expect(persisted.credentials).toMatchObject([{ device: { id } }]);
+    },
+  );
+
+  it.each([
+    { change: "revoke", source: "device-revoked" },
+    { change: "logout", source: "pairing-ended" },
+    { change: "expire", source: "pairing-ended" },
+    { change: "downgrade", source: "access-downgraded" },
+  ] as const)("fences the grant and ends its stream on $change", async ({ change, source }) => {
+    await bootstrap();
+    const id = await pairWithCode();
+    const before = readGrantEpochs(service, cookie);
+    const schedule = invalidatingSchedule();
+    const stream = openStream();
+    try {
+      await stream.nextFrame("session-ready");
+      if (change === "revoke") await service.request({ operation: "revoke", id });
+      else if (change === "logout")
+        expect((await http("/api/web/v1/logout", { method: "POST", body: {} })).status).toBe(200);
+      else if (change === "downgrade")
+        await service.request({ operation: "set-access", id, access: "read" });
+      else {
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 24 * 60 * 60 * 1000);
+        await service.request({ operation: "status" });
+      }
+      await stream.ended;
+      const after = readGrantEpochs(service, cookie);
+      expect(after).toEqual([before[0], before[1], before[2] + 1, before[3]]);
+      expect(schedule).toHaveBeenCalledExactlyOnceWith(id, source);
+      const downgraded = change === "downgrade";
+      expect(stream.chunks.join("")).toContain("event: session-ready");
+      expect(stream.chunks.join("").includes("event: access-ended")).toBe(!downgraded);
+      expect((await http("/api/web/v1/live?sessionId=s")).status).toBe(downgraded ? 200 : 401);
+      const persisted = JSON.parse(await readFile(join(dir, "web-access.json"), "utf8"));
+      if (downgraded)
+        expect(persisted.credentials).toMatchObject([{ device: { id, send: false } }]);
+      else expect(persisted.credentials).toEqual([]);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it("ends existing grants and invalidates their schedules when the relay provider changes", async () => {
+    vi.spyOn(RelayManager.prototype, "start").mockResolvedValue(undefined);
+    const startRelay = (brokerUrl: string) =>
+      service.request({ operation: "relay-start", brokerUrl });
+    await startRelay("https://first-relay.example.test");
+    await bootstrap();
+    const id = await pairWithCode();
+    const before = readGrantEpochs(service, cookie);
+    const schedule = invalidatingSchedule();
+    const stream = openStream();
+    try {
+      await stream.nextFrame("session-ready");
+      await startRelay("https://second-relay.example.test");
+      await stream.ended;
+      const after = readGrantEpochs(service, cookie);
+      expect(after[2]).toBe(before[2] + 1);
+      expect(schedule).toHaveBeenCalledExactlyOnceWith(id, "relay-provider-changed");
+      expect(stream.chunks.join("")).toContain("event: access-ended");
+      expect((await http("/api/web/v1/live?sessionId=s")).status).toBe(401);
+      const persisted = JSON.parse(await readFile(join(dir, "web-access.json"), "utf8"));
+      expect(persisted.credentials).toEqual([]);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it("advances the shared grant epoch and ends old streams when the allowed workspaces change", async () => {
+    await bootstrap();
+    const device = await pair();
+    const scopedCookie = cookie;
+    const before = readGrantEpochs(service, scopedCookie);
+    cookie = "";
+    await bootstrap();
+    await pairWithCode();
+    const scheduler = new ClaudeHostScheduler(async () => ({}));
+    const wake = vi.spyOn(scheduler, "authorizationChanged");
+    (service as unknown as { scheduler: ClaudeHostScheduler }).scheduler = scheduler;
+    const schedule = invalidatingSchedule();
+    const stream = openStream(scopedCookie);
+    try {
+      await stream.nextFrame("session-ready");
+      await service.request({
+        operation: "configure",
+        enabled: true,
+        port,
+        externalOrigin: "",
+        experimentalEnabled: true,
+        allowedWorkspaceIds: [],
+      });
+      await stream.ended;
+      const after = readGrantEpochs(service, scopedCookie);
+      expect(after[0]).not.toBe(before[0]);
+      expect(after[1]).toBeGreaterThan(before[1]);
+      expect(after.slice(2)).toEqual(before.slice(2));
+      expect(stream.chunks.join("")).toContain("event: unavailable");
+      expect(schedule).not.toHaveBeenCalled();
+      expect(wake).toHaveBeenCalledExactlyOnceWith(device);
+      expect(
+        (await http("/api/web/v1/access", { headers: { Cookie: scopedCookie } })).json(),
+      ).toMatchObject({
+        status: "approved",
+        device: { id: device },
+      });
+    } finally {
+      stream.close();
+    }
+  });
+
   it("only exposes direct routes to an approved device on its existing HTTPS origin", async () => {
     const controlOrigin = "https://device.control.example.com";
     const previewOrigin = "https://device.preview.example.net";
@@ -333,6 +482,10 @@ describe("WebAccessService loopback security boundary", () => {
     const approved = (await access()).json();
     expect(approved.status).toBe("approved");
     expect(approved.directConnection).toEqual(directConnection);
+    const before = readGrantEpochs(service, cookie);
+    await service.setRelayOrigins(controlOrigin, previewOrigin);
+    expect(readGrantEpochs(service, cookie)).toEqual(before);
+    expect((await access()).json().directConnection).toEqual(directConnection);
     expect(
       (await http("/api/web/v1/info", { headers: { Host: new URL(controlOrigin).host } })).json()
         .directConnection,
@@ -3560,10 +3713,16 @@ describe("WebAccessService loopback security boundary", () => {
     await bootstrap();
     const device = await pair(true);
     const oldBoot = bootId;
+    const before = readGrantEpochs(service, cookie);
+    const schedule = invalidatingSchedule();
     const stream = await openReadyStream();
     try {
       await service.dispose();
-      await vi.waitFor(() => expect(stream.chunks.join("")).toContain("event: unavailable"));
+      await stream.ended;
+      const after = readGrantEpochs(service, cookie);
+      expect(after[0]).not.toBe(before[0]);
+      expect(schedule).toHaveBeenCalledExactlyOnceWith(device, "application-quit");
+      expect(stream.chunks.join("")).toContain("event: unavailable");
       expect(stream.chunks.join("")).not.toContain("event: access-ended");
     } finally {
       stream.close();

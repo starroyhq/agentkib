@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Commands } from "../../../packages/backend/src/commands";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -77,8 +78,9 @@ async function fixture(address: string | null = null) {
   cleanups.push(() => readers.close());
   const index = new SessionIndex(store.sessions, readers, () => false);
   cleanups.push(() => index.close());
+  const scope = new ScopeVersions(() => {});
   function createAgent() {
-    const agent = new RemoteAgent(root, store, readers, index);
+    const agent = new RemoteAgent(root, store, readers, index, undefined, scope.stamp);
     cleanups.push(() => agent.close());
     return agent;
   }

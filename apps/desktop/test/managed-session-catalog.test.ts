@@ -118,7 +118,7 @@ afterEach(async () => {
 function fixture(
   symlinkedHome = false,
   readCheckouts?: CatalogCheckoutRead,
-  scope?: ScopeVersions,
+  scope = new ScopeVersions(() => {}),
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-managed-catalog-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -127,7 +127,8 @@ function fixture(
   mkdirSync(home);
   mkdirSync(workspace);
   const store = new BackendStore(path.join(root, "agentkib.db"), {
-    onSessionAttributionChanged: scope?.attributionChanged,
+    onWorkspaceRegistryChanged: scope.registryChanged,
+    onSessionAttributionChanged: scope.attributionChanged,
   });
   cleanups.push(() => store.close());
   store.sql.run(
@@ -272,7 +273,7 @@ function fixture(
         },
       }),
     );
-    const agent = new RemoteAgent(root, store, readers, index);
+    const agent = new RemoteAgent(root, store, readers, index, undefined, scope.stamp);
     cleanups.push(() => agent.close());
     await agent.request({
       operation: "configure",

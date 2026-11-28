@@ -1414,6 +1414,7 @@ export class TypeScriptBackend {
           this.#sessions,
           this.#sessionIndex,
           this.#readStates,
+          this.#scope.stamp,
         );
         this.#historySearch.refresh();
         return Promise.all([

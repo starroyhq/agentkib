@@ -28,12 +28,12 @@ export class ScopeVersions {
     this.#changed();
   };
 
-  #stamp(): ScopeStamp {
+  stamp = (): ScopeStamp => {
     return { boot: this.boot, registry: this.#registry, attribution: this.#attribution };
-  }
+  };
 
   #changed(): void {
-    this.notify(SCOPE_CHANGED_NOTIFICATION, this.#stamp());
+    this.notify(SCOPE_CHANGED_NOTIFICATION, this.stamp());
   }
 
   registry(store: WorkspaceStore, dataDir: string): ScopeRegistry {
@@ -42,7 +42,7 @@ export class ScopeVersions {
     const digest = createHash("sha256")
       .update(JSON.stringify([indexEnabled, workspaces.map(({ id, path }) => [id, path])]))
       .digest("base64url");
-    return { ...this.#stamp(), digest, workspaces, indexEnabled };
+    return { ...this.stamp(), digest, workspaces, indexEnabled };
   }
 
   version(store: WorkspaceStore, dataDir: string): ScopeVersion {

@@ -4,6 +4,7 @@
 
 ### Conversations and recovery
 
+- On macOS, resuming a Claude Code session in the terminal after AgentKib took it over automatically returns control to the terminal, canceling any running turn first. With the terminal closed, opening the session in AgentKib automatically checks any unconfirmed state. If the previous process’s exit is unconfirmed, use **End process** or **Continue in a fork** when available. If neither is available, start a new session in the same workspace. To hand it back manually, choose **Return to terminal** in the desktop **Connect terminal** panel.
 - On macOS, if managed Claude Code loses the start or result of a message added to a running turn, **Verify** can restore control once the old process is confirmed to have exited. Verification never resends the original input.
 - When AgentKib cannot follow a conversation that the Codex app still owns, its history remains readable and sending and stopping are temporarily unavailable. You can control it again when the connection recovers, or continue the same thread in AgentKib after the Codex app releases its write lock.
 

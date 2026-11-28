@@ -32,6 +32,7 @@ The Windows release workflow can build an x64 MSIX for Microsoft Store submissio
 
 ## What’s new in 0.37.0
 
+- On macOS, resuming a Claude Code session in the terminal after AgentKib took it over automatically returns control to the terminal, canceling any running turn first. With the terminal closed, opening the session in AgentKib automatically checks any unconfirmed state. If the previous process’s exit is unconfirmed, use **End process** or **Continue in a fork** when available. If neither is available, start a new session in the same workspace. To hand it back manually, choose **Return to terminal** in the desktop **Connect terminal** panel.
 - On macOS, use **Verify** to recover when a message added to a running Claude Code turn is missing its start or result. AgentKib confirms that the previous process has exited and leaves the original input alone.
 - Scheduled Claude Code work checks the original receipt after a dispatch error. Work confirmed unsent can retry at increasing intervals without leaving the queue paused.
 - Get system notifications on your computer. The new top-level **Notifications** page in Settings includes computer notifications, phone push, shared categories, quiet hours, and the **Worker results** switch.

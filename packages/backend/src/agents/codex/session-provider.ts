@@ -155,6 +155,7 @@ import {
   CodexUsageLimits,
 } from "./usage-limits";
 import {
+  normalizeManagedTier,
   projectManagedModels,
   projectWorkerModelCatalog,
   type ManagedModelOption,
@@ -8428,10 +8429,6 @@ function managedAnswerPayload(
     normalized[value.id] = { answers: choices };
   }
   return { answers: normalized };
-}
-
-function normalizeManagedTier(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 && value !== "default" ? value : null;
 }
 
 function managedCommandContext(

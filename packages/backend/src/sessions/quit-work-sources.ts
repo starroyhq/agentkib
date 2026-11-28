@@ -1,8 +1,33 @@
-import { REMOTE_ERROR_CODES as codes, type QuitWorkOutcome } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES as codes,
+  isSessionProviderAgent,
+  sessionProviderDeclaration,
+  type QuitWorkOutcome,
+  type SessionProviderAgent,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import type { ClaudeSessionProvider } from "../agents/claude/session-provider";
+import type { CodexSessionProvider } from "../agents/codex/session-provider";
+import type { DshSessionProvider } from "../agents/dsh/session-provider";
 import { readControlReceipt } from "../control-receipt";
 import { quitWorkReason, type NoteQuitWorkReason } from "./quit-work-result";
 import { recordQuitQueueRestoreFailure } from "./quit-work-trace";
+
+type QuitWorkProvider = ClaudeSessionProvider | CodexSessionProvider | DshSessionProvider;
+type RunQuitWork = <T>(run: (provider: QuitWorkProvider) => T) => T | Promise<Awaited<T>>;
+
+export function quitWorkProviderDispatch(
+  providers: Partial<Record<SessionProviderAgent, RunQuitWork>>,
+) {
+  return async <T>(
+    agent: string,
+    run: (provider: QuitWorkProvider) => T,
+  ): Promise<Awaited<T> | undefined> => {
+    if (!isSessionProviderAgent(agent) || !sessionProviderDeclaration(agent)?.resumeAfterQuit)
+      return;
+    return await providers[agent]?.(run);
+  };
+}
 
 export function quitWorkSessions(catalog: unknown) {
   if (

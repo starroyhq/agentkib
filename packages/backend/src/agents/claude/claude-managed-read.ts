@@ -111,7 +111,7 @@ import {
   usageLimitContinue,
   usageLimitView,
 } from "../../usage-limit";
-import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
+import { createClaudeGoalReportEndpoint, goalStepInput } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { prepareClaudeActivities } from "../../session-activities";
 import {
@@ -181,11 +181,6 @@ function assertClaudeCommandAllowed(
     commands,
   });
   if (refusal) throw new Error(refusal);
-}
-
-/** What every goal step sends: the objective, then how to report the step. */
-function goalStepInput(objective: string, stepId: string): string {
-  return `${objective}\n\nContinue the authorized goal. Before finishing this step, call the AgentKib report_goal_step MCP tool for step ${stepId}. Report continue, complete, or blocked with evidence and remaining work. A normal text reply does not complete the goal.`;
 }
 
 /** The requested mutation is durably rejected before any external effect. */

@@ -31,6 +31,11 @@ const boundedText = (value: unknown, max: number): value is string =>
   Buffer.byteLength(value) <= max &&
   !value.includes("\0");
 
+/** What every goal step sends: the objective, then how to report the step. */
+export function goalStepInput(objective: string, stepId: string): string {
+  return `${objective}\n\nContinue the authorized goal. Before finishing this step, call the AgentKib report_goal_step MCP tool for step ${stepId}. Report continue, complete, or blocked with evidence and remaining work. A normal text reply does not complete the goal.`;
+}
+
 /** A private, boot/goal/step-scoped reporter. Reports are claims, never completion authority. */
 export async function createClaudeGoalReportEndpoint(
   suppliedBinding: ClaudeGoalReportBinding,

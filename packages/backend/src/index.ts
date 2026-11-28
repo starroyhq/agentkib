@@ -71,7 +71,7 @@ import {
   isScopedSessionRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
-import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
+import * as quitWorkSources from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
   approvalAuditDecision,
@@ -175,7 +175,6 @@ import {
   sessionCollection,
   managedAgentOf,
   type SessionApprovalAuditContext,
-  sessionProviderDeclaration,
   type QuitWorkDecision,
   type SessionStreamEvent,
   type SubagentCatalog,
@@ -1229,16 +1228,11 @@ export class TypeScriptBackend {
         );
         this.#claudeSessionProvider = claudeProvider;
         const orchestration = this.#orchestration;
-        const withQuitProvider = async <T>(
-          agent: string,
-          run: (provider: ClaudeSessionProvider | CodexSessionProvider | DshSessionProvider) => T,
-        ): Promise<Awaited<T> | undefined> => {
-          if (!sessionProviderDeclaration(agent)?.resumeAfterQuit) return;
-          if (agent === "claude-code") return await run(claudeProvider);
-          if (agent === "deepseek-harness") return await run(dshProvider);
-          if (agent === "codex")
-            return this.#withWebRead((owner) => run(owner.codexSessionProvider()));
-        };
+        const withQuitProvider = quitWorkSources.quitWorkProviderDispatch({
+          "claude-code": (run) => run(claudeProvider),
+          "deepseek-harness": (run) => run(dshProvider),
+          codex: (run) => this.#withWebRead((owner) => run(owner.codexSessionProvider())),
+        });
         this.#quitWork = new QuitWork(dataDir, {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
@@ -1261,7 +1255,7 @@ export class TypeScriptBackend {
               provider.resumeAfterQuit(sessionId, evidence, id, text, upgrade, note),
             )) ?? "skipped",
           receipt: (entry, note) =>
-            resolveQuitWorkReceipt(dataDir, entry, note, () => {
+            quitWorkSources.resolveQuitWorkReceipt(dataDir, entry, note, () => {
               claudeProvider.restoreQuitQueue(entry.sessionId, entry.evidence, note);
             }),
           report: ({ sessionId, turnId, upgrade, reason }, assignment, outcome) =>
@@ -3427,7 +3421,7 @@ export class TypeScriptBackend {
     const catalog = await this.#request(RUNTIME_METHODS.sessionRequest, {
       host: { request: { operation: "catalog" } },
     });
-    return quitWorkSessions(catalog);
+    return quitWorkSources.quitWorkSessions(catalog);
   }
 
   async #setSessionPin(sessionId: string, workspaceId: string | undefined, pinned: boolean) {

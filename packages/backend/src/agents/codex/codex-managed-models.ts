@@ -12,6 +12,10 @@ export type ManagedModelOption = {
   serviceTierOptions?: { id: string; name?: string }[];
 };
 
+export function normalizeManagedTier(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value !== "default" ? value : null;
+}
+
 export function projectWorkerModelCatalog(models?: ManagedModelOption[]) {
   return models
     ? { available: true, models, writable: { model: true, effort: true, serviceTier: true } }

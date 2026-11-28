@@ -43,12 +43,19 @@ import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/clau
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
+import {
+  claimManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
 
@@ -171,7 +178,7 @@ const folder = path.join(process.env.CLAUDE_CONFIG_DIR,'projects',process.cwd().
 const mode = () => fs.readFileSync(process.env.PARITY_MODE,'utf8');
 if (!args.includes('--no-session-persistence') && mode() !== 'no-history') fs.mkdirSync(folder,{recursive:true});
 const transcript = path.join(folder,nativeId+'.jsonl');
-let first, questionTool;
+let first, steering, questionTool;
 const append = row => {
   if (mode() !== 'no-history')
     fs.appendFileSync(transcript,JSON.stringify({sessionId:nativeId,cwd:process.cwd(),timestamp:new Date().toISOString(),...row})+'\n');
@@ -229,8 +236,11 @@ const finish = async () => {
   send({type:'assistant',uuid,parent_tool_use_id:null,message:{id:uuid,role:'assistant',model:'fixture-model',stop_reason:'end_turn',content:[{type:'text',text:'Offline response'}],usage:{input_tokens:3,output_tokens:2}}});
   }
   if (m === 'terminal-lost') { process.exit(0); return; }
-  send({type:'result',subtype:m.includes('error')?'error_during_execution':'success',is_error:m.includes('error'),usage:m.includes('missing-usage')?undefined:{input_tokens:11,output_tokens:7,cache_read_input_tokens:2},terminal_reason:'completed'});
+  send({type:'result',subtype:m.includes('error')?'error_during_execution':'success',is_error:m.includes('error'),usage:m.includes('missing-usage')?undefined:{input_tokens:11,output_tokens:7,cache_read_input_tokens:2},terminal_reason:'completed',
+    ...(steering && {user_message_uuid:steering,user_message_uuids:[first,steering]}),
+  });
   first=undefined;
+  steering=undefined;
   questionTool=undefined;
 };
 let chain=Promise.resolve();
@@ -252,6 +262,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     append({type:'user',uuid:frame.uuid,message:{role:'user',content:frame.message.content}});
     if(mode()==='hold' && !frame.priority) return;
+    if(frame.priority === 'next') {
+      steering=frame.uuid;
+      send({type:'command_lifecycle',command_uuid:steering,state:'started'});
+    }
     while(mode()==='hold-worker' && frame.message.content==='Offline Worker task') await new Promise(resolve=>setTimeout(resolve,25).unref());
     if(mode()==='approval' || mode()==='question') {
       const question=mode()==='question';
@@ -275,7 +289,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 }).catch(error=>{log({fixtureError:String(error)});process.exit(98);}); });
 `;
 
-describe.skipIf(process.platform !== "darwin")(
+describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "real WebAccessService → TypeScript Backend → synthetic Claude",
   () => {
     let directory: string;
@@ -351,10 +365,15 @@ describe.skipIf(process.platform !== "darwin")(
             .map((line) => JSON.parse(line))
         : [];
     }
-    async function startBackend() {
-      backend = new TypeScriptBackend(environment, (method, params) => {
-        if (method === "sessions.event") sessionNotifications?.(params);
-      });
+    async function startBackend(checkoutWorkerFilename?: string) {
+      backend = new TypeScriptBackend(
+        environment,
+        (method, params) => {
+          if (method === "sessions.event") sessionNotifications?.(params);
+        },
+        undefined,
+        checkoutWorkerFilename,
+      );
       await rpc("backend.initialize", { dataDir: data });
     }
     async function startService(useSessionRequest = false) {
@@ -892,6 +911,33 @@ describe.skipIf(process.platform !== "darwin")(
         ]);
       },
     );
+
+    it("shares the Git deadline across both catalog reads after the first one fails", async () => {
+      await backend.close();
+      await startBackend(join(directory, "checkout-worker.cjs"));
+      const read = vi
+        .spyOn(CatalogCheckoutWork.prototype, "read")
+        .mockImplementation(async (input) => readCatalogCheckoutFacts(input));
+      const sessionId = await create();
+      writeFileSync(join(data, "preferences.json"), '{"session_index_enabled":true}');
+      read.mockClear().mockRejectedValueOnce(new BackendTaskError("worker-failed"));
+
+      const catalog = await rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request: { operation: "catalog" } },
+      });
+      expect(catalog.workspaces).toContainEqual({
+        id: "workspace",
+        name: "Offline",
+        path: workspace,
+      });
+      expect(catalog.sessions).toContainEqual(
+        expect.objectContaining({ id: sessionId, executionMode: "claude-managed" }),
+      );
+      expect(read.mock.calls.map(([input]) => input.directories.length)).toEqual([0, 1]);
+      const deadline = read.mock.calls[0]?.[1];
+      expect(deadline).toEqual(expect.any(Number));
+      expect(read.mock.calls[1]?.[1]).toBe(deadline);
+    });
 
     it("creates with the true device and routes fresh Claude reads, send and receipts through the actual owner", async () => {
       const claudeRoute = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
@@ -1741,6 +1787,99 @@ describe.skipIf(process.platform !== "darwin")(
       ).toEqual(["second", "first"]);
     });
 
+    it("exposes reconciliation for a cold prepared schedule through desktop and paired Web", async () => {
+      const sessionId = await create();
+      const original = await live(sessionId);
+      const host = new ClaudeHostStateStore(data, original.runtimeBootId);
+      host.addReport(sessionId, deviceId, "Synthetic Worker report");
+      const item = host.read(sessionId).work[0]!;
+      host.claim(sessionId, item.id, deviceId);
+      claimManagedCommand(data, item.requestId, sessionId, "synthetic-scheduled-send", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: original.runtimeBootId,
+      });
+      // The host row is written before the command phase advances. There was no explicit pause.
+      host.dispatched(sessionId, item.id);
+      await backend.close();
+      await startBackend();
+
+      const livePath = `/live?sessionId=${sessionId}`;
+      const capsPath = `/managed/capabilities?agent=claude-code&sessionId=${sessionId}`;
+      const schedule = {
+        paused: true,
+        reason: "restart-confirmation-required",
+        requiresReconcile: true,
+      };
+      async function expectQueueView(
+        read: (path: string) => Promise<{ status: number; body: unknown }>,
+      ) {
+        expect(await read(livePath)).toMatchObject({
+          status: 200,
+          body: { status: "idle", schedule },
+        });
+        expect(await read(capsPath)).toMatchObject({
+          status: 200,
+          body: {
+            status: "idle",
+            schedule,
+            features: {
+              reconcile: { available: true },
+              "queue-resume": { available: false, reason: "control-outcome-unconfirmed" },
+            },
+          },
+        });
+      }
+      await expectQueueView((path) => service.localRequest(path));
+      await expectQueueView(http);
+
+      const originalReceipt = { requestId: item.requestId, deviceId };
+      const ledger = openManagedLedger(data)!;
+      try {
+        expect(
+          ledger
+            .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+            .get(item.requestId),
+        ).toMatchObject({ phase: "prepared" });
+      } finally {
+        ledger.close();
+      }
+      expect(await rpc("control.receipt", originalReceipt)).toMatchObject({ status: "unknown" });
+      expect(
+        await http("/managed/reconcile", {
+          agent: "claude-code",
+          bootId,
+          sessionId,
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ status: 200, body: { reconciled: true } });
+
+      const latest = await live(sessionId);
+      expect(latest).toMatchObject({
+        status: "idle",
+        schedule: { paused: true, reason: "restart-confirmation-required" },
+      });
+      expect(latest.schedule).not.toHaveProperty("requiresReconcile");
+      expect(await http(capsPath)).toMatchObject({
+        status: 200,
+        body: { schedule: latest.schedule, features: { "queue-resume": { available: true } } },
+      });
+      expect(await rpc("control.receipt", originalReceipt)).toMatchObject({
+        status: "not-dispatched",
+        sessionId,
+        operation: "send",
+      });
+      expect(
+        new ClaudeHostStateStore(data, latest.runtimeBootId).read(sessionId).work[0],
+      ).toMatchObject({
+        id: item.id,
+        status: "pending",
+        deviceId,
+      });
+      expect(frames().filter((frame) => frame.type === "user")).toHaveLength(0);
+    });
+
     it("gives a lead session its lane tools, and only while it leads", async () => {
       const sessionId = await create();
       const lead = await rpc("claude.managed", {
@@ -1832,13 +1971,13 @@ describe.skipIf(process.platform !== "darwin")(
       expect(await role()).toBeUndefined();
     });
 
-    it(
+    it.skipIf(process.platform !== "darwin")(
       "automatically takes over an exited terminal lead and delivers its running Worker's report",
       () => terminalLeadHandover(false),
       55_000,
     );
 
-    it(
+    it.skipIf(process.platform !== "darwin")(
       "takes over an exited terminal lead with a 300 MiB transcript on desktop send",
       ({ signal }) => terminalLeadHandover(true, signal),
       55_000,
@@ -1991,7 +2130,7 @@ describe.skipIf(process.platform !== "darwin")(
       return { local, post, snapshot, reconnect };
     }
 
-    it("keeps a running terminal Claude's AgentKib title across reindex, restart and adoption", async () => {
+    it.skipIf(process.platform !== "darwin")("keeps a running terminal Claude's AgentKib title across reindex, restart and adoption", async () => {
       const { nativeId, sessionId, transcript, terminalTurn } = await terminalSession();
       const { post, snapshot } = await connectTerminal(sessionId, nativeId);
       await post("/v1/events", {
@@ -2404,7 +2543,7 @@ describe.skipIf(process.platform !== "darwin")(
       await lead("lead-release", otherSession, "phone-2");
     });
 
-    it("keeps local Project Agents active across a terminal reconnect and scheduler invalidation", async () => {
+    it.skipIf(process.platform !== "darwin")("keeps local Project Agents active across a terminal reconnect and scheduler invalidation", async () => {
       const { nativeId, sessionId } = await terminalSession();
       const terminal = await connectTerminal(sessionId, nativeId);
       const worker = await create();
@@ -3297,7 +3436,9 @@ describe.skipIf(process.platform !== "darwin")(
     });
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
-      expectUnknownCleanup = true;
+      // The macOS owner verifier requires evidence for the already exited root.
+      // On Linux the empty Unix process group can be torn down successfully.
+      expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
       expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);

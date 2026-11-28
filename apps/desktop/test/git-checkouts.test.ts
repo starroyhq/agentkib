@@ -2,14 +2,17 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { BroadcastChannel } from "node:worker_threads";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   catalogCheckouts,
   CheckoutSnapshot,
   GitCheckouts,
   normalizeOrigin,
+  readCatalogCheckoutFacts,
   repositoryGroupId,
 } from "../../../packages/backend/src/git-checkouts";
+import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { canonicalize } from "../../../packages/backend/src/paths";
 
 const roots: string[] = [];
@@ -60,7 +63,157 @@ function fixture() {
   return { root, home, codexHome, repo, git, worktree, group };
 }
 
+function checkoutWorkerFixture() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "git-checkout-worker-"));
+  roots.push(root);
+  const workerFile = path.join(root, "checkout.cjs");
+  writeFileSync(
+    workerFile,
+    `
+const { BroadcastChannel, parentPort } = require("node:worker_threads");
+parentPort.on("message", ({ id, input }) => {
+  const reply = (result) => parentPort.postMessage({ kind: "result", id, ...result });
+  const action = input.workspaces[0]?.id;
+  const value = { workspaces: new Map(), sessions: [] };
+  if (action === "report-error") return reply({ error: "fixture worker read failed" });
+  if (action === "throw") throw new Error("fixture worker threw");
+  if (action === "exit") process.exit(17);
+  if (action === "block") {
+    const channel = new BroadcastChannel(input.codexHome);
+    channel.postMessage("started");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+    channel.close();
+    return reply({ value });
+  }
+  if (action === "hold") {
+    const channel = new BroadcastChannel(input.codexHome);
+    channel.onmessage = ({ data }) => {
+      if (data !== "release") return;
+      channel.close();
+      reply({ value });
+    };
+    return channel.postMessage("started");
+  }
+  reply({ value });
+});
+`,
+  );
+  const channel = new BroadcastChannel(root);
+  const started = Promise.withResolvers<void>();
+  channel.onmessage = ({ data }) => {
+    if (data === "started") started.resolve();
+  };
+  const worker = new CatalogCheckoutWork(workerFile);
+  return {
+    worker,
+    input: (id = "ok") => ({ codexHome: root, workspaces: [{ id, path: root }], directories: [] }),
+    started: started.promise,
+    release: () => channel.postMessage("release"),
+    async close() {
+      channel.close();
+      await worker.close();
+    },
+  };
+}
+
+describe("catalog checkout worker failures", () => {
+  const emptyFacts = { workspaces: new Map(), sessions: [] };
+
+  it.each(["report-error", "throw", "exit"])("recovers after %s", async (action) => {
+    const f = checkoutWorkerFixture();
+    try {
+      await expect(f.worker.read(f.input(action))).rejects.toMatchObject({
+        reason: "worker-failed",
+      });
+      await expect(f.worker.read(f.input())).resolves.toEqual(emptyFacts);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("terminates a timed-out read and serves the next read", async () => {
+    const f = checkoutWorkerFixture();
+    vi.useFakeTimers();
+    try {
+      const read = f.worker.read(f.input("block"), Date.now() + 1_000);
+      const expired = expect(read).rejects.toMatchObject({ reason: "deadline-exceeded" });
+      await f.started;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expired;
+      await expect(f.worker.read(f.input())).resolves.toEqual(emptyFacts);
+    } finally {
+      try {
+        await f.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("rejects a full queue and accepts reads after it drains", async () => {
+    const f = checkoutWorkerFixture();
+    try {
+      const active = f.worker.read(f.input("hold"));
+      await f.started;
+      const admitted = Promise.allSettled([
+        active,
+        ...Array.from({ length: 8 }, () => f.worker.read(f.input())),
+      ]);
+      await expect(f.worker.read(f.input())).rejects.toMatchObject({ reason: "queue-full" });
+      f.release();
+      expect(await admitted).toEqual(
+        Array.from({ length: 9 }, () => ({ status: "fulfilled", value: emptyFacts })),
+      );
+      await expect(f.worker.read(f.input())).resolves.toEqual(emptyFacts);
+    } finally {
+      await f.close();
+    }
+  });
+});
+
 describe("git checkout facts", () => {
+  it("projects the same checkout facts in the bundled read worker", async () => {
+    const f = fixture();
+    const checkout = f.worktree(path.join(f.root, "linked"), "feature/linked");
+    const worker = new CatalogCheckoutWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const input = {
+      codexHome: f.codexHome,
+      workspaces: [
+        { id: "main", path: f.repo },
+        { id: "linked", path: checkout },
+      ],
+      directories: [null, { cwd: path.join(checkout, "src"), git_origin_url: null }],
+    };
+    try {
+      const facts = await worker.read(input);
+      expect(facts).toEqual(readCatalogCheckoutFacts(input));
+      expect(facts.workspaces.get("linked")).toMatchObject({ kind: "worktree" });
+      expect(facts.sessions[1]).toMatchObject({ branch: "feature/linked", path: checkout });
+    } finally {
+      await worker.close();
+    }
+    await expect(worker.read(input)).rejects.toMatchObject({ reason: "backend-closing" });
+  });
+
+  it("shares checkout facts across session directories while preserving nested repositories", () => {
+    const f = fixture();
+    const checkout = f.worktree(path.join(f.root, "linked"), "feature/shared");
+    const nested = path.join(checkout, "nested");
+    mkdirSync(nested);
+    f.git(nested, "init", "--quiet", "--template=", "-b", "main");
+    const facts = readCatalogCheckoutFacts({
+      codexHome: f.codexHome,
+      workspaces: [{ id: "main", path: f.repo }],
+      directories: [path.join(checkout, "src"), path.join(nested, "src"), checkout].map((cwd) => ({
+        cwd,
+        git_origin_url: null,
+      })),
+    });
+    expect(facts.sessions[0]).toMatchObject({ branch: "feature/shared", path: checkout });
+    expect(facts.sessions[1]).toBeNull();
+    expect(facts.sessions[2]).toBe(facts.sessions[0]);
+  });
+
   it("recognizes the main checkout and linked worktrees inside and outside the repository", () => {
     const f = fixture();
     const outside = f.worktree(path.join(f.root, "repo-worktrees", "feature"), "feature/outside");

@@ -42,6 +42,8 @@ export {
   SseParser,
   type SessionStreamHandlers,
 } from "./session-stream";
+import { accessRequestPath, type AccessOptions } from "./access";
+export type { AccessOptions } from "./access";
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
@@ -62,7 +64,7 @@ import {
   type ProjectAgentStatus,
   type SessionOrchestration,
 } from "./project-agent";
-export type * from "./project-agent";
+export * from "./project-agent";
 export type {
   ConversationTaskCoverage,
   ConversationTaskEntry,
@@ -127,6 +129,7 @@ import type {
   SessionProjectAgentCapabilities,
   SessionProviderDeclaration,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export type {
@@ -188,6 +191,7 @@ export type {
   SessionQuestionReplyFields,
   SessionQueueAction,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export {
@@ -575,6 +579,8 @@ export interface Live {
     | "codex-managed"
     | "codex-follower";
   cliVersion?: string;
+  /** Observed Codex desktop App version, separate from the CLI version and control grants. */
+  codexDesktopVersion?: string;
   /** Changes when the original Claude terminal binding is replaced or revoked. */
   connectionGeneration?: string;
   model?: string;
@@ -602,6 +608,7 @@ export interface Live {
   settings?: SessionSettings;
   usage?: ContextUsage;
   goal?: SessionGoal;
+  schedule?: SessionSchedule;
   /**
    * Claude only. A `state` patch merges shallowly, so omitting this field leaves the previous
    * value in place; clearing it takes an explicit `{ mode: null }`.
@@ -728,8 +735,11 @@ export interface SessionCapabilities {
   commandMenu?: SessionCommandMenu;
   feedback?: readonly SessionFeedback[];
   executionMode: string;
+  codexDesktopVersion?: string;
   status: string;
   reason?: string;
+  /** Use with the projected reconcile and queue-resume capabilities. */
+  schedule?: SessionSchedule;
   features: Partial<
     Record<
       | SessionAction
@@ -1224,7 +1234,7 @@ export class WebClient {
     if (
       this.connection.type === "lan-http" &&
       path !== REMOTE_REQUEST_PATH.info &&
-      (!this.compatible || (path !== REMOTE_REQUEST_PATH.access && !this.bearerToken))
+      (!this.compatible || (operation !== REMOTE_REQUEST_PATH.access && !this.bearerToken))
     )
       throw new ApiError(401, REMOTE_ERROR_CODES.accessEnded);
     const response = await (this.transport ?? fetch)(`${this.origin}${REMOTE_ROUTE_BASE}/${path}`, {
@@ -1250,10 +1260,11 @@ export class WebClient {
     }
     return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
   }
-  async access(signal?: AbortSignal) {
-    if (this.connection.type === "lan-http" && this.accessFlight) return this.accessFlight;
-    const pending = this.loadAccess(signal);
-    if (this.connection.type === "same-origin") return pending;
+  async access(signal?: AbortSignal, options?: AccessOptions) {
+    if (this.connection.type === "lan-http" && !options && this.accessFlight)
+      return this.accessFlight;
+    const pending = this.loadAccess(signal, options);
+    if (this.connection.type === "same-origin" || options) return pending;
     this.accessFlight = pending;
     try {
       return await pending;
@@ -1261,9 +1272,9 @@ export class WebClient {
       if (this.accessFlight === pending) this.accessFlight = undefined;
     }
   }
-  private async loadAccess(signal?: AbortSignal) {
+  private async loadAccess(signal?: AbortSignal, options?: AccessOptions) {
     if (this.connection.type === "lan-http" && !this.compatible) await this.info(signal);
-    const result = await this.request<Access>(REMOTE_REQUEST_PATH.access, undefined, signal);
+    const result = await this.request<Access>(accessRequestPath(options), undefined, signal);
     if (result.accountLogin !== undefined) {
       const login = result.accountLogin;
       if (

@@ -2,105 +2,219 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { NotificationPolicy, NotificationPolicyPatch } from "@agentkib/runtime-protocol";
 import type {
-  DesktopConversationBridge,
-  DesktopConversationResponse,
-} from "@/core/conversation-bridge";
+  DesktopNotificationPermission,
+  DesktopNotificationSettings,
+  DesktopNotificationSettingsPatch,
+} from "@agentkib/runtime-protocol";
 import { initializeI18n } from "@/core/i18n";
 import { NotificationPolicySettings } from "./NotificationPolicySettings";
 
-const previous = window.desktopConversation;
 beforeAll(() => initializeI18n("en-US"));
 afterEach(() => {
   cleanup();
-  window.desktopConversation = previous;
+  vi.unstubAllGlobals();
 });
 
-function reply(body: unknown, status = 200): DesktopConversationResponse {
-  return { body, status };
-}
-
 function fixture({
-  supported = true,
-  fullAccess = true,
+  permission = "authorized",
+  desktopEnabled = false,
+  enabled = true,
+  workerResults = false,
+  onlyAway = true,
+  quietHours = null,
+  phoneRunning = true,
+  phoneDevices = 1,
+  relayPhase = "ready",
+  withWebApi = true,
   failRead = false,
   failWrite = false,
-}: { supported?: boolean; fullAccess?: boolean; failRead?: boolean; failWrite?: boolean } = {}) {
-  let policy: NotificationPolicy = {
-    enabled: true,
-    categories: { approval: true, question: true, completed: true, failed: true },
-    onlyAway: true,
-    quietHours: null,
+  permissionAfterRequest = "authorized",
+}: {
+  permission?: DesktopNotificationPermission;
+  desktopEnabled?: boolean;
+  enabled?: boolean;
+  workerResults?: boolean;
+  onlyAway?: boolean;
+  quietHours?: { start: string; end: string } | null;
+  phoneRunning?: boolean;
+  phoneDevices?: number;
+  relayPhase?: "disabled" | "ready" | "offline";
+  withWebApi?: boolean;
+  failRead?: boolean;
+  failWrite?: boolean;
+  permissionAfterRequest?: DesktopNotificationPermission;
+} = {}) {
+  let state: DesktopNotificationSettings = {
+    desktopEnabled,
+    permission,
+    policy: {
+      enabled,
+      categories: { approval: true, question: true, completed: true, failed: true },
+      workerResults,
+      onlyAway,
+      quietHours,
+    },
   };
-  const request = vi.fn<DesktopConversationBridge["request"]>(async (route, body) => {
-    if (route === "access")
-      return reply({
-        status: "approved",
-        protocolVersion: 2,
-        csrfToken: "test",
-        bootId: "boot",
-        ...(supported ? { pushPolicyVersion: 1 } : {}),
-        device: { id: "desktop-local", name: "Desktop", accessMode: "full", settings: fullAccess },
-      });
-    if (route === "push/policy") {
-      if (body === undefined) {
-        if (failRead) {
-          failRead = false;
-          return reply({ error: "read_failed" }, 503);
-        }
-        return reply({ policy });
-      }
-      if (failWrite) return reply({ error: "permission_denied" }, 403);
-      const patch = body as NotificationPolicyPatch;
-      policy = { ...policy, ...patch, categories: { ...policy.categories, ...patch.categories } };
-      return reply({ policy });
+  const calls: string[] = [];
+
+  const status = vi.fn(async () => {
+    calls.push("status");
+    if (failRead) {
+      failRead = false;
+      throw new Error("read_failed");
     }
-    return reply({ error: "unexpected_test_request" }, 404);
+    return structuredClone(state);
   });
-  window.desktopConversation = {
-    request,
-    upload: vi.fn(),
-    subscribe: vi.fn(),
-    acknowledge: vi.fn(),
-    unsubscribe: vi.fn(),
-    onEvent: vi.fn(),
-    onUnavailable: vi.fn(),
-    onControlChanged: vi.fn(),
-  };
+
+  const update = vi.fn(async (patch: DesktopNotificationSettingsPatch) => {
+    calls.push(`update:${JSON.stringify(patch)}`);
+    if (failWrite) throw new Error("write_failed");
+    if ("desktopEnabled" in patch && patch.desktopEnabled !== undefined) {
+      state = { ...state, desktopEnabled: patch.desktopEnabled };
+    } else {
+      state = {
+        ...state,
+        policy: {
+          ...state.policy,
+          ...patch,
+          categories: { ...state.policy.categories, ...patch.categories },
+        },
+      };
+    }
+    return structuredClone(state);
+  });
+
+  const requestPermission = vi.fn(async () => {
+    calls.push("requestPermission");
+    state = { ...state, permission: permissionAfterRequest };
+    return structuredClone(state);
+  });
+
+  const openSettings = vi.fn(async () => {
+    calls.push("openSettings");
+  });
+
+  const webRequest = vi.fn(async () => ({
+    running: phoneRunning,
+    config: {
+      enabled: phoneRunning,
+      port: 3000,
+      externalOrigin: "",
+      experimentalEnabled: false,
+    },
+    localUrl: "http://127.0.0.1:3000",
+    experimentalAvailable: false,
+    pending: [],
+    devices: Array.from({ length: phoneDevices }, (_, index) => ({
+      id: `phone-${index + 1}`,
+      name: `Phone ${index + 1}`,
+      createdAt: 1,
+      lastSeenAt: 1,
+    })),
+    relay: { phase: relayPhase },
+  }));
+
+  vi.stubGlobal("agentkibDesktop", {
+    ...window.agentkibDesktop,
+    notifications: {
+      status,
+      update,
+      requestPermission,
+      openSettings,
+      observeSession: vi.fn(async () => undefined),
+    },
+    ...(withWebApi ? { web: { request: webRequest } } : {}),
+  });
+
   render(<NotificationPolicySettings />);
+
   return {
-    request,
-    replacePolicy: (next: Partial<NotificationPolicy>) => {
-      policy = { ...policy, ...next };
+    calls,
+    status,
+    update,
+    requestPermission,
+    openSettings,
+    webRequest,
+    replaceState: (next: Partial<DesktopNotificationSettings>) => {
+      state = {
+        ...state,
+        ...next,
+        policy: next.policy
+          ? {
+              ...state.policy,
+              ...next.policy,
+              categories: { ...state.policy.categories, ...next.policy.categories },
+            }
+          : state.policy,
+      };
     },
   };
 }
 
-describe("desktop notification policy", () => {
-  it("leaves settings unavailable on a host with no versioned policy and renders no Save button", async () => {
-    const { request } = fixture({ supported: false });
-    await screen.findByText("Notification settings are unavailable.");
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
-    expect(request.mock.calls.map(([route]) => route)).toEqual(["access"]);
-  });
+describe("desktop notification settings", () => {
+  it("renders the top-level Notifications sections in order without Save or Refresh buttons", async () => {
+    fixture({ permission: "authorized", desktopEnabled: true });
+    expect(screen.getByRole("heading", { name: "Notifications" })).toBeTruthy();
 
-  it("applies each switch immediately via a single-field patch without a Save button", async () => {
-    const { request, replacePolicy } = fixture();
-    const user = userEvent.setup();
-    const approvals = await screen.findByRole("switch", { name: "Approvals" });
+    await screen.findByRole("switch", { name: "Allow desktop notifications" });
+
+    const switches = screen.getAllByRole("switch").map((element) => {
+      const labelledBy = element.getAttribute("aria-labelledby");
+      return labelledBy ? document.getElementById(labelledBy)?.textContent : null;
+    });
+    expect(switches).toEqual([
+      "Allow desktop notifications",
+      "Push to phone",
+      "Push only when away",
+      "Approvals",
+      "Questions",
+      "Completed turns",
+      "Failed turns",
+      "Worker results",
+      "Quiet hours",
+    ]);
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+    expect(
+      screen.getByRole("switch", { name: "Worker results" }).getAttribute("aria-checked"),
+    ).toBe("false");
+  });
 
-    // Another device disables completed turns before this device toggles approvals.
-    replacePolicy({
-      categories: { approval: true, question: true, completed: false, failed: true },
+  it("commits desktop and phone toggles independently and applies shared single-field patches immediately", async () => {
+    const { update, replaceState } = fixture({ permission: "unknown", desktopEnabled: false });
+    const user = userEvent.setup();
+
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
     });
-    await user.click(approvals);
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await user.click(desktopSwitch);
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ desktopEnabled: true }));
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await user.click(screen.getByRole("switch", { name: "Push to phone" }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ enabled: false }));
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      screen.getByRole("switch", { name: "Push only when away" }).hasAttribute("data-disabled"),
+    ).toBe(true);
+
+    // Another device turns off completed turns before this device toggles approvals.
+    replaceState({
+      policy: {
+        enabled: false,
+        categories: { approval: true, question: true, completed: false, failed: true },
+        workerResults: false,
+        onlyAway: true,
+        quietHours: null,
+      },
+    });
+    await user.click(screen.getByRole("switch", { name: "Approvals" }));
     await waitFor(() =>
-      expect(request).toHaveBeenCalledWith("push/policy", {
-        categories: { approval: false },
-      }),
+      expect(update).toHaveBeenLastCalledWith({ categories: { approval: false } }),
     );
     await waitFor(() =>
       expect(
@@ -108,82 +222,174 @@ describe("desktop notification policy", () => {
       ).toBe("false"),
     );
 
-    await user.click(screen.getByRole("switch", { name: "Notify only when I'm away" }));
+    await user.click(screen.getByRole("switch", { name: "Worker results" }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ workerResults: true }));
+    expect(
+      screen.getByRole("switch", { name: "Worker results" }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  it("persists desktopEnabled intent before requesting permission when not-determined", async () => {
+    const { calls, update, requestPermission } = fixture({
+      permission: "not-determined",
+      desktopEnabled: false,
+      permissionAfterRequest: "authorized",
+    });
+    const user = userEvent.setup();
+
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await user.click(desktopSwitch);
+    await waitFor(() => expect(requestPermission).toHaveBeenCalledOnce());
+
+    expect(update).toHaveBeenCalledWith({ desktopEnabled: true });
+    expect(calls.indexOf('update:{"desktopEnabled":true}')).toBeLessThan(
+      calls.indexOf("requestPermission"),
+    );
+    await waitFor(() => expect(desktopSwitch.getAttribute("aria-checked")).toBe("true"));
+  });
+
+  it("does not request permission if saving desktopEnabled intent fails", async () => {
+    const { requestPermission } = fixture({
+      permission: "not-determined",
+      desktopEnabled: false,
+      failWrite: true,
+    });
+    const user = userEvent.setup();
+
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    await user.click(desktopSwitch);
+
+    await screen.findByText("Save failed");
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("shows denied desktop notifications as off with Open System Settings and restores saved intent on focus", async () => {
+    const { openSettings, status, replaceState } = fixture({
+      permission: "denied",
+      desktopEnabled: true,
+    });
+    const user = userEvent.setup();
+
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(desktopSwitch.hasAttribute("data-disabled")).toBe(true);
+
+    const openButton = screen.getByRole("button", { name: "Open System Settings" });
+    await user.click(openButton);
+    expect(openSettings).toHaveBeenCalledOnce();
+
+    // User grants permission in OS System Settings and refocuses the app window.
+    replaceState({ permission: "authorized", desktopEnabled: true });
+    status.mockClear();
+    await act(async () => {
+      fireEvent(window, new Event("focus"));
+      await status.mock.results[0]!.value;
+    });
+
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(desktopSwitch.hasAttribute("data-disabled")).toBe(false);
+    expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
+  });
+
+  it("omits the desktop notifications row completely when the platform is unsupported", async () => {
+    fixture({ permission: "unsupported", desktopEnabled: false });
+
+    await screen.findByRole("switch", { name: "Push to phone" });
+    expect(screen.queryByRole("switch", { name: "Allow desktop notifications" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "Approvals" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Worker results" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Quiet hours" })).toBeTruthy();
+  });
+
+  it("disables phone-only rows when remote is off or no phone is paired while keeping shared rows editable", async () => {
+    const { update } = fixture({
+      permission: "authorized",
+      desktopEnabled: true,
+      enabled: true,
+      onlyAway: true,
+      phoneRunning: false,
+      phoneDevices: 0,
+      relayPhase: "disabled",
+    });
+    const user = userEvent.setup();
+
+    const phoneSwitch = await screen.findByRole("switch", { name: "Push to phone" });
+    const onlyAwaySwitch = screen.getByRole("switch", { name: "Push only when away" });
+    expect(phoneSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(phoneSwitch.hasAttribute("data-disabled")).toBe(true);
+    expect(onlyAwaySwitch.getAttribute("aria-checked")).toBe("true");
+    expect(onlyAwaySwitch.hasAttribute("data-disabled")).toBe(true);
+
+    // Shared categories and quiet hours remain editable.
+    const approvalSwitch = screen.getByRole("switch", { name: "Approvals" });
+    expect(approvalSwitch.hasAttribute("data-disabled")).toBe(false);
+    await user.click(approvalSwitch);
     await waitFor(() =>
-      expect(request).toHaveBeenLastCalledWith("push/policy", {
-        onlyAway: false,
-      }),
+      expect(update).toHaveBeenLastCalledWith({ categories: { approval: false } }),
+    );
+
+    const quietHoursSwitch = screen.getByRole("switch", { name: "Quiet hours" });
+    expect(quietHoursSwitch.hasAttribute("data-disabled")).toBe(false);
+    await user.click(quietHoursSwitch);
+    await waitFor(() =>
+      expect(update).toHaveBeenLastCalledWith({ quietHours: { start: "22:00", end: "08:00" } }),
     );
   });
 
-  it("validates quiet hours locally and applies valid intervals and clearing immediately", async () => {
-    const { request } = fixture();
+  it("validates quiet hours locally and applies cross-midnight ranges and clearing immediately", async () => {
+    const { update } = fixture();
     const user = userEvent.setup();
+
     await user.click(await screen.findByRole("switch", { name: "Quiet hours" }));
     await waitFor(() =>
-      expect(request).toHaveBeenLastCalledWith("push/policy", {
-        quietHours: { start: "22:00", end: "08:00" },
-      }),
+      expect(update).toHaveBeenLastCalledWith({ quietHours: { start: "22:00", end: "08:00" } }),
     );
 
     const start = screen.getByLabelText<HTMLInputElement>("Quiet hours start");
     expect(start.value).toBe("22:00");
-    request.mockClear();
+    update.mockClear();
+
     fireEvent.change(start, { target: { value: "08:00" } });
-    await screen.findByText("Choose different start and end times.");
-    expect(request).not.toHaveBeenCalled();
+    await screen.findByText("Start and end must differ");
+    expect(update).not.toHaveBeenCalled();
 
     fireEvent.change(start, { target: { value: "21:30" } });
     await waitFor(() =>
-      expect(request).toHaveBeenLastCalledWith("push/policy", {
-        quietHours: { start: "21:30", end: "08:00" },
-      }),
+      expect(update).toHaveBeenLastCalledWith({ quietHours: { start: "21:30", end: "08:00" } }),
     );
 
     await user.click(screen.getByRole("switch", { name: "Quiet hours" }));
-    await waitFor(() =>
-      expect(request).toHaveBeenLastCalledWith("push/policy", { quietHours: null }),
-    );
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith({ quietHours: null }));
   });
 
-  it("refreshes the policy on focus when idle", async () => {
-    const { request, replacePolicy } = fixture();
-    await screen.findByRole("switch", { name: "Approvals" });
-    const approval = screen.getByRole("switch", { name: "Approvals" });
-    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
-    replacePolicy({
-      categories: { approval: false, question: true, completed: true, failed: true },
-    });
-    request.mockClear();
-    await act(async () => {
-      fireEvent(window, new Event("focus"));
-      expect(request.mock.calls).toEqual([["push/policy", undefined]]);
-      await request.mock.results[0]!.value;
-    });
-    expect(approval.getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("shows policy values without enabling writes for a device lacking settings authority", async () => {
-    const { request } = fixture({ fullAccess: false });
-    const enabled = await screen.findByRole("switch", {
-      name: "Send notifications from this computer",
-    });
-    expect(enabled.getAttribute("aria-checked")).toBe("true");
-    expect(enabled.hasAttribute("data-disabled")).toBe(true);
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
-    expect(request.mock.calls.filter(([route]) => route === "push/policy")).toEqual([
-      ["push/policy", undefined],
-    ]);
-  });
-
-  it("retries a failed read and reverts the switch when the host refuses a write", async () => {
+  it("retries a failed read and shows inline Save failed while reverting a failed row", async () => {
     fixture({ failRead: true, failWrite: true });
     const user = userEvent.setup();
-    await screen.findByText("Could not read notification settings.");
+
+    await screen.findByText("Could not read notification settings");
     await user.click(screen.getByRole("button", { name: "Retry" }));
+
     const failedSwitch = await screen.findByRole("switch", { name: "Failed turns" });
     await user.click(failedSwitch);
-    await screen.findByText("Could not save notification settings.");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Save failed");
+    expect(failedSwitch.parentElement?.contains(alert)).toBe(true);
     await waitFor(() => expect(failedSwitch.getAttribute("aria-checked")).toBe("true"));
+  });
+
+  it("renders unavailable state when the desktop notifications bridge is missing", async () => {
+    vi.stubGlobal("agentkibDesktop", undefined);
+    render(<NotificationPolicySettings />);
+    await screen.findByText("Notification settings unavailable");
   });
 });

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { isUtf8 } from "node:buffer";
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -20,6 +19,7 @@ import {
   boundedUnknownFields,
   ClaudeProtocolDiagnostics,
   ClaudeProtocolError,
+  claudeSteeringFrameMismatch,
   ClaudeTurnFailure,
   controlDeny,
   controlError,
@@ -50,10 +50,26 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
 import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
-import { spawnClaudeRunner } from "./claude-runner-spawn";
+import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
+import {
+  ClaudeSteeringDeadline,
+  ClaudeSteeringInputs,
+  ClaudeSteeringVerificationError,
+  type ClaudeSteeringSnapshot,
+} from "./claude-steering";
 
-const MAX_TEXT = 4 * 1024 * 1024;
-const MAX_LINE = 6 * MAX_TEXT + 1024 * 1024;
+import {
+  MAX_LINE,
+  MAX_TEXT,
+  object,
+  parseClaudeFrame,
+  validateClaudeContent,
+  type JsonObject,
+} from "./claude-managed-io";
+import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
+
+export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
+
 const MAX_INTERACTIONS = 1024 * 1024;
 // Stable texts that tests and logs match on.
 const BACKGROUND_REFUSED = "Claude background tasks are unsupported in managed sessions";
@@ -93,8 +109,6 @@ const PERMISSION_KEYS: ReadonlySet<string> = new Set([
 ]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-type JsonObject = Record<string, any>;
-
 function* todoWriteSteps(todos: unknown[]) {
   for (const todo of todos) {
     const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
@@ -133,6 +147,7 @@ export type ClaudeRunnerOptionsSnapshot = {
 };
 export type ClaudeRunnerTerminalResult = {
   turnId: string;
+  steeringIds?: string[];
   success: boolean;
   subtype: string;
   terminalReason: string | null;
@@ -203,8 +218,6 @@ export class ClaudeUndispatchedError extends Error {
     super(message);
   }
 }
-const object = (value: unknown): value is JsonObject =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 /** The text blocks of an assistant message, joined. */
 const claudeText = (content: unknown): string =>
   Array.isArray(content)
@@ -235,7 +248,7 @@ export type ClaudeBackgroundTask = {
   description: string | null;
   startedAt: string;
 };
-export type ClaudeRunnerSnapshot = {
+export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
   subagents?: ClaudeSubagentSnapshot[];
   /** Background commands and sub-agents still running; empty where they are not allowed. */
   backgroundTasks: ClaudeBackgroundTask[];
@@ -351,6 +364,7 @@ export class ClaudeRunnerState {
   // What the CLI has said about the message AgentKib sent (`command_lifecycle`): nothing, that it
   // is queued, or that its turn started. Whatever the CLI does before that is not this turn.
   hostTurnPhase: "queued" | "started" | null = null;
+  #steering = new ClaudeSteeringInputs();
   // Whether the main thread has sent anything in the current turn.
   turnContent = false;
   // Supervision uses real content and tool transitions, independent of the live revision.
@@ -470,6 +484,7 @@ export class ClaudeRunnerState {
       subagents: this.subagentObservation.snapshot(),
       backgroundTasks: [...this.backgroundTasks.values()].map((task) => ({ ...task })),
       turnOrigin: this.turnOrigin,
+      ...this.#steering.snapshot(),
       terminalResult: this.terminalResult ? structuredClone(this.terminalResult) : null,
       lastOutcome: this.lastOutcome,
       model: this.model,
@@ -480,8 +495,8 @@ export class ClaudeRunnerState {
       )!,
       activity: this.activity,
       apiRetry: this.apiRetry ? { ...this.apiRetry } : null,
-      status: this.status,
-      sendEnabled: this.status === "idle" && this.activity !== "compacting",
+      status: this.publicStatus,
+      sendEnabled: this.publicStatus === "idle" && this.activity !== "compacting",
       stopEnabled: this.status !== "idle" && this.turnId.length > 0 && this.reason === null,
       revision: this.revision,
       turnId: this.turnId,
@@ -498,7 +513,8 @@ export class ClaudeRunnerState {
     validateClaudeContent(content);
     if (!uuidPattern.test(turnId)) throw new Error("invalid Claude turn ID");
     if (this.activity === "compacting") throw new ClaudeUndispatchedError();
-    if (this.status !== "idle") throw new Error("Claude session is busy or failed");
+    if (this.status !== "idle" || this.waitingForSteering)
+      throw new Error("Claude session is busy or failed");
     this.#startTurn(turnId, "host");
     return {
       type: "user",
@@ -636,6 +652,24 @@ export class ClaudeRunnerState {
     this.workerToolsComplete = false;
     this.pendingWakes = 0;
     this.hostTurnPhase = null;
+    if (this.status !== "outcome-unknown") this.#steering.clear();
+  }
+
+  get waitingForSteering(): boolean {
+    return this.status === "idle" && this.#steering.pending.size > 0;
+  }
+
+  get publicStatus(): string {
+    return this.waitingForSteering ? "starting" : this.status;
+  }
+
+  steeringDispatched(id: string): void {
+    this.#steering.pending.add(id);
+  }
+
+  confirmSteeringCleanup(): void {
+    this.#steering.confirmCleanup();
+    this.revision++;
   }
 
   steer(content: unknown, requestId: string, turnId: string, revision: number): JsonObject {
@@ -792,6 +826,7 @@ export class ClaudeRunnerState {
     this.lastOutcome = "cancelled";
     this.terminalResult = {
       turnId: this.turnId,
+      ...this.#steering.result(frame, this.turnOrigin === "host" ? this.turnId : undefined),
       success: false,
       subtype: "error_during_execution",
       terminalReason: "cancelled",
@@ -841,6 +876,14 @@ export class ClaudeRunnerState {
     this.finalizedTextBlocks = [];
     if (frame.session_id !== undefined && frame.session_id !== this.sessionId)
       throw new Error("Claude session ID changed unexpectedly");
+    if (
+      frame.type !== "result" &&
+      this.#steering.started.has(this.turnId) &&
+      this.#turnActive() &&
+      frameOrigin(frame).kind === "main" &&
+      claudeSteeringFrameMismatch(frame, this.#steering.started)
+    )
+      throw new ClaudeProtocolError("claude-unrequested-turn", "Claude steering input changed");
     // Display-only child state has its own identities and never advances the parent's revision.
     // In particular, local_agent notifications remain observation-only for pending controls.
     if (frame.type !== "control_request")
@@ -884,7 +927,7 @@ export class ClaudeRunnerState {
           this.#observeOtherThread(frame, origin);
           return null;
         }
-        this.#assertTurnActive("stream_event");
+        this.#assertTurnActive(frame);
         this.turnContent = true;
         // A streamed response means the request a retry was waiting for got through.
         this.apiRetry = null;
@@ -933,7 +976,7 @@ export class ClaudeRunnerState {
           this.#observeOtherThread(frame, origin);
           return null;
         }
-        this.#assertTurnActive("assistant");
+        this.#assertTurnActive(frame);
         this.turnContent = true;
         this.apiRetry = null;
         // The CLI's own message for a rejected login or key (2.1.311: `Not logged in · Please
@@ -1043,6 +1086,7 @@ export class ClaudeRunnerState {
         if (this.interrupting === this.turnId) this.interrupting = null;
         this.terminalResult = {
           turnId: this.turnId,
+          ...this.#steering.result(frame, this.turnOrigin === "host" ? this.turnId : undefined),
           success:
             frame.is_error !== true &&
             frame.subtype === "success" &&
@@ -1191,7 +1235,7 @@ export class ClaudeRunnerState {
           this.#observeOtherThread(frame, origin);
           return null;
         }
-        this.#assertTurnActive("user");
+        this.#assertTurnActive(frame);
         this.turnContent = true;
         const blocks = frame.message?.content;
         if (Array.isArray(blocks))
@@ -1487,12 +1531,14 @@ export class ClaudeRunnerState {
    * turn, so this stops at the first frame. Not after stop() or an idle retirement, which clear
    * `initialized`: the dying process may still flush frames.
    */
-  #assertTurnActive(type: string): void {
+  #assertTurnActive(frame: JsonObject): void {
     if (!this.initialized || this.status !== "idle" || this.#beginSelfTurn()) return;
-    throw new ClaudeProtocolError(
-      "claude-unrequested-turn",
-      `Claude ${type} frame outside an active turn`,
-    );
+    const message = `Claude ${frame.type} frame outside an active turn`;
+    const completedOpener =
+      this.terminalResult?.turnId === this.turnId && this.terminalResult.success;
+    throw this.#steering.missingStart(frame, completedOpener)
+      ? new ClaudeSteeringVerificationError(message)
+      : new ClaudeProtocolError("claude-unrequested-turn", message);
   }
 
   #turnActive(): boolean {
@@ -1505,6 +1551,18 @@ export class ClaudeRunnerState {
    * that turn.
    */
   #commandLifecycle(frame: JsonObject): void {
+    const id = frame.command_uuid;
+    if (typeof id === "string" && this.initialized && frameOrigin(frame).kind === "main") {
+      if (frame.state === "cancelled" && this.#steering.pending.delete(id)) this.revision++;
+      if (frame.state === "started" && this.#steering.pending.delete(id)) {
+        // The native queue can drain into the running turn or begin another one after its result.
+        if (this.status === "idle" && this.reason === null) this.#startTurn(id, "host");
+        if (this.#turnActive()) {
+          this.#steering.started.add(id);
+          this.revision++;
+        }
+      }
+    }
     if (
       this.turnOrigin !== "host" ||
       !this.turnId ||
@@ -1847,50 +1905,12 @@ export class ClaudeRunnerState {
 type ClaudeProcessTree = { terminate(child: ChildProcess): Promise<void> };
 type RunnerLease = { release: () => void };
 
-class UnixProcessGroup implements ClaudeProcessTree {
-  constructor(readonly processGroupId: number) {}
-
-  static attach(child: ChildProcess): UnixProcessGroup {
-    if (!child.pid) throw new Error("owned process has no PID");
-    return new UnixProcessGroup(child.pid);
-  }
-
-  async terminate(child: ChildProcess): Promise<void> {
-    let failure: unknown;
-    try {
-      process.kill(-this.processGroupId, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
-    }
-    try {
-      child.kill("SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
-    }
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.off("close", onClose);
-          reject(new Error("owned process group exit unconfirmed"));
-        }, 2000);
-        const onClose = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        child.once("close", onClose);
-      }).catch((error: unknown) => {
-        failure ??= error;
-      });
-    }
-    if (failure) throw failure;
-  }
-}
-
 /** Persistent Claude CLI stream-json process with an owned-process-tree fence. */
 export class ClaudeManagedRunnerProcess {
   readonly state: ClaudeRunnerState;
-  #child?: ChildProcess;
+  #child?: SupervisedClaudeChild;
   #tree?: ClaudeProcessTree;
+  #steeringCleanupPending = false;
   #lease?: RunnerLease;
   #stopping = false;
   #terminating?: Promise<void>;
@@ -1948,6 +1968,7 @@ export class ClaudeManagedRunnerProcess {
   #wroteUserMessage = false;
   #configuring = false;
   #steeringIds = new Set<string>();
+  #steeringDeadline = new ClaudeSteeringDeadline();
   /** Set while a stop waits for the interrupted turn's result. */
   #interruptEnded?: () => void;
   #reportedResult?: ClaudeRunnerTerminalResult;
@@ -1976,13 +1997,13 @@ export class ClaudeManagedRunnerProcess {
     ) => void,
     readonly options: ClaudeRunnerOptions = {},
   ) {
-    if (process.platform !== "darwin" && process.platform !== "linux")
-      throw new Error("managed Claude process groups require Unix");
+    if (!["darwin", "linux", "win32"].includes(process.platform))
+      throw new Error("managed Claude process supervision is unavailable");
     this.state = new ClaudeRunnerState(sessionId);
     this.state.revision = revision;
     this.state.foregroundBashContract = foregroundBashContract;
-    // Background work runs in sessions of its own, which a process-group signal does not reach.
-    // Only the macOS process-tree supervisor ends it with the worker, so only there is it allowed.
+    // Keep background work on the platform where those native frames and cleanup
+    // have been verified together.
     this.state.backgroundTasksEnabled =
       options.backgroundTasks === true &&
       foregroundBashContract &&
@@ -2045,7 +2066,7 @@ export class ClaudeManagedRunnerProcess {
 
   /** Catalog polling needs only protocol state, without cloning or truncating response text. */
   get status(): string {
-    return this.state.status;
+    return this.state.publicStatus;
   }
 
   get optionsSnapshot(): ClaudeRunnerOptionsSnapshot {
@@ -2228,10 +2249,13 @@ export class ClaudeManagedRunnerProcess {
       await this.#write(user, () => {
         this.state.steer(content, requestId, turnId, revision);
         beforeDispatch?.();
+        // Persist the native input fence before writing to stdin. On failure the ledger
+        // still records an unconfirmed dispatch, even if the frame could not be written.
+        this.state.steeringDispatched(requestId);
         dispatched = true;
+        this.state.revision++;
+        this.onSnapshot(this.state.snapshot());
       });
-      this.state.revision++;
-      this.#notify();
     } catch (error) {
       if (!dispatched) {
         this.#steeringIds.delete(requestId);
@@ -2264,7 +2288,8 @@ export class ClaudeManagedRunnerProcess {
   }
 
   get processId(): number | null {
-    return this.#child?.pid ?? null;
+    const child = this.#child;
+    return (child?.ready ? child.nativePid : child?.pid) ?? null;
   }
 
   get isRetiring(): boolean {
@@ -2317,6 +2342,7 @@ export class ClaudeManagedRunnerProcess {
       this.#retiring ||
       this.#configuring ||
       this.state.status !== "idle" ||
+      this.state.waitingForSteering ||
       this.state.activity === "compacting" ||
       // The worker is still doing something for the session, or about to report on it.
       this.state.backgroundTasks.size > 0 ||
@@ -2544,6 +2570,7 @@ export class ClaudeManagedRunnerProcess {
   async restartForDelegation(revision: number, dispatch: () => void): Promise<void> {
     if (!this.#restartReady()) throw new Error("worker-restart-not-ready");
     if (revision !== this.state.revision) throw new Error("stale-Claude-revision");
+    if (this.state.waitingForSteering) throw new Error("worker-restart-native-input-pending");
     if (this.state.status === "idle") {
       dispatch();
       await this.retireIfInactive();
@@ -2625,6 +2652,7 @@ export class ClaudeManagedRunnerProcess {
 
   #start(executable: string): ChildProcess {
     if (this.#child) throw new Error("Claude runner already started");
+    this.#steeringCleanupPending = false;
     this.#startupFailure = undefined;
     this.#startupRecoveryBlocked = false;
     this.#startupDispatched = false;
@@ -2633,7 +2661,7 @@ export class ClaudeManagedRunnerProcess {
     this.#effectiveSettings = { model: null, effort: null, permissionMode: null };
     this.#observedPermissionMode = null;
     this.#wroteUserMessage = false;
-    let child: ChildProcess;
+    let child: ReturnType<typeof spawnClaudeRunner>;
     try {
       child = spawnClaudeRunner(
         executable,
@@ -2666,6 +2694,7 @@ export class ClaudeManagedRunnerProcess {
           windowsHide: true,
         },
         this.options.mcpConfig,
+        true,
       );
     } catch (error) {
       this.#releaseLease();
@@ -2675,9 +2704,10 @@ export class ClaudeManagedRunnerProcess {
     this.#subagentEpoch = randomUUID();
     try {
       this.#tree =
-        process.platform === "darwin"
+        child.ownedProcessTree ??
+        (process.platform === "darwin"
           ? MacOwnedProcessTree.attach(child)
-          : UnixProcessGroup.attach(child);
+          : UnixProcessGroup.attach(child));
     } catch (error) {
       // A failed spawn has no process identity or descendants. A running root whose tree
       // could not be captured must retain its lease and unknown-state protection.
@@ -3044,6 +3074,7 @@ export class ClaudeManagedRunnerProcess {
           return;
         }
         const reason = errorMessage(error);
+        this.#steeringCleanupPending = error instanceof ClaudeSteeringVerificationError;
         this.#fail(reason, error instanceof ClaudeProtocolError ? error.code : undefined);
         this.#rejectInitialization?.(error instanceof Error ? error : new Error(reason));
       })
@@ -3304,6 +3335,7 @@ export class ClaudeManagedRunnerProcess {
     this.#serializedTail = new Promise<void>((resolve) => (release = resolve));
     await previous;
     try {
+      await child.ready;
       if (frame.type === "user" && this.#verifyPendingDispatch) {
         const verify = this.#verifyPendingDispatch;
         this.#verifyPendingDispatch = undefined;
@@ -3489,6 +3521,9 @@ export class ClaudeManagedRunnerProcess {
   }
 
   #notify(): void {
+    this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
+      this.#fail("claude-steering-start-unconfirmed"),
+    );
     try {
       this.onSnapshot(this.state.snapshot());
     } catch (error) {
@@ -3578,6 +3613,7 @@ export class ClaudeManagedRunnerProcess {
   }
 
   async #terminateWorker(): Promise<void> {
+    this.#steeringDeadline.clear();
     const child = this.#child;
     const tree = this.#tree;
     if (!child) return;
@@ -3593,10 +3629,9 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
     try {
       await tree.terminate(child);
-      // A Unix process-group signal does not cover children that created another group.
-      // Only the owned-tree supervisor confirms all captured descendants have ended.
-      this.#startupCleanupKind =
-        tree instanceof MacOwnedProcessTree ? "mac-owned-process-tree" : undefined;
+      // Only contained trees can prove that no detached descendant remains.
+      const mac = tree instanceof MacOwnedProcessTree;
+      this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
       this.#child = undefined;
       this.#tree = undefined;
       this.#fragments = [];
@@ -3605,6 +3640,14 @@ export class ClaudeManagedRunnerProcess {
       this.#closed = false;
       this.#stopping = false;
       this.#initializing = undefined;
+      if (
+        this.#steeringCleanupPending &&
+        !(tree instanceof UnixProcessGroup) &&
+        !this.#cleanupError
+      ) {
+        this.state.confirmSteeringCleanup();
+        this.#notify();
+      }
     } catch (error) {
       this.#cleanupError = errorMessage(error);
       this.state.fail(`Claude process cleanup unconfirmed: ${this.#cleanupError}`);
@@ -3691,58 +3734,4 @@ function projectCommands(value: unknown): ClaudeRunnerOptionsSnapshot["commands"
       ...(aliases.length ? { aliases } : {}),
     };
   });
-}
-
-export function parseClaudeFrame(line: string | Buffer): JsonObject {
-  const bytes = Buffer.isBuffer(line) ? line : Buffer.from(line);
-  if (bytes.length > MAX_LINE) throw new Error("Claude frame exceeds 25 MiB");
-  if (!isUtf8(bytes)) throw new Error("malformed Claude stream JSON");
-  const value: unknown = JSON.parse(bytes.toString("utf8"));
-  if (!object(value)) throw new Error("malformed Claude stream JSON");
-  return value;
-}
-
-export function validateClaudeContent(content: unknown): void {
-  if (typeof content === "string") {
-    if (!content.trim() || Buffer.byteLength(content) > 128 * 1024)
-      throw new Error("invalid Claude text");
-    return;
-  }
-  if (!Array.isArray(content) || content.length === 0 || content.length > 32)
-    throw new Error("invalid Claude input blocks");
-  let textBytes = 0;
-  let imageBytes = 0;
-  for (const block of content) {
-    if (!object(block)) throw new Error("unsupported Claude input block");
-    if (block.type === "text") {
-      if (Object.keys(block).length !== 2 || typeof block.text !== "string" || !block.text.trim())
-        throw new Error("invalid Claude text block");
-      textBytes += Buffer.byteLength(block.text);
-      continue;
-    }
-    if (block.type !== "image" || Object.keys(block).length !== 2 || !object(block.source))
-      throw new Error("unsupported Claude input block");
-    const { type, media_type: mediaType, data } = block.source;
-    if (Object.keys(block.source).length !== 3 || type !== "base64" || typeof data !== "string")
-      throw new Error("invalid Claude image source");
-    if (data.length > Math.ceil((4 * 1024 * 1024) / 3) * 4)
-      throw new Error("Claude image exceeds 4 MiB");
-    const bytes = Buffer.from(data, "base64");
-    if (!bytes.length || bytes.length > 4 * 1024 * 1024)
-      throw new Error("Claude image exceeds 4 MiB");
-    if (bytes.toString("base64") !== data) throw new Error("invalid Claude image data");
-    const valid =
-      (mediaType === "image/png" &&
-        bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-      (mediaType === "image/jpeg" && bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) ||
-      (mediaType === "image/gif" &&
-        ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString())) ||
-      (mediaType === "image/webp" &&
-        bytes.subarray(0, 4).toString() === "RIFF" &&
-        bytes.subarray(8, 12).toString() === "WEBP");
-    if (!valid) throw new Error("Claude image format mismatch");
-    imageBytes += bytes.length;
-  }
-  if (textBytes > 128 * 1024) throw new Error("Claude text exceeds 128 KiB");
-  if (imageBytes > 12 * 1024 * 1024) throw new Error("Claude images exceed 12 MiB");
 }

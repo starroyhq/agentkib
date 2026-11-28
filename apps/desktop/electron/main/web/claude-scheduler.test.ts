@@ -13,7 +13,13 @@ import { createWebControlState, HOSTED_ORIGIN, WebAccessService } from "./servic
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  vi.useRealTimers();
 });
+
+function useScheduleClock() {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+}
+
 function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
   const session: ClaudeScheduledSession = {
     sessionId: "session",
@@ -519,62 +525,408 @@ describe("shared Claude host scheduler", () => {
     await f.scheduler.invalidate("desktop-local", "access-downgraded");
     expect(f.operations()).toEqual([]);
   });
-  it("does not consume work after workspace, attachment or device authorization fails", async () => {
+  it("backs off authorization failures and wakes only for a relevant grant change", async () => {
+    useScheduleClock();
     const f = fixture();
-    vi.mocked(f.authority.authorize).mockRejectedValueOnce(new Error("attachment revoked"));
+    const authorize = vi
+      .mocked(f.authority.authorize)
+      .mockRejectedValue(new Error("attachment denied"));
     await f.scheduler.tick();
-    expect(f.operations()).not.toContain("schedule-prepare");
-    expect(f.operations()).not.toContain("schedule-dispatch");
-    expect(f.operations()).not.toContain("schedule-invalidate");
-    expect(f.operations()).toContain("schedule-pause");
+    for (let i = 0; i < 4; i++) {
+      vi.setSystemTime(Date.now() + 1_000);
+      await f.scheduler.tick();
+    }
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(f.operations()).toEqual(Array(5).fill("schedule-list"));
     expect(f.authority.release).toHaveBeenCalledOnce();
+
+    f.scheduler.authorizationChanged("other-device");
+    await f.scheduler.tick();
+    expect(authorize).toHaveBeenCalledOnce();
+    authorize.mockResolvedValue(undefined);
+    const before = f.operations().length;
+    f.scheduler.authorizationChanged("phone");
+    await f.scheduler.tick();
+    expect(f.operations().slice(before)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    expect(authorize).toHaveBeenCalledTimes(3);
   });
-  it.each(["schedule-prepare", "schedule-dispatch"])(
-    "does not invalidate the local owner when %s loses its reply",
-    async (failedOperation) => {
+
+  it("coalesces a grant change during an in-flight authorization into one fresh attempt", async () => {
+    useScheduleClock();
+    const f = fixture();
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    let rejectFirstGrant!: (error: Error) => void;
+    const firstGrant = new Promise<void>((_, reject) => {
+      rejectFirstGrant = reject;
+    });
+    const authorize = vi.mocked(f.authority.authorize).mockImplementationOnce(() => {
+      signalStarted();
+      return firstGrant;
+    });
+    const tick = f.scheduler.tick();
+    await started;
+    f.scheduler.authorizationChanged("phone");
+    f.scheduler.authorizationChanged("phone");
+    rejectFirstGrant(new Error("previous grant denied"));
+    await tick;
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    expect(authorize).toHaveBeenCalledTimes(3);
+  });
+
+  it("fences its unused Claude permit when the second authorization fails", async () => {
+    useScheduleClock();
+    const f = fixture();
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation((input) =>
+      (input as { operation: string }).operation === "schedule-recover"
+        ? Promise.resolve({ status: "not-dispatched" })
+        : invoke(input),
+    );
+    vi.mocked(f.authority.authorize)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("attachment denied"));
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-recover"]);
+    expect(f.invoke).toHaveBeenLastCalledWith(
+      expect.objectContaining({ permitId: "permit", requestId: "request" }),
+    );
+    await f.scheduler.tick();
+    expect(f.operations()).toHaveLength(4);
+    f.scheduler.authorizationChanged("phone");
+    await f.scheduler.tick();
+    expect(f.operations().slice(4)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+  });
+
+  it("caps the exponential retry delay even as revision and request ID change", async () => {
+    useScheduleClock();
+    const f = fixture(undefined, "agentkib-local-owner");
+    const initialTime = Date.now();
+    const attempts: number[] = [];
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation !== "schedule-prepare") return invoke(input);
+      attempts.push(Date.now() - initialTime);
+      f.session.revision += 2;
+      f.session.next!.requestId = `request-${attempts.length}`;
+      throw new Error("temporary prepare failure");
+    });
+    await f.scheduler.tick();
+    const due = [0, 5_000, 15_000, 35_000, 75_000, 155_000, 275_000, 395_000];
+    for (const [index, time] of due.entries()) {
+      if (index === 0) continue;
+      vi.setSystemTime(initialTime + time - 1);
+      await f.scheduler.tick();
+      expect(attempts).toHaveLength(index);
+      vi.setSystemTime(initialTime + time);
+      await f.scheduler.tick();
+      expect(attempts).toEqual(due.slice(0, index + 1));
+    }
+    expect(f.operations()).not.toContain("schedule-pause");
+    expect(f.operations()).not.toContain("schedule-dispatch");
+  });
+
+  it("wakes on handback without dispatching a released session", async () => {
+    useScheduleClock();
+    const f = fixture();
+    let released = false;
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation((input) =>
+      released && (input as { operation: string }).operation === "schedule-list"
+        ? Promise.resolve({ sessions: [] })
+        : invoke(input),
+    );
+    vi.mocked(f.authority.authorize).mockRejectedValueOnce(
+      new Error("temporary authorization failure"),
+    );
+    await f.scheduler.tick();
+    released = true;
+    f.scheduler.sessionReleased("session");
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-list"]);
+    released = false;
+    await f.scheduler.tick();
+    expect(f.operations().slice(2)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+  });
+  it("does not pause or invalidate the local queue when a prepare loses its reply", async () => {
+    const f = fixture(undefined, "agentkib-local-owner");
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "schedule-prepare")
+        throw new Error("runtime request timed out");
+      return invoke(input);
+    });
+
+    await f.scheduler.tick();
+
+    expect(f.operations()).toEqual(["schedule-list", "schedule-prepare"]);
+    expect(f.authority.release).toHaveBeenCalledExactlyOnceWith("session");
+  });
+
+  it.each(["schedule-permit-unavailable", "stale-Claude-revision"])(
+    "looks up %s before backing off an undispatched item",
+    async (reason) => {
+      useScheduleClock();
       const f = fixture(undefined, "agentkib-local-owner");
       const invoke = f.invoke.getMockImplementation()!;
+      let first = true;
       f.invoke.mockImplementation(async (input) => {
-        if ((input as { operation: string }).operation === failedOperation)
-          throw new Error("runtime request timed out");
+        const { operation } = input as { operation: string };
+        if (operation === "schedule-dispatch" && first) {
+          first = false;
+          throw new Error(reason);
+        }
+        if (operation === "schedule-recover") return { status: "not-dispatched" };
         return invoke(input);
       });
 
       await f.scheduler.tick();
+      expect(f.operations()).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+        "schedule-recover",
+      ]);
+      expect(f.invoke).toHaveBeenLastCalledWith({
+        operation: "schedule-recover",
+        sessionId: "session",
+        itemId: "work",
+        requestId: "request",
+        deviceId: "agentkib-local-owner",
+        runtimeBootId: "runtime",
+        permitId: "permit",
+      });
 
-      expect(f.operations()).not.toContain("schedule-invalidate");
-      expect(f.operations().filter((operation) => operation === "schedule-dispatch")).toHaveLength(
-        failedOperation === "schedule-dispatch" ? 1 : 0,
-      );
-      expect(f.invoke).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          operation: "schedule-pause",
-          sessionId: "session",
-          reason:
-            failedOperation === "schedule-dispatch"
-              ? "scheduled-outcome-unknown"
-              : "authorization-or-prepare-failed",
-        }),
-      );
+      vi.setSystemTime(Date.now() + 4_999);
+      await f.scheduler.tick();
+      expect(f.operations().slice(4)).toEqual(["schedule-list"]);
+      vi.setSystemTime(Date.now() + 1);
+      await f.scheduler.tick();
+      expect(f.operations().slice(5)).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+      ]);
+      expect(f.authority.authorize).toHaveBeenCalledTimes(4);
     },
   );
-  it("pauses an unknown dispatch and never retries it within the same tick", async () => {
+
+  it.each(["not-dispatched", "dispatched", "unknown"] as const)(
+    "checks the same request after the 20-second host timeout (%s)",
+    async (status) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        const f = fixture();
+        const invoke = f.invoke.getMockImplementation()!;
+        let start!: () => void;
+        let finish!: (reply: unknown) => void;
+        const started = new Promise<void>((resolve) => {
+          start = resolve;
+        });
+        const delayed = new Promise<unknown>((resolve) => {
+          finish = resolve;
+        });
+        f.invoke.mockImplementation(async (input) => {
+          const { operation } = input as { operation: string };
+          if (operation === "schedule-dispatch" && f.session.next?.requestId === "request") {
+            start();
+            return delayed;
+          }
+          if (operation === "schedule-recover") {
+            if (status === "dispatched") f.session.next = null;
+            if (status === "unknown") f.session.paused = true;
+            return { status };
+          }
+          return invoke(input);
+        });
+
+        const tick = f.scheduler.tick();
+        await started;
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(f.operations().at(-1)).toBe("schedule-dispatch");
+        await vi.advanceTimersByTimeAsync(1);
+        await tick;
+        expect(f.invoke).toHaveBeenLastCalledWith(
+          expect.objectContaining({ operation: "schedule-recover", requestId: "request" }),
+        );
+
+        // A delayed original reply has no effect on the verified outcome.
+        finish({ accepted: status === "dispatched" });
+        if (status === "not-dispatched") {
+          f.session.next!.requestId = "verified-next-attempt";
+          vi.setSystemTime(Date.now() + 5_000);
+        }
+        await f.scheduler.tick();
+        expect(f.operations()).not.toContain("schedule-pause");
+        expect(
+          f.operations().filter((operation) => operation === "schedule-dispatch"),
+        ).toHaveLength(status === "not-dispatched" ? 2 : 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries a lost recovery lookup, not the potentially dispatched input", async () => {
+    useScheduleClock();
     const f = fixture();
+    const invoke = f.invoke.getMockImplementation()!;
+    let lookupCount = 0;
     f.invoke.mockImplementation(async (input) => {
-      const value = input as Record<string, unknown>;
-      if (value.operation === "schedule-list") return { sessions: [f.session] };
-      if (value.operation === "schedule-prepare")
-        return {
-          accepted: true,
-          permitId: "permit",
-          expectedRevision: 8,
-          runtimeBootId: "runtime",
-        };
-      if (value.operation === "schedule-dispatch") throw new Error("response lost");
-      return { accepted: true };
+      const { operation } = input as { operation: string };
+      if (operation === "schedule-dispatch" && lookupCount === 0) throw new Error("response lost");
+      if (operation === "schedule-recover") {
+        if (++lookupCount === 1) throw new Error("runtime unavailable");
+        return { status: "not-dispatched" };
+      }
+      return invoke(input);
     });
+
     await f.scheduler.tick();
-    expect(f.operations().filter((operation) => operation === "schedule-dispatch")).toHaveLength(1);
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+      "schedule-recover",
+      "schedule-recover",
+      "schedule-list",
+    ]);
+    vi.setSystemTime(Date.now() + 5_000);
+    await f.scheduler.tick();
+    expect(f.operations().slice(6)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+  });
+
+  it("retains one underlying lookup when the host deadline stops waiting for it", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const f = fixture();
+      const invoke = f.invoke.getMockImplementation()!;
+      let startLookup!: () => void;
+      let finishLookup!: (status: unknown) => void;
+      const lookupStarted = new Promise<void>((resolve) => {
+        startLookup = resolve;
+      });
+      const response = new Promise<unknown>((resolve) => {
+        finishLookup = resolve;
+      });
+      f.invoke.mockImplementation(async (input) => {
+        const { operation } = input as { operation: string };
+        if (operation === "schedule-dispatch" && !f.operations().includes("schedule-recover"))
+          throw new Error("response lost");
+        if (operation === "schedule-recover") {
+          startLookup();
+          return response;
+        }
+        return invoke(input);
+      });
+
+      const tick = f.scheduler.tick();
+      await lookupStarted;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await tick;
+      await f.scheduler.tick();
+      expect(f.operations()).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+        "schedule-recover",
+        "schedule-list",
+      ]);
+
+      const actualLookup = f.invoke.mock.results[3]!.value;
+      finishLookup({ status: "not-dispatched" });
+      await actualLookup;
+      vi.setSystemTime(Date.now() + 5_000);
+      await f.scheduler.tick();
+      expect(f.operations().slice(5)).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules an unrelated session while the original receipt lookup is pending", async () => {
+    const f = fixture();
+    const another = structuredClone(f.session);
+    another.sessionId = "another";
+    const invoke = f.invoke.getMockImplementation()!;
+    let startAnother!: () => void;
+    let finishLookup!: (status: unknown) => void;
+    const anotherStarted = new Promise<void>((resolve) => {
+      startAnother = resolve;
+    });
+    const pendingLookup = new Promise<unknown>((resolve) => {
+      finishLookup = resolve;
+    });
+    f.invoke.mockImplementation(async (input) => {
+      const { operation, sessionId } = input as { operation: string; sessionId?: string };
+      if (operation === "schedule-list") return { sessions: [f.session, another] };
+      if (operation === "schedule-recover") return pendingLookup;
+      if (operation === "schedule-dispatch") {
+        if (sessionId === "session") throw new Error("response lost");
+        startAnother();
+      }
+      return invoke(input);
+    });
+
+    const tick = f.scheduler.tick();
+    await anotherStarted;
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+      "schedule-recover",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    finishLookup({ status: "unknown" });
+    await tick;
+  });
+
+  it("retains the existing unknown dispatch pause for the other schedulers", async () => {
+    const f = fixture("codex");
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "schedule-dispatch")
+        throw new Error("response lost");
+      return invoke(input);
+    });
+
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+      "schedule-pause",
+    ]);
     expect(f.invoke).toHaveBeenLastCalledWith(
       expect.objectContaining({ operation: "schedule-pause", reason: "scheduled-outcome-unknown" }),
     );

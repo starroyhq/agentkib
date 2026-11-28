@@ -11,6 +11,7 @@ import {
   ClaudeUndispatchedError,
 } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import * as supervisor from "../../../packages/backend/src/agents/claude/claude-runner-supervisor";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
@@ -36,6 +37,11 @@ beforeEach(() => {
   startupSpawn = createStartupClaudeSpawn();
   vi.spyOn(childProcesses, "spawn").mockImplementation(startupSpawn.spawn);
   syncBuiltinESMExports();
+  // These fixtures inject failures at the raw CLI spawn/stdio boundary. Containment
+  // and its proof are covered separately with a real supervisor on Linux.
+  vi.spyOn(supervisor, "spawnClaudeSupervisor").mockImplementation((file, args, options) =>
+    childProcesses.spawn(file, args, options),
+  );
 });
 afterEach(async () => {
   vi.restoreAllMocks();

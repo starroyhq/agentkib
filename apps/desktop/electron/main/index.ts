@@ -72,10 +72,12 @@ import type { QuitRequest } from "../api";
 import { readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
 import { SkillSyncCoordinator } from "./skill-sync-coordinator";
 import { StartupBenchmark } from "./startup-benchmark";
+import { showStartupFailure } from "./startup-failure";
 import { firstCloseDecision } from "./close-behavior";
 import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
-import { LOCAL_PREVIEW_FRAME_SOURCES, allowLocalPreviewFraming } from "./live-preview-frames";
+import { allowLocalPreviewFraming } from "./live-preview-frames";
+import { registerRendererProtocol } from "./renderer-protocol";
 import {
   optionalCloseBehavior,
   optionalPositiveInteger,
@@ -145,12 +147,12 @@ let closeBehavior: "minimize-to-tray" | "quit" | undefined;
 let appIconPreference: "white" | "black" = "white";
 let applicationInitialized = false;
 let applicationInitialization: Promise<void> | undefined;
-let startupFailureWindow: BrowserWindow | undefined;
 let ipcHandlersRegistered = false;
 let closePromptOpen = false;
-let benchmarkCompletionStarted = false;
 let rendererUnresponsive = false;
-const startupBenchmark = new StartupBenchmark();
+const startupBenchmark = new StartupBenchmark(() => {
+  quitApproved = true;
+});
 const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime: requireRuntime });
 const costObservation = new CostObservation(requireRuntime);
 const nativeMemoryObservation = new NativeMemoryObservation(requireRuntime);
@@ -395,14 +397,16 @@ async function startApplication(): Promise<void> {
     else conversationHub?.notification(method, params);
   });
   selectedRuntimeHost.on("request-completed", (method: string) => {
+    const workspaceChanged = new Set<string>([
+      RUNTIME_METHODS.addWorkspace,
+      RUNTIME_METHODS.excludeWorkspace,
+      RUNTIME_METHODS.restoreExcludedWorkspace,
+    ]).has(method);
+    if (workspaceChanged) sharedControl.claudeScheduler?.authorizationChanged();
     if (
-      new Set<string>([
-        RUNTIME_METHODS.addWorkspace,
-        RUNTIME_METHODS.excludeWorkspace,
-        RUNTIME_METHODS.restoreExcludedWorkspace,
-        RUNTIME_METHODS.clearSessionIndex,
-        RUNTIME_METHODS.setSessionIndexEnabled,
-      ]).has(method)
+      workspaceChanged ||
+      method === RUNTIME_METHODS.clearSessionIndex ||
+      method === RUNTIME_METHODS.setSessionIndexEnabled
     )
       conversationHub?.scopesChanged();
   });
@@ -656,30 +660,7 @@ function registerApplicationIpc(dataDir: string): void {
   handle("agentkib:runtime:retry", async () => {
     await requireRuntime().retry();
   });
-  handle("agentkib:benchmark:mark", async (event, name: unknown) => {
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
-    if (
-      name !== "renderer-first-commit" &&
-      name !== "home-data-ready" &&
-      name !== "home-data-failed"
-    )
-      return;
-    if (name === "home-data-failed") {
-      if (startupBenchmark.enabled) {
-        process.stderr.write("AgentKib benchmark failed because a required home query failed.\n");
-        app.exit(1);
-      }
-      return;
-    }
-    startupBenchmark.mark(name);
-    if (name === "renderer-first-commit") {
-      startupBenchmark.mark("window-shown");
-      mainWindow.show();
-    }
-    if (name === "home-data-ready") {
-      await completeStartupBenchmarkWhenReady();
-    }
-  });
+  startupBenchmark.registerIpc(handle, () => mainWindow);
   registerRuntimeIpc({
     runtime: requireRuntime,
     assertTrustedRenderer,
@@ -1079,12 +1060,12 @@ function registerHomeIpc(): void {
   forward("agentkib:home:remove-scan-root", RUNTIME_METHODS.removeScanRoot, (id: unknown) => ({
     id: requireString(id, "id"),
   }));
-  handle("agentkib:home:refresh-discovery", (_event, force: unknown) => {
-    return requireRefreshCoordinator().request(
-      "discovery",
+  handle("agentkib:home:refresh-discovery", (_event, force: unknown, waitForCurrent: unknown) =>
+    requireRefreshCoordinator().requestDiscovery(
       force === undefined ? true : requireBoolean(force, "force"),
-    );
-  });
+      waitForCurrent === undefined ? false : requireBoolean(waitForCurrent, "waitForCurrent"),
+    ),
+  );
   forward("agentkib:home:discovery-report", RUNTIME_METHODS.discoveryReport);
   forward("agentkib:home:excluded-workspaces", RUNTIME_METHODS.listExcludedWorkspaces);
   forward("agentkib:home:remote-gateways", RUNTIME_METHODS.listRemoteGateways);
@@ -1423,7 +1404,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   window.once("ready-to-show", () => {
     startupBenchmark.mark("window-shown");
     if (!window.isVisible()) window.show();
-    void completeStartupBenchmarkWhenReady();
+    void startupBenchmark.completeWhenReady();
   });
   window.once("closed", () => {
     if (mainWindow === window) {
@@ -1437,23 +1418,6 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   if (initialSessionId)
     location.hash = "/sessions?" + new URLSearchParams({ sessionId: initialSessionId });
   await window.loadURL(location.href);
-}
-
-async function completeStartupBenchmarkWhenReady(): Promise<void> {
-  if (
-    benchmarkCompletionStarted ||
-    !startupBenchmark.enabled ||
-    !startupBenchmark.hasMark("window-shown") ||
-    !startupBenchmark.hasMark("home-data-ready")
-  ) {
-    return;
-  }
-  benchmarkCompletionStarted = true;
-  await startupBenchmark.complete();
-  if (process.env.AGENTKIB_BENCHMARK_EXIT_AFTER_READY === "1") {
-    quitApproved = true;
-    app.quit();
-  }
 }
 
 async function showFirstClosePrompt(window: BrowserWindow): Promise<void> {
@@ -1520,36 +1484,6 @@ function rendererUrl(surface?: "menubar"): string {
   return url.toString();
 }
 
-async function registerRendererProtocol(): Promise<void> {
-  const rendererRoot = path.resolve(app.getAppPath(), "dist");
-  await protocol.handle("app", async (request) => {
-    const url = new URL(request.url);
-    if (url.host !== "bundle") return new Response("Not found", { status: 404 });
-
-    const relativePath = decodeURIComponent(url.pathname).replace(/^\/+/, "") || "index.html";
-    let assetPath = path.resolve(rendererRoot, relativePath);
-    if (!isWithin(rendererRoot, assetPath)) return new Response("Forbidden", { status: 403 });
-
-    let contents: Buffer;
-    try {
-      contents = await readFile(assetPath);
-    } catch {
-      // 路由走 hash history，只有无扩展名的路径才可能是页面入口。缺失的脚本、样式等
-      // 资源直接 404，否则会以 200 + HTML 返回，报错变成难以排查的语法错误。
-      if (path.extname(relativePath)) return new Response("Not found", { status: 404 });
-      assetPath = path.join(rendererRoot, "index.html");
-      contents = await readFile(assetPath);
-    }
-
-    return new Response(contents as unknown as BodyInit, {
-      headers: {
-        "content-type": contentType(assetPath),
-        "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:*; media-src blob: http://127.0.0.1:*; frame-src http://127.0.0.1:* ${LOCAL_PREVIEW_FRAME_SOURCES}; font-src 'self' data:; connect-src 'self'; object-src 'none'`,
-      },
-    });
-  });
-}
-
 function resolveQuotaSidecar(): string {
   if (process.env.AGENTKIB_QUOTA_SIDECAR) return process.env.AGENTKIB_QUOTA_SIDECAR;
   if (app.isPackaged) {
@@ -1583,38 +1517,12 @@ function applyApplicationIcon(preference: "white" | "black"): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setIcon(image);
 }
 
-function normalizeSystemLocale(
-  locale: string | undefined,
-): "zh-CN" | "zh-Hant" | "ja-JP" | "en-US" {
+function normalizeSystemLocale(locale: string | undefined): SupportedLocale {
   const normalized = locale?.replaceAll("_", "-").toLowerCase() ?? "";
   if (/^(zh|yue)-(hant|tw|hk|mo)(-|$)/.test(normalized)) return "zh-Hant";
   if (/^zh-(hans|cn|sg)(-|$)/.test(normalized) || normalized === "zh") return "zh-CN";
   if (normalized === "ja" || normalized.startsWith("ja-")) return "ja-JP";
   return "en-US";
-}
-
-async function showStartupFailure(error: unknown): Promise<void> {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`AgentKib failed to start: ${message}\n`);
-  if (!app.isReady()) return;
-
-  if (startupFailureWindow && !startupFailureWindow.isDestroyed()) {
-    startupFailureWindow.focus();
-    return;
-  }
-
-  const window = new BrowserWindow({
-    title: "AgentKib startup error",
-    width: 720,
-    height: 420,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
-  });
-  startupFailureWindow = window;
-  window.once("closed", () => {
-    if (startupFailureWindow === window) startupFailureWindow = undefined;
-  });
-  const html = `<!doctype html><meta charset="utf-8"><title>AgentKib startup error</title><style>body{font:14px system-ui;background:#111;color:#eee;padding:32px}code{white-space:pre-wrap;color:#fca5a5}</style><h1>AgentKib could not start</h1><p>The backend did not become ready.</p><code>${escapeHtml(message)}</code>`;
-  await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
 async function handleStartupFailure(error: unknown): Promise<void> {
@@ -1625,44 +1533,6 @@ async function handleStartupFailure(error: unknown): Promise<void> {
     return;
   }
   await showStartupFailure(error);
-}
-
-function isWithin(root: string, candidate: string): boolean {
-  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
-}
-
-function contentType(filePath: string): string {
-  switch (path.extname(filePath)) {
-    case ".html":
-      return "text/html; charset=utf-8";
-    case ".js":
-      return "text/javascript; charset=utf-8";
-    case ".css":
-      return "text/css; charset=utf-8";
-    case ".json":
-      return "application/json; charset=utf-8";
-    case ".svg":
-      return "image/svg+xml";
-    case ".png":
-      return "image/png";
-    case ".woff2":
-      return "font/woff2";
-    default:
-      return "application/octet-stream";
-  }
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    const entities: Record<string, string> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#039;",
-    };
-    return entities[character];
-  });
 }
 
 function isAccountStatusRequest(input: unknown): boolean {

@@ -34,6 +34,7 @@ function needsFor(mode, result = mode === "docs" ? "skipped" : "success") {
     checks: { result },
     desktop: { result },
     safety: { result },
+    macos: { result },
     web: { result },
   };
 }
@@ -347,7 +348,7 @@ test("gate accepts only complete full success or deliberately skipped docs leave
   assert.equal(evaluateGate(needsFor("full")), true);
   assert.equal(evaluateGate(needsFor("docs")), true);
   for (const mode of ["full", "docs"]) {
-    for (const key of ["changes", "checks", "desktop", "safety", "web"]) {
+    for (const key of ["changes", "checks", "desktop", "safety", "macos", "web"]) {
       for (const result of ["failure", "cancelled", "unknown", "", undefined]) {
         const needs = needsFor(mode);
         needs[key].result = result;
@@ -357,7 +358,7 @@ test("gate accepts only complete full success or deliberately skipped docs leave
       delete needs[key];
       assert.equal(evaluateGate(needs), false, `${mode}/${key}/missing`);
     }
-    for (const key of ["checks", "desktop", "safety", "web"]) {
+    for (const key of ["checks", "desktop", "safety", "macos", "web"]) {
       const needs = needsFor(mode);
       needs[key].result = mode === "full" ? "skipped" : "success";
       assert.equal(evaluateGate(needs), false, `${mode}/${key}/unexpected`);

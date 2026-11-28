@@ -106,7 +106,11 @@ import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
 import { requestProjectAgent } from "./project-agent-request";
 import { HttpError } from "./http-error";
 import { newPairingCode, tryPairingCode, type PairingCode } from "./pairing-code";
-import { continuationPreflightReason } from "./continuation-reason";
+import {
+  continuationPreflightReason,
+  continuationRuntimeRefusal,
+  sendAdmissionRefusal,
+} from "./continuation-reason";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
 import { fileReferencePath, fileReferenceTargets } from "./markdown-links";
 import {
@@ -980,6 +984,7 @@ export class WebAccessService {
       if (sessionId) this.active.add(sessionId);
     }
     let dispatched = false;
+    let released = false;
     let approvalAudit: SessionApprovalAuditContext | undefined =
       this.options.sessionRequest && (operation === "approve" || operation === "answer")
         ? { source: { kind: "desktop", deviceId: CLAUDE_LOCAL_OWNER } }
@@ -1049,6 +1054,7 @@ export class WebAccessService {
             (operation === "receipt" &&
               value.found === true &&
               ["accepted", REMOTE_CONTROL_OUTCOMES.notDispatched].includes(String(value.status))));
+        released = operation === "release" && dispatched && acknowledged && value.accepted === true;
         if (operation === "reconcile" && settledSession && value.reconciled === true) {
           this.settleSessionOutcomes(settledSession);
         } else if (
@@ -1068,6 +1074,7 @@ export class WebAccessService {
         if (sessionId) this.active.delete(sessionId);
         this.admission = false;
         this.notifyControlChanged(sessionId ?? "");
+        if (released && sessionId) this.scheduler?.sessionReleased(sessionId);
       }
     }
   }
@@ -2065,6 +2072,13 @@ export class WebAccessService {
         break;
       case "configure": {
         const config = this.validateConfig(input);
+        const wasListening = this.server?.listening === true;
+        const previousWorkspaces = new Set(this.config.allowedWorkspaceIds);
+        const workspaceIds = config.allowedWorkspaceIds ?? [];
+        const grantsChanged =
+          this.config.experimentalEnabled !== config.experimentalEnabled ||
+          previousWorkspaces.size !== workspaceIds.length ||
+          workspaceIds.some((id) => !previousWorkspaces.has(id));
         await this.shutdown(this.options.mode === "lan" ? "lan-pairing-reset" : undefined);
         if (this.options.mode === "lan") {
           this.browsers.clear();
@@ -2075,7 +2089,11 @@ export class WebAccessService {
         for (const browser of this.browsers.values()) browser.pending = undefined;
         await this.save();
         this.error = undefined;
-        if (config.enabled) await this.start();
+        if (config.enabled) await this.start(true, !wasListening);
+        const listenerStarted = !wasListening && this.server?.listening === true;
+        if (grantsChanged && !listenerStarted && this.options.mode !== "lan")
+          for (const { device } of this.credentials)
+            if (!this.isFullAccess(device)) this.scheduler?.authorizationChanged(device.id);
         break;
       }
       case "generate-code":
@@ -2103,6 +2121,8 @@ export class WebAccessService {
         // 重连时会重新同步权限；不发 access-ended，否则客户端会当成被注销。
         this.endStreams(credential.hash, null);
         this.livePreview?.revokeDevice(input.id);
+        if (accessLevelOf(previous) !== input.access)
+          this.scheduler?.authorizationChanged(input.id);
         break;
       }
       case "approve": {
@@ -2620,7 +2640,7 @@ export class WebAccessService {
     this.persistence = result.catch(() => undefined);
     return result;
   }
-  private async start(connectRelay = true) {
+  private async start(connectRelay = true, wakeScheduledDevices = true) {
     if (this.disposed) return;
     this.error = undefined;
     if (
@@ -2703,6 +2723,8 @@ export class WebAccessService {
       server.on("error", () => {
         this.error = REMOTE_ERROR_CODES.webServerError;
       });
+      if (wakeScheduledDevices && this.options.mode !== "lan")
+        for (const { device } of this.credentials) this.scheduler?.authorizationChanged(device.id);
     } catch (error) {
       // A preview/relay initialization failure must not leave a half-started listener.
       if (this.server === server) await this.shutdown();
@@ -6076,7 +6098,8 @@ export class WebAccessService {
       params.sessionId = this.field(body.sessionId);
     }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    if (agent === "claude-code" && operation === "release") {
+    const releasing = agent === "claude-code" && operation === "release";
+    if (releasing) {
       if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
       const live = (await this.runtime({
@@ -6141,6 +6164,13 @@ export class WebAccessService {
         // before a session id is known. Wake receipt reconciliation in either case.
         this.notifyControlChanged(sessionId ?? "");
       });
+    if (releasing && sessionId)
+      void pending.then(
+        (reply) => {
+          if (snapshotField(reply, "accepted") === true) this.scheduler?.sessionReleased(sessionId);
+        },
+        () => undefined,
+      );
     const result = (await observeLateClaudeReconcile(
       this.runtime(params, pending),
       pending,
@@ -7815,13 +7845,7 @@ export class WebAccessService {
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
         if (!claudeReplay && operation === "send" && snapshot.sendEnabled !== true)
-          throw new HttpError(
-            409,
-            continuationPreflightReason(
-              snapshotField(snapshot, "ownershipReason") ?? snapshotField(snapshot, "reason"),
-              REMOTE_ERROR_CODES.controlUnavailable,
-            ),
-          );
+          throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
         if (
           !claudeReplay &&
           operation === "stop" &&
@@ -8168,13 +8192,7 @@ export class WebAccessService {
               REMOTE_ERROR_CODES.interactionStateChanged,
             );
           }
-          throw new HttpError(
-            409,
-            continuationPreflightReason(
-              (result as { reason?: string; error?: string }).reason ??
-                (result as { error?: string }).error,
-            ),
-          );
+          throw new HttpError(409, ...continuationRuntimeRefusal(result));
         }
         this.grant(hash, permission);
         if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);

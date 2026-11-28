@@ -27,7 +27,7 @@ describe("SettingsSidebar v9 navigation", () => {
     expect(screen.getByRole("button", { name: "Obsidian" })).toBeTruthy();
   });
 
-  it("shows ten settings sections including Sessions and the local search without a back entry", () => {
+  it("shows eleven settings sections including Sessions and Notifications without a back entry", () => {
     const { container } = render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
         <SettingsSidebar active="general" onSelect={() => undefined} />
@@ -42,7 +42,8 @@ describe("SettingsSidebar v9 navigation", () => {
     expect(screen.getByRole("button", { name: "Tools & updates" })).toBeTruthy();
     expect(screen.getByRole("searchbox", { name: "Search settings…" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sessions" })).toBeTruthy();
-    expect(screen.getAllByRole("button")).toHaveLength(10);
+    expect(screen.getByRole("button", { name: "Notifications" })).toBeTruthy();
+    expect(screen.getAllByRole("button")).toHaveLength(11);
     expect(screen.getByRole("button", { name: "Remote connections" })).toBeTruthy();
   });
 
@@ -186,6 +187,21 @@ describe("SettingsSidebar v9 navigation", () => {
     } finally {
       await act(() => changeLocale("en-US"));
     }
+  });
+  it("opens the Notifications section and searches its groups", () => {
+    const onSelect = vi.fn();
+    render(<SettingsSidebar active="general" onSelect={onSelect} />);
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    expect(onSelect).toHaveBeenLastCalledWith("notifications", undefined);
+
+    const search = screen.getByRole("searchbox", { name: "Search settings…" });
+    fireEvent.change(search, { target: { value: "Worker results" } });
+    fireEvent.click(screen.getByRole("button", { name: tr("settings.notifications.categories") }));
+    expect(onSelect).toHaveBeenLastCalledWith("notifications", "notifications-categories");
+
+    fireEvent.change(search, { target: { value: "Quiet hours" } });
+    fireEvent.click(screen.getByRole("button", { name: tr("settings.notifications.quietHours") }));
+    expect(onSelect).toHaveBeenLastCalledWith("notifications", "notifications-quiet-hours");
   });
   it("opens the Agent tab from the renamed section and exposes the Agent search destination", () => {
     const onSelect = vi.fn();

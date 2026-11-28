@@ -1,9 +1,10 @@
 import { navigationStyles } from "@/components/navigationStyles";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Button } from "@agentkib/ui/button";
+import { Input } from "@agentkib/ui/input";
 import type { ComponentType } from "react";
 import {
+  Bell,
   Database,
   FolderSearch,
   Keyboard,
@@ -25,6 +26,7 @@ import { focusSettingsTarget } from "./components/SettingsLayout";
 export type SettingsSection =
   | "general"
   | "sessions"
+  | "notifications"
   | "appearance"
   | "shortcuts"
   | "discovery"
@@ -40,6 +42,9 @@ export const settingsTargets = [
   "sessions-messaging",
   "sessions-continuation",
   "sessions-quit-resume",
+  "notifications-channels",
+  "notifications-categories",
+  "notifications-quiet-hours",
   "appearance-mode",
   "appearance-theme",
   "shortcuts-list",
@@ -75,6 +80,7 @@ const sections: Array<{
 }> = [
   { id: "general", label: "settings.section.general", icon: Settings2 },
   { id: "sessions", label: "settings.section.sessions", icon: MessagesSquare },
+  { id: "notifications", label: "settings.section.notifications", icon: Bell },
   { id: "appearance", label: "settings.section.appearance", icon: Palette },
   { id: "shortcuts", label: "settings.section.shortcuts", icon: Keyboard },
   { id: "discovery", label: "settings.section.discovery", icon: FolderSearch },
@@ -134,6 +140,34 @@ const searchEntries: Array<{
       "settings.quitResume.continue",
       "settings.quitResume.stop",
     ],
+  },
+  {
+    section: "notifications",
+    target: "notifications-channels",
+    label: "settings.notifications.channels",
+    keywords: [
+      "settings.notifications.desktop",
+      "settings.notifications.phone",
+      "settings.notifications.onlyAway",
+    ],
+  },
+  {
+    section: "notifications",
+    target: "notifications-categories",
+    label: "settings.notifications.categories",
+    keywords: [
+      "settings.notifications.approval",
+      "settings.notifications.question",
+      "settings.notifications.completed",
+      "settings.notifications.failed",
+      "settings.notifications.workerResults",
+    ],
+  },
+  {
+    section: "notifications",
+    target: "notifications-quiet-hours",
+    label: "settings.notifications.quietHours",
+    keywords: ["settings.notifications.quietInterval"],
   },
   {
     section: "appearance",

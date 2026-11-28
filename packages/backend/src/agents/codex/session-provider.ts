@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -69,7 +69,6 @@ import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
   type CodexFollowerState,
-  type FollowerModelSettings,
 } from "./codex-follower-state";
 import type { CodexFollowerStream } from "./codex-follower-stream";
 import {
@@ -3126,6 +3125,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           return {
             sessionId: source.id,
             executionMode: "codex-follower",
+            codexDesktopVersion: f.codexDesktopVersion,
             ...(waiting && !waiting.worker && { ownerWaitQueue: true }),
             runtimeBootId: this.host.runtimeBootId,
             status: f.status,
@@ -4146,7 +4146,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (
           !ownerWaitDispatch &&
           request.operation === "send" &&
-          this.#codexWriterOwnership(inactive) === "codex-owner-busy" &&
+          this.#codexWriterOwnership(inactive, true) === "codex-owner-busy" &&
           inactive.snapshot?.settingsStaged !== true
         ) {
           const handed = await this.#desktopFollower.handoff(inactive);
@@ -8477,8 +8477,7 @@ function managedSettingsEvidenceMatches(
   record: ManagedRecord,
 ): boolean {
   if (
-    !evidence ||
-    evidence.operation !== "settings" ||
+    evidence?.operation !== "settings" ||
     evidence.executionMode === "codex-follower" ||
     !isObject(evidence.settings)
   )

@@ -39,6 +39,7 @@ import {
 } from "./session-handoff-launch";
 import { SessionIndex } from "./session-index";
 import { catalogCheckouts } from "./git-checkouts";
+import { CATALOG_CHECKOUT_TIMEOUT_MS, CatalogCheckoutWork } from "./catalog-checkout-work";
 import { HistorySearch } from "./history-search";
 import { InsightRefreshWorker } from "./insight-refresh-worker";
 import { ObsidianIntegration } from "./obsidian";
@@ -68,6 +69,8 @@ import {
   restrictSessionCommands,
   type HostSessionRequest,
   type SessionMethod,
+  isScopedSessionRead,
+  isWebSessionViewRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
@@ -135,7 +138,6 @@ import { TYPESCRIPT_INSIGHT_METHODS, TYPESCRIPT_MCP_METHODS } from "./migration"
 import { scanWorkspace, inspectWorkspace } from "./asset-scanner";
 import { defaultManifest, prepareManifest } from "./default-manifest";
 import { InstructionImports } from "./instruction-adoption";
-import { parameters } from "./rpc";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
@@ -144,7 +146,14 @@ import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
 import { BACKEND_INSPECT } from "./migration";
-import { RpcFault, rpcFailure, type RpcResponse } from "./rpc";
+import {
+  invalidParams as invalid,
+  objectParams as object,
+  parameters,
+  RpcFault,
+  rpcFailure,
+  type RpcResponse,
+} from "./rpc";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
@@ -192,6 +201,7 @@ import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
 import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
@@ -281,6 +291,7 @@ export class TypeScriptBackend {
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
   #catalogRead = new SessionCatalogRead();
+  #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
@@ -319,6 +330,7 @@ export class TypeScriptBackend {
     readonly environment: NodeJS.ProcessEnv = process.env,
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
+    readonly catalogCheckoutWorkerFilename?: string,
   ) {}
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
@@ -329,6 +341,7 @@ export class TypeScriptBackend {
     this.#skills?.stop();
     this.#insightRefresh?.stop();
     this.#historySearch?.stop();
+    this.#catalogCheckoutWork?.stop();
     this.#handoffQueue.stop();
     this.#storage?.cancel();
     this.#quota?.stop();
@@ -365,6 +378,7 @@ export class TypeScriptBackend {
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
     this.#catalogRead = new SessionCatalogRead();
+    this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
     this.#sentAttachments = undefined;
@@ -457,6 +471,7 @@ export class TypeScriptBackend {
         this.#insightRefresh?.close(),
         orchestration?.close(),
         this.#historySearch?.close(),
+        this.#catalogCheckoutWork?.close(),
         this.#nativeHistory?.close(),
         this.#handoffQueue.drain().then(() => this.#handoffWork.close()),
         Promise.resolve().then(() => mcp?.closeAsync()),
@@ -652,6 +667,8 @@ export class TypeScriptBackend {
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
         this.#handoffWork = new HandoffWork();
+        if (this.catalogCheckoutWorkerFilename)
+          this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
@@ -3230,11 +3247,7 @@ export class TypeScriptBackend {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
     }
-    if (
-      ["desktop-events", "catalog-scope", "assignment-reply-scope"].includes(
-        String(params.operation),
-      )
-    )
+    if (isScopedSessionRead(params.operation))
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
       return readStateRequest(this.#readStates, params);
@@ -3304,15 +3317,8 @@ export class TypeScriptBackend {
         return this.#requestClaudeManaged(params);
       }
     }
-    if (
-      params.operation === "live" ||
-      params.operation === "events" ||
-      params.operation === "subagents" ||
-      params.operation === "subagent-events" ||
-      params.operation === "usage"
-    ) {
+    if (isWebSessionViewRead(params.operation))
       return this.#withWebRead((owner) => owner.request(params));
-    }
     if (params.operation === "settings-state")
       return this.#withWebRead((owner) => owner.sessionProviderSettingsState(params));
     if (params.operation === "queue-list")
@@ -3365,9 +3371,10 @@ export class TypeScriptBackend {
   }
 
   #readCatalog(params: Record<string, unknown>) {
-    return this.#withWebRead((owner) => owner.request(params)).then((value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      const catalog = value as Record<string, unknown>;
+    return this.#withWebRead(async (owner) => {
+      const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const catalog = await owner.request(params, checkoutDeadline);
+      if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
       const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
@@ -3377,43 +3384,17 @@ export class TypeScriptBackend {
         ),
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const continuation = (session: unknown) => {
-        if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-        const row = session as Record<string, unknown>;
-        if (
-          row.agent === "deepseek-harness" &&
-          typeof row.id === "string" &&
-          this.#dshBridge?.handles(row.id)
-        ) {
-          try {
-            const live = this.#dshBridge.live(row.id, false);
-            return {
-              ...row,
-              continuation: {
-                status: live.status,
-                executionLocation: live.executionLocation,
-                ownershipReason: live.ownershipReason,
-                reason: live.reason,
-              },
-            };
-          } catch {
-            return row;
-          }
-        }
-        return row.agent === "claude-code" && typeof row.id === "string"
-          ? project(row, row.id)
-          : row;
-      };
       const merged = [
-        ...sessions.filter(
-          (session) =>
-            !!session &&
-            typeof session === "object" &&
-            !Array.isArray(session) &&
-            !("id" in session && aliases.has(String(session.id))),
-        ),
-        ...this.#withWorktrees(records),
-      ].map(continuation);
+        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
+        ...(records.length
+          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
+          : records),
+      ].map((row) => {
+        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
+        if (row.agent === "deepseek-harness")
+          return projectDshCatalogRow(this.#dshBridge, row.id, row);
+        return row.agent === "claude-code" ? project(row, row.id) : row;
+      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
       const organized = claude.projectLocalTitles(
         this.#sessionPins?.project(withRoles) ?? withRoles,
@@ -3484,13 +3465,13 @@ export class TypeScriptBackend {
       const { WebReadRequests } = await import("./web-read");
       currentTask()?.checkpoint();
       if (this.#stopping) throw new BackendTaskError("backend-closing");
-      // Initialization or shutdown can run while the module loads. Never attach
-      // an owner to a store that has already been closed or replaced.
+      // Initialization or shutdown can run during import. Attach only to the same open store.
       if (this.#store !== store)
         throw new RpcFault(
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "Backend initialization changed while loading web services",
         );
+      const checkoutWork = this.#catalogCheckoutWork;
       this.#webRead ??= new WebReadRequests(
         store,
         sessions,
@@ -3512,6 +3493,7 @@ export class TypeScriptBackend {
           deferredCodexSendResult: (owner, requestId, result) =>
             this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
         },
+        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
         turnEnded: this.#workerObserver.turnEnded,
@@ -3788,20 +3770,6 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
-}
-
-function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    invalid("Parameters must be an object");
-  return value as Record<string, unknown>;
-}
-
-function invalid(detail: string): never {
-  throw new RpcFault(
-    REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
-    "Invalid method parameters",
-    { detail },
-  );
 }
 
 function localCostProvider(value: unknown): "codex" | "claude" {

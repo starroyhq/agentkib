@@ -4306,6 +4306,8 @@ export class WebAccessService {
       "queue-resume": "advancedControl",
       steer: "advancedControl",
       fork: "manage",
+      "recovery-fork": "manage",
+      "end-process": "manage",
       rename: "organize",
       archive: "organize",
       unarchive: "organize",
@@ -4328,6 +4330,7 @@ export class WebAccessService {
             "approve",
             "release",
             "reconcile",
+            "end-process",
             "inspect",
           ].includes(operation);
           const transport = this.options.mode !== "lan" || !advanced;
@@ -4352,7 +4355,7 @@ export class WebAccessService {
             ((!["usage", "settings-state", "goal", "context", "resources"].includes(operation) &&
               !operation.startsWith("goal-")) ||
               this.isFullAccess(device)) &&
-            (operation !== "fork" || device.organize === true) &&
+            (!["fork", "recovery-fork"].includes(operation) || device.organize === true) &&
             transport &&
             execution &&
             (operation !== "open-model-picker" || data.executionMode === "claude-follower") &&
@@ -6098,8 +6101,9 @@ export class WebAccessService {
       params.sessionId = this.field(body.sessionId);
     }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const releasing = agent === "claude-code" && operation === "release";
-    if (releasing) {
+    const claude = agent === "claude-code";
+    const releasing = claude && operation === "release";
+    if (claude && (releasing || (operation === "reconcile" && body.endOwnedProcess === true))) {
       if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
       const live = (await this.runtime({
@@ -6109,6 +6113,7 @@ export class WebAccessService {
       })) as { runtimeBootId?: string };
       params.expectedRevision = body.expectedRevision;
       params.runtimeBootId = this.field(live.runtimeBootId);
+      if (operation === "reconcile") params.endOwnedProcess = true;
     }
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
@@ -6145,7 +6150,7 @@ export class WebAccessService {
     rememberRequest(this.requests, requestId);
     control.dispatched = true;
     this.requestTraces.get(res)?.markDispatched();
-    const receipt = agent === "claude-code" ? this.options.receiptRequest : undefined;
+    const receipt = claude ? this.options.receiptRequest : undefined;
     const pending = Promise.resolve()
       .then(() =>
         receipt

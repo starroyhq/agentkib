@@ -1,0 +1,444 @@
+{
+  "legacy": {
+    "access": {
+      "status": "approved"
+    },
+    "live": {
+      "status": "idle",
+      "sendEnabled": true
+    }
+  },
+  "managedWorker": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "idle",
+      "sendEnabled": true,
+      "state": {
+        "version": 1,
+        "revision": 42,
+        "execution": {
+          "owner": "agentkib",
+          "evidence": "live"
+        },
+        "turn": {
+          "phase": "idle",
+          "turnId": null,
+          "cause": null
+        },
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "enabled"
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "enabled"
+          },
+          "assign": {
+            "state": "disabled",
+            "reason": "worker-ineligible",
+            "recoveries": [{ "kind": "terminal" }],
+            "detail": "session-is-a-worker"
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "owned-by-agentkib",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "steer": {
+            "state": "hidden"
+          },
+          "queue": {
+            "state": "hidden"
+          },
+          "handback": {
+            "state": "enabled"
+          },
+          "reconcile": {
+            "state": "hidden"
+          },
+          "resumeQueue": {
+            "state": "hidden"
+          },
+          "report": {
+            "state": "hidden"
+          },
+          "approve": {
+            "state": "hidden"
+          },
+          "answer": {
+            "state": "hidden"
+          },
+          "endProcess": { "state": "hidden" },
+          "fork": { "state": "hidden" }
+        },
+        "role": {
+          "kind": "worker",
+          "leadId": "opaque-lead-id"
+        },
+        "read": {
+          "status": "unread",
+          "canAcknowledge": true
+        },
+        "lease": {
+          "state": "held",
+          "reason": null
+        },
+        "queue": {
+          "state": "running",
+          "reason": null
+        },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "unconfirmedSettings": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "outcome-unknown",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 43,
+        "execution": {
+          "owner": "agentkib",
+          "evidence": "inferred"
+        },
+        "turn": {
+          "phase": "idle",
+          "turnId": null,
+          "cause": null
+        },
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": ["settings"]
+        },
+        "controls": {
+          "send": {
+            "state": "enabled"
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "disabled",
+            "reason": "command-outcome-unknown",
+            "recoveries": [{ "kind": "action", "action": "reconcile" }]
+          },
+          "assign": {
+            "state": "enabled"
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "owned-by-agentkib",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "steer": {
+            "state": "hidden"
+          },
+          "queue": {
+            "state": "hidden"
+          },
+          "handback": {
+            "state": "enabled"
+          },
+          "reconcile": {
+            "state": "enabled"
+          },
+          "resumeQueue": {
+            "state": "hidden"
+          },
+          "report": {
+            "state": "hidden"
+          },
+          "approve": {
+            "state": "hidden"
+          },
+          "answer": {
+            "state": "hidden"
+          },
+          "endProcess": { "state": "hidden" },
+          "fork": { "state": "hidden" }
+        },
+        "role": {
+          "kind": "none"
+        },
+        "read": {
+          "status": "unknown",
+          "canAcknowledge": false
+        },
+        "lease": {
+          "state": "held",
+          "reason": null
+        },
+        "queue": {
+          "state": "running",
+          "reason": null
+        },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "terminalWaitingForSendAck": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "idle",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 44,
+        "execution": {
+          "owner": "terminal",
+          "evidence": "live"
+        },
+        "turn": {
+          "phase": "idle",
+          "turnId": null,
+          "cause": null
+        },
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "awaiting-send-ack",
+            "recoveries": [{ "kind": "automatic", "signal": "control-readiness" }]
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "disabled",
+            "reason": "terminal-settings",
+            "recoveries": [{ "kind": "action", "action": "open-model-picker" }]
+          },
+          "assign": {
+            "state": "enabled"
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "handover-unavailable",
+            "recoveries": [{ "kind": "automatic", "signal": "ownership-change" }]
+          },
+          "steer": {
+            "state": "hidden"
+          },
+          "queue": {
+            "state": "hidden"
+          },
+          "handback": {
+            "state": "hidden"
+          },
+          "reconcile": {
+            "state": "hidden"
+          },
+          "resumeQueue": {
+            "state": "hidden"
+          },
+          "report": {
+            "state": "hidden"
+          },
+          "approve": {
+            "state": "hidden"
+          },
+          "answer": {
+            "state": "hidden"
+          },
+          "endProcess": { "state": "hidden" },
+          "fork": { "state": "hidden" }
+        },
+        "role": {
+          "kind": "none"
+        },
+        "read": {
+          "status": "read",
+          "canAcknowledge": false
+        },
+        "lease": {
+          "state": "none",
+          "reason": null
+        },
+        "queue": {
+          "state": "running",
+          "reason": null
+        },
+        "modelEntry": "terminal",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "workspaceMismatchWithFork": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "idle",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 45,
+        "execution": { "owner": "none", "evidence": "live" },
+        "turn": { "phase": "idle", "turnId": null, "cause": null },
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "handover-workspace-mismatch",
+            "recoveries": [{ "kind": "terminal" }, { "kind": "action", "action": "fork" }]
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": { "state": "hidden" },
+          "assign": { "state": "hidden" },
+          "takeover": {
+            "state": "disabled",
+            "reason": "handover-workspace-mismatch",
+            "recoveries": [{ "kind": "terminal" }, { "kind": "action", "action": "fork" }]
+          },
+          "steer": { "state": "hidden" },
+          "queue": { "state": "hidden" },
+          "handback": { "state": "hidden" },
+          "reconcile": { "state": "hidden" },
+          "resumeQueue": { "state": "hidden" },
+          "report": { "state": "hidden" },
+          "approve": { "state": "hidden" },
+          "answer": { "state": "hidden" },
+          "endProcess": { "state": "hidden" },
+          "fork": { "state": "enabled" }
+        },
+        "role": { "kind": "none" },
+        "read": { "status": "read", "canAcknowledge": false },
+        "lease": { "state": "none", "reason": null },
+        "queue": { "state": "running", "reason": null },
+        "modelEntry": "display-only",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "writerCleanupUnconfirmed": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "outcome-unknown",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 46,
+        "execution": { "owner": "agentkib", "evidence": "live" },
+        "turn": {
+          "phase": "outcome-unknown",
+          "turnId": "opaque-turn-id",
+          "cause": "writer-unconfirmed"
+        },
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
+            ]
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
+            ]
+          },
+          "assign": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
+            ]
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "owned-by-agentkib",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "steer": { "state": "hidden" },
+          "queue": { "state": "hidden" },
+          "handback": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
+            ]
+          },
+          "reconcile": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
+            ]
+          },
+          "resumeQueue": { "state": "hidden" },
+          "report": { "state": "hidden" },
+          "approve": { "state": "hidden" },
+          "answer": { "state": "hidden" },
+          "endProcess": { "state": "enabled" },
+          "fork": { "state": "enabled" }
+        },
+        "role": { "kind": "none" },
+        "read": { "status": "unknown", "canAcknowledge": false },
+        "lease": { "state": "pending", "reason": "writer-unconfirmed" },
+        "queue": { "state": "running", "reason": null },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
+  }
+}

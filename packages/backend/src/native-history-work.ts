@@ -1,4 +1,5 @@
 import { HandoffWork } from "./handoff-work";
+import { McpReadWork } from "./mcp-read-work";
 import type { HandoffReadInput, HandoffReadKind, HandoffReadOutput } from "./handoff-read-tasks";
 import { BackendTaskError, BoundedTaskQueue } from "./task-executor";
 
@@ -11,9 +12,11 @@ type NativeRead = Extract<
 export class NativeHistoryWork {
   readonly #queue = new BoundedTaskQueue({ name: "Native history", timeoutMs: 15_000 });
   #worker: HandoffWork;
+  readonly mcpReads: McpReadWork;
 
   constructor(readonly filename: string) {
     this.#worker = new HandoffWork({ filename });
+    this.mcpReads = new McpReadWork(filename);
   }
 
   read<K extends NativeRead>(kind: K, input: HandoffReadInput<K>): Promise<HandoffReadOutput<K>> {
@@ -35,7 +38,9 @@ export class NativeHistoryWork {
 
   async close() {
     this.#queue.stop();
-    await this.#queue.drain();
-    await this.#worker.close();
+    await Promise.all([
+      this.#queue.drain().then(() => this.#worker.close()),
+      this.mcpReads.close(),
+    ]);
   }
 }

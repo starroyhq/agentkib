@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -11,6 +12,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { BroadcastChannel } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PROTOCOL_VERSION,
@@ -29,6 +31,7 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { canonicalize } from "../../../packages/backend/src/paths";
 import { Commands } from "../../../packages/backend/src/commands";
 import { McpManager } from "../../../packages/backend/src/mcp";
+import { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
 
 const { createIsolatedWorkerEnvironment } = createRequire(import.meta.url)(
   "../scripts/backend-worker-smoke-environment.cjs",
@@ -57,7 +60,7 @@ function write(file: string, value: string) {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, value);
 }
-async function fixture() {
+async function fixture(readWorker?: (root: string, project: string) => string) {
   const root = canonicalize(mkdtempSync(path.join(os.tmpdir(), "agentkib-mcp-rpc-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home"),
@@ -112,7 +115,12 @@ async function fixture() {
   write(native, nativeBefore);
   const foreignFile = path.join(root, "unrelated-home/.agentkib/mcp.json");
   write(foreignFile, "UNRELATED-HOME-SENTINEL");
-  const backend = new TypeScriptBackend(environment);
+  const filename = readWorker?.(root, project);
+  const backend = new TypeScriptBackend(
+    environment,
+    undefined,
+    filename ? () => new NativeHistoryWork(filename) : undefined,
+  );
   cleanup.push(() => backend.closeAsync());
   let id = 0;
   const raw = (method: string, params: Record<string, unknown> = {}) =>
@@ -145,7 +153,151 @@ async function fixture() {
   };
 }
 
+function slowReadWorker(root: string, project: string, channelName: string): string {
+  const config = path.join(project, ".agentkib", "mcp.json");
+  write(
+    config,
+    JSON.stringify({
+      servers: [
+        {
+          id: "disabled-fixture",
+          name: "Isolated fixture",
+          transport: "sse",
+          url: "http://127.0.0.1:1/mcp",
+          enabled: false,
+        },
+      ],
+    }),
+  );
+  const filename = path.join(root, "mcp-read.cjs");
+  write(
+    filename,
+    `
+const fs = require("node:fs");
+const { syncBuiltinESMExports } = require("node:module");
+const { BroadcastChannel, threadId } = require("node:worker_threads");
+const filename = ${JSON.stringify(config)};
+const marker = ${JSON.stringify(path.join(root, "slow-read-entered"))};
+const readFileSync = fs.readFileSync;
+fs.readFileSync = function(file, ...args) {
+  if (file === filename && !fs.existsSync(marker)) {
+    fs.writeFileSync(marker, "entered");
+    const channel = new BroadcastChannel(${JSON.stringify(channelName)});
+    channel.postMessage(threadId);
+    channel.close();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 32_000);
+  }
+  return readFileSync.call(this, file, ...args);
+};
+syncBuiltinESMExports();
+require(${JSON.stringify(path.resolve("dist-electron/backend-handoff-read.cjs"))});
+`,
+  );
+  return filename;
+}
+
 describe("MCP management through TypeScriptBackend JSON-RPC dispatch", () => {
+  it("keeps other RPCs responsive during a blocked config read and makes room at the deadline", async () => {
+    const channelName = randomUUID();
+    const channel = new BroadcastChannel(channelName);
+    cleanup.push(() => channel.close());
+    const entered = Promise.withResolvers<number>();
+    channel.onmessage = ({ data }) => entered.resolve(data as number);
+    const f = await fixture((root, project) => slowReadWorker(root, project, channelName));
+
+    // Run a real blocked worker, using a fake host clock only for the 30 s scheduler deadline.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const slow = f.raw(RUNTIME_METHODS.mcpManagementState, { project: f.project });
+      let answered = false;
+      void slow.then(() => (answered = true));
+      expect(await entered.promise).toBeGreaterThan(0);
+
+      const probeStart = performance.now();
+      const probe = await f.raw(RUNTIME_METHODS.runtimeInfo);
+      expect(probe.error).toBeUndefined();
+      expect(performance.now() - probeStart).toBeLessThan(1_000);
+      expect(answered).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(answered).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await slow).error?.data).toMatchObject({ detail: "deadline-exceeded" });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // The first worker is still inside its injected 32 s read unless it was terminated.
+    await expect(f.state()).resolves.toMatchObject({
+      servers: [{ config: { id: "disabled-fixture", enabled: false } }],
+    });
+  }, 15_000);
+
+  it("preserves validation errors and reads current scoped policy through the bundled worker", async () => {
+    const f = await fixture(() => path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const invalid = await f.raw(RUNTIME_METHODS.getMcpServer, { serverId: false, project: false });
+    expect(invalid.error).toMatchObject({
+      code: -32602,
+      data: { detail: expect.stringMatching(/"serverId"[\s\S]*"project"/) },
+    });
+
+    const unregistered = await f.raw(RUNTIME_METHODS.getMcpPolicy, { project: f.home });
+    expect(unregistered.error?.data).toMatchObject({
+      detail: "MCP project scope must be a registered AgentKib workspace",
+    });
+
+    const scope = { project: f.project };
+    const before = await f.request<McpToolPolicySnapshot>(RUNTIME_METHODS.getMcpPolicy, scope);
+    const rules = [
+      { agent: "codex", server_id: null, mode: "selected", tools: ["workspace_get_context"] },
+    ];
+    const saved = await f.request<McpToolPolicySnapshot>(RUNTIME_METHODS.saveMcpPolicy, {
+      ...scope,
+      revision: before.revision,
+      rules,
+    });
+    expect(saved.revision).not.toBe(before.revision);
+    expect(await f.request(RUNTIME_METHODS.getMcpPolicy, scope)).toMatchObject({
+      revision: saved.revision,
+      effective_rules: rules,
+    });
+  });
+
+  it("registers MCP queries in the read lane and preserves their RPC replies under load", async () => {
+    const f = await fixture();
+    for (const method of [
+      RUNTIME_METHODS.mcpManagementState,
+      RUNTIME_METHODS.getMcpPolicy,
+      RUNTIME_METHODS.listMcpServers,
+      RUNTIME_METHODS.getMcpServer,
+      RUNTIME_METHODS.listMcpInstallations,
+      RUNTIME_METHODS.scanNativeMcp,
+      RUNTIME_METHODS.checkMcpConnections,
+    ])
+      expect(f.backend.runtimeMethodPolicy(method)).toMatchObject({
+        lane: "read",
+        timeoutMs: 30_000,
+        concurrency: 8,
+        trace: "method",
+      });
+
+    const invalid = await f.raw(RUNTIME_METHODS.getMcpServer, { serverId: false, project: false });
+    expect(invalid.error).toMatchObject({
+      code: -32602,
+      data: { detail: expect.stringMatching(/"serverId"[\s\S]*"project"/) },
+    });
+
+    const expected = await f.state();
+    const method = RUNTIME_METHODS.mcpManagementState;
+    const input = { project: f.project };
+    const replies = await Promise.all(Array.from({ length: 9 }, () => f.raw(method, input)));
+    for (const reply of replies.slice(0, 8)) expect(reply.result).toEqual(expected);
+    expect(replies[8]?.error).toMatchObject({
+      data: { detail: "queue-full", stage: "not-dispatched" },
+    });
+    await expect(f.state()).resolves.toEqual(expected);
+  });
+
   it.each(["paste", "native"])(
     "rejects OpenCode OAuth disablement through %s without collection or network activity",
     async (source) => {

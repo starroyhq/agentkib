@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
 import { api } from "@/core/api";
+import { deferred } from "@/test/deferred";
 import type { McpManagedEntry } from "@agentkib/runtime-protocol";
 import type { WorkspaceSummary } from "@/core/types";
 import { McpManagementPanel } from "./McpManagementPanel";
@@ -78,7 +79,11 @@ beforeEach(async () => {
   }));
   vi.mocked(api.saveMcpConfiguration).mockResolvedValue({ revision: "saved", servers: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
 it("shows owned services from every scope without inherited duplicates and writes the exact row scope", async () => {
   show();
   const global = await screen.findByText("Global service", { selector: "strong" });
@@ -97,6 +102,91 @@ it("shows owned services from every scope without inherited duplicates and write
     ),
   );
 });
+it("keeps the global and eight workspace reads within the same concurrency limit", async () => {
+  vi.useFakeTimers();
+  const workspaces = Array.from({ length: 8 }, (_, index) => ({
+    ...workspace,
+    id: `workspace-${index}`,
+    name: `Workspace ${index}`,
+    path: `/fixture/workspace-${index}`,
+  }));
+  const releaseReads = deferred<void>();
+  const firstBatchStarted = deferred<void>();
+  const allStarted = deferred<void>();
+  let active = 0;
+  let peak = 0;
+  const read = vi.mocked(api.mcpManagementState);
+  read.mockImplementation(async ({ project }) => {
+    active++;
+    peak = Math.max(peak, active);
+    if (read.mock.calls.length === 4) firstBatchStarted.resolve();
+    if (read.mock.calls.length === 9) allStarted.resolve();
+    await releaseReads.promise;
+    active--;
+    const server = entry(project ? "workspace" : "global");
+    if (project) server.config.name = project;
+    return { revision: "ready", servers: [server] };
+  });
+  show("__all_scopes__", workspaces);
+  await firstBatchStarted.promise;
+  expect(read).toHaveBeenCalledTimes(4);
+  await act(async () => {
+    releaseReads.resolve();
+    await allStarted.promise;
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(peak).toBe(4);
+  expect(read.mock.calls.map(([request]) => request.project)).toEqual([
+    undefined,
+    ...workspaces.map(({ path }) => path),
+  ]);
+  for (const { path } of workspaces)
+    expect(screen.getByText(path, { selector: "strong" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("automatically rereads a scope after short admission contention", async () => {
+  vi.useFakeTimers();
+  const read = vi.mocked(api.mcpManagementState);
+  read.mockRejectedValueOnce(new Error("Error: queue-full"));
+  show("__all_scopes__", []);
+  await act(() => vi.advanceTimersByTimeAsync(149));
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(tr("mcp.manage.readBusy"), { exact: false })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("Global service", { selector: "strong" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: tr("common.retry") })).toBeNull();
+});
+
+it("uses a busy status and retries only the affected scope after exhausting backoff", async () => {
+  vi.useFakeTimers();
+  const read = vi.mocked(api.mcpManagementState);
+  let saturated = true;
+  read.mockImplementation(async ({ project }) => {
+    if (!project && saturated) throw new Error("queue-full");
+    return { revision: "ready", servers: [entry(project ? "workspace" : "global")] };
+  });
+  show();
+  await act(() => vi.advanceTimersByTimeAsync(449));
+  expect(read.mock.calls.filter(([request]) => !request.project)).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: tr("common.retry") })).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(read.mock.calls.filter(([request]) => !request.project)).toHaveLength(3);
+  const status = screen.getByText(tr("mcp.manage.readBusy"), { exact: false }).closest("div");
+  expect(status).toHaveAttribute("role", "status");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("Project service", { selector: "strong" })).toBeVisible();
+  saturated = false;
+  fireEvent.click(within(status!).getByRole("button", { name: tr("common.retry") }));
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByText("Global service", { selector: "strong" })).toBeVisible();
+  expect(read.mock.calls.filter(([request]) => request.project)).toHaveLength(1);
+  expect(read.mock.calls.filter(([request]) => !request.project)).toHaveLength(4);
+  expect(screen.queryByRole("button", { name: tr("common.retry") })).toBeNull();
+});
+
 it("keeps the selected empty scope informative about services in another scope", async () => {
   vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
     revision: project ? "p" : "g",

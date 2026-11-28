@@ -2650,6 +2650,10 @@ export class ClaudeManagedRunnerProcess {
     return this.#cleanupError;
   }
 
+  get canEndOwnedProcess(): boolean {
+    return this.#child !== undefined && this.#tree instanceof MacOwnedProcessTree;
+  }
+
   #start(executable: string): ChildProcess {
     if (this.#child) throw new Error("Claude runner already started");
     this.#steeringCleanupPending = false;

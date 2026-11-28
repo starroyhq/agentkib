@@ -112,6 +112,8 @@ export {
   SessionManagementRowMenu,
   SessionPinnedMark,
   hasSessionPinning,
+  manualReadStateTarget,
+  type ManualReadStateTarget,
   type SessionManagementRowMenuProps,
 } from "./conversation/catalog/session-row-menu";
 export {

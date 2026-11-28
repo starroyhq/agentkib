@@ -1,7 +1,11 @@
 import { useState, type ComponentProps } from "react";
 import { Users } from "lucide-react";
 import { SessionManagementRowMenu, type SessionManagementRowMenuProps } from "@agentkib/session-ui";
-import { sessionProviderDeclaration } from "@agentkib/web-client";
+import {
+  sessionProviderDeclaration,
+  type ConversationReadState,
+  type ConversationReadStateMark,
+} from "@agentkib/web-client";
 import { useAppDialogs } from "@/components/AppDialogProvider";
 import {
   AlertDialog,
@@ -31,6 +35,10 @@ import { createDesktopConversationClient } from "@/core/conversation-bridge";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { displaySessionTitle } from "@/features/workspace/session-title";
+import { applyRemoteReadState, refreshRemoteCatalog } from "@/features/remote/remote-catalog-store";
+import { remoteReadStateClient } from "@/features/remote/remote-read-state";
+import { applyDesktopReadState } from "./conversation-catalog";
+import { desktopReadScope } from "./read-state-scope";
 import { Dialog as SessionDialog } from "./conversation/components/dialog";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
@@ -86,6 +94,7 @@ export function SessionRowMenu({
   sessions = [],
   canPin = !session.remote,
   pinOnly = false,
+  remoteReadStateMarkSupported,
   sidebar,
   onChanged,
   onDeleted,
@@ -98,6 +107,7 @@ export function SessionRowMenu({
   sessions?: ConversationSessionSummary[];
   canPin?: boolean;
   pinOnly?: boolean;
+  remoteReadStateMarkSupported?: boolean;
   sidebar?: SessionManagementRowMenuProps["sidebar"];
   onChanged?: () => void;
   onDeleted?: () => void;
@@ -118,6 +128,37 @@ export function SessionRowMenu({
     session.availability !== "readable" ||
     session.archived ||
     session.sidechain;
+  const readStateMark: SessionManagementRowMenuProps["readStateMark"] = session.remote
+    ? {
+        supported: remoteReadStateMarkSupported === true,
+        available: session.remote.online === true,
+        submit: (
+          expectedVersion: string,
+          seenResultId: string | null,
+          mark: ConversationReadStateMark,
+        ) =>
+          remoteReadStateClient(session.remote!.host_id, session.remote!.original_id).markReadState(
+            session.remote!.original_id,
+            expectedVersion,
+            seenResultId,
+            mark,
+          ),
+        onUpdated: (readState: ConversationReadState) => {
+          applyRemoteReadState(session.remote!.host_id, session.remote!.original_id, readState);
+          void refreshRemoteCatalog(session.remote!.host_id, true);
+        },
+      }
+    : {
+        available: desktopReadScope().ready,
+        onUpdated: (
+          readState: ConversationReadState,
+          catalogVersionAtDispatch: string | null | undefined,
+        ) => {
+          const scope = desktopReadScope();
+          if (scope.ready)
+            applyDesktopReadState(scope.key, session.id, readState, catalogVersionAtDispatch);
+        },
+      };
   return (
     <>
       <SessionManagementRowMenu
@@ -126,6 +167,7 @@ export function SessionRowMenu({
         locale={locale}
         canPin={canPin}
         pinOnly={pinOnly}
+        readStateMark={readStateMark}
         sidebar={sidebar}
         copy={copy}
         components={components}

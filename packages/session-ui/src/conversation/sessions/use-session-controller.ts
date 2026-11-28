@@ -67,6 +67,7 @@ import {
 } from "@agentkib/conversation-state";
 import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
+  applyCatalogReadState,
   applyScopedCatalogPatch,
   changesCatalogMembership,
   observeSessionCatalog,
@@ -2886,6 +2887,8 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailableReason,
     runSessionAction,
     dropDeletedSession,
+    applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
+      applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,

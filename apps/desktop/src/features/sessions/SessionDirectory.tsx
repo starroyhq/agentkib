@@ -542,6 +542,12 @@ export function SessionDirectory({
                               sessions={hub.sessions}
                               workerSessions={workerSessions}
                               local={!owner.remote && sessionVisible}
+                              remoteReadStateMarkSupported={
+                                rowSession.remote
+                                  ? hub.remoteReadStateMarkHosts?.[rowSession.remote.host_id] ===
+                                    true
+                                  : undefined
+                              }
                               onChanged={() => void hub.refresh()}
                               onOpenFork={() => {
                                 useSessionViewStore

@@ -42,6 +42,20 @@ export function applyScopedCatalogPatch(
   );
 }
 
+export function applyCatalogReadState(
+  recordsRef: { current: ConversationSessionSummary[] | undefined },
+  sessionsRef: { current: ConversationSessionSummary[] },
+  setSessions: (value: ConversationSessionSummary[]) => void,
+  sessionId: string,
+  readState: ConversationSessionSummary["readState"],
+) {
+  const replace = (list: ConversationSessionSummary[]) =>
+    list.map((item) => (item.id === sessionId ? { ...item, readState } : item));
+  if (recordsRef.current) recordsRef.current = replace(recordsRef.current);
+  sessionsRef.current = replace(sessionsRef.current);
+  setSessions(sessionsRef.current);
+}
+
 export function changesCatalogMembership(patch: ConversationCatalogPatch) {
   return patch.updates.some(
     ({ row, removed, archived }) => row || removed || archived !== undefined,

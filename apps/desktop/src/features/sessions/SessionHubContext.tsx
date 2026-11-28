@@ -353,6 +353,9 @@ function useHub(active: boolean) {
     /** The directory's visibility rules; `sessions` and `filtered` already apply them. */
     visibility,
     remoteHosts: remote.hosts,
+    ...(remote.readStateMarkHosts && Object.keys(remote.readStateMarkHosts).length
+      ? { remoteReadStateMarkHosts: remote.readStateMarkHosts }
+      : {}),
     remoteErrors: remote.errors,
     localEnabled,
     historyRevision,

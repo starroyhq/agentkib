@@ -25,7 +25,7 @@ const probe = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
-  $target = [Console]::ReadLine() | ConvertFrom-Json
+  $target = $env:AGENTKIB_CLAUDE_RECOVERY_PROBE | ConvertFrom-Json
   $registered = [System.Collections.Generic.HashSet[uint32]]::new()
   $unreadable = [System.Collections.Generic.HashSet[uint32]]::new()
   foreach ($id in $target.registered) { [void]$registered.Add($id) }
@@ -138,7 +138,8 @@ export async function ensureNoWindowsClaudeRecoveryOwner(
       systemRoot.includes("\0")
     )
       throw unavailable();
-    const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0");
+    const system32 = path.win32.join(systemRoot, "System32");
+    const powershell = path.win32.join(system32, "WindowsPowerShell", "v1.0");
     const result = await commands.run(
       path.win32.join(powershell, "powershell.exe"),
       [
@@ -150,10 +151,20 @@ export async function ensureNoWindowsClaudeRecoveryOwner(
       ],
       {
         cwd: powershell,
-        env: { SystemRoot: systemRoot, PSModulePath: path.win32.join(powershell, "Modules") },
-        input: Buffer.from(
-          JSON.stringify({ nativeId, ...registeredWriters(environment, nativeId) }) + "\n",
-        ),
+        // The Windows shell has no input pipe. Keep its bounded input out of the
+        // command line, and give the system CIM cmdlet its own trusted bootstrap.
+        env: {
+          SystemRoot: systemRoot,
+          windir: systemRoot,
+          PATH: system32,
+          PSModulePath: path.win32.join(powershell, "Modules"),
+          TEMP: process.env.TEMP,
+          TMP: process.env.TMP,
+          AGENTKIB_CLAUDE_RECOVERY_PROBE: JSON.stringify({
+            nativeId,
+            ...registeredWriters(environment, nativeId),
+          }),
+        },
         timeout: 4_000,
         limit: 32,
         strictOutput: true,

@@ -56,6 +56,8 @@ export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, target);
+    // Windows does not expose POSIX directory fsync. The snapshot itself is flushed above.
+    if (process.platform === "win32") return;
     const directoryFd = openSync(directory, constants.O_RDONLY);
     try {
       fsyncSync(directoryFd);

@@ -65,6 +65,7 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
 
   it("fails closed on incomplete process results and never forwards stderr", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ak-win-claude-owner-error-"));
+    const nativeId = randomUUID();
     const commands = {
       run: vi.fn().mockResolvedValue({
         bytes: Buffer.from("idle"),
@@ -76,9 +77,19 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
     };
     try {
       await expect(
-        ensureNoWindowsClaudeRecoveryOwner(commands, { HOME: root }, randomUUID()),
+        ensureNoWindowsClaudeRecoveryOwner(commands, { HOME: root }, nativeId),
       ).rejects.toThrow(/^claude-owner-check-unavailable$/);
       expect(commands.run).toHaveBeenCalledOnce();
+      const [executable, args, options] = commands.run.mock.calls[0]!;
+      expect(path.win32.basename(executable)).toBe("powershell.exe");
+      expect(args).toEqual(expect.arrayContaining(["-NoProfile", "-NonInteractive"]));
+      expect(Buffer.from(args.at(-1), "base64").toString("utf16le")).not.toContain(nativeId);
+      expect(options).not.toHaveProperty("input");
+      expect(JSON.parse(options.env.AGENTKIB_CLAUDE_RECOVERY_PROBE)).toEqual({
+        nativeId,
+        registered: [],
+        unreadable: [],
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import {
   finishManagedCommand,
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
+import { canonicalize } from "../../../packages/backend/src/paths";
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { startBackend, startHost } from "./session-baseline/harness";
 
@@ -206,7 +207,7 @@ it("keeps a protocol stop or a mis-scoped receipt from retiring any of the batch
 it.skipIf(process.platform !== "win32")(
   "Windows reconciles proven steering through desktop and paired Web without enabling sends",
   async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-windows-steer-recovery-")));
+    const root = canonicalize(mkdtempSync(join(tmpdir(), "ak-windows-steer-recovery-")));
     const dataDir = join(root, "data");
     const workspace = join(root, "workspace");
     const home = join(root, "home");
@@ -223,13 +224,21 @@ it.skipIf(process.platform !== "win32")(
       });
       const { record, inputIds, original, owner } = interruptedSteering(dataDir, ["steer"]);
       record.workspace = record.registeredWorkspace = workspace;
-      record.home = config;
+      record.home = canonicalize(config);
       const stateDir = join(dataDir, "claude-managed");
       mkdirSync(stateDir, { recursive: true });
       const file = join(stateDir, `${record.id}.json`);
       const withoutProof = structuredClone(record);
       delete withoutProof.snapshot.steeringRecovery;
       writeFileSync(file, JSON.stringify(withoutProof));
+      expect(
+        await backend.rpc("session.request", {
+          host: { request: { operation: "catalog-scope", sessionId: record.id } },
+        }),
+      ).toMatchObject({
+        handled: true,
+        session: { id: record.id, agent: "claude-code", workspace_id: record.workspaceId },
+      });
       host = await startHost({ root, workspace, rpc: backend.rpc, verifiedClaudeManaged: false });
       const capabilities = `/managed/capabilities?agent=claude-code&sessionId=${record.id}`;
       expect(await host.desktop(capabilities)).toMatchObject({

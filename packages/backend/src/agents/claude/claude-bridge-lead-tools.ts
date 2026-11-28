@@ -40,8 +40,8 @@ export class ClaudeLeadToolsRegistration {
     return this.#offer.id;
   }
 
-  ready(tools: ReturnType<BridgeLead["tools"]>): boolean {
+  ready(tools: ReturnType<BridgeLead["tools"]>): true | null {
     const id = this.offer(tools);
-    return id !== undefined && this.#acknowledged === id;
+    return id !== undefined && this.#acknowledged === id ? true : null;
   }
 }

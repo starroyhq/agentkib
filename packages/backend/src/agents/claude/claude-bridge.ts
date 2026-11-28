@@ -2111,12 +2111,10 @@ export class ClaudeBridge {
 
   leadToolsReady(sessionId: string): boolean | null {
     const connection = this.#connections.get(sessionId);
-    // Legacy lead readiness stays unknown when the plugin does not confirm registration.
-    return (
-      connection?.leadToolsRegistration?.ready(
-        this.leadCapable(sessionId) ? this.#leadTools(sessionId, connection) : null,
-      ) ?? null
-    );
+    const registration = connection?.leadToolsRegistration;
+    if (!connection || !registration || !this.#online(sessionId)) return null;
+    if (connection.leadTools === false) return false;
+    return registration.ready(this.#leadTools(sessionId, connection));
   }
 
   *runningSessionIds(): Iterable<string> {
@@ -2624,6 +2622,7 @@ export class ClaudeBridge {
             new ClaudeLeadToolsRegistration());
           registration.acknowledge(input.leadToolsRegistration);
         }
+        if (input.leadTools === false) connection.leadToolsRegistration?.offer(null);
         const nativeReceipts = this.options.lead !== undefined && input.reportAckIds !== undefined;
         const nativeOffers = nativeReceipts
           ? (connection.nativeReportOffers ??= new Map())

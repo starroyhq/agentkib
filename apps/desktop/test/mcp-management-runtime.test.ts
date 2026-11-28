@@ -146,6 +146,35 @@ async function fixture() {
 }
 
 describe("MCP management through TypeScriptBackend JSON-RPC dispatch", () => {
+  it("registers MCP queries in the read lane and preserves their RPC replies under load", async () => {
+    const f = await fixture();
+    for (const method of [
+      RUNTIME_METHODS.mcpManagementState,
+      RUNTIME_METHODS.getMcpPolicy,
+      RUNTIME_METHODS.listMcpServers,
+      RUNTIME_METHODS.getMcpServer,
+      RUNTIME_METHODS.listMcpInstallations,
+      RUNTIME_METHODS.scanNativeMcp,
+      RUNTIME_METHODS.checkMcpConnections,
+    ])
+      expect(f.backend.runtimeMethodPolicy(method)).toMatchObject({
+        lane: "read",
+        timeoutMs: 30_000,
+        concurrency: 8,
+        trace: "method",
+      });
+
+    const expected = await f.state();
+    const method = RUNTIME_METHODS.mcpManagementState;
+    const input = { project: f.project };
+    const replies = await Promise.all(Array.from({ length: 9 }, () => f.raw(method, input)));
+    for (const reply of replies.slice(0, 8)) expect(reply.result).toEqual(expected);
+    expect(replies[8]?.error).toMatchObject({
+      data: { detail: "queue-full", stage: "not-dispatched" },
+    });
+    await expect(f.state()).resolves.toEqual(expected);
+  });
+
   it.each(["paste", "native"])(
     "rejects OpenCode OAuth disablement through %s without collection or network activity",
     async (source) => {

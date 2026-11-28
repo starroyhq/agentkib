@@ -142,13 +142,25 @@ async function installMac(root, installer) {
   return macExecutable(bundle);
 }
 
-async function macRestart(executable, previousPid) {
+async function macRestart(executable, bundle, version, previousPid) {
   return until("an automatically relaunched AgentKib process", 155_000, async () => {
+    // The 0.35.0 backend runs the same executable during its shutdown grace period.
+    // Wait for ShipIt to replace the bundle and look only for a desktop process.
+    if ((await macVersion(bundle).catch(() => null)) !== version) return;
     const { stdout } = await command("/bin/ps", ["-axo", "pid=,comm="], 10_000);
     const processes = stdout.split("\n").map((line) => line.trim().match(/^(\d+)\s+(.+)$/));
     const candidates = processes.filter((match) => match?.[2] === executable);
     if (candidates.some((match) => Number(match[1]) === previousPid)) return;
-    return candidates.map((match) => Number(match[1])).find((pid) => pid !== previousPid);
+    for (const candidate of candidates) {
+      const pid = Number(candidate[1]);
+      const process = await command(
+        "/bin/ps",
+        ["-ww", "-p", String(pid), "-o", "args="],
+        5_000,
+      ).catch(() => null);
+      const args = process?.stdout.trim();
+      if (args && !/backend\.cjs|--local-runtime|--type=/.test(args)) return pid;
+    }
   });
 }
 
@@ -201,6 +213,7 @@ async function livePage(child, port) {
 function safeLog(value) {
   return String(value)
     .replace(/https?:\/\/[^\s]+/g, (url) => url.split(/[?#]/)[0])
+    .replace(/\/[a-f0-9]{48,}\b|\/devtools\/browser\/[a-f0-9-]{36}/gi, "/[redacted]")
     .replace(/(authorization|cookie|secret|token|credential)\b.*$/gi, "$1 [redacted]");
 }
 
@@ -345,7 +358,7 @@ async function run() {
     await submitUpdate(page, targetVersion, record);
     await record("verify native automatic relaunch");
     if (mac) {
-      report.restartedPid = await macRestart(executable, child.pid);
+      report.restartedPid = await macRestart(executable, bundle, targetVersion, child.pid);
       report.targetSignature = await verifyMac(bundle, targetVersion);
       assert.equal(report.targetSignature.team, report.initialSignature.team);
       const reference = path.join(root, "reference");

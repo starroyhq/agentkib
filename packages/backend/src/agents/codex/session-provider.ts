@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -69,7 +69,6 @@ import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
   type CodexFollowerState,
-  type FollowerModelSettings,
 } from "./codex-follower-state";
 import type { CodexFollowerStream } from "./codex-follower-stream";
 import {

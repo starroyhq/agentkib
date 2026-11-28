@@ -2608,6 +2608,7 @@
   "mcp.manage.viewAllScopes": "すべてのスコープを表示",
   "mcp.manage.targetScope": "保存先のスコープ",
   "mcp.manage.chooseScope": "スコープを選択",
+  "mcp.manage.readBusy": "MCP が混雑",
   "mcp.manage.scopeReadFailed": "{{scope}} の MCP サービスを読み込めません",
   "mcp.manage.clearFilters": "絞り込みを解除",
   "settings.integrationsTab": "連携",

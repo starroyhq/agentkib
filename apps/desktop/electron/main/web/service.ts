@@ -1056,7 +1056,8 @@ export class WebAccessService {
               ["accepted", REMOTE_CONTROL_OUTCOMES.notDispatched].includes(String(value.status))));
         released = operation === "release" && dispatched && acknowledged && value.accepted === true;
         if (operation === "reconcile" && settledSession && value.reconciled === true) {
-          this.settleSessionOutcomes(settledSession);
+          // Windows reconciles only the proven steering receipts.
+          if (process.platform !== "win32") this.settleSessionOutcomes(settledSession);
         } else if (
           settledSession &&
           acknowledged &&
@@ -6146,7 +6147,9 @@ export class WebAccessService {
     rememberRequest(this.requests, requestId);
     control.dispatched = true;
     this.requestTraces.get(res)?.markDispatched();
-    const receipt = agent === "claude-code" ? this.options.receiptRequest : undefined;
+    const claude = agent === "claude-code";
+    const receipt = claude ? this.options.receiptRequest : undefined;
+    const canSettleAllOutcomes = !claude || process.platform !== "win32";
     const pending = Promise.resolve()
       .then(() =>
         receipt
@@ -6175,7 +6178,7 @@ export class WebAccessService {
     const result = (await observeLateClaudeReconcile(
       this.runtime(params, pending),
       pending,
-      operation === "reconcile" && sessionId && receipt
+      operation === "reconcile" && canSettleAllOutcomes && sessionId && receipt
         ? {
             sessionId,
             requestId,
@@ -6262,7 +6265,7 @@ export class WebAccessService {
         REMOTE_ERROR_CODES.outcomeUnknown,
       );
     }
-    if (operation === "reconcile" && result.reconciled === true)
+    if (operation === "reconcile" && canSettleAllOutcomes && result.reconciled === true)
       this.settleSessionOutcomes(String(params.sessionId));
     return this.json(res, 200, result);
   }

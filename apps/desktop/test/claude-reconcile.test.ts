@@ -10,11 +10,13 @@ import {
   runClaudeReconcile,
 } from "../../../packages/backend/src/agents/claude/claude-reconcile";
 import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { canonicalize } from "../../../packages/backend/src/paths";
@@ -204,6 +206,121 @@ it("keeps a protocol stop or a mis-scoped receipt from retiring any of the batch
   }
 });
 
+it("Windows reconciles proven steering without settling unrelated ledger entries", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-scoped-reconcile-"));
+  try {
+    const { record, inputIds, original, owner, fingerprint } = interruptedSteering(dataDir, [
+      "steer",
+      "queue-steer",
+    ]);
+    const pending = addUnrelatedReceipts(dataDir, record, owner, fingerprint);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      database
+        .prepare("UPDATE managed_commands SET phase='dispatched',result=NULL WHERE request_id=?")
+        .run(inputIds[1]!);
+    } finally {
+      database.close();
+    }
+    const before = structuredClone(record);
+    const options = {
+      dataDir,
+      reconcileId: randomUUID(),
+      steeringOnly: true,
+      current: () => true,
+      transcript: vi.fn(),
+      verifyNoOwner: vi.fn(async () => {}),
+    };
+    expect(await reconcileColdClaudeSession(record, options)).toBe(true);
+    expect(options.transcript).not.toHaveBeenCalled();
+    expect(await reconcileColdClaudeSession(before, options)).toBe(true);
+    expect(before).toEqual(record);
+    const lookup = (requestId: string) =>
+      readControlReceipt(dataDir, { requestId, deviceId: owner });
+    expect(lookup(original)).toMatchObject({ status: "accepted", completionObserved: true });
+    for (const requestId of inputIds) {
+      expect(lookup(requestId)).toMatchObject({
+        status: "unknown",
+        ack: { recovery: "orphaned-claude-command" },
+      });
+    }
+    for (const requestId of pending) expect(lookup(requestId)).toMatchObject({ ack: null });
+    expect(ledgerPhases(dataDir, pending)).toEqual(["prepared", "dispatched"]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function addUnrelatedReceipts(
+  dataDir: string,
+  record: ClaudeRecord,
+  owner: string,
+  fingerprint: string,
+) {
+  const prepared = randomUUID();
+  const dispatched = randomUUID();
+  const scope = { workspaceId: record.workspaceId, executionMode: "claude-managed" };
+  claimManagedCommand(dataDir, prepared, record.id, fingerprint, owner, {
+    ...scope,
+    operation: "send",
+  });
+  claimManagedCommand(dataDir, dispatched, record.id, fingerprint, owner, {
+    ...scope,
+    operation: "settings",
+  });
+  dispatchManagedCommand(dataDir, dispatched);
+  return [prepared, dispatched];
+}
+
+function ledgerPhases(dataDir: string, requestIds: string[]) {
+  const database = openManagedLedger(dataDir)!;
+  try {
+    const phase = database.prepare("SELECT phase FROM managed_commands WHERE request_id=?");
+    return requestIds.map((requestId) => phase.get(requestId)?.phase);
+  } finally {
+    database.close();
+  }
+}
+
+it("Windows reconciles proven steering only if all receipts still match after the owner check", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-reconcile-evidence-change-"));
+  try {
+    const { record, inputIds, owner } = interruptedSteering(dataDir, ["steer", "queue-steer"]);
+    const before = structuredClone(record);
+    const verifyNoOwner = vi.fn(async () => {
+      const database = openManagedLedger(dataDir)!;
+      try {
+        database
+          .prepare(
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.workspaceId','elsewhere') WHERE request_id=?",
+          )
+          .run(inputIds[1]!);
+      } finally {
+        database.close();
+      }
+    });
+    expect(
+      await reconcileColdClaudeSession(record, {
+        dataDir,
+        reconcileId: randomUUID(),
+        steeringOnly: true,
+        current: () => true,
+        transcript: vi.fn(),
+        verifyNoOwner,
+      }),
+    ).toBe(false);
+    expect(verifyNoOwner).toHaveBeenCalledOnce();
+    expect(record).toEqual(before);
+    for (const requestId of inputIds)
+      expect(readControlReceipt(dataDir, { requestId, deviceId: owner })).toMatchObject({
+        status: "accepted",
+        completionObserved: false,
+      });
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform !== "win32")(
   "Windows reconciles proven steering through desktop and paired Web without enabling sends",
   async () => {
@@ -262,9 +379,17 @@ it.skipIf(process.platform !== "win32")(
         bootId: host.bootId,
         requestId: randomUUID(),
       };
+      const unrelatedFence = {
+        sessionId: record.id,
+        requestId: randomUUID(),
+        operation: "stop",
+        deviceId: owner,
+      };
+      host.outcomeFences.record(unrelatedFence);
       const result = await host.http("/managed/reconcile", request);
       expect(result).toMatchObject({ status: 200, body: { reconciled: true } });
       expect(await host.http("/managed/reconcile", request)).toEqual(result);
+      expect(host.outcomeFences.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
       expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
         completedRequests: [original],
         snapshot: { status: "idle" },
@@ -287,6 +412,80 @@ it.skipIf(process.platform !== "win32")(
           features: { reconcile: { available: false }, send: { available: false } },
         },
       });
+
+      // On Windows the same positive steering proof does not admit any other pending receipt.
+      const mixed = interruptedSteering(dataDir, ["queue-steer"]);
+      mixed.record.workspace = mixed.record.registeredWorkspace = workspace;
+      mixed.record.home = canonicalize(config);
+      const pending = addUnrelatedReceipts(dataDir, mixed.record, mixed.owner, mixed.fingerprint);
+      writeFileSync(file, JSON.stringify(mixed.record));
+      const schedule = new ClaudeHostStateStore(dataDir, "prior-boot");
+      schedule.update(record.id, (state) => {
+        state.paused = true;
+        state.reason = "scheduled-outcome-unknown";
+        state.work.push({
+          id: "queued-work",
+          requestId: randomUUID(),
+          deviceId: owner,
+          originDeviceId: owner,
+          kind: "queue",
+          status: "unknown",
+          input: "Keep this queued work",
+          requiresAttachments: false,
+          createdAt: mixed.record.createdAt,
+          report: null,
+          usage: null,
+        });
+      });
+      const queueBefore = schedule.peek(record.id);
+      expect(await host.desktop(capabilities)).toMatchObject(available);
+      const mixedRequest = { ...request, requestId: randomUUID() };
+      const mixedResult = await host.http("/managed/reconcile", mixedRequest);
+      expect(mixedResult).toMatchObject({ status: 200, body: { reconciled: false } });
+      expect(await host.http("/managed/reconcile", mixedRequest)).toEqual(mixedResult);
+      expect(ledgerPhases(dataDir, pending)).toEqual(["prepared", "dispatched"]);
+      expect(
+        readControlReceipt(dataDir, { requestId: mixed.inputIds[0]!, deviceId: mixed.owner }),
+      ).toMatchObject({ status: "unknown", ack: { recovery: "orphaned-claude-command" } });
+      expect(schedule.peek(record.id)).toEqual(queueBefore);
+
+      const startupId = "startup-recovery-fixture";
+      const startupRequestId = randomUUID();
+      const startup = {
+        ...record,
+        id: startupId,
+        nativeId: randomUUID(),
+        completedRequests: [],
+        snapshot: { status: "outcome-unknown", turnId: startupRequestId, revision: 3 },
+      };
+      claimManagedCommand(dataDir, startupRequestId, startupId, mixed.fingerprint, owner, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: startup.workspaceId,
+        startupCleanup: {
+          version: 2,
+          cleanupKind: "not-started",
+          cleanupConfirmed: true,
+          userDispatched: false,
+          nativeId: startup.nativeId,
+          recordCreatedAt: startup.createdAt,
+          workspace: startup.workspace,
+          home: startup.home,
+          failedRevision: 3,
+          checkpoint: { revision: 2, turnId: "" },
+          code: "process-start-failed",
+        },
+      });
+      const startupFile = join(stateDir, `${startupId}.json`);
+      writeFileSync(startupFile, JSON.stringify(startup));
+      expect(
+        await host.desktop(`/managed/capabilities?agent=claude-code&sessionId=${startupId}`),
+      ).toMatchObject({
+        status: 200,
+        body: { status: "outcome-unknown", features: { reconcile: { available: false } } },
+      });
+      expect(JSON.parse(readFileSync(startupFile, "utf8"))).toEqual(startup);
+      expect(ledgerPhases(dataDir, [startupRequestId])).toEqual(["prepared"]);
     } finally {
       await host?.dispose();
       await backend?.close();

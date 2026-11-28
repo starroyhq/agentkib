@@ -263,6 +263,7 @@ export async function startHost({
       bootId,
       deviceId: device.id,
       calls,
+      outcomeFences: shared.outcomeFences,
       tickClaudeQueue: () => shared.claudeScheduler?.tick(),
       dispose: () => service.dispose(),
     };

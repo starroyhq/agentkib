@@ -20,12 +20,27 @@ type TerminalObservation =
   | { owner: "external"; connection: "none" }
   | { owner: "none"; connection: "none" };
 
-type SessionStateEventKind =
+type UnreadableTerminalIdentity = { kind: "unreadable" };
+type TerminalResumeEvidence =
   | {
-      kind: "terminal-resumed";
-      identity: "new" | "stale" | "unknown";
-      observation: Exclude<TerminalObservation, { owner: "none" }>;
+      observation: Extract<TerminalObservation, { owner: "terminal" }>;
+      identity:
+        | {
+            kind: "verified";
+            /** null means the verified managed record predates captured identities. */
+            capturedId: string | null;
+            currentId: string;
+          }
+        | UnreadableTerminalIdentity;
     }
+  | {
+      observation: Extract<TerminalObservation, { owner: "external" }>;
+      /** A process observation can prove a new writer even when no plugin has connected. */
+      identity: { kind: "verified-process" } | UnreadableTerminalIdentity;
+    };
+
+type SessionStateEventKind =
+  | ({ kind: "terminal-resumed" } & TerminalResumeEvidence)
   | {
       kind: "reconcile";
       intent: "manual" | "automatic";
@@ -36,7 +51,11 @@ type SessionStateEventKind =
       kind: "handback";
       intent: "manual" | "automatic";
       confirmation:
-        | { writer: "absent"; observation: TerminalObservation }
+        | {
+            writer: "absent";
+            observation: TerminalObservation;
+            cancelledManagedTurnId?: string;
+          }
         | { writer: "cleanup-unconfirmed" };
     }
   | ({ kind: "queue-cause-observed" } & QueueCauseObservation)
@@ -53,12 +72,16 @@ type Refusal =
   | SessionControlReason
   | "stale-instance"
   | "stale-revision"
-  | "native-input-unconfirmed"
   | "managed-writer-active"
   | "terminal-writer-active";
 
 export type SessionStateTransitionResult =
-  | { state: "applied"; facts: SessionStateFacts; receipts: readonly ReceiptDisposition[] }
+  | {
+      state: "applied";
+      facts: SessionStateFacts;
+      receipts: readonly ReceiptDisposition[];
+      cancelledManagedTurnId?: string;
+    }
   | { state: "refused"; facts: SessionStateFacts; reason: Refusal }
   | { state: "pending"; facts: SessionStateFacts; reason: "writer-unconfirmed" };
 
@@ -73,8 +96,14 @@ function applied(
   facts: SessionStateFacts,
   change: Partial<SessionStateFacts>,
   receipts: readonly ReceiptDisposition[] = [],
+  cancelledManagedTurnId?: string,
 ): SessionStateTransitionResult {
-  return { state: "applied", facts: advanced(facts, change), receipts };
+  return {
+    state: "applied",
+    facts: advanced(facts, change),
+    receipts,
+    ...(cancelledManagedTurnId === undefined ? {} : { cancelledManagedTurnId }),
+  };
 }
 
 function refused(facts: SessionStateFacts, reason: Refusal): SessionStateTransitionResult {
@@ -85,6 +114,7 @@ function observedTerminal(observation: TerminalObservation): Partial<SessionStat
   return {
     execution: { owner: observation.owner, evidence: "live" },
     terminalConnection: observation.connection,
+    terminalResumeVerified: false,
     projectAgentToolsReady: observation.owner === "terminal" ? observation.toolsReady : null,
     turn:
       observation.owner === "terminal"
@@ -99,15 +129,20 @@ function observeResume(
   facts: SessionStateFacts,
   event: Extract<SessionStateEvent, { kind: "terminal-resumed" }>,
 ): SessionStateTransitionResult {
-  if (event.identity === "stale") return refused(facts, "stale-instance");
-  if (event.identity === "unknown" || facts.managedRecord === "invalid")
+  const { identity } = event;
+  if (identity.kind === "unreadable" || facts.managedRecord === "invalid")
     return refused(facts, "state-unknown");
+  if (identity.kind === "verified") {
+    if (!identity.currentId || identity.capturedId === "") return refused(facts, "state-unknown");
+    if (identity.capturedId === identity.currentId) return refused(facts, "stale-instance");
+  }
   // A terminal attempting to connect does not acquire the lease. Keep the managed
   // turn as a private fact so an authorized caller can stop it while ownership is contested.
   if (facts.managedRecord === "held")
     return applied(facts, {
       execution: { owner: "external", evidence: "live" },
       terminalConnection: "none",
+      terminalResumeVerified: true,
       projectAgentToolsReady: null,
     });
   return applied(facts, observedTerminal(event.observation));
@@ -217,6 +252,15 @@ function handback(
       reason: "writer-unconfirmed",
     };
   const retired = entries.filter(({ side }) => side === "agentkib");
+  const { phase, turnId } = facts.turn;
+  const wasActive =
+    event.intent === "automatic" &&
+    facts.managedWriter !== "absent" &&
+    (phase === "running" || phase === "awaiting-approval" || phase === "awaiting-answer");
+  // An old cancellation cannot settle the current turn. A turn that finished in
+  // the meantime can instead advance the facts before this transition.
+  if (wasActive && (!turnId || turnId !== confirmation.cancelledManagedTurnId))
+    return refused(facts, "state-unknown");
   return applied(
     facts,
     {
@@ -229,6 +273,7 @@ function handback(
       },
     },
     settleReceipts(retired),
+    wasActive ? (turnId ?? undefined) : undefined,
   );
 }
 

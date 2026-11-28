@@ -24,6 +24,8 @@ const controls = [
   "takeover",
   "handback",
   "reconcile",
+  "endProcess",
+  "fork",
   "resumeQueue",
   "report",
   "approve",
@@ -129,7 +131,7 @@ function facts(overrides: Partial<SessionStateFacts> = {}): SessionStateFacts {
     canActivate: false,
     canStageSettings: true,
     terminalModelPicker: false,
-    automaticHandback: false,
+    terminalResumeVerified: false,
     compacting: false,
     handover: "unavailable",
     recovery: hints(),
@@ -147,6 +149,12 @@ function enabledFacts(control: SessionControl): SessionStateFacts {
       handover: "available",
     });
   }
+  if (control === "endProcess")
+    return facts({
+      managedWriter: "cleanup-unconfirmed",
+      recovery: hints({ canEndProcess: true }),
+    });
+  if (control === "fork") return facts({ recovery: hints({ canFork: true }) });
   if (control === "resumeQueue")
     return facts({ queue: { state: "paused", reason: "user-paused", cause: "present" } });
   if (control === "answer") return facts({ turn: rawTurn("awaiting-answer") });
@@ -158,7 +166,7 @@ function enabledFacts(control: SessionControl): SessionStateFacts {
 
 const alwaysFenced = ["lease", "unclassified"] as const;
 const expectedFences: Record<
-  Exclude<SessionControl, "reconcile">,
+  Exclude<SessionControl, "reconcile" | "endProcess">,
   readonly SessionUnknownCommandKind[]
 > = {
   send: ["send", "steer", ...alwaysFenced],
@@ -169,6 +177,7 @@ const expectedFences: Record<
   assign: ["send", "steer", "stop", ...alwaysFenced],
   takeover: ["send", "steer", "report", "interaction", ...alwaysFenced],
   handback: alwaysFenced,
+  fork: [],
   report: ["send", "report", ...alwaysFenced],
   resumeQueue: alwaysFenced,
   answer: ["interaction", ...alwaysFenced],
@@ -187,7 +196,7 @@ describe("session state v1", () => {
     expect(state.controls.send).toEqual({
       state: "disabled",
       reason: "state-unknown",
-      recovery: { kind: "action", action: "retry" },
+      recoveries: [{ kind: "action", action: "retry" }],
     });
   });
 
@@ -202,8 +211,8 @@ describe("session state v1", () => {
     );
     expect(outcome.state.controls.send).toEqual({
       state: "disabled",
-      reason: "command-outcome-unknown",
-      recovery: { kind: "action", action: "retry" },
+      reason: "state-unknown",
+      recoveries: [{ kind: "action", action: "retry" }],
     });
     expect(outcome.missingRecovery).toEqual([
       { control: "send", reason: "command-outcome-unknown" },
@@ -213,7 +222,7 @@ describe("session state v1", () => {
 
   it("fences each command type in both directions and only blocks the same report", () => {
     for (const [control, blocked] of Object.entries(expectedFences) as Array<
-      [Exclude<SessionControl, "reconcile">, readonly SessionUnknownCommandKind[]]
+      [Exclude<SessionControl, "reconcile" | "endProcess">, readonly SessionUnknownCommandKind[]]
     >) {
       const base = enabledFacts(control);
       assert.equal(deriveSessionState(base).controls[control].state, "enabled", control);
@@ -258,7 +267,7 @@ describe("session state v1", () => {
     expect(absent.controls.reconcile.state).toBe("enabled");
     expect(absent.controls.send).toMatchObject({
       reason: "outcome-unknown",
-      recovery: { kind: "action", action: "reconcile" },
+      recoveries: [{ kind: "action", action: "reconcile" }],
     });
     expect(absent.controls.handback.state).toBe("enabled");
     const automatic = deriveSessionState({
@@ -267,7 +276,7 @@ describe("session state v1", () => {
       recovery: hints({ automaticReconcile: true }),
     });
     expect(automatic.controls.send).toMatchObject({
-      recovery: { kind: "automatic", signal: "receipt-reconciled" },
+      recoveries: [{ kind: "automatic", signal: "receipt-reconciled" }],
     });
     const unverified = deriveSessionState({
       ...base,
@@ -277,18 +286,123 @@ describe("session state v1", () => {
     });
     expect(unverified.controls.reconcile.state).toBe("disabled");
     expect(unverified.controls.send).toMatchObject({
-      recovery: { kind: "action", action: "retry" },
+      recoveries: [{ kind: "action", action: "retry" }],
     });
     expect(
       deriveSessionState({
         ...base,
         managedWriter: "cleanup-unconfirmed",
-        recovery: hints({ canEndProcess: true }),
+        recovery: hints({ canEndProcess: true, canFork: true }),
       }).controls.send,
     ).toMatchObject({
       reason: "writer-unconfirmed",
-      recovery: { kind: "action", action: "end-process" },
+      recoveries: [
+        { kind: "action", action: "end-process" },
+        { kind: "action", action: "fork" },
+      ],
     });
+  });
+
+  it.each(["desktop", "remote"] as const)(
+    "keeps the original takeover terminal but allows an authorized, verified fork on %s",
+    (surface) => {
+      const base = { ...enabledFacts("takeover"), surface, handover: "wrong-workspace" } as const;
+      const forkable = { ...base, recovery: hints({ canFork: true }) };
+      const state = deriveSessionState(forkable);
+      const mismatch = {
+        state: "disabled",
+        reason: "handover-workspace-mismatch",
+        recoveries: [{ kind: "terminal" }, { kind: "action", action: "fork" }],
+      };
+      expect(state.controls.takeover).toEqual(mismatch);
+      expect(state.controls.send.state).toBe("enabled");
+      expect(state.controls.fork.state).toBe("enabled");
+      expect(parseSessionState(state)).toEqual(state);
+
+      const disconnected = deriveSessionState({
+        ...forkable,
+        execution: { owner: "none", evidence: "live" },
+        terminalConnection: "none",
+      });
+      expect(disconnected.controls.send).toEqual(mismatch);
+      expect(disconnected.controls.fork.state).toBe("enabled");
+      expect(parseSessionState(disconnected)).toEqual(disconnected);
+
+      for (const blocked of [
+        deriveSessionState(base),
+        deriveSessionState({
+          ...forkable,
+          permitted: new Set(controls.filter((control) => control !== "fork")),
+        }),
+      ]) {
+        expect(blocked.controls.fork.state).toBe("disabled");
+        expect(blocked.controls.takeover).toEqual({
+          ...mismatch,
+          recoveries: [{ kind: "terminal" }],
+        });
+        expect(parseSessionState(blocked)).toEqual(blocked);
+      }
+    },
+  );
+
+  it("gives each other known takeover prerequisite a recovery linked to what is missing", () => {
+    const base = enabledFacts("takeover");
+    for (const [handover, recovery, expected] of [
+      ["needs-settings", hints(), { kind: "action", action: "configure-handover" }],
+      [
+        "awaiting-report",
+        hints({ receiptUpdates: new Set(["report"]) }),
+        { kind: "automatic", signal: "receipt-reconciled" },
+      ],
+      [
+        "awaiting-owner",
+        hints({ ownershipUpdates: true }),
+        { kind: "automatic", signal: "ownership-change" },
+      ],
+    ] as const) {
+      const state = deriveSessionState({ ...base, handover, recovery });
+      expect(state.controls.takeover).toEqual({
+        state: "disabled",
+        reason: "handover-unavailable",
+        recoveries: [expected],
+      });
+      expect(parseSessionState(state)).toEqual(state);
+    }
+  });
+
+  it("binds a pending lease to the ledger only for takeover and handback receipts", () => {
+    const contested = facts({
+      execution: { owner: "external", evidence: "live" },
+      managedWriter: "absent",
+    });
+    expect(deriveSessionState(contested).lease).toEqual({ state: "pending", reason: "contested" });
+    const cleanup = { ...contested, managedWriter: "cleanup-unconfirmed" } as const;
+    expect(deriveSessionState(cleanup).lease).toEqual({
+      state: "pending",
+      reason: "writer-unconfirmed",
+    });
+    const takeover = classifySessionCommand("adopt-terminal", {
+      requestId: "takeover",
+      side: "agentkib",
+      phase: "dispatched",
+    });
+    const release = classifySessionCommand("release", {
+      requestId: "release",
+      side: "agentkib",
+      phase: "prepared",
+    });
+    for (const [entries, reason] of [
+      [[takeover], "takeover-unconfirmed"],
+      [[takeover, release], "handback-unconfirmed"],
+    ] as const) {
+      const state = deriveSessionState({
+        ...cleanup,
+        unknownCommands: { knowledge: "known", entries },
+      });
+      expect(state.lease).toEqual({ state: "pending", reason });
+      expect(state.unknownCommands.kinds).toEqual(["lease"]);
+      expect(parseSessionState(state)).toEqual(state);
+    }
   });
 
   it("preserves PA-5 local candidate refusals and independent tool readiness", () => {
@@ -315,7 +429,7 @@ describe("session state v1", () => {
       state: "disabled",
       reason: "state-unknown",
       detail: REMOTE_ERROR_CODES.workerProbeFailed,
-      recovery: { kind: "action", action: "retry" },
+      recoveries: [{ kind: "action", action: "retry" }],
     });
     expect(deriveSessionState(facts({ projectAgentToolsReady: false })).controls.assign.state).toBe(
       "enabled",
@@ -333,7 +447,7 @@ describe("session state v1", () => {
     expect(state.controls.stop).toEqual({
       state: "disabled",
       reason: "turn-active",
-      recovery: { kind: "automatic", signal: "turn-change" },
+      recoveries: [{ kind: "automatic", signal: "turn-change" }],
     });
   });
 
@@ -343,7 +457,7 @@ describe("session state v1", () => {
     expect(local.modelEntry).toBe("terminal");
     expect(local.controls.settings).toMatchObject({
       reason: "terminal-settings",
-      recovery: { kind: "action", action: "open-model-picker" },
+      recoveries: [{ kind: "action", action: "open-model-picker" }],
     });
     const remote = deriveSessionState({
       ...terminal,
@@ -352,7 +466,7 @@ describe("session state v1", () => {
     });
     expect(remote.modelEntry).toBe("display-only");
     expect(remote.controls.settings).toMatchObject({
-      recovery: { kind: "action", action: "takeover" },
+      recoveries: [{ kind: "action", action: "takeover" }],
     });
     expect(remote.controls.handback.state).toBe("hidden");
     const gap = deriveSessionState({
@@ -373,12 +487,12 @@ describe("session state v1", () => {
     expect(state.turn.phase).toBe("idle");
     expect(state.controls.send).toMatchObject({
       reason: "awaiting-send-ack",
-      recovery: { kind: "automatic", signal: "control-readiness" },
+      recoveries: [{ kind: "automatic", signal: "control-readiness" }],
     });
     expect(
       deriveSessionState({ ...base, recovery: hints({ turnUpdates: true }) }).controls.send,
     ).toMatchObject({
-      recovery: { kind: "action", action: "retry" },
+      recoveries: [{ kind: "action", action: "retry" }],
     });
   });
 
@@ -409,38 +523,81 @@ describe("session state v1", () => {
     expect(classifySessionCommand("queue-add", scope).kind).toBe("unclassified");
   });
 
-  it("allows a terminal recovery only for named reasons across every fenced subset and ownership shape", () => {
-    const ledger = Array.from({ length: 2 ** kinds.length }, (_, mask) =>
-      commands(kinds.filter((_, bit) => (mask & (1 << bit)) !== 0)),
-    );
-    ledger.push({ knowledge: "unknown" });
-    let count = 0;
-    for (const unknownCommands of ledger)
-      for (const phase of phases)
-        for (const owner of owners)
-          for (const level of evidence)
-            for (const managedRecord of records) {
-              const state = deriveSessionState(
-                facts({
-                  execution: { owner, evidence: level },
-                  managedRecord,
-                  managedWriter:
-                    managedRecord === "held" && phase !== "idle" && phase !== "outcome-unknown"
-                      ? "live"
-                      : "absent",
-                  terminalConnection: owner === "terminal" ? "live" : "none",
-                  turn: rawTurn(phase),
-                  unknownCommands,
-                }),
-              );
-              for (const entry of Object.values(state.controls)) {
-                if (entry.state !== "disabled") continue;
-                assert.equal(entry.recovery.kind === "terminal", terminalReasons.has(entry.reason));
+  it.each(["desktop", "remote"] as const)(
+    "has a real recovery for %s across every ledger subset and ownership shape",
+    (surface) => {
+      const ledger = Array.from({ length: 2 ** kinds.length }, (_, mask) =>
+        commands(kinds.filter((_, bit) => (mask & (1 << bit)) !== 0)),
+      );
+      ledger.push({ knowledge: "unknown" });
+      let count = 0;
+      for (const unknownCommands of ledger)
+        for (const phase of phases)
+          for (const owner of owners)
+            for (const level of evidence)
+              for (const managedRecord of records) {
+                const { state, missingRecovery } = deriveSessionStateWithDiagnostics(
+                  facts({
+                    surface,
+                    execution: { owner, evidence: level },
+                    managedRecord,
+                    managedWriter:
+                      managedRecord === "held" && phase !== "idle" && phase !== "outcome-unknown"
+                        ? "live"
+                        : "absent",
+                    terminalConnection: owner === "terminal" ? "live" : "none",
+                    turn: rawTurn(phase),
+                    unknownCommands,
+                    handover: "available",
+                    terminalResumeVerified:
+                      (owner === "external" || owner === "terminal" || owner === "native-app") &&
+                      level === "live",
+                    recovery: hints({
+                      // These are the events the owner, lease and ledger observers deliver.
+                      ownershipUpdates:
+                        owner === "external" || owner === "terminal" || owner === "native-app",
+                      leaseUpdates:
+                        unknownCommands.knowledge === "known" &&
+                        unknownCommands.entries.some(({ kind }) => kind === "lease"),
+                      turnUpdates: phase !== "idle" && phase !== "unknown",
+                      receiptUpdates: new Set(
+                        unknownCommands.knowledge === "known"
+                          ? ["turn", ...unknownCommands.entries.map(({ kind }) => kind)]
+                          : [],
+                      ),
+                    }),
+                  }),
+                );
+                if (missingRecovery.length)
+                  assert.fail(
+                    JSON.stringify({
+                      phase,
+                      owner,
+                      level,
+                      managedRecord,
+                      unknownCommands,
+                      missingRecovery,
+                    }),
+                  );
+                for (const entry of Object.values(state.controls)) {
+                  if (entry.state !== "disabled") continue;
+                  assert.equal(
+                    entry.recoveries.some(({ kind }) => kind === "terminal"),
+                    terminalReasons.has(entry.reason),
+                  );
+                  if (
+                    entry.recoveries.some(
+                      (exit) => exit.kind === "action" && exit.action === "retry",
+                    )
+                  )
+                    assert.equal(entry.reason, "state-unknown");
+                }
+                if (state.execution.owner === "unknown" || unknownCommands.knowledge === "unknown")
+                  assert.notEqual(state.controls.send.state, "enabled");
+                if (count++ % 4096 === 0) assert(parseSessionState(state));
               }
-              if (state.execution.owner === "unknown" || unknownCommands.knowledge === "unknown")
-                assert.notEqual(state.controls.send.state, "enabled");
-              if (count++ % 4096 === 0) assert(parseSessionState(state));
-            }
-    expect(count).toBe(258552);
-  }, 30_000);
+      expect(count).toBe(258552);
+    },
+    30_000,
+  );
 });

@@ -782,6 +782,7 @@ abstract final class AgentKibRemoteContract {
             "reconnect",
             "retry",
             "takeover",
+            "configure-handover",
             "stop",
             "approve",
             "answer",
@@ -881,7 +882,7 @@ abstract final class AgentKibRemoteContract {
               "required": [
                 "state",
                 "reason",
-                "recovery",
+                "recoveries",
               ],
               "properties": {
                 "state": {
@@ -890,8 +891,14 @@ abstract final class AgentKibRemoteContract {
                 "reason": {
                   "\$ref": "#/\$defs/SessionControlReason",
                 },
-                "recovery": {
-                  "\$ref": "#/\$defs/SessionControlRecovery",
+                "recoveries": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "\$ref": "#/\$defs/SessionControlRecovery",
+                  },
+                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
                 },
                 "detail": {
                   "type": "string",
@@ -903,10 +910,12 @@ abstract final class AgentKibRemoteContract {
                 {
                   "if": {
                     "properties": {
-                      "recovery": {
-                        "properties": {
-                          "kind": {
-                            "const": "terminal",
+                      "recoveries": {
+                        "contains": {
+                          "properties": {
+                            "kind": {
+                              "const": "terminal",
+                            },
                           },
                         },
                       },
@@ -924,6 +933,47 @@ abstract final class AgentKibRemoteContract {
                           "session-unavailable",
                           "handover-workspace-mismatch",
                         ],
+                      },
+                    },
+                    "if": {
+                      "properties": {
+                        "reason": {
+                          "const": "handover-workspace-mismatch",
+                        },
+                      },
+                    },
+                    "then": {
+                      "properties": {
+                        "recoveries": {
+                          "items": {
+                            "anyOf": [
+                              {
+                                "properties": {
+                                  "kind": {
+                                    "const": "terminal",
+                                  },
+                                },
+                              },
+                              {
+                                "properties": {
+                                  "kind": {
+                                    "const": "action",
+                                  },
+                                  "action": {
+                                    "const": "fork",
+                                  },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                    "else": {
+                      "properties": {
+                        "recoveries": {
+                          "maxItems": 1,
+                        },
                       },
                     },
                   },
@@ -962,6 +1012,8 @@ abstract final class AgentKibRemoteContract {
             "report",
             "approve",
             "answer",
+            "endProcess",
+            "fork",
           ],
           "properties": {
             "send": {
@@ -1001,6 +1053,12 @@ abstract final class AgentKibRemoteContract {
               "\$ref": "#/\$defs/SessionControlAvailability",
             },
             "answer": {
+              "\$ref": "#/\$defs/SessionControlAvailability",
+            },
+            "endProcess": {
+              "\$ref": "#/\$defs/SessionControlAvailability",
+            },
+            "fork": {
               "\$ref": "#/\$defs/SessionControlAvailability",
             },
           },
@@ -1644,6 +1702,8 @@ abstract final class AgentKibRemoteContract {
       "reconcile": "reconcile",
       "approve": "approve",
       "answer": "answer",
+      "end-process": "endProcess",
+      "fork": "fork",
     },
   };
 
@@ -8259,6 +8319,7 @@ enum SessionRecoveryAction {
   reconnect("reconnect"),
   retry("retry"),
   takeover("takeover"),
+  configureHandover("configure-handover"),
   stop("stop"),
   approve("approve"),
   answer("answer"),
@@ -8418,24 +8479,26 @@ final class SessionControlEnabled extends SessionControlAvailability {
 final class SessionControlDisabled extends SessionControlAvailability {
   const SessionControlDisabled({
     required this.reason,
-    required this.recovery,
+    required this.recoveries,
     this.detail,
   });
 
   @override
   final String state = "disabled";
   final SessionControlReason reason;
-  final SessionControlRecovery recovery;
+  final List<SessionControlRecovery> recoveries;
   final String? detail;
 
   factory SessionControlDisabled.fromJson(Object? json) {
-    final fields = _sessionStateFields(json, const ["state", "reason", "recovery", "detail"], const ["state", "reason", "recovery"]);
+    final fields = _sessionStateFields(json, const ["state", "reason", "recoveries", "detail"], const ["state", "reason", "recoveries"]);
     if (fields["state"] is! String || fields["state"] != "disabled") {
       throw const FormatException("Invalid SessionControlDisabled.state");
     }
     return SessionControlDisabled(
       reason: SessionControlReason.fromJson(fields["reason"]),
-      recovery: SessionControlRecovery.fromJson(fields["recovery"]),
+      recoveries: List<SessionControlRecovery>.unmodifiable(
+        (fields["recoveries"] as List<Object?>).map((item) => SessionControlRecovery.fromJson(item)),
+      ),
       detail: fields["detail"] == null ? null : fields["detail"] as String,
     );
   }
@@ -8471,6 +8534,8 @@ final class SessionStateControls {
     required this.report,
     required this.approve,
     required this.answer,
+    required this.endProcess,
+    required this.fork,
   });
 
   final SessionControlAvailability send;
@@ -8486,9 +8551,11 @@ final class SessionStateControls {
   final SessionControlAvailability report;
   final SessionControlAvailability approve;
   final SessionControlAvailability answer;
+  final SessionControlAvailability endProcess;
+  final SessionControlAvailability fork;
 
   factory SessionStateControls.fromJson(Object? json) {
-    final fields = _sessionStateFields(json, const ["send", "stop", "settings", "assign", "takeover", "steer", "queue", "handback", "reconcile", "resumeQueue", "report", "approve", "answer"]);
+    final fields = _sessionStateFields(json, const ["send", "stop", "settings", "assign", "takeover", "steer", "queue", "handback", "reconcile", "resumeQueue", "report", "approve", "answer", "endProcess", "fork"]);
     return SessionStateControls(
       send: SessionControlAvailability.fromJson(fields["send"]),
       stop: SessionControlAvailability.fromJson(fields["stop"]),
@@ -8503,6 +8570,8 @@ final class SessionStateControls {
       report: SessionControlAvailability.fromJson(fields["report"]),
       approve: SessionControlAvailability.fromJson(fields["approve"]),
       answer: SessionControlAvailability.fromJson(fields["answer"]),
+      endProcess: SessionControlAvailability.fromJson(fields["endProcess"]),
+      fork: SessionControlAvailability.fromJson(fields["fork"]),
     );
   }
 }
@@ -8724,15 +8793,22 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
   }
   final controls = fields["controls"] as Map<String, Object?>;
   final targets = contract["recoveryActionControls"] as Map<String, Object?>;
-  for (final control in controls.values) {
-    final recovery = (control as Map<String, Object?>)["recovery"];
-    if (recovery is! Map<String, Object?> || recovery["kind"] != "action") {
-      continue;
-    }
-    final target = targets[recovery["action"]];
-    if (target is String &&
-        (controls[target] as Map<String, Object?>)["state"] != "enabled") {
-      throw const FormatException("Session state recovery refers to a disabled control");
+  for (final control in controls.values.cast<Map<String, Object?>>()) {
+    if (control["state"] != "disabled") continue;
+    final seen = <(Object?, Object?)>{};
+    final recoveries = (control["recoveries"] as List<Object?>).cast<Map<String, Object?>>();
+    for (final recovery in recoveries) {
+      final kind = recovery["kind"];
+      final key = (kind, kind == "action" ? recovery["action"] : recovery["signal"]);
+      if (!seen.add(key)) {
+        throw const FormatException("Session state recovery appears more than once");
+      }
+      if (kind != "action") continue;
+      final target = targets[recovery["action"]];
+      if (target is String &&
+          (controls[target] as Map<String, Object?>)["state"] != "enabled") {
+        throw const FormatException("Session state recovery refers to a disabled control");
+      }
     }
   }
 }
@@ -8782,7 +8858,9 @@ bool _matchesSessionStateSchema(
   final minLength = schema["minLength"];
   if (value is String && minLength is int && value.runes.length < minLength) return false;
   if (value is List<Object?>) {
+    final minItems = schema["minItems"];
     final maxItems = schema["maxItems"];
+    if (minItems is int && value.length < minItems) return false;
     if (maxItems is int && value.length > maxItems) return false;
     if (schema["uniqueItems"] == true && value.toSet().length != value.length) return false;
     final items = schema["items"];

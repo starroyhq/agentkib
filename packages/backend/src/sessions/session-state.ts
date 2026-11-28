@@ -117,9 +117,15 @@ export interface SessionStateFacts {
   canActivate: boolean;
   canStageSettings: boolean;
   terminalModelPicker: boolean;
-  /** The policy is enabled and the requester is a verified new terminal instance. */
-  automaticHandback: boolean;
-  handover: "available" | "awaiting-owner" | "unavailable" | "wrong-workspace";
+  /** A new terminal resume was verified for the current handback. */
+  terminalResumeVerified: boolean;
+  handover:
+    | "available"
+    | "awaiting-owner"
+    | "needs-settings"
+    | "awaiting-report"
+    | "unavailable"
+    | "wrong-workspace";
   recovery: {
     automaticReconcile: boolean;
     reconnect: boolean;
@@ -128,7 +134,9 @@ export interface SessionStateFacts {
     leaseUpdates: boolean;
     connectionUpdates: boolean;
     queueUpdates: boolean;
+    /** The host verified the identity of its own process and can stop it. */
     canEndProcess: boolean;
+    /** The host verified a separate fork from the source's completed history. */
     canFork: boolean;
     canRestartWorker: boolean;
     inputPathUpdates: ReadonlySet<"send" | "stop">;
@@ -147,6 +155,8 @@ const fencedBy: Record<SessionControl, readonly SessionUnknownCommandKind[]> = {
   takeover: ["send", "steer", "report", "interaction", ...globalFences],
   handback: globalFences,
   reconcile: [],
+  endProcess: [],
+  fork: [],
   resumeQueue: globalFences,
   report: ["send", "report", ...globalFences],
   approve: ["interaction", ...globalFences],
@@ -276,14 +286,13 @@ function stopBlocker(facts: SessionStateFacts, turn: SessionStateTurn): Blocker 
 /** The scheduler and the published recovery signal use the same admission rules. */
 export function automaticSessionHandbackBlocker(
   facts: SessionStateFacts,
-): SessionControlReason | "native-input-unconfirmed" | undefined {
+): SessionControlReason | undefined {
   if (
-    !facts.automaticHandback ||
+    !facts.terminalResumeVerified ||
     !facts.supported.has("handback") ||
     facts.managedRecord !== "held"
   )
     return "not-applicable";
-  if (!facts.permitted.has("handback")) return "permission-denied";
   const { owner, evidence } = observation(facts);
   if (
     facts.reachability !== "available" ||
@@ -295,14 +304,6 @@ export function automaticSessionHandbackBlocker(
   const { entries } = facts.unknownCommands;
   if (entries.some(({ kind }) => kind === "lease")) return "lease-pending";
   if (entries.some(({ kind }) => kind === "unclassified")) return "command-outcome-unknown";
-  if (
-    facts.turn.phase === "idle" &&
-    entries.some(
-      ({ kind, side, phase }) =>
-        side !== "terminal" && phase === "dispatched" && (kind === "send" || kind === "steer"),
-    )
-  )
-    return "native-input-unconfirmed";
 }
 
 function workerBlocker(facts: SessionStateFacts): Blocker | undefined {
@@ -350,6 +351,11 @@ function stateBlocker(
   const active = isTurnActive(turn.phase);
   if (facts.reachability === "unavailable")
     return blocked("session-unavailable", facts.unavailableDetail);
+  if (control === "endProcess")
+    return lease.reason === "writer-unconfirmed" && facts.recovery.canEndProcess
+      ? undefined
+      : blocked("not-applicable");
+  if (control === "fork") return facts.recovery.canFork ? undefined : blocked("not-applicable");
   if (
     facts.reachability === "unknown" ||
     owner === "unknown" ||
@@ -382,14 +388,18 @@ function stateBlocker(
     return blocked("lease-pending");
   if (lease.reason === "writer-unconfirmed")
     return blocked(control === "takeover" ? "owned-by-agentkib" : "writer-unconfirmed");
-  if (control === "takeover") {
-    if (facts.managedRecord === "held") return blocked("owned-by-agentkib");
-    if (facts.handover === "wrong-workspace") return blocked("handover-workspace-mismatch");
-  }
+  if (control === "takeover" && facts.managedRecord === "held") return blocked("owned-by-agentkib");
+  if (
+    facts.handover === "wrong-workspace" &&
+    (control === "takeover" || (control === "send" && owner === "none" && !facts.canActivate))
+  )
+    return blocked("handover-workspace-mismatch");
   if (control === "handback") {
     if (facts.managedRecord !== "held") return blocked("not-applicable");
     if (facts.managedWriter === "starting" || facts.managedWriter === "retiring")
       return blocked("turn-active");
+    if (facts.managedWriter === "live" && facts.turn.phase === "unknown")
+      return blocked("state-unknown");
     if (facts.managedWriter === "live" && facts.turn.phase !== "idle")
       return blocked("turn-active");
   } else if (control !== "resumeQueue" && lease.reason === "contested") {
@@ -421,7 +431,8 @@ function stateBlocker(
             (entry.kind !== "steer" || control !== "send" || !active),
         );
   if (control === "takeover") {
-    if (turn.phase === "outcome-unknown" && owner !== "terminal") return blocked("outcome-unknown");
+    if (turn.phase === "outcome-unknown" && owner !== "terminal")
+      return { reason: "outcome-unknown", targets: ["turn"] };
     if (facts.handover !== "available" && !(owner === "none" && facts.canActivate))
       return blocked("handover-unavailable");
   }
@@ -494,6 +505,14 @@ function recoveryFor(
   allowed: (control: SessionControl) => boolean,
 ): SessionControlRecovery | undefined {
   const hints = facts.recovery;
+  const continueInAgentKib = () => {
+    if (!facts.supported.has("takeover") || !facts.permitted.has("takeover")) return;
+    if (allowed("takeover")) return action("takeover");
+    const pending = ctx.entries.filter(({ kind }) => fencedBy.takeover.includes(kind));
+    if (pending.length && allowed("reconcile")) return action("reconcile");
+    if (pending.length && pending.every(({ kind }) => hints.receiptUpdates.has(kind)))
+      return automatic("receipt-reconciled");
+  };
   switch (blocker.reason) {
     case "state-unknown":
       return action("retry");
@@ -502,15 +521,19 @@ function recoveryFor(
         return hints.automaticReconcile ? automatic("receipt-reconciled") : action("reconcile");
       if (hints.leaseUpdates) return automatic("lease-change");
       break;
-    case "lease-contested":
-      if (ctx.lease.reason === "contested" && !automaticSessionHandbackBlocker(facts))
-        return automatic("lease-change");
+    case "lease-contested": {
+      const handback = automaticSessionHandbackBlocker(facts);
+      if (ctx.lease.reason === "contested" && !handback) return automatic("lease-change");
       if (allowed("handback")) return action("handback");
+      if (handback === "command-outcome-unknown" && hints.receiptUpdates.has("unclassified"))
+        return automatic("receipt-reconciled");
+      if (hints.ownershipUpdates) return automatic("ownership-change");
       break;
+    }
     case "writer-unconfirmed":
-      if (hints.canEndProcess) return action("end-process");
-      if (hints.canFork) return action("fork");
-      return action("retry");
+      if (allowed("endProcess")) return action("end-process");
+      if (allowed("fork")) return action("fork");
+      break;
     case "connection-lost":
       if (facts.surface === "desktop" && hints.reconnect) return action("reconnect");
       if (hints.connectionUpdates) return automatic("connection-change");
@@ -521,8 +544,12 @@ function recoveryFor(
       if (hints.ownershipUpdates) return automatic("ownership-change");
       break;
     case "handover-unavailable":
+      if (facts.handover === "needs-settings") return action("configure-handover");
+      if (facts.handover === "awaiting-report" && hints.receiptUpdates.has("report"))
+        return automatic("receipt-reconciled");
       if (facts.handover === "awaiting-owner" && hints.ownershipUpdates)
         return automatic("ownership-change");
+      if (allowed("fork")) return action("fork");
       break;
     case "terminal-settings":
       if (
@@ -531,14 +558,14 @@ function recoveryFor(
         facts.terminalModelPicker
       )
         return action("open-model-picker");
-      if (allowed("takeover")) return action("takeover");
-      break;
+      return continueInAgentKib() ?? (allowed("fork") ? action("fork") : undefined);
     case "activation-required":
+      return continueInAgentKib();
     case "send-path-unavailable":
-      if (allowed("takeover")) return action("takeover");
-      if (blocker.reason !== "activation-required" && hints.inputPathUpdates.has("send"))
-        return automatic("control-readiness");
-      break;
+      return (
+        continueInAgentKib() ??
+        (hints.inputPathUpdates.has("send") ? automatic("control-readiness") : undefined)
+      );
     case "awaiting-send-ack":
     case "awaiting-stop-ack":
     case "stop-path-unavailable":
@@ -618,13 +645,22 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       const { reason, detail } = blocker;
       const recovery = recoveryFor(key, blocker, facts, ctx, allowed);
       if (!recovery) missingRecovery.push({ control: key, reason });
+      const recoveries = [recovery ?? action("retry")];
+      if (
+        allowed("fork") &&
+        (reason === "handover-workspace-mismatch" ||
+          (reason === "writer-unconfirmed" &&
+            recovery?.kind === "action" &&
+            recovery.action === "end-process"))
+      )
+        recoveries.push(action("fork"));
       return [
         key,
         {
           state: "disabled",
-          reason,
+          reason: recovery ? reason : "state-unknown",
           ...(detail === undefined ? {} : { detail }),
-          recovery: recovery ?? action("retry"),
+          recoveries,
         },
       ];
     }),

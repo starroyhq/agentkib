@@ -18,6 +18,7 @@ type SessionStateSchema = {
   additionalProperties?: false;
   minimum?: number;
   maximum?: number;
+  minItems?: number;
   maxItems?: number;
   uniqueItems?: boolean;
   minLength?: number;
@@ -60,7 +61,8 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
   if (schema.minLength !== undefined && typeof value === "string" && [...value].length < schema.minLength)
     return false;
   if (array) {
-    const { items, contains, maxItems, uniqueItems } = schema;
+    const { items, contains, minItems, maxItems, uniqueItems } = schema;
+    if (minItems !== undefined && value.length < minItems) return false;
     if (maxItems !== undefined && value.length > maxItems) return false;
     if (uniqueItems && new Set(value).size !== value.length) return false;
     if (items && !value.every((item) => matchesSessionStateSchema(items, item))) return false;
@@ -87,9 +89,21 @@ export function parseSessionState(value: unknown): SessionState | null {
   const targets: Partial<Record<SessionRecoveryAction, keyof SessionStateControls>> =
     REMOTE_SESSION_STATE_CONTRACT.recoveryActionControls;
   for (const control of Object.values(state.controls)) {
-    if (control.state !== "disabled" || control.recovery.kind !== "action") continue;
-    const target = targets[control.recovery.action];
-    if (target && state.controls[target].state !== "enabled") return null;
+    if (control.state !== "disabled") continue;
+    const seen = new Set<string>();
+    for (const recovery of control.recoveries) {
+      const key =
+        recovery.kind === "action"
+          ? "action:" + recovery.action
+          : recovery.kind === "automatic"
+            ? "automatic:" + recovery.signal
+            : recovery.kind;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      if (recovery.kind !== "action") continue;
+      const target = targets[recovery.action];
+      if (target && state.controls[target].state !== "enabled") return null;
+    }
   }
   return state;
 }

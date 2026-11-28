@@ -55,7 +55,12 @@ type SessionStateSample = {
 const sessionStateSamples = JSON.parse(
   readFileSync(new URL("./fixtures/session-state.json", import.meta.url), "utf8"),
 ) as Record<
-  "legacy" | "managedWorker" | "unconfirmedSettings" | "terminalWaitingForSendAck",
+  | "legacy"
+  | "managedWorker"
+  | "unconfirmedSettings"
+  | "terminalWaitingForSendAck"
+  | "workspaceMismatchWithFork"
+  | "writerCleanupUnconfirmed",
   SessionStateSample
 >;
 
@@ -89,7 +94,7 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.deepEqual(unconfirmed.controls.settings, {
     state: "disabled",
     reason: "command-outcome-unknown",
-    recovery: { kind: "action", action: "reconcile" },
+    recoveries: [{ kind: "action", action: "reconcile" }],
   });
 
   const terminal = parseSessionState(samples.terminalWaitingForSendAck.live.state)!;
@@ -97,7 +102,25 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.deepEqual(terminal.controls.send, {
     state: "disabled",
     reason: "awaiting-send-ack",
-    recovery: { kind: "automatic", signal: "control-readiness" },
+    recoveries: [{ kind: "automatic", signal: "control-readiness" }],
+  });
+
+  const mismatch = parseSessionState(samples.workspaceMismatchWithFork.live.state)!;
+  assert.deepEqual(mismatch.controls.send, {
+    state: "disabled",
+    reason: "handover-workspace-mismatch",
+    recoveries: [{ kind: "terminal" }, { kind: "action", action: "fork" }],
+  });
+  assert.equal(mismatch.controls.fork.state, "enabled");
+
+  const cleanup = parseSessionState(samples.writerCleanupUnconfirmed.live.state)!;
+  assert.deepEqual(cleanup.controls.reconcile, {
+    state: "disabled",
+    reason: "writer-unconfirmed",
+    recoveries: [
+      { kind: "action", action: "fork" },
+      { kind: "action", action: "end-process" },
+    ],
   });
 });
 

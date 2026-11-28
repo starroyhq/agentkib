@@ -678,6 +678,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "reconnect",
           "retry",
           "takeover",
+          "configure-handover",
           "stop",
           "approve",
           "answer",
@@ -764,7 +765,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
             title: "SessionControlDisabled",
             type: "object",
             additionalProperties: false,
-            required: ["state", "reason", "recovery"],
+            required: ["state", "reason", "recoveries"],
             properties: {
               state: {
                 const: "disabled",
@@ -772,8 +773,14 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
               reason: {
                 $ref: "#/$defs/SessionControlReason",
               },
-              recovery: {
-                $ref: "#/$defs/SessionControlRecovery",
+              recoveries: {
+                type: "array",
+                minItems: 1,
+                uniqueItems: true,
+                items: {
+                  $ref: "#/$defs/SessionControlRecovery",
+                },
+                description: "Ordered recovery choices. The first entry is the primary outcome.",
               },
               detail: {
                 type: "string",
@@ -786,10 +793,12 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
               {
                 if: {
                   properties: {
-                    recovery: {
-                      properties: {
-                        kind: {
-                          const: "terminal",
+                    recoveries: {
+                      contains: {
+                        properties: {
+                          kind: {
+                            const: "terminal",
+                          },
                         },
                       },
                     },
@@ -807,6 +816,47 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
                         "session-unavailable",
                         "handover-workspace-mismatch",
                       ],
+                    },
+                  },
+                  if: {
+                    properties: {
+                      reason: {
+                        const: "handover-workspace-mismatch",
+                      },
+                    },
+                  },
+                  then: {
+                    properties: {
+                      recoveries: {
+                        items: {
+                          anyOf: [
+                            {
+                              properties: {
+                                kind: {
+                                  const: "terminal",
+                                },
+                              },
+                            },
+                            {
+                              properties: {
+                                kind: {
+                                  const: "action",
+                                },
+                                action: {
+                                  const: "fork",
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                  else: {
+                    properties: {
+                      recoveries: {
+                        maxItems: 1,
+                      },
                     },
                   },
                 },
@@ -843,6 +893,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "report",
           "approve",
           "answer",
+          "endProcess",
+          "fork",
         ],
         properties: {
           send: {
@@ -882,6 +934,12 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
             $ref: "#/$defs/SessionControlAvailability",
           },
           answer: {
+            $ref: "#/$defs/SessionControlAvailability",
+          },
+          endProcess: {
+            $ref: "#/$defs/SessionControlAvailability",
+          },
+          fork: {
             $ref: "#/$defs/SessionControlAvailability",
           },
         },
@@ -1452,6 +1510,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
     reconcile: "reconcile",
     approve: "approve",
     answer: "answer",
+    "end-process": "endProcess",
+    fork: "fork",
   },
 } as const;
 
@@ -8076,6 +8136,7 @@ export type SessionRecoveryAction =
   | "reconnect"
   | "retry"
   | "takeover"
+  | "configure-handover"
   | "stop"
   | "approve"
   | "answer"
@@ -8118,7 +8179,8 @@ export type SessionControlAvailability =
   | {
       state: "disabled";
       reason: SessionControlReason;
-      recovery: SessionControlRecovery;
+      /** Ordered recovery choices. The first entry is the primary outcome. */
+      recoveries: Array<SessionControlRecovery>;
       /** Specific reason reported by the authority that declined the operation, such as a Project Agent role refusal. */
       detail?: string;
     }
@@ -8140,6 +8202,8 @@ export type SessionStateControls = {
   report: SessionControlAvailability;
   approve: SessionControlAvailability;
   answer: SessionControlAvailability;
+  endProcess: SessionControlAvailability;
+  fork: SessionControlAvailability;
 };
 
 export type SessionStateRole =
@@ -8216,6 +8280,7 @@ type SessionStateSchema = {
   additionalProperties?: false;
   minimum?: number;
   maximum?: number;
+  minItems?: number;
   maxItems?: number;
   uniqueItems?: boolean;
   minLength?: number;
@@ -8267,7 +8332,8 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
   )
     return false;
   if (array) {
-    const { items, contains, maxItems, uniqueItems } = schema;
+    const { items, contains, minItems, maxItems, uniqueItems } = schema;
+    if (minItems !== undefined && value.length < minItems) return false;
     if (maxItems !== undefined && value.length > maxItems) return false;
     if (uniqueItems && new Set(value).size !== value.length) return false;
     if (items && !value.every((item) => matchesSessionStateSchema(items, item))) return false;
@@ -8298,9 +8364,21 @@ export function parseSessionState(value: unknown): SessionState | null {
   const targets: Partial<Record<SessionRecoveryAction, keyof SessionStateControls>> =
     REMOTE_SESSION_STATE_CONTRACT.recoveryActionControls;
   for (const control of Object.values(state.controls)) {
-    if (control.state !== "disabled" || control.recovery.kind !== "action") continue;
-    const target = targets[control.recovery.action];
-    if (target && state.controls[target].state !== "enabled") return null;
+    if (control.state !== "disabled") continue;
+    const seen = new Set<string>();
+    for (const recovery of control.recoveries) {
+      const key =
+        recovery.kind === "action"
+          ? "action:" + recovery.action
+          : recovery.kind === "automatic"
+            ? "automatic:" + recovery.signal
+            : recovery.kind;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      if (recovery.kind !== "action") continue;
+      const target = targets[recovery.action];
+      if (target && state.controls[target].state !== "enabled") return null;
+    }
   }
   return state;
 }

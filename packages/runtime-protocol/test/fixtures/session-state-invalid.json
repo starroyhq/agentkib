@@ -57,14 +57,14 @@
     "controls": { "send": { "state": "enabled", "reason": "unsupported" } }
   },
   "hidden send with recovery": {
-    "controls": { "send": { "state": "hidden", "recovery": { "kind": "terminal" } } }
+    "controls": { "send": { "state": "hidden", "recoveries": [{ "kind": "terminal" }] } }
   },
   "recovery pointing at an unavailable stop": {
     "controls": {
       "send": {
         "state": "disabled",
         "reason": "turn-active",
-        "recovery": { "kind": "action", "action": "stop" }
+        "recoveries": [{ "kind": "action", "action": "stop" }]
       }
     }
   },
@@ -73,9 +73,91 @@
       "send": {
         "state": "disabled",
         "reason": "outcome-unknown",
-        "recovery": { "kind": "terminal" }
+        "recoveries": [{ "kind": "terminal" }]
       }
     }
   },
-  "already assigned Worker can be assigned": { "controls": { "assign": { "state": "enabled" } } }
+  "already assigned Worker can be assigned": { "controls": { "assign": { "state": "enabled" } } },
+  "disabled send with empty recoveries": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "outcome-unknown",
+        "recoveries": []
+      }
+    }
+  },
+  "duplicate action recoveries with reordered fields": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "writer-unconfirmed",
+        "recoveries": [
+          { "kind": "action", "action": "fork" },
+          { "action": "fork", "kind": "action" }
+        ]
+      },
+      "fork": { "state": "enabled" }
+    }
+  },
+  "duplicate automatic recoveries": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "awaiting-send-ack",
+        "recoveries": [
+          { "kind": "automatic", "signal": "control-readiness" },
+          { "kind": "automatic", "signal": "control-readiness" }
+        ]
+      }
+    }
+  },
+  "workspace mismatch with unavailable fork": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "handover-workspace-mismatch",
+        "recoveries": [{ "kind": "terminal" }, { "kind": "action", "action": "fork" }]
+      },
+      "fork": {
+        "state": "disabled",
+        "reason": "not-applicable",
+        "recoveries": [{ "kind": "terminal" }]
+      }
+    }
+  },
+  "terminal with action for other terminal reason": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "permission-denied",
+        "recoveries": [{ "kind": "terminal" }, { "kind": "action", "action": "fork" }]
+      },
+      "fork": { "state": "enabled" }
+    }
+  },
+  "workspace mismatch with terminal and non-fork action": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "handover-workspace-mismatch",
+        "recoveries": [{ "kind": "terminal" }, { "kind": "action", "action": "end-process" }]
+      },
+      "endProcess": { "state": "enabled" }
+    }
+  },
+  "secondary recovery pointing at unavailable end process": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "writer-unconfirmed",
+        "recoveries": [
+          { "kind": "action", "action": "fork" },
+          { "kind": "action", "action": "end-process" }
+        ]
+      },
+      "fork": { "state": "enabled" },
+      "endProcess": { "state": "hidden" }
+    }
+  }
 }

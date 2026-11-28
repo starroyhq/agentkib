@@ -555,6 +555,7 @@
             "reconnect",
             "retry",
             "takeover",
+            "configure-handover",
             "stop",
             "approve",
             "answer",
@@ -641,7 +642,7 @@
               "title": "SessionControlDisabled",
               "type": "object",
               "additionalProperties": false,
-              "required": ["state", "reason", "recovery"],
+              "required": ["state", "reason", "recoveries"],
               "properties": {
                 "state": {
                   "const": "disabled"
@@ -649,8 +650,14 @@
                 "reason": {
                   "$ref": "#/$defs/SessionControlReason"
                 },
-                "recovery": {
-                  "$ref": "#/$defs/SessionControlRecovery"
+                "recoveries": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "$ref": "#/$defs/SessionControlRecovery"
+                  },
+                  "description": "Ordered recovery choices. The first entry is the primary outcome."
                 },
                 "detail": {
                   "type": "string",
@@ -662,10 +669,12 @@
                 {
                   "if": {
                     "properties": {
-                      "recovery": {
-                        "properties": {
-                          "kind": {
-                            "const": "terminal"
+                      "recoveries": {
+                        "contains": {
+                          "properties": {
+                            "kind": {
+                              "const": "terminal"
+                            }
                           }
                         }
                       }
@@ -683,6 +692,35 @@
                           "session-unavailable",
                           "handover-workspace-mismatch"
                         ]
+                      }
+                    },
+                    "if": {
+                      "properties": {
+                        "reason": {
+                          "const": "handover-workspace-mismatch"
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "recoveries": {
+                          "items": {
+                            "anyOf": [
+                              { "properties": { "kind": { "const": "terminal" } } },
+                              {
+                                "properties": {
+                                  "kind": { "const": "action" },
+                                  "action": { "const": "fork" }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "else": {
+                      "properties": {
+                        "recoveries": { "maxItems": 1 }
                       }
                     }
                   }
@@ -718,7 +756,9 @@
             "resumeQueue",
             "report",
             "approve",
-            "answer"
+            "answer",
+            "endProcess",
+            "fork"
           ],
           "properties": {
             "send": {
@@ -758,6 +798,12 @@
               "$ref": "#/$defs/SessionControlAvailability"
             },
             "answer": {
+              "$ref": "#/$defs/SessionControlAvailability"
+            },
+            "endProcess": {
+              "$ref": "#/$defs/SessionControlAvailability"
+            },
+            "fork": {
               "$ref": "#/$defs/SessionControlAvailability"
             }
           }
@@ -1327,7 +1373,9 @@
       "takeover": "takeover",
       "reconcile": "reconcile",
       "approve": "approve",
-      "answer": "answer"
+      "answer": "answer",
+      "end-process": "endProcess",
+      "fork": "fork"
     }
   },
   "capabilities": {

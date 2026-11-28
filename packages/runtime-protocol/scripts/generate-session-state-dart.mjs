@@ -174,15 +174,22 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
   }
   final controls = fields["controls"] as Map<String, Object?>;
   final targets = contract["recoveryActionControls"] as Map<String, Object?>;
-  for (final control in controls.values) {
-    final recovery = (control as Map<String, Object?>)["recovery"];
-    if (recovery is! Map<String, Object?> || recovery["kind"] != "action") {
-      continue;
-    }
-    final target = targets[recovery["action"]];
-    if (target is String &&
-        (controls[target] as Map<String, Object?>)["state"] != "enabled") {
-      throw const FormatException("Session state recovery refers to a disabled control");
+  for (final control in controls.values.cast<Map<String, Object?>>()) {
+    if (control["state"] != "disabled") continue;
+    final seen = <(Object?, Object?)>{};
+    final recoveries = (control["recoveries"] as List<Object?>).cast<Map<String, Object?>>();
+    for (final recovery in recoveries) {
+      final kind = recovery["kind"];
+      final key = (kind, kind == "action" ? recovery["action"] : recovery["signal"]);
+      if (!seen.add(key)) {
+        throw const FormatException("Session state recovery appears more than once");
+      }
+      if (kind != "action") continue;
+      final target = targets[recovery["action"]];
+      if (target is String &&
+          (controls[target] as Map<String, Object?>)["state"] != "enabled") {
+        throw const FormatException("Session state recovery refers to a disabled control");
+      }
     }
   }
 }
@@ -232,7 +239,9 @@ bool _matchesSessionStateSchema(
   final minLength = schema["minLength"];
   if (value is String && minLength is int && value.runes.length < minLength) return false;
   if (value is List<Object?>) {
+    final minItems = schema["minItems"];
     final maxItems = schema["maxItems"];
+    if (minItems is int && value.length < minItems) return false;
     if (maxItems is int && value.length > maxItems) return false;
     if (schema["uniqueItems"] == true && value.toSet().length != value.length) return false;
     final items = schema["items"];

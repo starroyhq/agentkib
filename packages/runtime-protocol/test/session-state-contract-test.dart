@@ -25,6 +25,27 @@ void main() {
             'session-is-a-worker') {
       throw StateError('Worker assignment reason was lost');
     }
+    if (sample.key == 'workspaceMismatchWithFork') {
+      final send = state!.controls.send as SessionControlDisabled;
+      if (send.reason != SessionControlReason.handoverWorkspaceMismatch ||
+          send.recoveries.length != 2 ||
+          send.recoveries.first is! SessionControlTerminalRecovery ||
+          (send.recoveries.last as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.fork ||
+          state.controls.fork is! SessionControlEnabled) {
+        throw StateError('Workspace mismatch lost its status or verified fork');
+      }
+    }
+    if (sample.key == 'writerCleanupUnconfirmed') {
+      final reconcile = state!.controls.reconcile as SessionControlDisabled;
+      if (reconcile.recoveries.length != 2 ||
+          (reconcile.recoveries.first as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.fork ||
+          (reconcile.recoveries.last as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.endProcess) {
+        throw StateError('Cleanup recovery choices lost their order');
+      }
+    }
   }
 
   final worker = states['managedWorker'] as Map<String, Object?>;

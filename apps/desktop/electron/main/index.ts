@@ -72,6 +72,7 @@ import type { QuitRequest } from "../api";
 import { readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
 import { SkillSyncCoordinator } from "./skill-sync-coordinator";
 import { StartupBenchmark } from "./startup-benchmark";
+import { showStartupFailure } from "./startup-failure";
 import { firstCloseDecision } from "./close-behavior";
 import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
@@ -145,12 +146,12 @@ let closeBehavior: "minimize-to-tray" | "quit" | undefined;
 let appIconPreference: "white" | "black" = "white";
 let applicationInitialized = false;
 let applicationInitialization: Promise<void> | undefined;
-let startupFailureWindow: BrowserWindow | undefined;
 let ipcHandlersRegistered = false;
 let closePromptOpen = false;
-let benchmarkCompletionStarted = false;
 let rendererUnresponsive = false;
-const startupBenchmark = new StartupBenchmark();
+const startupBenchmark = new StartupBenchmark(() => {
+  quitApproved = true;
+});
 const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime: requireRuntime });
 const costObservation = new CostObservation(requireRuntime);
 const nativeMemoryObservation = new NativeMemoryObservation(requireRuntime);
@@ -656,30 +657,7 @@ function registerApplicationIpc(dataDir: string): void {
   handle("agentkib:runtime:retry", async () => {
     await requireRuntime().retry();
   });
-  handle("agentkib:benchmark:mark", async (event, name: unknown) => {
-    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
-    if (
-      name !== "renderer-first-commit" &&
-      name !== "home-data-ready" &&
-      name !== "home-data-failed"
-    )
-      return;
-    if (name === "home-data-failed") {
-      if (startupBenchmark.enabled) {
-        process.stderr.write("AgentKib benchmark failed because a required home query failed.\n");
-        app.exit(1);
-      }
-      return;
-    }
-    startupBenchmark.mark(name);
-    if (name === "renderer-first-commit") {
-      startupBenchmark.mark("window-shown");
-      mainWindow.show();
-    }
-    if (name === "home-data-ready") {
-      await completeStartupBenchmarkWhenReady();
-    }
-  });
+  startupBenchmark.registerIpc(handle, () => mainWindow);
   registerRuntimeIpc({
     runtime: requireRuntime,
     assertTrustedRenderer,
@@ -1423,7 +1401,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   window.once("ready-to-show", () => {
     startupBenchmark.mark("window-shown");
     if (!window.isVisible()) window.show();
-    void completeStartupBenchmarkWhenReady();
+    void startupBenchmark.completeWhenReady();
   });
   window.once("closed", () => {
     if (mainWindow === window) {
@@ -1437,23 +1415,6 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   if (initialSessionId)
     location.hash = "/sessions?" + new URLSearchParams({ sessionId: initialSessionId });
   await window.loadURL(location.href);
-}
-
-async function completeStartupBenchmarkWhenReady(): Promise<void> {
-  if (
-    benchmarkCompletionStarted ||
-    !startupBenchmark.enabled ||
-    !startupBenchmark.hasMark("window-shown") ||
-    !startupBenchmark.hasMark("home-data-ready")
-  ) {
-    return;
-  }
-  benchmarkCompletionStarted = true;
-  await startupBenchmark.complete();
-  if (process.env.AGENTKIB_BENCHMARK_EXIT_AFTER_READY === "1") {
-    quitApproved = true;
-    app.quit();
-  }
 }
 
 async function showFirstClosePrompt(window: BrowserWindow): Promise<void> {
@@ -1591,30 +1552,6 @@ function normalizeSystemLocale(locale: string | undefined): SupportedLocale {
   return "en-US";
 }
 
-async function showStartupFailure(error: unknown): Promise<void> {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`AgentKib failed to start: ${message}\n`);
-  if (!app.isReady()) return;
-
-  if (startupFailureWindow && !startupFailureWindow.isDestroyed()) {
-    startupFailureWindow.focus();
-    return;
-  }
-
-  const window = new BrowserWindow({
-    title: "AgentKib startup error",
-    width: 720,
-    height: 420,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
-  });
-  startupFailureWindow = window;
-  window.once("closed", () => {
-    if (startupFailureWindow === window) startupFailureWindow = undefined;
-  });
-  const html = `<!doctype html><meta charset="utf-8"><title>AgentKib startup error</title><style>body{font:14px system-ui;background:#111;color:#eee;padding:32px}code{white-space:pre-wrap;color:#fca5a5}</style><h1>AgentKib could not start</h1><p>The backend did not become ready.</p><code>${escapeHtml(message)}</code>`;
-  await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
-}
-
 async function handleStartupFailure(error: unknown): Promise<void> {
   if (startupBenchmark.enabled) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1648,19 +1585,6 @@ function contentType(filePath: string): string {
     default:
       return "application/octet-stream";
   }
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    const entities: Record<string, string> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#039;",
-    };
-    return entities[character];
-  });
 }
 
 function isAccountStatusRequest(input: unknown): boolean {

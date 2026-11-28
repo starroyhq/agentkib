@@ -44,6 +44,10 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { Commands } from "../../../packages/backend/src/commands";
+import {
+  claimManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
@@ -171,7 +175,7 @@ const folder = path.join(process.env.CLAUDE_CONFIG_DIR,'projects',process.cwd().
 const mode = () => fs.readFileSync(process.env.PARITY_MODE,'utf8');
 if (!args.includes('--no-session-persistence') && mode() !== 'no-history') fs.mkdirSync(folder,{recursive:true});
 const transcript = path.join(folder,nativeId+'.jsonl');
-let first, questionTool;
+let first, steering, questionTool;
 const append = row => {
   if (mode() !== 'no-history')
     fs.appendFileSync(transcript,JSON.stringify({sessionId:nativeId,cwd:process.cwd(),timestamp:new Date().toISOString(),...row})+'\n');
@@ -229,8 +233,11 @@ const finish = async () => {
   send({type:'assistant',uuid,parent_tool_use_id:null,message:{id:uuid,role:'assistant',model:'fixture-model',stop_reason:'end_turn',content:[{type:'text',text:'Offline response'}],usage:{input_tokens:3,output_tokens:2}}});
   }
   if (m === 'terminal-lost') { process.exit(0); return; }
-  send({type:'result',subtype:m.includes('error')?'error_during_execution':'success',is_error:m.includes('error'),usage:m.includes('missing-usage')?undefined:{input_tokens:11,output_tokens:7,cache_read_input_tokens:2},terminal_reason:'completed'});
+  send({type:'result',subtype:m.includes('error')?'error_during_execution':'success',is_error:m.includes('error'),usage:m.includes('missing-usage')?undefined:{input_tokens:11,output_tokens:7,cache_read_input_tokens:2},terminal_reason:'completed',
+    ...(steering && {user_message_uuid:steering,user_message_uuids:[first,steering]}),
+  });
   first=undefined;
+  steering=undefined;
   questionTool=undefined;
 };
 let chain=Promise.resolve();
@@ -252,6 +259,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     append({type:'user',uuid:frame.uuid,message:{role:'user',content:frame.message.content}});
     if(mode()==='hold' && !frame.priority) return;
+    if(frame.priority === 'next') {
+      steering=frame.uuid;
+      send({type:'command_lifecycle',command_uuid:steering,state:'started'});
+    }
     while(mode()==='hold-worker' && frame.message.content==='Offline Worker task') await new Promise(resolve=>setTimeout(resolve,25).unref());
     if(mode()==='approval' || mode()==='question') {
       const question=mode()==='question';
@@ -1739,6 +1750,99 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           .filter((row) => row.type === "user")
           .map((row) => row.message.content),
       ).toEqual(["second", "first"]);
+    });
+
+    it("exposes reconciliation for a cold prepared schedule through desktop and paired Web", async () => {
+      const sessionId = await create();
+      const original = await live(sessionId);
+      const host = new ClaudeHostStateStore(data, original.runtimeBootId);
+      host.addReport(sessionId, deviceId, "Synthetic Worker report");
+      const item = host.read(sessionId).work[0]!;
+      host.claim(sessionId, item.id, deviceId);
+      claimManagedCommand(data, item.requestId, sessionId, "synthetic-scheduled-send", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: original.runtimeBootId,
+      });
+      // The host row is written before the command phase advances. There was no explicit pause.
+      host.dispatched(sessionId, item.id);
+      await backend.close();
+      await startBackend();
+
+      const livePath = `/live?sessionId=${sessionId}`;
+      const capsPath = `/managed/capabilities?agent=claude-code&sessionId=${sessionId}`;
+      const schedule = {
+        paused: true,
+        reason: "restart-confirmation-required",
+        requiresReconcile: true,
+      };
+      async function expectQueueView(
+        read: (path: string) => Promise<{ status: number; body: unknown }>,
+      ) {
+        expect(await read(livePath)).toMatchObject({
+          status: 200,
+          body: { status: "idle", schedule },
+        });
+        expect(await read(capsPath)).toMatchObject({
+          status: 200,
+          body: {
+            status: "idle",
+            schedule,
+            features: {
+              reconcile: { available: true },
+              "queue-resume": { available: false, reason: "control-outcome-unconfirmed" },
+            },
+          },
+        });
+      }
+      await expectQueueView((path) => service.localRequest(path));
+      await expectQueueView(http);
+
+      const originalReceipt = { requestId: item.requestId, deviceId };
+      const ledger = openManagedLedger(data)!;
+      try {
+        expect(
+          ledger
+            .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+            .get(item.requestId),
+        ).toMatchObject({ phase: "prepared" });
+      } finally {
+        ledger.close();
+      }
+      expect(await rpc("control.receipt", originalReceipt)).toMatchObject({ status: "unknown" });
+      expect(
+        await http("/managed/reconcile", {
+          agent: "claude-code",
+          bootId,
+          sessionId,
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ status: 200, body: { reconciled: true } });
+
+      const latest = await live(sessionId);
+      expect(latest).toMatchObject({
+        status: "idle",
+        schedule: { paused: true, reason: "restart-confirmation-required" },
+      });
+      expect(latest.schedule).not.toHaveProperty("requiresReconcile");
+      expect(await http(capsPath)).toMatchObject({
+        status: 200,
+        body: { schedule: latest.schedule, features: { "queue-resume": { available: true } } },
+      });
+      expect(await rpc("control.receipt", originalReceipt)).toMatchObject({
+        status: "not-dispatched",
+        sessionId,
+        operation: "send",
+      });
+      expect(
+        new ClaudeHostStateStore(data, latest.runtimeBootId).read(sessionId).work[0],
+      ).toMatchObject({
+        id: item.id,
+        status: "pending",
+        deviceId,
+      });
+      expect(frames().filter((frame) => frame.type === "user")).toHaveLength(0);
     });
 
     it("gives a lead session its lane tools, and only while it leads", async () => {

@@ -23,13 +23,17 @@ import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import { writeClaudeRecord, type ClaudeRecord } from "./claude-managed-record";
 import {
   claudeReconcileBlockReason,
-  claudeSteeringCompletionPending,
   ORPHANED_CLAUDE_COMMAND,
   reconcileColdClaudeSession,
   runClaudeReconcile,
 } from "./claude-reconcile";
 import { claudeResumeCommand } from "./claude-resume-command";
-import { completedClaudeForkResult, readClaudeForkHistory } from "./claude-fork-history";
+import { readClaudeForkHistory } from "./claude-fork-history";
+import {
+  confirmedClaudeForkCutoff,
+  recoverStoredSteeringReceipt,
+} from "./claude-steering-receipts";
+import { projectClaudeSteeringRecovery } from "./claude-steering";
 import { ClaudeTranscriptProofs, sameClaudeTranscript } from "./claude-transcript-proof";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { ReadStateTarget } from "../../conversation-read-state";
@@ -99,6 +103,8 @@ import {
   validClaudeDeviceId,
   claudeCommandFingerprintInput,
   canSteerClaudeQueueItem,
+  scheduleRequiresReconcile,
+  claudeScheduleView,
   type ClaudeHostWork,
   type ClaudeLocalTitleScope,
   type ClaudeSettings,
@@ -108,9 +114,9 @@ import {
   armUsageLimit,
   usageLimitArmable,
   usageLimitAutoContinue,
-  usageLimitContinue,
   usageLimitView,
 } from "../../usage-limit";
+import { claudeScheduleListEntry, fenceClaudeSchedulePermit } from "./claude-schedule-recovery";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { prepareClaudeActivities } from "../../session-activities";
@@ -218,6 +224,8 @@ type StagedTerminalAdoption = {
 const isObject = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const sessionIdPattern = /^[A-Za-z0-9-]{1,128}$/;
+const isClaudeTurnInput = (operation: unknown): boolean =>
+  operation === "send" || operation === "steer" || operation === "queue-steer";
 /**
  * What clients see of the worker's background tasks: what runs and since when. The CLI's task and
  * tool ids stay in the host, as with sub-agents.
@@ -652,6 +660,7 @@ export class ClaudeManagedReadOwner {
     ],
     ["schedule-prepare", this.#scheduleOperation],
     ["schedule-dispatch", this.#scheduleOperation],
+    ["schedule-recover", this.#scheduleOperation],
     ["schedule-pause", this.#scheduleOperation],
     ["schedule-resume", this.#scheduleOperation],
     ["schedule-continue", this.#sessionOperation(({ id }) => this.#continueAfterLimit(id))],
@@ -1543,7 +1552,8 @@ export class ClaudeManagedReadOwner {
         const quitting = this.#quitInterruptions.get(id) === turnId;
         let completed = false;
         if (
-          snapshot.status === "idle" &&
+          (snapshot.status === "idle" ||
+            (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
           typeof turnId === "string" &&
           turnId.length > 0 &&
           !current.completedRequests.includes(turnId)
@@ -1568,7 +1578,7 @@ export class ClaudeManagedReadOwner {
           } catch {
             // Completion is still recorded; a missing transcript cannot prove a subsequent write is safe.
           }
-          current.completedRequests.push(turnId);
+          current.completedRequests.push(turnId, ...(snapshot.terminalResult?.steeringIds ?? []));
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
@@ -1980,34 +1990,6 @@ export class ClaudeManagedReadOwner {
     this.#save(record);
   }
 
-  #completedTurnIncludesUser(record: ClaudeRecord, turnId: string, userId: unknown): boolean {
-    if (turnId === userId) return true;
-    if (typeof userId !== "string" || !uuidPattern.test(userId)) return false;
-    const database = openManagedLedger(this.dataDir);
-    if (!database) return false;
-    try {
-      const row = database
-        .prepare(
-          "SELECT evidence,result FROM managed_commands WHERE request_id=? AND session_id=? AND phase='resolved'",
-        )
-        .get(userId, record.id) as { evidence: string | null; result: string | null } | undefined;
-      if (!row?.evidence || !row.result) return false;
-      const evidence: unknown = JSON.parse(row.evidence);
-      const result: unknown = JSON.parse(row.result);
-      return (
-        isObject(evidence) &&
-        ["steer", "queue-steer"].includes(String(evidence.operation)) &&
-        evidence.executionMode === "claude-managed" &&
-        evidence.turnId === turnId &&
-        isObject(result) &&
-        result.accepted === true &&
-        result.controlOutcome === "accepted"
-      );
-    } finally {
-      database.close();
-    }
-  }
-
   async #hostControl(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {
     const owned = this.#ownerLocks.has(id);
     let externalClaimStarted = false;
@@ -2345,20 +2327,13 @@ export class ClaudeManagedReadOwner {
         uuidPattern,
         owner.kind === "idle",
       );
-      if (this.#targetFingerprint(record.nativeId, record.workspace) !== fingerprint)
-        throw new Error("claude-session-fingerprint-changed");
-      const terminal = record.snapshot.terminalResult;
-      const confirmedManagedTurn =
-        isObject(terminal) &&
-        terminal.success === true &&
-        typeof terminal.turnId === "string" &&
-        this.#completedTurnIncludesUser(record, terminal.turnId, userUuid) &&
-        record.completedRequests.includes(terminal.turnId);
       if (
-        last?.type !== "assistant" ||
-        (!confirmedManagedTurn && !completedClaudeForkResult(last.stopReason))
+        !last ||
+        !(await confirmedClaudeForkCutoff(this.dataDir, record, transcript, last, userUuid))
       )
         throw new Error("fork-cutoff-unavailable");
+      if (this.#targetFingerprint(record.nativeId, record.workspace) !== fingerprint)
+        throw new Error("claude-session-fingerprint-changed");
       const existingFork = this.#load(value.requestId);
       if (
         existingFork &&
@@ -2685,34 +2660,7 @@ export class ClaudeManagedReadOwner {
             : null;
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
-        sessions.push({
-          sessionId: record.id,
-          workspaceId: record.workspaceId,
-          runtimeBootId: this.bootId,
-          revision: live.revision,
-          scheduleRevision: host.revision,
-          paused: host.paused,
-          reason: host.reason,
-          // When a continue armed after a usage limit is due; the scheduler asks for it then.
-          continueAt:
-            host.paused &&
-            host.reason === "usage-limit" &&
-            usageLimitContinue(host.usageLimit, this.bootId) !== "never"
-              ? host.usageLimit!.continueAt
-              : null,
-          next: next
-            ? {
-                itemId: next.id,
-                requestId: next.requestId,
-                originRequestId: next.originRequestId,
-                deviceId: next.deviceId,
-                originDeviceId: next.originDeviceId,
-                kind: next.kind,
-                requiresAttachments: next.requiresAttachments,
-                goalGeneration: next.goalGeneration,
-              }
-            : null,
-        });
+        sessions.push(claudeScheduleListEntry(record, live.revision, host, next));
       } catch {
         /* Invalid or concurrently owned sessions are never scheduled. */
       }
@@ -2739,7 +2687,11 @@ export class ClaudeManagedReadOwner {
       !validClaudeDeviceId(value.deviceId) ||
       typeof value.requestId !== "string" ||
       !uuidPattern.test(value.requestId) ||
-      value.runtimeBootId !== this.bootId
+      (value.operation === "schedule-recover"
+        ? typeof value.runtimeBootId !== "string" ||
+          !value.runtimeBootId ||
+          value.runtimeBootId.length > 128
+        : value.runtimeBootId !== this.bootId)
     )
       throw new Error("invalid-schedule-request");
     const record = this.#load(id);
@@ -2749,6 +2701,17 @@ export class ClaudeManagedReadOwner {
       const release = this.#tryLock(id);
       if (!release) throw new Error("session-managed-by-another-runtime");
       this.#ownerLocks.set(id, release);
+    }
+    if (value.operation === "schedule-recover") {
+      // This operation shares the dispatch's per-session lane. A host deadline did not cancel it.
+      if (!fenceClaudeSchedulePermit(this.#permits, id, this.bootId, value))
+        return { status: "unavailable" };
+      const status = this.#hostState.recoverScheduleDispatch(id, {
+        itemId: value.itemId,
+        requestId: value.requestId,
+        deviceId: value.deviceId,
+      });
+      return { status };
     }
     if (value.operation === "schedule-pause") {
       this.invalidateSchedulePermits(id);
@@ -4420,6 +4383,7 @@ export class ClaudeManagedReadOwner {
         },
         () => this.#live(id, false),
         () => this.#recoverHandoverCompletion(id, requestId),
+        () => scheduleRequiresReconcile(this.#hostState.read(id)),
       );
     } finally {
       if (release && !this.#runners.has(id) && this.#ownerLocks.get(id) === release) {
@@ -4679,6 +4643,7 @@ export class ClaudeManagedReadOwner {
     const settled = await reconcileColdClaudeSession(record, {
       dataDir: this.dataDir,
       reconcileId,
+      preparedScheduleIds: this.#hostState.unknownScheduleRequestIds(id),
       current: () =>
         !busy() &&
         this.#runners.get(id) === runner &&
@@ -4689,6 +4654,8 @@ export class ClaudeManagedReadOwner {
     });
     if (!settled) return false;
     this.#save(record);
+    if (reconcileId)
+      this.#hostState.retireScheduleDispatchAfterReconcile(id, record.completedRequests);
     if (runner) {
       this.#runners.delete(id);
       if (!reconcileId) {
@@ -5141,14 +5108,15 @@ export class ClaudeManagedReadOwner {
       if (runner.hasWorker) observations = snapshot.subagents;
       const turnId = snapshot.turnId;
       if (
-        snapshot.status === "idle" &&
+        (snapshot.status === "idle" ||
+          (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
         typeof turnId === "string" &&
         turnId.length > 0 &&
         !record.completedRequests.includes(turnId)
       ) {
         // The runner records the content fingerprint on completion. Replaying its
         // snapshot here must not hash the transcript again or grant write authority.
-        record.completedRequests.push(turnId);
+        record.completedRequests.push(turnId, ...(snapshot.terminalResult?.steeringIds ?? []));
       }
       record.snapshot = snapshot as unknown as Record<string, unknown>;
       this.#save(record);
@@ -5195,6 +5163,7 @@ export class ClaudeManagedReadOwner {
     live.sessionId = record.id;
     // Runner observations carry native ids internally; only the parent-scoped projection is public.
     delete live.subagents;
+    projectClaudeSteeringRecovery(live);
     // Background work lives in the worker: without one none runs, whatever was last stored.
     const backgroundTasks = runner?.hasWorker ? live.backgroundTasks : [];
     live.backgroundTasks = publicBackgroundTasks(backgroundTasks);
@@ -5264,7 +5233,7 @@ export class ClaudeManagedReadOwner {
     const host = this.#hostState.read(id);
     live.revision = Number(live.revision ?? 0) + host.revision;
     live.goal = host.goal;
-    live.schedule = { paused: host.paused, reason: host.reason, revision: host.revision };
+    live.schedule = claudeScheduleView(host);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     const options = runner?.optionsSnapshot.settingsAcknowledged
       ? runner.optionsSnapshot
@@ -5381,6 +5350,7 @@ export class ClaudeManagedReadOwner {
       cliVersion: version,
       ...(permission ? { permission } : {}),
     };
+    projectClaudeSteeringRecovery(live);
     live.execution = projectSessionExecution(live, !!record && !record.released);
     this.#projectActivities(live, {
       id,
@@ -6049,7 +6019,7 @@ export class ClaudeManagedReadOwner {
     if (
       isPendingNativeReceipt(value) &&
       value.workspaceId === record.workspaceId &&
-      ["send", "steer", "queue-steer"].includes(value.operation)
+      isClaudeTurnInput(value.operation)
     ) {
       try {
         this.#validate(record);
@@ -6073,18 +6043,24 @@ export class ClaudeManagedReadOwner {
     });
     const current = this.#load(value.sessionId);
     const completionObserved = Boolean(
+      value.completionObserved === true ||
       current?.completedRequests.includes(value.requestId) ||
-      (["steer", "queue-steer"].includes(String(value.operation)) &&
-        value.status === "accepted" &&
-        !claudeSteeringCompletionPending(current, value.requestId) &&
-        typeof value.turnId === "string" &&
-        current?.completedRequests.includes(value.turnId)) ||
-      this.#hostState.read(value.sessionId).settledRequests.includes(value.requestId),
+      this.#hostState.read(value.sessionId).settledRequests.includes(value.requestId) ||
+      (current &&
+        (await recoverStoredSteeringReceipt(this.dataDir, deviceId, current, value, () => {
+          this.#validate(current);
+          return this.sessions.verifiedClaudeControlTarget(current.nativeId, current.workspace);
+        }))),
     );
     const receipt: Record<string, any> = { ...value, completionObserved };
     if (typeof value.ack?.publicInputHash === "string")
       receipt.publicInputHash = value.ack.publicInputHash;
-    if (completionObserved && value.operation === "send" && value.status === "unknown" && current) {
+    if (
+      completionObserved &&
+      isClaudeTurnInput(value.operation) &&
+      value.status === "unknown" &&
+      current
+    ) {
       receipt.ack = {
         accepted: true,
         completed: true,
@@ -6105,7 +6081,7 @@ export class ClaudeManagedReadOwner {
     let unconfirmed = false;
     for (const command of readUnknownManagedCommands(this.dataDir, record.id)) {
       if (
-        command.evidence?.operation !== "send" ||
+        !isClaudeTurnInput(command.evidence?.operation) ||
         !record.completedRequests.includes(command.requestId)
       ) {
         unconfirmed = true;
@@ -6119,7 +6095,7 @@ export class ClaudeManagedReadOwner {
         sessionId: record.id,
         sourceSessionId: record.nativeId,
         runtimeBootId:
-          typeof command.evidence.runtimeBootId === "string"
+          typeof command.evidence?.runtimeBootId === "string"
             ? command.evidence.runtimeBootId
             : this.bootId,
         completionObserved: true,
@@ -6138,6 +6114,7 @@ export class ClaudeManagedReadOwner {
     const reconcileBlock = owned ? claudeReconcileBlockReason(record) : null;
     const continuable = !live.ownershipReason && live.status !== "outcome-unknown";
     const host = owned ? this.#hostState.read(id) : null;
+    const schedule = host && claudeScheduleView(host);
     const writable = version && controls && owned && live.status !== "outcome-unknown";
     const idle =
       writable && live.status === "idle" && live.activity !== "compacting" && !live.ownershipReason;
@@ -6195,7 +6172,7 @@ export class ClaudeManagedReadOwner {
         this.#runners.get(id)?.hasWorker === true,
       "queue-delete": writable,
       "queue-reorder": writable,
-      "queue-resume": idle && host?.paused === true,
+      "queue-resume": idle && schedule?.paused === true && !schedule.requiresReconcile,
       "queue-pause": writable && host?.paused !== true,
       "usage-limit-cancel": writable && typeof host?.usageLimit?.continueAt === "number",
       "usage-limit-continue":
@@ -6256,21 +6233,22 @@ export class ClaudeManagedReadOwner {
           : {
               available: false,
               reason:
-                key === "goal-resume" && goalBudgetReason
-                  ? goalBudgetReason
-                  : !version
-                    ? "unverified-installation"
-                    : !owned
-                      ? (live.reason ?? "operation-unavailable")
-                      : (live.ownershipReason ?? "operation-unavailable"),
+                key === "queue-resume" && schedule?.requiresReconcile
+                  ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+                  : key === "goal-resume" && goalBudgetReason
+                    ? goalBudgetReason
+                    : !version
+                      ? "unverified-installation"
+                      : !owned
+                        ? (live.reason ?? "operation-unavailable")
+                        : (live.ownershipReason ?? "operation-unavailable"),
             },
       ]),
     );
     if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
-    const nativeId = record?.nativeId ?? live.sourceSessionId;
-    const desktopClaimed = this.#desktopClaimed(nativeId);
+    const desktopClaimed = this.#desktopClaimed(record?.nativeId ?? live.sourceSessionId);
     const deleteReason = !supportsClaudeManagedRunner()
       ? "platform-unsupported"
       : !version
@@ -6302,6 +6280,7 @@ export class ClaudeManagedReadOwner {
       execution: live.execution,
       status: live.status,
       reason: live.reason,
+      ...(schedule && { schedule }),
       // For the `/` menu. Clients filter it with the rules the backend enforces on send.
       commands: this.#commandCatalog(id),
       features,

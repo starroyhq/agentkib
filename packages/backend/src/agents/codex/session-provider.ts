@@ -69,7 +69,6 @@ import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
   type CodexFollowerState,
-  type FollowerModelSettings,
 } from "./codex-follower-state";
 import type { CodexFollowerStream } from "./codex-follower-stream";
 import {
@@ -8478,8 +8477,7 @@ function managedSettingsEvidenceMatches(
   record: ManagedRecord,
 ): boolean {
   if (
-    !evidence ||
-    evidence.operation !== "settings" ||
+    evidence?.operation !== "settings" ||
     evidence.executionMode === "codex-follower" ||
     !isObject(evidence.settings)
   )

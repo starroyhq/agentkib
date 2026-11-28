@@ -22,8 +22,8 @@ export class Sql {
   one(sql: string, ...values: SQLInputValue[]): Row | undefined {
     return this.#statement(sql).get(...values);
   }
-  run(sql: string, ...values: SQLInputValue[]): void {
-    this.#statement(sql).run(...values);
+  run(sql: string, ...values: SQLInputValue[]): number | bigint {
+    return this.#statement(sql).run(...values).changes;
   }
   transaction<T>(operation: () => T): T {
     beginSqliteWrite(this.database, "shared-store");

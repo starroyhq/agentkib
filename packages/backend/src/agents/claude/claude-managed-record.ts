@@ -37,7 +37,11 @@ export type ClaudeRecord = {
 };
 
 /** Write the host snapshot atomically after the caller verifies the private directory. */
-export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
+export function writeClaudeRecord(
+  target: string,
+  record: ClaudeRecord,
+  onReplaced?: () => void,
+): void {
   if (existsSync(target)) {
     const info = lstatSync(target);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
@@ -45,6 +49,7 @@ export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
   const directory = path.dirname(target);
   const temporary = path.join(directory, `.${randomUUID()}.tmp`);
   let fd: number | undefined;
+  let replaced = false;
   try {
     fd = openSync(
       temporary,
@@ -56,19 +61,29 @@ export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, target);
+    replaced = true;
     // Windows does not expose POSIX directory fsync. The snapshot itself is flushed above.
-    if (process.platform === "win32") return;
-    const directoryFd = openSync(directory, constants.O_RDONLY);
-    try {
-      fsyncSync(directoryFd);
-    } finally {
-      closeSync(directoryFd);
+    if (process.platform !== "win32") {
+      const directoryFd = openSync(directory, constants.O_RDONLY);
+      try {
+        fsyncSync(directoryFd);
+      } finally {
+        closeSync(directoryFd);
+      }
     }
   } catch (error) {
     if (fd !== undefined) closeSync(fd);
     try {
       unlinkSync(temporary);
     } catch {}
+    if (replaced)
+      try {
+        // Readers can already see the replacement even if directory durability failed.
+        onReplaced?.();
+      } catch {
+        // Preserve the original filesystem error and the caller's receipt outcome.
+      }
     throw error;
   }
+  onReplaced?.();
 }

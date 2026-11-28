@@ -9,7 +9,10 @@ import {
   reconcileColdClaudeSession,
   runClaudeReconcile,
 } from "../../../packages/backend/src/agents/claude/claude-reconcile";
-import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import {
+  writeClaudeRecord,
+  type ClaudeRecord,
+} from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
@@ -347,7 +350,11 @@ it.skipIf(process.platform !== "win32")(
       const file = join(stateDir, `${record.id}.json`);
       const withoutProof = structuredClone(record);
       delete withoutProof.snapshot.steeringRecovery;
-      writeFileSync(file, JSON.stringify(withoutProof));
+      const onReplaced = vi.fn(() => {
+        expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(withoutProof);
+      });
+      writeClaudeRecord(file, withoutProof, onReplaced);
+      expect(onReplaced).toHaveBeenCalledOnce();
       expect(
         await backend.rpc("session.request", {
           host: { request: { operation: "catalog-scope", sessionId: record.id } },

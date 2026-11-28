@@ -352,6 +352,7 @@ export class ClaudeManagedReadOwner {
   #publishConversationEvent?: ClaudeConversationPublisher;
   #aliasConversationItem?: ClaudeConversationAliaser;
   #catalogChanged?: () => void;
+  #attributionChanged?: () => void;
   #forgetIndexed?: (ids: string[]) => void;
   // Claude Desktop's session records, read for the delete capability at most every 10 s.
   #desktopClaims?: { at: number; claims: Set<string> | null };
@@ -404,6 +405,7 @@ export class ClaudeManagedReadOwner {
       publish: ClaudeConversationPublisher;
       alias: ClaudeConversationAliaser;
       catalogChanged?: () => void;
+      attributionChanged?: () => void;
       /** Drops deleted sessions from the conversation index (and what it feeds). */
       forgetIndexed?: (ids: string[]) => void;
     },
@@ -414,6 +416,7 @@ export class ClaudeManagedReadOwner {
     this.#publishConversationEvent = publishers?.publish;
     this.#aliasConversationItem = publishers?.alias;
     this.#catalogChanged = publishers?.catalogChanged;
+    this.#attributionChanged = publishers?.attributionChanged;
     this.#forgetIndexed = publishers?.forgetIndexed;
     this.#ownership = new ClaudeSessionOwnerProbe(commands, environment);
     const configuredIdle =
@@ -2379,7 +2382,7 @@ export class ClaudeManagedReadOwner {
         },
         completedRequests: [],
       };
-      this.#save(fork);
+      this.#save(fork, !existingFork);
       this.#hostState.update(fork.id, (target) => {
         target.settings = { ...state.settings };
       });
@@ -3176,7 +3179,7 @@ export class ClaudeManagedReadOwner {
         },
         completedRequests: [],
       };
-      this.#save(record);
+      this.#save(record, true);
       const explicitlyNamed = typeof value.name === "string" && value.name.trim().length > 0;
       if (Object.keys(selectedSettings).length || explicitlyNamed)
         this.#hostState.update(id, (host) => {
@@ -3625,7 +3628,7 @@ export class ClaudeManagedReadOwner {
         reportDeviceId,
         continuation,
       );
-      this.#save(record);
+      this.#save(record, true);
     };
   }
 
@@ -3683,7 +3686,7 @@ export class ClaudeManagedReadOwner {
       // Keep the binding and its reports intact until this send passes admission.
       if (source && handover)
         return { record, terminalAdoption: { bridge: handover, bindingId: source.bindingId } };
-      this.#save(record);
+      this.#save(record, true);
       return { record };
     } catch (error) {
       if (!owned && !this.#runners.has(id)) {
@@ -3829,7 +3832,7 @@ export class ClaudeManagedReadOwner {
       this.invalidateSchedulePermits(id);
       this.#hostState.pause(id, "released");
       record.released = true;
-      this.#save(record);
+      this.#save(record, true);
       releasedOwned = true;
       const result = {
         accepted: true,
@@ -4047,6 +4050,7 @@ export class ClaudeManagedReadOwner {
     for (const sessionId of ids) {
       try {
         unlinkSync(this.#path(sessionId));
+        this.#attributionChanged?.();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -4863,9 +4867,13 @@ export class ClaudeManagedReadOwner {
     return value as ClaudeRecord;
   }
 
-  #save(record: ClaudeRecord): void {
+  #save(record: ClaudeRecord, attributionChanged = false): void {
     this.#privateDirectory(true);
-    writeClaudeRecord(this.#path(record.id), record);
+    writeClaudeRecord(
+      this.#path(record.id),
+      record,
+      attributionChanged ? this.#attributionChanged : undefined,
+    );
   }
 
   #listRecords(): ClaudeRecord[] {

@@ -70,6 +70,7 @@ import {
   type HostSessionRequest,
   type SessionMethod,
   isScopedSessionRead,
+  isWebSessionViewRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
@@ -3310,15 +3311,8 @@ export class TypeScriptBackend {
         return this.#requestClaudeManaged(params);
       }
     }
-    if (
-      params.operation === "live" ||
-      params.operation === "events" ||
-      params.operation === "subagents" ||
-      params.operation === "subagent-events" ||
-      params.operation === "usage"
-    ) {
+    if (isWebSessionViewRead(params.operation))
       return this.#withWebRead((owner) => owner.request(params));
-    }
     if (params.operation === "settings-state")
       return this.#withWebRead((owner) => owner.sessionProviderSettingsState(params));
     if (params.operation === "queue-list")

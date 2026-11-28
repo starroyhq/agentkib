@@ -72,6 +72,7 @@ import type { QuitRequest } from "../api";
 import { readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
 import { SkillSyncCoordinator } from "./skill-sync-coordinator";
 import { StartupBenchmark } from "./startup-benchmark";
+import { showStartupFailure } from "./startup-failure";
 import { firstCloseDecision } from "./close-behavior";
 import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
@@ -146,7 +147,6 @@ let closeBehavior: "minimize-to-tray" | "quit" | undefined;
 let appIconPreference: "white" | "black" = "white";
 let applicationInitialized = false;
 let applicationInitialization: Promise<void> | undefined;
-let startupFailureWindow: BrowserWindow | undefined;
 let ipcHandlersRegistered = false;
 let closePromptOpen = false;
 let benchmarkCompletionStarted = false;
@@ -1562,30 +1562,6 @@ function normalizeSystemLocale(locale: string | undefined): SupportedLocale {
   return "en-US";
 }
 
-async function showStartupFailure(error: unknown): Promise<void> {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`AgentKib failed to start: ${message}\n`);
-  if (!app.isReady()) return;
-
-  if (startupFailureWindow && !startupFailureWindow.isDestroyed()) {
-    startupFailureWindow.focus();
-    return;
-  }
-
-  const window = new BrowserWindow({
-    title: "AgentKib startup error",
-    width: 720,
-    height: 420,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
-  });
-  startupFailureWindow = window;
-  window.once("closed", () => {
-    if (startupFailureWindow === window) startupFailureWindow = undefined;
-  });
-  const html = `<!doctype html><meta charset="utf-8"><title>AgentKib startup error</title><style>body{font:14px system-ui;background:#111;color:#eee;padding:32px}code{white-space:pre-wrap;color:#fca5a5}</style><h1>AgentKib could not start</h1><p>The backend did not become ready.</p><code>${escapeHtml(message)}</code>`;
-  await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
-}
-
 async function handleStartupFailure(error: unknown): Promise<void> {
   if (startupBenchmark.enabled) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1594,19 +1570,6 @@ async function handleStartupFailure(error: unknown): Promise<void> {
     return;
   }
   await showStartupFailure(error);
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    const entities: Record<string, string> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#039;",
-    };
-    return entities[character];
-  });
 }
 
 function isAccountStatusRequest(input: unknown): boolean {

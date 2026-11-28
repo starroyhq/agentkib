@@ -299,6 +299,32 @@ describe("read receipt host boundary", () => {
     });
   });
 
+  it("keeps a scoped read valid when the same device loses control permission in flight", async () => {
+    cookie = "";
+    const access = await http("/access");
+    cookie = access.response.headers.get("set-cookie")!.split(";")[0];
+    csrf = access.data.csrfToken as string;
+    const code = (await service.request({ operation: "generate-code", access: "full" })).code!
+      .value;
+    const paired = await http("/pair", { code, name: "Downgraded reader" });
+    expect(paired.status).toBe(200);
+    const { id } = paired.data.device as { id: string };
+
+    const started = deferred<void>();
+    const reply = deferred<unknown>();
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation !== "read-state")
+        return implementation(params);
+      started.resolve();
+      return reply.promise;
+    });
+    const pending = http("/read-state?sessionId=s");
+    await started.promise;
+    await service.request({ operation: "set-access", id, access: "read" });
+    reply.resolve({ readState: state });
+    expect(await pending).toMatchObject({ status: 200, data: { readState: state } });
+  });
+
   it("rechecks workspace access after desktop receipt resolves", async () => {
     runtime.mockImplementation(async (params) => {
       if ((params as { operation: string }).operation === "read-state-update") registered = false;

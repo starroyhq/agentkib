@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.37.0
+
+### Conversations and recovery
+
+- On macOS, resuming a Claude Code session in the terminal after AgentKib took it over automatically returns control to the terminal, canceling any running turn first. With the terminal closed, opening the session in AgentKib automatically checks any unconfirmed state. If the previous process’s exit is unconfirmed, use **End process** or **Continue in a fork** when available. If neither is available, start a new session in the same workspace. To hand it back manually, choose **Return to terminal** in the desktop **Connect terminal** panel.
+- On macOS, if managed Claude Code loses the start or result of a message added to a running turn, **Verify** can restore control once the old process is confirmed to have exited. Verification never resends the original input.
+- When AgentKib cannot follow a conversation that the Codex app still owns, its history remains readable and sending and stopping are temporarily unavailable. You can control it again when the connection recovers, or continue the same thread in AgentKib after the Codex app releases its write lock.
+
+### Notifications
+
+- Get system notifications on your computer without setting up phone push. Click a notification to open its conversation. AgentKib stays quiet when you are already viewing that conversation in the foreground.
+- **Notifications** is now a top-level Settings page. Set computer notifications and phone push separately, and manage their shared categories and quiet hours in one place. Turn on **Worker results** if you want to be notified when a Worker finishes or fails.
+
+### Project Agents and Workers
+
+- When scheduled Claude Code work fails to dispatch, AgentKib checks the original receipt before pausing or retrying. It retries work confirmed not to have been sent with progressively longer waits. Unknown results still require verification.
+- The host supports assigning Workers from compatible paired phones and web clients within authorized workspaces. In the assignment dialog, short status labels show why a candidate is unavailable.
+- Set a Worker’s role label and instructions from a preset or edit them yourself. Roles appear separately from task titles, and reports retain the role at the time of reporting.
+
+### Responsiveness
+
+- Slow background reads are less likely to delay conversation controls, and checking Git worktrees for the conversation list runs off the main runtime thread.
+- Changes to authorized scan folders and restored workspaces are confirmed as soon as they are saved. If workspace discovery is busy or fails afterward, AgentKib shows that separately so you can retry discovery.
+
 ## 0.36.6
 
 ### Conversations

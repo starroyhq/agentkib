@@ -7,7 +7,8 @@ Start with the repository [README](../README.md) for the overview and downloads.
 ## 总览
 
 - [安装与首次使用](INSTALL.md)（EN）：选择安装包、打开应用、找到已有会话。
-- [常见问题](FAQ.md)（EN）：与其他工具的区别、本地数据、中继隐私、手机配对和导出诊断。
+- [会话与远程访问常见问题](sessions/faq.md)（EN）：工具对比、本地数据、推送加密和远程使用范围。
+- [配对与诊断](FAQ.md)（EN）：连接手机和导出诊断。
 - [功能与兼容矩阵](FEATURES.md)（EN）：各 Agent、各平台支持什么，以及能力边界。
 - [升级指南](UPGRADING.md)（EN）：应用内更新、各安装包的升级方式与历史 macOS 包。
 
@@ -29,7 +30,7 @@ Start with the repository [README](../README.md) for the overview and downloads.
 - [项目 Agent](agents/project-agent.md)介绍如何设定项目 Agent、分配 Worker，以及怎样派工、汇报和暂停委派。
 - [达到使用上限](agents/usage-limits.md)：Claude Code、Codex、DSH 和 Devin 会话达到使用上限时的提示，以及 Claude Code、Codex 和 Devin 会话重置后像 Claude Code 一样自动继续。
 - [DeepSeek Harness](agents/deepseek-harness.md)介绍插件连接、会话读取、发送与排队。
-- [Antigravity](agents/antigravity.md)介绍 `agy acp` 的会话新建、续接和项目 Agent，以及仅本地 App 或 IDE 会话的只读边界。
+- [Antigravity](agents/antigravity.md)：读取可用的本机 App 或 IDE 会话历史。
 - [Devin](agents/devin.md)介绍其会话库与子代理，以及通过 `devin acp` 新建会话、续接、处理审批和担任项目 Agent。
 
 ## 远程访问

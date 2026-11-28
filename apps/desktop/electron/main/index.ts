@@ -1077,12 +1077,12 @@ function registerHomeIpc(): void {
   forward("agentkib:home:remove-scan-root", RUNTIME_METHODS.removeScanRoot, (id: unknown) => ({
     id: requireString(id, "id"),
   }));
-  handle("agentkib:home:refresh-discovery", (_event, force: unknown) => {
-    return requireRefreshCoordinator().request(
-      "discovery",
+  handle("agentkib:home:refresh-discovery", (_event, force: unknown, waitForCurrent: unknown) =>
+    requireRefreshCoordinator().requestDiscovery(
       force === undefined ? true : requireBoolean(force, "force"),
-    );
-  });
+      waitForCurrent === undefined ? false : requireBoolean(waitForCurrent, "waitForCurrent"),
+    ),
+  );
   forward("agentkib:home:discovery-report", RUNTIME_METHODS.discoveryReport);
   forward("agentkib:home:excluded-workspaces", RUNTIME_METHODS.listExcludedWorkspaces);
   forward("agentkib:home:remote-gateways", RUNTIME_METHODS.listRemoteGateways);
@@ -1581,9 +1581,7 @@ function applyApplicationIcon(preference: "white" | "black"): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setIcon(image);
 }
 
-function normalizeSystemLocale(
-  locale: string | undefined,
-): "zh-CN" | "zh-Hant" | "ja-JP" | "en-US" {
+function normalizeSystemLocale(locale: string | undefined): SupportedLocale {
   const normalized = locale?.replaceAll("_", "-").toLowerCase() ?? "";
   if (/^(zh|yue)-(hant|tw|hk|mo)(-|$)/.test(normalized)) return "zh-Hant";
   if (/^zh-(hans|cn|sg)(-|$)/.test(normalized) || normalized === "zh") return "zh-CN";

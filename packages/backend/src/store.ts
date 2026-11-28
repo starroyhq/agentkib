@@ -36,11 +36,12 @@ export class BackendStore {
   readonly insights: Insights;
   readonly sessions: SessionStore;
 
-  constructor(databasePath: string) {
-    if (databasePath && databasePath !== ":memory:") preparePrivateDatabase(databasePath);
-    this.#database = new DatabaseSync(databasePath);
+  constructor(databasePath: string, { readOnly = false } = {}) {
+    if (!readOnly && databasePath && databasePath !== ":memory:")
+      preparePrivateDatabase(databasePath);
+    this.#database = new DatabaseSync(databasePath, { readOnly });
     try {
-      migrateSharedSchema(this.#database);
+      if (!readOnly) migrateSharedSchema(this.#database);
       this.#database.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
       const row = this.#database
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")

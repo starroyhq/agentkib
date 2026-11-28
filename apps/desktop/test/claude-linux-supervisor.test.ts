@@ -88,3 +88,37 @@ it.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+it.skipIf(process.platform !== "linux")(
+  "keeps reading exit proof when the terminate write hits a closing supervisor",
+  async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "agentkib-claude-supervisor-test-"));
+    const child = spawnClaudeSupervisor(
+      process.execPath,
+      ["-e", "process.stdin.once('data', () => process.exit(0)); console.log('ready');"],
+      { cwd: directory, env: { HOME: directory } },
+    );
+    const output = createInterface({ input: child.stdout! });
+    child.stdin!.on("error", () => undefined);
+    try {
+      expect((await once(output, "line"))[0]).toBe("ready");
+      const send = vi.spyOn(child, "send").mockImplementation((message, ...args) => {
+        expect(message).toBe("terminate");
+        const callback = args.at(-1);
+        if (typeof callback !== "function") throw new Error("Expected a terminate write callback");
+        const error = Object.assign(new Error("IPC peer already closed"), { code: "EPIPE" });
+        queueMicrotask(() => callback(error));
+        return false;
+      });
+      const cleanup = child.ownedProcessTree!.terminate();
+      child.stdin!.end("exit\n");
+      await cleanup;
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      output.close();
+      child.stdin!.end();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  10_000,
+);

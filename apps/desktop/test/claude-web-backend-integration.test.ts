@@ -3437,17 +3437,34 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
       // The macOS owner verifier requires evidence for the already exited root.
-      // On Linux the empty Unix process group can be torn down successfully.
+      // On Linux the supervisor can prove that no descendants remain after the CLI exits.
       expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
       expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);
       expect((await action(sessionId, "queue-add", { text: "must wait" })).status).toBe(200);
-      await shared.claudeScheduler!.tick();
-      await expect.poll(async () => (await live(sessionId)).status).toBe("outcome-unknown");
-      await shared.claudeScheduler!.tick();
-      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      const { promise: outcomeUnknown, resolve } = Promise.withResolvers<void>();
+      sessionNotifications = (event) => {
+        const value = event as { sessionId: string; type: string; payload: { status?: string } };
+        if (
+          value.sessionId === sessionId &&
+          value.type === "state" &&
+          value.payload.status === "outcome-unknown"
+        )
+          resolve();
+      };
+      try {
+        await shared.claudeScheduler!.tick();
+        await outcomeUnknown;
+        expect((await live(sessionId)).status).toBe("outcome-unknown");
+        await shared.claudeScheduler!.tick();
+        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+      } finally {
+        sessionNotifications = undefined;
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
     });
   },
 );

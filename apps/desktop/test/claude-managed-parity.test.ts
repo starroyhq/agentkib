@@ -2574,7 +2574,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("renames a large managed conversation in AgentKib without changing the native history", async () => {
       const turnId = randomUUID();
-      const finished = deferred<void>();
+      const finished = Promise.withResolvers<void>();
       const f = fixture("2.1.286", 0, "ordinary", (live) => {
         if (live.turnId === turnId && live.status === "idle") finished.resolve();
       });
@@ -2883,7 +2883,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const turnId = randomUUID();
         const requestId = randomUUID();
         const deviceId = "browser-device-a";
-        const finished = deferred<void>();
+        const finished = Promise.withResolvers<void>();
         const f = fixture("2.1.332", 0, "steer", (live) => {
           if (live.status === "idle" && live.turnId === turnId) finished.resolve();
         });

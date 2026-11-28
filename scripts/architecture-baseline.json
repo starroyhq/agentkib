@@ -114,7 +114,7 @@
     "packages/backend/src/history-search-store.ts": 3,
     "packages/backend/src/history-search-worker-entry.ts": 1,
     "packages/backend/src/history-search.ts": 3,
-    "packages/backend/src/index.ts": 54,
+    "packages/backend/src/index.ts": 57,
     "packages/backend/src/insight-refresh.ts": 2,
     "packages/backend/src/lead-turn-origin.ts": 1,
     "packages/backend/src/local-costs.ts": 1,
@@ -169,7 +169,7 @@
     "packages/web-client/src/index.ts": 6
   },
   "large": {
-    "apps/desktop/electron/main/index.ts": 1651,
+    "apps/desktop/electron/main/index.ts": 1674,
     "apps/desktop/electron/main/web/relay/manager.ts": 1851,
     "apps/desktop/electron/main/web/service.ts": 9463,
     "apps/desktop/scripts/verify-codex-shared-server.mjs": 1589,
@@ -178,14 +178,14 @@
     "apps/desktop/src/features/skills/SkillManagerPanels.tsx": 1604,
     "apps/desktop/src/styles.css": 1717,
     "packages/backend/src/agents/claude/claude-bridge.ts": 3326,
-    "packages/backend/src/agents/claude/claude-managed-read.ts": 7040,
+    "packages/backend/src/agents/claude/claude-managed-read.ts": 7042,
     "packages/backend/src/agents/claude/claude-managed-runner.ts": 3748,
     "packages/backend/src/agents/claude/claude-settings.ts": 1517,
     "packages/backend/src/agents/codex/managed-codex-state.ts": 1730,
-    "packages/backend/src/agents/codex/session-provider.ts": 8504,
+    "packages/backend/src/agents/codex/session-provider.ts": 8511,
     "packages/backend/src/agents/devin/session-provider.ts": 1505,
     "packages/backend/src/agents/dsh/dsh-bridge.ts": 5017,
-    "packages/backend/src/index.ts": 3809,
+    "packages/backend/src/index.ts": 3817,
     "packages/backend/src/mcp.ts": 1670,
     "packages/backend/src/orchestration-service.ts": 3155,
     "packages/backend/src/skill-manager.ts": 3048,
@@ -194,7 +194,7 @@
     "packages/dsh-bridge-plugin/bridge.js": 2155,
     "packages/session-ui/src/conversation/sessions/session-composer-controls.tsx": 1797,
     "packages/session-ui/src/conversation/sessions/use-session-controller.ts": 2964,
-    "packages/web-client/src/index.ts": 2178
+    "packages/web-client/src/index.ts": 2185
   },
   "compatibility": {
     "apps/desktop/electron/api/index.ts": {

@@ -2803,6 +2803,42 @@ describe("Claude Code native session plugin", () => {
     },
   );
 
+  it("publishes a reconnected terminal before polling for lead work without clock ticks", async () => {
+    const reconnectStarted = deferred<void>();
+    const allowReconnect = deferred<void>();
+    const snapshotStarted = deferred<void>();
+    const acknowledgeSnapshot = deferred<void>();
+    const firstPoll = deferred<void>();
+    const f = await fixture({
+      connect: false,
+      storedCredential: true,
+      features: ["lead-tools"],
+      httpInterceptor: async (url) => {
+        if (url.endsWith("/reconnect")) {
+          reconnectStarted.resolve();
+          await allowReconnect.promise;
+        } else if (url.endsWith("/events")) {
+          snapshotStarted.resolve();
+          await acknowledgeSnapshot.promise;
+        } else if (url.endsWith("/commands")) firstPoll.resolve();
+      },
+    });
+    const requests = () => f.calls.map(({ url }) => new URL(url).pathname);
+    await reconnectStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect"]);
+    allowReconnect.resolve();
+
+    await snapshotStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events"]);
+    expect(f.snapshots()).toMatchObject([{ capabilities: { read: true } }]);
+    acknowledgeSnapshot.resolve();
+
+    await firstPoll.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events", "/v1/commands"]);
+    expect(f.calls.at(-1)?.body.leadTools).toBe(true);
+    expect(f.dispatches).toBe(0);
+  });
+
   it("keeps a slow reconnect private from both timer lanes and preserves native completion", async () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => {

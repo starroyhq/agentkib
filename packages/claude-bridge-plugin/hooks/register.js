@@ -1,3 +1,9 @@
+import {
+  discoverAgentKib,
+  runtimeReachable,
+  safeAbsolute,
+  safeSocket,
+} from "./connection-discovery.js";
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
@@ -34,6 +40,8 @@ import {
   reportManagedConnection,
 } from "./connection-status.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
+
+export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
 
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -179,33 +187,6 @@ function appendStreamText(state, text) {
     state.streamText = previewText(state.streamText + text, MAX_STREAM);
     state.streamTruncated = true;
   }
-}
-
-/**
- * Whether an AgentKib Runtime answers on this socket. Any reply counts; a missing socket, or one
- * a closed Runtime left behind, refuses the connection. The probe it saves reads the session's
- * whole history and rewrites the plugin store, which used to happen every few seconds for as
- * long as AgentKib stayed closed. It never goes through `request`, which would take the
- * Runtime's refusal of this request as a revoked binding.
- */
-export async function runtimeReachable($, socketPath) {
-  if (!safeSocket(socketPath)) return false;
-  try {
-    await $.http.fetch("http://localhost/v1/ping", { socketPath, method: "GET" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function safeSocket(path) {
-  return (
-    typeof path === "string" &&
-    path.startsWith("/") &&
-    !path.includes("\0") &&
-    !path.split("/").includes("..") &&
-    new TextEncoder().encode(path).length <= 100
-  );
 }
 
 export function decodeTicket(text) {
@@ -2199,7 +2180,15 @@ async function pump($, state, nativeEvent = false) {
   state.pumping = true;
   try {
     if (state.needsReconnect && !state.pendingSend) await reconnect($, state);
-    if (state.generation !== generation || !state.connection || state.closed) return;
+    const recoveredConnection = state.connection;
+    if (recoveredConnection?.initialSnapshot) await recoveredConnection.initialSnapshot;
+    if (
+      state.generation !== generation ||
+      !recoveredConnection ||
+      state.connection !== recoveredConnection ||
+      state.closed
+    )
+      return;
     await identity($, state);
     for (const result of state.unacknowledgedResults.values()) await reportResult($, state, result);
     if (state.generation !== generation || !state.connection || state.closed) return;
@@ -2471,6 +2460,18 @@ async function reconnect($, state) {
     if (state.generation === generation && state.reconnectGeneration === generation)
       state.reconnectGeneration = null;
   }
+  const connection = state.connection;
+  if (state.generation !== generation || !connection || state.closed) return;
+  // Publish the lease's first snapshot before asking for work. Native clock
+  // callbacks may not run immediately when a resumed terminal opens at its prompt.
+  connection.initialSnapshot = (async () => {
+    if (state.flushing) await state.flushDone;
+    if (state.generation === generation && state.connection === connection) await flush($, state);
+  })();
+  await connection.initialSnapshot;
+  delete connection.initialSnapshot;
+  if (state.generation === generation && state.connection === connection && !state.needsReconnect)
+    void pump($, state);
 }
 
 async function reconnectOnce($, state) {
@@ -2558,47 +2559,6 @@ async function reconnectOnce($, state) {
     // or session.end has already replaced this generation and must stay intact.
     if (state.generation === generation && state.connection === connecting) state.connection = null;
   }
-}
-
-function safeAbsolute(path) {
-  return (
-    typeof path === "string" &&
-    path.startsWith("/") &&
-    !path.includes("\0") &&
-    !path.split("/").includes("..")
-  );
-}
-
-/** AgentKib's 0600 discovery files, production first. Missing or invalid files are skipped. */
-export async function discoverAgentKib($) {
-  const roots = [];
-  try {
-    const custom = await $.env.get("AGENTKIB_HOME");
-    if (safeAbsolute(custom)) roots.push(custom);
-    const home = await $.env.get("HOME");
-    if (safeAbsolute(home)) roots.push(`${home}/.agentkib`, `${home}/.agentkib-dev`);
-  } catch {
-    return [];
-  }
-  const found = [];
-  for (const root of roots) {
-    const file = `${root.replace(/\/+$/, "")}/claude-bridge/auto-v1.json`;
-    try {
-      if (!(await $.fs.exists(file))) continue;
-      const value = JSON.parse(await $.fs.read(file));
-      if (
-        value?.protocol === 1 &&
-        safeSocket(value.socketPath) &&
-        typeof value.autoKey === "string" &&
-        /^[a-f0-9]{64}$/.test(value.autoKey) &&
-        !found.some((item) => item.socketPath === value.socketPath)
-      )
-        found.push({ socketPath: value.socketPath, autoKey: value.autoKey });
-    } catch {
-      // An unreadable discovery file means that AgentKib is not available here.
-    }
-  }
-  return found;
 }
 
 /**

@@ -18,6 +18,7 @@ import {
   privateFilePathPart,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
+import { HttpError } from "./http-error";
 
 export interface ArtifactScope {
   deviceId: string;
@@ -66,6 +67,7 @@ export interface ArtifactOptions {
   /** Main-process supplied Electron origin, never accepted from remote configuration. */
   desktopAppOrigin?: string;
   authorize: (scope: ArtifactScope) => Promise<ArtifactGrant>;
+  workspaceConfirmation?: () => Promise<(() => Promise<void>) | undefined>;
   /** Only for local integration tests; never permits plain HTTP on LAN addresses. */
   allowHttpLoopback?: boolean;
   now?: () => number;
@@ -740,17 +742,25 @@ export class ArtifactService {
     const path = inside(aliasRelative) ? aliasRelative : relative(binding.root, absolute);
     return inside(path) ? path.split(sep).join("/") : undefined;
   }
-  async issueTicket(scope: ArtifactScope, input: ArtifactTicketOptions) {
+  async issueTicket(
+    scope: ArtifactScope,
+    input: ArtifactTicketOptions,
+    confirmWorkspace?: () => Promise<void>,
+  ) {
     // Preparing snapshots also consumes memory before a ticket is published.
     if (this.preparingTickets >= 2) reject(429, REMOTE_ERROR_CODES.artifactPreparationBusy);
     this.preparingTickets++;
     try {
-      return await this.prepareTicket(scope, input);
+      return await this.prepareTicket(scope, input, confirmWorkspace);
     } finally {
       this.preparingTickets--;
     }
   }
-  private async prepareTicket(scope: ArtifactScope, input: ArtifactTicketOptions) {
+  private async prepareTicket(
+    scope: ArtifactScope,
+    input: ArtifactTicketOptions,
+    confirmWorkspace?: () => Promise<void>,
+  ) {
     this.expire();
     if (this.tickets.size >= (this.options.maxTickets ?? 32))
       reject(429, REMOTE_ERROR_CODES.artifactTicketLimit);
@@ -831,6 +841,7 @@ export class ArtifactService {
       await opened.handle.close();
     }
     await this.check(record);
+    await confirmWorkspace?.();
     const ttlMs = input.ttlMs ?? 10 * 60_000;
     if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 30 * 60_000)
       reject(400, REMOTE_ERROR_CODES.artifactInvalidTtl);
@@ -934,7 +945,7 @@ export class ArtifactService {
         return;
       }
       const known =
-        error instanceof ArtifactError
+        error instanceof ArtifactError || error instanceof HttpError
           ? error
           : new ArtifactError(500, REMOTE_ERROR_CODES.artifactUnavailable);
       res.writeHead(known.status, {
@@ -966,6 +977,7 @@ export class ArtifactService {
     const ticket = this.tickets.get(match[1]);
     if (!ticket) reject(410, REMOTE_ERROR_CODES.artifactTicketExpired);
     this.reserveRequest(res, ticket.scope.deviceId);
+    const confirmWorkspace = await this.options.workspaceConfirmation?.();
     await this.check(ticket);
     const origin = req.headers.origin;
     if (
@@ -1010,6 +1022,9 @@ export class ArtifactService {
         requested.some((header) => !["range", "if-range"].includes(header))
       )
         reject(403, REMOTE_ERROR_CODES.artifactInvalidPreflight);
+      await confirmWorkspace?.();
+      if (ticket.expiresAt <= this.now() || this.tickets.get(match[1]) !== ticket)
+        reject(410, REMOTE_ERROR_CODES.artifactTicketExpired);
       res.writeHead(204, {
         ...headers,
         "Access-Control-Allow-Methods": "GET, HEAD",
@@ -1025,6 +1040,7 @@ export class ArtifactService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (!bundleFile) opened = await this.openFile(ticket, ticket.filePath, ticket.revision);
+      await confirmWorkspace?.();
       const size = bundleFile?.bytes.length ?? opened!.size;
       let range: { start: number; end: number } | undefined;
       if (
@@ -1061,6 +1077,7 @@ export class ArtifactService {
       const revalidate = async () => {
         if (this.now() >= nextGrantCheck) {
           await this.check(ticket);
+          await confirmWorkspace?.();
           nextGrantCheck = this.now() + 1000;
         }
         if (this.tickets.get(match[1]) !== ticket || ticket.expiresAt <= this.now())

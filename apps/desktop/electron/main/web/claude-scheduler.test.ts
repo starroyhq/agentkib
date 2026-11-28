@@ -3,7 +3,6 @@ import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deferred } from "../../../src/test/deferred";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -559,17 +558,23 @@ describe("shared Claude host scheduler", () => {
   it("coalesces a grant change during an in-flight authorization into one fresh attempt", async () => {
     useScheduleClock();
     const f = fixture();
-    const started = deferred<void>();
-    const firstGrant = deferred<void>();
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    let rejectFirstGrant!: (error: Error) => void;
+    const firstGrant = new Promise<void>((_, reject) => {
+      rejectFirstGrant = reject;
+    });
     const authorize = vi.mocked(f.authority.authorize).mockImplementationOnce(() => {
-      started.resolve();
-      return firstGrant.promise;
+      signalStarted();
+      return firstGrant;
     });
     const tick = f.scheduler.tick();
-    await started.promise;
+    await started;
     f.scheduler.authorizationChanged("phone");
     f.scheduler.authorizationChanged("phone");
-    firstGrant.reject(new Error("previous grant denied"));
+    rejectFirstGrant(new Error("previous grant denied"));
     await tick;
     await f.scheduler.tick();
     expect(f.operations()).toEqual([

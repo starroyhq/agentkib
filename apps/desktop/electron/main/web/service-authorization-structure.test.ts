@@ -2,9 +2,13 @@ import { readFileSync } from "node:fs";
 import { parseAst } from "vite";
 import { expect, it } from "vitest";
 
+// This gate covers the device grants, service configuration and their epochs.
+// Pending browser pairing state and a paused relay are transient transport state.
+// The service still checks them when accepting requests.
 const authorizationFields = new Set([
   "credentials",
   "config",
+  "localDevice",
   "remotePairingInitialized",
   "bootId",
   "deviceGrantEpochs",
@@ -30,6 +34,16 @@ const mutators = new Set([
 const elementReaders = new Set(["at", "find", "findLast"]);
 const elementCallbacks = new Set(["every", "filter", "find", "findLast", "forEach", "map", "some"]);
 const authorizationReaders = new Set(["fullAccess", "grant", "notificationTarget"]);
+const expressionWrappers = new Set([
+  "ChainExpression",
+  "TSAsExpression",
+  "TSNonNullExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+]);
+
+type Origin = "service" | "authorization" | undefined;
+type Aliases = Map<string, Origin>;
 
 type AstNode = {
   type: string;
@@ -42,6 +56,8 @@ type AstNode = {
   body?: unknown;
   callee?: AstNode;
   computed?: boolean;
+  declarations?: AstNode[];
+  elements?: (AstNode | null)[];
   expression?: AstNode;
   id?: AstNode;
   init?: AstNode;
@@ -64,42 +80,72 @@ function memberName(node?: AstNode) {
   return node?.type === "MemberExpression" ? staticName(node.property, node.computed) : undefined;
 }
 
-function referencesAuthorization(
-  node: AstNode | undefined,
-  aliases: Map<string, boolean>,
-): boolean {
-  if (node?.type === "Identifier") return aliases.get(node.name!) === true;
-  if (node?.type === "ChainExpression") return referencesAuthorization(node.expression, aliases);
-  if (node?.type === "MemberExpression")
-    return (
-      (node.object?.type === "ThisExpression" && authorizationFields.has(memberName(node) ?? "")) ||
-      referencesAuthorization(node.object, aliases)
-    );
-  if (node?.type === "CallExpression") {
-    const method = memberName(node.callee) ?? "";
-    return (
-      (node.callee?.object?.type === "ThisExpression" && authorizationReaders.has(method)) ||
-      (elementReaders.has(method) && referencesAuthorization(node.callee?.object, aliases))
-    );
-  }
-  return false;
+function unwrap(node?: AstNode): AstNode | undefined {
+  while (node && expressionWrappers.has(node.type)) node = node.expression;
+  return node;
 }
 
-function bindAlias(node: AstNode | undefined, aliases: Map<string, boolean>, shared: boolean) {
-  if (node?.type === "Identifier") aliases.set(node.name!, shared);
+function memberOrigin(origin: Origin, name?: string): Origin {
+  if (origin === "authorization" || (origin === "service" && authorizationFields.has(name ?? "")))
+    return "authorization";
+}
+
+function expressionOrigin(expression: AstNode | undefined, aliases: Aliases): Origin {
+  const node = unwrap(expression);
+  if (node?.type === "Identifier") return aliases.get(node.name!);
+  if (node?.type === "ThisExpression") return "service";
+  if (node?.type === "MemberExpression")
+    return memberOrigin(expressionOrigin(node.object, aliases), memberName(node));
+  if (node?.type === "CallExpression") {
+    const callee = unwrap(node.callee);
+    const method = memberName(callee) ?? "";
+    const receiver = expressionOrigin(callee?.object, aliases);
+    if (
+      (receiver === "service" && authorizationReaders.has(method)) ||
+      (receiver === "authorization" && elementReaders.has(method))
+    )
+      return "authorization";
+  }
+}
+
+function bindAlias(node: AstNode | undefined, aliases: Aliases, origin: Origin) {
+  if (node?.type === "Identifier") aliases.set(node.name!, origin);
+  if (node?.type === "AssignmentPattern") bindAlias(node.left, aliases, origin);
   if (node?.type === "ObjectPattern")
     for (const property of node.properties ?? [])
-      if (property.type === "Property") bindAlias(property.value as AstNode, aliases, shared);
+      if (property.type === "Property")
+        bindAlias(
+          property.value as AstNode,
+          aliases,
+          memberOrigin(origin, staticName(property.key, property.computed)),
+        );
+  if (node?.type === "ArrayPattern")
+    for (const element of node.elements ?? [])
+      bindAlias(element ?? undefined, aliases, origin === "authorization" ? origin : undefined);
+}
+
+function writesAuthorization(target: AstNode | undefined, aliases: Aliases): boolean {
+  const node = unwrap(target);
+  if (node?.type === "MemberExpression") return expressionOrigin(node, aliases) === "authorization";
+  if (node?.type === "ObjectPattern")
+    return (node.properties ?? []).some((property) =>
+      writesAuthorization(
+        property.type === "Property" ? (property.value as AstNode) : property.argument,
+        aliases,
+      ),
+    );
+  if (node?.type === "ArrayPattern")
+    return (node.elements ?? []).some((element) =>
+      writesAuthorization(element ?? undefined, aliases),
+    );
+  if (node?.type === "AssignmentPattern") return writesAuthorization(node.left, aliases);
+  if (node?.type === "RestElement") return writesAuthorization(node.argument, aliases);
+  return false;
 }
 
 function authorizationWrites(source: string) {
   const writes: { method: string; expression: string }[] = [];
-  function visit(
-    value: unknown,
-    aliases: Map<string, boolean>,
-    method: string,
-    sharesArgument = false,
-  ) {
+  function visit(value: unknown, aliases: Aliases, method: string, firstArgument?: Origin) {
     if (Array.isArray(value)) {
       for (const child of value) visit(child, aliases, method);
       return;
@@ -111,45 +157,47 @@ function authorizationWrites(source: string) {
     if (node.type.endsWith("FunctionExpression") || node.type === "FunctionDeclaration") {
       aliases = new Map(aliases);
       node.params?.forEach((param, index) =>
-        bindAlias(param, aliases, sharesArgument && index === 0),
+        bindAlias(param, aliases, index === 0 ? firstArgument : undefined),
       );
     }
     if (node.type === "ForOfStatement" && node.left?.type === "VariableDeclaration") {
       visit(node.right, aliases, method);
       const loop = new Map(aliases);
-      for (const declaration of (node.left as AstNode & { declarations: AstNode[] }).declarations)
-        bindAlias(declaration.id, loop, referencesAuthorization(node.right, aliases));
+      for (const declaration of node.left.declarations ?? [])
+        bindAlias(declaration.id, loop, expressionOrigin(node.right, aliases));
       visit(node.body, loop, method);
       return;
     }
     const target = node.type === "AssignmentExpression" ? node.left : node.argument;
-    const usesMember =
-      target?.type === "MemberExpression" && referencesAuthorization(target, aliases);
-    const receiver = node.callee?.object;
-    const call = node.type === "CallExpression" && memberName(node.callee);
+    const callee = unwrap(node.callee);
+    const receiver = unwrap(callee?.object);
+    const receiverOrigin = expressionOrigin(receiver, aliases);
+    const call = node.type === "CallExpression" && memberName(callee);
     if (
-      (usesMember &&
-        (node.type === "AssignmentExpression" ||
-          node.type === "UpdateExpression" ||
-          (node.type === "UnaryExpression" && node.operator === "delete"))) ||
+      ((node.type === "AssignmentExpression" ||
+        node.type === "UpdateExpression" ||
+        (node.type === "UnaryExpression" && node.operator === "delete")) &&
+        writesAuthorization(target, aliases)) ||
       (call &&
-        ((mutators.has(call) && referencesAuthorization(receiver, aliases)) ||
+        ((mutators.has(call) && receiverOrigin === "authorization") ||
           (receiver?.type === "Identifier" &&
             receiver.name === "Object" &&
             ["assign", "defineProperty", "defineProperties"].includes(call) &&
-            referencesAuthorization(node.arguments?.[0], aliases))))
+            expressionOrigin(node.arguments?.[0], aliases) === "authorization")))
     )
       writes.push({ method, expression: source.slice(node.start, node.end) });
-    if (call && elementCallbacks.has(call) && referencesAuthorization(receiver, aliases)) {
+    if (call && elementCallbacks.has(call) && receiverOrigin === "authorization") {
       visit(node.callee, aliases, method);
-      node.arguments?.forEach((argument, index) => visit(argument, aliases, method, index === 0));
+      node.arguments?.forEach((argument, index) =>
+        visit(argument, aliases, method, index === 0 ? receiverOrigin : undefined),
+      );
       return;
     }
     for (const child of Object.values(node)) visit(child, aliases, method);
     if (node.type === "VariableDeclarator")
-      bindAlias(node.id, aliases, referencesAuthorization(node.init, aliases));
+      bindAlias(node.id, aliases, expressionOrigin(node.init, aliases));
     if (node.type === "AssignmentExpression" && node.operator === "=")
-      bindAlias(node.left, aliases, referencesAuthorization(node.right, aliases));
+      bindAlias(node.left, aliases, expressionOrigin(node.right, aliases));
   }
   const { body } = parseAst(source, { lang: "ts" }, "service.ts");
   const service = body
@@ -167,6 +215,51 @@ it("writes host authorization state only in changeAuthorization", () => {
   const writes = authorizationWrites(source);
   expect(writes.length).toBeGreaterThan(0);
   expect(writes.filter(({ method }) => method !== "changeAuthorization")).toEqual([]);
+});
+
+it("recognizes destructuring and aliases of the service and TypeScript expression wrappers", () => {
+  const source = `
+    class WebAccessService {
+      credentials = [];
+      config = {};
+      changeAuthorization() { this.credentials = []; }
+      other() {
+        this.credentials = [];
+        const { config: { relay } } = this;
+        relay.enabled = false;
+        const host = this;
+        const editor = (host as WebAccessService)!;
+        editor["credentials"] = [];
+        const { config: options = {} } = host;
+        options.experimentalEnabled = false;
+        const credential = host.credentials.find(Boolean)!;
+        credential.device.send = false;
+        (host.config as WebConfig).relay.enabled = true;
+        (host.config satisfies WebConfig).experimentalEnabled = false;
+        [host.credentials] = replacement;
+        const { browser } = this;
+        browser.pending = undefined;
+        {
+          const host = { credentials: [] };
+          host.credentials = [];
+        }
+        const copy = { ...editor.config };
+        copy.experimentalEnabled = false;
+      }
+    }
+  `;
+  expect(authorizationWrites(source).filter(({ method }) => method === "other")).toEqual(
+    [
+      "this.credentials = []",
+      "relay.enabled = false",
+      'editor["credentials"] = []',
+      "options.experimentalEnabled = false",
+      "credential.device.send = false",
+      "(host.config as WebConfig).relay.enabled = true",
+      "(host.config satisfies WebConfig).experimentalEnabled = false",
+      "[host.credentials] = replacement",
+    ].map((expression) => ({ method: "other", expression })),
+  );
 });
 
 it("recognizes writes through nested access, aliases, and credential iteration", () => {

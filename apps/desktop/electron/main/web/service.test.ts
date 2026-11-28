@@ -1117,6 +1117,62 @@ describe("WebAccessService loopback security boundary", () => {
     },
   );
 
+  it.each([
+    ["catalog", "catalog"],
+    ["events?sessionId=s", "events"],
+    ["managed/capabilities?sessionId=s", "capabilities"],
+    ["managed/context?sessionId=s", "context"],
+  ])(
+    "keeps the authorized %s response when control access is downgraded",
+    async (route, operation) => {
+      await bootstrap();
+      const id = await pairWithCode();
+      const catalog = {
+        workspaces: [{ id: "workspace", name: "Workspace", path: dir }],
+        sessions: [{ id: "s", workspace_id: "workspace", agent: "codex" }],
+      };
+      detailScope.mockResolvedValue({ handled: false });
+      const replies: Record<string, unknown> = {
+        catalog,
+        events: { events: [{ id: "fixture-event" }], next_cursor: "older" },
+        capabilities: {
+          executionMode: "codex-managed",
+          features: { send: { available: true } },
+        },
+        context: { available: true, cwd: dir, branchAtCreation: "main" },
+      };
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      runtime.mockImplementation(async (params) => {
+        const request = (params as { operation: string }).operation;
+        if (request === operation) {
+          started.resolve();
+          await finish.promise;
+        }
+        return replies[request];
+      });
+      const path = `/api/web/v1/${route}`;
+      const pending = http(path);
+      try {
+        await expect(Promise.race([started.promise, pending])).resolves.toBeUndefined();
+        await service.request({ operation: "set-access", id, access: "read" });
+      } finally {
+        finish.resolve();
+      }
+
+      const [inFlight, readOnly] = [await pending, await http(path)];
+      expect(readOnly.status).toBe(200);
+      expect(inFlight.status).toBe(readOnly.status);
+      expect(inFlight.body).toBe(readOnly.body);
+      if (operation === "capabilities")
+        expect(readOnly.json().features.send).toEqual({
+          available: false,
+          reason: REMOTE_ERROR_CODES.permissionDenied,
+        });
+      else expect(readOnly.json()).toMatchObject(replies[operation] as Record<string, unknown>);
+    },
+  );
+
   it("protects the workspace catalog and preserves history metadata without requiring control grants", async () => {
     await service.request({
       operation: "configure",

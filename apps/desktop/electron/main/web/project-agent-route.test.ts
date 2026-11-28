@@ -508,6 +508,33 @@ describe("Project Agent from a paired device", () => {
     ]);
   });
 
+  it("preserves the response to a dispatched pause when the device loses its control grant", async () => {
+    await startService();
+    const device = await phone();
+    const entered = deferred();
+    const finish = deferred();
+    const paused = { ...lead, paused: true, reason: "user-paused" };
+    managed.mockImplementationOnce(async () => {
+      entered.release();
+      await finish.ready;
+      return { lead: paused, capable: true };
+    });
+    const pending = device.api("managed/project-agent", {
+      sessionId: "claude-session",
+      operation: "pause",
+    });
+    try {
+      await expect(Promise.race([entered.ready, pending])).resolves.toBeUndefined();
+      expect(leadCalls()).toEqual([
+        { operation: "lead-pause", sessionId: "claude-session", deviceId: device.id },
+      ]);
+      await service.request({ operation: "set-access", id: device.id, access: "read" });
+    } finally {
+      finish.release();
+    }
+    expect(await pending).toEqual({ status: 200, data: { lead: paused, capable: true } });
+  });
+
   it("returns the registered assignment refusal instead of private runtime text", async () => {
     await startService();
     const device = await phone();

@@ -395,7 +395,6 @@ export async function requestProjectAgent(
     );
 
   const device = authorizedDevice();
-  const stamp = deps.accessIdentity();
   const session = await deps.session(sessionId);
   const worker = spec.needsWorker ? deps.field(body.worker) : undefined;
   if (worker) await deps.worker(worker);
@@ -450,6 +449,6 @@ export async function requestProjectAgent(
       (await deps.scope()).token !== statusScope.token)
   )
     throw HttpError.fromContract(errors.accessChanged);
-  if (deps.accessIdentity() !== stamp) throw HttpError.fromContract(errors.accessChanged);
+  if (deps.grant().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
   return projectAgentView(result);
 }

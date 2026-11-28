@@ -524,14 +524,24 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       rateLimitFeature?: boolean;
       workerSettingsFeature?: boolean;
       hostResourcesFeature?: boolean;
+      resume?: {
+        lead: Value;
+        reconnect?: Promise<void>;
+        sleep?: (ms: number) => Promise<void>;
+        events(body: Value, response: Value): Value | Promise<Value>;
+        poll(body: Value): void;
+      };
     } = {},
   ) {
     const registered: Value[] = [];
     const logs: string[] = [];
-    let lead: Value | null = null;
+    let lead: Value | null = options.resume?.lead ?? null;
     let ignoreTakenReports = false;
     let answer: Value = { text: '{"workers":[]}', isError: false };
     const f = await fixture({
+      connect: options.resume ? false : undefined,
+      storedCredential: options.resume !== undefined,
+      sleep: options.resume?.sleep,
       configure(api) {
         api.ui = { ...api.ui, log: (text: string) => void logs.push(text) };
         if (options.register !== false)
@@ -543,18 +553,24 @@ describe("Claude Code native session plugin as a Project Agent", () => {
           };
         const fetch = api.http.fetch;
         api.http.fetch = async (url: string, init: Value) => {
+          if (url.endsWith("/commands")) options.resume?.poll(JSON.parse(init.body));
           const response = await fetch(url, init);
           if (init.method === "GET" || !response.ok) return response;
           const value = JSON.parse(response.text);
           if ((url.endsWith("/pair") || url.endsWith("/reconnect")) && options.feature !== false) {
+            await options.resume?.reconnect;
             const features = ["lead-tools"];
+            if (options.resume) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
             if (options.hostResourcesFeature) features.push(CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE);
             return { ...response, text: JSON.stringify({ ...value, features }) };
           }
+          if (url.endsWith("/events") && options.resume)
+            return options.resume.events(JSON.parse(init.body), response);
           if (url.endsWith("/commands") && lead) {
-            const taken: string[] = JSON.parse(init.body).takenReports ?? [];
+            const body = JSON.parse(init.body);
+            const taken: string[] = [...(body.takenReports ?? []), ...(body.reportAckIds ?? [])];
             if (taken.length && !ignoreTakenReports)
               lead = {
                 ...lead,
@@ -633,6 +649,141 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     });
     return submitted;
   }
+
+  async function resumeWithPendingReport(
+    options: { failures?: number; timeout?: boolean; earlierCompletions?: number } = {},
+  ) {
+    const report = { id: randomUUID(), text: "[AgentKib report] Worker finished during handback" };
+    const firstRequest = deferred<void>();
+    const allowReconnect = options.earlierCompletions ? deferred<void>() : undefined;
+    const deadline = deferred<void>();
+    const deadlineScheduled = vi.fn();
+    const failedRequests: Value[] = [];
+    const acceptedBatches: Value[][] = [];
+    const pollsBeforeSnapshot: Value[] = [];
+    let snapshotAccepted = false;
+    async function eventResponse(body: Value, response: Value) {
+      if (failedRequests.length + acceptedBatches.length === 0) firstRequest.resolve();
+      if (options.timeout && failedRequests.length === 0) {
+        failedRequests.push(body);
+        return new Promise<Value>(() => {});
+      }
+      if (failedRequests.length < (options.failures ?? 0)) {
+        failedRequests.push(body);
+        return { ok: false, status: 503, text: JSON.stringify({ error: "fixture-overloaded" }) };
+      }
+      const { ackSeq } = JSON.parse(response.text);
+      const accepted = body.events.filter((entry: Value) => entry.seq <= ackSeq);
+      acceptedBatches.push(accepted);
+      snapshotAccepted ||= accepted.some((entry: Value) => entry.event.type === "snapshot");
+      return response;
+    }
+
+    const lead = await leading({
+      resume: {
+        lead: { tools: [tool], reports: [report] },
+        reconnect: allowReconnect?.promise,
+        sleep: options.timeout
+          ? (ms) => {
+              if (ms !== 2_000) return Promise.resolve();
+              deadlineScheduled();
+              return deadlineScheduled.mock.calls.length === 1
+                ? deadline.promise
+                : new Promise<void>(() => {});
+            }
+          : undefined,
+        events: eventResponse,
+        poll(body) {
+          if (!snapshotAccepted) pollsBeforeSnapshot.push(body);
+        },
+      },
+    });
+    const { f, polls } = lead;
+    const submitted = watchReportSubmissions(f);
+
+    if (allowReconnect) {
+      await expect.poll(() => f.calls.some(({ url }) => url.endsWith("/reconnect"))).toBe(true);
+      for (let i = 0; i < options.earlierCompletions!; i++) {
+        await f.run("turn.complete", {
+          turnId: randomUUID(),
+          answer: "completed while reconnecting",
+        });
+      }
+      allowReconnect.resolve();
+    }
+    await firstRequest.promise;
+    if (options.timeout) {
+      await expect.poll(() => deadlineScheduled.mock.calls.length).toBe(1);
+      expect(polls()).toHaveLength(0);
+      expect(submitted).toHaveLength(0);
+      deadline.resolve();
+    }
+    await expect
+      .poll(
+        async () => {
+          await f.tick();
+          return polls().some(({ reportAckIds }) => reportAckIds?.includes(report.id));
+        },
+        { interval: 10, timeout: 3_000 },
+      )
+      .toBe(true);
+    expect(pollsBeforeSnapshot).toEqual([]);
+    expect(failedRequests).toHaveLength(options.timeout ? 1 : (options.failures ?? 0));
+    expect(polls().flatMap(({ reportAckIds }) => reportAckIds ?? [])).toEqual([report.id]);
+    if (options.earlierCompletions) {
+      expect(acceptedBatches[0].map(({ event }) => event.type)).toEqual(
+        Array.from({ length: options.earlierCompletions }, () => "turn-complete"),
+      );
+      expect(acceptedBatches[1].some(({ event }) => event.type === "snapshot")).toBe(true);
+    }
+    if (failedRequests.length) {
+      expect(acceptedBatches[0].slice(0, failedRequests[0].events.length)).toEqual(
+        failedRequests[0].events,
+      );
+    }
+
+    // The host can offer the report again after a lost reply. Only one original
+    // native input may appear, even though every delivery stays on this binding.
+    lead.setLead({ tools: [tool], reports: [report] });
+    for (let tick = 0; tick < 3; tick++) await f.tick();
+    expect(submitted).toEqual([`${report.text}\n\n[AgentKib report ID: ${report.id}]`]);
+    expect(f.nativeStarts).toBe(1);
+    expect(f.dispatches).toBe(1);
+    expect(f.calls.filter(({ url }) => url.endsWith("/pair"))).toHaveLength(0);
+    const reconnects = f.calls.filter(({ url }) => url.endsWith("/reconnect"));
+    expect(reconnects).toHaveLength(1);
+    expect(reconnects[0].body.bindingId).toBe(f.connection.bindingId);
+    for (const { body } of f.calls.filter(({ url }) => /\/(?:events|commands)$/.test(url))) {
+      expect(body).toMatchObject({
+        bindingId: f.connection.bindingId,
+        leaseId: f.connection.leaseId,
+        nativeId: f.nativeId,
+      });
+    }
+    expect((await f.run("command.run", { command: "agentkib-status", args: "" })).text).toContain(
+      "is connected",
+    );
+    expect(f.snapshots().at(-1)).toMatchObject({
+      status: "idle",
+      outbox: [],
+      capabilities: { read: true, send: true, queue: true },
+    });
+  }
+
+  it.each([1, 3])(
+    "does not poll for lead work after %i initial snapshot failures",
+    async (failures) => {
+      await resumeWithPendingReport({ failures });
+    },
+  );
+
+  it("recovers the first snapshot after a native HTTP request stalls", async () => {
+    await resumeWithPendingReport({ timeout: true });
+  });
+
+  it("does not poll for lead work after acknowledging only older events", async () => {
+    await resumeWithPendingReport({ earlierCompletions: 32 });
+  });
 
   async function limitTurn(f: Awaited<ReturnType<typeof fixture>>, extra: Value = {}) {
     const turnId = randomUUID();

@@ -58,6 +58,7 @@ const OUTBOX_PREVIEW = 2 * 1024;
 const MAX_EVENTS = 256;
 // The existing 250ms pump skips these ticks before retrying: about 1/2/4/8s.
 const RECONNECT_BACKOFF_TICKS = [3, 7, 15, 31];
+const INITIAL_SNAPSHOT_TIMEOUT_MS = 2_000;
 // First discovery also needs to recover when the terminal predates AgentKib.
 // Keep looking while idle, at most once every 30s after the initial backoff.
 const AUTO_BACKOFF_TICKS = [3, 7, 15, 31, 63, 119];
@@ -1125,9 +1126,10 @@ async function request($, state, path, body, authenticated = true) {
   if (!safeSocket(state.socketPath)) throw new Error("invalid-socket");
   const generation = state.generation;
   const connection = state.connection;
+  const initialSnapshot = path === "/v1/events" && connection?.initialSnapshot;
   let response;
   try {
-    response = await $.http.fetch(`http://localhost${path}`, {
+    const fetch = $.http.fetch(`http://localhost${path}`, {
       socketPath: state.socketPath,
       method: "POST",
       headers: {
@@ -1136,8 +1138,16 @@ async function request($, state, path, body, authenticated = true) {
       },
       body: JSON.stringify(body),
     });
+    response = initialSnapshot
+      ? await Promise.race([fetch, $.clock.sleep(INITIAL_SNAPSHOT_TIMEOUT_MS)])
+      : await fetch;
   } catch {
-    if (state.generation === generation && state.connection === connection && !state.closed)
+    if (
+      !initialSnapshot &&
+      state.generation === generation &&
+      state.connection === connection &&
+      !state.closed
+    )
       state.needsReconnect = true;
     throw new Error("bridge-unavailable");
   }
@@ -1416,7 +1426,7 @@ async function snapshot($, state) {
   return result;
 }
 
-async function flush($, state) {
+async function flush($, state, recoveringConnection) {
   if (state.termination && !state.terminating) {
     state.terminating = true;
     const ending = state.termination;
@@ -1436,9 +1446,11 @@ async function flush($, state) {
     state.terminating = false;
     return;
   }
+  const connection = state.connection;
   if (
-    !state.connection ||
-    state.connection.leaseId === "reconnecting" ||
+    !connection ||
+    connection.leaseId === "reconnecting" ||
+    (connection.initialSnapshot && connection !== recoveringConnection) ||
     state.needsReconnect ||
     state.reconnectGeneration === state.generation ||
     state.closed ||
@@ -1463,10 +1475,16 @@ async function flush($, state) {
       state.connection.features?.includes(TERMINAL_WORKER_ACTIVITY_FEATURE) &&
       previousActivity.revision !== state.workerActivityRevision &&
       Date.now() - state.workerActivitySnapshottedAt >= WORKER_STREAM_SNAPSHOT_MS;
-    if ((state.dirty || publishStreamActivity) && state.events.length < MAX_EVENTS) {
+    if (
+      (state.dirty || publishStreamActivity) &&
+      state.events.length < MAX_EVENTS &&
+      (!connection.initialSnapshot || !state.snapshotRecovery)
+    ) {
       state.dirty = false;
       const epoch = state.overflowEpoch;
-      const seq = record(state, { type: "snapshot", snapshot: await snapshot($, state) });
+      const currentSnapshot = await snapshot($, state);
+      if (state.connection !== connection || state.closed || state.needsReconnect) return;
+      const seq = record(state, { type: "snapshot", snapshot: currentSnapshot });
       if (seq !== undefined) state.snapshotRecovery = { seq, epoch };
     }
     const batch = [];
@@ -1475,7 +1493,6 @@ async function flush($, state) {
       batch.push(entry);
     }
     if (!batch.length) return;
-    const connection = state.connection;
     const response = await request($, state, "/v1/events", { ...lease(state), events: batch });
     if (state.connection !== connection) return;
     if (
@@ -1493,6 +1510,8 @@ async function flush($, state) {
         state.completions.delete(entry.event.turnId);
     }
     state.events = state.events.filter((entry) => entry.seq > response.ackSeq);
+    if (connection.initialSnapshot && batch.some(({ event }) => event.type === "snapshot"))
+      delete connection.initialSnapshot;
     if (
       state.bufferPaused &&
       state.snapshotRecovery &&
@@ -1502,8 +1521,10 @@ async function flush($, state) {
       state.bufferPaused = false;
       state.dirty = true;
     }
+    return true;
   } catch {
-    state.dirty = true;
+    if (state.connection === connection && (!connection.initialSnapshot || !state.snapshotRecovery))
+      state.dirty = true;
   } finally {
     state.flushing = false;
     done();
@@ -1898,6 +1919,7 @@ async function dispatchOutbox($, state) {
     state.unconfirmedReport ||
     !writable(state) ||
     !state.connection ||
+    state.connection.initialSnapshot ||
     state.connection.leaseId === "reconnecting" ||
     state.currentTurnId ||
     !state.activityVerified ||
@@ -2180,19 +2202,21 @@ async function pump($, state, nativeEvent = false) {
   state.pumping = true;
   try {
     if (state.needsReconnect && !state.pendingSend) await reconnect($, state);
-    const recoveredConnection = state.connection;
-    if (recoveredConnection?.initialSnapshot) await recoveredConnection.initialSnapshot;
-    if (
-      state.generation !== generation ||
-      !recoveredConnection ||
-      state.connection !== recoveredConnection ||
-      state.closed
-    )
-      return;
-    await identity($, state);
-    for (const result of state.unacknowledgedResults.values()) await reportResult($, state, result);
-    if (state.generation !== generation || !state.connection || state.closed) return;
     const connection = state.connection;
+    const current = () =>
+      state.generation === generation &&
+      connection &&
+      state.connection === connection &&
+      !connection.initialSnapshot &&
+      !state.needsReconnect &&
+      !state.closed;
+    if (!current()) return;
+    await identity($, state);
+    if (!current()) return;
+    for (const result of state.unacknowledgedResults.values()) {
+      await reportResult($, state, result);
+      if (!current()) return;
+    }
     const lead = leadFeature(state);
     const durableReports = leadReportAcks(state);
     const reportsPaused = leadReportsPaused(state);
@@ -2461,17 +2485,27 @@ async function reconnect($, state) {
       state.reconnectGeneration = null;
   }
   const connection = state.connection;
-  if (state.generation !== generation || !connection || state.closed) return;
-  // Publish the lease's first snapshot before asking for work. Native clock
-  // callbacks may not run immediately when a resumed terminal opens at its prompt.
-  connection.initialSnapshot = (async () => {
+  const current = () =>
+    state.generation === generation &&
+    connection &&
+    state.connection === connection &&
+    !state.needsReconnect &&
+    !state.closed;
+  // A recovered lease must acknowledge a snapshot before it can take work.
+  // Retry on this lease so a request applied before timing out keeps its sequence.
+  let failures = 0;
+  while (current() && connection.initialSnapshot) {
     if (state.flushing) await state.flushDone;
-    if (state.generation === generation && state.connection === connection) await flush($, state);
-  })();
-  await connection.initialSnapshot;
-  delete connection.initialSnapshot;
-  if (state.generation === generation && state.connection === connection && !state.needsReconnect)
-    void pump($, state);
+    if (!current()) return;
+    if (await flush($, state, connection)) {
+      failures = 0;
+    } else if (current()) {
+      const ticks = RECONNECT_BACKOFF_TICKS[failures];
+      failures = Math.min(failures + 1, RECONNECT_BACKOFF_TICKS.length - 1);
+      await $.clock.sleep((ticks + 1) * 250);
+    }
+  }
+  if (current()) void pump($, state);
 }
 
 async function reconnectOnce($, state) {
@@ -2537,7 +2571,7 @@ async function reconnectOnce($, state) {
     });
     if (state.generation !== generation || state.closed || state.connection !== connecting)
       throw new Error("stale-reconnect");
-    state.connection = connectionFrom(response);
+    state.connection = { ...connectionFrom(response), initialSnapshot: true };
     if (state.connection.bindingId !== state.leadBindingId) resetLeadRateLimit(state);
     state.leadRateLimitReported = null;
     state.modelPickerSupported = undefined;
@@ -2774,7 +2808,10 @@ export function register(on) {
   });
   on("command.run", { command: "agentkib-status" }, async () => ({
     text:
-      state.connection && state.connection.leaseId !== "reconnecting" && !state.closed
+      state.connection &&
+      state.connection.leaseId !== "reconnecting" &&
+      !state.connection.initialSnapshot &&
+      !state.closed
         ? "AgentKib is connected to this session. Approvals and questions remain in the original terminal."
         : state.connectionFailure
           ? connectionFailureText(

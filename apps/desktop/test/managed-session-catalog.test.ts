@@ -335,6 +335,25 @@ describe("managed directory ownership", () => {
     },
   );
 
+  it("rejects managed checkout facts if the index changes during the worker read", async () => {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const f = fixture(false, async (input) => {
+      started.resolve();
+      await resume.promise;
+      return readCatalogCheckoutFacts(input);
+    });
+    const rows = f.web.annotateCatalogWorktrees([{ id: "claude-managed" }]);
+    const outcome = expect(rows).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+    try {
+      await started.promise;
+      f.index.invalidate();
+    } finally {
+      resume.resolve();
+      await outcome;
+    }
+  });
+
   it("checks one managed identity or an indexed identity without projecting the full catalog", async () => {
     const f = fixture();
     const catalogScopes = vi.fn((): Array<Record<string, unknown>> => []);

@@ -86,6 +86,25 @@ describe("git checkout facts", () => {
     await expect(worker.read(input)).rejects.toMatchObject({ reason: "backend-closing" });
   });
 
+  it("shares checkout facts across session directories while preserving nested repositories", () => {
+    const f = fixture();
+    const checkout = f.worktree(path.join(f.root, "linked"), "feature/shared");
+    const nested = path.join(checkout, "nested");
+    mkdirSync(nested);
+    f.git(nested, "init", "--quiet", "--template=", "-b", "main");
+    const facts = readCatalogCheckoutFacts({
+      codexHome: f.codexHome,
+      workspaces: [{ id: "main", path: f.repo }],
+      directories: [path.join(checkout, "src"), path.join(nested, "src"), checkout].map((cwd) => ({
+        cwd,
+        git_origin_url: null,
+      })),
+    });
+    expect(facts.sessions[0]).toMatchObject({ branch: "feature/shared", path: checkout });
+    expect(facts.sessions[1]).toBeNull();
+    expect(facts.sessions[2]).toBe(facts.sessions[0]);
+  });
+
   it("recognizes the main checkout and linked worktrees inside and outside the repository", () => {
     const f = fixture();
     const outside = f.worktree(path.join(f.root, "repo-worktrees", "feature"), "feature/outside");

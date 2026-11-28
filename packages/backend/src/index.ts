@@ -194,6 +194,7 @@ import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
 import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
@@ -3370,9 +3371,9 @@ export class TypeScriptBackend {
   }
 
   #readCatalog(params: Record<string, unknown>) {
-    return this.#withWebRead((owner) => owner.request(params)).then((value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      const catalog = value as Record<string, unknown>;
+    return this.#withWebRead(async (owner) => {
+      const catalog = await owner.request(params);
+      if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
       const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
@@ -3382,43 +3383,15 @@ export class TypeScriptBackend {
         ),
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const continuation = (session: unknown) => {
-        if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-        const row = session as Record<string, unknown>;
-        if (
-          row.agent === "deepseek-harness" &&
-          typeof row.id === "string" &&
-          this.#dshBridge?.handles(row.id)
-        ) {
-          try {
-            const live = this.#dshBridge.live(row.id, false);
-            return {
-              ...row,
-              continuation: {
-                status: live.status,
-                executionLocation: live.executionLocation,
-                ownershipReason: live.ownershipReason,
-                reason: live.reason,
-              },
-            };
-          } catch {
-            return row;
-          }
-        }
-        return row.agent === "claude-code" && typeof row.id === "string"
-          ? project(row, row.id)
-          : row;
-      };
       const merged = [
-        ...sessions.filter(
-          (session) =>
-            !!session &&
-            typeof session === "object" &&
-            !Array.isArray(session) &&
-            !("id" in session && aliases.has(String(session.id))),
-        ),
-        ...this.#withWorktrees(records),
-      ].map(continuation);
+        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
+        ...(records.length ? await owner.annotateCatalogWorktrees(records) : records),
+      ].map((row) => {
+        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
+        if (row.agent === "deepseek-harness")
+          return projectDshCatalogRow(this.#dshBridge, row.id, row);
+        return row.agent === "claude-code" ? project(row, row.id) : row;
+      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
       const organized = claude.projectLocalTitles(
         this.#sessionPins?.project(withRoles) ?? withRoles,

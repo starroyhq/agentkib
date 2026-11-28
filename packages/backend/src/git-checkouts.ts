@@ -276,16 +276,24 @@ export class CheckoutSnapshot {
   }
 
   /** The linked worktree a session ran in, or null for a main checkout or no repository. */
-  session(cwd: string | null | undefined, origin?: string | null): SessionWorktree | null {
+  session(
+    cwd: string | null | undefined,
+    origin?: string | null,
+    checkoutFacts?: Map<string, SessionWorktree | null>,
+  ): SessionWorktree | null {
     if (!cwd || !path.isAbsolute(cwd)) return null;
     const key = `${cwd}\0${origin ?? ""}`;
     if (this.#sessions.has(key)) return this.#sessions.get(key)!;
-    const value = this.#session(cwd, origin ?? null);
+    const value = this.#session(cwd, origin ?? null, checkoutFacts);
     this.#sessions.set(key, value);
     return value;
   }
 
-  #session(cwd: string, origin: string | null): SessionWorktree | null {
+  #session(
+    cwd: string,
+    origin: string | null,
+    checkoutFacts?: Map<string, SessionWorktree | null>,
+  ): SessionWorktree | null {
     const pattern = worktreePattern(cwd, this.codexHome);
     const unknown = (): SessionWorktree | null =>
       pattern
@@ -313,20 +321,24 @@ export class CheckoutSnapshot {
     const gone = this.#deleted(cwd, found, pattern, origin);
     if (gone !== undefined) return gone;
     if (found === null) return null;
+    if (checkoutFacts?.has(found)) return checkoutFacts.get(found)!;
     let checkout: Checkout | null;
     try {
       checkout = readCheckout(found);
     } catch {
       return pattern && pathIdentity(pattern.root) === pathIdentity(found) ? unknown() : null;
     }
-    if (!checkout?.linked) return null;
-    return {
-      repository_group_id: repositoryGroupId(checkout.commonDir),
-      name: worktreeName(found, this.codexHome),
-      path: found,
-      branch: readBranch(checkout.gitDir),
-      status: "present",
-    };
+    const facts: SessionWorktree | null = checkout?.linked
+      ? {
+          repository_group_id: repositoryGroupId(checkout.commonDir),
+          name: worktreeName(found, this.codexHome),
+          path: found,
+          branch: readBranch(checkout.gitDir),
+          status: "present",
+        }
+      : null;
+    checkoutFacts?.set(found, facts);
+    return facts;
   }
 
   /** A worktree whose folder is gone; the walk for `.git` then ends above its root. */
@@ -437,10 +449,13 @@ export interface CatalogCheckoutInput {
 
 export function readCatalogCheckoutFacts(input: CatalogCheckoutInput) {
   const snapshot = shared.snapshot(input.workspaces, input.codexHome);
+  // Many distinct session directories share a checkout. Walking to each root still
+  // gives nested repositories and deleted worktrees precedence over the cached facts.
+  const checkoutFacts = new Map<string, SessionWorktree | null>();
   return {
     workspaces: new Map(input.workspaces.map(({ id }) => [id, snapshot.workspace(id)])),
     sessions: input.directories.map((directory) =>
-      snapshot.session(directory?.cwd, directory?.git_origin_url),
+      snapshot.session(directory?.cwd, directory?.git_origin_url, checkoutFacts),
     ),
   };
 }

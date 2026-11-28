@@ -706,6 +706,36 @@ export class WebReadRequests {
     return this.#runOperation(() => this.#request(value));
   }
 
+  async annotateCatalogWorktrees<T extends object>(rows: readonly T[]): Promise<T[]> {
+    const generation = this.indexGeneration();
+    const enabled = indexEnabled(this.dataDir);
+    const registrations = catalogWorkspaceRegistrations(this.store);
+    const facts = await this.#catalogCheckoutFacts(registrations, rows);
+    this.#assertCatalogCurrent(generation, enabled, registrations);
+    return rows.map((row, index) => {
+      const worktree = facts.sessions[index];
+      return worktree ? { ...row, worktree } : row;
+    });
+  }
+
+  #catalogCheckoutFacts(registrations: readonly CheckoutWorkspace[], rows: readonly unknown[]) {
+    return this.readCatalogCheckouts({
+      workspaces: registrations,
+      directories: catalogCheckoutDirectories(this.store, rows),
+      codexHome: checkoutCodexHome(this.environment),
+    });
+  }
+
+  #assertCatalogCurrent(generation: bigint, enabled: boolean, registrations: CheckoutWorkspace[]) {
+    this.#assertOpen();
+    if (
+      this.indexGeneration() !== generation ||
+      indexEnabled(this.dataDir) !== enabled ||
+      !sameCatalogWorkspaceRegistrations(registrations, catalogWorkspaceRegistrations(this.store))
+    )
+      throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+  }
+
   indexedCodexHistoryVersion(sessionId: string): Promise<string | null> {
     return this.#codex.indexedCodexHistoryVersion(sessionId);
   }
@@ -857,25 +887,13 @@ export class WebReadRequests {
         taskSummarySourceCoverage.sources,
         registered,
       );
-      const externalTurns = await this.#codex.externalTurnsBySession(
-        managed,
-        aliasesByOwner,
-        enabled,
-      );
       if (this.indexGeneration() !== generation || indexEnabled(this.dataDir) !== enabled)
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
-      const checkouts = await this.readCatalogCheckouts({
-        workspaces: registrations,
-        directories: catalogCheckoutDirectories(this.store, sessions),
-        codexHome: checkoutCodexHome(this.environment),
-      });
-      this.#assertOpen();
-      if (
-        this.indexGeneration() !== generation ||
-        indexEnabled(this.dataDir) !== enabled ||
-        !sameCatalogWorkspaceRegistrations(registrations, catalogWorkspaceRegistrations(this.store))
-      )
-        throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      const [externalTurns, checkouts] = await Promise.all([
+        this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled),
+        this.#catalogCheckoutFacts(registrations, sessions),
+      ]);
+      this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
       const paths = new Map(registrations.map(({ id, path }) => [id, path]));
       if (workspaces.some(({ id, path }) => registered.has(id) && paths.get(id) !== path))

@@ -826,7 +826,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
                 items: {
                   $ref: "#/$defs/SessionControlRecovery",
                 },
-                description: "Ordered recovery choices. The first entry is the primary outcome.",
+                description:
+                  "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled.",
               },
               detail: {
                 type: "string",
@@ -8252,7 +8253,7 @@ export type SessionControlAvailability =
   | {
       state: "disabled";
       reason: SessionControlReason;
-      /** Ordered recovery choices. The first entry is the primary outcome. */
+      /** Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled. */
       recoveries: Array<SessionControlRecovery>;
       /** Specific reason reported by the authority that declined the operation, such as a Project Agent role refusal. */
       detail?: string;

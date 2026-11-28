@@ -521,19 +521,11 @@ function recoveryFor(
   allowed: (control: SessionControl) => boolean,
 ): SessionControlRecovery | undefined {
   const hints = facts.recovery;
-  const reconciliation = facts.reconciliation;
-  if (blocker.reason === "reconciling") return automatic("reconcile-ready");
-  if (reconciliationBlockers.has(blocker.reason)) {
-    if (reconciliation?.phase === "reconciling") return automatic("reconcile-ready");
-    if (reconciliation?.phase === "reconcile-failed") {
-      if (reconciliation.reason === "state-unknown") {
-        if (allowed("reconcile")) return action("reconcile");
-        if (blocker.reason === "state-unknown") return action("retry");
-      }
-      if (allowed("endProcess")) return action("end-process");
-      if (allowed("fork")) return action("fork");
-    }
-  }
+  if (
+    blocker.reason === "reconciling" ||
+    (facts.reconciliation?.phase === "reconciling" && reconciliationBlockers.has(blocker.reason))
+  )
+    return automatic("reconcile-ready");
   const continueInAgentKib = () => {
     if (!facts.supported.has("takeover") || !facts.permitted.has("takeover")) return;
     if (allowed("takeover")) return action("takeover");
@@ -673,19 +665,29 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       if (!blocker) return [key, { state: "enabled" }];
       const { reason, detail } = blocker;
       const recovery = recoveryFor(key, blocker, facts, ctx, allowed);
-      if (!recovery) missingRecovery.push({ control: key, reason });
-      const recoveries = [recovery ?? action("retry")];
+      const firstAction = recovery?.kind === "action" ? recovery.action : null;
+      const recoveries = recovery ? [recovery] : [];
+      const afterFailure =
+        facts.reconciliation?.phase === "reconcile-failed" && reconciliationBlockers.has(reason);
+      // Preserve the established primary recovery for readers that use only the first entry.
+      if (afterFailure && allowed("endProcess") && firstAction !== "end-process")
+        recoveries.push(action("end-process"));
       if (
         allowed("fork") &&
-        (reason === "handover-workspace-mismatch" ||
-          (recovery?.kind === "action" && recovery.action === "end-process"))
+        firstAction !== "fork" &&
+        (afterFailure || reason === "handover-workspace-mismatch" || firstAction === "end-process")
       )
         recoveries.push(action("fork"));
+      const hasRecovery = recoveries.length > 0;
+      if (!hasRecovery) {
+        missingRecovery.push({ control: key, reason });
+        recoveries.push(action("retry"));
+      }
       return [
         key,
         {
           state: "disabled",
-          reason: recovery ? reason : "state-unknown",
+          reason: hasRecovery ? reason : "state-unknown",
           ...(detail === undefined ? {} : { detail }),
           recoveries,
         },

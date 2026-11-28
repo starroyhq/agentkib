@@ -689,7 +689,7 @@
                   "items": {
                     "$ref": "#/$defs/SessionControlRecovery"
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome."
+                  "description": "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled."
                 },
                 "detail": {
                   "type": "string",

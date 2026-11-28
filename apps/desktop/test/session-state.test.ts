@@ -335,6 +335,56 @@ describe("session state v1", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps the original primary recovery on failure (automatic=%s)",
+    (automaticReconcile) => {
+      const base = facts({
+        managedWriter: "absent",
+        turn: rawTurn("outcome-unknown"),
+        recovery: hints({ automaticReconcile, canFork: true }),
+      });
+      const primary = automaticReconcile
+        ? { kind: "automatic", signal: "receipt-reconciled" }
+        : { kind: "action", action: "reconcile" };
+      expect(deriveSessionState(base).controls.send).toMatchObject({ recoveries: [primary] });
+      const { state, missingRecovery } = deriveSessionStateWithDiagnostics({
+        ...base,
+        reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
+      });
+      expect(missingRecovery).toEqual([]);
+      expect(state.controls.send).toMatchObject({
+        reason: "outcome-unknown",
+        recoveries: [primary, { kind: "action", action: "fork" }],
+      });
+      expect(state.controls.endProcess).toMatchObject({ state: "disabled" });
+      expect(state.controls.fork).toEqual({ state: "enabled" });
+      expect(parseSessionState(state)).toEqual(state);
+    },
+  );
+
+  it("keeps the primary read retry when the session facts are still unknown", () => {
+    const base = facts({
+      execution: { owner: "unknown", evidence: "unknown" },
+      reachability: "unknown",
+      recovery: hints({ canFork: true }),
+    });
+    const primary = { kind: "action", action: "retry" };
+    expect(deriveSessionState(base).controls.send).toMatchObject({
+      reason: "state-unknown",
+      recoveries: [primary],
+    });
+    const { state, missingRecovery } = deriveSessionStateWithDiagnostics({
+      ...base,
+      reconciliation: { phase: "reconcile-failed", reason: "state-unknown" },
+    });
+    expect(missingRecovery).toEqual([]);
+    expect(state.controls.send).toMatchObject({
+      reason: "state-unknown",
+      recoveries: [primary, { kind: "action", action: "fork" }],
+    });
+    expect(parseSessionState(state)).toEqual(state);
+  });
+
   it("requires verified writer absence to allow reconciliation and returns the correct recovery", () => {
     const base = facts({ turn: rawTurn("outcome-unknown"), unknownCommands: commands(["steer"]) });
     const absent = deriveSessionState({ ...base, managedWriter: "absent" });

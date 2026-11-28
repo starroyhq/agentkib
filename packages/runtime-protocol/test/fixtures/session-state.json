@@ -361,11 +361,9 @@
     "live": {
       "status": "outcome-unknown",
       "sendEnabled": false,
-      "reconciliation": { "phase": "reconcile-failed", "reason": "writer-unconfirmed" },
       "state": {
         "version": 1,
         "revision": 46,
-        "reconciliation": { "phase": "reconcile-failed", "reason": "writer-unconfirmed" },
         "execution": { "owner": "agentkib", "evidence": "live" },
         "turn": {
           "phase": "outcome-unknown",
@@ -381,8 +379,8 @@
             "state": "disabled",
             "reason": "writer-unconfirmed",
             "recoveries": [
-              { "kind": "action", "action": "end-process" },
-              { "kind": "action", "action": "fork" }
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
             ]
           },
           "stop": {
@@ -394,16 +392,16 @@
             "state": "disabled",
             "reason": "writer-unconfirmed",
             "recoveries": [
-              { "kind": "action", "action": "end-process" },
-              { "kind": "action", "action": "fork" }
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
             ]
           },
           "assign": {
             "state": "disabled",
             "reason": "writer-unconfirmed",
             "recoveries": [
-              { "kind": "action", "action": "end-process" },
-              { "kind": "action", "action": "fork" }
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
             ]
           },
           "takeover": {
@@ -417,16 +415,16 @@
             "state": "disabled",
             "reason": "writer-unconfirmed",
             "recoveries": [
-              { "kind": "action", "action": "end-process" },
-              { "kind": "action", "action": "fork" }
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
             ]
           },
           "reconcile": {
             "state": "disabled",
             "reason": "writer-unconfirmed",
             "recoveries": [
-              { "kind": "action", "action": "end-process" },
-              { "kind": "action", "action": "fork" }
+              { "kind": "action", "action": "fork" },
+              { "kind": "action", "action": "end-process" }
             ]
           },
           "resumeQueue": { "state": "hidden" },
@@ -445,7 +443,7 @@
       }
     }
   },
-  "reconcilingSettings": {
+  "reconcileFailedWithFork": {
     "access": {
       "status": "approved",
       "sessionStateVersion": 1,
@@ -454,6 +452,64 @@
     "live": {
       "status": "outcome-unknown",
       "sendEnabled": false,
+      "reconciliation": { "phase": "reconcile-failed", "reason": "outcome-unknown" },
+      "state": {
+        "version": 1,
+        "revision": 48,
+        "reconciliation": { "phase": "reconcile-failed", "reason": "outcome-unknown" },
+        "execution": { "owner": "agentkib", "evidence": "live" },
+        "turn": {
+          "phase": "outcome-unknown",
+          "turnId": "opaque-turn-id",
+          "cause": "input-unconfirmed"
+        },
+        "unknownCommands": { "knowledge": "known", "kinds": [] },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "outcome-unknown",
+            "recoveries": [
+              { "kind": "action", "action": "reconcile" },
+              { "kind": "action", "action": "fork" }
+            ]
+          },
+          "stop": { "state": "hidden" },
+          "settings": { "state": "hidden" },
+          "assign": { "state": "hidden" },
+          "takeover": { "state": "hidden" },
+          "steer": { "state": "hidden" },
+          "queue": { "state": "hidden" },
+          "handback": { "state": "hidden" },
+          "reconcile": { "state": "enabled" },
+          "resumeQueue": { "state": "hidden" },
+          "report": { "state": "hidden" },
+          "approve": { "state": "hidden" },
+          "answer": { "state": "hidden" },
+          "endProcess": {
+            "state": "disabled",
+            "reason": "not-applicable",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "fork": { "state": "enabled" }
+        },
+        "role": { "kind": "none" },
+        "read": { "status": "unknown", "canAcknowledge": false },
+        "lease": { "state": "held", "reason": null },
+        "queue": { "state": "running", "reason": null },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "reconcilingSettings": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "idle",
+      "sendEnabled": true,
       "reconciliation": { "phase": "reconciling" },
       "state": {
         "version": 1,
@@ -467,7 +523,7 @@
           "stop": { "state": "hidden" },
           "settings": {
             "state": "disabled",
-            "reason": "reconciling",
+            "reason": "command-outcome-unknown",
             "recoveries": [{ "kind": "automatic", "signal": "reconcile-ready" }]
           },
           "assign": { "state": "enabled" },

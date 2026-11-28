@@ -67,6 +67,7 @@ const sessionStateSamples = JSON.parse(
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
   | "writerCleanupUnconfirmed"
+  | "reconcileFailedWithFork"
   | "reconcilingSettings",
   SessionStateSample
 >;
@@ -124,21 +125,32 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.equal(mismatch.controls.fork.state, "enabled");
 
   const cleanup = parseSessionState(samples.writerCleanupUnconfirmed.live.state)!;
-  assert.deepEqual(cleanup.reconciliation, {
-    phase: "reconcile-failed",
-    reason: "writer-unconfirmed",
-  });
-  assert.deepEqual(cleanup.reconciliation, samples.writerCleanupUnconfirmed.live.reconciliation);
+  assert.equal(cleanup.reconciliation, undefined);
   assert.deepEqual(cleanup.controls.reconcile, {
     state: "disabled",
     reason: "writer-unconfirmed",
     recoveries: [
-      { kind: "action", action: "end-process" },
       { kind: "action", action: "fork" },
+      { kind: "action", action: "end-process" },
     ],
   });
   assert.equal(cleanup.controls.endProcess.state, "enabled");
   assert.equal(cleanup.controls.fork.state, "enabled");
+
+  const failed = parseSessionState(samples.reconcileFailedWithFork.live.state)!;
+  assert.deepEqual(failed.reconciliation, { phase: "reconcile-failed", reason: "outcome-unknown" });
+  assert.deepEqual(failed.reconciliation, samples.reconcileFailedWithFork.live.reconciliation);
+  assert.deepEqual(failed.controls.send, {
+    state: "disabled",
+    reason: "outcome-unknown",
+    recoveries: [
+      { kind: "action", action: "reconcile" },
+      { kind: "action", action: "fork" },
+    ],
+  });
+  assert.equal(failed.controls.reconcile.state, "enabled");
+  assert.equal(failed.controls.endProcess.state, "disabled");
+  assert.equal(failed.controls.fork.state, "enabled");
 
   const reconciling = parseSessionState(samples.reconcilingSettings.live.state)!;
   assert.deepEqual(reconciling.reconciliation, { phase: "reconciling" });
@@ -148,6 +160,12 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
     reason: "reconciling",
     recoveries: [{ kind: "automatic", signal: "reconcile-ready" }],
   });
+  assert.deepEqual(reconciling.controls.settings, {
+    state: "disabled",
+    reason: "command-outcome-unknown",
+    recoveries: [{ kind: "automatic", signal: "reconcile-ready" }],
+  });
+  assert.equal(samples.reconcilingSettings.live.sendEnabled, true);
   assert.equal(reconciling.controls.send.state, "enabled");
   assert.equal(reconciling.controls.assign.state, "enabled");
 });

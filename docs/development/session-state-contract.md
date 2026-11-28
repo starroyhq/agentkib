@@ -38,7 +38,9 @@
 
 `reconciliation` 是宿主为当前会话提供的可重读结论。开始核对后是 `{ phase: "reconciling" }`，重复核对停用并等待 `reconcile-ready`。无法确认时是 `{ phase: "reconcile-failed", reason }`，原因限于 `writer-unconfirmed`、`outcome-unknown` 和 `state-unknown`。宿主保存失败结论，绑定到被核对的会话版本和轮次。核对完成或状态更新后，宿主发送 `null` 清除之前的观察。字段可省略，旧宿主仍使用既有实时状态和能力字段。Claude 完成整条 v1 接线之前，在既有 `live` 视图通过可选的 `reconciliation` 回传同一结构。
 
-需要展示两条恢复动作时，先放「结束进程」，再放「另开分叉继续」，分别使用 `controls.endProcess` 和 `controls.fork` 的独立可用性。受限的旧投影使用 `features["end-process"]` 和 `features["recovery-fork"]`。结束进程要求当前设备有管理权限、版本仍匹配且宿主能核实自有的 CLI 进程身份。分叉还要求整理会话权限、支持该操作的传输以及核实过的原生历史截点，原会话和原回执仍保留。当前不可用的动作按各自结论置灰，另一条可用时仍能执行。
+`recoveries` 的首项沿用当前原因对应的主恢复路径。核对失败时，在首项之后依序追加可用的 `end-process`、`fork`，已有的动作只出现一次。动作是否可执行，由其对应的 `controls.endProcess` 和 `controls.fork` 各自决定。展示这两条动作时按「结束进程」「另开分叉继续」排序，当前不可用的动作按各自结论置灰。旧实时状态配合 `features["end-process"]` 和 `features["recovery-fork"]` 使用。
+
+结束进程要求当前设备有管理权限、版本仍匹配且宿主能核实自有的 CLI 进程身份。分叉还要求整理会话权限、支持该操作的传输以及核实过的原生历史截点，原会话和原回执仍保留。
 
 ## 终端恢复与接管限制
 

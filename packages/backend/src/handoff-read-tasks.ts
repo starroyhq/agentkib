@@ -27,6 +27,7 @@ import { DevinSessions } from "./agents/devin/devin-sessions";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
 import { readCatalogCheckoutFacts } from "./git-checkouts";
+import { executeMcpCatalogRead } from "./mcp-read-worker-task";
 
 type Profile = CursorBridgeContext["profile"];
 type Source = {
@@ -64,6 +65,10 @@ type DevinTasks = {
   ];
 };
 type Tasks = DevinTasks & {
+  "mcp-catalog-read": [
+    Parameters<typeof executeMcpCatalogRead>[0],
+    ReturnType<typeof executeMcpCatalogRead>,
+  ];
   "catalog-checkouts": [
     Parameters<typeof readCatalogCheckoutFacts>[0],
     ReturnType<typeof readCatalogCheckoutFacts>,
@@ -183,6 +188,9 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
 ): Promise<HandoffReadOutput<K>> {
   let value: unknown;
   switch (kind) {
+    case "mcp-catalog-read":
+      value = executeMcpCatalogRead(input as Tasks["mcp-catalog-read"][0], commands);
+      break;
     case "catalog-checkouts":
       value = readCatalogCheckoutFacts(input as Tasks["catalog-checkouts"][0]);
       break;

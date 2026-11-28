@@ -553,8 +553,8 @@ export class TypeScriptBackend {
           manager: () => this.#mcp!,
           management: () => this.#mcpManagement!,
           connections: () => this.#mcpConnections!,
-          store: () => this.#store!,
-          dataDir: () => this.#dataDir!,
+          worker: () => this.#nativeHistory?.mcpReads,
+          hub: () => this.#mcpHub!.connectionStatus(),
           environment: () => this.environment,
         }),
         [rpc.listActivity]: readMethod(({ limit = 200 }) => {

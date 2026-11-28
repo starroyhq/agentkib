@@ -1,4 +1,4 @@
-import { claudeModelDisplayName, type Live } from "@agentkib/web-client";
+import { claudeModelDisplayName, type Live, type SessionSettings } from "@agentkib/web-client";
 
 type ModelExecution = {
   execution?: Live["execution"];
@@ -13,6 +13,9 @@ export function hasManagedPreparedSettings(state?: ModelExecution | null) {
 
 export const terminalModelSettings = {
   displayName: claudeModelDisplayName,
+  unobserved(settings?: SessionSettings) {
+    return settings?.available === false && settings.applicationStatus === "unknown";
+  },
   inTerminal(state?: ModelExecution | null) {
     return state?.execution
       ? state.execution.owner === "terminal"

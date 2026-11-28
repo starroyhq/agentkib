@@ -245,7 +245,14 @@ function createHost({
     if (path === "events") return Response.json({ events, warnings: [] });
     if (path === "live") return Response.json(state.live);
     if (path === "managed/capabilities")
-      return Response.json({ sessionId: "session", features: state.features });
+      return Response.json({
+        sessionId: "session",
+        ...(state.live.execution && {
+          execution: state.live.execution,
+          executionMode: state.live.executionMode,
+        }),
+        features: state.features,
+      });
     if (path === "managed/settings") return Response.json(state.settings);
     if (path === "managed/inspect")
       return Response.json({ sessionId: "session", handoffFingerprint: "verified-history" });
@@ -360,6 +367,91 @@ describe("idle Claude settings and retirement", () => {
     expect(observed).toBeDisabled();
     fireEvent.click(observed);
     expect(screen.queryByRole("menu", { name: "工具权限" })).not.toBeInTheDocument();
+    expect(state.mutations).toHaveLength(0);
+  });
+
+  it("clears managed settings during handback and displays only the new terminal settings", async () => {
+    const { state, fetcher } = createHost();
+    state.settings.executionMode = "claude-managed";
+    state.live.execution = { owner: "agentkib", observed: true, confidence: "live" };
+    await openSession();
+    expect(
+      await screen.findByRole("button", { name: "选择推理强度: Host Claude · 中" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "工具权限: 手动审批" })).toBeVisible();
+
+    let signalRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => (signalRead = resolve));
+    let finishRead!: (response: Response) => void;
+    const heldRead = new Promise<Response>((resolve) => (finishRead = resolve));
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((...args) => {
+      if (
+        state.live.execution?.owner === "external" &&
+        new URL(String(args[0]), "http://localhost").pathname.endsWith("/managed/settings")
+      ) {
+        signalRead();
+        return heldRead;
+      }
+      return respond(...args);
+    });
+    state.settings = {
+      ...state.settings,
+      revision: 2,
+      available: false,
+      applicationStatus: "unknown",
+      current: {},
+      defaults: {},
+      options: { models: [], permissionModes: [], policies: [], serviceTiers: [] },
+    };
+    state.live = {
+      ...state.live,
+      revision: 2,
+      executionLocation: "external",
+      execution: { owner: "external", observed: false, confidence: "inferred" },
+      permission: { mode: null },
+      sendEnabled: false,
+      reason: "claude-owner-busy",
+    };
+    await reportNativeSettings(state);
+    await readStarted;
+    expect(screen.queryByRole("button", { name: /Host Claude|推理强度:.*· 中/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "工具权限: 手动审批" })).toBeNull();
+    await act(async () => finishRead(Response.json(state.settings)));
+
+    state.settings = {
+      ...state.settings,
+      revision: 3,
+      available: true,
+      executionMode: "claude-follower",
+      applicationStatus: "confirmed",
+      current: { modelId: "claude-fable-5-2", permissionMode: "acceptEdits" },
+      writable: {
+        model: unavailable,
+        effort: unavailable,
+        permissionMode: unavailable,
+        restoreDefaults: unavailable,
+        mode: unavailable,
+        policy: unavailable,
+        serviceTier: unavailable,
+      },
+    };
+    state.live = {
+      ...state.live,
+      revision: 3,
+      executionMode: "claude-follower",
+      executionLocation: "terminal",
+      execution: { owner: "terminal", observed: true, confidence: "live" },
+      connectionGeneration: "terminal-lease",
+      permission: { mode: "acceptEdits" },
+      reason: undefined,
+      terminalSend: true,
+      sendEnabled: true,
+    };
+    state.features.settings = unavailable;
+    await reportNativeSettings(state);
+    expect(screen.getByRole("button", { name: "模型: Fable 5.2" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "工具权限: 自动接受编辑" })).toBeVisible();
     expect(state.mutations).toHaveLength(0);
   });
 

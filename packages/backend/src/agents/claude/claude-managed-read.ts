@@ -5114,6 +5114,19 @@ export class ClaudeManagedReadOwner {
     live.goal = host.goal;
     live.schedule = claudeScheduleView(host);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
+    if (record.released) this.#lastPermission.delete(id);
+    if (
+      record.terminalHandover &&
+      (record.released ||
+        ownershipReason ||
+        (!runner?.hasWorker && (live.status === "outcome-unknown" || fenced("settings"))))
+    ) {
+      // The saved managed choices do not describe the current native writer.
+      live.settings = { available: false, current: {}, applicationStatus: "unknown" };
+      live.permission = { mode: null };
+      live.execution = projectSessionExecution(live, !record.released);
+      return live;
+    }
     const options = runner?.optionsSnapshot.settingsAcknowledged
       ? runner.optionsSnapshot
       : host.lastConfirmedOptions?.options;
@@ -5127,7 +5140,6 @@ export class ClaudeManagedReadOwner {
       selected: host.settings,
       applicationStatus: confirmed ? "confirmed" : "pending",
     };
-    if (record.released) this.#lastPermission.delete(id);
     const permission = record.released
       ? { mode: null }
       : this.#permissionView(id, version, () => host.settings.permissionMode);
@@ -6888,8 +6900,10 @@ export class ClaudeManagedReadOwner {
     id: string,
     prepared?: ClaudeRunnerOptionsSnapshot,
   ): Promise<Record<string, unknown>> {
-    const record = this.#load(id);
     const live = await this.#live(id, true);
+    if (isObject(live.settings) && live.settings.applicationStatus === "unknown")
+      return { ...live.settings, revision: live.revision, executionMode: "claude-managed" };
+    const record = this.#load(id);
     const cliVersion = await this.#installationVersion();
     if (!cliVersion || !supportsClaudeVersion(cliVersion, "2.1.286"))
       return { available: false, reason: "unsupported-Claude-version", revision: live.revision };

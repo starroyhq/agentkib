@@ -518,6 +518,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("withholds managed settings while a resumed terminal has not rejoined the bridge", async () => {
+      const f = handoverFixture();
+      await expect(
+        f.owner.autoAdoptTerminalLead(
+          f.id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        ),
+      ).resolves.toBe(true);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const previous = {
+        model: "claude-haiku-5-5",
+        effort: "high",
+        permissionMode: "plan",
+      } as const;
+      host.update(f.id, (state) => {
+        state.settings = previous;
+        state.lastConfirmedOptions = {
+          options: { models: [], commands: [], settings: previous },
+          selection: previous,
+          permissionMode: "plan",
+        };
+      });
+      expect(await f.owner.settingsState(f.id)).toMatchObject({ current: previous });
+
+      f.setExternalOwner(f.id);
+      const observed = f.makeOwner();
+      const unknown = { current: {}, applicationStatus: "unknown" };
+      const live = await observed.live(f.id, true);
+      expect(live).toMatchObject({
+        execution: { owner: "external" },
+        settings: unknown,
+        permission: { mode: null },
+      });
+      expect(live.settings).toEqual({ available: false, ...unknown });
+      const settings = await observed.settingsState(f.id);
+      expect(settings).toMatchObject({ available: false, ...unknown });
+      expect(settings.current).toEqual({});
+      expect(settings).not.toHaveProperty("selected");
+      expect(host.read(f.id).settings).toEqual(previous);
+    });
+
     it("keeps a manual release until a new terminal lease has come and gone", async () => {
       const f = handoverFixture();
       f.source.lastLeaseId = randomUUID();

@@ -158,6 +158,7 @@ export async function serveLocalRuntime(
   environment: NodeJS.ProcessEnv,
   idleTimeoutMs = IDLE_TIMEOUT_MS,
   createNativeHistory?: () => import("./native-history-work").NativeHistoryWork,
+  catalogCheckoutWorkerFilename?: string,
 ) {
   if (!path.isAbsolute(dataDir)) throw new Error("Local runtime data directory must be absolute");
   const paths = localRuntimePaths(root);
@@ -197,6 +198,7 @@ export async function serveLocalRuntime(
       for (const client of compatibleClients) writeFrame(client, frame);
     },
     createNativeHistory,
+    catalogCheckoutWorkerFilename,
   );
   const diagnostics = startLocalRuntimeDiagnostics(dataDir, (method) =>
     backend.runtimeMethodPolicy(method),

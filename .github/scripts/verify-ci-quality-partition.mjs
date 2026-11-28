@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readCoveragePolicy } from "./test-platform-coverage.mjs";
 
 const desktopRoot = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
 const require = createRequire(new URL("../../apps/desktop/package.json", import.meta.url));
@@ -46,6 +48,18 @@ try {
   );
   assert.equal(files(all).size, all.length, "A test file must belong to exactly one project");
   assertHistorySourceIsolation(ctx, all);
+
+  const projectByFile = new Map(
+    all.map((specification) => [
+      "apps/desktop/" + relative(desktopRoot, specification.moduleId).split(sep).join("/"),
+      specification.project.name === "desktop" ? "desktop" : "safety",
+    ]),
+  );
+  for (const [file, record] of Object.entries(readCoveragePolicy())) {
+    for (const job of record.jobs.filter((job) => ["desktop", "safety"].includes(job))) {
+      assert.equal(projectByFile.get(file), job, file + " must execute in the declared CI project");
+    }
+  }
 
   const ordinary = all.filter((specification) => specification.project.name === "desktop");
   const safety = all.filter((specification) => specification.project.name !== "desktop");

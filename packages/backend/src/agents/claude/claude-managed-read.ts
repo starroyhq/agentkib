@@ -47,7 +47,11 @@ import {
   recoverStoredSteeringReceipt,
 } from "./claude-steering-receipts";
 import { projectClaudeSteeringRecovery } from "./claude-steering";
-import { ClaudeTranscriptProofs, sameClaudeTranscript } from "./claude-transcript-proof";
+import {
+  ClaudeTranscriptProofs,
+  CONTROL_TRANSCRIPT_LIMIT,
+  sameClaudeTranscript,
+} from "./claude-transcript-proof";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { ReadStateTarget } from "../../conversation-read-state";
 import { ClaudeSessionOwnerProbe, type ClaudeOwnerObservationShare } from "./claude-session-owner";
@@ -2223,38 +2227,28 @@ export class ClaudeManagedReadOwner {
       if (record.fresh) throw new Error("fork-history-unavailable");
       // A fork only reads its source. External ownership forbids resuming the source,
       // but not continuing a verified completed turn under a new native session ID.
-      const owner = await this.#ownership.check(
-        record.nativeId,
-        this.#runners.get(record.id)?.processId ?? null,
-        this.#freshObservation(),
-      );
+      const idle =
+        !recoveryFork &&
+        (
+          await this.#ownership.check(
+            record.nativeId,
+            this.#runners.get(record.id)?.processId ?? null,
+            this.#freshObservation(),
+          )
+        ).kind === "idle";
       const target = this.#resolveNative(id);
       if (target.nativeId !== record.nativeId || target.workspace !== record.workspace)
         throw new Error("unverified-session-identity");
       const fingerprint = this.#targetFingerprint(record.nativeId, record.workspace);
       if (target.fingerprint !== fingerprint) throw new Error("claude-session-fingerprint-changed");
-      const transcript = this.sessions.verifiedClaudeControlTarget(
-        record.nativeId,
-        record.workspace,
-      );
-      const { anchor: last, userUuid } = await readClaudeForkHistory(
-        transcript,
-        record.nativeId,
-        uuidPattern,
-        owner.kind === "idle",
-      );
-      if (
-        !last ||
-        !(await confirmedClaudeForkCutoff(this.dataDir, record, transcript, last, userUuid))
-      )
-        throw new Error("fork-cutoff-unavailable");
+      const forkCutoff = await this.#verifiedForkCutoff(record, idle);
       if (this.#targetFingerprint(record.nativeId, record.workspace) !== fingerprint)
         throw new Error("claude-session-fingerprint-changed");
       const existingFork = this.#load(value.requestId);
       if (
         existingFork &&
         (existingFork.forkSourceNativeId !== record.nativeId ||
-          existingFork.forkCutoff !== last.uuid)
+          existingFork.forkCutoff !== forkCutoff)
       )
         throw new Error("fork-request-conflict");
       claimExternalEffect();
@@ -2274,7 +2268,7 @@ export class ClaudeManagedReadOwner {
         fresh: true,
         fingerprint: null,
         forkSourceNativeId: record.nativeId,
-        forkCutoff: last.uuid,
+        forkCutoff,
         snapshot: {
           status: "idle",
           revision: 0,
@@ -6071,7 +6065,12 @@ export class ClaudeManagedReadOwner {
     const idle = idleTurn && !live.ownershipReason;
     const unconfirmed = fenced("send");
     const recoveryFork =
-      record !== null && live.status === "outcome-unknown" && this.#canForkRecovery(record);
+      version &&
+      controls &&
+      record !== null &&
+      live.status === "outcome-unknown" &&
+      live.activity !== "compacting" &&
+      (await this.#canForkRecovery(record));
     const inactiveDraft =
       version && controls && this.#inactiveDraftAvailable(id, live) && !unconfirmed;
     const readableResources =
@@ -6264,14 +6263,25 @@ export class ClaudeManagedReadOwner {
     };
   }
 
-  #canForkRecovery(record: ClaudeRecord): boolean {
-    if (this.#starting.has(record.id)) return false;
+  async #canForkRecovery(record: ClaudeRecord): Promise<boolean> {
+    if (record.fresh || this.#starting.has(record.id)) return false;
     try {
-      this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-      return true;
+      await this.#verifiedForkCutoff(record, false);
+      return !this.#starting.has(record.id);
     } catch {
       return false;
     }
+  }
+
+  async #verifiedForkCutoff(record: ClaudeRecord, idle: boolean): Promise<string> {
+    const { nativeId, workspace } = record;
+    const file = this.sessions.verifiedClaudeControlTarget(nativeId, workspace);
+    if (lstatSync(file, { bigint: true }).size > CONTROL_TRANSCRIPT_LIMIT)
+      throw new Error("invalid-Claude-transcript");
+    const { anchor, userUuid } = await readClaudeForkHistory(file, nativeId, uuidPattern, idle);
+    if (!anchor || !(await confirmedClaudeForkCutoff(this.dataDir, record, file, anchor, userUuid)))
+      throw new Error("fork-cutoff-unavailable");
+    return anchor.uuid;
   }
 
   /** Whether a Claude Desktop record names this session; null when its records cannot be read. */

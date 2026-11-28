@@ -2694,6 +2694,77 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.each([false, true])(
+      "checks recovery fork availability against a completed assistant cutoff (prior result=%s)",
+      async (priorResult) => {
+        const f = handoverFixture();
+        const { id } = f;
+        const beforeHandover = await f.owner.live(id, true);
+        await expect(
+          f.take({
+            operation: "adopt-terminal",
+            deviceId: "desktop-local",
+            requestId: randomUUID(),
+            expectedRevision: beforeHandover.revision,
+          }),
+        ).resolves.toMatchObject({ accepted: true });
+        await f.owner.shutdown();
+
+        const file = f.transcript(id);
+        const [inputRow, assistantRow] = readFileSync(file, "utf8").trim().split("\n");
+        const input = JSON.parse(inputRow!);
+        const cutoff = JSON.parse(assistantRow!).uuid;
+        const turnId = randomUUID();
+        const unfinished = JSON.stringify({
+          ...input,
+          uuid: turnId,
+          parentUuid: priorResult ? cutoff : null,
+          message: { role: "user", content: "Interrupted input" },
+        });
+        const history = [...(priorResult ? [inputRow, assistantRow] : []), unfinished].join("\n");
+        writeFileSync(file, history + "\n");
+        const recordFile = path.join(f.root, "claude-managed", id + ".json");
+        const record = JSON.parse(readFileSync(recordFile, "utf8"));
+        record.snapshot = {
+          ...record.snapshot,
+          status: "outcome-unknown",
+          reason: "Claude process cleanup unconfirmed: fixture",
+          turnId,
+          sendEnabled: false,
+        };
+        writeFileSync(recordFile, JSON.stringify(record));
+
+        const restarted = f.makeOwner();
+        const before = f.frames();
+        const features = (await restarted.capabilities(id, true)).features;
+        expect(features).toMatchObject({ fork: { available: priorResult } });
+        const requestId = randomUUID();
+        const forkFile = path.join(f.root, "claude-managed", requestId + ".json");
+        if (priorResult) {
+          expect(features).toMatchObject({ "recovery-fork": { available: true } });
+          expect(await control(restarted, id, "fork", { requestId })).toMatchObject({
+            accepted: true,
+            sessionId: requestId,
+            forkSourceSessionId: id,
+          });
+          expect(JSON.parse(readFileSync(forkFile, "utf8"))).toMatchObject({
+            nativeId: requestId,
+            forkSourceNativeId: id,
+            forkCutoff: cutoff,
+          });
+        } else {
+          expect(features).not.toHaveProperty("recovery-fork");
+          await expect(control(restarted, id, "fork", { requestId })).rejects.toThrow(
+            "fork-cutoff-unavailable",
+          );
+          expect(existsSync(forkFile)).toBe(false);
+        }
+        expect(readFileSync(file, "utf8")).toBe(history + "\n");
+        expect(await restarted.live(id, true)).toMatchObject({ status: "outcome-unknown" });
+        expect(f.frames()).toEqual(before);
+      },
+    );
+
+    it.each([false, true])(
       "preserves a lazy fork through release and the next send (restart=%s)",
       async (restart) => {
         const f = fixture();

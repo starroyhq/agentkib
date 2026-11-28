@@ -1,5 +1,6 @@
 import {
   parseRemoteErrorCode,
+  type DesktopNotificationSettingsPatch,
   type NativeMemoryQuery,
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
@@ -424,6 +425,15 @@ const desktopApi = Object.freeze({
       return result.status;
     },
   }),
+  notifications: Object.freeze({
+    status: () => ipcRenderer.invoke("agentkib:notifications:status"),
+    update: (patch: DesktopNotificationSettingsPatch) =>
+      ipcRenderer.invoke("agentkib:notifications:update", patch),
+    requestPermission: () => ipcRenderer.invoke("agentkib:notifications:request-permission"),
+    openSettings: () => ipcRenderer.invoke("agentkib:notifications:open-settings"),
+    observeSession: (sessionId: string | null) =>
+      ipcRenderer.invoke("agentkib:notifications:observe-session", sessionId),
+  }),
   settings: Object.freeze({
     setCloseBehavior: (value: unknown) =>
       ipcRenderer.invoke("agentkib:settings:set-close-behavior", value),
@@ -467,8 +477,8 @@ const desktopApi = Object.freeze({
     addScanRoot: (path: string, maxDepth: number) =>
       ipcRenderer.invoke("agentkib:home:add-scan-root", path, maxDepth),
     removeScanRoot: (id: string) => ipcRenderer.invoke("agentkib:home:remove-scan-root", id),
-    refreshDiscovery: (force?: boolean) =>
-      ipcRenderer.invoke("agentkib:home:refresh-discovery", force),
+    refreshDiscovery: (force?: boolean, waitForCurrent?: boolean) =>
+      ipcRenderer.invoke("agentkib:home:refresh-discovery", force, waitForCurrent),
     discoveryReport: () => ipcRenderer.invoke("agentkib:home:discovery-report"),
     excludedWorkspaces: () => ipcRenderer.invoke("agentkib:home:excluded-workspaces"),
     remoteGateways: () => ipcRenderer.invoke("agentkib:home:remote-gateways"),

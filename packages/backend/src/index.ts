@@ -69,6 +69,7 @@ import {
   restrictSessionCommands,
   type HostSessionRequest,
   type SessionMethod,
+  isScopedSessionRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
@@ -106,17 +107,22 @@ import {
 } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import {
+  assertAssignmentWorkspace,
   authorizedLeadWorkspaces,
-  localProjectSessionIds,
+  assignmentOptionsInput,
+  assignedWorkersInput,
+  scopedProjectAgentRequest,
+  type ProjectAgentRequestScope,
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
+import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
 import { readControlReceipt } from "./control-receipt";
 import { ConversationReadStates } from "./conversation-read-state";
 import { readStateRequest } from "./read-state-request";
-import { isSessionPinRow, SessionPins } from "./session-pins";
+import { isSessionPinRow, parseSessionPinRequest, SessionPins } from "./session-pins";
 import { resolveClaudeConfig } from "./agents/claude/claude-config";
 import { WorkspaceApplications } from "./workspace-applications";
 import { nativeContext } from "./native-context";
@@ -165,7 +171,6 @@ import {
   REMOTE_ERROR_CONTRACT,
   PROTOCOL_VERSION,
   HISTORY_SEARCH_METHODS,
-  PROJECT_AGENT_MAX_WORKERS,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
   sessionCollection,
@@ -178,8 +183,10 @@ import {
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub } from "./session-stream";
+import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
+  catalogRequestParams,
   isCatalogRecord,
   SessionCatalogRead,
 } from "./session-catalog-stream";
@@ -261,6 +268,7 @@ export class TypeScriptBackend {
   #doctor?: Doctor;
   #sessions?: SessionReaders;
   #sessionStream?: SessionStreamHub;
+  #noticeStates = new SessionNotificationObservations((...args) => this.notify(...args));
   #snapshotHistory?: SessionSnapshotHistory;
   #sentAttachments?: SessionSentAttachments;
   #childSnapshots = new SessionSubagentSnapshots();
@@ -360,6 +368,7 @@ export class TypeScriptBackend {
     this.#nativeMemory = undefined;
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
+    this.#noticeStates.clear();
     this.#catalogRead = new SessionCatalogRead();
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
@@ -1193,9 +1202,10 @@ export class TypeScriptBackend {
               );
           },
           publishCatalog: (id, live) => {
-            if (claudeProvider.executionSource(id) !== "agentkib")
+            if (claudeProvider.executionSource(id) !== "agentkib") {
+              this.#noticeStates.update(id, live);
               this.#sessionStream?.catalogContinuation(id, live);
-            else this.#catalogChanged(false);
+            } else this.#catalogChanged(false);
           },
           completed: (target, turnId, aborted, timing) =>
             this.#readStates?.recordTerminal(
@@ -2369,18 +2379,21 @@ export class TypeScriptBackend {
   async #requestLead(params: Record<string, unknown>) {
     const orchestration = this.#orchestration;
     if (!orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
+    return scopedProjectAgentRequest(params, orchestration.assignmentAdmissions, (scope) =>
+      this.#executeLeadRequest(params, orchestration, scope),
+    );
+  }
+
+  async #executeLeadRequest(
+    params: Record<string, unknown>,
+    orchestration: OrchestrationService,
+    scope: ProjectAgentRequestScope,
+  ) {
+    const { sessionId, deviceId, assignmentWorkspaces } = scope;
     const { operation } = params;
-    const sessionId = projectAgentId(params.sessionId);
-    const deviceId = projectAgentId(params.deviceId);
     const agent = this.#store?.sessions.get(sessionId)?.agent;
     if (agent === undefined || agent === "codex" || agent === "devin" || agent === "antigravity")
       await this.#withWebRead(() => undefined);
-    if (
-      agent === "antigravity" &&
-      antigravityAcpEnabled(this.environment) &&
-      (operation === "lead-designate" || operation === "lead-assign-workers")
-    )
-      await this.#webRead?.prepareAntigravityLead(sessionId);
     const codex =
       operation === "lead-status" || operation === "lead-assignment-options"
         ? undefined
@@ -2392,6 +2405,13 @@ export class TypeScriptBackend {
       this.#store?.sessions.get(sessionId)?.workspace_id ??
       this.#webRead?.managedWorkspace(sessionId) ??
       undefined;
+    assertAssignmentWorkspace(scope, workspaceId);
+    if (
+      agent === "antigravity" &&
+      antigravityAcpEnabled(this.environment) &&
+      (operation === "lead-designate" || operation === "lead-assign-workers")
+    )
+      await this.#webRead?.prepareAntigravityLead(sessionId);
     const confirmCodex = async <T>(workspaceId: string, confirm: () => T) =>
       codex?.requiresAdoption
         ? this.#webRead!.adoptCodexLead(
@@ -2407,21 +2427,15 @@ export class TypeScriptBackend {
         break;
       case "lead-assignment-options":
         return orchestration.assignmentOptions(
-          sessionId,
-          workspaceId ?? "",
-          localProjectSessionIds(deviceId, params.candidateIds, 20_000),
+          ...assignmentOptionsInput(params, scope, workspaceId),
         );
       case "lead-assign-workers": {
-        const workers = localProjectSessionIds(deviceId, params.workers, PROJECT_AGENT_MAX_WORKERS);
-        if (!workspaceId) throw new Error(REMOTE_ERROR_CODES.sessionWorkspaceUnavailable);
+        const input = assignedWorkersInput(params, scope, workspaceId);
         const result = await orchestration.assignWorkers({
-          sessionId,
-          deviceId,
-          workspaceId,
-          workers,
-          ...(codex?.requiresAdoption
-            ? { prepareLead: (confirm) => confirmCodex(workspaceId, confirm) }
-            : {}),
+          ...input,
+          ...(codex?.requiresAdoption && {
+            prepareLead: (confirm) => confirmCodex(input.workspaceId, confirm),
+          }),
         });
         toolsChanged = result.designated;
         break;
@@ -2501,7 +2515,7 @@ export class TypeScriptBackend {
       lead: await orchestration.overview(
         sessionId,
         workspaceId,
-        operation === "lead-status" ? authorizedLeadWorkspaces(params) : undefined,
+        operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces,
       ),
       capable: eligibility.availability.available,
       eligibility,
@@ -2720,6 +2734,12 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
+      assignmentProjectKey: assignmentProjectLookup(
+        store,
+        dataDir,
+        this.environment,
+        (sessionId) => this.#claudeManaged?.catalog(sessionId, false)[0]?.indexedSessionId,
+      ),
       hostResources: () => {
         const running =
           this.#webRead?.sessionProviders.runningSessionIds() ??
@@ -3216,30 +3236,15 @@ export class TypeScriptBackend {
 
   #requestWebSession(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
     if (params.operation === "session-pin") {
-      const input = parameters(
-        z.strictObject({
-          operation: z.literal("session-pin"),
-          sessionId: z.string().min(1).max(256),
-          workspaceId: z.string().min(1).max(256).optional(),
-          pinned: z.boolean(),
-        }),
-        params,
-      );
+      const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
     }
-    if (params.operation === "desktop-events" || params.operation === "catalog-scope")
+    if (isScopedSessionRead(params.operation))
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
       return readStateRequest(this.#readStates, params);
-    let readerScope: string | undefined;
-    if (params.operation === "catalog" && params.readerScope !== undefined) {
-      readerScope = parameters(
-        z.object({ readerScope: z.string().min(1).max(512) }),
-        params,
-      ).readerScope;
-      const { readerScope: _scope, ...unscoped } = params;
-      params = unscoped;
-    }
+    const { readerScope, assignmentScopeCheck, params: unscoped } = catalogRequestParams(params);
+    params = unscoped;
     if (params.operation === "diff") return webDiff(params, this.#store!, this.#git!);
     if (params.operation === "session-image")
       return typeof params.sessionId === "string" &&
@@ -3357,7 +3362,7 @@ export class TypeScriptBackend {
     if (params.operation !== "catalog" || Object.keys(params).length !== 1)
       return this.#withWebRead((owner) => owner.request(params));
     return this.#catalogRead
-      .read(() => this.#readCatalog(params))
+      .read(() => this.#readCatalog(params), assignmentScopeCheck)
       .then((value) => {
         if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
         return { ...value, sessions: this.#readStates!.project(value.sessions, readerScope) };
@@ -3774,6 +3779,8 @@ export class TypeScriptBackend {
     }
     if (type === "item-upsert" || type === "snapshot")
       payload = this.#sentAttachments?.projectConversation(sessionId, payload) ?? payload;
+    if (!catalogFromBridge && live && (type === "state" || type === "snapshot"))
+      this.#noticeStates.update(sessionId, live);
     this.#sessionStream?.publish(sessionId, type, payload, live, textItem);
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
@@ -3797,11 +3804,8 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 function invalid(detail: string): never {
-  throw new RpcFault(
-    REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
-    "Invalid method parameters",
-    { detail },
-  );
+  const { rpcCode } = REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc;
+  throw new RpcFault(rpcCode, "Invalid method parameters", { detail });
 }
 
 function localCostProvider(value: unknown): "codex" | "claude" {

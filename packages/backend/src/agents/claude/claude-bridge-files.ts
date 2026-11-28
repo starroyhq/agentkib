@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -41,4 +42,17 @@ export function privateJson(file: string, value: unknown): void {
     }
     throw error;
   }
+}
+
+export function readPrivateBridgeJson(file: string, maxBytes: number): unknown {
+  privatePath(file);
+  const stat = lstatSync(file);
+  if (
+    !stat.isFile() ||
+    stat.size > maxBytes ||
+    (stat.mode & 0o077) !== 0 ||
+    (process.getuid && stat.uid !== process.getuid())
+  )
+    throw new Error("unsafe-Claude-bridge-path");
+  return JSON.parse(readFileSync(file, "utf8"));
 }

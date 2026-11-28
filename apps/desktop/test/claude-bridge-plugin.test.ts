@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import {
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -1329,6 +1330,97 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     expect(l.f.calls.some((entry) => entry.url.endsWith("/lead-call"))).toBe(false);
   });
 
+  it("explains managed ownership once and resumes worker tools after release on the same binding", async () => {
+    const l = await leading();
+    l.setLead({ tools: [tool], reports: [] });
+    await l.f.tick();
+    await l.f.tick();
+    expect(l.registered).toEqual([{ ...tool, isDeferred: false }]);
+
+    const refusal = {
+      status: 409,
+      body: { error: "bridge-lease-expired", reason: "session-already-managed" },
+    };
+    const notice =
+      'AgentKib manages this session. Continue in AgentKib, or select "Return to terminal" there to reconnect here.';
+    const status = async () => (await l.f.run("command.run", { command: "agentkib-status" })).text;
+    l.f.nextHttpResponse("/v1/commands", { status: 409, body: { error: "bridge-lease-expired" } });
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/reconnect", refusal);
+    await l.f.tick();
+    expect(await status()).toBe(notice);
+    expect(JSON.parse((await l.call()).deny!)).toEqual({
+      accepted: false,
+      reason: "session-already-managed",
+      controlOutcome: "not-dispatched",
+      message: notice,
+    });
+    expect(l.f.calls.some(({ url }) => url.endsWith("/lead-call"))).toBe(false);
+
+    l.f.nextHttpResponse("/v1/reconnect", refusal);
+    for (let tick = 0; tick < 4; tick++) await l.f.tick();
+    expect(l.logs.filter((entry) => entry === notice)).toHaveLength(1);
+    expect(await status()).toBe(notice);
+    for (let tick = 0; tick < 8; tick++) await l.f.tick();
+    expect(await status()).toContain("is connected");
+    const reconnects = l.f.calls.filter(({ url }) => url.endsWith("/reconnect"));
+    expect(reconnects.map(({ body }) => body.bindingId)).toEqual(
+      Array(3).fill(l.f.connection.bindingId),
+    );
+    expect(await l.call()).toEqual({ result: '{"workers":[]}' });
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+  });
+
+  it("shows the negotiated lease refusal at the prompt and on Worker tools until reconnect", async () => {
+    const l = await leading();
+    await l.f.tick();
+    const rejection = { error: "bridge-lease-expired", reason: "held:lease-pending" };
+    l.f.nextHttpResponse("/v1/lead-call", { status: 409, body: rejection });
+    const stateLine = (surface = "terminal", hasSurvey = false) =>
+      l.f.run(
+        "ui.render",
+        {
+          component: "AbovePrompt",
+          surface,
+          props: { hasSurvey, isWorking: false },
+        },
+        () => null,
+      );
+    const call = await l.call({ tool: "mcp__agentkib-bridge__worker_send", text: "Fixture" });
+    const detail = JSON.parse(call.deny!);
+    expect(detail).toMatchObject({ reason: rejection.reason, controlOutcome: "not-dispatched" });
+    expect(await stateLine()).toEqual({ type: "Text", children: [detail.message] });
+    expect(await stateLine("mobile")).toBeNull();
+    expect(await stateLine("terminal", true)).toBeNull();
+    expect(JSON.parse((await l.call()).deny!)).toEqual(detail);
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+
+    await l.f.tick();
+    expect(l.f.calls.find(({ url }) => url.endsWith("/reconnect"))?.body.clientFeatures).toContain(
+      CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+    );
+    expect(await stateLine()).toBeNull();
+    expect(await l.call()).toEqual({ result: '{"workers":[]}' });
+  });
+
+  it("does not reconnect the terminal instance that AgentKib already took over", async () => {
+    const l = await leading();
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/commands", { status: 409, body: { error: "bridge-lease-expired" } });
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/reconnect", {
+      status: 409,
+      body: { error: "bridge-lease-expired", reason: "stale-instance" },
+    });
+    await l.f.tick();
+    expect(JSON.parse((await l.call()).deny!)).toMatchObject({
+      reason: "stale-instance",
+      controlOutcome: "not-dispatched",
+    });
+    await l.f.tick();
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/reconnect"))).toHaveLength(1);
+  });
+
   it("tells the Runtime, and the terminal, when its tools cannot be added", async () => {
     const l = await leading({ register: false });
     await l.f.tick();
@@ -1546,6 +1638,20 @@ describe("Claude Code native session plugin", () => {
     expect(result.text).toBe(connectionFailureText("expired-bridge-challenge"));
     expect(result.text).toContain("connection code has expired");
     expect(result.text).toContain("Generate a new connection code");
+  });
+
+  it("explains when an explicit connection is refused because the session is managed", async () => {
+    const log = vi.fn();
+    const f = await fixture({ connect: false, configure: (api) => (api.ui = { log }) });
+    f.nextHttpResponse("/v1/pair", {
+      status: 409,
+      body: { error: "bridge-identity-mismatch", reason: "session-already-managed" },
+    });
+    const result = await f.run("command.run", { command: "agentkib-connect", args: f.ticket });
+    expect(result.text).toContain('select "Return to terminal"');
+    expect((await f.run("command.run", { command: "agentkib-status" })).text).toBe(result.text);
+    expect(f.stored.has(`credentialPath:${f.nativeId}`)).toBe(false);
+    expect(log).not.toHaveBeenCalled();
   });
   it("reports local version failures to the broker without binding the terminal", async () => {
     const f = await fixture({ connect: false });
@@ -2696,6 +2802,42 @@ describe("Claude Code native session plugin", () => {
       expect(f.dispatches).toBe(0);
     },
   );
+
+  it("publishes a reconnected terminal before polling for lead work without clock ticks", async () => {
+    const reconnectStarted = deferred<void>();
+    const allowReconnect = deferred<void>();
+    const snapshotStarted = deferred<void>();
+    const acknowledgeSnapshot = deferred<void>();
+    const firstPoll = deferred<void>();
+    const f = await fixture({
+      connect: false,
+      storedCredential: true,
+      features: ["lead-tools"],
+      httpInterceptor: async (url) => {
+        if (url.endsWith("/reconnect")) {
+          reconnectStarted.resolve();
+          await allowReconnect.promise;
+        } else if (url.endsWith("/events")) {
+          snapshotStarted.resolve();
+          await acknowledgeSnapshot.promise;
+        } else if (url.endsWith("/commands")) firstPoll.resolve();
+      },
+    });
+    const requests = () => f.calls.map(({ url }) => new URL(url).pathname);
+    await reconnectStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect"]);
+    allowReconnect.resolve();
+
+    await snapshotStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events"]);
+    expect(f.snapshots()).toMatchObject([{ capabilities: { read: true } }]);
+    acknowledgeSnapshot.resolve();
+
+    await firstPoll.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events", "/v1/commands"]);
+    expect(f.calls.at(-1)?.body.leadTools).toBe(true);
+    expect(f.dispatches).toBe(0);
+  });
 
   it("keeps a slow reconnect private from both timer lanes and preserves native completion", async () => {
     let release!: () => void;

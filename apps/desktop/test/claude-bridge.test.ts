@@ -6,7 +6,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeBridge,
   type BridgeLead,
+  type ClaudeTerminalResumeClaim,
 } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import {
+  appendReturnedTerminalReports,
+  MAX_QUEUED_REPORTS,
+  type StoreReturnedTerminalReports,
+} from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { LeadReportNotDispatched } from "../../../packages/backend/src/message-lead-reports";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
@@ -14,6 +20,7 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
@@ -37,6 +44,208 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it("only negotiates lease refusal details for a verified terminal acquisition", async () => {
+    const f = await fixture();
+    const acquireTerminal = vi.fn(async (_target, _claim: ClaudeTerminalResumeClaim) => {
+      throw new Error("held:lease-pending");
+    });
+    Object.assign(f.options, { acquireTerminal });
+    const reconnect = {
+      ...f.hello,
+      bindingId: f.connection.bindingId,
+      instanceId: randomUUID(),
+      clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+    };
+    const post = (fields: object = {}, token = f.connection.token) =>
+      f.http("/v1/reconnect", { ...reconnect, ...fields }, token);
+    expect((await post({}, "0".repeat(64))).body).toEqual({
+      error: "bridge-authorization-required",
+    });
+    expect((await post({ nativeId: randomUUID() })).body).toEqual({
+      error: "bridge-identity-mismatch",
+    });
+    expect(acquireTerminal).not.toHaveBeenCalled();
+
+    expect((await post()).body).toEqual({
+      error: "bridge-lease-expired",
+      reason: "held:lease-pending",
+    });
+    expect((await post({ clientFeatures: undefined })).body).toEqual({
+      error: "bridge-lease-expired",
+      reason: "session-already-managed",
+    });
+    expect(acquireTerminal).toHaveBeenCalledTimes(2);
+    expect(acquireTerminal.mock.calls[0]?.[1]).toMatchObject({
+      source: "reconnect",
+      instanceId: reconnect.instanceId,
+      bindingId: reconnect.bindingId,
+    });
+    expect(f.bridge.terminalHandoverSource(f.target.sessionId)).toMatchObject({
+      lastInstanceId: f.hello.instanceId,
+      lastLeaseId: f.connection.leaseId,
+    });
+  });
+
+  it("drains returned report batches across polls and deduplicates the original IDs after reconnect", async () => {
+    const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
+    const overflow = Array.from({ length: MAX_QUEUED_REPORTS }, (_, index) => ({
+      id: randomUUID(),
+      text: `Worker report ${index + 1}`,
+    }));
+    const incoming = [report, ...overflow];
+    let pending = incoming;
+    const f = await fixture(1000, {
+      tools: () => [{ name: "worker_list", description: "List Workers", inputSchema: {} }],
+      call: async () => ({ text: "" }),
+      userSpoke: () => {},
+      drainReturnedReports: (_sessionId, save: StoreReturnedTerminalReports) => {
+        const { moved, remaining } = save(pending);
+        pending = pending.filter((entry) => !moved.has(entry));
+        return remaining;
+      },
+    });
+    Object.assign(f.options, {
+      acquireTerminal: async (
+        _target: unknown,
+        claim: ClaudeTerminalResumeClaim,
+        accept: (returned: boolean) => void,
+      ) => {
+        claim.assertAuthorized();
+        accept(true);
+      },
+    });
+    await f.reconnect();
+    const poll = async (reportAckIds: string[]) => {
+      const result = await f.post("/v1/commands", {
+        afterCommandId: null,
+        waitMs: 0,
+        leadTools: true,
+        reportAckIds,
+      });
+      expect(result.status).toBe(200);
+      return result.body.lead.reports.map(({ id }: { id: string }) => id);
+    };
+    const seen = await poll([]);
+    expect(pending).toEqual(overflow.slice(-1));
+    expect(f.bridge.terminalHandoverSource(f.target.sessionId)?.reports[0]).toMatchObject(report);
+    let offered = seen.slice();
+    for (let i = 0; i < Math.ceil(incoming.length / 4); i++) {
+      if (i === 1) await f.reconnect();
+      offered = await poll(offered);
+      seen.push(...offered);
+    }
+    expect(pending).toEqual([]);
+    expect(seen).toEqual(incoming.map(({ id }) => id));
+    expect(f.bridge.queueReport(f.target.sessionId, "duplicate", report.id)).toBe(false);
+    expect(f.bridge.queueReport(f.target.sessionId, "duplicate alias", report.mergedIds[0])).toBe(
+      true,
+    );
+  });
+
+  it.each(["resolve", "admit"] as const)(
+    "keeps the pairing panel's identity feedback when managed state changes during %s",
+    async (stage) => {
+      const f = await fixture();
+      const challenge = (await f.manage("bridge-challenge")) as { challenge: string };
+      const ticket = JSON.parse(Buffer.from(challenge.challenge, "base64url").toString());
+      const priorTarget = f.options.target;
+      if (stage === "resolve")
+        Object.assign(f.options, {
+          target: (id: string, nativeId?: string, cwd?: string) => {
+            if (nativeId) throw new Error("session-already-managed");
+            return priorTarget(id, nativeId, cwd);
+          },
+        });
+      else
+        Object.assign(f.options, {
+          acquireTerminal: async () => {
+            throw new Error("held:lease-pending");
+          },
+        });
+      const response = await f.http("/v1/pair", {
+        ...f.hello,
+        ticket: ticket.ticket,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+      });
+      expect(response).toMatchObject({
+        status: 409,
+        body: {
+          error: "bridge-identity-mismatch",
+          reason: stage === "resolve" ? "session-already-managed" : "held:lease-pending",
+        },
+      });
+      Object.assign(f.options, { target: priorTarget });
+      expect(await f.manage("bridge-status")).toMatchObject({
+        connectionError: "bridge-identity-mismatch",
+      });
+    },
+  );
+
+  it("rejects a terminal acquisition revoked before the host commits the handback", async () => {
+    const f = await fixture();
+    let markEntered!: () => void;
+    let resume!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const accepted = vi.fn();
+    Object.assign(f.options, {
+      acquireTerminal: async (
+        _target: unknown,
+        claim: ClaudeTerminalResumeClaim,
+        accept: () => void,
+      ) => {
+        markEntered();
+        await waiting;
+        claim.assertAuthorized();
+        accepted();
+        accept();
+      },
+    });
+    const request = f.http(
+      "/v1/reconnect",
+      {
+        ...f.hello,
+        bindingId: f.connection.bindingId,
+        instanceId: randomUUID(),
+      },
+      f.connection.token,
+    );
+    await entered;
+    try {
+      expect(await f.manage("bridge-disconnect")).toMatchObject({ disconnected: true });
+    } finally {
+      resume();
+    }
+    expect((await request).body).toEqual({ error: "bridge-lease-expired" });
+    expect(accepted).not.toHaveBeenCalled();
+  });
+
+  it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
+    const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
+    const receipts = new Map([
+      [report.id, false],
+      [report.mergedIds[0]!, true],
+    ]);
+    const overlapping = { ...report, id: randomUUID() };
+    const long = { id: randomUUID(), text: "字".repeat(17_000) };
+    expect(appendReturnedTerminalReports([], receipts, [report, overlapping, long], false)).toEqual(
+      {
+        queue: [],
+        moved: new Set([report]),
+        remaining: false,
+      },
+    );
+    expect(appendReturnedTerminalReports([], receipts, [overlapping, long], true)).toEqual({
+      queue: [long],
+      moved: new Set([long]),
+      remaining: false,
+    });
+  });
+
   it("offers terminal exit once only for a matching capable lease and leaves exit proof to the host", async () => {
     const f = await fixture();
     const id = f.target.sessionId;

@@ -477,8 +477,8 @@ const desktopApi = Object.freeze({
     addScanRoot: (path: string, maxDepth: number) =>
       ipcRenderer.invoke("agentkib:home:add-scan-root", path, maxDepth),
     removeScanRoot: (id: string) => ipcRenderer.invoke("agentkib:home:remove-scan-root", id),
-    refreshDiscovery: (force?: boolean) =>
-      ipcRenderer.invoke("agentkib:home:refresh-discovery", force),
+    refreshDiscovery: (force?: boolean, waitForCurrent?: boolean) =>
+      ipcRenderer.invoke("agentkib:home:refresh-discovery", force, waitForCurrent),
     discoveryReport: () => ipcRenderer.invoke("agentkib:home:discovery-report"),
     excludedWorkspaces: () => ipcRenderer.invoke("agentkib:home:excluded-workspaces"),
     remoteGateways: () => ipcRenderer.invoke("agentkib:home:remote-gateways"),

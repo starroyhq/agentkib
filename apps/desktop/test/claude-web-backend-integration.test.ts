@@ -43,12 +43,15 @@ import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/clau
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
 
@@ -358,10 +361,15 @@ describe.skipIf(process.platform !== "darwin")(
             .map((line) => JSON.parse(line))
         : [];
     }
-    async function startBackend() {
-      backend = new TypeScriptBackend(environment, (method, params) => {
-        if (method === "sessions.event") sessionNotifications?.(params);
-      });
+    async function startBackend(checkoutWorkerFilename?: string) {
+      backend = new TypeScriptBackend(
+        environment,
+        (method, params) => {
+          if (method === "sessions.event") sessionNotifications?.(params);
+        },
+        undefined,
+        checkoutWorkerFilename,
+      );
       await rpc("backend.initialize", { dataDir: data });
     }
     async function startService(useSessionRequest = false) {
@@ -899,6 +907,33 @@ describe.skipIf(process.platform !== "darwin")(
         ]);
       },
     );
+
+    it("shares the Git deadline across both catalog reads after the first one fails", async () => {
+      await backend.close();
+      await startBackend(join(directory, "checkout-worker.cjs"));
+      const read = vi
+        .spyOn(CatalogCheckoutWork.prototype, "read")
+        .mockImplementation(async (input) => readCatalogCheckoutFacts(input));
+      const sessionId = await create();
+      writeFileSync(join(data, "preferences.json"), '{"session_index_enabled":true}');
+      read.mockClear().mockRejectedValueOnce(new BackendTaskError("worker-failed"));
+
+      const catalog = await rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request: { operation: "catalog" } },
+      });
+      expect(catalog.workspaces).toContainEqual({
+        id: "workspace",
+        name: "Offline",
+        path: workspace,
+      });
+      expect(catalog.sessions).toContainEqual(
+        expect.objectContaining({ id: sessionId, executionMode: "claude-managed" }),
+      );
+      expect(read.mock.calls.map(([input]) => input.directories.length)).toEqual([0, 1]);
+      const deadline = read.mock.calls[0]?.[1];
+      expect(deadline).toEqual(expect.any(Number));
+      expect(read.mock.calls[1]?.[1]).toBe(deadline);
+    });
 
     it("creates with the true device and routes fresh Claude reads, send and receipts through the actual owner", async () => {
       const claudeRoute = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");

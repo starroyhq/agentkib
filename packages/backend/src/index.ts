@@ -39,7 +39,7 @@ import {
 } from "./session-handoff-launch";
 import { SessionIndex } from "./session-index";
 import { catalogCheckouts } from "./git-checkouts";
-import { CatalogCheckoutWork } from "./catalog-checkout-work";
+import { CATALOG_CHECKOUT_TIMEOUT_MS, CatalogCheckoutWork } from "./catalog-checkout-work";
 import { HistorySearch } from "./history-search";
 import { InsightRefreshWorker } from "./insight-refresh-worker";
 import { ObsidianIntegration } from "./obsidian";
@@ -3366,7 +3366,8 @@ export class TypeScriptBackend {
 
   #readCatalog(params: Record<string, unknown>) {
     return this.#withWebRead(async (owner) => {
-      const catalog = await owner.request(params);
+      const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const catalog = await owner.request(params, checkoutDeadline);
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
@@ -3379,7 +3380,9 @@ export class TypeScriptBackend {
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
       const merged = [
         ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
-        ...(records.length ? await owner.annotateCatalogWorktrees(records) : records),
+        ...(records.length
+          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
+          : records),
       ].map((row) => {
         if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
         if (row.agent === "deepseek-harness")
@@ -3485,7 +3488,7 @@ export class TypeScriptBackend {
           deferredCodexSendResult: (owner, requestId, result) =>
             this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
         },
-        checkoutWork && ((input) => checkoutWork.read(input)),
+        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
         turnEnded: this.#workerObserver.turnEnded,

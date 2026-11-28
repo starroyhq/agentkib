@@ -24,6 +24,7 @@ import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
+import { CATALOG_CHECKOUT_TIMEOUT_MS } from "./catalog-checkout-work";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
 import {
@@ -40,6 +41,7 @@ import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { BackendTaskError, currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
   admitManagedControl,
@@ -702,32 +704,65 @@ export class WebReadRequests {
     this.#codex.observeSession(sessionId);
   }
 
-  request(value: unknown) {
-    return this.#runOperation(() => this.#request(value));
+  request(value: unknown, checkoutDeadline?: number) {
+    return this.#runOperation(() => this.#request(value, checkoutDeadline));
   }
 
-  async annotateCatalogWorktrees<T extends object>(rows: readonly T[]): Promise<T[]> {
+  async annotateCatalogWorktrees<T extends object>(
+    rows: readonly T[],
+    checkoutDeadline?: number,
+  ): Promise<readonly T[]> {
     const generation = this.indexGeneration();
     const enabled = indexEnabled(this.dataDir);
     const registrations = catalogWorkspaceRegistrations(this.store);
-    const facts = await this.#catalogCheckoutFacts(registrations, rows);
+    const facts = await this.#catalogCheckoutFacts(registrations, rows, checkoutDeadline);
     this.#assertCatalogCurrent(generation, enabled, registrations);
+    if (!facts) return rows;
     return rows.map((row, index) => {
       const worktree = facts.sessions[index];
       return worktree ? { ...row, worktree } : row;
     });
   }
 
-  #catalogCheckoutFacts(registrations: readonly CheckoutWorkspace[], rows: readonly unknown[]) {
-    return this.readCatalogCheckouts({
+  async #catalogCheckoutFacts(
+    registrations: readonly CheckoutWorkspace[],
+    rows: readonly unknown[],
+    deadlineAt = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS,
+  ) {
+    currentTask()?.checkpoint();
+    if (Date.now() >= deadlineAt) return;
+    const input = {
       workspaces: registrations,
       directories: catalogCheckoutDirectories(this.store, rows),
       codexHome: checkoutCodexHome(this.environment),
-    });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expired = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), Math.max(0, deadlineAt - Date.now()));
+        timer.unref();
+      });
+      // The worker still owns its queue slot until it stops, even if Git I/O is
+      // blocked in a synchronous filesystem call past the catalog's deadline.
+      return await Promise.race([expired, this.readCatalogCheckouts(input, deadlineAt)]);
+    } catch (error) {
+      currentTask()?.checkpoint();
+      if (
+        error instanceof BackendTaskError &&
+        (error.reason === "worker-failed" ||
+          error.reason === "queue-full" ||
+          error.reason === "deadline-exceeded")
+      )
+        return;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   #assertCatalogCurrent(generation: bigint, enabled: boolean, registrations: CheckoutWorkspace[]) {
     this.#assertOpen();
+    currentTask()?.checkpoint();
     if (
       this.indexGeneration() !== generation ||
       indexEnabled(this.dataDir) !== enabled ||
@@ -748,7 +783,7 @@ export class WebReadRequests {
     });
   }
 
-  async #request(value: unknown) {
+  async #request(value: unknown, checkoutDeadline?: number) {
     const request = requestSchema.parse(value);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
       const managed = readManagedRecords(this.dataDir, this.store).find(
@@ -891,7 +926,7 @@ export class WebReadRequests {
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       const [externalTurns, checkouts] = await Promise.all([
         this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled),
-        this.#catalogCheckoutFacts(registrations, sessions),
+        this.#catalogCheckoutFacts(registrations, sessions, checkoutDeadline),
       ]);
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
@@ -915,11 +950,11 @@ export class WebReadRequests {
         workspaces: workspaces
           .filter((workspace) => registered.has(workspace.id))
           .map(({ id, name, path }) => {
-            const checkout = checkouts.workspaces.get(id);
+            const checkout = checkouts?.workspaces.get(id);
             return { id, name, path, ...(checkout && { checkout }) };
           }),
         sessions: sessions.map((row, index) => {
-          const worktree = checkouts.sessions[index];
+          const worktree = checkouts?.sessions[index];
           const session = worktree ? { ...row, worktree } : row;
           if (
             !isSessionSummary(session) ||

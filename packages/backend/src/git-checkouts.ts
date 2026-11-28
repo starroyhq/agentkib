@@ -462,6 +462,7 @@ export function readCatalogCheckoutFacts(input: CatalogCheckoutInput) {
 
 export type CatalogCheckoutRead = (
   input: CatalogCheckoutInput,
+  deadlineAt: number,
 ) =>
   | ReturnType<typeof readCatalogCheckoutFacts>
   | Promise<ReturnType<typeof readCatalogCheckoutFacts>>;

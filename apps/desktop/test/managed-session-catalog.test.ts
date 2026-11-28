@@ -52,6 +52,11 @@ import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendStore } from "../../../packages/backend/src/store";
+import {
+  BackendTaskError,
+  runWithTask,
+  TaskContext,
+} from "../../../packages/backend/src/task-executor";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
@@ -350,6 +355,149 @@ describe("managed directory ownership", () => {
       f.index.invalidate();
     } finally {
       resume.resolve();
+      await outcome;
+    }
+  });
+
+  it.each(["worker-failed", "deadline-exceeded", "queue-full"] as const)(
+    "keeps indexed and managed directory rows readable after Git %s and restores their annotations",
+    async (reason) => {
+      const read = vi
+        .fn<CatalogCheckoutRead>(readCatalogCheckoutFacts)
+        .mockRejectedValueOnce(new BackendTaskError(reason))
+        .mockRejectedValueOnce(new BackendTaskError(reason));
+      const f = fixture(false, read);
+      const gitDir = path.join(f.root, "primary", ".git", "worktrees", "project");
+      mkdirSync(gitDir, { recursive: true });
+      writeFileSync(path.join(f.workspace, ".git"), `gitdir: ${gitDir}\n`);
+      writeFileSync(path.join(gitDir, "commondir"), "../..\n");
+      writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/checkout-fallback\n");
+
+      const nativeId = "11111111-2222-4333-8444-555555555555";
+      f.store.sessions.sync("workspace", "claude-code", [
+        {
+          agent: "claude-code",
+          native_ref: nativeId,
+          cwd: f.workspace,
+          title: "Indexed conference",
+          created_at: f.owner.created_at,
+          updated_at: f.owner.created_at,
+          message_count: 1,
+          git_branch: null,
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+          origin: "interactive",
+        },
+      ]);
+      const sessionId = f.store.sessions.id("claude-code", nativeId);
+      const managed = {
+        id: "claude-managed",
+        agent: "claude-code",
+        workspace_id: "workspace",
+        indexedSessionId: sessionId,
+      };
+
+      const catalog = await f.localCatalog();
+      expect(catalog.workspaces).toEqual([{ id: "workspace", name: "Project", path: f.workspace }]);
+      const indexed = catalog.sessions.find(({ id }) => id === sessionId);
+      expect(indexed).toMatchObject({ agent: "claude-code", workspace_id: "workspace" });
+      expect(indexed).not.toHaveProperty("worktree");
+      await expect(f.web.annotateCatalogWorktrees([managed])).resolves.toEqual([managed]);
+
+      const worktree = { branch: "checkout-fallback", path: f.workspace, status: "present" };
+      await expect(f.localCatalog()).resolves.toMatchObject({
+        workspaces: [
+          { id: "workspace", checkout: { branch: "checkout-fallback", kind: "worktree" } },
+        ],
+        sessions: [{ id: sessionId, worktree }],
+      });
+      await expect(f.web.annotateCatalogWorktrees([managed])).resolves.toMatchObject([
+        { ...managed, worktree },
+      ]);
+      expect(read).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  it.each(["indexed", "managed"] as const)(
+    "still checks directory freshness when Git fails while reading the %s rows",
+    async (batch) => {
+      const started = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const f = fixture(false, async () => {
+        started.resolve();
+        await resume.promise;
+        throw new BackendTaskError("worker-failed");
+      });
+      const catalog =
+        batch === "indexed"
+          ? f.localCatalog()
+          : f.web.annotateCatalogWorktrees([{ id: "claude-managed" }]);
+      const outcome = expect(catalog).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+      try {
+        await started.promise;
+        f.index.invalidate();
+      } finally {
+        resume.resolve();
+        await outcome;
+      }
+    },
+  );
+
+  it("publishes the directory when a Git worker has not stopped by the shared deadline", async () => {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const read = vi.fn<CatalogCheckoutRead>(async (input) => {
+      started.resolve();
+      await resume.promise;
+      return readCatalogCheckoutFacts(input);
+    });
+    const f = fixture(false, read);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const deadline = Date.now() + 50;
+      const catalog = f.web.request({ operation: "catalog" }, deadline);
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(catalog).resolves.toMatchObject({
+        workspaces: [{ id: "workspace", name: "Project", path: f.workspace }],
+      });
+      const managed = { id: "claude-managed" };
+      await expect(f.web.annotateCatalogWorktrees([managed], deadline)).resolves.toEqual([managed]);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      resume.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a stopped backend error visible to directory readers", async () => {
+    const f = fixture(false, () => {
+      throw new BackendTaskError("backend-closing");
+    });
+    await expect(f.localCatalog()).rejects.toMatchObject({ reason: "backend-closing" });
+    await expect(f.web.annotateCatalogWorktrees([{ id: "claude-managed" }])).rejects.toMatchObject({
+      reason: "backend-closing",
+    });
+  });
+
+  it("propagates the catalog's own timeout while Git is failing", async () => {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const f = fixture(false, async () => {
+      started.resolve();
+      await resume.promise;
+      throw new BackendTaskError("queue-full");
+    });
+    const task = new TaskContext({ id: "catalog", deadlineAt: Date.now() + 30_000 });
+    const reason = new BackendTaskError("deadline-exceeded");
+    const outcome = expect(runWithTask(task, f.localCatalog)).rejects.toBe(reason);
+    try {
+      await started.promise;
+      task.cancel(reason);
+    } finally {
+      resume.resolve();
+      task.dispose();
       await outcome;
     }
   });

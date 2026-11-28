@@ -118,12 +118,14 @@ export async function startHost({
   workspace,
   rpc,
   enableClaudeScheduler = false,
+  verifiedClaudeManaged = true,
   disabledSessionProviders,
 }: {
   root: string;
   workspace: string;
   rpc: Rpc;
   enableClaudeScheduler?: boolean;
+  verifiedClaudeManaged?: boolean;
   disabledSessionProviders?: ConstructorParameters<
     typeof WebAccessService
   >[0]["disabledSessionProviders"];
@@ -151,7 +153,7 @@ export async function startHost({
     receiptRequest: dispatch("control.receipt"),
     workspaceRequest: async () => [{ id: "workspace", name: "Offline workspace", path: workspace }],
     verifiedCodex: true,
-    verifiedClaudeManaged: true,
+    verifiedClaudeManaged,
     verifiedAntigravityManaged: true,
     disabledSessionProviders,
     verifiedDshFollower: true,

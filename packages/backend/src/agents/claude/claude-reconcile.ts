@@ -54,6 +54,18 @@ function confirmedSteeringInputs(record: ClaudeRecord | null): string[] | undefi
   return ids;
 }
 
+/** Windows can verify existing steering receipts without launching a managed session. */
+export function supportsClaudeReconcile(record: ClaudeRecord | null): boolean {
+  return (
+    process.platform === "darwin" ||
+    process.platform === "linux" ||
+    (process.platform === "win32" &&
+      record?.released === false &&
+      record.fresh === false &&
+      confirmedSteeringInputs(record) !== undefined)
+  );
+}
+
 export function claudeReconcileBlockReason(record: ClaudeRecord | null) {
   const reason = record?.snapshot.reason;
   if (typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed"))

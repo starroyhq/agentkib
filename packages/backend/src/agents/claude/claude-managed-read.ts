@@ -26,7 +26,9 @@ import {
   ORPHANED_CLAUDE_COMMAND,
   reconcileColdClaudeSession,
   runClaudeReconcile,
+  supportsClaudeReconcile,
 } from "./claude-reconcile";
+import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
 import {
@@ -767,7 +769,7 @@ export class ClaudeManagedReadOwner {
     const hasRunner = id !== undefined && this.#runners.has(id);
     const release =
       hasRecord && readOperations.has(operation) && !ownedHere && !hasRunner
-        ? this.#tryLock(id!)
+        ? this.#tryLock(id!, true)
         : null;
     if (hasRecord && readOperations.has(operation) && !release && !ownedHere && !hasRunner)
       throw new Error("session-managed-by-another-runtime");
@@ -4353,7 +4355,6 @@ export class ClaudeManagedReadOwner {
   async #reconcile(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {
     const requestId = value.requestId;
     const allowed = new Set(["operation", "sessionId", "requestId", "deviceId"]);
-    if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
       !validClaudeDeviceId(value.deviceId) ||
       typeof requestId !== "string" ||
@@ -4365,6 +4366,7 @@ export class ClaudeManagedReadOwner {
     if (receipt.previous) return receipt.previous;
     const record = this.#load(id);
     if (!record || record.released) throw new Error("session-unavailable");
+    if (!supportsClaudeReconcile(record)) throw new Error("platform-unsupported");
     try {
       this.#validate(record);
     } catch {
@@ -4393,8 +4395,9 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #tryLock(id: string): (() => void) | null {
-    if (!supportsClaudeManagedRunner()) return null;
+  #tryLock(id: string, readOrReconcile = false): (() => void) | null {
+    if (!supportsClaudeManagedRunner() && !(readOrReconcile && process.platform === "win32"))
+      return null;
     this.#privateDirectory(false);
     const file = this.#path(id).replace(/\.json$/, ".lock");
     try {
@@ -4624,7 +4627,8 @@ export class ClaudeManagedReadOwner {
   /** Assignment can be the first read since startup. Recover facts without starting a runner. */
   async #recoverHandoverCompletion(id: string, reconcileId?: string): Promise<boolean> {
     const record = this.#load(id);
-    if (!record) return false;
+    if (!record || !(reconcileId ? supportsClaudeReconcile(record) : supportsClaudeManagedRunner()))
+      return false;
     const runner = this.#runners.get(id);
     const busy = () =>
       this.#shuttingDown ||
@@ -4650,7 +4654,10 @@ export class ClaudeManagedReadOwner {
         JSON.stringify(this.#load(id)) === JSON.stringify(record),
       transcript: () =>
         this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
-      verifyNoOwner: () => this.#ensureNoExternalOwner(record.nativeId),
+      verifyNoOwner: () =>
+        process.platform === "win32"
+          ? ensureNoWindowsClaudeRecoveryOwner(this.commands, this.environment, record.nativeId)
+          : this.#ensureNoExternalOwner(record.nativeId),
     });
     if (!settled) return false;
     this.#save(record);
@@ -6111,7 +6118,11 @@ export class ClaudeManagedReadOwner {
     const record = this.#load(id);
     const version = supportsClaudeManagedRunner() && (await this.#installationVersion()) !== null;
     const owned = Boolean(record && !record.released);
-    const reconcileBlock = owned ? claudeReconcileBlockReason(record) : null;
+    const reconcileBlock = !supportsClaudeReconcile(record)
+      ? REMOTE_ERROR_CODES.platformUnsupported
+      : owned
+        ? claudeReconcileBlockReason(record)
+        : null;
     const continuable = !live.ownershipReason && live.status !== "outcome-unknown";
     const host = owned ? this.#hostState.read(id) : null;
     const schedule = host && claudeScheduleView(host);

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import {
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
+import { startBackend, startHost } from "./session-baseline/harness";
 
 it("claims the reconcile request before releasing either session's fence", async () => {
   const data = mkdtempSync(join(tmpdir(), "claude-reconcile-"));
@@ -201,3 +202,86 @@ it("keeps a protocol stop or a mis-scoped receipt from retiring any of the batch
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+it.skipIf(process.platform !== "win32")(
+  "Windows reconciles proven steering through desktop and paired Web without enabling sends",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-windows-steer-recovery-")));
+    const dataDir = join(root, "data");
+    const workspace = join(root, "workspace");
+    const home = join(root, "home");
+    const config = join(home, ".claude");
+    let backend: Awaited<ReturnType<typeof startBackend>> | undefined;
+    let host: Awaited<ReturnType<typeof startHost>> | undefined;
+    try {
+      mkdirSync(workspace);
+      mkdirSync(config, { recursive: true });
+      backend = await startBackend({
+        data: dataDir,
+        workspace,
+        environment: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: join(root, "bin") },
+      });
+      const { record, inputIds, original, owner } = interruptedSteering(dataDir, ["steer"]);
+      record.workspace = record.registeredWorkspace = workspace;
+      record.home = config;
+      const stateDir = join(dataDir, "claude-managed");
+      mkdirSync(stateDir, { recursive: true });
+      const file = join(stateDir, `${record.id}.json`);
+      const withoutProof = structuredClone(record);
+      delete withoutProof.snapshot.steeringRecovery;
+      writeFileSync(file, JSON.stringify(withoutProof));
+      host = await startHost({ root, workspace, rpc: backend.rpc, verifiedClaudeManaged: false });
+      const capabilities = `/managed/capabilities?agent=claude-code&sessionId=${record.id}`;
+      expect(await host.desktop(capabilities)).toMatchObject({
+        status: 200,
+        body: { features: { reconcile: { available: false } } },
+      });
+      writeFileSync(file, JSON.stringify(record));
+      const available = {
+        status: 200,
+        body: {
+          status: "outcome-unknown",
+          features: { reconcile: { available: true }, send: { available: false } },
+        },
+      };
+      expect(await host.desktop(capabilities)).toMatchObject(available);
+      expect(await host.http(capabilities)).toMatchObject(available);
+
+      const request = {
+        agent: "claude-code",
+        sessionId: record.id,
+        bootId: host.bootId,
+        requestId: randomUUID(),
+      };
+      const result = await host.http("/managed/reconcile", request);
+      expect(result).toMatchObject({ status: 200, body: { reconciled: true } });
+      expect(await host.http("/managed/reconcile", request)).toEqual(result);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+        completedRequests: [original],
+        snapshot: { status: "idle" },
+      });
+      expect(readControlReceipt(dataDir, { requestId: original, deviceId: owner })).toMatchObject({
+        status: "accepted",
+        completionObserved: true,
+      });
+      expect(
+        readControlReceipt(dataDir, { requestId: inputIds[0]!, deviceId: owner }),
+      ).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command" },
+      });
+      expect(await host.desktop(capabilities)).toMatchObject({
+        status: 200,
+        body: {
+          status: "idle",
+          features: { reconcile: { available: false }, send: { available: false } },
+        },
+      });
+    } finally {
+      await host?.dispose();
+      await backend?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

@@ -4324,7 +4324,8 @@ export class WebAccessService {
               "context",
               "resources",
             ].includes(operation) ||
-            (verified && this.controlsEnabled(sessionId, device));
+            ((verified || (operation === "reconcile" && data.executionMode === "claude-managed")) &&
+              this.controlsEnabled(sessionId, device));
           const allowed =
             permission &&
             device[permission] === true &&
@@ -5979,7 +5980,7 @@ export class WebAccessService {
             return undefined;
         }
       })();
-    if (agent === "claude-code" && !this.options.verifiedClaudeManaged)
+    if (agent === "claude-code" && !this.options.verifiedClaudeManaged && operation !== "reconcile")
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
     if (agent === "deepseek-harness" && this.options.verifiedDshFollower !== true)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);

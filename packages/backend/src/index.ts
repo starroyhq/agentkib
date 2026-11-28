@@ -1820,13 +1820,18 @@ export class TypeScriptBackend {
           this.#sessionIndex!.invalidate();
           this.#catalogChanged();
         }
-        writePreferences(this.#dataDir, {
-          [keys[method]!]: params[aliases[0]!],
-          ...(method === RUNTIME_METHODS.setQuotaAutoRefresh
-            ? { quota_auto_refresh_prompt_seen: true }
-            : {}),
-        });
-        if (method === RUNTIME_METHODS.setSessionIndexEnabled) this.#scope.registryChanged();
+        writePreferences(
+          this.#dataDir,
+          {
+            [keys[method]!]: params[aliases[0]!],
+            ...(method === RUNTIME_METHODS.setQuotaAutoRefresh
+              ? { quota_auto_refresh_prompt_seen: true }
+              : {}),
+          },
+          method === RUNTIME_METHODS.setSessionIndexEnabled
+            ? this.#scope.registryChanged
+            : undefined,
+        );
         if (method === RUNTIME_METHODS.setQuotaAutoRefresh)
           this.#quota!.setCostAutoRefresh(params[aliases[0]!] === true);
         if (method === RUNTIME_METHODS.setSessionIndexEnabled && !params[aliases[0]!]) {

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -431,6 +432,37 @@ describe("runtime scope registry", () => {
       indexEnabled: true,
       digest: version.digest,
     });
+  });
+
+  it("publishes a persisted indexing change even if cleaning up its temp path fails", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const before = await desktop.request<ScopeVersion>("scope.version");
+    const events: unknown[] = [];
+    desktop.frames.on("frame", (frame) => {
+      if (frame.method === "scope.changed") events.push(frame.params);
+    });
+    const cleanup = fs.rmSync;
+    const failure = vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target).startsWith(path.join(runtime.dataDir, "preferences.json.")))
+        throw new Error("injected preferences temp cleanup failure");
+      cleanup(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      await expect(
+        desktop.request(RUNTIME_METHODS.setSessionIndexEnabled, { enabled: false }),
+      ).rejects.toThrow("injected preferences temp cleanup failure");
+    } finally {
+      failure.mockRestore();
+      syncBuiltinESMExports();
+    }
+    const after = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(after).toMatchObject({ registry: before.registry + 1, indexEnabled: false });
+    expect(after.digest).not.toBe(before.digest);
+    expect(events).toEqual([
+      { boot: before.boot, registry: before.registry + 1, attribution: before.attribution },
+    ]);
   });
 
   it("keeps both versions unchanged when a native scan indexes a new session", async () => {

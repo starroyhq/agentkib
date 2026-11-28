@@ -2964,7 +2964,7 @@ describe.skipIf(process.platform === "win32")(
 
     it("confirms tools only for the current lease, role and complete offer", async () => {
       const lead = terminalLead(true);
-      const f = await fixture(1000, lead.lead);
+      const f = await fixture(1000, lead.lead, undefined, undefined, "0.5.14");
       const id = f.target.sessionId;
       const ready = () => f.bridge.leadToolsReady(id);
       const poll = async (ack: string | null, settings = true) =>
@@ -2978,28 +2978,30 @@ describe.skipIf(process.platform === "win32")(
       expect(ready()).toBeNull();
       expect(await poll(null)).toEqual({ commands: [], lead: null });
       expect(f.bridge.leadCapable(id)).toBe(true);
+      expect(ready()).toBeNull();
       lead.setLeading(true);
       f.bridge.leadChanged(id);
-      expect(ready()).toBe(false);
+      expect(ready()).toBeNull();
       const first = (await poll(null)).lead.toolsRegistrationId;
       expect(first).toEqual(expect.any(String));
+      expect(ready()).toBeNull();
       await poll(first);
       expect(ready()).toBe(true);
 
       const changed = (await poll(first, false)).lead.toolsRegistrationId;
       expect(changed).not.toBe(first);
-      expect(ready()).toBe(false);
+      expect(ready()).toBeNull();
       await poll(changed, false);
       expect(ready()).toBe(true);
 
       lead.setLeading(false);
       f.bridge.leadChanged(id);
-      expect(ready()).toBe(false);
+      expect(ready()).toBeNull();
       lead.setLeading(true);
       f.bridge.leadChanged(id);
       const reassigned = (await poll(changed, false)).lead.toolsRegistrationId;
       expect(reassigned).not.toBe(changed);
-      expect(ready()).toBe(false);
+      expect(ready()).toBeNull();
       await poll(reassigned, false);
       expect(ready()).toBe(true);
 
@@ -3008,9 +3010,30 @@ describe.skipIf(process.platform === "win32")(
       expect(ready()).toBeNull();
       const reconnect = (await poll(reassigned, false)).lead.toolsRegistrationId;
       expect(reconnect).not.toBe(reassigned);
-      expect(ready()).toBe(false);
+      expect(ready()).toBeNull();
       await poll(reconnect, false);
       expect(ready()).toBe(true);
+    });
+
+    it("reports tools unready when the terminal explicitly cannot register them", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      const f = await fixture(1000, lead.lead, undefined, undefined, "0.5.14");
+      const id = f.target.sessionId;
+      const offer = await leadPoll(f, { leadToolsRegistration: null });
+      const first = offer.body.lead.toolsRegistrationId;
+      const refused = await leadPoll(f, { leadTools: false, leadToolsRegistration: null });
+      expect(refused.body).toEqual({ commands: [] });
+      expect(f.bridge.leadCapable(id)).toBe(false);
+      expect(f.bridge.leadToolsReady(id)).toBe(false);
+
+      const renewed = await leadPoll(f, { leadToolsRegistration: first });
+      const replacement = renewed.body.lead.toolsRegistrationId;
+      expect(replacement).toEqual(expect.any(String));
+      expect(replacement).not.toBe(first);
+      expect(f.bridge.leadToolsReady(id)).toBeNull();
+      await leadPoll(f, { leadToolsRegistration: replacement });
+      expect(f.bridge.leadToolsReady(id)).toBe(true);
     });
 
     it("keeps older terminal leads eligible without inferring registration", async () => {

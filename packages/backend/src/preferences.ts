@@ -40,7 +40,11 @@ export function writePreference(dataDir: string, key: string, value: unknown): v
   writePreferences(dataDir, { [key]: value });
 }
 
-export function writePreferences(dataDir: string, changes: Record<string, unknown>): void {
+export function writePreferences(
+  dataDir: string,
+  changes: Record<string, unknown>,
+  onReplaced?: () => void,
+): void {
   const preferences = { ...readPreferences(dataDir), ...changes };
   mkdirSync(dataDir, { recursive: true });
   const destination = path.join(dataDir, "preferences.json");
@@ -48,6 +52,7 @@ export function writePreferences(dataDir: string, changes: Record<string, unknow
   try {
     writeFileSync(temporary, `${JSON.stringify(preferences, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, destination);
+    onReplaced?.();
   } finally {
     rmSync(temporary, { force: true });
   }

@@ -58,6 +58,8 @@ import {
   TaskContext,
 } from "../../../packages/backend/src/task-executor";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { assignmentReplyScope } from "../../../packages/backend/src/assignment-reply-scope";
+import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
@@ -113,14 +115,20 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture(symlinkedHome = false, readCheckouts?: CatalogCheckoutRead) {
+function fixture(
+  symlinkedHome = false,
+  readCheckouts?: CatalogCheckoutRead,
+  scope?: ScopeVersions,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-managed-catalog-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home"),
     workspace = path.join(root, "project");
   mkdirSync(home);
   mkdirSync(workspace);
-  const store = new BackendStore(path.join(root, "agentkib.db"));
+  const store = new BackendStore(path.join(root, "agentkib.db"), {
+    onSessionAttributionChanged: scope?.attributionChanged,
+  });
   cleanups.push(() => store.close());
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
@@ -204,11 +212,13 @@ function fixture(symlinkedHome = false, readCheckouts?: CatalogCheckoutRead) {
       .run(native, file, cwd, `Native ${source}`, source, "user", fork);
     return file;
   }
-  function sync() {
+  function sync(workspaceId = "workspace") {
     store.sessions.sync(
-      "workspace",
+      workspaceId,
       "codex",
-      new CodexSessions(environment).list(workspace).sessions.map((source) => source.session),
+      new CodexSessions(environment)
+        .list(store.workspacePath(workspaceId))
+        .sessions.map(({ session, cwd }) => workspaceId === "workspace" ? session : { ...session, cwd }),
     );
   }
   function saveOwners(records: ManagedCatalogRecord[]) {
@@ -1430,6 +1440,92 @@ describe("managed directory ownership", () => {
         { catalogScopes: () => [] },
       ),
     ).toEqual({ handled: true, session: null });
+  });
+
+  it.each(["same", "other"] as const)(
+    "versions the first native index entry only if it changes the managed scope (%s workspace)",
+    async (placement) => {
+      const notify = vi.fn();
+      const scope = new ScopeVersions(notify);
+      const f = fixture(false, undefined, scope);
+      const other = path.join(f.root, "other");
+      mkdirSync(other);
+      f.store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "other",
+        other,
+        "Other",
+        "healthy",
+        f.owner.created_at,
+      );
+      const sessionId = f.store.sessions.id("codex", f.owner.native_id!);
+      f.saveOwners([{ ...f.owner, id: sessionId, adopted: true }]);
+      const lookup = () =>
+        f.web.catalogScope(sessionId, { catalogScopes: () => [] });
+      const before = scope.version(f.store.workspaces, f.root);
+      expect(f.store.sessions.get(sessionId)).toBeNull();
+      expect(await lookup()).toEqual({
+        handled: true,
+        session: { id: sessionId, workspace_id: "workspace", agent: "codex", workspaceRegistered: true },
+      });
+      const same = placement === "same";
+      f.addNative(f.owner.native_id!, "vscode", null, same ? f.workspace : other);
+      notify.mockImplementation(() => expect(f.store.sql.database.isTransaction).toBe(false));
+      f.sync(same ? "workspace" : "other");
+      expect(await lookup()).toEqual({
+        handled: true,
+        session: same
+          ? { id: sessionId, workspace_id: "workspace", agent: "codex", workspaceRegistered: true }
+          : null,
+      });
+      const { digest, ...stamp } = before;
+      const after = { ...stamp, attribution: before.attribution + Number(!same) };
+      expect(scope.version(f.store.workspaces, f.root)).toEqual({ ...after, digest });
+      expect(notify.mock.calls).toEqual(same ? [] : [["scope.changed", after]]);
+      f.addNative("11111111-2222-4333-8444-555555555555", "vscode", null, same ? f.workspace : other);
+      f.sync(same ? "workspace" : "other");
+      expect(scope.version(f.store.workspaces, f.root)).toEqual({ ...after, digest });
+      expect(notify).toHaveBeenCalledTimes(same ? 0 : 1);
+    },
+  );
+
+  it("versions a first indexed alias that invalidates an existing managed assignment scope", () => {
+    const notify = vi.fn();
+    const scope = new ScopeVersions(notify);
+    const f = fixture(false, undefined, scope);
+    const nested = path.join(f.workspace, "nested");
+    mkdirSync(nested);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "nested",
+      nested,
+      "Nested",
+      "healthy",
+      f.owner.created_at,
+    );
+    const alias = f.store.sessions.id("codex", f.owner.native_id!);
+    f.saveOwners([f.owner]);
+    f.addNative(f.owner.native_id!.toUpperCase(), "vscode", null, nested);
+    const nativeAlias = f.store.sessions.id("codex", f.owner.native_id!.toUpperCase());
+    const lookup = () => assignmentReplyScope(
+      { operation: "assignment-reply-scope", sessionIds: [nativeAlias] },
+      f.store,
+      f.readers,
+      f.root,
+      { catalog: () => [] },
+      true,
+    );
+    expect(nativeAlias).not.toBe(alias);
+    expect(f.store.sessions.get(nativeAlias)).toBeNull();
+    expect(lookup().sessions).toEqual([
+      { id: f.owner.id, workspace_id: "workspace", indexedSessionIds: [nativeAlias] },
+    ]);
+    const { digest, ...before } = scope.version(f.store.workspaces, f.root);
+    f.sync("nested");
+    expect(lookup().sessions).toEqual([]);
+    const after = { ...before, attribution: before.attribution + 1 };
+    expect(scope.version(f.store.workspaces, f.root)).toEqual({ ...after, digest });
+    expect(notify.mock.calls).toEqual([["scope.changed", after]]);
   });
 
   it.each([true, false])(

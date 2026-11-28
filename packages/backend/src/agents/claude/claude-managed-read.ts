@@ -4852,8 +4852,11 @@ export class ClaudeManagedReadOwner {
 
   #save(record: ClaudeRecord, attributionChanged = false): void {
     this.#privateDirectory(true);
-    writeClaudeRecord(this.#path(record.id), record);
-    if (attributionChanged) this.#attributionChanged?.();
+    writeClaudeRecord(
+      this.#path(record.id),
+      record,
+      attributionChanged ? this.#attributionChanged : undefined,
+    );
   }
 
   #listRecords(): ClaudeRecord[] {

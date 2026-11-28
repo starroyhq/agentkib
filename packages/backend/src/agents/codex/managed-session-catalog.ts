@@ -61,7 +61,10 @@ export function readManagedCatalog(dataDir: string): ManagedCatalog {
   };
 }
 
-export function hasManagedCatalogWorkspace(store: BackendStore, record: ManagedCatalogRecord) {
+export function hasManagedCatalogWorkspace(
+  store: Pick<BackendStore, "workspacePath">,
+  record: Pick<ManagedCatalogRecord, "workspace_id" | "workspace">,
+) {
   try {
     return (
       path.isAbsolute(record.workspace) &&

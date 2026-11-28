@@ -8,8 +8,10 @@ import { timestamp } from "./timestamps";
 import type { WorkspaceStorage } from "./storage";
 export { timestamp } from "./timestamps";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
+import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -72,6 +74,10 @@ export class BackendStore {
         this.sql,
         (id) => this.workspacePath(id),
         onSessionAttributionChanged,
+        onSessionAttributionChanged && databasePath !== ":memory:"
+          ? (workspace, candidates) =>
+              newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+          : undefined,
       );
     } catch (error) {
       this.#database.close();

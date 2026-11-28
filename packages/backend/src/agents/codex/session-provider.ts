@@ -69,7 +69,6 @@ import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
   type CodexFollowerState,
-  type FollowerModelSettings,
 } from "./codex-follower-state";
 import type { CodexFollowerStream } from "./codex-follower-stream";
 import {

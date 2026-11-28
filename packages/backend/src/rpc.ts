@@ -41,14 +41,25 @@ export function rpcFailure(id: unknown, error: unknown) {
   };
 }
 
+export function invalidParams(detail: string): never {
+  throw new RpcFault(
+    REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
+    "Invalid method parameters",
+    {
+      detail,
+    },
+  );
+}
+
+export function objectParams(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    invalidParams("Parameters must be an object");
+  return value as Record<string, unknown>;
+}
+
 export function parameters<T extends z.ZodType>(schema: T, value: unknown): z.infer<T> {
   const parsed = schema.safeParse(value);
-  if (!parsed.success)
-    throw new RpcFault(
-      REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
-      "Invalid method parameters",
-      { detail: parsed.error.message },
-    );
+  if (!parsed.success) invalidParams(parsed.error.message);
   return parsed.data;
 }
 export const optionalString = z.string().nullable().optional();

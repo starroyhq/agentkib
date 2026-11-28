@@ -126,6 +126,7 @@ import type {
   SessionProjectAgentCapabilities,
   SessionProviderDeclaration,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export type {
@@ -187,6 +188,7 @@ export type {
   SessionQuestionReplyFields,
   SessionQueueAction,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export {
@@ -485,16 +487,6 @@ export interface UsageLimitNotice {
   /** Automatic continues sent since the person last sent something. */
   autoContinues: number;
 }
-/** Host queue state, independent of the running turn and Project Agent delegation. */
-export interface SessionSchedule {
-  paused: boolean;
-  reason: string | null;
-  /** Queue revision only. Session controls use the live revision. */
-  revision: number;
-  /** The original queued dispatch needs verification before resuming. */
-  requiresReconcile?: true;
-}
-
 export interface Live {
   sessionId: string;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */

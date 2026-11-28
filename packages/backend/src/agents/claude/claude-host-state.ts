@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES, type ClaudePermissionMode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CONTROL_OUTCOMES,
+  type ClaudePermissionMode,
+  type SessionSchedule,
+} from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import {
   dispatchManagedCommandInTransaction,
@@ -192,12 +196,12 @@ const unsettledWork = (item: ClaudeHostWork) =>
 export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
   state.work.some((item) => item.status === "unknown");
 
-export function claudeScheduleView(state: ClaudeHostState) {
+export function claudeScheduleView(state: ClaudeHostState): SessionSchedule {
   return {
     paused: state.paused,
     reason: state.reason,
     revision: state.revision,
-    ...(scheduleRequiresReconcile(state) && { requiresReconcile: true as const }),
+    ...(scheduleRequiresReconcile(state) && { requiresReconcile: true }),
   };
 }
 

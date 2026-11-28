@@ -6133,7 +6133,7 @@ export class ClaudeManagedReadOwner {
     const reconcileBlock = owned ? claudeReconcileBlockReason(record) : null;
     const continuable = !live.ownershipReason && live.status !== "outcome-unknown";
     const host = owned ? this.#hostState.read(id) : null;
-    const queueNeedsReconcile = host !== null && scheduleRequiresReconcile(host);
+    const schedule = host && claudeScheduleView(host);
     const writable = version && controls && owned && live.status !== "outcome-unknown";
     const idle =
       writable && live.status === "idle" && live.activity !== "compacting" && !live.ownershipReason;
@@ -6191,7 +6191,7 @@ export class ClaudeManagedReadOwner {
         this.#runners.get(id)?.hasWorker === true,
       "queue-delete": writable,
       "queue-reorder": writable,
-      "queue-resume": idle && host?.paused === true && !queueNeedsReconcile,
+      "queue-resume": idle && schedule?.paused === true && !schedule.requiresReconcile,
       "queue-pause": writable && host?.paused !== true,
       "usage-limit-cancel": writable && typeof host?.usageLimit?.continueAt === "number",
       "usage-limit-continue":
@@ -6252,7 +6252,7 @@ export class ClaudeManagedReadOwner {
           : {
               available: false,
               reason:
-                key === "queue-resume" && queueNeedsReconcile
+                key === "queue-resume" && schedule?.requiresReconcile
                   ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
                   : key === "goal-resume" && goalBudgetReason
                     ? goalBudgetReason
@@ -6267,8 +6267,7 @@ export class ClaudeManagedReadOwner {
     if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
-    const nativeId = record?.nativeId ?? live.sourceSessionId;
-    const desktopClaimed = this.#desktopClaimed(nativeId);
+    const desktopClaimed = this.#desktopClaimed(record?.nativeId ?? live.sourceSessionId);
     const deleteReason = !supportsClaudeManagedRunner()
       ? "platform-unsupported"
       : !version
@@ -6300,7 +6299,7 @@ export class ClaudeManagedReadOwner {
       execution: live.execution,
       status: live.status,
       reason: live.reason,
-      ...(host && { schedule: claudeScheduleView(host) }),
+      ...(schedule && { schedule }),
       // For the `/` menu. Clients filter it with the rules the backend enforces on send.
       commands: this.#commandCatalog(id),
       features,

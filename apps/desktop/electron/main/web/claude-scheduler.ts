@@ -139,10 +139,7 @@ export class ClaudeHostScheduler {
   }
 
   private applyRetryChanges(): void {
-    for (const id of this.releasedSessions) {
-      this.retries.delete(id);
-      this.pendingRecoveries.delete(id);
-    }
+    for (const id of this.releasedSessions) this.retries.delete(id);
     for (const [id, retry] of this.retries)
       if (this.changedDevices.has(undefined) || this.changedDevices.has(retry.deviceId))
         this.retries.delete(id);

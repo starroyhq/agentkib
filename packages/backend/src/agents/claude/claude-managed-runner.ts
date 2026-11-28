@@ -1997,13 +1997,13 @@ export class ClaudeManagedRunnerProcess {
     ) => void,
     readonly options: ClaudeRunnerOptions = {},
   ) {
-    if (process.platform !== "darwin" && process.platform !== "linux")
-      throw new Error("managed Claude process groups require Unix");
+    if (!["darwin", "linux", "win32"].includes(process.platform))
+      throw new Error("managed Claude process supervision is unavailable");
     this.state = new ClaudeRunnerState(sessionId);
     this.state.revision = revision;
     this.state.foregroundBashContract = foregroundBashContract;
-    // Background work runs in sessions of its own, which a process-group signal does not reach.
-    // Only the macOS process-tree supervisor ends it with the worker, so only there is it allowed.
+    // Keep background work on the platform where those native frames and cleanup
+    // have been verified together.
     this.state.backgroundTasksEnabled =
       options.backgroundTasks === true &&
       foregroundBashContract &&

@@ -12,7 +12,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAccessLevel } from "./service";
-import { approveLegacyBrowser } from "./legacy-pairing-fixture";
+import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
 
 // A Project Agent set up, read and managed from Web or a phone: what each device may do, and
 // that the backend hears it in that device's name.
@@ -442,6 +442,97 @@ describe("Project Agent from a paired device", () => {
       data: { error: codes.accessChanged, controlOutcome: outcomes.notDispatched },
     });
     expect(leadCalls().map(({ operation }) => operation)).toEqual(["lead-status"]);
+  });
+
+  it("keeps one device's in-flight read and assignment valid when another is revoked", async () => {
+    await startService();
+    const revoked = await phone();
+    const retained = await phone();
+    const revokedBefore = readGrantEpochs(service, revoked.cookie);
+    const retainedBefore = readGrantEpochs(service, retained.cookie);
+    const reading = deferred();
+    const assigning = deferred();
+    const settle = deferred();
+    const assigned = { ...lead, workers: [{ sessionId: "codex-worker" }] };
+    managed.mockImplementationOnce(async () => {
+      reading.release();
+      await settle.ready;
+      return {
+        capable: true,
+        remaining: 2,
+        eligibility,
+        candidates: [{ sessionId: "codex-worker", reason: null }],
+      };
+    });
+    const read = retained.api(assignmentPath);
+    let write: ReturnType<typeof retained.api> | undefined;
+    try {
+      await expect(Promise.race([reading.ready, read])).resolves.toBeUndefined();
+      managed.mockResolvedValueOnce({ lead: null }).mockImplementationOnce(async () => {
+        assigning.release();
+        await settle.ready;
+        return { lead: assigned, capable: true, eligibility };
+      });
+      write = retained.api(
+        `managed/project-agent?operation=${assignment.assignOperation}`,
+        assignWorkers(["codex-worker"]),
+      );
+      await expect(Promise.race([assigning.ready, write])).resolves.toBeUndefined();
+      await service.request({ operation: "revoke", id: revoked.id });
+      expect(readGrantEpochs(service, revoked.cookie)[2]).toBe(revokedBefore[2] + 1);
+      expect(readGrantEpochs(service, retained.cookie)).toEqual(retainedBefore);
+    } finally {
+      settle.release();
+      await Promise.allSettled([read, write]);
+    }
+    await expect(read).resolves.toMatchObject({
+      status: 200,
+      data: { candidates: [{ sessionId: "codex-worker" }] },
+    });
+    await expect(write).resolves.toMatchObject({
+      status: 200,
+      data: { lead: assigned, controlOutcome: assignment.assignSuccessOutcome },
+    });
+    expect(leadCalls().map(({ operation, deviceId }) => ({ operation, deviceId }))).toEqual(
+      [assignment.optionsOperation, "lead-status", assignment.assignOperation].map((operation) => ({
+        operation,
+        deviceId: retained.id,
+      })),
+    );
+    expect(invalidations()).toEqual([
+      {
+        operation: "schedule-invalidate",
+        deviceId: revoked.id,
+        authorizationSource: "device-revoked",
+      },
+    ]);
+  });
+
+  it("preserves the response to a dispatched pause when the device loses its control grant", async () => {
+    await startService();
+    const device = await phone();
+    const entered = deferred();
+    const finish = deferred();
+    const paused = { ...lead, paused: true, reason: "user-paused" };
+    managed.mockImplementationOnce(async () => {
+      entered.release();
+      await finish.ready;
+      return { lead: paused, capable: true };
+    });
+    const pending = device.api("managed/project-agent", {
+      sessionId: "claude-session",
+      operation: "pause",
+    });
+    try {
+      await expect(Promise.race([entered.ready, pending])).resolves.toBeUndefined();
+      expect(leadCalls()).toEqual([
+        { operation: "lead-pause", sessionId: "claude-session", deviceId: device.id },
+      ]);
+      await service.request({ operation: "set-access", id: device.id, access: "read" });
+    } finally {
+      finish.release();
+    }
+    expect(await pending).toEqual({ status: 200, data: { lead: paused, capable: true } });
   });
 
   it("returns the registered assignment refusal instead of private runtime text", async () => {

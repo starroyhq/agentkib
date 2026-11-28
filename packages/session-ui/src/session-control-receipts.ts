@@ -9,10 +9,15 @@ import {
   type SessionAction,
   type SessionActionBody,
   type SessionActionResult,
+  type SessionCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
 import type { SessionControlPending } from "./session-control";
 import { sessionQueuePanel } from "./agents/session-queue";
+
+export function canRecoverByFork(action: SessionAction, state: SessionCapabilities | undefined) {
+  return action === "fork" && state?.features["recovery-fork"]?.available === true;
+}
 
 export function settingsNoticeGroup(
   fields: Partial<SessionActionBody>,

@@ -245,17 +245,8 @@ const HANDOFF_TASK_METHODS = new Set<string>([
   RUNTIME_METHODS.launchSessionHandoff,
 ]);
 
-import { NativeMemoryOwner } from "./native-memory";
+import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
-
-const nativeMemoryQuerySchema = z
-  .object({
-    workspaceId: z.string().min(1).max(256).optional(),
-    sourceId: z.string().min(1).max(256).optional(),
-    query: z.string().max(512).optional(),
-    offset: z.number().int().min(0).max(1000000).optional(),
-  })
-  .strict();
 
 const directMethodSignal = new AbortController().signal;
 
@@ -1100,8 +1091,7 @@ export class TypeScriptBackend {
             userSpoke: (sessionId) => {
               if (this.#orchestration?.status(sessionId)) this.#orchestration.userSpoke(sessionId);
             },
-            // Its CLI's own turns count as a managed one's do; past the limit the turn stops, in
-            // the name of the device that set the Project Agent up.
+            // Its own turns count toward the limit and can stop as the device that set the lead up.
             selfTurn: (sessionId) => {
               const lead = this.#orchestration?.status(sessionId);
               if (!lead) return null;
@@ -1113,6 +1103,8 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            drainReturnedReports: (sessionId, save) =>
+              claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {
               const orchestration = this.#orchestration;
               const lead = orchestration?.status(sessionId);
@@ -1122,8 +1114,10 @@ export class TypeScriptBackend {
                 return orchestration.limitEnded(sessionId);
             },
           },
-          target: (id, nativeId, activeWorkspace) =>
-            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace),
+          target: (id, nativeId, activeWorkspace, acquiring) =>
+            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
+          acquireTerminal: (target, claim, accept) =>
+            claudeOwner.acquireNativeTerminal(target, claim, accept),
           discoveryFile: path.join(
             this.environment.AGENTKIB_HOME ??
               path.join(
@@ -1135,7 +1129,7 @@ export class TypeScriptBackend {
             "claude-bridge",
             "auto-v1.json",
           ),
-          autoTarget: async (nativeId, cwd) => {
+          autoTarget: async (nativeId, cwd, acquiring) => {
             // The terminal's directory selects the innermost registered workspace.
             const directory = canonicalize(cwd);
             const workspace = (store.listWorkspaces() as { id: string; path: string }[])
@@ -1148,7 +1142,7 @@ export class TypeScriptBackend {
             if (!store.sessions.get(id))
               await this.#sessionIndex?.refresh({ workspaceId: workspace.id, force: true });
             const target = await claudeOwner
-              .nativeBridgeTarget(id, nativeId, cwd)
+              .nativeBridgeTarget(id, nativeId, cwd, acquiring)
               .catch((error) => {
                 // A managed record can resolve without an index row. Diagnose absence only
                 // after resolution fails, and keep other identity failures generic.
@@ -1163,10 +1157,10 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: (target, forControl, bindingId) => {
+          validate: (target, forControl, bindingId, acquiring) => {
             if (readPreferences(dataDir).session_index_enabled === false)
               throw new Error("session-index-disabled");
-            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId);
+            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId, acquiring);
             if (forControl) return;
             const readers = this.#sessions!;
             const source = readers.claudeControlWorkspace(

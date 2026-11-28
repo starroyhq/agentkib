@@ -11,7 +11,7 @@ import {
 import { canonicalize } from "../../paths";
 import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
 
-const CONTROL_TRANSCRIPT_LIMIT = 128n * 1024n * 1024n;
+export const CONTROL_TRANSCRIPT_LIMIT = 128n * 1024n * 1024n;
 type ClaudeTranscriptProof = {
   key: string;
   transcript: string;

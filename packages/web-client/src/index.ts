@@ -734,6 +734,7 @@ export interface SessionCapabilities {
       | SessionAction
       | "reconcile"
       | "end-process"
+      | "recovery-fork"
       | "release"
       | "settings-state"
       | "goal"

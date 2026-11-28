@@ -812,15 +812,21 @@ export function readUnknownManagedCommands(
   return queryManagedCommands(dataDir, sessionId).map(({ command }) => command);
 }
 
-export function readPendingManagedCommands(dataDir: string, sessionId: string): PendingManagedCommand[] {
-  return queryManagedCommands(dataDir, sessionId, true).map(({ command, phase }) => ({ ...command, phase }));
+export function readPendingManagedCommands(
+  dataDir: string,
+  sessionId: string,
+): PendingManagedCommand[] {
+  return queryManagedCommands(dataDir, sessionId, true).map(({ command, phase }) => ({
+    ...command,
+    phase,
+  }));
 }
 
 /** Read the durable fences for a whole directory from one ledger snapshot. */
 export function readUnknownManagedCommandsBySession(dataDir: string) {
   const commands = new Map<string, UnknownManagedCommand[]>();
   try {
-  for (const { sessionId, command } of queryManagedCommands(dataDir)) {
+    for (const { sessionId, command } of queryManagedCommands(dataDir)) {
       const known = commands.get(sessionId);
       if (known) known.push(command);
       else commands.set(sessionId, [command]);

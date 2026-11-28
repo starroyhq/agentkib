@@ -1060,6 +1060,51 @@ describe("desktop embedded conversation", () => {
       return fixture;
     }
 
+    it("ends only the host-confirmed owned process for the displayed revision", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+        sendEnabled: false,
+      };
+      const recover = vi.fn(async (_body: ManagedActionBody) => ({
+        status: 200,
+        body: { reconciled: true },
+      }));
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "managed/reconcile") return recover(body as ManagedActionBody);
+          if (path.startsWith("managed/capabilities?"))
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                features: {
+                  reconcile: { available: false, reason: "claude-owner-check-unavailable" },
+                  "end-process": { available: true },
+                },
+              },
+            };
+          return original(path, body);
+        });
+      });
+      const stop = await screen.findByRole("button", { name: "结束进程" });
+      expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+      await act(async () => fireEvent.click(stop));
+      expect(recover).toHaveBeenCalledExactlyOnceWith({
+        agent: "claude-code",
+        sessionId: initial.sessionId,
+        bootId: "boot",
+        endOwnedProcess: true,
+        expectedRevision: 7,
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      });
+    });
+
     it.each([undefined, false])(
       "does not release an old or unavailable Claude terminal handover (%s)",
       async (available) => {

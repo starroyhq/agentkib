@@ -4288,6 +4288,8 @@ export class WebAccessService {
       "queue-resume": "advancedControl",
       steer: "advancedControl",
       fork: "manage",
+      "recovery-fork": "manage",
+      "end-process": "manage",
       rename: "organize",
       archive: "organize",
       unarchive: "organize",
@@ -4310,6 +4312,7 @@ export class WebAccessService {
             "approve",
             "release",
             "reconcile",
+            "end-process",
             "inspect",
           ].includes(operation);
           const transport = this.options.mode !== "lan" || !advanced;
@@ -4334,7 +4337,7 @@ export class WebAccessService {
             ((!["usage", "settings-state", "goal", "context", "resources"].includes(operation) &&
               !operation.startsWith("goal-")) ||
               this.isFullAccess(device)) &&
-            (operation !== "fork" || device.organize === true) &&
+            (!["fork", "recovery-fork"].includes(operation) || device.organize === true) &&
             transport &&
             execution &&
             (operation !== "open-model-picker" || data.executionMode === "claude-follower") &&

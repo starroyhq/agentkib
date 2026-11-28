@@ -3,7 +3,7 @@ import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeForegroundProcess } from "./claude-session-owner";
 
 export function assertNewClaudeForeground(
-  record: ClaudeRecord,
+  record: Pick<ClaudeRecord, "terminalHandoverAt" | "terminalHandoverInstanceId">,
   foreground: ClaudeForegroundProcess | undefined,
   instanceId?: string,
 ): asserts foreground is ClaudeForegroundProcess {

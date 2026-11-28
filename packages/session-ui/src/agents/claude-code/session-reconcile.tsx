@@ -141,7 +141,7 @@ export function ClaudeSessionReconcile({
     canRefresh &&
     access.device?.manage &&
     capabilities?.sessionId === sessionId &&
-    capabilities.features.fork?.available === true &&
+    capabilities.features["recovery-fork"]?.available === true &&
     fork !== undefined;
   const copy = claudeConnectionCopy[locale];
   const recovery = recoveryCopy[locale];

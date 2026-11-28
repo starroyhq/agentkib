@@ -1,5 +1,9 @@
 import { isClaudePermissionMode } from "@agentkib/runtime-protocol";
-import { canSteerClaudeQueueItem, type ClaudeHostState, type ClaudeSettings } from "./claude-host-state";
+import {
+  canSteerClaudeQueueItem,
+  type ClaudeHostState,
+  type ClaudeSettings,
+} from "./claude-host-state";
 
 export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
   return {
@@ -30,7 +34,10 @@ export function projectClaudeQueue(state: ClaudeHostState): Record<string, unkno
   };
 }
 
-export function readClaudeSettingsInput(value: Record<string, unknown>, previous: ClaudeSettings = {}): ClaudeSettings {
+export function readClaudeSettingsInput(
+  value: Record<string, unknown>,
+  previous: ClaudeSettings = {},
+): ClaudeSettings {
   if (value.resetDefaults === true) return {};
   const result = { ...previous };
   if (value.model !== undefined) {
@@ -51,4 +58,3 @@ export function readClaudeSettingsInput(value: Record<string, unknown>, previous
   }
   return result;
 }
-

@@ -169,7 +169,11 @@ export class ClaudeSessionOwnerProbe {
         typeof value.procStart === "string" &&
         normalizedStart(value.procStart) === processRow.start,
     );
-    if (!foreground || this.#evaluate(report, nativeId, managedPid, owner.pid).kind !== "idle")
+    if (
+      !foreground ||
+      this.#evaluate(report, nativeId, workspace === undefined ? owner.pid : managedPid, owner.pid)
+        .kind !== "idle"
+    )
       return;
     return { pid: owner.pid, start: processRow.start };
   }

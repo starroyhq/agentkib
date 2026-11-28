@@ -1,4 +1,12 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+} from "node:fs";
 import path from "node:path";
 import type { ClaudeCommandEntry } from "@agentkib/runtime-protocol";
 import { canonicalize } from "../../paths";
@@ -7,14 +15,23 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function claudeResourceInput(workspace: string, content: unknown, references: unknown, commands: () => readonly ClaudeCommandEntry[]): unknown {
+export function claudeResourceInput(
+  workspace: string,
+  content: unknown,
+  references: unknown,
+  commands: () => readonly ClaudeCommandEntry[],
+): unknown {
   if (references === undefined || (Array.isArray(references) && references.length === 0))
     return content;
   if (!Array.isArray(references) || references.length > 32)
     throw new Error("invalid-resource-references");
   const pieces: string[] = [];
   for (const reference of references) {
-    if (!isObject(reference) || typeof reference.kind !== "string" || !["file", "directory", "skill"].includes(reference.kind))
+    if (
+      !isObject(reference) ||
+      typeof reference.kind !== "string" ||
+      !["file", "directory", "skill"].includes(reference.kind)
+    )
       throw new Error("unsupported-resource-reference");
     if (reference.kind === "skill") {
       const skill = claudeProjectSkills(workspace, commands()).find(
@@ -130,4 +147,3 @@ export function claudeProjectSkills(
     }
   });
 }
-

@@ -1307,7 +1307,6 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("Claude startup cleanup identity unconfirmed");
     this.#validate(current);
-    this.sessions.verifiedClaudeControlTarget(current.nativeId, current.workspace);
     const database = openManagedLedger(this.dataDir);
     if (!database) throw new Error("session-unavailable");
     try {
@@ -4312,10 +4311,14 @@ export class ClaudeManagedReadOwner {
           deviceId: value.deviceId,
           workspaceId: record.workspaceId,
           runtimeBootId: this.bootId,
+          ...(end ? { expectedRevision: value.expectedRevision } : {}),
         },
         read,
-        async () => {
+        async (live) => {
           if (runner) {
+            if (live.revision !== value.expectedRevision || this.#runners.get(id) !== runner)
+              return false;
+            receipt.dispatch();
             try {
               await runner.shutdown();
             } catch {
@@ -5836,12 +5839,9 @@ export class ClaudeManagedReadOwner {
           }
         }
       } else if (record?.terminalHandover && record.released) {
-        const foreground = await this.#ownership.foregroundProcess(
-          record.nativeId,
-          undefined,
-          null,
-          record.workspace,
-        );
+        const foreground = await this.#ownership
+          .foregroundProcess(record.nativeId, undefined, null, record.workspace)
+          .catch(() => undefined);
         assertNewClaudeForeground(record, foreground, claim.instanceId);
       }
       this.validateNativeBridgeTarget(target, true, claim.bindingId);
@@ -5889,12 +5889,9 @@ export class ClaudeManagedReadOwner {
         claudeCommandUnconfirmed(this.dataDir, id, phase))
     )
       throw new Error("held:input-pending");
-    const foreground = await this.#ownership.foregroundProcess(
-      record.nativeId,
-      share,
-      runner?.processId,
-      record.workspace,
-    );
+    const foreground = await this.#ownership
+      .foregroundProcess(record.nativeId, share, runner?.processId, record.workspace)
+      .catch(() => undefined);
     assertNewClaudeForeground(record, foreground, claim?.instanceId);
     claim?.assertAuthorized();
     if (runner?.hasWorker) {
@@ -5906,15 +5903,13 @@ export class ClaudeManagedReadOwner {
     }
     const current = this.#load(id);
     if (!current || current.released || this.#shuttingDown) return false;
-    const confirmed = await this.#ownership.foregroundProcess(
-      current.nativeId,
-      undefined,
-      null,
-      current.workspace,
-    );
+    const confirmed = await this.#ownership
+      .foregroundProcess(current.nativeId, undefined, null, current.workspace)
+      .catch(() => undefined);
     if (confirmed?.pid !== foreground.pid || confirmed.start !== foreground.start)
       throw new Error("held:terminal-unverified");
     this.#validate(current);
+    this.sessions.verifiedClaudeControlTarget(current.nativeId, current.workspace);
     claim?.assertAuthorized();
     if (
       this.#hostState
@@ -6088,6 +6083,8 @@ export class ClaudeManagedReadOwner {
     const idleTurn = writable && live.status === "idle" && live.activity !== "compacting";
     const idle = idleTurn && !live.ownershipReason;
     const unconfirmed = fenced("send");
+    const recoveryFork =
+      record !== null && live.status === "outcome-unknown" && this.#canForkRecovery(record);
     const inactiveDraft =
       version && controls && this.#inactiveDraftAvailable(id, live) && !unconfirmed;
     const readableResources =
@@ -6166,8 +6163,7 @@ export class ClaudeManagedReadOwner {
         controls &&
         live.activity !== "compacting" &&
         record?.fresh !== true &&
-        (live.status === "idle" ||
-          (record !== null && live.status === "outcome-unknown" && this.#canForkRecovery(record))),
+        (live.status === "idle" || recoveryFork),
       rename: owned
         ? idle && supportsClaudeVersion(this.#version?.value ?? "", "2.1.286")
         : controls,
@@ -6229,6 +6225,7 @@ export class ClaudeManagedReadOwner {
       ]),
     );
     if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
+    if (recoveryFork && map.fork) features["recovery-fork"] = { available: true };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
     const nativeId = record?.nativeId ?? live.sourceSessionId;
@@ -6258,7 +6255,12 @@ export class ClaudeManagedReadOwner {
     features.delete = deleteReason
       ? { available: false, reason: deleteReason }
       : { available: true };
-    if (controls && live.status === "outcome-unknown" && this.#runners.get(id)?.canEndOwnedProcess)
+    if (
+      controls &&
+      live.status === "outcome-unknown" &&
+      this.#ownerLocks.has(id) &&
+      this.#runners.get(id)?.canEndOwnedProcess
+    )
       features["end-process"] = { available: true };
     return {
       sessionId: id,

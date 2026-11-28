@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
+import { deferred } from "@/test/deferred";
 import "@testing-library/jest-dom/vitest";
 import { Suspense } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/core/api";
 import { initializeI18n, tr } from "@/core/i18n";
@@ -11,6 +13,7 @@ import type {
   ContextDoctorSummary,
   ConversationSessionSummary,
   RuntimeInfo,
+  ScanRoot,
   WorkspaceSummary,
 } from "@/core/types";
 import {
@@ -49,7 +52,7 @@ vi.mock("@/core/api", () => ({
     pickDirectory: vi.fn(),
     addWorkspace: vi.fn(),
     addScanRoot: vi.fn(),
-    requestRefresh: vi.fn(),
+    requestDiscoveryAndWait: vi.fn(),
     workspaceSessions: vi.fn(),
     refreshWorkspaceSessions: vi.fn(),
     setSessionIndexEnabled: vi.fn(),
@@ -90,6 +93,14 @@ const workspace: WorkspaceSummary = {
   sources: [],
   asset_count: 0,
   warning_count: 0,
+};
+
+const scanRoot: ScanRoot = {
+  id: "scan-root",
+  path: "/project",
+  enabled: true,
+  max_depth: 5,
+  created_at: "2026-11-28T00:00:00Z",
 };
 
 function Harness() {
@@ -137,12 +148,18 @@ describe("home add actions", () => {
     doubles.navigate.mockResolvedValue(undefined);
     vi.mocked(api.pickDirectory).mockResolvedValue("/project");
     vi.mocked(api.addWorkspace).mockResolvedValue(workspace);
-    vi.mocked(api.addScanRoot).mockResolvedValue({} as Awaited<ReturnType<typeof api.addScanRoot>>);
-    vi.mocked(api.requestRefresh).mockResolvedValue(
-      {} as Awaited<ReturnType<typeof api.requestRefresh>>,
-    );
+    vi.mocked(api.addScanRoot).mockResolvedValue(scanRoot);
+    vi.mocked(api.requestDiscoveryAndWait).mockResolvedValue({
+      kind: "discovery",
+      disposition: "queued",
+      request_id: "discovery",
+      status: { kind: "discovery", state: "succeeded" },
+    });
   });
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
 
   it("opens the workspaces that need attention from the upkeep card without checking tools", async () => {
     doubles.workspaces = [workspace];
@@ -269,7 +286,7 @@ describe("home add actions", () => {
     expect(api.pickDirectory).toHaveBeenCalledWith(tr("dialog.addWorkspace"));
     expect(api.addWorkspace).toHaveBeenCalledWith("/project");
     expect(api.addScanRoot).not.toHaveBeenCalled();
-    expect(api.requestRefresh).not.toHaveBeenCalled();
+    expect(api.requestDiscoveryAndWait).not.toHaveBeenCalled();
     expect(invalidate).toHaveBeenCalledWith({ queryKey: homeKeys.all });
     expect(useWorkspaceStore.getState().selectedWorkspace).toEqual(workspace);
   });
@@ -277,12 +294,48 @@ describe("home add actions", () => {
   it("adds a scan folder and refreshes discovery without opening a workspace", async () => {
     const { invalidate } = await renderHome();
     fireEvent.click(screen.getByRole("button", { name: tr("home.addScanRoot") }));
-    await waitFor(() => expect(api.requestRefresh).toHaveBeenCalledWith("discovery", true));
+    await waitFor(() => expect(api.requestDiscoveryAndWait).toHaveBeenCalledWith());
     expect(api.pickDirectory).toHaveBeenCalledWith(tr("dialog.addScanRoot"));
     expect(api.addScanRoot).toHaveBeenCalledWith("/project", 5);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: homeKeys.scanRoots() });
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toContainEqual(
+      homeKeys.scanRoots(),
+    );
     expect(api.addWorkspace).not.toHaveBeenCalled();
     expect(doubles.navigate).not.toHaveBeenCalled();
+  });
+
+  it("confirms the directory write before reporting that discovery is busy", async () => {
+    const refreshed = deferred<Awaited<ReturnType<typeof api.requestDiscoveryAndWait>>>();
+    const discoveryRequested = deferred<void>();
+    vi.mocked(api.requestDiscoveryAndWait).mockImplementationOnce(() => {
+      discoveryRequested.resolve();
+      return refreshed.promise;
+    });
+    const success = vi.spyOn(toast, "success").mockReturnValue("directory-added");
+    const warning = vi.spyOn(toast, "warning").mockReturnValue("discovery-busy");
+
+    await renderHome();
+    const addDirectory = screen.getByRole("button", { name: tr("home.addScanRoot") });
+    await act(async () => {
+      fireEvent.click(addDirectory);
+      await discoveryRequested.promise;
+    });
+
+    expect(api.addScanRoot).toHaveBeenCalledExactlyOnceWith("/project", 5);
+    expect(success.mock.calls.map(([message]) => message)).toEqual(["Directory added"]);
+    expect(warning).not.toHaveBeenCalled();
+    expect(addDirectory).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => {
+      refreshed.reject(new Error("queue-full"));
+      await refreshed.promise.catch(() => undefined);
+    });
+
+    expect(warning.mock.calls.map(([message]) => message)).toEqual(["Discovery busy"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(api.addScanRoot).toHaveBeenCalledOnce();
+    expect(api.requestDiscoveryAndWait).toHaveBeenCalledExactlyOnceWith();
   });
 
   it("keeps the existing apply guard before selecting a workspace", async () => {
@@ -298,14 +351,16 @@ describe("home add actions", () => {
   });
 
   it("shows add failures inline and re-enables the actions for retry", async () => {
+    const success = vi.spyOn(toast, "success").mockReturnValue("directory-added");
     vi.mocked(api.addScanRoot).mockRejectedValueOnce(new Error("scan folder denied"));
     await renderHome();
     fireEvent.click(screen.getByRole("button", { name: tr("home.addScanRoot") }));
     expect(await screen.findByRole("alert")).toHaveTextContent("scan folder denied");
     expect(screen.getByRole("button", { name: tr("home.addScanRoot") })).toBeEnabled();
-    expect(api.requestRefresh).not.toHaveBeenCalled();
+    expect(success).not.toHaveBeenCalled();
+    expect(api.requestDiscoveryAndWait).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: tr("home.addScanRoot") }));
-    await waitFor(() => expect(api.requestRefresh).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.requestDiscoveryAndWait).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

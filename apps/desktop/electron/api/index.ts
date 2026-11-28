@@ -506,7 +506,7 @@ export interface DesktopApi {
     scanRoots(): Promise<ScanRoot[]>;
     addScanRoot(path: string, maxDepth: number): Promise<ScanRoot>;
     removeScanRoot(id: string): Promise<void>;
-    refreshDiscovery(force?: boolean): Promise<RefreshReceipt>;
+    refreshDiscovery(force?: boolean, waitForCurrent?: boolean): Promise<RefreshReceipt>;
     discoveryReport(): Promise<import("../../src/core/types").DiscoveryReport | undefined>;
     excludedWorkspaces(): Promise<ExcludedWorkspace[]>;
     remoteGateways(): Promise<RemoteGatewaySummary[]>;

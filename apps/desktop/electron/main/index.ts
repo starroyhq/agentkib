@@ -1079,12 +1079,12 @@ function registerHomeIpc(): void {
   forward("agentkib:home:remove-scan-root", RUNTIME_METHODS.removeScanRoot, (id: unknown) => ({
     id: requireString(id, "id"),
   }));
-  handle("agentkib:home:refresh-discovery", (_event, force: unknown) => {
-    return requireRefreshCoordinator().request(
-      "discovery",
+  handle("agentkib:home:refresh-discovery", (_event, force: unknown, waitForCurrent: unknown) =>
+    requireRefreshCoordinator().requestDiscovery(
       force === undefined ? true : requireBoolean(force, "force"),
-    );
-  });
+      waitForCurrent === undefined ? false : requireBoolean(waitForCurrent, "waitForCurrent"),
+    ),
+  );
   forward("agentkib:home:discovery-report", RUNTIME_METHODS.discoveryReport);
   forward("agentkib:home:excluded-workspaces", RUNTIME_METHODS.listExcludedWorkspaces);
   forward("agentkib:home:remote-gateways", RUNTIME_METHODS.listRemoteGateways);

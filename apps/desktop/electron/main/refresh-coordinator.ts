@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   DiscoveryReport,
   InsightsStatus,
@@ -10,7 +11,12 @@ import type {
   RuntimeInfo,
 } from "../../src/core/types";
 import { RUNTIME_METHODS } from "../generated/runtime-protocol";
-import { retryRuntimeQueueRead, RuntimeUnavailableError, type RuntimeHost } from "./runtime-host";
+import {
+  isRuntimeQueueFull,
+  retryRuntimeQueueRead,
+  RuntimeUnavailableError,
+  type RuntimeHost,
+} from "./runtime-host";
 
 const REFRESH_KINDS: RefreshKind[] = [
   "discovery",
@@ -211,6 +217,13 @@ export class ElectronRefreshCoordinator {
     return promise;
   }
 
+  requestDiscovery(force: boolean, waitForCurrent = false): Promise<RefreshReceipt> {
+    const receipt = this.request("discovery", force);
+    // Capture the task in this IPC call. An already-running acknowledgment can
+    // reach the caller after the task's final event.
+    return waitForCurrent ? (this.#active.get("discovery") ?? receipt) : receipt;
+  }
+
   requestQuota(provider?: string, force = true): Promise<RefreshReceipt> {
     if (provider === undefined) return this.request("quota", force);
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(provider))
@@ -331,7 +344,12 @@ export class ElectronRefreshCoordinator {
         ...record.status,
         state: "failed",
         finished_at: new Date().toISOString(),
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          kind === "discovery" && isRuntimeQueueFull(error)
+            ? REMOTE_ERROR_CODES.queueFull
+            : error instanceof Error
+              ? error.message
+              : String(error),
         next_allowed_at: nextAllowedAt,
       };
       if (kind === "quota") await this.#persistQuotaSchedule();

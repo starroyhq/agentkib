@@ -6,7 +6,18 @@ import {
 } from "./generated/remote-contract";
 import type { LiveSessionAgent } from "./session-providers";
 
-type Coverage = { sessionStateVersion?: unknown; sessionStateProviders?: unknown };
+export interface SessionStateAccessFields {
+  sessionStateVersion?: typeof REMOTE_FEATURE_VERSIONS.sessionStateVersion;
+  /** Providers that always project the advertised session state in this access scope. */
+  sessionStateProviders?: readonly LiveSessionAgent[];
+}
+
+export interface SessionStateLiveFields {
+  /** Whole state for a Provider covered by the current access negotiation. */
+  state?: SessionState;
+}
+
+type Coverage = Partial<Record<keyof SessionStateAccessFields, unknown>>;
 
 export type SessionStateNegotiation =
   | { kind: "legacy" }

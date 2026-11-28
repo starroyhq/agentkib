@@ -98,7 +98,8 @@ import {
   type LiveSessionAgent,
   type ManagedAgent,
   type SessionProviderCapabilities,
-  type SessionState,
+  type SessionStateAccessFields,
+  type SessionStateLiveFields,
 } from "@agentkib/runtime-protocol";
 import type {
   NotificationActivitySnapshot,
@@ -363,7 +364,7 @@ export interface LivePreviewTicket {
   url: string;
   expiresAt: number;
 }
-export interface Access {
+export interface Access extends SessionStateAccessFields {
   /** Paired clients can send notes for a managed Claude question with a selected preview. */
   answerNotesVersion?: typeof REMOTE_FEATURE_VERSIONS.answerNotesVersion;
   pushPolicyVersion?:
@@ -374,9 +375,6 @@ export interface Access {
   approvalRulesVersion?: typeof REMOTE_FEATURE_VERSIONS.approvalRulesVersion;
   readStateVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateVersion;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
-  sessionStateVersion?: typeof REMOTE_FEATURE_VERSIONS.sessionStateVersion;
-  /** Providers that always project the advertised session state in this access scope. */
-  sessionStateProviders?: readonly LiveSessionAgent[];
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
@@ -493,10 +491,8 @@ export interface UsageLimitNotice {
   /** Automatic continues sent since the person last sent something. */
   autoContinues: number;
 }
-export interface Live {
+export interface Live extends SessionStateLiveFields {
   sessionId: string;
-  /** Whole state for a Provider covered by the current access negotiation. */
-  state?: SessionState;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */
   planProgress?: SessionPlanProgress | null;
   /** Execution evidence from the provider. It does not authorize controls. */

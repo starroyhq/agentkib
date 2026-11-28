@@ -446,6 +446,7 @@ describe("session state transitions", () => {
     const running = managed({
       managedWriter: "live",
       surface: "remote",
+      permitted: new Set(controls.filter((control) => control !== "handback")),
       turn: { phase: "running", turnId: "old-turn", cause: null },
     });
     const contested = applied(transitionSessionState(running, resume(running))).facts;

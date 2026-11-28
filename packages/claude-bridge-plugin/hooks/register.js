@@ -362,7 +362,6 @@ export function initialState() {
 async function leadCall($, state, name, e) {
   if (
     state.handoverExit ||
-    state.needsReconnect ||
     !leadFeature(state) ||
     !state.connection ||
     state.connection.leaseId === "reconnecting"

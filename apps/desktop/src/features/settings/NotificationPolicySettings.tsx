@@ -1,24 +1,25 @@
-import { useEffect, useId, useRef, useState } from "react";
-import {
-  REMOTE_FEATURE_VERSIONS,
-  type NotificationCategory,
-  type NotificationPolicy,
-  type NotificationPolicyPatch,
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { ExternalLink } from "lucide-react";
+import type {
+  DesktopNotificationSettings,
+  DesktopNotificationSettingsPatch,
+  NotificationCategory,
+  NotificationPolicy,
+  NotificationPolicyPatch,
 } from "@agentkib/runtime-protocol";
-import type { WebClient } from "@agentkib/web-client";
 import { LoadingSkeleton, subscribeSessionForegroundRefresh } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
 import { Input } from "@agentkib/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import {
-  createDesktopConversationClient,
-  hasDesktopConversation,
-} from "@/core/conversation-bridge";
 import { useI18n } from "@/core/useI18n";
+import { cn } from "cn";
+import type { WebAdminStatus } from "../../../electron/main/web/service";
 import {
   SettingsCopy,
   SettingsNotice,
+  SettingsPage,
+  SettingsPageHeader,
   SettingsRow,
   SettingsSection,
 } from "./components/SettingsLayout";
@@ -26,57 +27,71 @@ import {
 const categories: readonly NotificationCategory[] = ["approval", "question", "completed", "failed"];
 const defaultHours = { start: "22:00", end: "08:00" };
 
+type RowKey =
+  | "desktop"
+  | "phone"
+  | "onlyAway"
+  | NotificationCategory
+  | "workerResults"
+  | "quietHours"
+  | "quietInterval";
+
+type NotificationsBridge = NonNullable<Window["agentkibDesktop"]>["notifications"];
+
 type ReadState =
-  | {
-      kind: "ready";
-      policy: NotificationPolicy;
-      editable: boolean;
-      supportsWorkerResults: boolean;
-    }
+  | { kind: "ready"; settings: DesktopNotificationSettings; phoneAvailable: boolean }
   | { kind: "unavailable" | "failed" };
+
+function notificationsBridge(): NotificationsBridge | undefined {
+  return globalThis.window?.agentkibDesktop?.notifications;
+}
+
+function isPhonePushAvailable(status: WebAdminStatus): boolean {
+  if (!status.running || status.config?.enabled === false) return false;
+  if (status.relay?.phase === "disabled") return false;
+  return status.devices.length > 0;
+}
+
+async function readPhoneAvailable(): Promise<boolean | undefined> {
+  const request = globalThis.window?.agentkibDesktop?.web?.request;
+  if (!request) return undefined;
+  try {
+    return isPhonePushAvailable(await request({ operation: "status" }));
+  } catch {
+    return undefined;
+  }
+}
 
 export function NotificationPolicySettings() {
   const { tr } = useI18n();
-  if (!hasDesktopConversation()) return null;
   return (
-    <SettingsSection title={tr("settings.notifications.title")}>
-      <NotificationPolicyPanel />
-    </SettingsSection>
+    <SettingsPage variant="form">
+      <SettingsPageHeader title={tr("settings.section.notifications")} />
+      <NotificationSettingsPanel />
+    </SettingsPage>
   );
 }
 
-function NotificationPolicyPanel() {
+function NotificationSettingsPanel() {
   const { tr } = useI18n();
-  const [client] = useState(createDesktopConversationClient);
   const [revision, setRevision] = useState(0);
   const [read, setRead] = useState<ReadState>();
-  const refresh = () => {
+  const bridge = notificationsBridge();
+
+  const retry = () => {
     setRead(undefined);
     setRevision((previous) => previous + 1);
   };
+
   useEffect(() => {
-    let current = true;
-    async function load(): Promise<ReadState> {
-      const access = await client.access(undefined, {
-        pushPolicyVersion: REMOTE_FEATURE_VERSIONS.pushPolicyVersion,
-      });
-      const version = access.pushPolicyVersion;
-      if (
-        access.status !== "approved" ||
-        (version !== 1 && version !== REMOTE_FEATURE_VERSIONS.pushPolicyVersion)
-      )
-        return { kind: "unavailable" };
-      const { policy } = await client.notificationPolicy();
-      return {
-        kind: "ready",
-        policy,
-        editable: access.device?.accessMode === "full" && access.device.settings === true,
-        supportsWorkerResults: version === REMOTE_FEATURE_VERSIONS.pushPolicyVersion,
-      };
+    if (!bridge) {
+      setRead({ kind: "unavailable" });
+      return;
     }
-    void load().then(
-      (result) => {
-        if (current) setRead(result);
+    let current = true;
+    void Promise.all([bridge.status(), readPhoneAvailable()]).then(
+      ([settings, available]) => {
+        if (current) setRead({ kind: "ready", settings, phoneAvailable: available ?? true });
       },
       () => {
         if (current) setRead({ kind: "failed" });
@@ -85,40 +100,47 @@ function NotificationPolicyPanel() {
     return () => {
       current = false;
     };
-  }, [client, revision]);
-  if (read?.kind === "ready")
+  }, [bridge, revision]);
+
+  if (read?.kind === "ready" && bridge)
     return (
-      <NotificationPolicyEditor
-        client={client}
-        policy={read.policy}
-        editable={read.editable}
-        supportsWorkerResults={read.supportsWorkerResults}
+      <NotificationSettingsEditor
+        bridge={bridge}
+        initialSettings={read.settings}
+        initialPhoneAvailable={read.phoneAvailable}
       />
     );
   if (read?.kind === "failed")
     return (
-      <SettingsNotice tone="error" role="alert" className="items-center justify-between">
-        {tr("settings.notifications.readFailed")}
-        <Button variant="outline" size="sm" onClick={refresh}>
-          {tr("sessions.retry")}
-        </Button>
-      </SettingsNotice>
+      <SettingsSection
+        title={tr("settings.notifications.channels")}
+        target="notifications-channels"
+      >
+        <SettingsNotice tone="error" role="alert" className="items-center justify-between">
+          {tr("settings.notifications.readFailed")}
+          <Button variant="outline" size="sm" onClick={retry}>
+            {tr("sessions.retry")}
+          </Button>
+        </SettingsNotice>
+      </SettingsSection>
     );
   return (
-    <div className="min-h-48">
-      {read?.kind === "unavailable" ? (
-        <SettingsNotice role="status">{tr("settings.notifications.unavailable")}</SettingsNotice>
-      ) : (
-        <LoadingSkeleton label={tr("common.loading")} rows={7} className="px-5 py-3" />
-      )}
-    </div>
+    <SettingsSection title={tr("settings.notifications.channels")} target="notifications-channels">
+      <div className="min-h-48">
+        {read?.kind === "unavailable" ? (
+          <SettingsNotice role="status">{tr("settings.notifications.unavailable")}</SettingsNotice>
+        ) : (
+          <LoadingSkeleton label={tr("common.loading")} rows={7} className="px-5 py-3" />
+        )}
+      </div>
+    </SettingsSection>
   );
 }
 
-function applyOptimisticPatch(
-  current: NotificationPolicy,
+function applyOptimisticPolicy(
+  current: Required<NotificationPolicy>,
   patch: NotificationPolicyPatch,
-): NotificationPolicy {
+): Required<NotificationPolicy> {
   return {
     ...current,
     ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
@@ -129,29 +151,39 @@ function applyOptimisticPatch(
   };
 }
 
+function applyOptimisticPatch(
+  current: DesktopNotificationSettings,
+  patch: DesktopNotificationSettingsPatch,
+): DesktopNotificationSettings {
+  if ("desktopEnabled" in patch && patch.desktopEnabled !== undefined) {
+    return { ...current, desktopEnabled: patch.desktopEnabled };
+  }
+  return { ...current, policy: applyOptimisticPolicy(current.policy, patch) };
+}
+
 function isValidQuietHours(hours: { start: string; end: string }): boolean {
   return Boolean(hours.start && hours.end && hours.start !== hours.end);
 }
 
-function NotificationPolicyEditor({
-  client,
-  policy: initialPolicy,
-  editable,
-  supportsWorkerResults,
+function NotificationSettingsEditor({
+  bridge,
+  initialSettings,
+  initialPhoneAvailable,
 }: {
-  client: WebClient;
-  policy: NotificationPolicy;
-  editable: boolean;
-  supportsWorkerResults: boolean;
+  bridge: NotificationsBridge;
+  initialSettings: DesktopNotificationSettings;
+  initialPhoneAvailable: boolean;
 }) {
   const { tr } = useI18n();
-  const [policy, setPolicy] = useState(initialPolicy);
+  const [settings, setSettings] = useState(initialSettings);
+  const [phoneAvailable, setPhoneAvailable] = useState(initialPhoneAvailable);
   const [hoursDraft, setHoursDraft] = useState<{ start: string; end: string } | null>(
-    initialPolicy.quietHours,
+    initialSettings.policy.quietHours,
   );
-  const [writeFailed, setWriteFailed] = useState(false);
+  const [failedRow, setFailedRow] = useState<RowKey | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
-  const confirmedRef = useRef(initialPolicy);
+  const [requestingPermission, setRequestingPermission] = useState(false);
+  const confirmedRef = useRef(initialSettings);
   const pendingRef = useRef(0);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
@@ -175,17 +207,18 @@ function NotificationPolicyEditor({
     const stop = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
-      void client
-        .notificationPolicy()
-        .then(
-          ({ policy: latest }) => {
-            if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
+      void Promise.all([bridge.status().catch(() => undefined), readPhoneAvailable()])
+        .then(([latest, latestPhoneAvailable]) => {
+          if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
+          if (latest) {
             confirmedRef.current = latest;
-            setPolicy(latest);
-            setHoursDraft(latest.quietHours);
-          },
-          () => undefined,
-        )
+            setSettings(latest);
+            setHoursDraft(latest.policy.quietHours);
+          }
+          if (latestPhoneAvailable !== undefined) {
+            setPhoneAvailable(latestPhoneAvailable);
+          }
+        })
         .finally(() => {
           reading = false;
         });
@@ -194,33 +227,15 @@ function NotificationPolicyEditor({
       active = false;
       stop();
     };
-  }, [client]);
+  }, [bridge]);
 
-  const commitPatch = (patch: NotificationPolicyPatch) => {
-    if (!editable) return;
-    setWriteFailed(false);
-    setPolicy((current) => applyOptimisticPatch(current, patch));
-    if (patch.quietHours !== undefined) setHoursDraft(patch.quietHours);
+  const enqueue = (task: () => Promise<void>) => {
     pendingRef.current += 1;
     setPendingCount(pendingRef.current);
-
     queueRef.current = queueRef.current
       .then(async () => {
         try {
-          const { policy: updated } = await client.updateNotificationPolicy(patch);
-          confirmedRef.current = updated;
-          if (!mountedRef.current) return;
-          if (pendingRef.current === 1) {
-            setPolicy(updated);
-            if (!hasInvalidHoursRef.current) setHoursDraft(updated.quietHours);
-          }
-        } catch {
-          if (!mountedRef.current) return;
-          setWriteFailed(true);
-          if (pendingRef.current === 1) {
-            setPolicy(confirmedRef.current);
-            setHoursDraft(confirmedRef.current.quietHours);
-          }
+          await task();
         } finally {
           pendingRef.current -= 1;
           if (mountedRef.current) setPendingCount(pendingRef.current);
@@ -229,131 +244,273 @@ function NotificationPolicyEditor({
       .catch(() => undefined);
   };
 
+  const commitPatch = (row: RowKey, patch: DesktopNotificationSettingsPatch) => {
+    setFailedRow(null);
+    setSettings((current) => applyOptimisticPatch(current, patch));
+    if (!("desktopEnabled" in patch) && patch.quietHours !== undefined) {
+      setHoursDraft(patch.quietHours);
+    }
+    enqueue(async () => {
+      try {
+        const updated = await bridge.update(patch);
+        confirmedRef.current = updated;
+        if (!mountedRef.current) return;
+        if (pendingRef.current === 1) {
+          setSettings(updated);
+          if (!hasInvalidHoursRef.current) setHoursDraft(updated.policy.quietHours);
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        setFailedRow(row);
+        if (pendingRef.current === 1) {
+          setSettings(confirmedRef.current);
+          setHoursDraft(confirmedRef.current.policy.quietHours);
+        }
+      }
+    });
+  };
+
+  const toggleDesktop = (next: boolean) => {
+    if (
+      settings.permission === "denied" ||
+      settings.permission === "unsupported" ||
+      requestingPermission
+    )
+      return;
+    if (settings.permission === "not-determined") {
+      if (!next) return;
+      setFailedRow(null);
+      setRequestingPermission(true);
+      enqueue(async () => {
+        try {
+          const saved = await bridge.update({ desktopEnabled: true });
+          confirmedRef.current = saved;
+          const prompted = await bridge.requestPermission();
+          confirmedRef.current = prompted;
+          if (!mountedRef.current) return;
+          if (pendingRef.current === 1) {
+            setSettings(prompted);
+            if (!hasInvalidHoursRef.current) setHoursDraft(prompted.policy.quietHours);
+          }
+        } catch {
+          if (!mountedRef.current) return;
+          setFailedRow("desktop");
+          if (pendingRef.current === 1) {
+            setSettings(confirmedRef.current);
+            setHoursDraft(confirmedRef.current.policy.quietHours);
+          }
+        } finally {
+          if (mountedRef.current) setRequestingPermission(false);
+        }
+      });
+      return;
+    }
+    commitPatch("desktop", { desktopEnabled: next });
+  };
+
   const changeQuietTime = (field: "start" | "end", value: string) => {
-    if (!editable || !hoursDraft) return;
+    if (!hoursDraft) return;
     const next = { ...hoursDraft, [field]: value };
     setHoursDraft(next);
-    setWriteFailed(false);
+    setFailedRow((current) => (current === "quietInterval" ? null : current));
     if (isValidQuietHours(next)) {
-      commitPatch({ quietHours: next });
+      commitPatch("quietInterval", { quietHours: next });
     }
   };
 
-  const disabled = !editable;
-  const subordinateDisabled = disabled || !policy.enabled;
+  const rowError = (row: RowKey) =>
+    failedRow === row ? tr("settings.notifications.saveFailed") : undefined;
+
+  const { policy, permission } = settings;
+  const desktopChecked =
+    permission === "not-determined"
+      ? requestingPermission
+      : permission === "denied"
+        ? false
+        : settings.desktopEnabled;
+  const desktopDisabled = permission === "denied" || requestingPermission;
+  const phoneDisabled = !phoneAvailable;
+  const onlyAwayDisabled = phoneDisabled || !policy.enabled;
 
   return (
-    <div aria-busy={pendingCount > 0}>
-      {!editable && (
-        <SettingsNotice role="status">{tr("settings.notifications.readOnly")}</SettingsNotice>
-      )}
-      <NotificationSwitch
-        label={tr("settings.notifications.enabled")}
-        checked={policy.enabled}
-        disabled={disabled}
-        onChange={(enabled) => commitPatch({ enabled })}
-      />
-      {categories.map((category) => (
+    <div className="grid gap-5" aria-busy={pendingCount > 0}>
+      <SettingsSection
+        title={tr("settings.notifications.channels")}
+        target="notifications-channels"
+      >
+        {permission !== "unsupported" && (
+          <NotificationSwitch
+            label={tr("settings.notifications.desktop")}
+            checked={desktopChecked}
+            disabled={desktopDisabled}
+            error={rowError("desktop")}
+            action={
+              permission === "denied" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2.5 text-xs"
+                  onClick={() => void bridge.openSettings().catch(() => undefined)}
+                >
+                  {tr("settings.notifications.openSystemSettings")}
+                  <ExternalLink size={12} aria-hidden />
+                </Button>
+              ) : undefined
+            }
+            onChange={toggleDesktop}
+          />
+        )}
         <NotificationSwitch
-          key={category}
-          label={tr(`settings.notifications.${category}`)}
-          checked={policy.categories[category]}
-          disabled={subordinateDisabled}
-          onChange={(checked) => commitPatch({ categories: { [category]: checked } })}
+          label={tr("settings.notifications.phone")}
+          checked={policy.enabled}
+          disabled={phoneDisabled}
+          muted={phoneDisabled}
+          error={rowError("phone")}
+          onChange={(enabled) => commitPatch("phone", { enabled })}
         />
-      ))}
-      {supportsWorkerResults && (
+        <NotificationSwitch
+          label={tr("settings.notifications.onlyAway")}
+          checked={policy.onlyAway}
+          disabled={onlyAwayDisabled}
+          muted={onlyAwayDisabled}
+          error={rowError("onlyAway")}
+          onChange={(onlyAway) => commitPatch("onlyAway", { onlyAway })}
+        />
+      </SettingsSection>
+
+      <SettingsSection
+        title={tr("settings.notifications.categories")}
+        target="notifications-categories"
+      >
+        {categories.map((category) => (
+          <NotificationSwitch
+            key={category}
+            label={tr(`settings.notifications.${category}`)}
+            checked={policy.categories[category]}
+            disabled={false}
+            error={rowError(category)}
+            onChange={(checked) => commitPatch(category, { categories: { [category]: checked } })}
+          />
+        ))}
         <NotificationSwitch
           label={tr("settings.notifications.workerResults")}
-          checked={policy.workerResults ?? false}
-          disabled={subordinateDisabled}
-          onChange={(workerResults) => commitPatch({ workerResults })}
+          checked={policy.workerResults}
+          disabled={false}
+          error={rowError("workerResults")}
+          onChange={(workerResults) => commitPatch("workerResults", { workerResults })}
         />
-      )}
-      <NotificationSwitch
-        label={tr("settings.notifications.onlyAway")}
-        hint={tr("settings.notifications.onlyAwayHint")}
-        checked={policy.onlyAway}
-        disabled={subordinateDisabled}
-        onChange={(onlyAway) => commitPatch({ onlyAway })}
-      />
-      <NotificationSwitch
-        label={tr("settings.notifications.quietHours")}
-        hint={tr("settings.notifications.quietHoursHint")}
-        checked={hoursDraft !== null}
-        disabled={subordinateDisabled}
-        onChange={(checked) =>
-          commitPatch({
-            quietHours: checked ? (confirmedRef.current.quietHours ?? defaultHours) : null,
-          })
-        }
-      />
-      {hoursDraft && (
-        <SettingsRow>
-          <Label htmlFor={startId}>{tr("settings.notifications.quietInterval")}</Label>
-          <div className="flex min-w-0 items-center gap-2">
-            <Input
-              id={startId}
-              type="time"
-              value={hoursDraft.start}
-              disabled={subordinateDisabled}
-              aria-label={tr("settings.notifications.start")}
-              onChange={(event) => changeQuietTime("start", event.target.value)}
-            />
-            <span aria-hidden>–</span>
-            <Input
-              id={endId}
-              type="time"
-              value={hoursDraft.end}
-              disabled={subordinateDisabled}
-              aria-label={tr("settings.notifications.end")}
-              onChange={(event) => changeQuietTime("end", event.target.value)}
-            />
-          </div>
-        </SettingsRow>
-      )}
-      {invalidHours && (
-        <SettingsNotice tone="warning" role="status">
-          {tr("settings.notifications.invalidHours")}
-        </SettingsNotice>
-      )}
-      {writeFailed && (
-        <SettingsNotice tone="error" role="alert">
-          {tr("settings.notifications.writeFailed")}
-        </SettingsNotice>
-      )}
+      </SettingsSection>
+
+      <SettingsSection
+        title={tr("settings.notifications.quietHours")}
+        target="notifications-quiet-hours"
+      >
+        <NotificationSwitch
+          label={tr("settings.notifications.quietHours")}
+          checked={hoursDraft !== null}
+          disabled={false}
+          error={rowError("quietHours")}
+          onChange={(checked) =>
+            commitPatch("quietHours", {
+              quietHours: checked ? (confirmedRef.current.policy.quietHours ?? defaultHours) : null,
+            })
+          }
+        />
+        {hoursDraft && (
+          <SettingsRow className="min-h-14">
+            <Label htmlFor={startId} className="text-sm font-medium">
+              {tr("settings.notifications.quietInterval")}
+            </Label>
+            <div className="flex min-w-0 items-center justify-end gap-2.5">
+              {invalidHours ? (
+                <span
+                  role="status"
+                  className="whitespace-nowrap text-xs font-medium text-amber-700 dark:text-amber-300"
+                >
+                  {tr("settings.notifications.invalidHours")}
+                </span>
+              ) : failedRow === "quietInterval" ? (
+                <span
+                  role="alert"
+                  className="whitespace-nowrap text-xs font-medium text-destructive-text"
+                >
+                  {tr("settings.notifications.saveFailed")}
+                </span>
+              ) : null}
+              <div className="flex items-center gap-2">
+                <Input
+                  id={startId}
+                  type="time"
+                  value={hoursDraft.start}
+                  aria-label={tr("settings.notifications.start")}
+                  aria-invalid={invalidHours || undefined}
+                  className="h-9 w-auto min-w-[136px] tabular-nums"
+                  onChange={(event) => changeQuietTime("start", event.target.value)}
+                />
+                <span aria-hidden className="text-muted-foreground">
+                  –
+                </span>
+                <Input
+                  id={endId}
+                  type="time"
+                  value={hoursDraft.end}
+                  aria-label={tr("settings.notifications.end")}
+                  aria-invalid={invalidHours || undefined}
+                  className="h-9 w-auto min-w-[136px] tabular-nums"
+                  onChange={(event) => changeQuietTime("end", event.target.value)}
+                />
+              </div>
+            </div>
+          </SettingsRow>
+        )}
+      </SettingsSection>
     </div>
   );
 }
 
 function NotificationSwitch({
   label,
-  hint,
   checked,
   disabled,
+  muted = false,
+  error,
+  action,
   onChange,
 }: {
   label: string;
-  hint?: string;
   checked: boolean;
   disabled: boolean;
+  muted?: boolean;
+  error?: string;
+  action?: ReactNode;
   onChange: (checked: boolean) => void;
 }) {
   const labelId = useId();
-  const hintId = useId();
   return (
-    <SettingsRow>
+    <SettingsRow className="min-h-14">
       <SettingsCopy>
-        <strong id={labelId}>{label}</strong>
-        {hint && <small id={hintId}>{hint}</small>}
+        <strong id={labelId} className={cn(muted && "text-muted-foreground")}>
+          {label}
+        </strong>
       </SettingsCopy>
-      <Switch
-        aria-labelledby={labelId}
-        aria-describedby={hint ? hintId : undefined}
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onChange}
-      />
+      <div className="flex items-center justify-end gap-3">
+        {error && (
+          <span
+            role="alert"
+            className="whitespace-nowrap text-xs font-medium text-destructive-text"
+          >
+            {error}
+          </span>
+        )}
+        {action}
+        <Switch
+          aria-labelledby={labelId}
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onChange}
+        />
+      </div>
     </SettingsRow>
   );
 }

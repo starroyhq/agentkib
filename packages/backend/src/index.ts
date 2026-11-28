@@ -39,6 +39,7 @@ import {
 } from "./session-handoff-launch";
 import { SessionIndex } from "./session-index";
 import { catalogCheckouts } from "./git-checkouts";
+import { CatalogCheckoutWork } from "./catalog-checkout-work";
 import { HistorySearch } from "./history-search";
 import { InsightRefreshWorker } from "./insight-refresh-worker";
 import { ObsidianIntegration } from "./obsidian";
@@ -274,6 +275,7 @@ export class TypeScriptBackend {
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
   #catalogRead = new SessionCatalogRead();
+  #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
@@ -312,6 +314,7 @@ export class TypeScriptBackend {
     readonly environment: NodeJS.ProcessEnv = process.env,
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
+    readonly catalogCheckoutWorkerFilename?: string,
   ) {}
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
@@ -322,6 +325,7 @@ export class TypeScriptBackend {
     this.#skills?.stop();
     this.#insightRefresh?.stop();
     this.#historySearch?.stop();
+    this.#catalogCheckoutWork?.stop();
     this.#handoffQueue.stop();
     this.#storage?.cancel();
     this.#quota?.stop();
@@ -357,6 +361,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#catalogRead = new SessionCatalogRead();
+    this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
     this.#sentAttachments = undefined;
@@ -449,6 +454,7 @@ export class TypeScriptBackend {
         this.#insightRefresh?.close(),
         orchestration?.close(),
         this.#historySearch?.close(),
+        this.#catalogCheckoutWork?.close(),
         this.#nativeHistory?.close(),
         this.#handoffQueue.drain().then(() => this.#handoffWork.close()),
         Promise.resolve().then(() => mcp?.closeAsync()),
@@ -644,6 +650,8 @@ export class TypeScriptBackend {
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
         this.#handoffWork = new HandoffWork();
+        if (this.catalogCheckoutWorkerFilename)
+          this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
@@ -3483,6 +3491,7 @@ export class TypeScriptBackend {
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "Backend initialization changed while loading web services",
         );
+      const checkoutWork = this.#catalogCheckoutWork;
       this.#webRead ??= new WebReadRequests(
         store,
         sessions,
@@ -3504,6 +3513,7 @@ export class TypeScriptBackend {
           deferredCodexSendResult: (owner, requestId, result) =>
             this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
         },
+        checkoutWork && ((input) => checkoutWork.read(input)),
       );
       this.#webRead.observeLanes({
         turnEnded: this.#workerObserver.turnEnded,

@@ -400,16 +400,64 @@ export interface CatalogCheckoutStore {
   sessions: { directories(ids: Iterable<string>): Map<string, SessionDirectory> };
 }
 
+function sessionSources(row: unknown): string[] {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+  const { id, indexedSessionId, indexedSessionIds } = row as Record<string, unknown>;
+  return [
+    id,
+    indexedSessionId,
+    ...(Array.isArray(indexedSessionIds) ? indexedSessionIds : []),
+  ].filter((value): value is string => typeof value === "string");
+}
+
+export function catalogCheckoutDirectories(
+  store: CatalogCheckoutStore,
+  rows: readonly unknown[],
+): Array<SessionDirectory | null> {
+  const sources = rows.map(sessionSources);
+  const directories = store.sessions.directories(sources.flat());
+  return sources.map((ids) => {
+    for (const id of ids) {
+      const directory = directories.get(id);
+      if (directory) return directory;
+    }
+    return null;
+  });
+}
+
+export function checkoutCodexHome(environment: NodeJS.ProcessEnv): string {
+  return environment.CODEX_HOME ?? path.join(homedir(), ".codex");
+}
+
+export interface CatalogCheckoutInput {
+  workspaces: readonly CheckoutWorkspace[];
+  directories: readonly (SessionDirectory | null)[];
+  codexHome: string;
+}
+
+export function readCatalogCheckoutFacts(input: CatalogCheckoutInput) {
+  const snapshot = shared.snapshot(input.workspaces, input.codexHome);
+  return {
+    workspaces: new Map(input.workspaces.map(({ id }) => [id, snapshot.workspace(id)])),
+    sessions: input.directories.map((directory) =>
+      snapshot.session(directory?.cwd, directory?.git_origin_url),
+    ),
+  };
+}
+
+export type CatalogCheckoutRead = (
+  input: CatalogCheckoutInput,
+) =>
+  | ReturnType<typeof readCatalogCheckoutFacts>
+  | Promise<ReturnType<typeof readCatalogCheckoutFacts>>;
+
 /**
  * Adds checkout facts at the catalog boundary: `checkout` on workspaces and `worktree` on
  * sessions that ran in a linked worktree. Managed records use their native session's directory.
  */
 export function catalogCheckouts(store: CatalogCheckoutStore, environment: NodeJS.ProcessEnv) {
   const registered = store.listWorkspaces() as CheckoutWorkspace[];
-  const snapshot = shared.snapshot(
-    registered,
-    environment.CODEX_HOME ?? path.join(homedir(), ".codex"),
-  );
+  const snapshot = shared.snapshot(registered, checkoutCodexHome(environment));
   return {
     snapshot,
     workspaces<T extends { id: unknown }>(
@@ -421,22 +469,10 @@ export function catalogCheckouts(store: CatalogCheckoutStore, environment: NodeJ
       });
     },
     sessions<T>(rows: readonly T[]): T[] {
-      const sources = (row: Record<string, unknown>) =>
-        [
-          row.id,
-          row.indexedSessionId,
-          ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
-        ].filter((id): id is string => typeof id === "string");
-      const objects = rows.filter(
-        (row): row is T & Record<string, unknown> =>
-          !!row && typeof row === "object" && !Array.isArray(row),
-      );
-      const directories = store.sessions.directories(objects.flatMap(sources));
-      return rows.map((row) => {
+      const directories = catalogCheckoutDirectories(store, rows);
+      return rows.map((row, index) => {
         if (!row || typeof row !== "object" || Array.isArray(row)) return row;
-        const directory = sources(row as Record<string, unknown>)
-          .map((id) => directories.get(id))
-          .find((value) => value !== undefined);
+        const directory = directories[index];
         const worktree = directory && snapshot.session(directory.cwd, directory.git_origin_url);
         return worktree ? { ...row, worktree } : row;
       });

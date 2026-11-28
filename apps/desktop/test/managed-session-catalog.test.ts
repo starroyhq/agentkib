@@ -29,6 +29,10 @@ import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import {
+  readCatalogCheckoutFacts,
+  type CatalogCheckoutRead,
+} from "../../../packages/backend/src/git-checkouts";
+import {
   listManagedRecords,
   readManagedCatalogSnapshot,
   readManagedRecord,
@@ -104,7 +108,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture(symlinkedHome = false) {
+function fixture(symlinkedHome = false, readCheckouts?: CatalogCheckoutRead) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-managed-catalog-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home"),
@@ -150,6 +154,13 @@ function fixture(symlinkedHome = false) {
     undefined,
     undefined,
     index,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    readCheckouts,
   );
   cleanups.push(() => web.close());
   const owner: ManagedCatalogRecord = {
@@ -285,6 +296,45 @@ function fixture(symlinkedHome = false) {
 }
 
 describe("managed directory ownership", () => {
+  it.each(["unchanged", "index", "registration"] as const)(
+    "lets targeted reads finish during Git checkout projection and verifies %s before publishing",
+    async (change) => {
+      const started = Promise.withResolvers<Parameters<CatalogCheckoutRead>[0]>();
+      const resume = Promise.withResolvers<void>();
+      const f = fixture(false, async (input) => {
+        started.resolve(input);
+        await resume.promise;
+        return readCatalogCheckoutFacts(input);
+      });
+      const catalog = f.localCatalog();
+      const result =
+        change === "unchanged"
+          ? expect(catalog).resolves.toMatchObject({ workspaces: [{ id: "workspace" }] })
+          : expect(catalog).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+      try {
+        const input = await started.promise;
+        expect(input.workspaces).toEqual([
+          { id: "workspace", path: f.workspace, repository_group_id: null },
+        ]);
+        const scoped = await f.web.scopedSessionRead(
+          { operation: "catalog-scope", sessionId: "nonexistent-session" },
+          { catalogScopes: () => [] },
+        );
+        expect(scoped).toEqual({ handled: true, session: null });
+        if (change === "index") f.index.invalidate();
+        if (change === "registration")
+          f.store.sql.run(
+            "UPDATE workspaces SET canonical_path=? WHERE id=?",
+            path.join(f.root, "moved-project"),
+            "workspace",
+          );
+      } finally {
+        resume.resolve();
+        await result;
+      }
+    },
+  );
+
   it("checks one managed identity or an indexed identity without projecting the full catalog", async () => {
     const f = fixture();
     const catalogScopes = vi.fn((): Array<Record<string, unknown>> => []);

@@ -8,8 +8,10 @@ import {
   CheckoutSnapshot,
   GitCheckouts,
   normalizeOrigin,
+  readCatalogCheckoutFacts,
   repositoryGroupId,
 } from "../../../packages/backend/src/git-checkouts";
+import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { canonicalize } from "../../../packages/backend/src/paths";
 
 const roots: string[] = [];
@@ -61,6 +63,29 @@ function fixture() {
 }
 
 describe("git checkout facts", () => {
+  it("projects the same checkout facts in the bundled read worker", async () => {
+    const f = fixture();
+    const checkout = f.worktree(path.join(f.root, "linked"), "feature/linked");
+    const worker = new CatalogCheckoutWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const input = {
+      codexHome: f.codexHome,
+      workspaces: [
+        { id: "main", path: f.repo },
+        { id: "linked", path: checkout },
+      ],
+      directories: [null, { cwd: path.join(checkout, "src"), git_origin_url: null }],
+    };
+    try {
+      const facts = await worker.read(input);
+      expect(facts).toEqual(readCatalogCheckoutFacts(input));
+      expect(facts.workspaces.get("linked")).toMatchObject({ kind: "worktree" });
+      expect(facts.sessions[1]).toMatchObject({ branch: "feature/linked", path: checkout });
+    } finally {
+      await worker.close();
+    }
+    await expect(worker.read(input)).rejects.toMatchObject({ reason: "backend-closing" });
+  });
+
   it("recognizes the main checkout and linked worktrees inside and outside the repository", () => {
     const f = fixture();
     const outside = f.worktree(path.join(f.root, "repo-worktrees", "feature"), "feature/outside");

@@ -27,6 +27,12 @@ const AGENTS = [
 ];
 const EVIDENCE = ["session-cwd", "configured-workspace", "scan-marker", "manual"];
 
+interface BackendStoreOptions {
+  readOnly?: boolean;
+  onWorkspaceRegistryChanged?: (removed: boolean) => void;
+  onSessionAttributionChanged?: () => void;
+}
+
 /** Each migrated module owns its writes to shared schema 15. */
 export class BackendStore {
   readonly #database: DatabaseSync;
@@ -36,7 +42,14 @@ export class BackendStore {
   readonly insights: Insights;
   readonly sessions: SessionStore;
 
-  constructor(databasePath: string, { readOnly = false } = {}) {
+  constructor(
+    databasePath: string,
+    {
+      readOnly = false,
+      onWorkspaceRegistryChanged,
+      onSessionAttributionChanged,
+    }: BackendStoreOptions = {},
+  ) {
     if (!readOnly && databasePath && databasePath !== ":memory:")
       preparePrivateDatabase(databasePath);
     this.#database = new DatabaseSync(databasePath, { readOnly });
@@ -51,11 +64,15 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database);
+      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
       this.sql = new Sql(this.#database);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
-      this.sessions = new SessionStore(this.sql, (id) => this.workspacePath(id));
+      this.sessions = new SessionStore(
+        this.sql,
+        (id) => this.workspacePath(id),
+        onSessionAttributionChanged,
+      );
     } catch (error) {
       this.#database.close();
       throw error;

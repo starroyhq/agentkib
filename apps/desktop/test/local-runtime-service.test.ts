@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -14,6 +14,7 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import {
   connectLocalRuntime,
   LOCAL_RUNTIME_IDENTITY,
@@ -23,11 +24,16 @@ import {
   type LocalRuntimePresence,
 } from "@agentkib/backend/local-runtime-ipc";
 import { serveLocalRuntime } from "@agentkib/backend/local-runtime-service";
-import { BACKEND_INITIALIZE } from "@agentkib/backend/migration";
+import {
+  BACKEND_INITIALIZE,
+  BACKEND_PLAN_DISCOVERY,
+  BACKEND_PLAN_WORKSPACE,
+} from "@agentkib/backend/migration";
 import {
   PROTOCOL_VERSION,
   RUNTIME_METHODS,
   type QuitWorkPreview,
+  type RuntimeHandshakeResult,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,7 +43,15 @@ import { LocalCosts } from "../../../packages/backend/src/local-costs";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
+import { SessionReaders, type NativeListing } from "../../../packages/backend/src/session-readers";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
+import type {
+  DiscoveryPlan,
+  DiscoverySnapshot,
+  WorkspaceInspection,
+  WorkspacePlan,
+} from "../../../packages/backend/src/workspaces";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 const APP_VERSION = "1.0.0";
@@ -51,10 +65,12 @@ function client(socket: Socket) {
   let nextId = 0;
   const pending = new Map<number, (value: { result?: unknown; error?: unknown }) => void>();
   const presence: LocalRuntimePresence[] = [];
+  const frames = new EventEmitter();
   const lines = createInterface({ input: socket });
   lines.on("line", (line) => {
     const value = JSON.parse(line);
     if (value.method === LOCAL_RUNTIME_PRESENCE_CHANGED) presence.push(value.params);
+    frames.emit("frame", value);
     pending.get(value.id)?.(value);
     pending.delete(value.id);
   });
@@ -77,6 +93,7 @@ function client(socket: Socket) {
       return reply.result as T;
     },
     closed: () => once(socket, "close"),
+    frames,
     presence,
     socket,
   };
@@ -107,6 +124,7 @@ async function prepare() {
     USERPROFILE: home,
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
     CODEX_HOME: path.join(home, ".codex"),
+    DEVIN_SESSIONS_DIR: path.join(home, "devin"),
     AGENTKIB_HOME: path.join(home, ".agentkib"),
     AGENTKIB_APP_FLAVOR: "ai.agentkib.dev",
     AGENTKIB_LEGACY_DEV_DATA_DIR: legacyDevDataDir,
@@ -128,20 +146,329 @@ async function prepare() {
     version = APP_VERSION,
   ) => {
     const desktop = await connect();
-    await desktop.request(RUNTIME_METHODS.handshake, {
-      protocolVersion,
-      client: { name, version },
-    });
+    const handshake = await desktop.request<RuntimeHandshakeResult & { boot: string }>(
+      RUNTIME_METHODS.handshake,
+      {
+        protocolVersion,
+        client: { name, version },
+      },
+    );
     await desktop.request(BACKEND_INITIALIZE, { dataDir });
-    return desktop;
+    return { ...desktop, handshake };
   };
-  return { attach, connect, dataDir, endpoint, legacyDevDataDir, mcpPort: address.port, serve };
+  return {
+    attach,
+    connect,
+    dataDir,
+    directory,
+    endpoint,
+    legacyDevDataDir,
+    mcpPort: address.port,
+    serve,
+  };
 }
 
 async function fixture() {
   const setup = await prepare();
   return { ...setup, daemon: await setup.serve() };
 }
+
+type DesktopClient = ReturnType<typeof client>;
+
+interface ScopeVersion {
+  boot: string;
+  registry: number;
+  attribution: number;
+  digest: string;
+}
+
+interface ScopeRegistry extends ScopeVersion {
+  workspaces: { id: string; name: string; path: string }[];
+  indexEnabled: boolean;
+}
+
+const workspaceTime = "2026-11-29T00:00:00Z";
+const workspaceContext = { agent_homes: [], agentkib_home: null };
+const workspaceInspection = {
+  summary: {
+    manifest_workspace_id: null,
+    status: "healthy",
+    asset_count: 0,
+    warning_count: 0,
+    scanned_at: workspaceTime,
+  },
+  assets: [],
+  error: null,
+} satisfies WorkspaceInspection;
+
+async function planNewWorkspace(desktop: DesktopClient, directory: string) {
+  const workspace = path.join(directory, "workspace");
+  mkdirSync(workspace);
+  return desktop.request<WorkspacePlan>(BACKEND_PLAN_WORKSPACE, {
+    operation: "add",
+    path: workspace,
+    context: workspaceContext,
+  });
+}
+
+async function registerWorkspace(desktop: DesktopClient, plan: WorkspacePlan) {
+  await desktop.request(RUNTIME_METHODS.addWorkspace, {
+    path: plan.path,
+    _plan: plan,
+    _inspection: workspaceInspection,
+  });
+}
+
+async function scopeFixture() {
+  const runtime = await fixture();
+  const desktop = await runtime.attach("desktop");
+  const workspace = await planNewWorkspace(desktop, runtime.directory);
+  await registerWorkspace(desktop, workspace);
+  const version = await desktop.request<ScopeVersion>("scope.version");
+  return { desktop, version, workspace };
+}
+
+describe("runtime scope registry", () => {
+  it("shares the boot identifier across handshake, info and registry until a restart", async () => {
+    const runtime = await fixture();
+    const first = await runtime.attach("first");
+    const snapshot = await first.request<ScopeRegistry>("scope.registry");
+    expect(snapshot).toEqual({
+      boot: first.handshake.boot,
+      registry: 1,
+      attribution: 1,
+      digest: expect.any(String),
+      workspaces: [],
+      indexEnabled: true,
+    });
+    expect(snapshot.boot).toBeTruthy();
+    expect(snapshot.digest).toBeTruthy();
+    const { boot, registry, attribution, digest } = snapshot;
+    await expect(first.request("scope.version")).resolves.toEqual({
+      boot,
+      registry,
+      attribution,
+      digest,
+    });
+    await expect(first.request(RUNTIME_METHODS.runtimeInfo)).resolves.toMatchObject({
+      boot: snapshot.boot,
+    });
+
+    await registerWorkspace(first, await planNewWorkspace(first, runtime.directory));
+    await runtime.daemon.close();
+    await runtime.serve();
+    const second = await runtime.attach("second");
+    expect(second.handshake.boot).not.toBe(snapshot.boot);
+    const restarted = await second.request<ScopeVersion>("scope.version");
+    expect(restarted).toMatchObject({
+      boot: second.handshake.boot,
+      registry: 1,
+      attribution: 1,
+    });
+    expect(restarted.digest).not.toBe(snapshot.digest);
+  });
+
+  it("broadcasts registration to both attached clients before returning the write", async () => {
+    const runtime = await fixture();
+    const first = await runtime.attach("first");
+    const second = await runtime.attach("second");
+    const workspace = await planNewWorkspace(first, runtime.directory);
+    const before = await first.request<ScopeVersion>("scope.version");
+    const order: string[] = [];
+    const firstChange = Promise.withResolvers<unknown>();
+    const secondChange = Promise.withResolvers<unknown>();
+    first.frames.on("frame", (frame) => {
+      if (frame.method === "scope.changed") {
+        order.push("notification");
+        firstChange.resolve(frame.params);
+      } else if (frame.result?.id === workspace.id) {
+        order.push("response");
+      }
+    });
+    second.frames.on("frame", (frame) => {
+      if (frame.method === "scope.changed") secondChange.resolve(frame.params);
+    });
+
+    await registerWorkspace(first, workspace);
+    const after = {
+      registry: before.registry + 1,
+      attribution: before.attribution,
+      boot: before.boot,
+    };
+    expect(await Promise.all([firstChange.promise, secondChange.promise])).toEqual([after, after]);
+    expect(order).toEqual(["notification", "response"]);
+    const snapshot = await second.request<ScopeRegistry>("scope.registry");
+    expect(snapshot).toEqual({
+      ...after,
+      digest: expect.any(String),
+      workspaces: [{ id: workspace.id, name: "workspace", path: workspace.path }],
+      indexEnabled: true,
+    });
+    expect(snapshot.digest).not.toBe(before.digest);
+  });
+
+  it("advances the registry version when refreshing a workspace", async () => {
+    const { desktop, version, workspace } = await scopeFixture();
+    const plan = await desktop.request<WorkspacePlan>(BACKEND_PLAN_WORKSPACE, {
+      operation: "refresh",
+      id: workspace.id,
+      context: workspaceContext,
+    });
+    await desktop.request(RUNTIME_METHODS.refreshWorkspace, {
+      id: workspace.id,
+      _plan: plan,
+      _inspection: workspaceInspection,
+    });
+    await expect(desktop.request("scope.version")).resolves.toEqual({
+      ...version,
+      registry: version.registry + 1,
+    });
+  });
+
+  it("recomputes the digest from the current registration even without a version notification", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const workspace = await planNewWorkspace(desktop, runtime.directory);
+    await registerWorkspace(desktop, workspace);
+    const before = await desktop.request<ScopeVersion>("scope.version");
+    const moved = path.join(runtime.directory, "moved-workspace");
+    mkdirSync(moved);
+    const db = new DatabaseSync(path.join(runtime.dataDir, "agentkib.db"));
+    try {
+      db.prepare("UPDATE workspaces SET canonical_path=? WHERE id=?").run(moved, workspace.id);
+    } finally {
+      db.close();
+    }
+
+    const after = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(after).toMatchObject({
+      boot: before.boot,
+      registry: before.registry,
+      attribution: before.attribution,
+      workspaces: [{ id: workspace.id, path: moved }],
+    });
+    expect(after.digest).not.toBe(before.digest);
+    await expect(desktop.request("scope.version")).resolves.toEqual({
+      ...before,
+      digest: after.digest,
+    });
+  });
+
+  it("removes the workspace and advances both versions on exclusion", async () => {
+    const { desktop, version, workspace } = await scopeFixture();
+    await desktop.request(RUNTIME_METHODS.excludeWorkspace, { id: workspace.id });
+    const snapshot = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(snapshot).toMatchObject({
+      registry: version.registry + 1,
+      attribution: version.attribution + 1,
+      workspaces: [],
+    });
+    expect(snapshot.digest).not.toBe(version.digest);
+  });
+
+  it("advances the registry version and invalidates the catalog on restoring an exclusion", async () => {
+    const { desktop, workspace } = await scopeFixture();
+    await desktop.request(RUNTIME_METHODS.excludeWorkspace, { id: workspace.id });
+    const beforeRestore = await desktop.request<ScopeVersion>("scope.version");
+    const invalidate = vi.spyOn(SessionStreamHub.prototype, "invalidateCatalog");
+    await desktop.request(RUNTIME_METHODS.restoreExcludedWorkspace, { path: workspace.path });
+    await expect(desktop.request("scope.version")).resolves.toEqual({
+      ...beforeRestore,
+      registry: beforeRestore.registry + 1,
+    });
+    expect(invalidate).toHaveBeenCalledOnce();
+    await expect(desktop.request("scope.registry")).resolves.toMatchObject({ workspaces: [] });
+  });
+
+  it("advances both versions when discovery drops a missing workspace", async () => {
+    const { desktop, version, workspace } = await scopeFixture();
+    rmSync(workspace.path, { recursive: true });
+    const snapshot = {
+      candidates: [],
+      installations: [],
+      home_assets: [],
+      errors: [],
+      source_diagnostics: [],
+    } satisfies DiscoverySnapshot;
+    const plan = await desktop.request<DiscoveryPlan>(BACKEND_PLAN_DISCOVERY, {
+      snapshot,
+      context: workspaceContext,
+    });
+    await desktop.request(RUNTIME_METHODS.refreshDiscovery, {
+      _plan: plan,
+      _snapshot: snapshot,
+      _inspections: [],
+      _queuedAt: workspaceTime,
+      _startedAt: workspaceTime,
+    });
+    const after = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(after).toMatchObject({
+      registry: version.registry + 1,
+      attribution: version.attribution + 1,
+      workspaces: [],
+    });
+    expect(after.digest).not.toBe(version.digest);
+  });
+
+  it("advances the registry version when explicitly clearing an empty session index", async () => {
+    const { desktop, version, workspace } = await scopeFixture();
+    await desktop.request(RUNTIME_METHODS.clearSessionIndex, { workspaceId: workspace.id });
+    await expect(desktop.request("scope.version")).resolves.toEqual({
+      ...version,
+      registry: version.registry + 1,
+    });
+  });
+
+  it("advances the registry version and changes the digest when toggling indexing", async () => {
+    const { desktop, version } = await scopeFixture();
+    await desktop.request(RUNTIME_METHODS.setSessionIndexEnabled, { enabled: false });
+    const disabled = await desktop.request<ScopeRegistry>("scope.registry");
+    expect(disabled).toMatchObject({ registry: version.registry + 1, indexEnabled: false });
+    expect(disabled.digest).not.toBe(version.digest);
+    await desktop.request(RUNTIME_METHODS.setSessionIndexEnabled, { enabled: true });
+    await expect(desktop.request("scope.registry")).resolves.toMatchObject({
+      registry: disabled.registry + 1,
+      indexEnabled: true,
+      digest: version.digest,
+    });
+  });
+
+  it("keeps both versions unchanged when a native scan indexes a new session", async () => {
+    const { desktop, version, workspace } = await scopeFixture();
+    const listings: Record<string, NativeListing> = {
+      "claude-code": {
+        sessions: [
+          {
+            native_ref: randomUUID(),
+            agent: "claude-code",
+            title: "Synthetic new session",
+            created_at: workspaceTime,
+            updated_at: workspaceTime,
+            message_count: 1,
+            git_branch: null,
+            archived: false,
+            sidechain: false,
+            availability: "readable",
+            origin: "interactive",
+            cwd: workspace.path,
+          },
+        ],
+        incomplete: false,
+      },
+    };
+    vi.spyOn(SessionReaders.prototype, "list").mockImplementation(
+      async (agent) => listings[agent] ?? { sessions: [], incomplete: false },
+    );
+    await desktop.request(RUNTIME_METHODS.refreshWorkspaceSessions, {
+      workspaceId: workspace.id,
+      force: true,
+    });
+    await expect(
+      desktop.request(RUNTIME_METHODS.workspaceSessions, { workspaceId: workspace.id }),
+    ).resolves.toMatchObject([{ title: "Synthetic new session", workspace_id: workspace.id }]);
+    await expect(desktop.request("scope.version")).resolves.toEqual(version);
+  });
+});
 
 describe("shared local runtime service", () => {
   it("traces authenticated requests in the runtime profile without storing request values", async () => {

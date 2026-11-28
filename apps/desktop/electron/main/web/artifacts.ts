@@ -66,7 +66,7 @@ export interface ArtifactOptions {
   additionalAppOrigins?: string[];
   /** Main-process supplied Electron origin, never accepted from remote configuration. */
   desktopAppOrigin?: string;
-  authorize: (scope: ArtifactScope) => Promise<ArtifactGrant>;
+  authorize: (scope: ArtifactScope, verifyRegistry?: boolean) => Promise<ArtifactGrant>;
   workspaceConfirmation?: () => Promise<(() => Promise<void>) | undefined>;
   /** Only for local integration tests; never permits plain HTTP on LAN addresses. */
   allowHttpLoopback?: boolean;
@@ -439,9 +439,9 @@ export class ArtifactService {
     this.previewOrigin = previewOrigin;
     this.additionalAppOrigins = additional;
   }
-  private async binding(scope: ArtifactScope): Promise<Binding> {
+  private async binding(scope: ArtifactScope, verifyRegistry?: boolean): Promise<Binding> {
     if (!scope.deviceId || !scope.workspaceId) reject(403, REMOTE_ERROR_CODES.artifactAccessDenied);
-    const grant = await this.options.authorize({ ...scope });
+    const grant = await this.options.authorize({ ...scope }, verifyRegistry);
     if (!grant || !grant.root || !grant.epoch) reject(403, REMOTE_ERROR_CODES.artifactAccessDenied);
     const root = await realpath(grant.root).catch(() =>
       reject(404, REMOTE_ERROR_CODES.artifactRootUnavailable),
@@ -466,8 +466,8 @@ export class ArtifactService {
       left.epoch === right.epoch
     );
   }
-  private async check(binding: Binding) {
-    if (!this.sameBinding(binding, await this.binding(binding.scope)))
+  private async check(binding: Binding, verifyRegistry?: boolean) {
+    if (!this.sameBinding(binding, await this.binding(binding.scope, verifyRegistry)))
       reject(403, REMOTE_ERROR_CODES.artifactAccessChanged);
   }
   private recordKey(binding: Binding, path: string) {
@@ -668,7 +668,7 @@ export class ArtifactService {
       reject(403, REMOTE_ERROR_CODES.artifactPathDenied);
     const revision = revisionOf(inspected.stat);
     if (revision !== expectedRevision) reject(409, REMOTE_ERROR_CODES.artifactChanged);
-    await this.check(record);
+    await this.check(record, true);
     return {
       kind: inspected.stat.isDirectory() ? ("directory" as const) : ("file" as const),
       relativePath: record.path,
@@ -1076,8 +1076,8 @@ export class ArtifactService {
       let nextGrantCheck = this.now() + 1000;
       const revalidate = async () => {
         if (this.now() >= nextGrantCheck) {
-          await this.check(ticket);
-          await confirmWorkspace?.();
+          // Each periodic check compares the ticket to its current root and grant.
+          await this.check(ticket, true);
           nextGrantCheck = this.now() + 1000;
         }
         if (this.tickets.get(match[1]) !== ticket || ticket.expiresAt <= this.now())

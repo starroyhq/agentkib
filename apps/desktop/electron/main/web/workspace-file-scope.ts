@@ -6,9 +6,9 @@ import { LivePreviewError, LivePreviewService } from "./live-preview";
 import { fileReferencePath, fileReferenceTargets } from "./markdown-links";
 import type { HostScopeReplica } from "./scope-replica";
 
-export async function readScopeRegistry(replica: HostScopeReplica) {
+export async function readScopeRegistry(replica: HostScopeReplica, verified = false) {
   try {
-    return await replica.current();
+    return await (verified ? replica.verifiedCurrent() : replica.current());
   } catch {
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable);
   }
@@ -19,8 +19,10 @@ export async function workspaceFileConfirmation(replica?: HostScopeReplica) {
   if (!replica) return;
   const snapshot = await readScopeRegistry(replica);
   return async () => {
-    if (!(await replica.confirm(snapshot)))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    const unchanged = await replica.confirm(snapshot).catch(() => {
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable);
+    });
+    if (!unchanged) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   };
 }
 

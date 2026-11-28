@@ -4,7 +4,10 @@ import { createServer, request, type Server } from "node:http";
 import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ArtifactService, parseByteRange, type ArtifactScope } from "./artifacts";
+import { REMOTE_ERROR_CODES, type ScopeRegistry } from "@agentkib/runtime-protocol";
+import { ArtifactError, ArtifactService, parseByteRange, type ArtifactScope } from "./artifacts";
+import { HostScopeReplica } from "./scope-replica";
+import { readScopeRegistry, workspaceFileConfirmation } from "./workspace-file-scope";
 
 describe("authorized project artifacts", () => {
   let directory: string, root: string, outside: string, origin: string;
@@ -210,6 +213,69 @@ describe("authorized project artifacts", () => {
     now += 1001;
     await expect(body).rejects.toThrow();
   });
+  it.each(["unrelated", "project"])(
+    "only interrupts the download if its own registration is removed (%s)",
+    async (removed) => {
+      service.clear();
+      let registry: ScopeRegistry = {
+        boot: "first-boot",
+        registry: 1,
+        attribution: 1,
+        digest: "both-registered",
+        indexEnabled: true,
+        workspaces: [
+          { id: "project", name: "Project", path: root },
+          { id: "unrelated", name: "Unrelated", path: directory },
+        ],
+      };
+      const replica = new HostScopeReplica({
+        registry: async () => registry,
+        version: async () => registry,
+      });
+      replica.connect(registry.boot);
+      service = new ArtifactService({
+        previewOrigin: origin,
+        appOrigin: "http://localhost:1422",
+        allowHttpLoopback: true,
+        bytesPerSecond: 1024 * 1024,
+        now: () => now,
+        workspaceConfirmation: () => workspaceFileConfirmation(replica),
+        authorize: async ({ workspaceId }, verifyRegistry) => {
+          const { workspaces } = await readScopeRegistry(replica, verifyRegistry);
+          const workspace = workspaces.find(({ id }) => id === workspaceId);
+          if (!workspace) throw new ArtifactError(403, REMOTE_ERROR_CODES.workspaceNotAuthorized);
+          return { root: workspace.path, epoch };
+        },
+      });
+      const size = 512 * 1024;
+      await writeFile(join(root, "download.bin"), Buffer.alloc(size, 1));
+      const file = await entry("download.bin");
+      const ticket = await service.issueTicket(scope, { artifactId: file.id, download: true });
+      const response = await fetch(ticket.url);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      // Withhold the observation. The next transfer check must discover this version.
+      registry = {
+        ...registry,
+        registry: 2,
+        digest: "one-registered",
+        workspaces: registry.workspaces.filter(({ id }) => id !== removed),
+      };
+      now += 1001;
+      const drain = async () => {
+        let received = first.value!.byteLength;
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) return received;
+          received += chunk.value.byteLength;
+        }
+      };
+      if (removed === scope.workspaceId) await expect(drain()).rejects.toThrow();
+      else await expect(drain()).resolves.toBe(size);
+    },
+  );
   it("resolves only existing allowed references and never expands the granted root", async () => {
     await writeFile(join(root, "plot.png"), "png");
     await writeFile(join(root, ".env"), "secret");

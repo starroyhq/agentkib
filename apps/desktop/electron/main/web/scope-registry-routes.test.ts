@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -13,6 +14,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationHub } from "../conversation-hub";
+import { RelayManager, type RemoteAccountBinding } from "./relay/manager";
 import { attachHostScopeReplica } from "./scope-runtime";
 import { WebAccessService } from "./service";
 
@@ -23,9 +25,17 @@ describe("host workspace registry routes", () => {
   let registry: ScopeRegistry;
   const services: WebAccessService[] = [];
   const beforeVersionRead = vi.fn<() => Promise<void>>();
+  const beforeCatalogReply = vi.fn<() => Promise<void>>();
+  const phoneBinding: RemoteAccountBinding = {
+    id: "c".repeat(32),
+    accountId: "owner",
+    sessionId: "a".repeat(36),
+    expiresAt: Date.now() + 86_400_000,
+  };
 
   beforeEach(async () => {
     beforeVersionRead.mockReset().mockResolvedValue(undefined);
+    beforeCatalogReply.mockReset().mockResolvedValue(undefined);
     directory = await mkdtemp(join(tmpdir(), "agentkib-scope-registry-"));
     const workspace = join(directory, "workspace");
     await mkdir(workspace);
@@ -43,9 +53,10 @@ describe("host workspace registry routes", () => {
   afterEach(async () => {
     for (const service of services.splice(0)) await service.shutdown();
     await rm(directory, { recursive: true, force: true });
+    vi.restoreAllMocks();
   });
 
-  async function createHost(name: string) {
+  async function createHost(name: string, { pushRelay = false, managedOptions = false } = {}) {
     const runtime = new EventEmitter();
     const methods: string[] = [];
     let subscriptions = 0;
@@ -98,15 +109,20 @@ describe("host workspace registry routes", () => {
       workspaceRequest: () => request(RUNTIME_METHODS.listWorkspaces, {}),
       historyRequest: request,
       supportsCatalogScope: true,
+      verifiedCodex: managedOptions,
+      managedRequest: managedOptions ? async () => ({ available: true }) : undefined,
       runtimeRequest: async (params) => {
-        if ((params as { operation: string }).operation !== "catalog-scope")
-          throw new Error("Expected catalog-scope");
-        return {
-          handled: true,
-          session: registry.workspaces.some(({ id }) => id === workspaceId)
-            ? { id: sessionId, workspace_id: workspaceId, agent: "codex" }
-            : undefined,
-        };
+        const { operation } = params as { operation: string };
+        const session = registry.workspaces.some(({ id }) => id === workspaceId)
+          ? { id: sessionId, workspace_id: workspaceId, agent: "codex" }
+          : undefined;
+        if (operation === "catalog") {
+          const workspaces = structuredClone(registry.workspaces);
+          await beforeCatalogReply();
+          return { workspaces, sessions: session ? [session] : [] };
+        }
+        if (operation === "catalog-scope") return { handled: true, session };
+        throw new Error(`Unexpected fixture operation ${operation}`);
       },
     });
     services.push(service);
@@ -124,10 +140,31 @@ describe("host workspace registry routes", () => {
       port: address.port,
       allowedWorkspaceIds: [workspaceId],
     });
+    if (pushRelay) {
+      const relay = new RelayManager({
+        stateDirectory: join(directory, name),
+        brokerUrl: "https://relay.example.test",
+        frpcPath: "/synthetic/frpc",
+        target: { host: "127.0.0.1", port: address.port },
+        preview: { host: "127.0.0.1", port: address.port },
+      });
+      const host = service as unknown as {
+        config: { relay: { enabled: boolean; brokerUrl: string } };
+        relay: RelayManager;
+      };
+      host.config.relay = { enabled: true, brokerUrl: "https://relay.example.test" };
+      host.relay = relay;
+      vi.spyOn(relay, "accountLoginContext", "get").mockReturnValue({
+        accountId: phoneBinding.accountId,
+        deviceId: "d".repeat(32),
+      });
+      vi.spyOn(relay, "redeemAccountLogin").mockResolvedValue(phoneBinding);
+      vi.spyOn(relay, "verifyAccountLogins").mockResolvedValue([{ ...phoneBinding, active: true }]);
+    }
     const origin = `http://127.0.0.1:${address.port}/api/web/v1`;
     const bootstrap = await fetch(`${origin}/access`, { signal: AbortSignal.timeout(5_000) });
     const cookie = bootstrap.headers.get("set-cookie")!.split(";")[0];
-    const { csrfToken } = await bootstrap.json();
+    const { csrfToken, accountLogin } = await bootstrap.json();
     function get(path: string, signal = AbortSignal.timeout(5_000)) {
       return fetch(`${origin}${path}`, { headers: { Cookie: cookie }, signal });
     }
@@ -145,11 +182,21 @@ describe("host workspace registry routes", () => {
         signal: AbortSignal.timeout(5_000),
       });
     }
-    const code = (await service.request({ operation: "generate-code" })).code!.value;
+    if (pushRelay) {
+      const bound = await post("/account-binding", {
+        code: "p".repeat(43),
+        codeVerifier: "v".repeat(43),
+        hostChallenge: accountLogin.challenge,
+        redemptionId: "r".repeat(43),
+      });
+      expect(await bound.json()).toEqual({ bound: true });
+    }
+    const code = (await service.request({ operation: "generate-code", access: "full" })).code!
+      .value;
     const paired = await post("/pair", { code, name: "Fixture phone" });
     expect(paired.status).toBe(200);
     expect(await paired.json()).toMatchObject({ status: "approved" });
-    return { get, post, runtime, methods };
+    return { get, post, runtime, methods, service };
   }
 
   function removeWorkspace() {
@@ -164,20 +211,122 @@ describe("host workspace registry routes", () => {
     return { boot, registry: version, attribution };
   }
 
+  function addWorkspace() {
+    const added = { id: "other", name: "Other", path: directory };
+    registry = {
+      ...registry,
+      registry: registry.registry + 1,
+      digest: "added",
+      workspaces: [...registry.workspaces, added],
+    };
+    return { id: added.id, name: added.name };
+  }
+
   it("keeps the workspace listing's existing display order", async () => {
-    registry.workspaces.push({ id: "other", name: "Other", path: directory });
+    const added = addWorkspace();
     const host = await createHost("host");
     const response = await host.get("/files/workspaces");
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      workspaces: [
-        { id: "other", name: "Other" },
-        { id: workspaceId, name: "Workspace" },
-      ],
+      workspaces: [added, { id: workspaceId, name: "Workspace" }],
     });
     expect(host.methods.filter((method) => method === RUNTIME_METHODS.listWorkspaces)).toHaveLength(
       1,
     );
+  });
+
+  it("serves the live workspace listing after a missed registration notification", async () => {
+    const host = await createHost("host");
+    expect((await host.get("/access")).status).toBe(200);
+    expect(host.methods).toContain(RUNTIME_METHODS.scopeRegistry);
+    host.methods.length = 0;
+    const added = addWorkspace();
+
+    const response = await host.get("/files/workspaces");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      workspaces: [added, { id: workspaceId, name: "Workspace" }],
+    });
+    expect(host.methods).toEqual([RUNTIME_METHODS.listWorkspaces]);
+  });
+
+  it("recovers creation options for a newly registered workspace after a missed notification", async () => {
+    const host = await createHost("host", { managedOptions: true });
+    expect((await host.get("/access")).status).toBe(200);
+    expect(host.methods).toContain(RUNTIME_METHODS.scopeRegistry);
+    const added = addWorkspace();
+
+    const listing = await host.get("/managed/options");
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toMatchObject({
+      workspaces: [added, { id: workspaceId, name: "Workspace" }],
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const options = await host.get(`/managed/options?workspaceId=${added.id}`);
+      expect(options.status).toBe(200);
+      expect(await options.json()).toMatchObject({
+        available: true,
+        workspaces: [added, { id: workspaceId, name: "Workspace" }],
+      });
+    }
+  });
+
+  it("prunes an unregistered workspace from an in-flight catalog after a missed notification", async () => {
+    const host = await createHost("host");
+    const catalog = await host.get("/catalog");
+    expect(catalog.status).toBe(200);
+    expect(await catalog.json()).toMatchObject({
+      workspaces: [{ id: workspaceId }],
+      sessions: [{ id: sessionId, workspace_id: workspaceId }],
+    });
+
+    let captured!: () => void;
+    let release!: () => void;
+    const snapshotCaptured = new Promise<void>((resolve) => (captured = resolve));
+    const continueReply = new Promise<void>((resolve) => (release = resolve));
+    beforeCatalogReply.mockImplementationOnce(async () => {
+      captured();
+      await continueReply;
+    });
+    const pending = host.get("/catalog");
+    try {
+      expect(await Promise.race([snapshotCaptured, pending])).toBeUndefined();
+      removeWorkspace();
+    } finally {
+      release();
+    }
+
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ workspaces: [], sessions: [] });
+    expect(host.methods).not.toContain(RUNTIME_METHODS.listWorkspaces);
+  });
+
+  it("withholds a result notification after a workspace is unregistered without a broadcast", async () => {
+    const host = await createHost("host", { pushRelay: true });
+    const publicKey = generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!;
+    const response = await host.post("/push/subscribe", {
+      publicKey,
+      ref: "phone-ref",
+      alerts: true,
+      liveActivity: false,
+    });
+    expect(await response.json()).toEqual({ subscribed: true });
+    const [target] = host.service.pushTargets();
+    expect(target).toBeDefined();
+    const session = {
+      id: sessionId,
+      workspace_id: workspaceId,
+      agent: "codex",
+      availability: "readable",
+    };
+    const context = await host.service.notificationAlertContext(target!, session, "completed");
+    expect(context?.isCurrent?.()).toBe(true);
+
+    removeWorkspace();
+    expect(
+      await host.service.notificationAlertContext(target!, session, "completed"),
+    ).toBeUndefined();
   });
 
   it("invalidates an open stream on one host and checks file output on a host that missed the notification", async () => {

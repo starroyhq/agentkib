@@ -102,6 +102,38 @@ describe("host scope replica", () => {
     await expect(replica.current()).resolves.toEqual(removed);
   });
 
+  it("verifies both old and new workspace membership after a missed notice", async () => {
+    const { replica, registry, version } = setup();
+    const snapshot = await replica.current();
+    const moved = {
+      ...initial,
+      registry: 2,
+      digest: "moved",
+      workspaces: [{ id: "added", name: "Added", path: "/added" }],
+    };
+    registry.mockResolvedValue(moved);
+    version.mockResolvedValue(moved);
+
+    expect(replica.current()).toBe(snapshot);
+    await expect(replica.verifiedCurrent()).resolves.toEqual(moved);
+    await expect(replica.verifiedCurrent()).resolves.toEqual(moved);
+    expect(version).toHaveBeenCalledTimes(2);
+    expect(registry).toHaveBeenCalledTimes(2);
+  });
+
+  it("marks a fresh replica stale when version confirmation is unavailable", async () => {
+    const { replica, registry, version } = setup();
+    const snapshot = await replica.current();
+    version.mockRejectedValueOnce(new Error("read timeout"));
+    await expect(replica.confirm(snapshot)).rejects.toThrow(REMOTE_ERROR_CODES.runtimeUnavailable);
+
+    const updated = { ...initial, registry: 2, digest: "changed", workspaces: [] };
+    version.mockResolvedValue(updated);
+    registry.mockResolvedValue(updated);
+    await expect(replica.current()).resolves.toEqual(updated);
+    expect(registry).toHaveBeenCalledTimes(2);
+  });
+
   it("allows the same confirmed digest and refreshes names at the newer registry version", async () => {
     const { replica, registry, version } = setup();
     const snapshot = await replica.current();
@@ -152,8 +184,6 @@ describe("host scope replica", () => {
     await expect(replica.confirm(snapshot)).resolves.toBe(false);
 
     const fresh = await replica.current();
-    version.mockRejectedValueOnce(new Error("read timeout"));
-    await expect(replica.confirm(fresh)).resolves.toBe(false);
     version.mockResolvedValueOnce({ ...initial, boot: "new boot" });
     await expect(replica.confirm(fresh)).resolves.toBe(false);
     expect(() => replica.current()).toThrow(REMOTE_ERROR_CODES.runtimeUnavailable);

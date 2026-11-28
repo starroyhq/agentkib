@@ -82,18 +82,44 @@ export class HostScopeReplica {
   async confirm(snapshot: ScopeRegistry): Promise<boolean> {
     const connection = this.#connection;
     if (!connection || this.#leases.get(snapshot) !== connection) return false;
+    const version = await this.#readVersion(connection);
+    return (
+      connection === this.#connection &&
+      version?.digest === snapshot.digest &&
+      connection.digest?.value === snapshot.digest
+    );
+  }
+
+  /** Authorization without a backend proof must check the version after its last awaited read. */
+  async verifiedCurrent(): Promise<ScopeRegistry> {
+    const connection = this.#connection;
+    if (!connection || !(await this.#readVersion(connection))) throw unavailable();
+    if (connection !== this.#connection) throw unavailable();
+    const snapshot = await this.current();
+    if (
+      connection !== this.#connection ||
+      this.#state.kind !== "fresh" ||
+      this.#state.snapshot !== snapshot
+    )
+      throw unavailable();
+    return snapshot;
+  }
+
+  async #readVersion(connection: Connection): Promise<ScopeVersion | undefined> {
     const request = ++this.#nextRequest;
     let version: ScopeVersion;
     try {
       version = await this.options.version();
     } catch {
-      return false;
+      if (
+        connection === this.#connection &&
+        this.#state.kind === "fresh" &&
+        (connection.digest?.request ?? 0) < request
+      )
+        this.#state = { kind: "stale" };
+      throw unavailable();
     }
-    return (
-      this.#accept(connection, version, request) &&
-      connection === this.#connection &&
-      version.digest === snapshot.digest
-    );
+    if (this.#accept(connection, version, request)) return version;
   }
 
   #accept(connection: Connection, version: ScopeVersion, request: number): boolean {

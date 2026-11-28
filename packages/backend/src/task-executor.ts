@@ -121,7 +121,11 @@ export class BoundedTaskQueue {
   #stopped = false;
   #drainers: Array<() => void> = [];
   constructor(readonly options: { name: string; capacity?: number; timeoutMs?: number }) {}
-  run<T>(operation: (task: TaskContext) => Promise<T> | T, signal?: AbortSignal): Promise<T> {
+  run<T>(
+    operation: (task: TaskContext) => Promise<T> | T,
+    signal?: AbortSignal,
+    deadlineAt = Infinity,
+  ): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#stopped)
       return Promise.reject(
@@ -133,7 +137,7 @@ export class BoundedTaskQueue {
       );
     const context = new TaskContext({
       id: randomUUID(),
-      deadlineAt: Date.now() + (this.options.timeoutMs ?? 180_000),
+      deadlineAt: Math.min(deadlineAt, Date.now() + (this.options.timeoutMs ?? 180_000)),
     });
     const cancelExternal = () =>
       context.cancel(new BackendTaskError("backend-closing", "Read request cancelled"));

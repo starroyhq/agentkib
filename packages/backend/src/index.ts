@@ -39,6 +39,7 @@ import {
 } from "./session-handoff-launch";
 import { SessionIndex } from "./session-index";
 import { catalogCheckouts } from "./git-checkouts";
+import { CATALOG_CHECKOUT_TIMEOUT_MS, CatalogCheckoutWork } from "./catalog-checkout-work";
 import { HistorySearch } from "./history-search";
 import { InsightRefreshWorker } from "./insight-refresh-worker";
 import { ObsidianIntegration } from "./obsidian";
@@ -199,6 +200,7 @@ import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
 import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
@@ -288,6 +290,7 @@ export class TypeScriptBackend {
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
   #catalogRead = new SessionCatalogRead();
+  #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
@@ -326,6 +329,7 @@ export class TypeScriptBackend {
     readonly environment: NodeJS.ProcessEnv = process.env,
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
+    readonly catalogCheckoutWorkerFilename?: string,
   ) {}
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
@@ -336,6 +340,7 @@ export class TypeScriptBackend {
     this.#skills?.stop();
     this.#insightRefresh?.stop();
     this.#historySearch?.stop();
+    this.#catalogCheckoutWork?.stop();
     this.#handoffQueue.stop();
     this.#storage?.cancel();
     this.#quota?.stop();
@@ -372,6 +377,7 @@ export class TypeScriptBackend {
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
     this.#catalogRead = new SessionCatalogRead();
+    this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
     this.#sentAttachments = undefined;
@@ -464,6 +470,7 @@ export class TypeScriptBackend {
         this.#insightRefresh?.close(),
         orchestration?.close(),
         this.#historySearch?.close(),
+        this.#catalogCheckoutWork?.close(),
         this.#nativeHistory?.close(),
         this.#handoffQueue.drain().then(() => this.#handoffWork.close()),
         Promise.resolve().then(() => mcp?.closeAsync()),
@@ -667,6 +674,8 @@ export class TypeScriptBackend {
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
         this.#handoffWork = new HandoffWork();
+        if (this.catalogCheckoutWorkerFilename)
+          this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
@@ -3338,9 +3347,10 @@ export class TypeScriptBackend {
   }
 
   #readCatalog(params: Record<string, unknown>) {
-    return this.#withWebRead((owner) => owner.request(params)).then((value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      const catalog = value as Record<string, unknown>;
+    return this.#withWebRead(async (owner) => {
+      const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const catalog = await owner.request(params, checkoutDeadline);
+      if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
       const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
@@ -3350,43 +3360,17 @@ export class TypeScriptBackend {
         ),
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const continuation = (session: unknown) => {
-        if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-        const row = session as Record<string, unknown>;
-        if (
-          row.agent === "deepseek-harness" &&
-          typeof row.id === "string" &&
-          this.#dshBridge?.handles(row.id)
-        ) {
-          try {
-            const live = this.#dshBridge.live(row.id, false);
-            return {
-              ...row,
-              continuation: {
-                status: live.status,
-                executionLocation: live.executionLocation,
-                ownershipReason: live.ownershipReason,
-                reason: live.reason,
-              },
-            };
-          } catch {
-            return row;
-          }
-        }
-        return row.agent === "claude-code" && typeof row.id === "string"
-          ? project(row, row.id)
-          : row;
-      };
       const merged = [
-        ...sessions.filter(
-          (session) =>
-            !!session &&
-            typeof session === "object" &&
-            !Array.isArray(session) &&
-            !("id" in session && aliases.has(String(session.id))),
-        ),
-        ...this.#withWorktrees(records),
-      ].map(continuation);
+        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
+        ...(records.length
+          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
+          : records),
+      ].map((row) => {
+        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
+        if (row.agent === "deepseek-harness")
+          return projectDshCatalogRow(this.#dshBridge, row.id, row);
+        return row.agent === "claude-code" ? project(row, row.id) : row;
+      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
       const organized = claude.projectLocalTitles(
         this.#sessionPins?.project(withRoles) ?? withRoles,
@@ -3463,6 +3447,7 @@ export class TypeScriptBackend {
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "Backend initialization changed while loading web services",
         );
+      const checkoutWork = this.#catalogCheckoutWork;
       this.#webRead ??= new WebReadRequests(
         store,
         sessions,
@@ -3484,6 +3469,7 @@ export class TypeScriptBackend {
           deferredCodexSendResult: (owner, requestId, result) =>
             this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
         },
+        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
         turnEnded: this.#workerObserver.turnEnded,

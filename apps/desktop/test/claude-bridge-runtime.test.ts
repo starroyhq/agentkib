@@ -34,6 +34,8 @@ import {
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
+  SESSION_NOTIFICATION_INTERACTIONS_CHANGED,
+  type SessionNotificationInteractions,
   type ClaudeBridgeCommand,
   type ClaudeBridgeConnection,
   type ClaudeBridgeSnapshot,
@@ -88,6 +90,7 @@ describe.skipIf(process.platform !== "darwin")(
     let received: ClaudeBridgeCommand[];
     let beforeExplicitHandover: (() => void) | undefined;
     let onSessionEvent: ((event: SessionStreamEvent) => void) | undefined;
+    let interactionNotices: SessionNotificationInteractions[];
     const processScans: Array<Parameters<Commands["run"]>[2]> = [];
 
     async function rpc<T>(method: string, params: unknown = {}): Promise<T> {
@@ -285,6 +288,7 @@ describe.skipIf(process.platform !== "darwin")(
     beforeEach(async () => {
       beforeExplicitHandover = undefined;
       onSessionEvent = undefined;
+      interactionNotices = [];
       processScans.length = 0;
       const run = Commands.prototype.run;
       vi.spyOn(Commands.prototype, "run").mockImplementation(
@@ -378,6 +382,8 @@ describe.skipIf(process.platform !== "darwin")(
         },
         (method, params) => {
           if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
+          if (method === SESSION_NOTIFICATION_INTERACTIONS_CHANGED)
+            interactionNotices.push(params as SessionNotificationInteractions);
         },
       );
       await rpc("backend.initialize", { dataDir: data });
@@ -696,6 +702,34 @@ describe.skipIf(process.platform !== "darwin")(
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({
         completionObserved: true,
       });
+    });
+
+    it("observes consecutive terminal approvals without a catalog subscription or their contents", async () => {
+      await connect();
+      const turnId = randomUUID();
+      for (const [index, toolUseId] of ["native-tool-a", "native-tool-b"].entries()) {
+        await events({
+          type: "snapshot",
+          snapshot: {
+            ...snapshot,
+            revision: index + 2,
+            currentTurnId: turnId,
+            status: "waiting",
+            waiting: "permission",
+            pendingApprovalDetails: {
+              toolUseId,
+              turnId,
+              toolName: "Bash",
+              input: { command: "synthetic notification secret" },
+            },
+          },
+        });
+      }
+      expect(interactionNotices).toEqual([
+        { sessionId, approval: [JSON.stringify([turnId, "native-tool-a"])], question: [] },
+        { sessionId, approval: [JSON.stringify([turnId, "native-tool-b"])], question: [] },
+      ]);
+      expect(JSON.stringify(interactionNotices)).not.toContain("synthetic notification secret");
     });
 
     it.each(["same turn", "new turn without its native prompt yet"])(
@@ -1132,6 +1166,7 @@ describe.skipIf(process.platform !== "darwin")(
       const capabilities = () =>
         http(`/managed/capabilities?sessionId=${sessionId}&agent=claude-code`);
       const settings = () => http(`/managed/settings?sessionId=${sessionId}`);
+      const reconcile = (requestId = randomUUID()) => claude("reconcile", { sessionId, requestId });
       const catalogRow = async () => {
         const { sessions } = await rpc<{ sessions: ConversationSessionSummary[] }>(
           RUNTIME_METHODS.sessionRequest,
@@ -1375,6 +1410,8 @@ describe.skipIf(process.platform !== "darwin")(
           uuid: randomUUID(),
           parentUuid: finishedReply,
         },
+        { type: "api-request-blob", message: { role: "user", content: "Synthetic metadata" } },
+        { type: "permission-mode", permissionMode: "plan" },
       ]);
       writeFileSync(
         source,
@@ -1404,6 +1441,54 @@ describe.skipIf(process.platform !== "darwin")(
         candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
       });
       finishManagedCommand(data, unrelated, { accepted: false, controlOutcome: "not-dispatched" });
+
+      // The released build retained this settings command separately from the finished old turn.
+      const settingsId = randomUUID();
+      const claim = (id: string, operation: string, runtimeBootId: string) =>
+        claimManagedCommand(data, id, sessionId, "e".repeat(64), local, {
+          operation,
+          executionMode: "claude-managed",
+          workspaceId: "workspace",
+          runtimeBootId,
+        });
+      claim(settingsId, "settings", "previous-runtime");
+      dispatchManagedCommand(data, settingsId);
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...unknown,
+          completedRequests: [finishedTurn],
+          snapshot: {
+            ...unknown.snapshot,
+            reason: "claude-unrequested-turn: synthetic frame after completion",
+            terminalResult: { turnId: finishedTurn, success: true },
+          },
+        }),
+      );
+      expect(await assignment()).toMatchObject({
+        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+      });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      const receipt = (requestId: string) =>
+        rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId: local });
+      expect(await receipt(settingsId)).toMatchObject({ status: "unknown", ack: null });
+      expect(await capabilities()).toMatchObject({
+        body: { features: { reconcile: { available: true } } },
+      });
+      writeFileSync(source, sourceBytes + sdkRows([{ ...input, uuid: randomUUID() }]));
+      expect(await reconcile()).toMatchObject({ reconciled: false });
+      expect(await receipt(settingsId)).toMatchObject({ status: "unknown", ack: null });
+      writeFileSync(source, sourceBytes);
+      const reconcileId = randomUUID();
+      const reconciled = await reconcile(reconcileId);
+      expect(reconciled).toMatchObject({ reconciled: true, live: { status: "idle" } });
+      expect(await reconcile(reconcileId)).toEqual(reconciled);
+      expect(await receipt(settingsId)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+      });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       await expectWorker("agentkib");
       expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
         adopted: true,
@@ -1424,6 +1509,116 @@ describe.skipIf(process.platform !== "darwin")(
         lead: { workers: [expect.objectContaining({ sessionId })] },
       });
       await claude("lead-worker-remove", { sessionId: lead, worker: sessionId });
+
+      const steerId = randomUUID();
+      claimManagedCommand(data, steerId, sessionId, "f".repeat(64), local, {
+        operation: "steer",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        turnId: finishedTurn,
+      });
+      dispatchManagedCommand(data, steerId);
+      finishManagedCommand(data, steerId, {
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId: steerId,
+        sessionId,
+      });
+      const pendingSteeringIds = [steerId];
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...unknown,
+          completedRequests: [finishedTurn],
+          snapshot: {
+            ...unknown.snapshot,
+            reason: "claude-unrequested-turn: synthetic invalid result",
+            pendingSteeringIds,
+            steeringRecovery: { version: 1, inputIds: pendingSteeringIds },
+          },
+        }),
+      );
+      expect(await receipt(steerId)).toMatchObject({
+        status: "accepted",
+        completionObserved: false,
+      });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await reconcile()).toMatchObject({ reconciled: true, live: { status: "idle" } });
+      expect(await receipt(steerId)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command" },
+      });
+
+      // A different control can lose its acknowledgement without any native conclusion for it.
+      const manualStop = randomUUID();
+      claim(manualStop, "stop", (await live()).runtimeBootId);
+      const unmatchedTurn = randomUUID();
+      const unconfirmedStop = { ...unknown.snapshot, turnId: unmatchedTurn };
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...unknown,
+          completedRequests: [finishedTurn],
+          snapshot: unconfirmedStop,
+        }),
+      );
+      expect(await reconcile()).toMatchObject({
+        reconciled: false,
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+      });
+      dispatchManagedCommand(data, manualStop);
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...unknown,
+          completedRequests: [finishedTurn],
+          snapshot: { ...unconfirmedStop, reason: "Claude process cleanup unconfirmed: fixture" },
+        }),
+      );
+      expect(await capabilities()).toMatchObject({
+        body: {
+          features: {
+            reconcile: { available: false, reason: REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable },
+          },
+        },
+      });
+      expect(await reconcile()).toMatchObject({ reconciled: false });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await receipt(manualStop)).toMatchObject({ status: "unknown", ack: null });
+      writeFileSync(
+        managedRecord,
+        JSON.stringify({
+          ...unknown,
+          completedRequests: [finishedTurn],
+          snapshot: unconfirmedStop,
+        }),
+      );
+      const check = vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockResolvedValue({
+        kind: "interactive",
+        pid: process.pid,
+        source: "ps",
+      });
+      try {
+        expect(await reconcile()).toMatchObject({
+          reconciled: false,
+          reason: REMOTE_ERROR_CODES.claudeOwnerBusy,
+        });
+        expect(await receipt(manualStop)).toMatchObject({ status: "unknown", ack: null });
+      } finally {
+        check.mockRestore();
+      }
+      expect(await reconcile()).toMatchObject({
+        reconciled: true,
+        live: { status: "idle", lastOutcome: null, turnId: null },
+      });
+      expect(await receipt(manualStop)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+      });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       expect(readFileSync(source, "utf8")).toBe(sourceBytes);
       const cliCalls = readFileSync(join(directory, "unexpected-cli"), "utf8")
         .trim()

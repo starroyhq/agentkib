@@ -23,7 +23,7 @@ import {
   MessageSquare,
   Monitor,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { displaySessionTitle } from "@/features/workspace/session-title";

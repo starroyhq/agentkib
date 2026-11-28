@@ -21,13 +21,6 @@ function supervisorPath(): string {
   return path.resolve(directory, "../../../../../apps/desktop/dist-electron", supervisorEntry);
 }
 
-function send(child: ChildProcess, message: string | object) {
-  child.send(message, (error) => {
-    // A lost IPC channel makes cleanup unconfirmed. Let the supervisor drain its children.
-    if (error && child.connected) child.disconnect();
-  });
-}
-
 export function spawnClaudeSupervisor(
   executable: string,
   args: string[],
@@ -85,7 +78,9 @@ export function spawnClaudeSupervisor(
       resolve();
     });
   });
-  send(child, { executable, args, env });
+  child.send({ executable, args, env }, (error) => {
+    if (error && child.connected) child.disconnect();
+  });
   return Object.assign(child, {
     ready,
     ownedProcessTree: {
@@ -94,7 +89,9 @@ export function spawnClaudeSupervisor(
           await job.terminateAndConfirm();
           proven = true;
         } else if (!closed && child.connected) {
-          send(child, "terminate");
+          // A natural exit can close stdout before the exit proof arrives on IPC.
+          // A broken write must leave the read side open for the pending proof.
+          child.send("terminate", () => {});
         }
         let timer: ReturnType<typeof setTimeout>;
         try {

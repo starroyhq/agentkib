@@ -80,6 +80,7 @@ import {
 } from "./claude-session-files";
 import { ClaudeTurnMetaStore } from "./claude-turn-meta";
 import { restoreClaudeQuitQueue } from "../../sessions/quit-work-trace";
+import { stableJson } from "../../sessions/control-admission";
 import { quitEvidence, uuidPattern, type QuitEvidence } from "./claude-quit-evidence";
 import {
   quitWorkBlocked,
@@ -7007,15 +7008,4 @@ export class ClaudeManagedReadOwner {
         : this.#targetFingerprint(target.nativeId, target.workspace),
     };
   }
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (isObject(value))
-    return `{${Object.keys(value)
-      .sort()
-      .filter((key) => value[key] !== undefined)
-      .map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
 }

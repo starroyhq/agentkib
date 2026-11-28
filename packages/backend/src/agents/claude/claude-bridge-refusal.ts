@@ -9,7 +9,6 @@ import {
   type ClaudeBridgeIdentity,
 } from "@agentkib/runtime-protocol";
 import type { ClaudeBridgeTarget } from "./claude-bridge";
-import type { ReturnedTerminalReport } from "./claude-bridge-reports";
 
 export type ClaudeTerminalResumeClaim = {
   source: "pair" | "auto-pair" | "reconnect";
@@ -21,20 +20,20 @@ export type ClaudeTerminalResumeClaim = {
 export type AcquireClaudeTerminal = (
   target: ClaudeBridgeTarget,
   claimant: ClaudeTerminalResumeClaim,
-  accept: (reports?: readonly ReturnedTerminalReport[]) => void,
+  accept: (returned?: boolean) => void,
 ) => Promise<void>;
 
 export async function acceptClaudeTerminal<T>(
   acquire: AcquireClaudeTerminal | undefined,
   target: ClaudeBridgeTarget,
   claimant: ClaudeTerminalResumeClaim,
-  install: (reports?: readonly ReturnedTerminalReport[]) => T,
+  install: (returned?: boolean) => T,
 ): Promise<T> {
   let accepted: { value: T } | undefined;
-  const accept = (reports?: readonly ReturnedTerminalReport[]) => {
+  const accept = (returned?: boolean) => {
     claimant.assertAuthorized();
     if (accepted) throw new Error("stale-bridge-lease");
-    accepted = { value: install(reports) };
+    accepted = { value: install(returned) };
   };
   if (acquire) await acquire(target, claimant, accept);
   else accept();

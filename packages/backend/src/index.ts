@@ -1085,8 +1085,7 @@ export class TypeScriptBackend {
             userSpoke: (sessionId) => {
               if (this.#orchestration?.status(sessionId)) this.#orchestration.userSpoke(sessionId);
             },
-            // Its CLI's own turns count as a managed one's do; past the limit the turn stops, in
-            // the name of the device that set the Project Agent up.
+            // Its own turns count toward the limit and can stop as the device that set the lead up.
             selfTurn: (sessionId) => {
               const lead = this.#orchestration?.status(sessionId);
               if (!lead) return null;
@@ -1098,6 +1097,8 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            drainReturnedReports: (sessionId, save) =>
+              claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {
               const orchestration = this.#orchestration;
               const lead = orchestration?.status(sessionId);

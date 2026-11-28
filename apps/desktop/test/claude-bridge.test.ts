@@ -10,7 +10,8 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import {
   appendReturnedTerminalReports,
-  type ReturnedTerminalReport,
+  MAX_QUEUED_REPORTS,
+  type StoreReturnedTerminalReports,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { LeadReportNotDispatched } from "../../../packages/backend/src/message-lead-reports";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -85,24 +86,56 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     });
   });
 
-  it("queues returned report batches once before issuing the new lease", async () => {
-    const f = await fixture();
+  it("drains returned report batches across polls and deduplicates the original IDs after reconnect", async () => {
     const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
+    const overflow = Array.from({ length: MAX_QUEUED_REPORTS }, (_, index) => ({
+      id: randomUUID(),
+      text: `Worker report ${index + 1}`,
+    }));
+    const incoming = [report, ...overflow];
+    let pending = incoming;
+    const f = await fixture(1000, {
+      tools: () => [{ name: "worker_list", description: "List Workers", inputSchema: {} }],
+      call: async () => ({ text: "" }),
+      userSpoke: () => {},
+      drainReturnedReports: (_sessionId, save: StoreReturnedTerminalReports) => {
+        const { moved, remaining } = save(pending);
+        pending = pending.filter((entry) => !moved.has(entry));
+        return remaining;
+      },
+    });
     Object.assign(f.options, {
       acquireTerminal: async (
         _target: unknown,
         claim: ClaudeTerminalResumeClaim,
-        accept: (reports: readonly ReturnedTerminalReport[]) => void,
+        accept: (returned: boolean) => void,
       ) => {
         claim.assertAuthorized();
-        accept([report]);
+        accept(true);
       },
     });
-    const first = await f.reconnect();
-    expect(first.status).toBe(200);
-    const second = await f.reconnect();
-    expect(second.status).toBe(200);
-    expect(f.bridge.terminalHandoverSource(f.target.sessionId)?.reports).toEqual([report]);
+    await f.reconnect();
+    const poll = async (reportAckIds: string[]) => {
+      const result = await f.post("/v1/commands", {
+        afterCommandId: null,
+        waitMs: 0,
+        leadTools: true,
+        reportAckIds,
+      });
+      expect(result.status).toBe(200);
+      return result.body.lead.reports.map(({ id }: { id: string }) => id);
+    };
+    const seen = await poll([]);
+    expect(pending).toEqual(overflow.slice(-1));
+    expect(f.bridge.terminalHandoverSource(f.target.sessionId)?.reports[0]).toMatchObject(report);
+    let offered = seen.slice();
+    for (let i = 0; i < Math.ceil(incoming.length / 4); i++) {
+      if (i === 1) await f.reconnect();
+      offered = await poll(offered);
+      seen.push(...offered);
+    }
+    expect(pending).toEqual([]);
+    expect(seen).toEqual(incoming.map(({ id }) => id));
     expect(f.bridge.queueReport(f.target.sessionId, "duplicate", report.id)).toBe(false);
     expect(f.bridge.queueReport(f.target.sessionId, "duplicate alias", report.mergedIds[0])).toBe(
       true,
@@ -197,10 +230,20 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       [report.id, false],
       [report.mergedIds[0]!, true],
     ]);
-    expect(appendReturnedTerminalReports([], receipts, [report])).toEqual([]);
-    expect(() =>
-      appendReturnedTerminalReports([], receipts, [{ ...report, id: randomUUID() }]),
-    ).toThrow("control-outcome-unconfirmed");
+    const overlapping = { ...report, id: randomUUID() };
+    const long = { id: randomUUID(), text: "字".repeat(17_000) };
+    expect(appendReturnedTerminalReports([], receipts, [report, overlapping, long], false)).toEqual(
+      {
+        queue: [],
+        moved: new Set([report]),
+        remaining: false,
+      },
+    );
+    expect(appendReturnedTerminalReports([], receipts, [overlapping, long], true)).toEqual({
+      queue: [long],
+      moved: new Set([long]),
+      remaining: false,
+    });
   });
 
   it("offers terminal exit once only for a matching capable lease and leaves exit proof to the host", async () => {

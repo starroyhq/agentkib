@@ -18,7 +18,6 @@ import {
   claudeBridgeFeatures,
   CLAUDE_BRIDGE_PATHS,
   claudeBridgeCompatibility,
-  claudeBridgePluginCompatibility,
   type ClaudeBridgeConnectionFailure,
   type ClaudeBridgeIdentity,
   type ClaudeBridgeCommand,
@@ -87,14 +86,14 @@ import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
-  appendReturnedTerminalReports,
+  canOfferTerminalReport,
   ClaudeBridgeReportStore,
+  MAX_QUEUED_REPORTS,
   NATIVE_REPORT_RETRY_MS,
   recordTerminalReportMessages,
   type QueuedReport,
-  type ReturnedTerminalReport,
+  type StoreReturnedTerminalReports,
 } from "./claude-bridge-reports";
-
 export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 
 const MAX_BODY = 1024 * 1024;
@@ -200,6 +199,7 @@ type Connection = {
   leadReportsPaused?: boolean;
   leadReportsRecovery?: Promise<void>;
   nativeReportOffers?: Map<string, number>;
+  returnedReports?: boolean;
 };
 export type ClaudeTerminalHandoverSource = {
   bindingId: string;
@@ -242,6 +242,7 @@ export interface BridgeLead {
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  drainReturnedReports?(sessionId: string, save: StoreReturnedTerminalReports): boolean;
 }
 interface BridgeOptions {
   dataDir: string;
@@ -1992,7 +1993,7 @@ export class ClaudeBridge {
     target: ClaudeBridgeTarget,
     hello: ClaudeBridgeIdentity,
     auto: boolean,
-    incoming?: readonly ReturnedTerminalReport[],
+    returned?: boolean,
   ) {
     this.#assertLegacySettled(target.sessionId);
     const old = this.#bindings.get(target.sessionId);
@@ -2025,12 +2026,11 @@ export class ClaudeBridge {
       inflight: null,
     };
     if (this.#bindings.size >= 64 && !old) throw new Error("claude-bridge-binding-limit");
-    if (incoming) {
+    if (returned && old) {
       const queued = this.#reportQueue(target.sessionId);
       if (queued.some(({ offered }) => offered)) throw new Error("held:input-pending");
-      const receipts = old ? this.#reportStore.receipts(old.bindingId) : new Map<string, boolean>();
-      const reports = appendReturnedTerminalReports(queued, receipts, incoming);
-      if (reports.length) this.#reportStore.saveQueue(row.bindingId, reports);
+      const receipts = this.#reportStore.receipts(old.bindingId);
+      if (queued.length) this.#reportStore.saveQueue(row.bindingId, queued);
       if (receipts.size) this.#reportStore.saveReceipts(row.bindingId, receipts);
     }
     this.#disconnect(target.sessionId);
@@ -2048,7 +2048,7 @@ export class ClaudeBridge {
     else this.#declined.delete(target.nativeId);
     this.#saveAuto();
     this.#connectionAttempts.delete(target.sessionId);
-    const connection = this.#newConnection(row, hello);
+    const connection = this.#newConnection(row, hello, returned);
     return {
       protocol: 1,
       bindingId: row.bindingId,
@@ -2064,7 +2064,7 @@ export class ClaudeBridge {
     hello: ClaudeBridgeIdentity,
     source: ClaudeTerminalResumeClaim["source"],
     assertGrant: () => void,
-    install: (reports?: readonly ReturnedTerminalReport[]) => T,
+    install: (returned?: boolean) => T,
   ): Promise<T> {
     const id = target.sessionId;
     const binding = this.#bindings.get(id);
@@ -2365,8 +2365,8 @@ export class ClaudeBridge {
               )
                 throw new Error("invalid-bridge-challenge");
             },
-            (reports) => {
-              const installed = this.#bind(target, hello, false, reports);
+            (returned) => {
+              const installed = this.#bind(target, hello, false, returned);
               this.#challenges.delete(hello.ticket);
               return installed;
             },
@@ -2448,7 +2448,7 @@ export class ClaudeBridge {
               )
                 throw new Error("bridge-auto-declined");
             },
-            (reports) => this.#bind(target, hello, true, reports),
+            (returned) => this.#bind(target, hello, true, returned),
           );
           reply(200, connection);
         } catch (error) {
@@ -2538,22 +2538,13 @@ export class ClaudeBridge {
               if (row.revoked || this.#bindings.get(row.target.sessionId) !== row)
                 throw new Error("stale-bridge-lease");
             },
-            (reports) => {
-              if (reports?.length) {
-                const existing = this.#reportQueue(row.target.sessionId);
-                const queued = appendReturnedTerminalReports(
-                  existing,
-                  this.#reportStore.receipts(row.bindingId),
-                  reports,
-                );
-                if (queued !== existing) this.#reportStore.saveQueue(row.bindingId, queued);
-              }
+            (returned) => {
               this.#disconnect(row.target.sessionId);
               row.cliVersion = hello.cliVersion;
               this.#save();
               this.#writeCredential(row);
               this.#connectionAttempts.delete(row.target.sessionId);
-              const connection = this.#newConnection(row, hello);
+              const connection = this.#newConnection(row, hello, returned);
               return {
                 protocol: 1,
                 bindingId: row.bindingId,
@@ -2651,9 +2642,20 @@ export class ClaudeBridge {
           );
           for (const id of nativeTaken) nativeOffers?.delete(id);
         }
+        if (
+          connection.leadTools &&
+          connection.returnedReports &&
+          this.#reportQueue(sessionId).length < MAX_QUEUED_REPORTS
+        )
+          connection.returnedReports = this.options.lead?.drainReturnedReports?.(
+            sessionId,
+            (reports) => this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts),
+          );
         const reportCandidates = () =>
-          (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter(
-            (report) => !report.offered || (report.nativeReceipt === true) === nativeReceipts,
+          (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
+            report.offered
+              ? (report.nativeReceipt === true) === nativeReceipts
+              : canOfferTerminalReport(report.text, nativeReceipts),
           );
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = () => {
@@ -2926,7 +2928,11 @@ export class ClaudeBridge {
     }
   }
 
-  #newConnection(row: Binding, identity: ClaudeBridgeIdentity): Connection {
+  #newConnection(
+    row: Binding,
+    identity: ClaudeBridgeIdentity,
+    returnedReports?: boolean,
+  ): Connection {
     if (this.#terminalExitModels.delete(row.bindingId)) this.#saveTerminalExitModels();
     const connection: Connection = {
       leaseId: randomUUID(),
@@ -2939,6 +2945,7 @@ export class ClaudeBridge {
       terminalSubagentsObserved: false,
       gap: false,
       pending: null,
+      returnedReports,
       pollActive: false,
       completed: new Map(),
       turnTools: new Map(),

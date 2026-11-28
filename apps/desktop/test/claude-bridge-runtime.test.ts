@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import {
@@ -25,6 +25,7 @@ import {
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
@@ -51,6 +52,7 @@ import {
   conversationCatalogPatch,
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
+import { createFakeClaude, processAlive } from "./fixtures/claude-fake-cli";
 
 interface HttpResult<T> {
   status: number;
@@ -1618,9 +1620,8 @@ describe.skipIf(process.platform !== "darwin")(
         ack: { recovery: "orphaned-claude-command" },
       });
 
-      // A different control can lose its acknowledgement without any native conclusion for it.
-      const manualStop = randomUUID();
-      claim(manualStop, "stop", (await live()).runtimeBootId);
+      const preparedStop = randomUUID();
+      claim(preparedStop, "stop", (await live()).runtimeBootId);
       const unmatchedTurn = randomUUID();
       const unconfirmedStop = { ...unknown.snapshot, turnId: unmatchedTurn };
       writeFileSync(
@@ -1632,9 +1633,16 @@ describe.skipIf(process.platform !== "darwin")(
         }),
       );
       expect(await reconcile()).toMatchObject({
-        reconciled: false,
-        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        reconciled: true,
+        live: { status: "idle", lastOutcome: null, turnId: null },
       });
+      expect(await receipt(preparedStop)).toMatchObject({
+        ack: { controlOutcome: "not-dispatched", recovery: "orphaned-claude-command" },
+      });
+
+      // A dispatched control can lose its acknowledgement without any native conclusion for it.
+      const manualStop = randomUUID();
+      claim(manualStop, "stop", (await live()).runtimeBootId);
       dispatchManagedCommand(data, manualStop);
       writeFileSync(
         managedRecord,
@@ -1858,6 +1866,88 @@ describe.skipIf(process.platform !== "darwin")(
         execution: { owner: "terminal", observed: true },
         status: "idle",
         sendEnabled: true,
+      });
+    });
+
+    it("waits for the managed CLI to exit before handing an active turn back to the resumed terminal", async () => {
+      const cli = createFakeClaude("ak-claude-active-handback-");
+      onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
+      cli.setPlan({ noResult: true, lifecycle: true });
+      const executable = join(directory, "bin", "claude");
+      const [shebang, ...script] = readFileSync(cli.executable, "utf8").split("\n");
+      const { FAKE_PLAN, FAKE_LOG } = cli.environment;
+      writeFileSync(
+        executable,
+        [
+          shebang,
+          "if (process.argv[2] === '--version') { console.log('2.1.301 (Claude Code)'); process.exit(0); }",
+          "if (process.argv[2] === 'agents') { console.log('[]'); process.exit(0); }",
+          `Object.assign(process.env, ${JSON.stringify({ FAKE_PLAN, FAKE_LOG })});`,
+          ...script,
+        ].join("\n"),
+      );
+      const local = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      const adopted = await live();
+      const turnId = randomUUID();
+      expect(
+        await rpc("claude.managed", {
+          operation: "send",
+          sessionId,
+          deviceId: local,
+          requestId: turnId,
+          runtimeBootId: adopted.runtimeBootId,
+          expectedRevision: adopted.revision,
+          experimentalEnabled: true,
+          text: "A managed turn held open until the terminal resumes",
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await live()).toMatchObject({ status: "running", turnId });
+
+      const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      mockResumedTerminal(managedRecord);
+      const shutdown = ClaudeManagedRunnerProcess.prototype.shutdown;
+      let managedPid: number | undefined;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown").mockImplementation(
+        async function (this: ClaudeManagedRunnerProcess) {
+          managedPid = this.processId;
+          expect(managedPid).toBeTypeOf("number");
+          expect(processAlive(managedPid!)).toBe(true);
+          await shutdown.call(this);
+        },
+      );
+      const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        protocol: snapshot.protocol,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        nativeId,
+        cwd: workspace,
+        bindingId: binding.bindingId,
+        instanceId: randomUUID(),
+      });
+      expect(resumed.status).toBe(200);
+      expect(resumed.body.bindingId).toBe(binding.bindingId);
+      expect(resumed.body.leaseId).not.toBe(binding.leaseId);
+      expect(managedPid).toBeTypeOf("number");
+      expect(processAlive(managedPid!)).toBe(false);
+      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+        released: true,
+        snapshot: { status: "idle", lastOutcome: "cancelled" },
       });
     });
 

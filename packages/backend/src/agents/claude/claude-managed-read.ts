@@ -49,6 +49,7 @@ import type { ReadStateTarget } from "../../conversation-read-state";
 import { ClaudeSessionOwnerProbe, type ClaudeOwnerObservationShare } from "./claude-session-owner";
 import { assertNewClaudeForeground, claudeReportsForTerminal } from "./claude-terminal-handback";
 import type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
+import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import { validHistoryControl } from "../../history-control-schema";
 import { Commands } from "../../commands";
 import type { ClaudeControlMetadataShare, SessionReaders } from "../../session-readers";
@@ -5812,9 +5813,7 @@ export class ClaudeManagedReadOwner {
   async acquireNativeTerminal(
     target: Parameters<ClaudeManagedReadOwner["validateNativeBridgeTarget"]>[0],
     claim: ClaudeTerminalResumeClaim,
-    accept: (
-      reports?: ReadonlyArray<ReturnType<typeof claudeReportsForTerminal>[number]["report"]>,
-    ) => void,
+    accept: (returned?: boolean) => void,
   ): Promise<void> {
     const id = target.sessionId;
     await this.#serializeSession(id, async () => {
@@ -5845,22 +5844,25 @@ export class ClaudeManagedReadOwner {
         assertNewClaudeForeground(record, foreground, claim.instanceId);
       }
       this.validateNativeBridgeTarget(target, true, claim.bindingId);
-      const pending =
-        record?.terminalHandover && record.released
-          ? claudeReportsForTerminal(this.#hostState.peek(id)?.work ?? [])
-          : [];
-      accept(
-        record?.terminalHandover && record.released
-          ? pending.map(({ report }) => report)
-          : undefined,
-      );
-      if (pending.length) {
-        const moved = new Set(pending.map(({ workId }) => workId));
-        this.#hostState.update(id, (state) => {
-          state.work = state.work.filter((work) => !moved.has(work.id));
-        });
-      }
+      accept(record?.terminalHandover && record.released);
     });
+  }
+
+  drainReturnedReports(id: string, save: StoreReturnedTerminalReports): boolean {
+    const record = this.#load(id);
+    if (!record?.released || !record.terminalHandover) return false;
+    const pending = claudeReportsForTerminal(this.#hostState.peek(id)?.work ?? []);
+    if (!pending.length) return false;
+    const { moved, remaining } = save(pending.map(({ report }) => report));
+    if (moved.size) {
+      const workIds = new Set(
+        pending.filter(({ report }) => moved.has(report)).map(({ workId }) => workId),
+      );
+      this.#hostState.update(id, (state) => {
+        state.work = state.work.filter((work) => !workIds.has(work.id));
+      });
+    }
+    return remaining;
   }
 
   async #returnToForeground(

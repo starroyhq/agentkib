@@ -24,6 +24,15 @@ const MAX_REPORT_BYTES = 16_384;
 export function fitsTerminalReport(text: string): boolean {
   return Buffer.byteLength(text) <= MAX_REPORT_BYTES && [...text].length <= MAX_REPORT_CODE_POINTS;
 }
+
+export function canOfferTerminalReport(text: string, nativeReceipts: boolean): boolean {
+  const content = text.trimStart();
+  return (
+    content.length > 0 &&
+    !content.startsWith("/") &&
+    (nativeReceipts ? text.length <= MAX_REPORT_TEXT : fitsTerminalReport(text))
+  );
+}
 export const reportQueueSchema = z
   .array(
     z.object({
@@ -43,6 +52,10 @@ export const reportReceiptsSchema = z
 export type QueuedReport = z.infer<typeof reportQueueSchema>[number];
 
 export type ReturnedTerminalReport = { id: string; text: string; mergedIds?: readonly string[] };
+export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalReport[]) => {
+  moved: ReadonlySet<ReturnedTerminalReport>;
+  remaining: boolean;
+};
 
 export class ClaudeBridgeReportStore {
   #queues = new Map<string, QueuedReport[]>();
@@ -107,6 +120,22 @@ export class ClaudeBridgeReportStore {
     this.saveReceipts(bindingId, receipts);
   }
 
+  importReturned(
+    bindingId: string,
+    incoming: readonly ReturnedTerminalReport[],
+    nativeReceipts: boolean,
+  ): ReturnType<StoreReturnedTerminalReports> {
+    const existing = this.queue(bindingId);
+    const { queue, moved, remaining } = appendReturnedTerminalReports(
+      existing,
+      this.receipts(bindingId),
+      incoming,
+      nativeReceipts,
+    );
+    if (queue !== existing) this.saveQueue(bindingId, queue);
+    return { moved, remaining };
+  }
+
   push(bindingId: string, text: string, reportId?: string): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -165,43 +194,56 @@ export function appendReturnedTerminalReports(
   existing: QueuedReport[],
   receipts: ReadonlyMap<string, boolean>,
   incoming: readonly ReturnedTerminalReport[],
-): QueuedReport[] {
+  nativeReceipts: boolean,
+): { queue: QueuedReport[]; moved: ReadonlySet<ReturnedTerminalReport>; remaining: boolean } {
   const next = existing.slice();
-  const queuedIds = new Map<string, QueuedReport>();
+  const moved = new Set<ReturnedTerminalReport>();
+  let remaining = false;
+  const queuedIds = new Map<string, QueuedReport | null>();
   for (const report of existing)
-    for (const id of [report.id, ...(report.mergedIds ?? [])]) queuedIds.set(id, report);
+    for (const id of [report.id, ...(report.mergedIds ?? [])])
+      queuedIds.set(id, queuedIds.has(id) ? null : report);
   for (const report of incoming) {
     const aliases = report.mergedIds ?? [];
-    const ids = [report.id, ...aliases];
-    if (!fitsTerminalReport(report.text)) throw new LeadReportNotDispatched("report-too-long");
     if (
-      ids.some((id) => !uuid.safeParse(id).success) ||
-      new Set(ids).size !== ids.length ||
+      typeof report.text !== "string" ||
+      !Array.isArray(aliases) ||
       aliases.length > MAX_MERGED_REPORT_IDS
     )
-      throw new LeadReportNotDispatched("invalid-report-id");
+      continue;
+    const ids = [report.id, ...aliases];
+    if (ids.some((id) => !uuid.safeParse(id).success) || new Set(ids).size !== ids.length) continue;
     const previous = queuedIds.get(report.id);
     if (
       previous?.id === report.id &&
       previous.text === report.text &&
       (previous.mergedIds ?? []).length === aliases.length &&
       aliases.every((id) => queuedIds.get(id) === previous)
-    )
+    ) {
+      moved.add(report);
       continue;
-    if (receipts.get(report.id) === false && aliases.every((id) => receipts.get(id) === true))
+    }
+    if (ids.some((id) => queuedIds.has(id))) continue;
+    if (receipts.get(report.id) === false && aliases.every((id) => receipts.get(id) === true)) {
+      moved.add(report);
       continue;
-    if (ids.some((id) => queuedIds.has(id) || receipts.has(id)))
-      throw new LeadReportNotDispatched("control-outcome-unconfirmed");
-    if (next.length >= MAX_QUEUED_REPORTS) throw new LeadReportNotDispatched("report-queue-full");
-    const batch = {
+    }
+    if (ids.some((id) => receipts.has(id)) || !canOfferTerminalReport(report.text, nativeReceipts))
+      continue;
+    if (next.length >= MAX_QUEUED_REPORTS) {
+      remaining = true;
+      continue;
+    }
+    const batch: QueuedReport = {
       id: report.id,
       text: report.text,
       ...(aliases.length ? { mergedIds: [...aliases] } : {}),
     };
     next.push(batch);
     for (const id of ids) queuedIds.set(id, batch);
+    moved.add(report);
   }
-  return next.length === existing.length ? existing : next;
+  return { queue: next.length === existing.length ? existing : next, moved, remaining };
 }
 
 export function recordTerminalReportMessages(

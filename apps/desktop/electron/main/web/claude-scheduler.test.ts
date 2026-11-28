@@ -13,7 +13,13 @@ import { createWebControlState, HOSTED_ORIGIN, WebAccessService } from "./servic
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  vi.useRealTimers();
 });
+
+function useScheduleClock() {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+}
+
 function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
   const session: ClaudeScheduledSession = {
     sessionId: "session",
@@ -519,15 +525,142 @@ describe("shared Claude host scheduler", () => {
     await f.scheduler.invalidate("desktop-local", "access-downgraded");
     expect(f.operations()).toEqual([]);
   });
-  it("does not consume work after workspace, attachment or device authorization fails", async () => {
+  it("backs off authorization failures and wakes only for a relevant grant change", async () => {
+    useScheduleClock();
     const f = fixture();
-    vi.mocked(f.authority.authorize).mockRejectedValueOnce(new Error("attachment revoked"));
+    const authorize = vi
+      .mocked(f.authority.authorize)
+      .mockRejectedValue(new Error("attachment denied"));
     await f.scheduler.tick();
-    expect(f.operations()).not.toContain("schedule-prepare");
-    expect(f.operations()).not.toContain("schedule-dispatch");
-    expect(f.operations()).not.toContain("schedule-invalidate");
-    expect(f.operations()).toContain("schedule-pause");
+    for (let i = 0; i < 4; i++) {
+      vi.setSystemTime(Date.now() + 1_000);
+      await f.scheduler.tick();
+    }
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(f.operations()).toEqual(Array(5).fill("schedule-list"));
     expect(f.authority.release).toHaveBeenCalledOnce();
+
+    f.scheduler.authorizationChanged("other-device");
+    await f.scheduler.tick();
+    expect(authorize).toHaveBeenCalledOnce();
+    authorize.mockResolvedValue(undefined);
+    const before = f.operations().length;
+    f.scheduler.authorizationChanged("phone");
+    await f.scheduler.tick();
+    expect(f.operations().slice(before)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    expect(authorize).toHaveBeenCalledTimes(3);
+  });
+
+  it("coalesces a grant change during an in-flight authorization into one fresh attempt", async () => {
+    useScheduleClock();
+    const f = fixture();
+    const started = Promise.withResolvers<void>();
+    const firstGrant = Promise.withResolvers<void>();
+    const authorize = vi.mocked(f.authority.authorize).mockImplementationOnce(() => {
+      started.resolve();
+      return firstGrant.promise;
+    });
+    const tick = f.scheduler.tick();
+    await started.promise;
+    f.scheduler.authorizationChanged("phone");
+    f.scheduler.authorizationChanged("phone");
+    firstGrant.reject(new Error("previous grant denied"));
+    await tick;
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+    expect(authorize).toHaveBeenCalledTimes(3);
+  });
+
+  it("fences its unused Claude permit when the second authorization fails", async () => {
+    useScheduleClock();
+    const f = fixture();
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation((input) =>
+      (input as { operation: string }).operation === "schedule-recover"
+        ? Promise.resolve({ status: "not-dispatched" })
+        : invoke(input),
+    );
+    vi.mocked(f.authority.authorize)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("attachment denied"));
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-recover"]);
+    expect(f.invoke).toHaveBeenLastCalledWith(
+      expect.objectContaining({ permitId: "permit", requestId: "request" }),
+    );
+    await f.scheduler.tick();
+    expect(f.operations()).toHaveLength(4);
+    f.scheduler.authorizationChanged("phone");
+    await f.scheduler.tick();
+    expect(f.operations().slice(4)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+  });
+
+  it("caps the exponential retry delay even as revision and request ID change", async () => {
+    useScheduleClock();
+    const f = fixture(undefined, "agentkib-local-owner");
+    const initialTime = Date.now();
+    const attempts: number[] = [];
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation !== "schedule-prepare") return invoke(input);
+      attempts.push(Date.now() - initialTime);
+      f.session.revision += 2;
+      f.session.next!.requestId = `request-${attempts.length}`;
+      throw new Error("temporary prepare failure");
+    });
+    await f.scheduler.tick();
+    const due = [0, 5_000, 15_000, 35_000, 75_000, 155_000, 275_000, 395_000];
+    for (const [index, time] of due.entries()) {
+      if (index === 0) continue;
+      vi.setSystemTime(initialTime + time - 1);
+      await f.scheduler.tick();
+      expect(attempts).toHaveLength(index);
+      vi.setSystemTime(initialTime + time);
+      await f.scheduler.tick();
+      expect(attempts).toEqual(due.slice(0, index + 1));
+    }
+    expect(f.operations()).not.toContain("schedule-pause");
+    expect(f.operations()).not.toContain("schedule-dispatch");
+  });
+
+  it("wakes on handback without dispatching a released session", async () => {
+    useScheduleClock();
+    const f = fixture();
+    let released = false;
+    const invoke = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation((input) =>
+      released && (input as { operation: string }).operation === "schedule-list"
+        ? Promise.resolve({ sessions: [] })
+        : invoke(input),
+    );
+    vi.mocked(f.authority.authorize).mockRejectedValueOnce(
+      new Error("temporary authorization failure"),
+    );
+    await f.scheduler.tick();
+    released = true;
+    f.scheduler.sessionReleased("session");
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list", "schedule-list"]);
+    released = false;
+    await f.scheduler.tick();
+    expect(f.operations().slice(2)).toEqual([
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
   });
   it("does not pause or invalidate the local queue when a prepare loses its reply", async () => {
     const f = fixture(undefined, "agentkib-local-owner");
@@ -545,8 +678,9 @@ describe("shared Claude host scheduler", () => {
   });
 
   it.each(["schedule-permit-unavailable", "stale-Claude-revision"])(
-    "looks up %s before retrying an undispatched item on the next tick",
+    "looks up %s before backing off an undispatched item",
     async (reason) => {
+      useScheduleClock();
       const f = fixture(undefined, "agentkib-local-owner");
       const invoke = f.invoke.getMockImplementation()!;
       let first = true;
@@ -577,8 +711,12 @@ describe("shared Claude host scheduler", () => {
         permitId: "permit",
       });
 
+      vi.setSystemTime(Date.now() + 4_999);
       await f.scheduler.tick();
-      expect(f.operations().slice(4)).toEqual([
+      expect(f.operations().slice(4)).toEqual(["schedule-list"]);
+      vi.setSystemTime(Date.now() + 1);
+      await f.scheduler.tick();
+      expect(f.operations().slice(5)).toEqual([
         "schedule-list",
         "schedule-prepare",
         "schedule-dispatch",
@@ -590,7 +728,7 @@ describe("shared Claude host scheduler", () => {
   it.each(["not-dispatched", "dispatched", "unknown"] as const)(
     "checks the same request after the 20-second host timeout (%s)",
     async (status) => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       try {
         const f = fixture();
         const invoke = f.invoke.getMockImplementation()!;
@@ -628,7 +766,10 @@ describe("shared Claude host scheduler", () => {
 
         // A delayed original reply has no effect on the verified outcome.
         finish({ accepted: status === "dispatched" });
-        if (status === "not-dispatched") f.session.next!.requestId = "verified-next-attempt";
+        if (status === "not-dispatched") {
+          f.session.next!.requestId = "verified-next-attempt";
+          vi.setSystemTime(Date.now() + 5_000);
+        }
         await f.scheduler.tick();
         expect(f.operations()).not.toContain("schedule-pause");
         expect(
@@ -641,6 +782,7 @@ describe("shared Claude host scheduler", () => {
   );
 
   it("retries a lost recovery lookup, not the potentially dispatched input", async () => {
+    useScheduleClock();
     const f = fixture();
     const invoke = f.invoke.getMockImplementation()!;
     let lookupCount = 0;
@@ -664,6 +806,7 @@ describe("shared Claude host scheduler", () => {
       "schedule-recover",
       "schedule-list",
     ]);
+    vi.setSystemTime(Date.now() + 5_000);
     await f.scheduler.tick();
     expect(f.operations().slice(6)).toEqual([
       "schedule-list",
@@ -673,7 +816,7 @@ describe("shared Claude host scheduler", () => {
   });
 
   it("retains one underlying lookup when the host deadline stops waiting for it", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
       const f = fixture();
       const invoke = f.invoke.getMockImplementation()!;
@@ -712,6 +855,7 @@ describe("shared Claude host scheduler", () => {
       const actualLookup = f.invoke.mock.results[3]!.value;
       finishLookup({ status: "not-dispatched" });
       await actualLookup;
+      vi.setSystemTime(Date.now() + 5_000);
       await f.scheduler.tick();
       expect(f.operations().slice(5)).toEqual([
         "schedule-list",

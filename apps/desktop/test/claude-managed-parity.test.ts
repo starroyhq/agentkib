@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import {
   ClaudeManagedReadOwner,
   ClaudeHostControlPreflightError,
@@ -387,12 +388,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       mode = "inherited-plan",
       permissionMode = "plan",
       autoHandover?: AutoHandoverObservations,
+      publish?: (live: Record<string, unknown>) => void,
     ) {
       const f = fixture(
         autoHandover ? "2.1.332" : "2.1.331",
         0,
         mode,
-        undefined,
+        publish,
         false,
         autoHandover,
       );
@@ -661,6 +663,91 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           "plan",
         ]),
       );
+    });
+
+    it("leaves an occupied managed queue untouched until it observes the terminal exit", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      try {
+        const finished = Promise.withResolvers<void>();
+        const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
+          if (live.status === "idle" && live.lastOutcome === "succeeded") finished.resolve();
+        });
+        const { id, owner } = f;
+        const before = await owner.live(id, true);
+        await expect(
+          f.take({
+            operation: "adopt-terminal",
+            deviceId: "desktop-local",
+            requestId: randomUUID(),
+            expectedRevision: before.revision,
+          }),
+        ).resolves.toMatchObject({ accepted: true, sessionId: id });
+        const host = new ClaudeHostStateStore(f.root, owner.bootId);
+        const pending = host.peek(id)!;
+        expect(pending.work).toMatchObject([
+          { id: f.source.reports[0]!.id, kind: "report", status: "pending" },
+        ]);
+
+        // Warm the cached ownership check with the now-reopened terminal, without running the scheduler.
+        f.setExternalOwner(id);
+        const started = Date.now() + 3_000;
+        vi.setSystemTime(started);
+        expect(await owner.live(id, true)).toMatchObject({
+          status: "idle",
+          ownershipReason: "claude-owner-busy",
+          schedule: { paused: false },
+        });
+        const commands = vi.mocked(owner.commands.run);
+        commands.mockClear();
+
+        const database = openManagedLedger(f.root, true)!;
+        const scheduler = new ClaudeHostScheduler((request) => owner.request(request));
+        const unregister = scheduler.register({
+          owns: (deviceId) => deviceId === "lead-owner",
+          authorize: async () => {},
+          reserve: () => true,
+          release: () => {},
+          settled: async () => {},
+        });
+        try {
+          database.exec(`
+            CREATE TABLE test_host_writes(count INTEGER NOT NULL);
+            INSERT INTO test_host_writes VALUES (0);
+            CREATE TRIGGER count_host_write AFTER UPDATE ON claude_host_states
+            BEGIN UPDATE test_host_writes SET count = count + 1; END;
+          `);
+          const countWrites = () =>
+            Number(database.prepare("SELECT count FROM test_host_writes").get()?.count);
+          for (let second = 1; second <= 60; second++) {
+            vi.setSystemTime(started + second * 1_000);
+            await scheduler.tick();
+          }
+          expect(commands.mock.calls.filter(([command]) => command === "/bin/ps")).toHaveLength(20);
+          expect(commands.mock.calls.filter(([, args]) => args[0] === "agents")).toHaveLength(20);
+          expect(countWrites()).toBe(0);
+          expect(host.peek(id)).toEqual(pending);
+          expect(f.frames()).toEqual([]);
+
+          f.setExternalOwner(null);
+          vi.setSystemTime(started + 61_000);
+          await scheduler.tick();
+          expect(countWrites()).toBe(0);
+          expect(f.frames()).toEqual([]);
+
+          vi.setSystemTime(started + 63_000);
+          await scheduler.tick();
+          await finished.promise;
+          await scheduler.tick();
+          expect(countWrites()).toBeGreaterThan(0);
+          expect(host.peek(id)?.work[0]).toMatchObject({ status: "succeeded" });
+          expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+        } finally {
+          unregister();
+          database.close();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("requires explicit remote confirmation and verified process exit, then schedules one continuation", async () => {

@@ -396,14 +396,16 @@ async function startApplication(): Promise<void> {
     else conversationHub?.notification(method, params);
   });
   selectedRuntimeHost.on("request-completed", (method: string) => {
+    const workspaceChanged = new Set<string>([
+      RUNTIME_METHODS.addWorkspace,
+      RUNTIME_METHODS.excludeWorkspace,
+      RUNTIME_METHODS.restoreExcludedWorkspace,
+    ]).has(method);
+    if (workspaceChanged) sharedControl.claudeScheduler?.authorizationChanged();
     if (
-      new Set<string>([
-        RUNTIME_METHODS.addWorkspace,
-        RUNTIME_METHODS.excludeWorkspace,
-        RUNTIME_METHODS.restoreExcludedWorkspace,
-        RUNTIME_METHODS.clearSessionIndex,
-        RUNTIME_METHODS.setSessionIndexEnabled,
-      ]).has(method)
+      workspaceChanged ||
+      method === RUNTIME_METHODS.clearSessionIndex ||
+      method === RUNTIME_METHODS.setSessionIndexEnabled
     )
       conversationHub?.scopesChanged();
   });

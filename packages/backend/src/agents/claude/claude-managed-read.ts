@@ -2655,12 +2655,12 @@ export class ClaudeManagedReadOwner {
         }
         const before = await this.#live(record.id, true);
         const next =
-          before.status === "idle" && before.activity !== "compacting"
+          before.status === "idle" && before.activity !== "compacting" && !before.ownershipReason
             ? this.#hostState.next(record.id)
             : null;
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
-        sessions.push(claudeScheduleListEntry(record, live.revision, host, next));
+        sessions.push(claudeScheduleListEntry(record, live, host, next));
       } catch {
         /* Invalid or concurrently owned sessions are never scheduled. */
       }
@@ -2795,6 +2795,7 @@ export class ClaudeManagedReadOwner {
       }
     }
     if (live.status !== "idle" || live.activity === "compacting") throw new Error("session-busy");
+    if (live.ownershipReason) throw new Error(String(live.ownershipReason));
     const prepareEpoch = this.#scheduleGeneration(id, value.deviceId);
     const item = this.#hostState.claim(id, value.itemId, value.deviceId);
     if (item.requestId !== value.requestId) {

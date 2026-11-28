@@ -211,8 +211,8 @@ const workspaceInspection = {
   error: null,
 } satisfies WorkspaceInspection;
 
-async function planNewWorkspace(desktop: DesktopClient, directory: string) {
-  const workspace = path.join(directory, "workspace");
+async function planNewWorkspace(desktop: DesktopClient, directory: string, name = "workspace") {
+  const workspace = path.join(directory, name);
   mkdirSync(workspace);
   return desktop.request<WorkspacePlan>(BACKEND_PLAN_WORKSPACE, {
     operation: "add",
@@ -247,28 +247,31 @@ async function scopedSubscriptionFixture() {
 
   const nativeAgent = "devin";
   const nativeId = randomUUID();
-  const store = new BackendStore(path.join(runtime.dataDir, "agentkib.db"));
-  const sessionId = store.sessions.id(nativeAgent, nativeId);
-  try {
-    store.sessions.sync(workspace.id, nativeAgent, [
-      {
-        native_ref: nativeId,
-        agent: nativeAgent,
-        title: "Synthetic subscription source",
-        created_at: workspaceTime,
-        updated_at: workspaceTime,
-        message_count: 0,
-        git_branch: null,
-        archived: false,
-        sidechain: false,
-        availability: "readable",
-        origin: "interactive",
-        cwd: workspace.path,
-      },
-    ]);
-  } finally {
-    store.close();
-  }
+  const seedSession = () => {
+    const store = new BackendStore(path.join(runtime.dataDir, "agentkib.db"));
+    try {
+      store.sessions.sync(workspace.id, nativeAgent, [
+        {
+          native_ref: nativeId,
+          agent: nativeAgent,
+          title: "Synthetic subscription source",
+          created_at: workspaceTime,
+          updated_at: workspaceTime,
+          message_count: 0,
+          git_branch: null,
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+          origin: "interactive",
+          cwd: workspace.path,
+        },
+      ]);
+      return store.sessions.id(nativeAgent, nativeId);
+    } finally {
+      store.close();
+    }
+  };
+  const sessionId = seedSession();
   vi.spyOn(DevinSessionProvider.prototype, "live").mockResolvedValue({
     sessionId,
     workspaceId: workspace.id,
@@ -286,7 +289,45 @@ async function scopedSubscriptionFixture() {
   const exclude = () => other.request(RUNTIME_METHODS.excludeWorkspace, { id: workspace.id });
   const unsubscribe = (client: DesktopClient, subscriptionId: string) =>
     client.request(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
-  return { subscriber, other, workspace, subscribe, exclude, unsubscribe, readHistory, history };
+  const unrelatedChange = async () => {
+    const unrelated = await planNewWorkspace(other, runtime.directory, "unrelated");
+    await registerWorkspace(other, unrelated);
+    await other.request(RUNTIME_METHODS.excludeWorkspace, { id: unrelated.id });
+  };
+  const restore = async () => {
+    await registerWorkspace(other, workspace);
+    seedSession();
+  };
+  return {
+    subscriber,
+    other,
+    workspace,
+    subscribe,
+    exclude,
+    restore,
+    unsubscribe,
+    readHistory,
+    history,
+    unrelatedChange,
+  };
+}
+
+function holdScopedSubscriptionReply() {
+  const completed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  cleanups.push(() => release.resolve());
+  const handleAsync = TypeScriptBackend.prototype.handleAsync;
+  vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+    async function (this: TypeScriptBackend, value, onAbort) {
+      const reply = await handleAsync.call(this, value, onAbort);
+      if (isScopedSubscriptionRequest(value) && !reply.error) {
+        completed.resolve();
+        await release.promise;
+      }
+      return reply;
+    },
+  );
+  return { completed, release };
 }
 
 describe("scoped subscriptions over shared IPC", () => {
@@ -319,6 +360,35 @@ describe("scoped subscriptions over shared IPC", () => {
     await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
       removed: false,
     });
+  });
+
+  it("discards a seed that outlived its binding even after the original workspace returns", async () => {
+    const f = await scopedSubscriptionFixture();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    cleanups.push(() => release.resolve());
+    f.readHistory.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return f.history;
+    });
+    const pending = f.subscribe();
+    await Promise.race([
+      started.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before reading its seed");
+      }),
+    ]);
+    await f.exclude();
+    await f.restore();
+    const fresh = await f.subscribe();
+    expect(fresh.result.events[0]?.type).toBe("snapshot");
+    expect(fresh.scope.session?.changed).toBeUndefined();
+
+    release.resolve();
+    const old = await pending;
+    expect(old.scope.session).toMatchObject({ workspaceId: f.workspace.id, changed: true });
+    expect(old.result.events[0]?.payload).toEqual({ reason: "access-changed", terminal: true });
   });
 
   it("routes active termination only to the owning socket and removes its subscription", async () => {
@@ -355,20 +425,7 @@ describe("scoped subscriptions over shared IPC", () => {
 
   it("fences a scoped seed when its RPC completed before the socket owns its subscription", async () => {
     const f = await scopedSubscriptionFixture();
-    const completed = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    cleanups.push(() => release.resolve());
-    const handleAsync = TypeScriptBackend.prototype.handleAsync;
-    vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
-      async function (this: TypeScriptBackend, value, onAbort) {
-        const reply = await handleAsync.call(this, value, onAbort);
-        if (isScopedSubscriptionRequest(value) && !reply.error) {
-          completed.resolve();
-          await release.promise;
-        }
-        return reply;
-      },
-    );
+    const { completed, release } = holdScopedSubscriptionReply();
     const pending = f.subscribe();
     await Promise.race([
       completed.promise,
@@ -377,10 +434,16 @@ describe("scoped subscriptions over shared IPC", () => {
       }),
     ]);
     await f.exclude();
+    const { boot, registry, attribution } = await f.other.request<ScopeVersion>("scope.version");
     release.resolve();
 
     const { scope, result } = await pending;
-    expect(scope.session).toMatchObject({ workspaceId: f.workspace.id, changed: true });
+    expect(scope).toMatchObject({
+      boot,
+      registry,
+      attribution,
+      session: { workspaceId: f.workspace.id, changed: true },
+    });
     expect(result.events).toEqual([
       expect.objectContaining({
         type: "invalidate",
@@ -389,6 +452,34 @@ describe("scoped subscriptions over shared IPC", () => {
     ]);
     await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
       removed: false,
+    });
+  });
+
+  it("keeps the checked seed across an unrelated change at transport egress", async () => {
+    const f = await scopedSubscriptionFixture();
+    const { completed, release } = holdScopedSubscriptionReply();
+    const pending = f.subscribe();
+    await Promise.race([
+      completed.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before the transport handoff");
+      }),
+    ]);
+    await f.unrelatedChange();
+    const { boot, registry, attribution } = await f.other.request<ScopeVersion>("scope.version");
+    release.resolve();
+
+    const { scope, result } = await pending;
+    expect(scope).toMatchObject({
+      boot,
+      registry,
+      attribution,
+      session: { workspaceId: f.workspace.id, registered: true },
+    });
+    expect(scope.session?.changed).toBeUndefined();
+    expect(result.events).toMatchObject([{ type: "snapshot" }]);
+    await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
+      removed: true,
     });
   });
 });

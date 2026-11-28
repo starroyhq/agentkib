@@ -22,6 +22,13 @@ import { invalidParams, objectParams, RpcFault, stringField, unsignedField } fro
 import type { RuntimeMethodRegistration } from "./runtime-method-scheduler";
 import type { BackendStore } from "./store";
 
+export const HANDOFF_TASK_METHODS = new Set<string>([
+  RUNTIME_METHODS.prepareSessionHandoff,
+  RUNTIME_METHODS.planSessionHandoff,
+  RUNTIME_METHODS.continueSessionHandoff,
+  RUNTIME_METHODS.launchSessionHandoff,
+]);
+
 export type RuntimeMethodTracePolicy = Pick<
   RuntimeMethodRegistration,
   "trace" | "lane" | "timeoutMs"

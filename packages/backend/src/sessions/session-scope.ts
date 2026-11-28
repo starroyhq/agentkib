@@ -10,6 +10,8 @@ import {
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { parameters, RpcFault } from "../rpc";
+import type { ScopeWatch } from "../scope-versions";
+import { isCatalogRecord } from "../session-catalog-stream";
 import type { HostSessionRequest } from "./routing";
 
 const identifier = z.string().min(1).max(256);
@@ -24,6 +26,9 @@ const subscriptionRequest = z.strictObject({
   sessionId: identifier,
   afterCursor: z.string().max(1024).optional(),
 });
+const workspaceHostOptions: Partial<Record<NonNullable<HostSessionRequest["target"]>, true>> = {
+  "claude-code": true,
+};
 
 // Treat operations with secondary or machine-wide targets as unsupported until
 // they can prove those targets as well. The unscoped request path still handles them.
@@ -61,15 +66,21 @@ const sessionWrites = new Set([
   "queue-resume",
   "queue-delete",
   "queue-reorder",
+  "queue-start",
+  "queue-steer",
   "rename",
   "settings",
   "settings-prepare",
+  "open-model-picker",
+  "usage-limit-continue",
+  "usage-limit-cancel",
   "goal-set",
   "goal-pause",
   "goal-resume",
   "goal-clear",
   "archive",
   "unarchive",
+  "delete",
   "fork",
   "compact",
   "terminals-clean",
@@ -77,6 +88,7 @@ const sessionWrites = new Set([
   "resume",
   "reconcile",
   "read-state-update",
+  "approval-audit-expired",
   "session-pin",
   "adopt-terminal",
   "handover-terminal",
@@ -85,6 +97,7 @@ const sessionWrites = new Set([
   "schedule-pause",
   "schedule-prepare",
   "schedule-recover",
+  "schedule-resume",
 ]);
 
 type Target = {
@@ -99,6 +112,7 @@ type ScopeRow = {
   workspace_id: string;
   agent: string;
   workspaceRegistered: boolean;
+  nativeId?: string;
 };
 
 export function checkedCatalogScope(
@@ -130,19 +144,31 @@ type Evidence = {
   workspaceId: string;
   path: string;
   session?: SessionScopeBinding;
+  nativeId?: string;
 };
 
 interface ScopeRequestOwner {
   stamp(): ScopeStamp;
   registeredPath(id: string): string | undefined;
-  session(id: string): Promise<{ session: ScopeRow | null }>;
+  session(id: string, captureNative: boolean): Promise<{ session: ScopeRow | null }>;
+  watch(evidence: Evidence): ScopeWatch;
   catalog(claim: SessionScopeClaim): Promise<ScopedSessionReply>;
   subscribe(
     id: string,
     cursor: string | undefined,
-    workspaceId: string,
-    check: () => Promise<boolean>,
+    scope: ScopeWatch & { workspaceId: string; check(): Promise<boolean> },
   ): Promise<SessionSubscription>;
+}
+
+export type ScopeDispatchCheck = () => Promise<() => void>;
+
+export function withScopeDispatch<T>(invoke: () => T, check?: ScopeDispatchCheck) {
+  return check
+    ? async () => {
+        (await check())();
+        return invoke();
+      }
+    : invoke;
 }
 
 function unauthorized() {
@@ -158,7 +184,7 @@ function accessChanged() {
   return new RpcFault(denial.rpcCode, "AgentKib command failed", { detail: denial.detail });
 }
 
-function targetFor({ target, request }: HostSessionRequest): Target {
+export function sessionScopeTarget({ target, request }: HostSessionRequest): Target {
   const { operation } = request;
   if (typeof operation !== "string") throw unauthorized();
   const id = identifier.safeParse(request.workspaceId);
@@ -188,6 +214,8 @@ function targetFor({ target, request }: HostSessionRequest): Target {
   }
   const workspaceRead =
     operation === "diff" ||
+    (operation === "provider-options" && !target && identifier.safeParse(request.agent).success) ||
+    (operation === "options" && target !== undefined && workspaceHostOptions[target]) ||
     operation === "provider-workspace-resources" ||
     operation === "workspace-resources";
   const workspaceWrite =
@@ -207,6 +235,21 @@ function targetFor({ target, request }: HostSessionRequest): Target {
           ? request.agent
           : undefined);
   return { mode: workspaceRead ? "read" : "write", workspaceId, agent };
+}
+
+function projectScopedResult(operation: unknown, result: unknown, workspaceId: string): unknown {
+  if (
+    (operation !== "provider-options" && operation !== "options") ||
+    !isCatalogRecord(result) ||
+    !Array.isArray(result.workspaces)
+  )
+    return result;
+  // Some Providers include a machine-wide workspace picker even when their options
+  // were read for a particular workspace. Only this request's target has a proof.
+  return {
+    ...result,
+    workspaces: result.workspaces.filter((row) => isCatalogRecord(row) && row.id === workspaceId),
+  };
 }
 
 function sameStamp(left: ScopeStamp, right: ScopeStamp): boolean {
@@ -231,12 +274,16 @@ async function prove(
   owner: ScopeRequestOwner,
   claim: SessionScopeClaim,
   target: Target,
+  watch?: ScopeWatch,
 ): Promise<Evidence | undefined> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const stamp = owner.stamp();
     const requested = target.sessionId;
-    const row = requested ? (await owner.session(requested)).session : undefined;
-    if (!sameStamp(stamp, owner.stamp())) continue;
+    const row = requested ? (await owner.session(requested, !watch)).session : undefined;
+    if (watch ? !watch.current() : !sameStamp(stamp, owner.stamp())) {
+      if (watch) return;
+      continue;
+    }
     // The existing scope resolver may suppress a native alias. Never dispatch
     // against one ID with a proof for a differently routed ID.
     if (requested && (!row || row.id !== requested || row.workspaceRegistered !== true)) return;
@@ -257,7 +304,7 @@ async function prove(
       requested && row
         ? { requested, canonical: row.id, agent: row.agent, workspaceId, registered: true }
         : undefined;
-    return { stamp, workspaceId, path, session };
+    return { stamp, workspaceId, path, session, nativeId: row?.nativeId };
   }
 }
 
@@ -280,44 +327,86 @@ function proof(owner: ScopeRequestOwner, evidence: Evidence, changed = false): S
 export async function runScopedSession(
   owner: ScopeRequestOwner,
   host: HostSessionRequest & { scope: SessionScopeClaim },
-  run: () => unknown,
+  run: (beforeDispatch?: ScopeDispatchCheck) => unknown,
 ): Promise<ScopedSessionReply> {
   const { scope: claim, request } = host;
   if (request.operation === "catalog") {
     if (claim.expect || host.target) throw unauthorized();
     return owner.catalog(claim);
   }
-  const target = targetFor(host);
-  const check = () => prove(owner, claim, target).catch(() => undefined);
-  const before = await check();
+  const target = sessionScopeTarget(host);
+  const before = await prove(owner, claim, target).catch(() => undefined);
   if (!before || !evidenceCurrent(owner, before)) throw unauthorized();
+  const watch = owner.watch(before);
+  const unchanged = async () => {
+    if (!watch.current()) return false;
+    const after = await prove(owner, claim, target, watch).catch(() => undefined);
+    return !!after && sameBinding(before, after) && watch.current();
+  };
 
-  if (target.mode === "subscribe") {
-    const { sessionId, afterCursor } = parameters(subscriptionRequest, request);
-    const result = await owner.subscribe(sessionId, afterCursor, before.workspaceId, async () => {
-      const after = await check();
-      return !!after && sameBinding(before, after) && evidenceCurrent(owner, after);
-    });
-    const changed = result.events[0]?.payload.terminal === true;
-    return { scope: proof(owner, before, changed), result };
+  let ownsWatch = true;
+  try {
+    if (target.mode === "subscribe") {
+      const { sessionId, afterCursor } = parameters(subscriptionRequest, request);
+      const result = await owner.subscribe(sessionId, afterCursor, {
+        ...watch,
+        workspaceId: before.workspaceId,
+        check: unchanged,
+      });
+      ownsWatch = false;
+      return { scope: proof(owner, before, result.events[0]?.payload.terminal === true), result };
+    }
+    return await runScopedOperation(
+      owner,
+      request.operation,
+      target,
+      before,
+      watch,
+      unchanged,
+      run,
+    );
+  } finally {
+    if (ownsWatch) watch.release();
   }
+}
 
+async function runScopedOperation(
+  owner: ScopeRequestOwner,
+  operation: unknown,
+  target: Target,
+  before: Evidence,
+  watch: ScopeWatch,
+  unchanged: () => Promise<boolean>,
+  run: (beforeDispatch?: ScopeDispatchCheck) => unknown,
+): Promise<ScopedSessionReply> {
+  let blocked: RpcFault | undefined;
+  const assertCurrent = () => {
+    if (!watch.current()) throw (blocked ??= unauthorized());
+  };
+  const beforeDispatch = async () => {
+    if (!(await unchanged())) throw (blocked ??= unauthorized());
+    return assertCurrent;
+  };
+  assertCurrent();
   let outcome: { ok: true; result: unknown } | { ok: false; error: unknown };
   try {
-    outcome = { ok: true, result: await run() };
+    outcome = {
+      ok: true,
+      result: await run(
+        operation === "approve" || operation === "answer" ? beforeDispatch : undefined,
+      ),
+    };
   } catch (error) {
+    if (blocked && error === blocked) throw blocked;
     outcome = { ok: false, error };
   }
-  const after = await check();
-  if (
-    !after ||
-    !sameBinding(before, after) ||
-    !evidenceCurrent(owner, after) ||
-    (target.mode === "read" && !sameStamp(before.stamp, after.stamp))
-  ) {
+  if (!(await unchanged()) || !watch.current()) {
     if (target.mode === "read" || !outcome.ok) throw accessChanged();
     return { scope: proof(owner, before, true), result: outcome.result };
   }
   if (!outcome.ok) throw outcome.error;
-  return { scope: proof(owner, after), result: outcome.result };
+  return {
+    scope: proof(owner, before),
+    result: projectScopedResult(operation, outcome.result, before.workspaceId),
+  };
 }

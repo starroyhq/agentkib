@@ -5,6 +5,7 @@ import {
   nativeIdOfClaudeFollowerTool,
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
+  type ScopeStamp,
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
@@ -45,11 +46,18 @@ type SourceKey = string | symbol;
 export interface SessionSubscriptionScope {
   workspaceId: string;
   check(): Promise<boolean>;
+  /** Captures any change to the admitted binding, even when it later changes back. */
+  current(): boolean;
+  release?(): void;
+}
+
+interface PendingScope {
+  guard: SessionSubscriptionScope;
+  moved?: boolean;
 }
 
 interface ScopedSource {
   readonly guard: SessionSubscriptionScope;
-  readonly initialRevision: number;
   revision: number;
   nextCheck: number;
   checking?: boolean;
@@ -108,7 +116,7 @@ export function isScopedSubscriptionRequest(value: unknown): boolean {
 /** Catch scope changes after RPC fulfillment but before the transport can send its first frame. */
 export function finalizeScopedSubscriptionReply(
   value: unknown,
-  finalize: (result: SessionSubscription) => SessionSubscription,
+  finalize: (result: SessionSubscription) => { result: SessionSubscription; stamp: ScopeStamp },
 ): unknown {
   if (!isRecord(value) || !isRecord(value.scope) || !isRecord(value.result)) return value;
   const { scope, result } = value;
@@ -120,11 +128,18 @@ export function finalizeScopedSubscriptionReply(
     !result.events.length
   )
     return value;
-  const settled = finalize(result as unknown as SessionSubscription);
-  if (!scopeTerminated(settled.events[0])) return value;
+  const { result: settled, stamp } = finalize(result as unknown as SessionSubscription);
+  const changed = scopeTerminated(settled.events[0]);
+  if (
+    !changed &&
+    stamp.boot === scope.boot &&
+    stamp.registry === scope.registry &&
+    stamp.attribution === scope.attribution
+  )
+    return value;
   return {
     ...value,
-    scope: { ...scope, session: { ...scope.session, changed: true } },
+    scope: { ...scope, ...stamp, ...(changed && { session: { ...scope.session, changed: true } }) },
     result: settled,
   };
 }
@@ -138,6 +153,7 @@ export class SessionStreamHub {
     { source: Source | undefined; historyRevision: number | undefined; promise: Promise<Snapshot> }
   >();
   #pendingSubscriptions = 0;
+  #pendingScopes = new Map<string, Set<PendingScope>>();
   #scopeRevision = 0;
   #timer: ReturnType<typeof setInterval>;
   #closed = false;
@@ -157,28 +173,45 @@ export class SessionStreamHub {
     afterCursor?: string,
     scope?: SessionSubscriptionScope,
   ): Promise<SessionSubscription> {
-    if (this.#closed) throw new Error("session-stream-unavailable");
-    if (sessionId.length > 256 || (scope && !sessionId)) throw new Error("invalid-session-id");
-    if (this.#subscriptions.size + this.#pendingSubscriptions >= MAX_SUBSCRIPTIONS)
-      throw new Error("session-subscription-limit");
-
-    this.#pendingSubscriptions += 1;
+    let retained = false;
     try {
-      return await this.#subscribe(sessionId, afterCursor, scope);
+      if (this.#closed) throw new Error("session-stream-unavailable");
+      if (sessionId.length > 256 || (scope && !sessionId)) throw new Error("invalid-session-id");
+      if (this.#subscriptions.size + this.#pendingSubscriptions >= MAX_SUBSCRIPTIONS)
+        throw new Error("session-subscription-limit");
+
+      this.#pendingSubscriptions += 1;
+      const pending = scope ? { guard: scope } : undefined;
+      const seeds = pending && (this.#pendingScopes.get(sessionId) ?? new Set<PendingScope>());
+      if (seeds && pending) {
+        seeds.add(pending);
+        this.#pendingScopes.set(sessionId, seeds);
+      }
+      try {
+        const result = await this.#subscribe(sessionId, afterCursor, pending);
+        retained = !scopeTerminated(result.events[0]);
+        return result;
+      } finally {
+        this.#pendingSubscriptions -= 1;
+        if (seeds && pending) {
+          seeds.delete(pending);
+          if (!seeds.size) this.#pendingScopes.delete(sessionId);
+        }
+      }
     } finally {
-      this.#pendingSubscriptions -= 1;
+      if (!retained) scope?.release?.();
     }
   }
 
   async #subscribe(
     sessionId: string,
     afterCursor: string | undefined,
-    guard: SessionSubscriptionScope | undefined,
+    pending: PendingScope | undefined,
   ): Promise<SessionSubscription> {
     // A newly authorized stream cannot replay or reconcile a snapshot from an
     // earlier workspace binding, or reuse an unscoped subscriber's pending read.
+    const guard = pending?.guard;
     const key = guard ? Symbol(sessionId) : sessionId;
-    const revision = this.#scopeRevision;
     const previousSource = this.#sources.get(key);
     const previousHistoryRevision = previousSource?.historyRevision;
     let seedError: unknown;
@@ -194,7 +227,7 @@ export class SessionStreamHub {
     const valid =
       !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
     if (this.#closed) throw new Error("session-stream-unavailable");
-    if (!valid || (guard && revision !== this.#scopeRevision))
+    if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
     let source = this.#sources.get(key);
@@ -208,8 +241,7 @@ export class SessionStreamHub {
         ...(guard && {
           scope: {
             guard,
-            initialRevision: revision,
-            revision,
+            revision: this.#scopeRevision,
             nextCheck: Date.now() + SCOPE_RECHECK_INTERVAL_MS,
           },
         }),
@@ -299,6 +331,7 @@ export class SessionStreamHub {
     if (!source.subscribers.size) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
       this.#sources.delete(source.key);
+      source.scope?.guard.release?.();
     }
     return { removed: true };
   }
@@ -316,8 +349,7 @@ export class SessionStreamHub {
   finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
     if (scopeTerminated(result.events[0])) return result;
     const source = this.#subscriptions.get(result.subscriptionId)?.source;
-    if (source?.scope?.initialRevision === this.#scopeRevision && this.#available(source))
-      return result;
+    if (source?.scope && this.#currentScope(source.scope.guard)) return result;
     this.unsubscribe(result.subscriptionId);
     const seed = result.events[0]!;
     const event = this.#terminalEvent(seed);
@@ -349,7 +381,15 @@ export class SessionStreamHub {
 
   async #checkScope(guard: SessionSubscriptionScope): Promise<boolean> {
     try {
-      return await guard.check();
+      return guard.current() && (await guard.check()) && guard.current();
+    } catch {
+      return false;
+    }
+  }
+
+  #currentScope(guard: SessionSubscriptionScope): boolean {
+    try {
+      return guard.current();
     } catch {
       return false;
     }
@@ -357,7 +397,12 @@ export class SessionStreamHub {
 
   #recheckScope(source: Source): void {
     const scope = source.scope;
-    if (!scope || scope.checking) return;
+    if (!scope) return;
+    if (!this.#currentScope(scope.guard)) {
+      this.#terminateSource(source);
+      return;
+    }
+    if (scope.checking) return;
     const revision = this.#scopeRevision;
     scope.checking = true;
     // Drop queued frames and reject in-flight reads while attribution is uncertain.
@@ -435,6 +480,10 @@ export class SessionStreamHub {
         : type === "snapshot" && isRecord(payload.live)
           ? payload.live
           : undefined;
+    for (const pending of this.#pendingScopes.get(sessionId) ?? []) {
+      if (outsideWorkspace(pending.guard, live) || outsideWorkspace(pending.guard, payloadLive))
+        pending.moved = true;
+    }
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
       if (!this.#acceptPublication(source, live, payloadLive)) continue;
@@ -584,8 +633,10 @@ export class SessionStreamHub {
   close(): void {
     this.#closed = true;
     clearInterval(this.#timer);
-    for (const source of this.#sources.values())
+    for (const source of this.#sources.values()) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      source.scope?.guard.release?.();
+    }
     this.#subscriptions.clear();
     this.#sources.clear();
     this.#snapshotReads.clear();

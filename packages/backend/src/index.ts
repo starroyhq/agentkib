@@ -163,6 +163,7 @@ import {
   runtimeInfo,
   runtimePreferences,
   updateRuntimeOnboarding,
+  HANDOFF_TASK_METHODS,
   workspaceSessionsReadKey,
   workspaceSessionsRequest,
   type RuntimeMethodTracePolicy,
@@ -209,7 +210,13 @@ import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
-import { checkedCatalogScope, runScopedSession } from "./sessions/session-scope";
+import {
+  checkedCatalogScope,
+  runScopedSession,
+  withScopeDispatch,
+  type ScopeDispatchCheck,
+} from "./sessions/session-scope";
+import { watchScopeTarget } from "./sessions/scope-target-watch";
 import { requestScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
 import { canonicalize } from "./paths";
 import {
@@ -241,13 +248,6 @@ import {
   BACKEND_PLAN_PROJECT_ASSETS,
 } from "./migration";
 import { haltOwnTurns } from "./lead-turn-origin";
-
-const HANDOFF_TASK_METHODS = new Set<string>([
-  RUNTIME_METHODS.prepareSessionHandoff,
-  RUNTIME_METHODS.planSessionHandoff,
-  RUNTIME_METHODS.continueSessionHandoff,
-  RUNTIME_METHODS.launchSessionHandoff,
-]);
 
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
@@ -621,8 +621,9 @@ export class TypeScriptBackend {
     return this.#registeredMethods.get(method);
   }
 
-  finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
-    return this.#sessionStream!.finalizeScopedSubscription(result);
+  finalizeScopedSubscription(seed: SessionSubscription) {
+    const result = this.#sessionStream!.finalizeScopedSubscription(seed);
+    return { result, stamp: this.#scope.stamp() };
   }
 
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
@@ -651,9 +652,8 @@ export class TypeScriptBackend {
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
-        this.#stopObservingCodexAttribution = observeCodexAttribution(
-          dataDir,
-          this.#scope.attributionChanged,
+        this.#stopObservingCodexAttribution = observeCodexAttribution(dataDir, (change) =>
+          this.#scope.attributionChanged({ ...change, agent: "codex" }),
         );
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
@@ -899,7 +899,8 @@ export class TypeScriptBackend {
                 withSessionActivities(live, this.#childSnapshots.current(sessionId, live)),
               ),
             catalogChanged: () => this.#catalogChanged(false),
-            attributionChanged: this.#scope.attributionChanged,
+            attributionChanged: (change) =>
+              this.#scope.attributionChanged({ ...change, agent: "claude-code" }),
             forgetIndexed: (ids) =>
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
@@ -1822,7 +1823,7 @@ export class TypeScriptBackend {
               : {}),
           },
           method === RUNTIME_METHODS.setSessionIndexEnabled
-            ? this.#scope.registryChanged
+            ? this.#scope.indexedPolicyChanged
             : undefined,
         );
         if (method === RUNTIME_METHODS.setQuotaAutoRefresh)
@@ -2898,16 +2899,14 @@ export class TypeScriptBackend {
         hostOperation === "notification-worker-status")
     )
       throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
-    const dispatch = () => {
-      const result = this.#auditApprovalDecision(
-        host?.request ?? params,
-        host?.approvalAudit,
-        () => {
-          if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
-            return readSessionHistory(() => this.#requestHostSession(host));
-          return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
-        },
-      );
+    const invoke = () => {
+      if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
+        return readSessionHistory(() => this.#requestHostSession(host));
+      return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+    };
+    const dispatch = (check?: ScopeDispatchCheck) => {
+      const run = withScopeDispatch(invoke, check);
+      const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, run);
       return (
         this.#sentAttachments?.response(host?.request, result) ??
         afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
@@ -2917,23 +2916,33 @@ export class TypeScriptBackend {
     };
     if (!host?.scope) return dispatch();
     const store = this.#store!;
+    const registeredPath = (id: string) =>
+      this.#store === store ? store.workspaces.registrationPath(id) : undefined;
     return runScopedSession(
       {
         stamp: () => this.#scope.stamp(),
-        registeredPath: (id) =>
-          this.#store === store ? store.workspaces.registrationPath(id) : undefined,
-        session: (id) =>
+        registeredPath,
+        watch: ({ workspaceId, session, nativeId }) =>
+          watchScopeTarget(
+            this.#scope,
+            store,
+            this.#dataDir!,
+            () => registeredPath(workspaceId),
+            session,
+            nativeId,
+            (id) => this.#claudeManaged?.savedScope(id),
+          ),
+        session: (id, captureNative) =>
           this.#withWebRead(async (owner) =>
             checkedCatalogScope(
-              await owner.catalogScope(id, this.#claudeManaged!),
+              await owner.catalogScope(id, this.#claudeManaged!, captureNative),
               store.sessions.get(id),
               this.#claudeManaged!.savedScope(id),
               this.#dshBridge?.boundScope(id),
               owner.devinSessionProvider().boundScope(id),
             ),
           ),
-        subscribe: (id, cursor, workspaceId, check) =>
-          this.#sessionStream!.subscribe(id, cursor, { workspaceId, check }),
+        subscribe: (id, cursor, scope) => this.#sessionStream!.subscribe(id, cursor, scope),
         catalog: (claim) =>
           requestScopedCatalog(
             host.request,
@@ -2947,7 +2956,6 @@ export class TypeScriptBackend {
       dispatch,
     );
   }
-
   /** These reads are limited to the host's authorized workspace snapshot. */
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;

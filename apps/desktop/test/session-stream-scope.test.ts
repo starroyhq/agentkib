@@ -8,6 +8,7 @@ import {
 const SESSION = "scoped-session";
 const WORKSPACE = "original";
 const terminalPayload = { reason: "access-changed", terminal: true };
+const current = () => true;
 
 function snapshot(content: string, workspaceId = WORKSPACE) {
   return {
@@ -48,6 +49,7 @@ it("returns only a terminal frame when attribution changes during the seed read"
   const pending = stream.subscribe(SESSION, undefined, {
     workspaceId: WORKSPACE,
     check: async () => currentWorkspace === WORKSPACE,
+    current: () => currentWorkspace === WORKSPACE,
   });
 
   await reading.promise;
@@ -64,6 +66,48 @@ it("returns only a terminal frame when attribution changes during the seed read"
   expect(stream.unsubscribe(response.subscriptionId)).toEqual({ removed: false });
 });
 
+it("keeps a checked seed when an unrelated version changes during its read", async () => {
+  const seed = Promise.withResolvers<ReturnType<typeof snapshot>>();
+  const { stream } = fixture(() => seed.promise);
+  const check = vi.fn(async () => true);
+  const pending = stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current,
+  });
+
+  stream.scopeChanged();
+  seed.resolve(snapshot("same workspace data"));
+
+  expect((await pending).events[0]).toMatchObject({
+    type: "snapshot",
+    payload: { items: snapshot("same workspace data").items },
+  });
+  expect(check).toHaveBeenCalledOnce();
+});
+
+it("discards a seed if the provider moves away and back before it settles", async () => {
+  const seed = Promise.withResolvers<ReturnType<typeof snapshot>>();
+  const { stream, events } = fixture(() => seed.promise);
+  const release = vi.fn();
+  const pending = stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check: async () => true,
+    current,
+    release,
+  });
+
+  stream.publish(SESSION, "state", { workspaceId: "another" });
+  stream.publish(SESSION, "state", { workspaceId: WORKSPACE });
+  seed.resolve(snapshot("data captured between binding changes"));
+
+  expect((await pending).events).toEqual([
+    expect.objectContaining({ type: "invalidate", payload: terminalPayload }),
+  ]);
+  expect(events).toEqual([]);
+  expect(release).toHaveBeenCalledOnce();
+});
+
 it("isolates the claimed seed from an earlier unscoped source and replay cursor", async () => {
   const read = vi
     .fn<() => Promise<ReturnType<typeof snapshot>>>()
@@ -75,6 +119,7 @@ it("isolates the claimed seed from an earlier unscoped source and replay cursor"
   const scoped = await stream.subscribe(SESSION, unscoped.cursor, {
     workspaceId: WORKSPACE,
     check: async () => true,
+    current,
   });
 
   expect(read).toHaveBeenCalledTimes(2);
@@ -92,7 +137,11 @@ it("stops forwarding while an active subscription is rechecked and terminates it
   const checked = Promise.withResolvers<boolean>();
   const check = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
   const unscoped = await stream.subscribe(SESSION);
-  const scoped = await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
+  const scoped = await stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current,
+  });
   check.mockReturnValue(checked.promise);
 
   stream.scopeChanged();
@@ -117,7 +166,11 @@ it("refreshes from a trusted snapshot after a pause where live frames were dropp
   const { stream, events } = fixture(read);
   const checked = Promise.withResolvers<boolean>();
   const check = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
-  const scoped = await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
+  const scoped = await stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current,
+  });
   check.mockReturnValue(checked.promise);
 
   stream.scopeChanged();
@@ -150,7 +203,7 @@ it("discards queued progress and a pre-recheck poll even after restoring deliver
   const { stream, events } = fixture(read);
   const checked = Promise.withResolvers<boolean>();
   const check = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
-  await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
+  await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check, current });
   check.mockReturnValue(checked.promise);
   await vi.advanceTimersByTimeAsync(250);
   await started.promise;
@@ -180,7 +233,11 @@ it("rechecks on the five-second backstop when a move emits no version event", as
   const { stream, events } = fixture(async () => snapshot("initial"));
   let allowed = true;
   const check = vi.fn(async () => allowed);
-  const scoped = await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
+  const scoped = await stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current,
+  });
 
   await vi.advanceTimersByTimeAsync(4_999);
   expect(check).toHaveBeenCalledTimes(1);
@@ -200,16 +257,34 @@ it("fences a scope change between fulfilling the RPC and handing its initial fra
   const { stream } = fixture(async () => snapshot("original workspace data"));
   const checked = Promise.withResolvers<boolean>();
   const check = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true);
-  const result = await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
-  const value = { scope: { session: { workspaceId: "original", registered: true } }, result };
+  let bound = true;
+  const result = await stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current: () => bound,
+  });
+  const initial = { boot: "runtime", registry: 2, attribution: 3 };
+  let stamp = initial;
+  const session = { workspaceId: "original", registered: true };
+  const value = { scope: { ...initial, session }, result };
   const finalize = () =>
-    finalizeScopedSubscriptionReply(value, (seed) => stream.finalizeScopedSubscription(seed));
+    finalizeScopedSubscriptionReply(value, (seed) => ({
+      result: stream.finalizeScopedSubscription(seed),
+      stamp,
+    }));
   expect(finalize()).toBe(value);
   check.mockReturnValue(checked.promise);
+
+  stamp = { ...initial, registry: 3 };
+  stream.scopeChanged();
+  expect(finalize()).toMatchObject({ scope: { ...stamp, session }, result });
+
+  bound = false;
+  stamp = { ...stamp, registry: 4, attribution: 4 };
   stream.scopeChanged();
 
   expect(finalize()).toMatchObject({
-    scope: { session: { workspaceId: "original", registered: true, changed: true } },
+    scope: { ...stamp, session: { ...session, changed: true } },
     result: { events: [{ type: "invalidate", payload: terminalPayload }] },
   });
   expect(stream.hasSubscribers(SESSION)).toBe(false);
@@ -221,6 +296,7 @@ it("fences a seed whose live workspace disagrees with the admitted workspace", a
   const scoped = await stream.subscribe(SESSION, undefined, {
     workspaceId: WORKSPACE,
     check: async () => true,
+    current,
   });
   expect(scoped.events).toEqual([
     expect.objectContaining({ type: "invalidate", payload: terminalPayload }),
@@ -232,7 +308,11 @@ it("terminates on a provider's workspace change before indexed scope changes", a
   const { stream, events } = fixture(async () => snapshot("initial"));
   const unscoped = await stream.subscribe(SESSION);
   const check = vi.fn(async () => true);
-  const scoped = await stream.subscribe(SESSION, undefined, { workspaceId: WORKSPACE, check });
+  const scoped = await stream.subscribe(SESSION, undefined, {
+    workspaceId: WORKSPACE,
+    check,
+    current,
+  });
   const live = { workspaceId: "moved", status: "idle", streamText: "new workspace data" };
   stream.publish(SESSION, "state", live);
   stream.publish(SESSION, "state", { workspaceId: WORKSPACE, status: "idle" });
@@ -257,6 +337,7 @@ it("terminates if polling observes a changed live workspace", async () => {
   const scoped = await stream.subscribe(SESSION, undefined, {
     workspaceId: WORKSPACE,
     check: async () => true,
+    current,
   });
 
   await vi.advanceTimersByTimeAsync(250);

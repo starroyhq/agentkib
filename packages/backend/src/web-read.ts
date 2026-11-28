@@ -1079,7 +1079,11 @@ export class WebReadRequests {
     return this.catalogScope(sessionId, claude);
   }
 
-  catalogScope(sessionId: string, claude: Pick<ClaudeManagedReadOwner, "catalogScopes">) {
+  catalogScope(
+    sessionId: string,
+    claude: Pick<ClaudeManagedReadOwner, "catalogScopes">,
+    captureNative = false,
+  ) {
     const indexed = this.store.sessions.get(sessionId);
     const managed = claude.catalogScopes(sessionId, indexed?.agent === this.claudeProvider.agent);
     const projected = managed.find((session) => session.id === sessionId);
@@ -1141,10 +1145,15 @@ export class WebReadRequests {
     }
     if (indexed) {
       if (indexedCodex)
-        return this.#codex.indexedCodexCatalogScope(sessionId).then((session) => ({
-          handled: true,
-          session: catalogScopeRow(session),
-        }));
+        return this.#codex.indexedCodexCatalogScope(sessionId).then(async (session) => {
+          const row = catalogScopeRow(session);
+          if (!row || !captureNative) return { handled: true, session: row };
+          const source = await this.sessions.resolve(sessionId).catch(() => undefined);
+          return {
+            handled: true,
+            session: { ...row, ...(source && { nativeId: source.native.native_ref }) },
+          };
+        });
       const registered = this.store.sessions.sql.one(
         "SELECT 1 FROM workspaces WHERE id=?",
         indexed.workspace_id,

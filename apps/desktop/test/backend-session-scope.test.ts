@@ -13,14 +13,20 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
+import {
+  deleteManagedSessionRecord,
+  saveManagedRecord,
+} from "../../../packages/backend/src/managed-ledger";
 import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
@@ -54,7 +60,12 @@ const readState = {
   latestResult: null,
 } satisfies ConversationReadState;
 
-async function fixture({ collidingManifest = false } = {}) {
+async function fixture({
+  collidingManifest = false,
+  sourceAgent = native.agent,
+  nativeRef = native.native_ref,
+  skipIndexed = false,
+} = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-backend-scope-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, "data");
@@ -75,8 +86,11 @@ async function fixture({ collidingManifest = false } = {}) {
         workspace,
         collidingManifest && workspace === "destination" ? "origin" : null,
       );
-    seed.sessions.sync("origin", native.agent, [native]);
-    sessionId = seed.sessions.id(native.agent, native.native_ref);
+    if (!skipIndexed)
+      seed.sessions.sync("origin", sourceAgent, [
+        { ...native, agent: sourceAgent, native_ref: nativeRef },
+      ]);
+    sessionId = seed.sessions.id(sourceAgent, nativeRef);
   } finally {
     seed.close();
   }
@@ -142,6 +156,74 @@ function holdOperation(method: "get" | "update", failure?: Error) {
     },
   };
 }
+
+describe("host scope route coverage", () => {
+  it.each(["queue-steer", "open-model-picker", "usage-limit-continue", "usage-limit-cancel"])(
+    "keeps the legacy %s dispatch and checks its single session for a scoped call",
+    async (operation) => {
+      const f = await fixture({ sourceAgent: "claude-code" });
+      const request = { operation, sessionId: f.sessionId };
+      const result = { sessionId: f.sessionId, accepted: true, completed: true };
+      const provider = vi
+        .spyOn(ClaudeSessionProvider.prototype, "legacy")
+        .mockReturnValue(Promise.resolve(result));
+      const ordinary = await f.request(request, undefined, "claude-code");
+      expect(JSON.stringify(ordinary)).toBe(JSON.stringify({ jsonrpc: "2.0", id: 7, result }));
+      const scoped = await f.request(request, { workspaces: ["origin"] }, "claude-code");
+      expect(scoped.result).toMatchObject({
+        result,
+        scope: {
+          session: {
+            requested: f.sessionId,
+            canonical: f.sessionId,
+            agent: "claude-code",
+            workspaceId: "origin",
+            registered: true,
+          },
+        },
+      });
+      const denied = await f.request(request, { workspaces: ["destination"] }, "claude-code");
+      expect(denied.error?.data).toMatchObject({
+        detail: "workspace_not_authorized",
+        stage: "not-dispatched",
+      });
+      expect(provider.mock.calls).toEqual([[request], [request]]);
+    },
+  );
+
+  it("proves workspace provider options without exposing the provider's other workspaces", async () => {
+    const f = await fixture();
+    const visible = { id: "origin", name: "Origin" };
+    const result = { available: true, workspaces: [visible, { id: "destination", name: "Other" }] };
+    const provider = vi
+      .spyOn(WebReadRequests.prototype, "sessionProviderOptions")
+      .mockResolvedValue(result);
+    const request = { operation: "provider-options", agent: "claude-code", workspaceId: "origin" };
+    expect(JSON.stringify(await f.request(request))).toBe(
+      JSON.stringify({ jsonrpc: "2.0", id: 7, result }),
+    );
+    const scoped = await f.request(request, { workspaces: ["origin"], agents: ["claude-code"] });
+    expect(scoped.result).toMatchObject({
+      scope: { workspaces: ["origin"] },
+      result: { ...result, workspaces: [visible] },
+    });
+    for (const [params, scope] of [
+      [request, { workspaces: ["destination"] }],
+      [request, { workspaces: ["origin"], agents: ["devin"] }],
+      [{ operation: "provider-options", agent: "claude-code" }, { workspaces: "registered" }],
+    ] as const) {
+      const denied = await f.request(params, scope);
+      expect(denied.error?.data).toMatchObject({
+        detail: "workspace_not_authorized",
+        stage: "not-dispatched",
+      });
+    }
+    expect(provider.mock.calls).toEqual([
+      ["claude-code", { workspaceId: "origin" }],
+      ["claude-code", { workspaceId: "origin" }],
+    ]);
+  });
+});
 
 describe("backend session scope proofs", () => {
   it("proves the same identity and workspace as the current catalog-scope result", async () => {
@@ -364,6 +446,120 @@ describe("backend session scope proofs", () => {
     expect(hold.handler).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an authorized read across unrelated commits and returns the newest stamp", async () => {
+    const f = await fixture();
+    const hold = holdOperation("get");
+    const request = f.request(f.read, { workspaces: ["origin"] });
+    const store = await hold.storeWhenEntered(request);
+    try {
+      const unrelated = { ...native, native_ref: "unrelated-session" };
+      store.sessions.sync("origin", native.agent, [unrelated], false);
+      store.sessions.sync("destination", native.agent, [unrelated], false);
+      store.workspaces.excludeWorkspace("destination");
+    } finally {
+      hold.release();
+    }
+    const version = (await f.rpc(RUNTIME_METHODS.scopeVersion)).result as ScopeStamp;
+    expect((await request).result).toMatchObject({
+      scope: {
+        boot: version.boot,
+        registry: version.registry,
+        attribution: version.attribution,
+        session: { canonical: f.sessionId, workspaceId: "origin" },
+      },
+      result: { readState },
+    });
+    expect(hold.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["get", "update"] as const)(
+    "remembers an in-flight %s target leaving and reentering its admitted workspace",
+    async (method) => {
+      const f = await fixture();
+      const hold = holdOperation(method);
+      const request = f.request(method === "get" ? f.read : f.write, {
+        workspaces: ["origin"],
+      });
+      const store = await hold.storeWhenEntered(request);
+      try {
+        store.sessions.sync("destination", native.agent, [native], false);
+        expect(store.sessions.get(f.sessionId)?.workspace_id).toBe("destination");
+        store.sessions.sync("origin", native.agent, [native], false);
+        expect(store.sessions.get(f.sessionId)?.workspace_id).toBe("origin");
+      } finally {
+        hold.release();
+      }
+      const response = await request;
+      if (method === "get") {
+        expect(response.result).toBeUndefined();
+        expect(response.error?.data).toEqual({ detail: "access-changed" });
+      } else {
+        expect(response.result).toMatchObject({
+          scope: { session: { canonical: f.sessionId, workspaceId: "origin", changed: true } },
+          result: { readState },
+        });
+      }
+      expect(hold.handler).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps an unrelated Codex change but invalidates a transient native alias (same native ID: %s)",
+    async (matchNative) => {
+      const nativeId = "5A57d8DC-6434-4745-83CB-20f5976A7644";
+      const f = await fixture({ sourceAgent: "codex", nativeRef: nativeId });
+      const hold = holdOperation("get");
+      const workspace = path.join(f.root, "origin");
+      vi.spyOn(SessionReaders.prototype, "resolve").mockImplementation(
+        async function (this: SessionReaders, id) {
+          return {
+            summary: this.store.get(id)!,
+            native: { ...native, agent: "codex", native_ref: nativeId },
+            workspace,
+          };
+        },
+      );
+      const pending = f.request(f.read, { workspaces: ["origin"] });
+      await hold.storeWhenEntered(pending);
+      try {
+        const alias = managedCodex(
+          f.root,
+          "other-managed",
+          matchNative ? nativeId.toLowerCase() : randomUUID(),
+        );
+        saveManagedRecord(f.data, alias);
+        deleteManagedSessionRecord(f.data, alias.id);
+      } finally {
+        hold.release();
+      }
+      const response = await pending;
+      if (matchNative) expect(response.error?.data).toEqual({ detail: "access-changed" });
+      else expect(response.result).toMatchObject({ result: { readState } });
+      expect(JSON.stringify(response)).not.toContain(nativeId);
+    },
+  );
+
+  it("retains a managed proof when the matching ordinary index row is first added", async () => {
+    const nativeId = randomUUID();
+    const f = await fixture({ sourceAgent: "codex", nativeRef: nativeId, skipIndexed: true });
+    saveManagedRecord(f.data, managedCodex(f.root, f.sessionId, nativeId));
+    const hold = holdOperation("get");
+    const pending = f.request(f.read, { workspaces: ["origin"] });
+    const store = await hold.storeWhenEntered(pending);
+    try {
+      store.sessions.sync(
+        "origin",
+        "codex",
+        [{ ...native, agent: "codex", native_ref: nativeId }],
+        false,
+      );
+      expect(store.sessions.get(f.sessionId)?.workspace_id).toBe("origin");
+    } finally {
+      hold.release();
+    }
+    expect((await pending).result).toMatchObject({ result: { readState } });
+  });
+
   it("returns the original write receipt once and marks its admitted proof changed", async () => {
     const f = await fixture();
     const hold = holdOperation("update");
@@ -400,3 +596,17 @@ describe("backend session scope proofs", () => {
     expect(hold.handler).toHaveBeenCalledWith(f.sessionId, "local", "old-version", null, undefined);
   });
 });
+
+function managedCodex(root: string, id: string, nativeId: string) {
+  return {
+    id,
+    native_id: nativeId,
+    workspace_id: "origin",
+    workspace: path.join(root, "origin"),
+    home: path.join(root, "codex"),
+    title: "Managed scope fixture",
+    created_at: "2026-11-28T00:00:00.000Z",
+    adopted: false,
+    released: false,
+  };
+}

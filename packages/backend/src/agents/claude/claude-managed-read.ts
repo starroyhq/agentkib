@@ -21,6 +21,7 @@ import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
   claudeManagedSessionIdPattern as sessionIdPattern,
+  claudeRecordScope,
   listClaudeRecords,
   readClaudeRecord,
   verifyClaudeRecordDirectory,
@@ -162,6 +163,7 @@ import {
   readPendingManagedCommands,
   openManagedLedger,
 } from "../../managed-ledger";
+import type { ManagedAttributionChange } from "../../scope-versions";
 import { admitControlReceipt, bindControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import {
@@ -352,7 +354,7 @@ export class ClaudeManagedReadOwner {
   #publishConversationEvent?: ClaudeConversationPublisher;
   #aliasConversationItem?: ClaudeConversationAliaser;
   #catalogChanged?: () => void;
-  #attributionChanged?: () => void;
+  #attributionChanged?: (change: ManagedAttributionChange) => void;
   #forgetIndexed?: (ids: string[]) => void;
   // Claude Desktop's session records, read for the delete capability at most every 10 s.
   #desktopClaims?: { at: number; claims: Set<string> | null };
@@ -405,7 +407,7 @@ export class ClaudeManagedReadOwner {
       publish: ClaudeConversationPublisher;
       alias: ClaudeConversationAliaser;
       catalogChanged?: () => void;
-      attributionChanged?: () => void;
+      attributionChanged?: (change: ManagedAttributionChange) => void;
       /** Drops deleted sessions from the conversation index (and what it feeds). */
       forgetIndexed?: (ids: string[]) => void;
     },
@@ -3882,7 +3884,7 @@ export class ClaudeManagedReadOwner {
     for (const sessionId of ids) {
       try {
         unlinkSync(this.#path(sessionId));
-        this.#attributionChanged?.();
+        this.#attributionChanged?.({ sessions: [sessionId], nativeIds: [nativeId] });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -4613,10 +4615,8 @@ export class ClaudeManagedReadOwner {
     return sessionIdPattern.test(id) && this.#load(id) !== null;
   }
 
-  savedScope(id: string): { agent: string; workspace_id: string } | null {
-    if (!sessionIdPattern.test(id)) return null;
-    const record = this.#load(id);
-    return record ? { agent: "claude-code", workspace_id: record.workspaceId } : null;
+  savedScope(id: string) {
+    return sessionIdPattern.test(id) ? claudeRecordScope(this.#load(id)) : null;
   }
 
   async hasRunningNativeTerminal(id: string, shareObservation = false): Promise<boolean> {

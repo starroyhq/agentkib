@@ -33,6 +33,7 @@ import { McpRuntimeProbe } from "./McpRuntimeProbe";
 import { McpBatchConnectionPanel } from "./McpBatchConnectionPanel";
 import { McpImportPanel } from "./McpImportPanel";
 import { McpPolicyEditor } from "./McpPolicyEditor";
+import { isMcpReadQueueFull, mcpReadQueryOptions, readMcpManagementScope } from "./mcp-read";
 import { McpServiceEditor, newMcpDraft, type McpEditorDraft } from "./McpServiceEditor";
 
 export const MCP_ALL_SCOPES = "__all_scopes__";
@@ -80,8 +81,10 @@ export function McpManagementPanel({
   const queries = useQueries({
     queries: projects.map((sourceProject) => ({
       queryKey: ["mcp", "management", sourceProject],
-      queryFn: () => api.mcpManagementState({ project: sourceProject }),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        readMcpManagementScope(sourceProject, signal),
       staleTime: 0,
+      ...mcpReadQueryOptions,
     })),
   });
   const snapshot = (sourceProject?: string) => queries[projects.indexOf(sourceProject)]?.data;
@@ -144,7 +147,7 @@ export function McpManagementPanel({
   );
   const targetEntry = rows.find((entry) => entry.key === targetKey);
   const failedQueries = queries.flatMap((query, index) =>
-    query.error ? [{ query, project: projects[index] }] : [],
+    !query.isFetching && query.error ? [{ query, project: projects[index] }] : [],
   );
   const currentQuery = queries[projects.indexOf(project)];
   const reading = allScopes ? queries.some((query) => query.isPending) : currentQuery?.isPending;
@@ -395,19 +398,30 @@ export function McpManagementPanel({
           {error}
         </p>
       )}
-      {failedQueries.map(({ query, project: sourceProject }) => (
-        <div
-          role="alert"
-          key={sourceProject ?? globalChoice}
-          className="grid justify-items-start gap-2 text-destructive-text"
-        >
-          <p>{tr("mcp.manage.scopeReadFailed", { scope: scopeName(sourceProject) })}</p>
-          <p>{localizeMessage(query.error)}</p>
-          <Button variant="outline" onClick={() => void query.refetch()}>
-            {tr("common.retry")}
-          </Button>
-        </div>
-      ))}
+      {failedQueries.map(({ query, project: sourceProject }) => {
+        const busyRead = isMcpReadQueueFull(query.error);
+        return (
+          <div
+            role={busyRead ? "status" : "alert"}
+            key={sourceProject ?? globalChoice}
+            className={`grid justify-items-start gap-2 ${busyRead ? "text-muted-foreground" : "text-destructive-text"}`}
+          >
+            {busyRead ? (
+              <p>
+                {tr("mcp.manage.readBusy")} · {scopeName(sourceProject)}
+              </p>
+            ) : (
+              <>
+                <p>{tr("mcp.manage.scopeReadFailed", { scope: scopeName(sourceProject) })}</p>
+                <p>{localizeMessage(query.error)}</p>
+              </>
+            )}
+            <Button variant="outline" onClick={() => void query.refetch()}>
+              {tr("common.retry")}
+            </Button>
+          </div>
+        );
+      })}
       {(open === "add" || open === "import" || policy?.id === null) &&
         writeTarget === undefined && (
           <div className="grid justify-items-start gap-2 rounded-xl border p-4">

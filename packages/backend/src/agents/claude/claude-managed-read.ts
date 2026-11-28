@@ -4658,7 +4658,7 @@ export class ClaudeManagedReadOwner {
         this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
       verifyNoOwner: () =>
         process.platform === "win32"
-          ? ensureNoWindowsClaudeRecoveryOwner(this.commands, this.environment, record.nativeId)
+          ? ensureNoWindowsClaudeRecoveryOwner(this.environment, record.nativeId)
           : this.#ensureNoExternalOwner(record.nativeId),
     });
     if (!settled) return false;

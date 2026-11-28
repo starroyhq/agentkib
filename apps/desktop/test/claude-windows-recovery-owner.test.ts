@@ -5,11 +5,20 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ensureNoWindowsClaudeRecoveryOwner } from "../../../packages/backend/src/agents/claude/claude-windows-recovery-owner";
-import { Commands } from "../../../packages/backend/src/commands";
 
 const heldOpen = "process.send('ready'); process.once('message', () => process.disconnect());";
+
+async function readVerdict(environment: NodeJS.ProcessEnv, nativeId: string) {
+  try {
+    await ensureNoWindowsClaudeRecoveryOwner(environment, nativeId);
+    return { verdict: "idle" };
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return { verdict: error.message, reason: error.cause };
+  }
+}
 
 describe.skipIf(process.platform !== "win32")("Windows external Claude recovery owner", () => {
   it.each(["session flag", "native registry", "official Node entry"] as const)(
@@ -20,8 +29,6 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
       const config = path.join(root, ".claude");
       const sessions = path.join(config, "sessions");
       const environment = { HOME: root, CLAUDE_CONFIG_DIR: config, PATH: root };
-      const commands = new Commands();
-      const read = () => ensureNoWindowsClaudeRecoveryOwner(commands, environment, nativeId);
       mkdirSync(sessions, { recursive: true });
 
       let args = ["-e", heldOpen];
@@ -48,13 +55,15 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
             JSON.stringify({ pid: child.pid, pidDomain: "win32", sessionId: nativeId }),
           );
         }
-        await expect(read()).rejects.toThrow("claude-owner-busy");
+        expect(await readVerdict(environment, nativeId)).toEqual({
+          verdict: "claude-owner-busy",
+          reason: undefined,
+        });
         child.send("exit");
         const [code] = await finished;
         expect(code).toBe(0);
-        await expect(read()).resolves.toBeUndefined();
+        expect(await readVerdict(environment, nativeId)).toEqual({ verdict: "idle" });
       } finally {
-        commands.close();
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         await finished.catch(() => undefined);
         rmSync(root, { recursive: true, force: true });
@@ -63,32 +72,25 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
     20_000,
   );
 
-  it("fails closed on incomplete process results and never forwards stderr", async () => {
+  it("fails closed with a safe diagnostic for a matching session registered across PID domains", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "ak-win-claude-owner-error-"));
     const nativeId = randomUUID();
-    const commands = {
-      run: vi.fn().mockResolvedValue({
-        bytes: Buffer.from("idle"),
-        error: "synthetic raw process output",
-        success: false,
-        truncated: true,
-        exitCode: 1,
-      }),
-    };
+    const config = path.join(root, ".claude");
+    const sessions = path.join(config, "sessions");
     try {
-      await expect(
-        ensureNoWindowsClaudeRecoveryOwner(commands, { HOME: root }, nativeId),
-      ).rejects.toThrow(/^claude-owner-check-unavailable$/);
-      expect(commands.run).toHaveBeenCalledOnce();
-      const [executable, args, options] = commands.run.mock.calls[0]!;
-      expect(path.win32.basename(executable)).toBe("powershell.exe");
-      expect(args).toEqual(expect.arrayContaining(["-NoProfile", "-NonInteractive"]));
-      expect(Buffer.from(args.at(-1), "base64").toString("utf16le")).not.toContain(nativeId);
-      expect(options).not.toHaveProperty("input");
-      expect(JSON.parse(options.env.AGENTKIB_CLAUDE_RECOVERY_PROBE)).toEqual({
-        nativeId,
-        registered: [],
-        unreadable: [],
+      mkdirSync(sessions, { recursive: true });
+      writeFileSync(
+        path.join(sessions, process.pid + ".json"),
+        JSON.stringify({
+          pid: process.pid,
+          pidDomain: "linux",
+          sessionId: nativeId,
+          project: "synthetic private path",
+        }),
+      );
+      expect(await readVerdict({ HOME: root, CLAUDE_CONFIG_DIR: config }, nativeId)).toEqual({
+        verdict: "claude-owner-check-unavailable",
+        reason: "session-registry-foreign-pid",
       });
     } finally {
       rmSync(root, { recursive: true, force: true });

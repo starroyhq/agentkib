@@ -286,7 +286,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 }).catch(error=>{log({fixtureError:String(error)});process.exit(98);}); });
 `;
 
-describe.skipIf(process.platform !== "darwin")(
+describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "real WebAccessService → TypeScript Backend → synthetic Claude",
   () => {
     let directory: string;
@@ -1936,13 +1936,13 @@ describe.skipIf(process.platform !== "darwin")(
       expect(await role()).toBeUndefined();
     });
 
-    it(
+    it.skipIf(process.platform !== "darwin")(
       "automatically takes over an exited terminal lead and delivers its running Worker's report",
       () => terminalLeadHandover(false),
       55_000,
     );
 
-    it(
+    it.skipIf(process.platform !== "darwin")(
       "takes over an exited terminal lead with a 300 MiB transcript on desktop send",
       ({ signal }) => terminalLeadHandover(true, signal),
       55_000,
@@ -2095,7 +2095,7 @@ describe.skipIf(process.platform !== "darwin")(
       return { local, post, snapshot, reconnect };
     }
 
-    it("keeps a running terminal Claude's AgentKib title across reindex, restart and adoption", async () => {
+    it.skipIf(process.platform !== "darwin")("keeps a running terminal Claude's AgentKib title across reindex, restart and adoption", async () => {
       const { nativeId, sessionId, transcript, terminalTurn } = await terminalSession();
       const { post, snapshot } = await connectTerminal(sessionId, nativeId);
       await post("/v1/events", {
@@ -2508,7 +2508,7 @@ describe.skipIf(process.platform !== "darwin")(
       await lead("lead-release", otherSession, "phone-2");
     });
 
-    it("keeps local Project Agents active across a terminal reconnect and scheduler invalidation", async () => {
+    it.skipIf(process.platform !== "darwin")("keeps local Project Agents active across a terminal reconnect and scheduler invalidation", async () => {
       const { nativeId, sessionId } = await terminalSession();
       const terminal = await connectTerminal(sessionId, nativeId);
       const worker = await create();
@@ -3401,7 +3401,9 @@ describe.skipIf(process.platform !== "darwin")(
     });
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
-      expectUnknownCleanup = true;
+      // The macOS owner verifier requires evidence for the already exited root.
+      // On Linux the empty Unix process group can be torn down successfully.
+      expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
       expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);

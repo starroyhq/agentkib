@@ -1,6 +1,7 @@
 import { surfaceCopy, surfaceText, type SessionSurface } from "../../session-surface-copy";
 import { sessionContinuationCopy } from "../../session-continuation";
 import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
+import { lookupRegisteredReasonPhrase } from "../../reason-code-presentation";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 const zh = {
   queueTooLarge: "待发队列超过 100 条，此处暂不允许编辑或排序。",
@@ -1257,12 +1258,13 @@ export function sessionReason(
       ...(reason.length > separator + 2 ? { technical: reason.slice(separator + 2) } : {}),
     };
   const text = reason ? lookupReason(reason) : undefined;
-  return text
-    ? { text: surfaceText(text, surface, locale) }
-    : {
-        text: sessionCopyForSurface(locale, surface).unavailable,
-        ...(reason ? { technical: reason } : {}),
-      };
+  if (text) return { text: surfaceText(text, surface, locale) };
+  const registeredPhrase = lookupRegisteredReasonPhrase(reason, locale);
+  if (registeredPhrase) return { text: registeredPhrase };
+  return {
+    text: sessionCopyForSurface(locale, surface).unavailable,
+    ...(reason ? { technical: reason } : {}),
+  };
 }
 
 export function sessionCopyForSurface(locale: Locale, surface: SessionSurface = "desktop") {

@@ -24,6 +24,7 @@ export function catalogReadError(error: unknown, tr: typeof Translate): string {
       if (!(error instanceof ApiError)) return tr("sessions.catalogReadTimeout");
       break;
     case "operation_busy":
+    case "rate_limited":
       return tr("sessions.catalogReadBusy");
     case "session-index-stale":
     case "session-catalog-stale":
@@ -37,8 +38,11 @@ export function catalogReadError(error: unknown, tr: typeof Translate): string {
       return tr("sessions.catalogReadSignIn");
     case "permission_denied":
       return tr("sessions.catalogReadDenied");
+    case "response_too_large":
+      return tr("sessions.catalogReadTooLarge");
   }
   if (error instanceof ApiError) {
+    if (error.status === 429) return tr("sessions.catalogReadBusy");
     if (error.status === 401) return tr("sessions.catalogReadSignIn");
     if (error.status === 403) return tr("sessions.catalogReadDenied");
   }

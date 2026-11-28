@@ -1,7 +1,14 @@
 import { CircleAlert, Info } from "lucide-react";
+import {
+  lookupRegisteredReasonPhrase,
+  presentReasonCode,
+  type ReasonCodePresentation,
+} from "@agentkib/session-ui";
+import { ApiError } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useI18n } from "@/core/useI18n";
+import type { SupportedLocale } from "@/core/types";
 
 function diagnosticText(value: unknown): string {
   if (value instanceof Error) return value.message;
@@ -26,12 +33,30 @@ function historyErrorKey(detail: string) {
     return "history.error.unavailable";
   }
   if (detail.includes("TRANSCRIPT_SCAN_STATE_LIMIT")) return "history.error.scanState";
-  return "history.error.read";
+  return undefined;
+}
+
+function registeredHistoryError(
+  error: unknown,
+  detail: string,
+  locale: SupportedLocale,
+): ReasonCodePresentation | undefined {
+  const apiCode = error instanceof ApiError ? error.reason || error.code : undefined;
+  const code = apiCode ?? detail.trim().match(/(?:^|:\s*)([a-z][a-z0-9_.-]*)$/i)?.[1];
+  if (!code || !lookupRegisteredReasonPhrase(code, locale)) return undefined;
+  return presentReasonCode(code, locale);
 }
 
 export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const { tr } = useI18n();
+  const { locale, tr } = useI18n();
   const detail = diagnosticText(error);
+  const translatedKey = historyErrorKey(detail);
+  const registered = translatedKey ? undefined : registeredHistoryError(error, detail, locale);
+  const message = translatedKey
+    ? tr(translatedKey)
+    : (registered?.phrase ?? tr("history.error.read"));
+  const showAction = !!onRetry && (!registered || registered.action !== "none");
+  const actionLabel = registered?.actionLabel ?? tr("sessions.retry");
   return (
     <div
       role="alert"
@@ -39,10 +64,10 @@ export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () 
     >
       <CircleAlert size={17} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
-        <p>{tr(historyErrorKey(detail))}</p>
-        {onRetry && (
+        <p>{message}</p>
+        {showAction && (
           <Button variant="ghost" onClick={onRetry}>
-            {tr("sessions.retry")}
+            {actionLabel}
           </Button>
         )}
         <Collapsible className="mt-2 text-xs">
@@ -61,7 +86,7 @@ export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () 
 }
 
 export function HistoryWarning({ warning }: { warning: string }) {
-  const { tr } = useI18n();
+  const { locale, tr } = useI18n();
   const known: Record<string, string> = {
     TRANSCRIPT_SCAN_BUDGET: "history.warning.scanBudget",
     TRANSCRIPT_OVERSIZED_LINES: "history.warning.oversized",
@@ -69,6 +94,9 @@ export function HistoryWarning({ warning }: { warning: string }) {
     TRANSCRIPT_ASSOCIATION_WINDOW: "history.warning.associationWindow",
     "source-content-truncated": "history.warning.responseBudget",
   };
+  const phrase = known[warning]
+    ? tr(known[warning])
+    : (lookupRegisteredReasonPhrase(warning, locale) ?? tr("history.warning.partial"));
   return (
     <div
       role="status"
@@ -76,17 +104,7 @@ export function HistoryWarning({ warning }: { warning: string }) {
     >
       <Info size={17} className="mt-0.5 shrink-0" />
       <div className="min-w-0">
-        <p>{tr(known[warning] ?? "history.warning.partial")}</p>
-        {!known[warning] && (
-          <Collapsible className="mt-2 text-xs">
-            <CollapsibleTrigger className="cursor-pointer bg-transparent text-left">
-              {tr("errors.details")}
-            </CollapsibleTrigger>
-            <CollapsibleContent>
-              <pre className="mt-2 whitespace-pre-wrap break-all">{warning.slice(0, 4096)}</pre>
-            </CollapsibleContent>
-          </Collapsible>
-        )}
+        <p>{phrase}</p>
       </div>
     </div>
   );

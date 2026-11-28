@@ -2722,6 +2722,7 @@
   "sessions.catalogReadChanged": "The session directory changed during the read.",
   "sessions.catalogReadSignIn": "Sign in to read the session directory.",
   "sessions.catalogReadDenied": "Access to the session directory was denied.",
+  "sessions.catalogReadTooLarge": "Conversation list exceeds the read limit",
   "sessions.sourceReason.database": "The local session database could not be read.",
   "sessions.sourceReason.databaseRecord": "Some local database records could not be read.",
   "sessions.sourceReason.summary": "The local session summary store could not be read.",

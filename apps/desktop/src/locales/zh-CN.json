@@ -2722,6 +2722,7 @@
   "sessions.catalogReadChanged": "会话目录在读取期间发生变化。",
   "sessions.catalogReadSignIn": "请登录后读取会话目录。",
   "sessions.catalogReadDenied": "没有读取会话目录的权限。",
+  "sessions.catalogReadTooLarge": "会话目录超出读取上限",
   "sessions.sourceReason.database": "无法读取本地会话数据库。",
   "sessions.sourceReason.databaseRecord": "部分本地数据库记录无法读取。",
   "sessions.sourceReason.summary": "无法读取本地会话摘要库。",

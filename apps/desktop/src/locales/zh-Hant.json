@@ -2722,6 +2722,7 @@
   "sessions.catalogReadChanged": "會話目錄在讀取期間發生變更。",
   "sessions.catalogReadSignIn": "請登入後讀取會話目錄。",
   "sessions.catalogReadDenied": "沒有讀取會話目錄的權限。",
+  "sessions.catalogReadTooLarge": "對話目錄超出讀取上限",
   "sessions.sourceReason.database": "無法讀取本機會話資料庫。",
   "sessions.sourceReason.databaseRecord": "部分本機資料庫記錄無法讀取。",
   "sessions.sourceReason.summary": "無法讀取本機會話摘要庫。",

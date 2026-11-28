@@ -93,6 +93,8 @@ function defaultHub(): ReturnType<typeof useSessionHub> {
     workspacesLoading: false,
     workspacesError: "",
     catalogError: "",
+    sourceIssues: undefined,
+    catalogComplete: true,
     hiddenSessionNotice: false,
     visibility: { execution: false },
     select: vi.fn(),

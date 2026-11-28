@@ -668,7 +668,10 @@ test("the native engine recovers a running terminal on its next prompt after an 
       set: async (key: string, value: unknown) => stored.set(key, value),
     },
     command: { register: async () => undefined },
-    clock: { every: (_ms: number, callback: () => Promise<void>) => timers.push(callback) },
+    clock: {
+      every: (_ms: number, callback: () => Promise<void>) => timers.push(callback),
+      sleep: () => new Promise<void>(() => {}),
+    },
     fs: {
       read: async (path: string) =>
         JSON.stringify(

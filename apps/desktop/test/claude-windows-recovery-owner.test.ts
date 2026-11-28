@@ -109,6 +109,53 @@ describe("Windows recovery ownership observations", () => {
     expect(open).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["unavailable", "exited"] as const)(
+    "detects a replacement visible only after the second handle open reports %s",
+    (state) => {
+      const open = vi.fn().mockReturnValueOnce({ state: "unavailable" }).mockReturnValue({ state });
+      const observed = vi
+        .fn()
+        .mockReturnValueOnce(snapshot("editor.exe"))
+        .mockReturnValueOnce(snapshot("editor.exe"))
+        .mockReturnValue(snapshot("claude.exe"));
+      expect(() =>
+        verifyWindowsRecoveryOwner(target, {
+          snapshot: observed,
+          registrations: () => registry(),
+          open,
+        }),
+      ).toThrow("claude-owner-check-unavailable");
+      expect(open).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not mistake stable access-denied system processes for a replacement writer", () => {
+    const open = vi.fn(() => ({ state: "unavailable" as const }));
+    expect(() =>
+      verifyWindowsRecoveryOwner(target, {
+        snapshot: () => snapshot("csrss.exe"),
+        registrations: () => registry(),
+        open,
+      }),
+    ).not.toThrow();
+  });
+
+  it("blocks when a process first appears in the final observation without a live handle", () => {
+    const system = snapshot("csrss.exe");
+    const newWriter = new Map([...system, [pid + 4, "claude.exe"]]);
+    expect(() =>
+      verifyWindowsRecoveryOwner(target, {
+        snapshot: vi
+          .fn()
+          .mockReturnValueOnce(system)
+          .mockReturnValueOnce(system)
+          .mockReturnValue(newWriter),
+        registrations: () => registry(),
+        open: () => ({ state: "unavailable" }),
+      }),
+    ).toThrow("claude-owner-check-unavailable");
+  });
+
   it("discards an old target registration after an unrelated process reuses the PID", () => {
     const handle = processHandle("editor.exe", 300n);
     expect(() =>

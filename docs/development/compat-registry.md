@@ -19,6 +19,10 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/store-migrations.ts` | `normalizeLegacyWorkspaceTimestamps` | 把旧 SQLite 工作区和来源记录的时间字段转成当前时间格式。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已完成 schema 10 的时间转换，并保留当前格式的建库流程。 |
 | `packages/backend/src/session-store.ts` | `Legacy Antigravity ACP index failure` | 已有目录状态可能把 ACP 停用写成读取失败。首次重新索引前隐藏该原因，保留其他原因和缓存。 | 桌面旧数据升级至 0.38.0（含），以及仍受支持的旧库恢复 | 0.38.0 之后，在所有受支持的升级和恢复路径中先持久清理目录状态里的 `antigravity-acp-disabled`，包括从未刷新过的工作区。用旧库夹具核对单独停用与混合错误，确认其他原因、上次成功时间和缓存完整保留后删除读时分支。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `#migrateLegacyBindings` | 在旧开发版不再占用绑定登记时，将可迁移的 Claude 终端绑定移入共享后台。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不再留下需要迁移的绑定或待核对请求。 |
+| `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `Legacy managed refusal` | 未声明 `terminal-lease-refusals` 时保留原错误和 0.5.16 已显示的 `session-already-managed`，更早插件忽略可选原因。 | 协议 1，仍运行的桥接插件 0.4.0 至 0.5.16 | 最早受支持插件均会在认证的配对和重连请求中声明该能力后核对移除。 |
+| `apps/desktop/test/claude-reconcile.test.ts` | `legacyOrMissing` | 验证旧回执缺少种类证据时仍会阻挡发送和交还。读取失败使用相同的保守判断。 | 保存过无种类证据回执的桌面至 0.38.0（含） | 生命期内的旧回执均已核对或明确退役后，可移除专门的旧数据形状夹具。读取失败仍需保留阻挡。 |
+| `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgePluginCompatibility` | 保留终端桥既有版本与能力核验。它拒绝不兼容的配对，并允许韧性诊断使用旧版本。 | 协议 1，插件 0.4.0 及以后 | 拒绝诊断和承认版本的规则都改用协商的能力、对应旧版用例通过后核对移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgeCompatibility` | 在已安装但版本不同的终端插件上，继续校验并报告 Claude Code 版本和原生能力。 | 协议 1，最低支持的 Claude Code 2.1.301 | 不再为旧原生 API 提供检测后，核对失败码和兼容范围再移除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Host compatibility` | 宿主未声明从原生记录读取历史时，快照仍带消息和工具预览。 | 0.5.13 及以上插件连接仍受支持的旧宿主 | 所有受支持宿主均声明 `terminal-transcript-history` 后删除快照预览读取。 |
 | `apps/desktop/electron/main/web/claude-dispatch.ts` | `Same-version legacy runtimes` | 同版本的旧后台拒绝终端显示字段时，使用原请求取得会话状态。 | 同版本连接至 0.36.2 的早期后台构建 | 所有可共享的后台构建均接受终端显示字段后移除。 |
 | `apps/desktop/electron/main/web/catalog-stream.ts` | `Legacy catalog patch v1` | `catalogPatch=1` 仍接收能表示的字段补丁，新增、移除、改名和归档等 v2 更新降级为整目录失效，供旧客户端重读。 | 仍受支持的 `catalogPatch=1` 客户端，包括已载入的旧 Web 页面 | 确认受支持的 Web、桌面和手机客户端均已停止请求 v1 补丁。核对 v2 仍收到行更新，未请求补丁的客户端仍收到整目录失效，再移除此 v1 专用降级。 |

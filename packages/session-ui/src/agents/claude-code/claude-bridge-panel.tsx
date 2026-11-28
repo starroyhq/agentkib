@@ -6,6 +6,7 @@ import type { SessionTerminalPanelProps } from "../session-connection-panels";
 import { claudeConnectionCopy, claudeConnectionReason } from "./connection-copy";
 import { readClaudeBridgePluginStatus, type ClaudeBridgePluginStatus } from "./plugin-status";
 import { ClaudeTerminalHandover } from "./terminal-handover";
+import { ClaudeReturnToTerminal } from "./session-return-to-terminal";
 import { DelayedSpinner, LoadingSkeleton } from "../../loading-feedback";
 import { useDelayedBusy } from "../../delayed-busy";
 
@@ -1071,6 +1072,19 @@ function ClaudeTerminalBridge({
         </>
       )}
       {handover && <div className="flex justify-end gap-2 border-t pt-4">{handover}</div>}
+      {live?.sessionId === selected && live.executionMode === "claude-managed" && access && (
+        <ClaudeReturnToTerminal
+          key={JSON.stringify([selected, access.bootId, access.device?.id])}
+          access={access}
+          capabilities={capabilities}
+          live={live}
+          client={session.client}
+          locale={locale}
+          busy={busy || !online}
+          explainReason={(reason) => claudeConnectionReason(locale, reason)}
+          refresh={() => session.refresh(true)}
+        />
+      )}
       {!platformUnsupported && autoConnect?.available && (
         <div className="flex items-start justify-between gap-4 border-t pt-4">
           <div className="min-w-0 space-y-1">

@@ -243,7 +243,7 @@ async function localClaudeRequestInner(
       requestId: field(input.requestId),
       deviceId: OWNER,
     };
-    if (operation === "release") {
+    if (operation === "release" || input.endOwnedProcess === true) {
       if (!Number.isSafeInteger(input.expectedRevision) || Number(input.expectedRevision) < 0)
         throw new Error("invalid_revision");
       const live = record(
@@ -251,6 +251,7 @@ async function localClaudeRequestInner(
       );
       params.runtimeBootId = field(live.runtimeBootId);
       params.expectedRevision = input.expectedRevision;
+      if (operation === "reconcile") params.endOwnedProcess = true;
     }
     return deps.managed(params);
   }

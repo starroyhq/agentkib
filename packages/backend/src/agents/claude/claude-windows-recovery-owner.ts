@@ -417,12 +417,26 @@ export function verifyWindowsRecoveryOwner(target: string, probe: WindowsRecover
     for (const pid of latestRegistry.unreadable)
       if (!firstRegistry.unreadable.has(pid) && observed.get(pid)?.state !== "opened") inspect(pid);
 
-    let uncertain: string | undefined;
+    // An open handle pins its PID, but ACCESS_DENIED does not. Sample the process
+    // list again after all opens to catch reuse that the second snapshot missed.
+    // Stable inaccessible system rows are expected on Windows (e.g. CSRSS).
+    const lastSnapshot = [...observed.values()].some(({ state }) => state !== "opened")
+      ? probe.snapshot()
+      : latestSnapshot;
+    let uncertain = [...lastSnapshot.keys()].some(
+      (pid) => pid !== 0 && pid !== process.pid && !observed.has(pid),
+    )
+      ? "process-identity"
+      : undefined;
     for (const [pid, observation] of observed) {
-      if (observation.state === "exited") continue;
+      if (observation.state === "exited") {
+        if (lastSnapshot.has(pid)) uncertain = "process-identity";
+        continue;
+      }
       const firstImage = firstSnapshot.get(pid);
-      const latestImage = latestSnapshot.get(pid);
-      const possibleImage = [firstImage, latestImage].some(
+      const intermediateImage = latestSnapshot.get(pid);
+      const latestImage = lastSnapshot.get(pid);
+      const possibleImage = [firstImage, intermediateImage, latestImage].some(
         (image) => isClaudeImage(image) || isRuntimeImage(image),
       );
       const unreadable = firstRegistry.unreadable.has(pid) || latestRegistry.unreadable.has(pid);
@@ -432,7 +446,8 @@ export function verifyWindowsRecoveryOwner(target: string, probe: WindowsRecover
           firstRegistry.entries.has(pid) ||
           latestRegistry.entries.has(pid) ||
           unreadable ||
-          (latestImage !== undefined && firstImage !== latestImage)
+          (latestImage !== undefined &&
+            (firstImage !== latestImage || intermediateImage !== latestImage))
         )
           uncertain = "process-identity";
         continue;

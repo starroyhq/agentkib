@@ -3,10 +3,16 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
+import {
+  claudeCommandFences,
+  claudeCommandUnconfirmed,
+} from "../../../packages/backend/src/agents/claude/claude-command-fences";
 import {
   claudeReconcileBlockReason,
   reconcileColdClaudeSession,
+  retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
 } from "../../../packages/backend/src/agents/claude/claude-reconcile";
 import {
@@ -20,6 +26,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   openManagedLedger,
+  readPendingManagedCommands,
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { canonicalize } from "../../../packages/backend/src/paths";
@@ -229,6 +236,7 @@ it("Windows reconciles proven steering without settling unrelated ledger entries
     const options = {
       dataDir,
       reconcileId: randomUUID(),
+      runtimeBootId: "current-boot",
       steeringOnly: true,
       current: () => true,
       transcript: vi.fn(),
@@ -262,7 +270,11 @@ function addUnrelatedReceipts(
 ) {
   const prepared = randomUUID();
   const dispatched = randomUUID();
-  const scope = { workspaceId: record.workspaceId, executionMode: "claude-managed" };
+  const scope = {
+    workspaceId: record.workspaceId,
+    executionMode: "claude-managed",
+    runtimeBootId: "previous-boot",
+  };
   claimManagedCommand(dataDir, prepared, record.id, fingerprint, owner, {
     ...scope,
     operation: "send",
@@ -324,6 +336,115 @@ it("Windows reconciles proven steering only if all receipts still match after th
   }
 });
 
+function createOrphanFixture(dataDir: string) {
+  const { record, original, owner, fingerprint } = interruptedSteering(dataDir, []);
+  delete record.snapshot.pendingSteeringIds;
+  delete record.snapshot.steeringRecovery;
+  record.completedRequests = [];
+  const file = join(dataDir, "transcript.jsonl");
+  const response = randomUUID();
+  const rows = [
+    {
+      type: "user",
+      uuid: original,
+      entrypoint: "sdk-cli",
+      message: { role: "user", content: "Fixture input" },
+    },
+    {
+      type: "assistant",
+      uuid: response,
+      parentUuid: original,
+      entrypoint: "sdk-cli",
+      message: {
+        role: "assistant",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "Finished" }],
+      },
+    },
+    { type: "system", subtype: "stop_hook_summary", parentUuid: response },
+    { type: "api-request-blob" },
+    { type: "custom-title", customTitle: "Fixture" },
+    { type: "permission-mode", permissionMode: "auto" },
+    { type: "session-owner" },
+  ];
+  const bytes = rows
+    .map((row) => JSON.stringify({ sessionId: record.nativeId, ...row }) + "\n")
+    .join("");
+  writeFileSync(file, bytes);
+  const add = (operation: string, scope: Record<string, unknown>, dispatched: boolean) => {
+    const id = randomUUID();
+    claimManagedCommand(dataDir, id, record.id, fingerprint, owner, {
+      workspaceId: record.workspaceId,
+      executionMode: "claude-managed",
+      operation,
+      runtimeBootId: "previous-boot",
+      ...scope,
+    });
+    if (dispatched) dispatchManagedCommand(dataDir, id);
+    return id;
+  };
+  const lookup = (requestId: string) => readControlReceipt(dataDir, { requestId, deviceId: owner });
+  return {
+    record,
+    original,
+    add,
+    lookup,
+    bytes,
+    file,
+    options: {
+      dataDir,
+      runtimeBootId: "current-boot",
+      current: () => true,
+      transcript: () => file,
+      verifyNoOwner: vi.fn(async () => {}),
+    },
+  };
+}
+
+it("automatically retires old settings after verified owner exit without changing the transcript", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-settings-"));
+  try {
+    const { record, original, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+    const settings = add("settings", {}, true);
+    const prepared = add("settings", {}, false);
+    const locked = structuredClone(record);
+    await expect(
+      reconcileColdClaudeSession(record, {
+        ...options,
+        verifyNoOwner: async () => {
+          throw new Error("claude-owner-busy");
+        },
+      }),
+    ).rejects.toThrow("claude-owner-busy");
+    expect(record).toEqual(locked);
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([settings, prepared]);
+
+    await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
+    expect(options.verifyNoOwner).toHaveBeenCalledTimes(1);
+    expect(record.snapshot).toMatchObject({
+      status: "idle",
+      turnId: original,
+      sendEnabled: true,
+      lastOutcome: "succeeded",
+    });
+    expect(record.completedRequests).toEqual([original]);
+    expect(lookup(settings)).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command", completed: false },
+    });
+    expect(lookup(prepared)).toMatchObject({
+      status: "not-dispatched",
+      ack: { recovery: "orphaned-claude-command", completed: false },
+    });
+    expect(readPendingManagedCommands(dataDir, record.id)).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe(bytes);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform !== "win32")(
   "Windows reconciles proven steering through desktop and paired Web without enabling sends",
   async () => {
@@ -345,6 +466,28 @@ it.skipIf(process.platform !== "win32")(
       const { record, inputIds, original, owner } = interruptedSteering(dataDir, ["steer"]);
       record.workspace = record.registeredWorkspace = workspace;
       record.home = canonicalize(config);
+      const project = join(config, "projects", workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+      mkdirSync(project, { recursive: true });
+      const transcript = join(project, `${record.nativeId}.jsonl`);
+      const originalHistory =
+        [
+          {
+            type: "user",
+            uuid: original,
+            message: { role: "user", content: "Completed input" },
+          },
+          {
+            type: "assistant",
+            uuid: randomUUID(),
+            parentUuid: original,
+            message: { role: "assistant", stop_reason: "end_turn", content: "Completed reply" },
+          },
+        ]
+          .map((row) =>
+            JSON.stringify({ sessionId: record.nativeId, entrypoint: "sdk-cli", ...row }),
+          )
+          .join("\n") + "\n";
+      writeFileSync(transcript, originalHistory);
       const stateDir = join(dataDir, "claude-managed");
       mkdirSync(stateDir, { recursive: true });
       const file = join(stateDir, `${record.id}.json`);
@@ -370,6 +513,10 @@ it.skipIf(process.platform !== "win32")(
         body: { features: { reconcile: { available: false } } },
       });
       writeFileSync(file, JSON.stringify(record));
+      const steeringReceipt = () =>
+        readControlReceipt(dataDir, { requestId: inputIds[0]!, deviceId: owner });
+      const pendingSteer = steeringReceipt();
+      expect(pendingSteer).toMatchObject({ status: "accepted", completionObserved: false });
       const available = {
         status: 200,
         body: {
@@ -379,6 +526,20 @@ it.skipIf(process.platform !== "win32")(
       };
       expect(await host.desktop(capabilities)).toMatchObject(available);
       expect(await host.http(capabilities)).toMatchObject(available);
+      const livePath = `/live?sessionId=${record.id}`;
+      const live = await host.desktop(livePath);
+      expect(live).toMatchObject({
+        status: 200,
+        body: {
+          status: "outcome-unknown",
+          runtimeBootId: expect.any(String),
+          revision: expect.any(Number),
+        },
+      });
+      expect(await host.http(livePath)).toMatchObject({
+        status: 200,
+        body: { status: "outcome-unknown" },
+      });
 
       const request = {
         agent: "claude-code",
@@ -386,6 +547,29 @@ it.skipIf(process.platform !== "win32")(
         bootId: host.bootId,
         requestId: randomUUID(),
       };
+      const end = {
+        requestId: randomUUID(),
+        endOwnedProcess: true,
+        expectedRevision: live.body.revision,
+      };
+      expect(await host.http("/managed/reconcile", { ...request, ...end })).toMatchObject({
+        status: 409,
+        body: { error: "unsupported_host", controlOutcome: "not-dispatched" },
+      });
+      await expect(
+        backend.rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "reconcile",
+          sessionId: record.id,
+          deviceId: owner,
+          runtimeBootId: live.body.runtimeBootId,
+          ...end,
+        }),
+      ).rejects.toThrow("platform-unsupported");
+      expect(ledgerPhases(dataDir, [end.requestId])).toEqual([undefined]);
+      expect(steeringReceipt()).toEqual(pendingSteer);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(record);
+      expect(readFileSync(transcript, "utf8")).toBe(originalHistory);
+
       const unrelatedFence = {
         sessionId: record.id,
         requestId: randomUUID(),
@@ -396,6 +580,7 @@ it.skipIf(process.platform !== "win32")(
       const result = await host.http("/managed/reconcile", request);
       expect(result).toMatchObject({ status: 200, body: { reconciled: true } });
       expect(await host.http("/managed/reconcile", request)).toEqual(result);
+      expect(readFileSync(transcript, "utf8")).toBe(originalHistory);
       expect(host.outcomeFences.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
       expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
         completedRequests: [original],
@@ -405,9 +590,7 @@ it.skipIf(process.platform !== "win32")(
         status: "accepted",
         completionObserved: true,
       });
-      expect(
-        readControlReceipt(dataDir, { requestId: inputIds[0]!, deviceId: owner }),
-      ).toMatchObject({
+      expect(steeringReceipt()).toMatchObject({
         status: "unknown",
         completionObserved: false,
         ack: { recovery: "orphaned-claude-command" },
@@ -446,6 +629,12 @@ it.skipIf(process.platform !== "win32")(
       });
       const queueBefore = schedule.peek(record.id);
       expect(await host.desktop(capabilities)).toMatchObject(available);
+      expect(await host.http(livePath)).toMatchObject({
+        status: 200,
+        body: { status: "outcome-unknown" },
+      });
+      expect(schedule.peek(record.id)).toEqual(queueBefore);
+      expect(ledgerPhases(dataDir, pending)).toEqual(["prepared", "dispatched"]);
       const mixedRequest = { ...request, requestId: randomUUID() };
       const mixedResult = await host.http("/managed/reconcile", mixedRequest);
       expect(mixedResult).toMatchObject({ status: 200, body: { reconciled: false } });
@@ -500,3 +689,132 @@ it.skipIf(process.platform !== "win32")(
     }
   },
 );
+
+it("retires old settings without claiming completion when terminal history has superseded the SDK turn", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-terminal-history-"));
+  try {
+    const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+    const request = add("settings", {}, true);
+    const terminalPrompt = randomUUID();
+    const later = [
+      { type: "api-request-blob", fixturePadding: "x".repeat(4 * 1024 * 1024) },
+      {
+        type: "user",
+        entrypoint: "cli",
+        uuid: terminalPrompt,
+        message: { role: "user", content: "Continued in the terminal" },
+      },
+      {
+        type: "assistant",
+        entrypoint: "cli",
+        uuid: randomUUID(),
+        parentUuid: terminalPrompt,
+        message: {
+          role: "assistant",
+          content: "Finished in the terminal",
+          stop_reason: "end_turn",
+        },
+      },
+      { type: "system", subtype: "compact_boundary", entrypoint: "cli" },
+    ];
+    const transcript =
+      bytes +
+      later.map((row) => JSON.stringify({ sessionId: record.nativeId, ...row }) + "\n").join("");
+    writeFileSync(file, transcript);
+    await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
+    expect(options.verifyNoOwner).toHaveBeenCalledOnce();
+    expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
+    expect(record.completedRequests).toEqual([]);
+    expect(lookup(request)).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command", completed: false },
+    });
+    expect(readFileSync(file, "utf8")).toBe(transcript);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  { workspaceId: "another-workspace" },
+  { runtimeBootId: "current-boot" },
+  { operation: "steer" },
+  { operation: "release" },
+])(
+  "leaves the entire cold batch fenced if it contains an unresolved receipt with %j",
+  async (scope) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
+    try {
+      const { record, add, options } = createOrphanFixture(dataDir);
+      const first = add("settings", {}, true);
+      const second = add("settings", scope, true);
+      await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(false);
+      expect(record.snapshot.status).toBe("outcome-unknown");
+      expect(
+        readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+      ).toEqual([first, second]);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);
+
+it("retirement during handback leaves the terminal and current release receipts alone", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-handback-commands-"));
+  try {
+    const { record, add, lookup } = createOrphanFixture(dataDir);
+    const settings = add("settings", {}, true);
+    const terminal = add("queue-add", { executionMode: "claude-follower" }, true);
+    const release = add("release", {}, false);
+    expect(claudeCommandUnconfirmed(dataDir, record.id, "handback")).toBe(true);
+    expect(retireClaudeManagedReceiptsForHandback(dataDir, record)).toBe(false);
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([settings, terminal, release]);
+    dispatchManagedCommand(dataDir, release);
+    expect(retireClaudeManagedReceiptsForHandback(dataDir, record, release)).toBe(true);
+    expect(lookup(settings)).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command" },
+    });
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([terminal, release]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("applies independent fences for settings, controls, lease, and exact report identities", () => {
+  const settings = claudeCommandFences([
+    { requestId: "settings", evidence: { operation: "settings" } },
+  ]);
+  expect(settings("settings")).toBe(true);
+  for (const control of [
+    "send",
+    "assign",
+    "steer",
+    "stop",
+    "handback",
+    "interaction",
+    "takeover",
+  ] as const)
+    expect(settings(control)).toBe(false);
+  const steer = claudeCommandFences([
+    { requestId: "steer", evidence: { operation: "queue-add", executionMode: "claude-follower" } },
+  ]);
+  expect(steer("send")).toBe(true);
+  expect(steer("send", { activeTurn: true })).toBe(false);
+  expect(steer("assign")).toBe(true);
+  expect(steer("stop")).toBe(false);
+  const report = claudeCommandFences([
+    { requestId: "report", evidence: { operation: "send", workKind: "report" } },
+  ]);
+  expect(report("report", { requestId: "report" })).toBe(true);
+  expect(report("report", { requestId: "other" })).toBe(false);
+  expect(report("send")).toBe(false);
+  expect(report("takeover")).toBe(true);
+  const legacyOrMissing = claudeCommandFences([{ requestId: "unknown", evidence: null }]);
+  expect(legacyOrMissing("send")).toBe(true);
+  expect(legacyOrMissing("handback")).toBe(true);
+});

@@ -173,7 +173,15 @@ import { PushApprovalActions } from "../push/actions";
 import { projectNotificationActivity, type NotificationActivitySession } from "../push/activity";
 import { notificationPolicyVersion, type NotificationPolicyStore } from "../push/policy";
 
-export const HOSTED_ORIGIN = "https://remote.agentkib.com";
+import {
+  HOSTED_ORIGIN,
+  isPrivateIPv4,
+  relayBrokerOrigin,
+  validateWebConfig,
+  type WebConfig,
+} from "./web-access-config";
+
+export { HOSTED_ORIGIN, isPrivateIPv4, type WebConfig };
 /** Native modes, including the read-only observations. */
 const CLAUDE_OBSERVED_PERMISSION_MODES = new Set<string>([
   ...CLAUDE_PERMISSION_MODES,
@@ -256,13 +264,6 @@ function managedActionInputHash(operation: string, body: Record<string, unknown>
     .digest("hex");
 }
 
-export function isPrivateIPv4(address: string): boolean {
-  const parts = address.split(".");
-  if (parts.length !== 4 || parts.some((p) => !/^(0|[1-9]\d{0,2})$/.test(p) || Number(p) > 255))
-    return false;
-  const [a, b] = parts.map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
 export function lanAddresses(): Array<{ name: string; address: string }> {
   return Object.entries(networkInterfaces()).flatMap(([name, entries]) =>
     (entries ?? [])
@@ -299,18 +300,6 @@ export function createWebControlState() {
   };
 }
 
-export interface WebConfig {
-  enabled: boolean;
-  port: number;
-  externalOrigin: string;
-  experimentalEnabled: boolean;
-  lanAddress?: string;
-  allowPlaintext?: boolean;
-  allowedWorkspaceIds?: string[];
-  extraRoots?: { id: string; name: string; path: string }[];
-  previewBytesPerSecond?: number;
-  relay?: { enabled: boolean; brokerUrl: string; frpcPath?: string };
-}
 export interface WebDevice {
   /** Code-authorized browsers follow the registered workspace catalog dynamically. */
   accessMode?: "full";
@@ -596,29 +585,6 @@ const CODE_ACCESS_PERMISSIONS: Record<WebAccessLevel, DevicePermissions> = {
 };
 const CODEX_READ_ALIASES = new Map(Object.entries(REMOTE_LEGACY_CODEX.getAliases));
 
-/**
- * relay broker 只能是 HTTPS origin（可带结尾的 "/"），返回规范化后的 origin。
- * 类型不对或无法解析时抛 invalid_relay_configuration，而不是把 URL 的 TypeError 原样抛给设置页。
- */
-function relayBrokerOrigin(value: unknown): string {
-  let url: URL | undefined;
-  try {
-    if (typeof value === "string") url = new URL(value.trim());
-  } catch {
-    url = undefined;
-  }
-  if (
-    !url ||
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.pathname !== "/" ||
-    url.search ||
-    url.hash
-  )
-    throw new Error("invalid_relay_configuration");
-  return url.origin;
-}
 const isCodexMode = (mode: unknown) => mode === "codex-managed" || mode === "codex-follower";
 /**
  * Besides Codex, these execution modes scope controls to the workspace the provider reports.
@@ -713,6 +679,8 @@ export class WebAccessService {
   private persistence: Promise<void> = Promise.resolve();
   private revocationPending = false;
   private expiringDeviceIds = new Set<string>();
+  private serviceGrantEpoch = 0;
+  private readonly deviceGrantEpochs = new Map<string, number>();
   private bootId = token();
   private addressTimer?: ReturnType<typeof setInterval>;
   private accountTimer?: ReturnType<typeof setInterval>;
@@ -816,13 +784,15 @@ export class WebAccessService {
     }
     if (options.mode === "lan") {
       if (options.acceptanceSessionId) throw new Error("acceptance_is_local_only");
-      this.config = {
-        ...DEFAULT,
-        port: 1422,
-        externalOrigin: HOSTED_ORIGIN,
-        lanAddress: "",
-        allowPlaintext: false,
-      };
+      void this.changeAuthorization({
+        config: {
+          ...DEFAULT,
+          port: 1422,
+          externalOrigin: HOSTED_ORIGIN,
+          lanAddress: "",
+          allowPlaintext: false,
+        },
+      });
     }
     if (
       options.acceptanceSessionId !== undefined &&
@@ -1190,20 +1160,32 @@ export class WebAccessService {
       const saved = JSON.parse(
         await readFile(join(this.options.dataDir, "web-access.json"), "utf8"),
       );
-      this.config = this.validateConfig(saved.config);
-      this.remotePairingInitialized = saved.remotePairingInitialized === true;
+      await this.changeAuthorization({
+        config: validateWebConfig(
+          saved.config,
+          this.options.mode,
+          this.options.acceptanceSessionId,
+        ),
+        initialized: saved.remotePairingInitialized === true,
+      });
       if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
-      this.credentials = saved.credentials.filter((c: Credential) =>
+      const credentials = (saved.credentials as Credential[]).filter((c) =>
         isStoredCredential(c, this.options.mode === "lan" ? this.binding : undefined),
       );
       // An unreadable subscription only stops notifications; the phone subscribes again.
-      for (const credential of this.credentials)
-        if (credential.push !== undefined && !validPushSubscription(credential.push))
-          delete credential.push;
+      await this.changeAuthorization({
+        credentials: credentials.map((credential) =>
+          credential.push !== undefined && !validPushSubscription(credential.push)
+            ? { ...credential, push: undefined }
+            : credential,
+        ),
+      });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        this.config.enabled = false;
-        this.credentials = [];
+        await this.changeAuthorization({
+          config: { ...this.config, enabled: false },
+          credentials: [],
+        });
         this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
       }
     }
@@ -1732,8 +1714,7 @@ export class WebAccessService {
       const next = this.credentials.map((row) =>
         row === credential ? { ...row, push: nextPush } : row,
       );
-      await this.save(this.config, this.remotePairingInitialized, next);
-      this.credentials = next;
+      await this.changeAuthorization({ credentials: next, persist: "before" });
       return true;
     });
     this.adminQueue = work.catch(() => undefined);
@@ -1753,8 +1734,7 @@ export class WebAccessService {
       const next = this.credentials.map((row) =>
         row === credential ? { ...row, push: undefined } : row,
       );
-      await this.save(this.config, this.remotePairingInitialized, next);
-      this.credentials = next;
+      await this.changeAuthorization({ credentials: next, persist: "before" });
       return true;
     });
     this.adminQueue = work.catch(() => undefined);
@@ -1990,16 +1970,20 @@ export class WebAccessService {
         )
           throw new Error("invitation_required_for_reenrollment");
         const changedBroker = !!this.config.relay && this.config.relay.brokerUrl !== brokerUrl;
-        const next = this.validateConfig({
-          ...this.config,
-          enabled: true,
-          externalOrigin: changedBroker ? "" : this.config.externalOrigin,
-          relay: {
+        const next = validateWebConfig(
+          {
+            ...this.config,
             enabled: true,
-            brokerUrl,
-            ...(input.frpcPath ? { frpcPath: input.frpcPath } : {}),
+            externalOrigin: changedBroker ? "" : this.config.externalOrigin,
+            relay: {
+              enabled: true,
+              brokerUrl,
+              ...(input.frpcPath ? { frpcPath: input.frpcPath } : {}),
+            },
           },
-        });
+          this.options.mode,
+          this.options.acceptanceSessionId,
+        );
         if (
           !input.reenroll &&
           this.server?.listening &&
@@ -2024,27 +2008,19 @@ export class WebAccessService {
           // stage to the one-click caller without publishing the uncommitted config.
           break;
         }
-        if (changedBroker) {
-          const revoked = this.credentials;
-          this.credentials = credentials;
-          await Promise.all(
-            revoked.map(({ device }) =>
-              this.invalidateScheduledDevice(device.id, "relay-provider-changed"),
-            ),
-          );
-        }
+        if (changedBroker)
+          await this.changeAuthorization({
+            credentials,
+            devices: this.credentials,
+            source: "relay-provider-changed",
+          });
         this.relayEpoch += 1;
         await this.relay?.stop();
-        this.config = next;
-        this.credentials = credentials;
-        this.remotePairingInitialized = initialized;
-        if (changedBroker) {
-          this.browsers.clear();
-          this.code = undefined;
-          this.endStreams();
-          this.artifacts?.clear();
-          this.livePreview?.clear();
-        }
+        await this.changeAuthorization({
+          config: next,
+          initialized,
+          resetRelayOutputs: changedBroker,
+        });
         this.error = undefined;
         if (!this.server?.listening) await this.start(false);
         if (this.server?.listening) this.startRelay(input.inviteCode, input.reenroll);
@@ -2057,8 +2033,14 @@ export class WebAccessService {
         });
         this.relayEpoch += 1;
         await this.relay?.stop();
-        if (this.config.relay) this.config.relay.enabled = false;
-        this.config.externalOrigin = "";
+        const saved = this.changeAuthorization({
+          config: {
+            ...this.config,
+            externalOrigin: "",
+            ...(this.config.relay ? { relay: { ...this.config.relay, enabled: false } } : {}),
+          },
+          persist: "after",
+        });
         if (this.previewServer) {
           const address = this.previewServer.address();
           if (address && typeof address !== "string") {
@@ -2066,13 +2048,17 @@ export class WebAccessService {
             this.artifacts?.setOrigins(`http://127.0.0.1:${this.config.port}`, this.previewOrigin);
           }
         }
-        await this.save();
+        await saved;
         break;
       case "status":
         await this.checkLanAddress();
         break;
       case "configure": {
-        const config = this.validateConfig(input);
+        const config = validateWebConfig(
+          input,
+          this.options.mode,
+          this.options.acceptanceSessionId,
+        );
         const wasListening = this.server?.listening === true;
         const previousWorkspaces = new Set(this.config.allowedWorkspaceIds);
         const workspaceIds = config.allowedWorkspaceIds ?? [];
@@ -2081,20 +2067,24 @@ export class WebAccessService {
           previousWorkspaces.size !== workspaceIds.length ||
           workspaceIds.some((id) => !previousWorkspaces.has(id));
         await this.shutdown(this.options.mode === "lan" ? "lan-pairing-reset" : undefined);
-        if (this.options.mode === "lan") {
-          this.browsers.clear();
-          this.credentials = [];
-        }
-        this.config = config;
+        const resetPairing = this.options.mode === "lan";
+        if (resetPairing) this.browsers.clear();
         this.code = undefined;
         for (const browser of this.browsers.values()) browser.pending = undefined;
-        await this.save();
+        await this.changeAuthorization({
+          config,
+          credentials: resetPairing ? [] : undefined,
+          persist: "after",
+        });
         this.error = undefined;
         if (config.enabled) await this.start(true, !wasListening);
         const listenerStarted = !wasListening && this.server?.listening === true;
         if (grantsChanged && !listenerStarted && this.options.mode !== "lan")
-          for (const { device } of this.credentials)
-            if (!this.isFullAccess(device)) this.scheduler?.authorizationChanged(device.id);
+          await this.changeAuthorization({
+            retryDevices: this.credentials.flatMap(({ device }) =>
+              this.isFullAccess(device) ? [] : [device.id],
+            ),
+          });
         break;
       }
       case "generate-code":
@@ -2108,22 +2098,11 @@ export class WebAccessService {
           (c) => c.device.id === input.id && c.device.accessMode === "full",
         );
         if (!credential) throw new Error("device_not_found");
-        const previous = credential.device;
-        credential.device = { ...previous, ...CODE_ACCESS_PERMISSIONS[input.access] };
-        if (input.access === "read" && previous.send)
-          await this.invalidateScheduledDevice(input.id, "access-downgraded");
-        try {
-          await this.save();
-        } catch (error) {
-          credential.device = previous;
-          throw error;
-        }
-        // 已连接的浏览器还拿着旧的 /access 快照（控件按旧权限显示）。断开它的流让它重连，
-        // 重连时会重新同步权限；不发 access-ended，否则客户端会当成被注销。
-        this.endStreams(credential.hash, null);
-        this.livePreview?.revokeDevice(input.id);
-        if (accessLevelOf(previous) !== input.access)
-          this.scheduler?.authorizationChanged(input.id);
+        await this.changeAuthorization({
+          tierChange: { credential, access: input.access },
+          source:
+            input.access === "read" && credential.device.send ? "access-downgraded" : undefined,
+        });
         break;
       }
       case "approve": {
@@ -2134,7 +2113,7 @@ export class WebAccessService {
         if (this.accountLoginRequired() && !this.validCloudBinding(browser.account))
           throw new Error(REMOTE_ERROR_CODES.accountLoginRequired);
         if (this.credentials.length >= 128) throw new Error(REMOTE_ERROR_CODES.deviceLimit);
-        this.credentials.push({
+        const credential: Credential = {
           hash,
           ...(this.options.mode === "lan" ? { binding: this.binding } : {}),
           ...(this.accountLoginRequired() ? { account: { ...browser.account! } } : {}),
@@ -2153,12 +2132,19 @@ export class WebAccessService {
             extendedApproval: input.extendedApproval === true,
             createdAt: Date.now(),
           },
-        });
+        };
         browser.pending = undefined;
         try {
-          await this.save();
+          await this.changeAuthorization({
+            credentials: [...this.credentials, credential],
+            devices: [credential],
+            persist: "after",
+          });
         } catch (error) {
-          this.credentials = this.credentials.filter((c) => c.hash !== hash);
+          await this.changeAuthorization({
+            credentials: this.credentials.filter((c) => c.hash !== hash),
+            devices: [credential],
+          });
           throw error;
         }
         break;
@@ -2187,116 +2173,6 @@ export class WebAccessService {
       /* Settings remain available when the runtime is offline. */
     }
     return result;
-  }
-  private validateConfig(input: WebConfig): WebConfig {
-    if (
-      !input ||
-      typeof input.enabled !== "boolean" ||
-      typeof input.experimentalEnabled !== "boolean" ||
-      !Number.isInteger(input.port) ||
-      input.port < 1024 ||
-      input.port > 65535 ||
-      typeof input.externalOrigin !== "string"
-    )
-      throw new Error("invalid_configuration");
-    if (this.options.mode === "lan") {
-      if (input.externalOrigin !== HOSTED_ORIGIN) throw new Error("invalid_external_origin");
-      if (
-        typeof input.lanAddress !== "string" ||
-        (input.lanAddress !== "" && !isPrivateIPv4(input.lanAddress))
-      )
-        throw new Error(REMOTE_ERROR_CODES.invalidLanAddress);
-      if (typeof input.allowPlaintext !== "boolean") throw new Error("invalid_configuration");
-      if (input.enabled && (!input.allowPlaintext || !input.lanAddress))
-        throw new Error("plaintext_confirmation_required");
-      return {
-        enabled: input.enabled,
-        port: input.port,
-        externalOrigin: HOSTED_ORIGIN,
-        experimentalEnabled: input.experimentalEnabled,
-        lanAddress: input.lanAddress,
-        allowPlaintext: input.allowPlaintext,
-      };
-    }
-    const allowedWorkspaceIds = input.allowedWorkspaceIds ?? [];
-    const extraRoots = input.extraRoots ?? [];
-    if (
-      !Array.isArray(allowedWorkspaceIds) ||
-      allowedWorkspaceIds.length > 128 ||
-      allowedWorkspaceIds.some((id) => typeof id !== "string" || !id || id.length > 256) ||
-      !Array.isArray(extraRoots) ||
-      extraRoots.length > 32 ||
-      extraRoots.some(
-        (root) =>
-          !root ||
-          !/^extra-[a-zA-Z0-9_-]{1,80}$/.test(root.id) ||
-          typeof root.name !== "string" ||
-          !root.name.trim() ||
-          root.name.length > 128 ||
-          typeof root.path !== "string" ||
-          !root.path.startsWith("/") ||
-          root.path.includes("\0"),
-      )
-    )
-      throw new Error("invalid_workspace_grants");
-    if (input.relay) {
-      const relay = input.relay;
-      relayBrokerOrigin(relay.brokerUrl);
-      if (
-        typeof relay.enabled !== "boolean" ||
-        (relay.frpcPath !== undefined &&
-          (typeof relay.frpcPath !== "string" ||
-            !isAbsolute(relay.frpcPath) ||
-            relay.frpcPath.includes("\0")))
-      )
-        throw new Error("invalid_relay_configuration");
-    }
-    if (
-      input.previewBytesPerSecond !== undefined &&
-      (!Number.isSafeInteger(input.previewBytesPerSecond) ||
-        input.previewBytesPerSecond < 16 * 1024 ||
-        input.previewBytesPerSecond > 1024 * 1024 * 1024)
-    )
-      throw new Error("invalid_preview_bandwidth");
-    let externalOrigin = "";
-    if (this.options.acceptanceSessionId && input.externalOrigin)
-      throw new Error("acceptance_is_local_only");
-    if (input.externalOrigin) {
-      let url: URL;
-      try {
-        url = new URL(input.externalOrigin);
-      } catch {
-        throw new Error("invalid_external_origin");
-      }
-      if (
-        url.protocol !== "https:" ||
-        url.username ||
-        url.password ||
-        url.pathname !== "/" ||
-        url.search ||
-        url.hash
-      )
-        throw new Error("invalid_external_origin");
-      externalOrigin = url.origin;
-    }
-    return {
-      enabled: input.enabled,
-      port: input.port,
-      externalOrigin,
-      experimentalEnabled: input.experimentalEnabled,
-      allowedWorkspaceIds: [...new Set(allowedWorkspaceIds)],
-      extraRoots: extraRoots.map((root) => ({ ...root })),
-      previewBytesPerSecond: input.previewBytesPerSecond ?? 2 * 1024 * 1024,
-      ...(input.relay
-        ? {
-            relay: {
-              enabled: input.relay.enabled,
-              brokerUrl: relayBrokerOrigin(input.relay.brokerUrl),
-              ...(input.relay.frpcPath ? { frpcPath: input.relay.frpcPath } : {}),
-            },
-          }
-        : {}),
-    };
   }
   private status(): WebAdminStatus {
     return {
@@ -2387,9 +2263,25 @@ export class WebAccessService {
       } else {
         if (!session) return { bound: false, reason: REMOTE_ERROR_CODES.sessionUnknown };
       }
-      credential.account = { accountId: live.accountId, sessionId };
-      credential.expiresAt = Math.max(credential.expiresAt, Date.now() + MAX_AGE);
-      await this.save();
+      const account = { accountId: live.accountId, sessionId };
+      await this.changeAuthorization({
+        edits: [
+          [
+            credential,
+            {
+              account,
+              expiresAt: Math.max(credential.expiresAt, Date.now() + MAX_AGE),
+            },
+          ],
+        ],
+        devices:
+          credential.account?.accountId !== account.accountId ||
+          credential.account.sessionId !== sessionId ||
+          credential.account.id
+            ? [credential]
+            : [],
+        persist: "after",
+      });
       return { bound: true };
     });
     const result = await binding;
@@ -2449,6 +2341,15 @@ export class WebAccessService {
       (this.options.account?.signedIn() ? this.options.account.accountId() : undefined);
     return accountId ? `account:${accountId}` : "local";
   }
+  /** Internal authorization revision. Keep route checks and wire scope tokens unchanged. */
+  grantStamp(hash: string): string {
+    return JSON.stringify([
+      this.bootId,
+      this.serviceGrantEpoch,
+      this.deviceGrantEpochs.get(hash) ?? 0,
+      this.readerScope(),
+    ]);
+  }
   private validCloudBinding(binding?: AccountBinding) {
     const context = this.relay?.accountLoginContext;
     return (
@@ -2500,8 +2401,11 @@ export class WebAccessService {
         const next = this.credentials.map((row) =>
           row === credential ? { ...row, account: bound } : row,
         );
-        await this.save(this.config, this.remotePairingInitialized, next);
-        this.credentials = next;
+        await this.changeAuthorization({
+          credentials: next,
+          devices: credential.account?.id === bound.id ? [] : [credential],
+          persist: "before",
+        });
       }
       browser.account = bound;
       return { bound: true };
@@ -2521,13 +2425,26 @@ export class WebAccessService {
       official === this.officialRelayConfigured() &&
       (!official || (!!relay && relay === this.relay && !this.officialRelayNeedsAccount()));
     if (this.disposed || !isCurrent()) return;
-    const proofCredentials = this.credentials.filter(
-      (c) => c.account?.id && !this.credentialExpired(c),
-    );
-    if (proofCredentials.length && this.relay?.accountLoginContext) {
+    type Renewal = readonly [Credential, Partial<Pick<Credential, "account" | "expiresAt">>];
+    const bindings = new Map<string, { deviceId: string; bindingId: string }>();
+    for (const credential of this.credentials) {
+      const bindingId = credential.account?.id;
+      if (bindingId && !this.credentialExpired(credential))
+        bindings.set(credential.hash, { deviceId: credential.device.id, bindingId });
+    }
+    // Permission and push updates can replace a credential without replacing its login.
+    const verifiedBinding = (credential: Credential) => {
+      const binding = bindings.get(credential.hash);
+      return (
+        binding?.deviceId === credential.device.id && binding.bindingId === credential.account?.id
+      );
+    };
+    if (bindings.size && this.relay?.accountLoginContext) {
       let results: { id: string; active: boolean; expiresAt?: number }[];
       try {
-        results = await this.relay.verifyAccountLogins(proofCredentials.map((c) => c.account!.id!));
+        results = await this.relay.verifyAccountLogins(
+          [...bindings.values()].map(({ bindingId }) => bindingId),
+        );
       } catch {
         return;
       }
@@ -2536,28 +2453,31 @@ export class WebAccessService {
         await this.expireCredentials();
         const ended = this.credentials.filter(
           (c) =>
-            proofCredentials.includes(c) &&
-            results.some((row) => row.id === c.account?.id && !row.active),
+            verifiedBinding(c) && results.some((row) => row.id === c.account?.id && !row.active),
         );
         if (ended.length) await this.revokeCredentials(ended, "pairing-ended");
-        let renewed = false;
+        const now = Date.now();
+        const edits: Renewal[] = [];
         for (const credential of this.credentials) {
-          if (!proofCredentials.includes(credential)) continue;
-          const result = results.find((row) => row.id === credential.account?.id && row.active);
-          if (
-            result?.expiresAt !== undefined &&
-            result.expiresAt > Date.now() &&
-            credential.account!.expiresAt !== result.expiresAt
-          ) {
-            credential.account!.expiresAt = result.expiresAt;
-            renewed = true;
-          }
-          if (result && credential.expiresAt < Date.now() + MAX_AGE - RENEW_AFTER_MS) {
-            credential.expiresAt = Date.now() + MAX_AGE;
-            renewed = true;
-          }
+          const account = credential.account;
+          if (!account || !verifiedBinding(credential)) continue;
+          const result = results.find((row) => row.id === account.id && row.active);
+          if (!result) continue;
+          const bindingExpiry =
+            result.expiresAt !== undefined && result.expiresAt > now
+              ? result.expiresAt
+              : account.expiresAt;
+          const expiresAt =
+            credential.expiresAt < now + MAX_AGE - RENEW_AFTER_MS
+              ? now + MAX_AGE
+              : credential.expiresAt;
+          if (bindingExpiry === account.expiresAt && expiresAt === credential.expiresAt) continue;
+          edits.push([
+            credential,
+            { account: { ...account, expiresAt: bindingExpiry }, expiresAt },
+          ]);
         }
-        if (renewed) await this.save();
+        if (edits.length) await this.changeAuthorization({ edits, persist: "after" });
       });
     }
     if (!this.options.accountSessions) return;
@@ -2581,46 +2501,131 @@ export class WebAccessService {
           (c.account.accountId !== live.accountId || !ids.has(c.account.sessionId)),
       );
       const now = Date.now();
-      let renewed = false;
-      for (const c of this.credentials)
-        if (
-          c.account &&
-          !c.account.id &&
-          !ended.includes(c) &&
-          c.expiresAt < now + MAX_AGE - RENEW_AFTER_MS
-        ) {
-          c.expiresAt = now + MAX_AGE;
-          renewed = true;
-        }
-      if (ended.length) await this.revokeCredentials(ended, "pairing-ended");
-      else if (renewed) await this.save();
+      const credentials = this.credentials.filter((c) => !ended.includes(c));
+      const edits = credentials.flatMap<Renewal>((c) =>
+        c.account && !c.account.id && c.expiresAt < now + MAX_AGE - RENEW_AFTER_MS
+          ? [[c, { expiresAt: now + MAX_AGE }]]
+          : [],
+      );
+      if (ended.length || edits.length)
+        await this.changeAuthorization({
+          credentials,
+          edits,
+          devices: ended,
+          source: "pairing-ended",
+          persist: ended.length ? "revoke" : "after",
+        });
     });
   }
   /** Ends these pairings as if revoked here: streams close and the browsers must pair again. */
-  private async revokeCredentials(revoked: Credential[], source: ScheduleInvalidationSource) {
-    this.revocationPending ||= revoked.length > 0;
-    this.credentials = this.credentials.filter((c) => !revoked.includes(c));
-    const invalidations = revoked.map((c) => {
-      if (this.expiringDeviceIds.delete(c.device.id)) return;
-      this.endCredential(c);
-      return this.invalidateScheduledDevice(c.device.id, source);
+  private revokeCredentials(revoked: Credential[], source: ScheduleInvalidationSource) {
+    return this.changeAuthorization({
+      credentials: this.credentials.filter((c) => !revoked.includes(c)),
+      devices: revoked,
+      source,
+      persist: "revoke",
     });
-    await Promise.all([
-      this.save(
-        this.config,
-        this.remotePairingInitialized,
-        this.credentials,
-        this.revocationPending,
-      ),
-      ...invalidations,
-    ]);
-    this.revocationPending = false;
   }
-  private endCredential(credential: Credential) {
-    const { hash, device } = credential;
-    const browser = this.browsers.get(hash);
-    if (browser) browser.ended = true;
-    this.endStreams(hash);
+  private async changeAuthorization({
+    config = this.config,
+    credentials = this.credentials,
+    initialized = this.remotePairingInitialized,
+    devices = [],
+    source,
+    restart,
+    fenceExpiry = false,
+    persist,
+    retryDevices = [],
+    edits = [],
+    tierChange,
+    resetRelayOutputs = false,
+  }: {
+    config?: WebConfig;
+    credentials?: Credential[];
+    initialized?: boolean;
+    devices?: readonly Credential[];
+    source?: ScheduleInvalidationSource;
+    restart?: StreamTermination;
+    fenceExpiry?: boolean;
+    persist?: "before" | "after" | "revoke";
+    retryDevices?: readonly string[];
+    edits?: readonly (readonly [Credential, Partial<Pick<Credential, "account" | "expiresAt">>])[];
+    tierChange?: { credential: Credential; access: WebAccessLevel };
+    resetRelayOutputs?: boolean;
+  }) {
+    const advanceDevice = ({ hash }: Credential) =>
+      this.deviceGrantEpochs.set(hash, (this.deviceGrantEpochs.get(hash) ?? 0) + 1);
+    if (tierChange) {
+      const { credential, access } = tierChange;
+      const previous = credential.device;
+      credential.device = { ...previous, ...CODE_ACCESS_PERMISSIONS[access] };
+      advanceDevice(credential);
+      if (source) await this.invalidateScheduledDevice(previous.id, source);
+      try {
+        await this.save();
+      } catch (error) {
+        credential.device = previous;
+        advanceDevice(credential);
+        throw error;
+      }
+      // Keep the old stream and ticket behavior until the tier is saved. Only live
+      // previews require control, while artifact tickets recheck file access.
+      this.endStreams(credential.hash, null);
+      this.livePreview?.revokeDevice(previous.id);
+      if (accessLevelOf(previous) !== access) this.scheduler?.authorizationChanged(previous.id);
+      return;
+    }
+    if (persist === "before") await this.save(config, initialized, credentials);
+    if (config !== this.config && JSON.stringify(config) !== JSON.stringify(this.config))
+      this.serviceGrantEpoch += 1;
+    this.config = config;
+    this.credentials = credentials;
+    this.remotePairingInitialized = initialized;
+    for (const [credential, values] of edits) Object.assign(credential, values);
+    if (resetRelayOutputs) {
+      this.browsers.clear();
+      this.code = undefined;
+      this.endStreams();
+      this.artifacts?.clear();
+      this.livePreview?.clear();
+    }
+    if (restart) {
+      this.bootId = token();
+      this.contextArtifactRefs.clear();
+      this.endStreams(undefined, restart);
+    }
+    if (persist === "revoke") this.revocationPending ||= devices.length > 0;
+    const invalidations: Promise<void>[] = [];
+    for (const credential of devices) {
+      const { hash, device } = credential;
+      const fenced = this.expiringDeviceIds.has(device.id);
+      if (fenceExpiry) this.expiringDeviceIds.add(device.id);
+      if (
+        persist === "revoke" ||
+        source === "lan-pairing-reset" ||
+        source === "relay-provider-changed"
+      )
+        this.expiringDeviceIds.delete(device.id);
+      if (fenced) continue;
+      advanceDevice(credential);
+      if (source === "device-revoked" || source === "pairing-ended") {
+        const browser = this.browsers.get(hash);
+        if (browser) browser.ended = true;
+        this.endStreams(hash);
+        this.revokeCredentialOutputs(credential);
+      }
+      if (source) invalidations.push(this.invalidateScheduledDevice(device.id, source));
+    }
+    if (persist === "after" || persist === "revoke")
+      invalidations.push(
+        this.save(config, initialized, credentials, persist === "revoke" && this.revocationPending),
+      );
+    await Promise.all(invalidations);
+    if (persist === "revoke") this.revocationPending = false;
+    for (const deviceId of retryDevices) this.scheduler?.authorizationChanged(deviceId);
+  }
+  private revokeCredentialOutputs(credential: Credential) {
+    const { device } = credential;
     this.artifacts?.revokeDevice(device.id);
     this.livePreview?.revokeDevice(device.id);
     for (const [id, reference] of this.contextArtifactRefs)
@@ -2782,18 +2787,12 @@ export class WebAccessService {
     this.relayEpoch += 1;
     clearInterval(this.addressTimer);
     this.addressTimer = undefined;
-    this.bootId = token();
-    this.contextArtifactRefs.clear();
-    this.endStreams(
-      undefined,
-      invalidation === "lan-pairing-reset" ? "access-ended" : "unavailable",
-    );
-    if (invalidation)
-      await Promise.all(
-        this.credentials
-          .filter(({ device }) => !this.expiringDeviceIds.has(device.id))
-          .map(({ device }) => this.invalidateScheduledDevice(device.id, invalidation)),
-      );
+    const reset = invalidation === "lan-pairing-reset";
+    await this.changeAuthorization({
+      restart: reset ? "access-ended" : "unavailable",
+      source: invalidation,
+      devices: invalidation ? this.credentials : [],
+    });
     await this.relay?.stop();
     await Promise.all([this.previewStarting, this.desktopPreviewStarting]).catch(() => undefined);
     this.artifacts?.clear();
@@ -2817,9 +2816,7 @@ export class WebAccessService {
       });
   }
   runtimeUnavailable() {
-    this.bootId = token();
-    this.contextArtifactRefs.clear();
-    this.endStreams(undefined, REMOTE_ERROR_CODES.runtimeUnavailable);
+    void this.changeAuthorization({ restart: REMOTE_ERROR_CODES.runtimeUnavailable });
   }
   async suspendRelay() {
     await this.relay?.suspend();
@@ -2958,7 +2955,7 @@ export class WebAccessService {
             await this.save(this.config, false);
             return;
           }
-          this.remotePairingInitialized = true;
+          await this.changeAuthorization({ initialized: true });
           if (this.error === REMOTE_ERROR_CODES.webStateSaveFailed) this.error = undefined;
           if (!this.code || this.code.expiresAt <= Date.now()) this.code = newPairingCode();
         });
@@ -2974,7 +2971,11 @@ export class WebAccessService {
   }
   async setRelayOrigins(appOrigin: string, previewOrigin: string) {
     if (this.options.mode === "lan") throw new Error("relay_requires_local_service");
-    const normalized = this.validateConfig({ ...this.config, externalOrigin: appOrigin });
+    const normalized = validateWebConfig(
+      { ...this.config, externalOrigin: appOrigin },
+      this.options.mode,
+      this.options.acceptanceSessionId,
+    );
     const preview = new URL(previewOrigin);
     if (
       preview.protocol !== "https:" ||
@@ -2982,10 +2983,10 @@ export class WebAccessService {
       previewOrigin === appOrigin
     )
       throw new Error("invalid_preview_origin");
-    this.config = normalized;
+    const saved = this.changeAuthorization({ config: normalized, persist: "after" });
     this.previewOrigin = previewOrigin;
     this.artifacts?.setOrigins(appOrigin, previewOrigin, [`http://127.0.0.1:${this.config.port}`]);
-    await this.save();
+    await saved;
   }
   private async startPreview() {
     if (this.previewServer) return;
@@ -4307,6 +4308,8 @@ export class WebAccessService {
       "queue-resume": "advancedControl",
       steer: "advancedControl",
       fork: "manage",
+      "recovery-fork": "manage",
+      "end-process": "manage",
       rename: "organize",
       archive: "organize",
       unarchive: "organize",
@@ -4329,6 +4332,7 @@ export class WebAccessService {
             "approve",
             "release",
             "reconcile",
+            "end-process",
             "inspect",
           ].includes(operation);
           const transport = this.options.mode !== "lan" || !advanced;
@@ -4354,7 +4358,7 @@ export class WebAccessService {
             ((!["usage", "settings-state", "goal", "context", "resources"].includes(operation) &&
               !operation.startsWith("goal-")) ||
               this.isFullAccess(device)) &&
-            (operation !== "fork" || device.organize === true) &&
+            (!["fork", "recovery-fork"].includes(operation) || device.organize === true) &&
             transport &&
             execution &&
             (operation !== "open-model-picker" || data.executionMode === "claude-follower") &&
@@ -5958,6 +5962,9 @@ export class WebAccessService {
     this.grant(hash, REMOTE_CAPABILITIES.device.manage);
     const agent = managedAgentOf(body.agent ?? "codex");
     if (!agent) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAgent);
+    const claude = agent === "claude-code";
+    const releasing = claude && operation === "release";
+    const ending = claude && operation === "reconcile" && body.endOwnedProcess === true;
     const provider = sessionProviderCapabilities(agent);
     const permissionField = sessionProviderDeclaration(agent)?.permissionField;
     // DeepSeek Harness only starts sessions here; its sessions are controlled through actions.
@@ -5999,7 +6006,7 @@ export class WebAccessService {
             return undefined;
         }
       })();
-    if (agent === "claude-code" && !this.options.verifiedClaudeManaged && operation !== "reconcile")
+    if (claude && !this.options.verifiedClaudeManaged && (operation !== "reconcile" || ending))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
     if (agent === "deepseek-harness" && this.options.verifiedDshFollower !== true)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
@@ -6100,42 +6107,42 @@ export class WebAccessService {
       params.sessionId = this.field(body.sessionId);
     }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const releasing = agent === "claude-code" && operation === "release";
-    if (releasing) {
-      if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
-      const live = (await this.runtime({
-        operation: "live",
-        sessionId: params.sessionId,
-        experimentalEnabled: true,
-      })) as { runtimeBootId?: string };
-      params.expectedRevision = body.expectedRevision;
-      params.runtimeBootId = this.field(live.runtimeBootId);
-    }
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     if (agent !== "claude-code" && this.requests.has(requestId)) {
       control.priorUncertain = true;
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
     }
-    const catalog = (await this.scopeCatalog()) as {
-      sessions: { id: string; workspace_id: string; agent: string }[];
-    };
+    const stamp = this.grantStamp(hash);
+    const session = sessionId ? await this.catalogSession(sessionId) : undefined;
     const workspaceId =
       operation === "create"
         ? params.workspaceId
-        : catalog.sessions.find(
-            (s) => s.id === params.sessionId && (agent !== "claude-code" || s.agent === agent),
-          )?.workspace_id;
+        : session && (!claude || session.agent === agent)
+          ? session.workspace_id
+          : undefined;
     if (
       typeof workspaceId !== "string" ||
       !(await this.workspaceAllowed(workspaceId, this.grant(hash)))
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== this.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (releasing || ending) {
+      if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
+      const live = await this.runtime({ operation: "live", sessionId, experimentalEnabled: true });
+      params.expectedRevision = body.expectedRevision;
+      params.runtimeBootId = this.field(snapshotField(live, "runtimeBootId"));
+      if (ending) params.endOwnedProcess = true;
+    }
     this.grant(hash, REMOTE_CAPABILITIES.device.manage);
     if (creationNeedsFullAccess) this.fullAccess(hash);
     if (params.mode === "plan") this.grant(hash, REMOTE_CAPABILITIES.device.settings);
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== this.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     if (agent !== "claude-code" && this.requests.has(requestId)) {
@@ -6147,7 +6154,6 @@ export class WebAccessService {
     rememberRequest(this.requests, requestId);
     control.dispatched = true;
     this.requestTraces.get(res)?.markDispatched();
-    const claude = agent === "claude-code";
     const receipt = claude ? this.options.receiptRequest : undefined;
     const canSettleAllOutcomes = !claude || process.platform !== "win32";
     const pending = Promise.resolve()
@@ -6408,10 +6414,12 @@ export class WebAccessService {
     for (const credential of this.credentials) {
       const { id } = credential.device;
       if (credential.expiresAt > now || this.expiringDeviceIds.has(id)) continue;
-      this.expiringDeviceIds.add(id);
       discovered = true;
-      this.endCredential(credential);
-      void this.invalidateScheduledDevice(id, "pairing-ended").catch(() => undefined);
+      void this.changeAuthorization({
+        devices: [credential],
+        source: "pairing-ended",
+        fenceExpiry: true,
+      }).catch(() => undefined);
     }
     return discovered;
   }
@@ -6421,7 +6429,6 @@ export class WebAccessService {
     if (!this.expiringDeviceIds.size) return;
     // Only the serialized writer removes records, since a pairing update can have a save in flight.
     const expired = this.credentials.filter(({ device }) => this.expiringDeviceIds.has(device.id));
-    this.expiringDeviceIds = new Set(expired.map(({ device }) => device.id));
     if (expired.length)
       await this.revokeCredentials(expired, "pairing-ended").catch(() => {
         // The in-memory fence and original expiry still apply if the snapshot cannot be replaced.
@@ -7422,11 +7429,13 @@ export class WebAccessService {
                 ...CODE_ACCESS_PERMISSIONS[code.access],
               },
             };
-            const next = [...this.credentials, credential];
             // Publish neither the grant nor consumption until the atomic file replacement succeeds.
             // A failed save leaves the one-time code available for an explicit retry.
-            await this.save(this.config, this.remotePairingInitialized, next);
-            this.credentials = next;
+            await this.changeAuthorization({
+              credentials: [...this.credentials, credential],
+              devices: [credential],
+              persist: "before",
+            });
             pairingBrowser.pending = undefined;
             pairingBrowser.expiresAt = credential.expiresAt;
             this.code = undefined;

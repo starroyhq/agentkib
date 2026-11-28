@@ -477,20 +477,32 @@ describe("Claude host control boundary", () => {
     expect(managed).not.toHaveBeenCalled();
     expect(codexManaged).not.toHaveBeenCalled();
   });
-  it("keeps Claude release inside workspace authorization", async () => {
-    await configure([]);
-    bootId = String((await http("/access")).body.bootId);
-    expect(
-      await http("/managed/release", {
-        agent: "claude-code",
-        bootId,
-        sessionId: "claude-session",
-        requestId: randomUUID(),
-        expectedRevision: 4,
-      }),
-    ).toMatchObject({ status: 403 });
-    expect(managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "release" }));
-  });
+  it.each(["release", "reconcile"])(
+    "checks workspace authorization before Claude %s preflight reads live state",
+    async (operation) => {
+      await configure([]);
+      bootId = String((await http("/access")).body.bootId);
+      runtime.mockClear();
+      expect(
+        await http(`/managed/${operation}`, {
+          agent: "claude-code",
+          bootId,
+          sessionId: "claude-session",
+          requestId: randomUUID(),
+          expectedRevision: 4,
+          ...(operation === "reconcile" ? { endOwnedProcess: true } : {}),
+        }),
+      ).toMatchObject({
+        status: 403,
+        body: {
+          error: REMOTE_ERROR_CODES.workspaceNotAuthorized,
+          controlOutcome: "not-dispatched",
+        },
+      });
+      expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "live" }));
+      expect(managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+    },
+  );
   it("keeps Claude release behind manage permission", async () => {
     cookie = "";
     const access = await http("/access");
@@ -1376,6 +1388,36 @@ describe("Claude host control boundary", () => {
       ).toMatchObject({ body: { controlOutcome: "unknown" } });
       expect(receipt).toHaveBeenCalledWith({ requestId, deviceId });
       expect(managed).not.toHaveBeenCalled();
+    },
+  );
+  it.each([false, true])(
+    "reports a release refused before dispatch only if the scoped receipt is absent (claimed=%s)",
+    async (claimed) => {
+      const requestId = randomUUID();
+      managed.mockImplementationOnce(async () => {
+        if (claimed) receipts.set(requestId, { found: true, requestId, status: "unknown" });
+        throw new RuntimeRequestError({
+          code: -32000,
+          message: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        });
+      });
+      const result = await http("/managed/release", {
+        agent: "claude-code",
+        bootId,
+        sessionId: "claude-session",
+        requestId,
+        expectedRevision: 4,
+      });
+      if (claimed) expect(result.body).toMatchObject({ controlOutcome: "unknown" });
+      else
+        expect(result).toMatchObject({
+          status: 409,
+          body: {
+            error: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+            controlOutcome: "not-dispatched",
+          },
+        });
+      expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId });
     },
   );
   it.each([

@@ -1,0 +1,54 @@
+import type {
+  ClaudeCommandEntry,
+  SessionCommandMenu,
+  SessionExecution,
+  SessionFeedback,
+  SessionProviderDeclaration,
+  SessionSchedule,
+} from "@agentkib/runtime-protocol";
+import type { SessionAction } from "./index";
+
+export interface SessionCapabilities {
+  sessionId: string;
+  /** The current provider mode can report a native turn plan. */
+  planProgress?: { live: true };
+  /** This managed session was explicitly adopted from the original Claude terminal. */
+  returnToTerminal?: true;
+  provider?: SessionProviderDeclaration;
+  execution?: SessionExecution;
+  commandMenu?: SessionCommandMenu;
+  feedback?: readonly SessionFeedback[];
+  executionMode: string;
+  codexDesktopVersion?: string;
+  status: string;
+  reason?: string;
+  /** Use with the projected reconcile and queue-resume capabilities. */
+  schedule?: SessionSchedule;
+  features: Partial<
+    Record<
+      | SessionAction
+      | "reconcile"
+      | "end-process"
+      | "recovery-fork"
+      | "release"
+      | "settings-state"
+      | "goal"
+      | "goal-draft"
+      | "queue-list"
+      | "attachments"
+      | "context"
+      | "resources"
+      | "send"
+      | "stop"
+      | "files"
+      | "usage",
+      { available: boolean; reason?: string; attachmentKinds?: { image: boolean; files: boolean } }
+    >
+  >;
+  /**
+   * The agent's slash-command catalog: Claude Code's as its last worker reported it (empty before
+   * any worker has run in the session), or the one a running DeepSeek Harness reports. Absent
+   * for devices that cannot send.
+   */
+  commands?: ClaudeCommandEntry[];
+}

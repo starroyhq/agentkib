@@ -11,7 +11,12 @@ import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { Credential } from "./access-state";
 import type { ClaudeScheduledSession } from "./claude-scheduler";
 
-const storageFailure = vi.hoisted(() => ({ renameTarget: "", openTarget: "", writeTarget: "" }));
+const storageFailure = vi.hoisted(() => ({
+  renameTarget: "",
+  openTarget: "",
+  writeTarget: "",
+  beforeRename: undefined as ((path: string) => Promise<void>) | undefined,
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -20,6 +25,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       source: Parameters<typeof actual.rename>[0],
       target: Parameters<typeof actual.rename>[1],
     ) => {
+      await storageFailure.beforeRename?.(String(target));
       if (String(target) === storageFailure.renameTarget) throw new Error("Fixture rename failed");
       return actual.rename(source, target);
     },
@@ -157,6 +163,7 @@ describe("same-origin one-time code full authorization", () => {
     await service.shutdown();
     await rm(dir, { recursive: true, force: true });
     storageFailure.renameTarget = storageFailure.openTarget = storageFailure.writeTarget = "";
+    storageFailure.beforeRename = undefined;
     vi.restoreAllMocks();
   });
 
@@ -352,6 +359,72 @@ describe("same-origin one-time code full authorization", () => {
       device: { send: true },
     });
   });
+
+  it.each([true, false])(
+    "keeps artifact tickets and closes the old stream only after a successful save (%s)",
+    async (saved) => {
+      const b = await browser();
+      const paired = await b.api("pair", { code: await code(), name: "Phone" });
+      const id = paired.data.device.id;
+      const files = await b.api("files/list?workspaceId=first");
+      const entry = files.data.entries.find((item: { name: string }) => item.name === "result.txt");
+      const ticket = await b.api("artifact-tickets", {
+        workspaceId: "first",
+        artifactId: entry.id,
+      });
+      expect(ticket.status).toBe(200);
+      const download = async () => {
+        const response = await fetch(ticket.data.url);
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe("authorized result");
+      };
+      await download();
+
+      const controller = new AbortController();
+      const stream = await fetch(
+        `${origin}/api/web/v1/stream?sessionId=session-first&protocolVersion=2`,
+        { headers: { Cookie: b.cookie }, signal: controller.signal },
+      );
+      expect(stream.status).toBe(200);
+      const streams = (service as unknown as { streams: Map<unknown, unknown> }).streams;
+      expect(streams.size).toBe(1);
+      let startSave!: () => void;
+      let finishSave!: () => void;
+      const writing = new Promise<void>((resolve) => (startSave = resolve));
+      const resume = new Promise<void>((resolve) => (finishSave = resolve));
+      const target = join(dir, "web-access.json");
+      storageFailure.beforeRename = async (path) => {
+        if (path !== target) return;
+        startSave();
+        await resume;
+      };
+      storageFailure.renameTarget = saved ? "" : target;
+      const change = service.request({ operation: "set-access", id, access: "read" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      try {
+        await writing;
+        expect(streams.size).toBe(1);
+        await download();
+        finishSave();
+        if (saved) {
+          expect(await change).toBeUndefined();
+          expect(await stream.text()).not.toContain("access-ended");
+          expect(streams.size).toBe(0);
+        } else {
+          expect(await change).toMatchObject({ message: "web_state_save_failed" });
+          expect(streams.size).toBe(1);
+        }
+        expect((await b.api("access")).data.device).toMatchObject({ send: !saved, files: true });
+        await download();
+      } finally {
+        controller.abort();
+        finishSave();
+        await change;
+      }
+    },
+  );
 
   it("rejects unknown access levels and devices", async () => {
     await expect(

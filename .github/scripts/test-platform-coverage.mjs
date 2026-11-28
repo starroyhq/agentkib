@@ -20,6 +20,7 @@ const routes = {
   macos: "darwin",
   "claude-compatibility": "darwin",
   "windows-stability": "win32",
+  "windows-claude": "win32",
   "windows-helpers": "win32",
   "windows-installer": "win32",
 };
@@ -342,6 +343,13 @@ function validRoute(file, job) {
         JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
           .scripts["test:backend:stability"].split(/\s+/)
           .includes(file.replace(/^apps\/desktop\//, ""))
+      );
+    case "windows-claude":
+      return (
+        isDesktop &&
+        workflow("windows-x64.yml").includes(
+          "exec vitest run " + file.replace(/^apps\/desktop\//, "") + " ",
+        )
       );
     case "windows-helpers":
       return isHelper;

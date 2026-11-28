@@ -43,6 +43,7 @@
   "apps/desktop/test/claude-delete.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/claude-foreground-bash.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-frame-drift-process.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/claude-linux-supervisor.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-managed-catalog.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-managed-commands.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-managed-parity.test.ts": {"jobs": ["desktop", "macos"]},
@@ -55,7 +56,7 @@
   "apps/desktop/test/claude-read-performance.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-resume-command.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-retirement-usage.test.ts": {"jobs": ["desktop"]},
-  "apps/desktop/test/claude-runner-parity.test.ts": {"jobs": ["desktop", "macos"]},
+  "apps/desktop/test/claude-runner-parity.test.ts": {"jobs": ["desktop", "macos", "windows-claude"]},
   "apps/desktop/test/claude-runner-status.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-session-owner.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-session-probe.test.ts": {"jobs": ["desktop"]},
@@ -112,5 +113,6 @@
   "apps/desktop/test/skill-state.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/skill-sync-recovery-gate.test.ts": {"jobs": ["safety"]},
   "apps/desktop/test/web-diff-context.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/windows-owned-process-tree.test.ts": {"jobs": ["windows-claude"]},
   "qa/probes/test_claude_mcp_cleanup.py": {"jobs": ["macos"]}
 }

@@ -1,0 +1,303 @@
+import {
+  REMOTE_ERROR_CONTRACT,
+  type ScopeStamp,
+  type ScopedSessionReply,
+  type SessionScopeBinding,
+  type SessionScopeClaim,
+  type SessionScopeProof,
+  type SessionSubscription,
+} from "@agentkib/runtime-protocol";
+import { z } from "zod";
+import { parameters, RpcFault } from "../rpc";
+import type { HostSessionRequest } from "./routing";
+
+const identifier = z.string().min(1).max(256);
+export const sessionScopeClaimSchema = z.strictObject({
+  workspaces: z.union([z.literal("registered"), z.array(identifier).max(21_000)]),
+  agents: z.array(identifier).min(1).max(64).optional(),
+  expect: z.strictObject({ workspaceId: identifier }).optional(),
+});
+
+const subscriptionRequest = z.strictObject({
+  operation: z.literal("subscribe"),
+  sessionId: identifier,
+  afterCursor: z.string().max(1024).optional(),
+});
+
+// Treat operations with secondary or machine-wide targets as unsupported until
+// they can prove those targets as well. The legacy request path owns them in the meantime.
+const sessionReads = new Set([
+  "live",
+  "events",
+  "desktop-events",
+  "catalog-scope",
+  "capabilities",
+  "inspect",
+  "settings-state",
+  "queue-list",
+  "context",
+  "resume-command",
+  "usage",
+  "goal",
+  "resources",
+  "session-directory",
+  "session-image",
+  "read-state",
+  "subagents",
+  "subagent-events",
+  "provider-validate-control",
+]);
+
+const sessionWrites = new Set([
+  "send",
+  "steer",
+  "stop",
+  "approve",
+  "answer",
+  "queue-add",
+  "queue-update",
+  "queue-pause",
+  "queue-resume",
+  "queue-delete",
+  "queue-reorder",
+  "rename",
+  "settings",
+  "settings-prepare",
+  "goal-set",
+  "goal-pause",
+  "goal-resume",
+  "goal-clear",
+  "archive",
+  "unarchive",
+  "delete",
+  "fork",
+  "compact",
+  "terminals-clean",
+  "release",
+  "resume",
+  "reconcile",
+  "read-state-update",
+  "session-pin",
+  "adopt-terminal",
+  "handover-terminal",
+  "return-terminal",
+  "schedule-continue",
+  "schedule-dispatch",
+  "schedule-pause",
+  "schedule-prepare",
+  "schedule-recover",
+]);
+
+type Target = {
+  mode: "read" | "write" | "subscribe";
+  sessionId?: string;
+  workspaceId?: string;
+  agent?: string;
+};
+
+type ScopeRow = {
+  id: string;
+  workspace_id: string;
+  agent: string;
+  workspaceRegistered: boolean;
+};
+
+type Evidence = {
+  stamp: ScopeStamp;
+  workspaceId: string;
+  path: string;
+  session?: SessionScopeBinding;
+};
+
+interface ScopeRequestOwner {
+  stamp(): ScopeStamp;
+  registeredPath(id: string): string | undefined;
+  session(id: string): Promise<{ session: ScopeRow | null }>;
+  catalog(claim: SessionScopeClaim): Promise<ScopedSessionReply>;
+  subscribe(
+    id: string,
+    cursor: string | undefined,
+    check: () => Promise<boolean>,
+  ): Promise<SessionSubscription>;
+}
+
+function unauthorized() {
+  const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
+  return new RpcFault(denial.rpcCode, "AgentKib command failed", {
+    detail: denial.detail,
+    stage: "not-dispatched",
+  });
+}
+
+function accessChanged() {
+  const denial = REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc;
+  return new RpcFault(denial.rpcCode, "AgentKib command failed", { detail: denial.detail });
+}
+
+function targetFor({ target, request }: HostSessionRequest): Target {
+  const { operation } = request;
+  if (typeof operation !== "string") throw unauthorized();
+  const id = identifier.safeParse(request.workspaceId);
+  if (request.workspaceId !== undefined && !id.success) throw unauthorized();
+  const workspaceId = id.data;
+  const read = sessionReads.has(operation);
+  const write = sessionWrites.has(operation);
+  if (read || write || operation === "subscribe") {
+    const sub = operation === "subscribe";
+    const call = request.call;
+    const requested =
+      operation === "provider-validate-control" && call && typeof call === "object"
+        ? (call as Record<string, unknown>).sessionId
+        : request.sessionId;
+    const sessionId = identifier.safeParse(requested);
+    if (!sessionId.success || (sub && target)) throw unauthorized();
+    // The Claude compatibility channel also owns explicit Codex/serial scheduling.
+    const scheduledAgent = operation.startsWith("schedule-") ? request.agent : undefined;
+    if (scheduledAgent !== undefined && !identifier.safeParse(scheduledAgent).success)
+      throw unauthorized();
+    return {
+      mode: sub ? "subscribe" : read ? "read" : "write",
+      sessionId: sessionId.data,
+      workspaceId,
+      agent: typeof scheduledAgent === "string" ? scheduledAgent : target,
+    };
+  }
+  const workspaceRead =
+    operation === "diff" ||
+    operation === "provider-options" ||
+    operation === "provider-workspace-resources" ||
+    operation === "workspace-resources" ||
+    operation === "options" ||
+    operation === "dsh-options" ||
+    operation === "devin-options";
+  const workspaceWrite =
+    operation === "create" ||
+    operation === "provider-create" ||
+    operation === "dsh-create" ||
+    operation === "devin-create" ||
+    (operation === "devin-terminal" && request.action === "trust");
+  if (!workspaceId || (!workspaceRead && !workspaceWrite)) throw unauthorized();
+  const agent =
+    target ??
+    (operation.startsWith("dsh-")
+      ? "deepseek-harness"
+      : operation.startsWith("devin-")
+        ? "devin"
+        : typeof request.agent === "string"
+          ? request.agent
+          : undefined);
+  return { mode: workspaceRead ? "read" : "write", workspaceId, agent };
+}
+
+function sameStamp(left: ScopeStamp, right: ScopeStamp): boolean {
+  return (
+    left.boot === right.boot &&
+    left.registry === right.registry &&
+    left.attribution === right.attribution
+  );
+}
+
+function sameBinding(before: Evidence, after: Evidence): boolean {
+  return (
+    before.stamp.boot === after.stamp.boot &&
+    before.workspaceId === after.workspaceId &&
+    before.path === after.path &&
+    before.session?.canonical === after.session?.canonical &&
+    before.session?.agent === after.session?.agent
+  );
+}
+
+async function prove(
+  owner: ScopeRequestOwner,
+  claim: SessionScopeClaim,
+  target: Target,
+): Promise<Evidence | undefined> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stamp = owner.stamp();
+    const requested = target.sessionId;
+    const row = requested ? (await owner.session(requested)).session : undefined;
+    if (!sameStamp(stamp, owner.stamp())) continue;
+    // The existing scope resolver may suppress a native alias. Never dispatch
+    // against one ID with a proof for a differently routed ID.
+    if (requested && (!row || row.id !== requested || row.workspaceRegistered !== true)) return;
+    const workspaceId = row?.workspace_id ?? target.workspaceId;
+    const agent = row?.agent ?? target.agent;
+    if (
+      !workspaceId ||
+      (target.workspaceId !== undefined && workspaceId !== target.workspaceId) ||
+      (claim.expect && workspaceId !== claim.expect.workspaceId) ||
+      (claim.workspaces !== "registered" && !claim.workspaces.includes(workspaceId)) ||
+      (target.agent !== undefined && agent !== target.agent) ||
+      (claim.agents && (!agent || !claim.agents.includes(agent)))
+    )
+      return;
+    const path = owner.registeredPath(workspaceId);
+    if (path === undefined) return;
+    const session: SessionScopeBinding | undefined =
+      requested && row
+        ? { requested, canonical: row.id, agent: row.agent, workspaceId, registered: true }
+        : undefined;
+    return { stamp, workspaceId, path, session };
+  }
+}
+
+function evidenceCurrent(owner: ScopeRequestOwner, evidence: Evidence): boolean {
+  return (
+    sameStamp(evidence.stamp, owner.stamp()) &&
+    owner.registeredPath(evidence.workspaceId) === evidence.path
+  );
+}
+
+function proof(owner: ScopeRequestOwner, evidence: Evidence, changed = false): SessionScopeProof {
+  const stamp = owner.stamp();
+  if (evidence.session)
+    return { ...stamp, session: { ...evidence.session, ...(changed && { changed: true }) } };
+  // A failed recheck doesn't certify that the former workspace is still registered.
+  return changed ? { ...stamp, changed: true } : { ...stamp, workspaces: [evidence.workspaceId] };
+}
+
+/** Claims gate dispatch and its entire reply, including projected errors and receipts. */
+export async function runScopedSession(
+  owner: ScopeRequestOwner,
+  host: HostSessionRequest & { scope: SessionScopeClaim },
+  run: () => unknown,
+): Promise<ScopedSessionReply> {
+  const { scope: claim, request } = host;
+  if (request.operation === "catalog") {
+    if (claim.expect || host.target) throw unauthorized();
+    return owner.catalog(claim);
+  }
+  const target = targetFor(host);
+  const check = () => prove(owner, claim, target).catch(() => undefined);
+  const before = await check();
+  if (!before || !evidenceCurrent(owner, before)) throw unauthorized();
+
+  if (target.mode === "subscribe") {
+    const { sessionId, afterCursor } = parameters(subscriptionRequest, request);
+    const result = await owner.subscribe(sessionId, afterCursor, async () => {
+      const after = await check();
+      return !!after && sameBinding(before, after) && evidenceCurrent(owner, after);
+    });
+    const changed = result.events[0]?.payload.terminal === true;
+    return { scope: proof(owner, before, changed), result };
+  }
+
+  let outcome: { ok: true; result: unknown } | { ok: false; error: unknown };
+  try {
+    outcome = { ok: true, result: await run() };
+  } catch (error) {
+    outcome = { ok: false, error };
+  }
+  const after = await check();
+  if (
+    !after ||
+    !sameBinding(before, after) ||
+    !evidenceCurrent(owner, after) ||
+    (target.mode === "read" && !sameStamp(before.stamp, after.stamp))
+  ) {
+    if (target.mode === "read" || !outcome.ok) throw accessChanged();
+    return { scope: proof(owner, before, true), result: outcome.result };
+  }
+  if (!outcome.ok) throw outcome.error;
+  return { scope: proof(owner, after), result: outcome.result };
+}

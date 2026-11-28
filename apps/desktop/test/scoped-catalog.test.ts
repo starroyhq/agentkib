@@ -1,0 +1,159 @@
+// @vitest-environment node
+import type { ScopeRegistry, ScopeWorkspace } from "@agentkib/runtime-protocol";
+import { describe, expect, it, vi } from "vitest";
+import { readScopedCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
+
+const workspace = (id: string): ScopeWorkspace => ({ id, name: id, path: `/${id}` });
+const session = (id: string, workspace_id: string, agent = "codex") => ({
+  id,
+  workspace_id,
+  agent,
+});
+
+function registry(workspaces = [workspace("one"), workspace("two")]): ScopeRegistry {
+  return {
+    boot: "boot",
+    registry: 1,
+    attribution: 1,
+    digest: "stamp",
+    indexEnabled: true,
+    workspaces,
+  };
+}
+
+describe("catalog scope proofs", () => {
+  it("retries with the current registration and filters a session that moved to a forbidden workspace", async () => {
+    let snapshot = registry();
+    const started = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<unknown>();
+    const read = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return first.promise;
+      })
+      .mockResolvedValueOnce({
+        workspaces: snapshot.workspaces,
+        sessions: [session("moving", "two")],
+      });
+    const pending = readScopedCatalog({ workspaces: ["one"] }, () => snapshot, read);
+    await started.promise;
+    snapshot = { ...snapshot, attribution: 2, registry: 2, digest: "new" };
+    first.resolve({ workspaces: [workspace("one")], sessions: [session("moving", "one")] });
+
+    await expect(pending).resolves.toEqual({
+      scope: { boot: "boot", attribution: 2, registry: 2, workspaces: ["one"] },
+      result: { workspaces: [workspace("one")], sessions: [] },
+    });
+    expect(read.mock.calls).toEqual([
+      [new Set(["one"]), undefined],
+      [new Set(["one"]), undefined],
+    ]);
+  });
+
+  it("discards a failed stale read and reports a retryable stale catalog after a second move", async () => {
+    let snapshot = registry();
+    const firstStart = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<unknown>();
+    const secondStart = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<unknown>();
+    const read = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        firstStart.resolve();
+        return first.promise;
+      })
+      .mockImplementationOnce(() => {
+        secondStart.resolve();
+        return second.promise;
+      });
+    const pending = readScopedCatalog({ workspaces: "registered" }, () => snapshot, read);
+    const failure = expect(pending).rejects.toThrow("catalog-stale");
+    await firstStart.promise;
+    snapshot = { ...snapshot, attribution: 2, workspaces: [workspace("two")], digest: "new" };
+    first.reject(new Error("private-read-failure"));
+    await secondStart.promise;
+    snapshot = { ...snapshot, attribution: 3 };
+    second.resolve({ workspaces: [workspace("two")], sessions: [session("moving", "two")] });
+    await failure;
+    expect(read.mock.calls).toEqual([
+      [new Set(["one", "two"]), undefined],
+      [new Set(["two"]), undefined],
+    ]);
+  });
+
+  it("uses the registration digest as a backstop when the paths change without a version event", async () => {
+    let snapshot = registry();
+    const relocated = { ...workspace("one"), path: "/relocated" };
+    const read = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        snapshot = { ...snapshot, digest: "new-path", workspaces: [relocated, workspace("two")] };
+        return { workspaces: [workspace("one")], sessions: [] };
+      })
+      .mockResolvedValueOnce({ workspaces: [relocated, workspace("two")], sessions: [] });
+
+    await expect(readScopedCatalog({ workspaces: ["one"] }, () => snapshot, read)).resolves.toEqual(
+      {
+        scope: { boot: "boot", attribution: 1, registry: 1, workspaces: ["one"] },
+        result: { workspaces: [relocated], sessions: [] },
+      },
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("filters related sessions, alias identifiers and source issues within the same workspaces and agents", async () => {
+    const snapshot = registry();
+    const sources = [
+      { workspaceId: "one", agent: "codex", reasons: ["source-partial"] },
+      { workspaceId: "one", agent: "claude-code", reasons: ["source-partial"] },
+      { workspaceId: "two", agent: "codex", reasons: ["source-partial"] },
+    ];
+    const read = vi.fn(async () => ({
+      workspaces: snapshot.workspaces,
+      sessions: [
+        {
+          ...session("visible", "one"),
+          forked_from_session_id: "hidden",
+          spawned_by_session_id: "parent",
+          sourceSessionId: "hidden",
+          indexedSessionId: "ambiguous",
+          indexedSessionIds: ["unverified", "ambiguous"],
+          orchestration: { role: "worker", leadId: "hidden", name: "private-name" },
+        },
+        session("hidden", "two"),
+        session("other-agent", "one", "claude-code"),
+        session("parent", "one"),
+      ],
+      incompleteSources: sources,
+      sourceIssues: sources,
+      taskSummarySourceCoverage: { indexEnabled: true, sources },
+    }));
+
+    await expect(
+      readScopedCatalog(
+        { workspaces: ["one", "not-registered"], agents: ["codex"] },
+        () => snapshot,
+        read,
+      ),
+    ).resolves.toEqual({
+      scope: { boot: "boot", registry: 1, attribution: 1, workspaces: ["one"] },
+      result: {
+        workspaces: [workspace("one")],
+        sessions: [
+          {
+            ...session("visible", "one"),
+            forked_from_session_id: null,
+            spawned_by_session_id: "parent",
+            sourceSessionId: null,
+          },
+          session("parent", "one"),
+        ],
+        incompleteSources: sources.slice(0, 1),
+        sourceIssues: sources.slice(0, 1),
+        taskSummarySourceCoverage: { indexEnabled: true, sources: sources.slice(0, 1) },
+      },
+    });
+    expect(read).toHaveBeenCalledExactlyOnceWith(new Set(["one"]), new Set(["codex"]));
+  });
+});

@@ -301,6 +301,40 @@ function fixture(symlinkedHome = false, readCheckouts?: CatalogCheckoutRead) {
 }
 
 describe("managed directory ownership", () => {
+  it("limits scoped index and checkout reads to the selected registered workspace", async () => {
+    const checkout = vi.fn(readCatalogCheckoutFacts);
+    const f = fixture(false, checkout);
+    const other = path.join(f.root, "other-project");
+    mkdirSync(other);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "other",
+      other,
+      "Other",
+      "healthy",
+      "2026-10-06T00:00:00Z",
+    );
+    const read = vi.spyOn(f.index, "read");
+    await expect(
+      f.web.request({ operation: "catalog" }, undefined, {
+        workspaces: new Set(["workspace"]),
+        agents: new Set(["codex"]),
+      }),
+    ).resolves.toMatchObject({
+      workspaces: [{ id: "workspace" }],
+      sessions: [],
+      taskSummarySourceCoverage: {
+        sources: [{ workspaceId: "workspace", agent: "codex" }],
+      },
+    });
+    expect(read).toHaveBeenCalledExactlyOnceWith("workspace");
+    expect(checkout.mock.calls[0]?.[0].workspaces.map(({ id }) => id)).toEqual(["workspace"]);
+    expect((await f.localCatalog()).workspaces.map(({ id }) => id).sort()).toEqual([
+      "other",
+      "workspace",
+    ]);
+  });
+
   it.each(["unchanged", "index", "registration"] as const)(
     "lets targeted reads finish during Git checkout projection and verifies %s before publishing",
     async (change) => {

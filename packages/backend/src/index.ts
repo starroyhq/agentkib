@@ -150,6 +150,8 @@ import {
   parameters,
   RpcFault,
   rpcFailure,
+  stringField as string,
+  unsignedField as unsigned,
   type RpcResponse,
 } from "./rpc";
 import { mcpReadMethods } from "./runtime-mcp-methods";
@@ -161,6 +163,7 @@ import {
   runtimeHandshake,
   runtimeInfo,
   runtimePreferences,
+  updateRuntimeOnboarding,
   workspaceSessionsReadKey,
   workspaceSessionsRequest,
   type RuntimeMethodTracePolicy,
@@ -184,6 +187,7 @@ import {
   sessionProviderDeclaration,
   type QuitWorkDecision,
   type SessionStreamEvent,
+  type SessionSubscription,
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
@@ -206,12 +210,13 @@ import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
+import { runScopedSession } from "./sessions/session-scope";
+import { readScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
 import { canonicalize } from "./paths";
 import {
   writePreference,
   writePreferences,
   readPreferences,
-  readOnboarding,
   parseQuotaPreferences,
   normalizeQuotaPreferences,
 } from "./preferences";
@@ -264,7 +269,10 @@ export { quitWorkDecisionSchema };
 export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
-  #scope = new ScopeVersions((method, params) => this.notify(method, params));
+  #scope = new ScopeVersions((method, params) => {
+    this.notify(method, params);
+    this.#sessionStream?.scopeChanged();
+  });
   #stopObservingCodexAttribution?: () => void;
   #nativeMemory?: NativeMemoryOwner;
   #quitWork?: QuitWork;
@@ -621,6 +629,10 @@ export class TypeScriptBackend {
 
   runtimeMethodPolicy(method: string): RuntimeMethodTracePolicy | undefined {
     return this.#registeredMethods.get(method);
+  }
+
+  finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
+    return this.#sessionStream!.finalizeScopedSubscription(result);
   }
 
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
@@ -1824,40 +1836,9 @@ export class TypeScriptBackend {
         if (method === RUNTIME_METHODS.setSessionIndexEnabled) this.#historySearch?.refresh();
         return this.#preferences();
       }
-      case RUNTIME_METHODS.updateOnboarding: {
-        const event = object(params.event);
-        const preferences = readOnboarding(readPreferences(this.#dataDir).onboarding);
-        switch (event.event) {
-          case "doctor-completed": {
-            const id = string(event, "workspace_id");
-            const count = unsigned(event.repairable_count, "repairable_count");
-            if (preferences.workspace_id !== id) preferences.repair_applied = false;
-            preferences.workspace_id = id;
-            preferences.doctor_completed = true;
-            preferences.repairable_count = count;
-            if (count === 0) preferences.acknowledged_version = 1;
-            break;
-          }
-          case "repair-applied":
-            preferences.workspace_id = string(event, "workspace_id");
-            preferences.repair_applied = true;
-            break;
-          case "dismissed":
-            preferences.acknowledged_version = 1;
-            break;
-          case "restarted":
-            Object.assign(preferences, readOnboarding(null));
-            break;
-          default:
-            invalid("Invalid onboarding event");
-        }
-        const { workspace_id, ...rest } = preferences;
-        writePreference(this.#dataDir, "onboarding", {
-          ...rest,
-          ...(workspace_id === null ? {} : { workspace_id }),
-        });
+      case RUNTIME_METHODS.updateOnboarding:
+        updateRuntimeOnboarding(this.#dataDir, params.event);
         return this.#preferences();
-      }
       case RUNTIME_METHODS.listWorkspaces:
         return catalogCheckouts(this.#store, { ...process.env, ...this.environment }).workspaces(
           this.#store.listWorkspaces() as Array<{ id: unknown }>,
@@ -2922,16 +2903,49 @@ export class TypeScriptBackend {
         hostOperation === "notification-worker-status")
     )
       throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
-    const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, () => {
-      if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
-        return readSessionHistory(() => this.#requestHostSession(host));
-      return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
-    });
-    return (
-      this.#sentAttachments?.response(host?.request, result) ??
-      afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
-        this.#catalogChanged(false),
-      )
+    const dispatch = () => {
+      const result = this.#auditApprovalDecision(
+        host?.request ?? params,
+        host?.approvalAudit,
+        () => {
+          if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
+            return readSessionHistory(() => this.#requestHostSession(host));
+          return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+        },
+      );
+      return (
+        this.#sentAttachments?.response(host?.request, result) ??
+        afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
+          this.#catalogChanged(false),
+        )
+      );
+    };
+    if (!host?.scope) return dispatch();
+    const store = this.#store!;
+    return runScopedSession(
+      {
+        stamp: () => this.#scope.stamp(),
+        registeredPath: (id) =>
+          this.#store === store ? store.workspaces.registrationPath(id) : undefined,
+        session: (id) => this.#withWebRead((owner) => owner.catalogScope(id, this.#claudeManaged!)),
+        subscribe: (id, cursor, check) => this.#sessionStream!.subscribe(id, cursor, { check }),
+        catalog: (claim) => {
+          const { params, readerScope } = catalogRequestParams(host.request);
+          if (Object.keys(params).length !== 1) invalid("Invalid catalog parameters");
+          return readScopedCatalog(
+            claim,
+            () => this.#scope.registry(store.workspaces, this.#dataDir!),
+            async (workspaces, agents) => {
+              const result = await this.#readCatalog(params, { workspaces, agents });
+              return readerScope && isCatalogRecord(result) && Array.isArray(result.sessions)
+                ? { ...result, sessions: this.#readStates!.project(result.sessions, readerScope) }
+                : result;
+            },
+          );
+        },
+      },
+      { ...host, scope: host.scope },
+      dispatch,
     );
   }
 
@@ -3337,10 +3351,10 @@ export class TypeScriptBackend {
       });
   }
 
-  #readCatalog(params: Record<string, unknown>) {
+  #readCatalog(params: Record<string, unknown>, selection?: CatalogSelection) {
     return this.#withWebRead(async (owner) => {
       const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
-      const catalog = await owner.request(params, checkoutDeadline);
+      const catalog = await owner.request(params, checkoutDeadline, selection);
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
@@ -3351,11 +3365,18 @@ export class TypeScriptBackend {
         ),
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
+      const visible = selection
+        ? records.filter(
+            (row) =>
+              selection.workspaces.has(String(row.workspace_id)) &&
+              (!selection.agents || selection.agents.has(String(row.agent))),
+          )
+        : records;
       const merged = [
         ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
-        ...(records.length
-          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
-          : records),
+        ...(visible.length
+          ? await owner.annotateCatalogWorktrees(visible, checkoutDeadline, selection?.workspaces)
+          : visible),
       ].map((row) => {
         if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
         if (row.agent === "deepseek-harness")
@@ -3741,16 +3762,5 @@ export class TypeScriptBackend {
 
 function localCostProvider(value: unknown): "codex" | "claude" {
   if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
-  return value;
-}
-
-function string(params: Record<string, unknown>, key: string): string {
-  const value = params[key];
-  if (typeof value !== "string") invalid(`${key} must be a string`);
-  return value;
-}
-function unsigned(value: unknown, key: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    invalid(`${key} must be a nonnegative integer`);
   return value;
 }

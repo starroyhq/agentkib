@@ -35,6 +35,11 @@ export class WorkspaceStore {
     );
   }
 
+  registrationPath(id: string): string | undefined {
+    const row = this.#rows("SELECT canonical_path FROM workspaces WHERE id = ?", id)[0];
+    return typeof row?.canonical_path === "string" ? row.canonical_path : undefined;
+  }
+
   prepareWorkspace(
     operation: "add" | "refresh",
     value: string,

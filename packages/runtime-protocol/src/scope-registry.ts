@@ -1,4 +1,33 @@
 export const SCOPE_CHANGED_NOTIFICATION = "scope.changed" as const;
+export const SESSION_SCOPE_PROOF_CAPABILITY = "session-scope-proof" as const;
+
+/** The trusted host supplies this outside the user's request and receipt fingerprint. */
+export interface SessionScopeClaim {
+  workspaces: "registered" | string[];
+  agents?: string[];
+  expect?: { workspaceId: string };
+}
+
+export interface SessionScopeBinding {
+  requested: string;
+  canonical: string;
+  agent: string;
+  workspaceId: string;
+  registered: true;
+  changed?: true;
+}
+
+export interface SessionScopeProof extends ScopeStamp {
+  session?: SessionScopeBinding;
+  workspaces?: string[];
+  /** The registration changed while a workspace-only write was in flight. */
+  changed?: true;
+}
+
+export interface ScopedSessionReply<T = unknown> {
+  scope: SessionScopeProof;
+  result: T;
+}
 
 /** The counters are comparable only within the same backend boot. */
 export interface ScopeStamp {

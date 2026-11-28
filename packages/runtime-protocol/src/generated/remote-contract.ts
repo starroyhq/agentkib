@@ -1990,6 +1990,7 @@ export const REMOTE_ERROR_CODES = {
   nativeSessionWorkspaceMismatch: "session-workspace-mismatch",
   unverifiedSessionIdentity: "unverified-session-identity",
   accessChanged: "access_changed",
+  sessionScopeChanged: "access-changed",
   accessEnded: "access_ended",
   accountLoginRequired: "account_login_required",
   accountLoginUnavailable: "account_login_unavailable",
@@ -2673,6 +2674,15 @@ export const REMOTE_ERROR_CONTRACT = {
     },
     ipc: {
       kind: "none",
+    },
+  },
+  sessionScopeChanged: {
+    code: "access-changed",
+    retry: "after-refresh",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "access-changed",
     },
   },
   accessEnded: {

@@ -6,6 +6,7 @@ import {
   type SessionControlAvailability,
   type SessionControlReason,
   type SessionControlRecovery,
+  type SessionReconciliation,
   type SessionRecoveryAction,
   type SessionRecoverySignal,
   type SessionState,
@@ -98,6 +99,7 @@ export interface SessionStateFacts {
   unknownCommands:
     | { knowledge: "known"; entries: readonly SessionPendingCommand[] }
     | { knowledge: "unknown" };
+  reconciliation?: SessionReconciliation | null;
   queue:
     | { state: "running" | "unknown" }
     | { state: "paused"; reason: QueuePauseReason; cause: "present" | "absent" | "unknown" };
@@ -171,6 +173,14 @@ const terminalReasons = new Set<SessionControlReason>([
   "worker-ineligible",
   "session-unavailable",
   "handover-workspace-mismatch",
+]);
+
+const reconciliationBlockers = new Set<SessionControlReason>([
+  "writer-unconfirmed",
+  "outcome-unknown",
+  "command-outcome-unknown",
+  "lease-pending",
+  "state-unknown",
 ]);
 
 function observation(facts: SessionStateFacts): SessionStateExecution {
@@ -351,8 +361,14 @@ function stateBlocker(
   const active = isTurnActive(turn.phase);
   if (facts.reachability === "unavailable")
     return blocked("session-unavailable", facts.unavailableDetail);
+  if (
+    facts.reconciliation?.phase === "reconciling" &&
+    (control === "reconcile" || control === "endProcess" || control === "fork")
+  )
+    return blocked("reconciling");
   if (control === "endProcess")
-    return lease.reason === "writer-unconfirmed" && facts.recovery.canEndProcess
+    return facts.recovery.canEndProcess &&
+      (lease.reason === "writer-unconfirmed" || facts.reconciliation?.phase === "reconcile-failed")
       ? undefined
       : blocked("not-applicable");
   if (control === "fork") return facts.recovery.canFork ? undefined : blocked("not-applicable");
@@ -505,6 +521,19 @@ function recoveryFor(
   allowed: (control: SessionControl) => boolean,
 ): SessionControlRecovery | undefined {
   const hints = facts.recovery;
+  const reconciliation = facts.reconciliation;
+  if (blocker.reason === "reconciling") return automatic("reconcile-ready");
+  if (reconciliationBlockers.has(blocker.reason)) {
+    if (reconciliation?.phase === "reconciling") return automatic("reconcile-ready");
+    if (reconciliation?.phase === "reconcile-failed") {
+      if (reconciliation.reason === "state-unknown") {
+        if (allowed("reconcile")) return action("reconcile");
+        if (blocker.reason === "state-unknown") return action("retry");
+      }
+      if (allowed("endProcess")) return action("end-process");
+      if (allowed("fork")) return action("fork");
+    }
+  }
   const continueInAgentKib = () => {
     if (!facts.supported.has("takeover") || !facts.permitted.has("takeover")) return;
     if (allowed("takeover")) return action("takeover");
@@ -649,9 +678,7 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       if (
         allowed("fork") &&
         (reason === "handover-workspace-mismatch" ||
-          (reason === "writer-unconfirmed" &&
-            recovery?.kind === "action" &&
-            recovery.action === "end-process"))
+          (recovery?.kind === "action" && recovery.action === "end-process"))
       )
         recoveries.push(action("fork"));
       return [
@@ -687,6 +714,7 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       knowledge: facts.unknownCommands.knowledge,
       kinds: [...new Set(entries.map((entry) => entry.kind))].sort(),
     },
+    ...(facts.reconciliation === undefined ? {} : { reconciliation: facts.reconciliation }),
     controls,
     role: facts.role,
     projectAgentToolsReady: facts.projectAgentToolsReady,

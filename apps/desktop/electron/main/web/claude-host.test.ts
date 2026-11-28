@@ -9,7 +9,11 @@ import { WebAccessService, type WebDevice } from "./service";
 import { AttachmentStore } from "./attachments";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { ArtifactListing } from "./artifacts";
-import { REMOTE_ERROR_CODES, sessionProviderCapabilities } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  sessionProviderCapabilities,
+  type SessionReconciliation,
+} from "@agentkib/runtime-protocol";
 import { LocalRuntimeTrace, localRuntimeTracePaths } from "@agentkib/backend/local-runtime-trace";
 import { readRuntimeDiagnostics } from "../runtime-diagnostics-report";
 import { RuntimeRequestError } from "../runtime-host";
@@ -1671,6 +1675,62 @@ describe("Claude host control boundary", () => {
       rename: { available: true },
     });
   });
+
+  it("shares the Claude reconciliation observation without sharing recovery permissions", async () => {
+    const readRuntime = runtime.getMockImplementation()!;
+    let reconciliation: SessionReconciliation | null = null;
+    runtime.mockImplementation(async (value) => {
+      const snapshot = await readRuntime(value);
+      if ((value as { operation: string }).operation !== "live") return snapshot;
+      return {
+        ...(snapshot as Record<string, unknown>),
+        sessionId: "claude-session",
+        status: "outcome-unknown",
+        sendEnabled: false,
+        reconciliation,
+      };
+    });
+    const endProcess = { available: true };
+    const fork = { available: true };
+    managed.mockResolvedValue({
+      sessionId: "claude-session",
+      executionMode: "claude-managed",
+      features: { "end-process": endProcess, "recovery-fork": fork },
+    });
+
+    const livePath = "/live?sessionId=claude-session";
+    const capsPath = "/managed/capabilities?agent=claude-code&sessionId=claude-session";
+    const observations: (SessionReconciliation | null)[] = [
+      { phase: "reconciling" },
+      { phase: "reconcile-failed", reason: "writer-unconfirmed" },
+      null,
+    ];
+    for (const observation of observations) {
+      reconciliation = observation;
+      const expected = {
+        status: 200,
+        body: { status: "outcome-unknown", sendEnabled: false, reconciliation: observation },
+      };
+      expect(await service.localRequest(livePath)).toMatchObject(expected);
+      expect(await http(livePath)).toMatchObject(expected);
+    }
+
+    expect(await service.localRequest(capsPath)).toMatchObject({
+      status: 200,
+      body: { features: { "end-process": endProcess, "recovery-fork": fork } },
+    });
+    // The paired device can manage sessions but has no organize grant.
+    expect(await http(capsPath)).toMatchObject({
+      status: 200,
+      body: {
+        features: {
+          "end-process": endProcess,
+          "recovery-fork": { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+        },
+      },
+    });
+  });
+
   it("projects Claude capabilities through actual device roles and LAN transport restrictions", async () => {
     const features = Object.fromEntries(
       ["send", "approve", "release", "reconcile", "files", "attachments"].map((name) => [

@@ -261,6 +261,80 @@ describe("session state v1", () => {
     expect(cold.controls.reconcile.state).toBe("enabled");
   });
 
+  it("exposes the host's ongoing reconciliation without extending command fences", () => {
+    const state = deriveSessionState(
+      facts({
+        unknownCommands: commands(["settings"]),
+        reconciliation: { phase: "reconciling" },
+        recovery: hints({ canEndProcess: true, canFork: true }),
+      }),
+    );
+    expect(state.reconciliation).toEqual({ phase: "reconciling" });
+    const wait = [{ kind: "automatic", signal: "reconcile-ready" }];
+    for (const control of ["reconcile", "endProcess", "fork"] as const)
+      expect(state.controls[control]).toEqual({
+        state: "disabled",
+        reason: "reconciling",
+        recoveries: wait,
+      });
+    expect(state.controls.settings).toEqual({
+      state: "disabled",
+      reason: "command-outcome-unknown",
+      recoveries: wait,
+    });
+    expect(state.controls.send.state).toBe("enabled");
+    expect(state.controls.assign.state).toBe("enabled");
+    expect(parseSessionState(state)).toEqual(state);
+  });
+
+  it.each(["desktop", "remote"] as const)(
+    "projects independently authorized recovery actions after failure on %s",
+    (surface) => {
+      const base = facts({
+        surface,
+        turn: rawTurn("outcome-unknown"),
+        reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
+        recovery: hints({ canEndProcess: true, canFork: true }),
+      });
+      const full = deriveSessionState(base);
+      expect(full.reconciliation).toEqual(base.reconciliation);
+      expect(full.controls.endProcess.state).toBe("enabled");
+      expect(full.controls.fork.state).toBe("enabled");
+      expect(full.controls.send).toEqual({
+        state: "disabled",
+        reason: "outcome-unknown",
+        recoveries: [
+          { kind: "action", action: "end-process" },
+          { kind: "action", action: "fork" },
+        ],
+      });
+      expect(parseSessionState(full)).toEqual(full);
+
+      const forkOnly = deriveSessionState({
+        ...base,
+        recovery: hints({ canFork: true }),
+      });
+      expect(forkOnly.controls.endProcess).toMatchObject({
+        state: "disabled",
+        reason: "not-applicable",
+      });
+      expect(forkOnly.controls.send).toMatchObject({
+        recoveries: [{ kind: "action", action: "fork" }],
+      });
+      const endOnly = deriveSessionState({
+        ...base,
+        permitted: new Set(controls.filter((control) => control !== "fork")),
+      });
+      expect(endOnly.controls.fork).toMatchObject({
+        state: "disabled",
+        reason: "permission-denied",
+      });
+      expect(endOnly.controls.send).toMatchObject({
+        recoveries: [{ kind: "action", action: "end-process" }],
+      });
+    },
+  );
+
   it("requires verified writer absence to allow reconciliation and returns the correct recovery", () => {
     const base = facts({ turn: rawTurn("outcome-unknown"), unknownCommands: commands(["steer"]) });
     const absent = deriveSessionState({ ...base, managedWriter: "absent" });

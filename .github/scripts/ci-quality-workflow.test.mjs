@@ -34,7 +34,7 @@ function checkout(job) {
   return job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
 }
 
-const branches = ["checks", "desktop", "safety", "web"];
+const branches = ["checks", "desktop", "safety", "macos", "web"];
 
 test("quality keeps the required check and waits for scope and every quality branch", async () => {
   const workflow = await readYaml("../workflows/ci.yml");
@@ -87,12 +87,16 @@ test("only a successful docs scope skips quality branches before dependency inst
     assert.deepEqual([job.needs].flat(), ["changes"]);
     // GitHub's implicit success() also prevents a failed scope from starting work.
     assert.equal(expression(job.if), "needs.changes.outputs.mode != 'docs'");
-    assert.equal(job["runs-on"], "ubuntu-22.04");
-    assert.equal(job["timeout-minutes"], 20);
+    assert.equal(job["runs-on"], name === "macos" ? "macos-15" : "ubuntu-22.04");
+    assert.equal(job["timeout-minutes"], name === "macos" ? 12 : 20);
     assert.equal(checkout(job)?.with?.["persist-credentials"], false);
     const setup = job.steps.filter((step) => step.uses === "./.github/actions/setup-quality");
     assert.equal(setup.length, 1);
-    assert.equal(setup[0].with?.native ?? "false", name === "web" ? "false" : "true");
+    assert.equal(setup[0].with?.["node-version"], name === "macos" ? "24" : undefined);
+    assert.equal(
+      setup[0].with?.native ?? "false",
+      ["macos", "web"].includes(name) ? "false" : "true",
+    );
     assert.ok(job.steps.indexOf(checkout(job)) < job.steps.indexOf(setup[0]));
     assert.ok(job.steps.every((step) => step.if === undefined));
   }
@@ -121,13 +125,18 @@ test("ordinary desktop shards and serial safety projects retain all original qua
   );
   assert.ok(safetyCommands.indexOf(backendBuild) >= 0);
   assert.ok(safetyCommands.indexOf(backendBuild) < safetyCommands.indexOf(safetyTest));
+  assert.equal(jobs.macos.strategy, undefined);
+  const macosTest = "node .github/scripts/test-platform-coverage.mjs run-macos";
+  assert.deepEqual(commands(jobs.macos), [backendBuild, macosTest]);
   assert.ok(commands(jobs.web).includes("pnpm test:web"));
   const suiteCommands = branches.flatMap((name) =>
-    commands(jobs[name]).filter((command) => /\bvitest run\b|^pnpm test(?:\b|:)/.test(command)),
+    commands(jobs[name]).filter(
+      (command) => command === macosTest || /\bvitest run\b|^pnpm test(?:\b|:)/.test(command),
+    ),
   );
   assert.deepEqual(
     suiteCommands.sort(),
-    [desktopTest, safetyTest, "pnpm test:web"].sort(),
+    [desktopTest, safetyTest, macosTest, "pnpm test:web"].sort(),
     "Each quality branch must run only its assigned suite",
   );
 
@@ -139,6 +148,7 @@ test("ordinary desktop shards and serial safety projects retain all original qua
     "pnpm build",
     "pnpm build:web:hosted",
     "node .github/scripts/verify-ci-quality-partition.mjs",
+    "node .github/scripts/test-platform-coverage.mjs check",
   ]) {
     assert.ok(checks.includes(command), `Missing quality command: ${command}`);
   }
@@ -176,7 +186,8 @@ test("shared setup preserves native prerequisites and the pinned dependency inst
   const pnpm = steps.find((step) => step.uses?.startsWith("pnpm/action-setup@"));
   assert.equal(pnpm?.with?.run_install, false);
   const node = steps.find((step) => step.uses?.startsWith("actions/setup-node@"));
-  assert.equal(String(node?.with?.["node-version"]), "22");
+  assert.equal(action.inputs["node-version"].default, "22");
+  assert.equal(expression(node?.with?.["node-version"]), "inputs.node-version");
   assert.equal(node?.with?.cache, "pnpm");
   assert.equal(node?.with?.["cache-dependency-path"], "pnpm-lock.yaml");
   assert.ok(steps.some((step) => step.run?.trim() === "pnpm install --frozen-lockfile"));
@@ -186,6 +197,13 @@ test("shared setup preserves native prerequisites and the pinned dependency inst
 test("architecture checks run with the lint job and use the event's base commit", async () => {
   const { jobs } = await readYaml("../workflows/ci.yml");
   const checks = jobs.checks;
+  const coverage = checks.steps.find(
+    (step) => step.run === "node .github/scripts/test-platform-coverage.mjs check",
+  );
+  assert.equal(
+    expression(coverage?.env?.PLATFORM_COVERAGE_BASE_SHA),
+    "github.event.pull_request.base.sha || github.event.before",
+  );
   assert.equal(checkout(checks)?.with?.["fetch-depth"], 0);
   const lint = checks.steps.findIndex((step) => step.run === "pnpm lint");
   const testChecks = checks.steps.findIndex(

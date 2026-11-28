@@ -66,7 +66,13 @@ async function fixture(handler: http.RequestListener) {
     file,
     JSON.stringify({ pid: process.pid, httpPort: address.port, csrfToken: "synthetic-test-token" }),
   );
-  return { home, file, port: address.port, runtime: new AntigravityLocalRuntime({ HOME: home }) };
+  return {
+    home,
+    file,
+    server,
+    port: address.port,
+    runtime: new AntigravityLocalRuntime({ HOME: home }),
+  };
 }
 const setGlobalProxyFromEnv = (
   http as typeof http & {
@@ -206,7 +212,20 @@ describe("Antigravity native read-only history", () => {
       const proxiedHeaders: unknown[] = [];
       const proxy = await fixture((req, res) => {
         proxiedHeaders.push(req.headers["x-codeium-csrf-token"]);
+        res.setHeader("Connection", "close");
         res.end("{}");
+      });
+      // Node 24 tunnels fetch through CONNECT. Keep the tunnel inside this fixture
+      // so the same request handler records any headers sent through the proxy.
+      proxy.server.on("connect", (req, socket, head) => {
+        if (req.url !== "127.0.0.1:" + origin.port) {
+          socket.destroy();
+          return;
+        }
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        proxy.server.emit("connection", socket);
+        if (head.length) socket.unshift(head);
+        socket.resume();
       });
       const restoreProxy = setGlobalProxyFromEnv!({
         HTTP_PROXY: `http://127.0.0.1:${proxy.port}`,
@@ -214,7 +233,9 @@ describe("Antigravity native read-only history", () => {
       });
       try {
         // Verify this Node process actually routes ordinary fetch calls through the proxy.
-        const probe = await fetch(`http://127.0.0.1:${origin.port}/probe`);
+        const probe = await fetch(`http://127.0.0.1:${origin.port}/probe`, {
+          signal: AbortSignal.timeout(2_500),
+        });
         await probe.text();
         expect(proxiedHeaders).toEqual([undefined]);
         const page = await origin.runtime.events(record, null, 5);

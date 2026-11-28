@@ -60,13 +60,15 @@ describe("portable managed session leases", { timeout: 15_000 }, () => {
     expect((await fs.stat(filename)).size).toBe(0);
   });
 
-  it.skipIf(process.platform !== "darwin")(
+  it.skipIf(!["darwin", "linux"].includes(process.platform))(
     "probes the current flock when the previous writer still has the file open",
     async () => {
       const filename = path.join(await fixture(), "writer.lock");
       const contents = "native lock fixture";
       await fs.writeFile(filename, contents);
-      const library = nativeBindings().load("/usr/lib/libSystem.B.dylib");
+      const library = nativeBindings().load(
+        process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6",
+      );
       const flock = library.func("int flock(int fd, int operation)");
       const exclusiveNonblocking = 2 | 4;
       const unlock = 8;

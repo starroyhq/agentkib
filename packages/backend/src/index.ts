@@ -39,6 +39,7 @@ import {
 } from "./session-handoff-launch";
 import { SessionIndex } from "./session-index";
 import { catalogCheckouts } from "./git-checkouts";
+import { CATALOG_CHECKOUT_TIMEOUT_MS, CatalogCheckoutWork } from "./catalog-checkout-work";
 import { HistorySearch } from "./history-search";
 import { InsightRefreshWorker } from "./insight-refresh-worker";
 import { ObsidianIntegration } from "./obsidian";
@@ -54,8 +55,6 @@ import { McpHub, type McpNetworkSettings } from "./mcp-hub";
 import { McpOAuth } from "./mcp-oauth";
 import { planSessionMcpConnection } from "./mcp-continuation";
 import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp-connection";
-import { markPossiblyOverwritten } from "./agents/claude/claude-global-writes";
-import { scanNativeMcp } from "./mcp-native-scan";
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
 import type { WebReadRequests } from "./web-read";
@@ -153,6 +152,7 @@ import {
   rpcFailure,
   type RpcResponse,
 } from "./rpc";
+import { mcpReadMethods } from "./runtime-mcp-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
@@ -200,6 +200,7 @@ import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
 import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
@@ -280,6 +281,7 @@ export class TypeScriptBackend {
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
   #catalogRead = new SessionCatalogRead();
+  #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
@@ -318,6 +320,7 @@ export class TypeScriptBackend {
     readonly environment: NodeJS.ProcessEnv = process.env,
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
+    readonly catalogCheckoutWorkerFilename?: string,
   ) {}
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
@@ -328,6 +331,7 @@ export class TypeScriptBackend {
     this.#skills?.stop();
     this.#insightRefresh?.stop();
     this.#historySearch?.stop();
+    this.#catalogCheckoutWork?.stop();
     this.#handoffQueue.stop();
     this.#storage?.cancel();
     this.#quota?.stop();
@@ -364,6 +368,7 @@ export class TypeScriptBackend {
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
     this.#catalogRead = new SessionCatalogRead();
+    this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
     this.#sentAttachments = undefined;
@@ -456,6 +461,7 @@ export class TypeScriptBackend {
         this.#insightRefresh?.close(),
         orchestration?.close(),
         this.#historySearch?.close(),
+        this.#catalogCheckoutWork?.close(),
         this.#nativeHistory?.close(),
         this.#handoffQueue.drain().then(() => this.#handoffWork.close()),
         Promise.resolve().then(() => mcp?.closeAsync()),
@@ -533,6 +539,14 @@ export class TypeScriptBackend {
           doctor: () => this.#doctor!,
           quota: () => this.#quota!,
           dataDir: () => this.#dataDir!,
+        }),
+        ...mcpReadMethods({
+          manager: () => this.#mcp!,
+          management: () => this.#mcpManagement!,
+          connections: () => this.#mcpConnections!,
+          worker: () => this.#nativeHistory?.mcpReads,
+          hub: () => this.#mcpHub!.connectionStatus(),
+          environment: () => this.environment,
         }),
         [rpc.listActivity]: readMethod(({ limit = 200 }) => {
           if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
@@ -651,6 +665,8 @@ export class TypeScriptBackend {
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
         this.#handoffWork = new HandoffWork();
+        if (this.catalogCheckoutWorkerFilename)
+          this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
@@ -1920,8 +1936,6 @@ export class TypeScriptBackend {
         return this.#mcpManagement!.previewMigration(params, this.#mcpHub!.status());
       case RUNTIME_METHODS.applyMcpMigration:
         return this.#mcpManagement!.applyMigration(params, this.#mcpHub!.status());
-      case RUNTIME_METHODS.mcpManagementState:
-        return this.#mcpManagement!.state(params);
       case RUNTIME_METHODS.saveMcpConfiguration:
         return this.#mcpManagement!.save(params);
       case RUNTIME_METHODS.removeMcpConfiguration:
@@ -1930,16 +1944,10 @@ export class TypeScriptBackend {
         return this.#mcpManagement!.previewImport(params);
       case RUNTIME_METHODS.applyMcpImport:
         return this.#mcpManagement!.applyImport(params);
-      case RUNTIME_METHODS.checkMcpConnections:
-        return this.#mcpConnections!.check(params);
       case RUNTIME_METHODS.planMcpConnections:
         return this.#mcpConnections!.plan(params);
       case RUNTIME_METHODS.applyMcpConnections:
         return this.#mcpConnections!.apply(params);
-      case RUNTIME_METHODS.getMcpPolicy: {
-        const request = parameters(z.object({ project: z.string().optional() }).strict(), params);
-        return manager.getPolicy(request.project);
-      }
       case RUNTIME_METHODS.saveMcpPolicy: {
         const request = parameters(
           z
@@ -1955,10 +1963,6 @@ export class TypeScriptBackend {
           { revision: request.revision, rules: request.rules },
           request.project,
         );
-      }
-      case RUNTIME_METHODS.listMcpServers: {
-        const request = parameters(z.object({ project: z.string().nullable().optional() }), params);
-        return manager.list(request.project ?? undefined);
       }
       case RUNTIME_METHODS.mcpHubStatus:
         return this.#mcpHub!.status();
@@ -2015,13 +2019,6 @@ export class TypeScriptBackend {
           ...process.env,
           ...this.environment,
         });
-      case RUNTIME_METHODS.getMcpServer: {
-        const request = parameters(
-          z.object({ serverId: z.string(), project: z.string().nullable().optional() }),
-          params,
-        );
-        return manager.get(request.serverId, request.project ?? undefined);
-      }
       case RUNTIME_METHODS.saveMcpServer: {
         const request = parameters(
           z.object({ server: z.unknown(), project: z.string().nullable().optional() }),
@@ -2079,16 +2076,6 @@ export class TypeScriptBackend {
         );
         return manager.stop(request.serverId ?? undefined);
       }
-      case RUNTIME_METHODS.scanNativeMcp: {
-        const request = parameters(z.object({ project: z.string().nullable().optional() }), params);
-        return markPossiblyOverwritten(
-          scanNativeMcp({ project: request.project ?? undefined }, this.#store!, {
-            ...process.env,
-            ...this.environment,
-          }),
-          this.#dataDir!,
-        );
-      }
       case RUNTIME_METHODS.planMcpMigration:
         return planNativeMcpMigration(params, this.#store!, manager, {
           ...process.env,
@@ -2099,8 +2086,6 @@ export class TypeScriptBackend {
         const request = parameters(z.object({ query: z.string() }), params);
         return manager.searchRegistry(request.query, method === RUNTIME_METHODS.refreshMcpRegistry);
       }
-      case RUNTIME_METHODS.listMcpInstallations:
-        return manager.installations();
       case RUNTIME_METHODS.installMcp: {
         const request = parameters(
           z.object({
@@ -3356,9 +3341,10 @@ export class TypeScriptBackend {
   }
 
   #readCatalog(params: Record<string, unknown>) {
-    return this.#withWebRead((owner) => owner.request(params)).then((value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      const catalog = value as Record<string, unknown>;
+    return this.#withWebRead(async (owner) => {
+      const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const catalog = await owner.request(params, checkoutDeadline);
+      if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
       const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
@@ -3368,43 +3354,17 @@ export class TypeScriptBackend {
         ),
       );
       const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const continuation = (session: unknown) => {
-        if (!session || typeof session !== "object" || Array.isArray(session)) return session;
-        const row = session as Record<string, unknown>;
-        if (
-          row.agent === "deepseek-harness" &&
-          typeof row.id === "string" &&
-          this.#dshBridge?.handles(row.id)
-        ) {
-          try {
-            const live = this.#dshBridge.live(row.id, false);
-            return {
-              ...row,
-              continuation: {
-                status: live.status,
-                executionLocation: live.executionLocation,
-                ownershipReason: live.ownershipReason,
-                reason: live.reason,
-              },
-            };
-          } catch {
-            return row;
-          }
-        }
-        return row.agent === "claude-code" && typeof row.id === "string"
-          ? project(row, row.id)
-          : row;
-      };
       const merged = [
-        ...sessions.filter(
-          (session) =>
-            !!session &&
-            typeof session === "object" &&
-            !Array.isArray(session) &&
-            !("id" in session && aliases.has(String(session.id))),
-        ),
-        ...this.#withWorktrees(records),
-      ].map(continuation);
+        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
+        ...(records.length
+          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
+          : records),
+      ].map((row) => {
+        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
+        if (row.agent === "deepseek-harness")
+          return projectDshCatalogRow(this.#dshBridge, row.id, row);
+        return row.agent === "claude-code" ? project(row, row.id) : row;
+      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
       const organized = claude.projectLocalTitles(
         this.#sessionPins?.project(withRoles) ?? withRoles,
@@ -3481,6 +3441,7 @@ export class TypeScriptBackend {
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "Backend initialization changed while loading web services",
         );
+      const checkoutWork = this.#catalogCheckoutWork;
       this.#webRead ??= new WebReadRequests(
         store,
         sessions,
@@ -3502,6 +3463,7 @@ export class TypeScriptBackend {
           deferredCodexSendResult: (owner, requestId, result) =>
             this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
         },
+        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
         turnEnded: this.#workerObserver.turnEnded,

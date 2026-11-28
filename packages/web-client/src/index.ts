@@ -66,7 +66,7 @@ import {
   type ProjectAgentStatus,
   type SessionOrchestration,
 } from "./project-agent";
-export type * from "./project-agent";
+export * from "./project-agent";
 export type {
   ConversationTaskCoverage,
   ConversationTaskEntry,
@@ -100,6 +100,8 @@ import {
   type LiveSessionAgent,
   type ManagedAgent,
   type SessionProviderCapabilities,
+  type SessionStateAccessFields,
+  type SessionStateLiveFields,
 } from "@agentkib/runtime-protocol";
 import type {
   NotificationActivitySnapshot,
@@ -361,7 +363,7 @@ export interface LivePreviewTicket {
   url: string;
   expiresAt: number;
 }
-export interface Access {
+export interface Access extends SessionStateAccessFields {
   /** Paired clients can send notes for a managed Claude question with a selected preview. */
   answerNotesVersion?: typeof REMOTE_FEATURE_VERSIONS.answerNotesVersion;
   pushPolicyVersion?:
@@ -488,7 +490,7 @@ export interface UsageLimitNotice {
   /** Automatic continues sent since the person last sent something. */
   autoContinues: number;
 }
-export interface Live {
+export interface Live extends SessionStateLiveFields {
   sessionId: string;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */
   planProgress?: SessionPlanProgress | null;

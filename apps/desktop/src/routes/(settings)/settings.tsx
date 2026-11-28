@@ -43,6 +43,7 @@ function SettingsRoute() {
       ? "workspace"
       : section === "general" ||
           section === "sessions" ||
+          section === "notifications" ||
           section === "appearance" ||
           section === "shortcuts" ||
           section === "privacy"
@@ -59,8 +60,9 @@ function SettingsRoute() {
   const { data: excluded = [] } = useHomeExcluded();
   const { data: activity = [], isError: activityFailed } = useHomeActivity();
   const setMessage = useWorkspaceStore((state) => state.setMessage);
-  // The diagnostics export is available even before the runtime connects.
-  const contentPending = section !== "diagnostics" && !runtime && workspacesPending;
+  // Diagnostics export and desktop notifications work even before the runtime connects.
+  const contentPending =
+    section !== "diagnostics" && section !== "notifications" && !runtime && workspacesPending;
 
   useSettingsTargetFocus(search.settingsTarget, section, contentPending);
   useEffect(() => {

@@ -185,7 +185,7 @@
     "packages/backend/src/agents/codex/session-provider.ts": 8504,
     "packages/backend/src/agents/devin/session-provider.ts": 1505,
     "packages/backend/src/agents/dsh/dsh-bridge.ts": 5017,
-    "packages/backend/src/index.ts": 3809,
+    "packages/backend/src/index.ts": 3765,
     "packages/backend/src/mcp.ts": 1670,
     "packages/backend/src/orchestration-service.ts": 3155,
     "packages/backend/src/skill-manager.ts": 3048,

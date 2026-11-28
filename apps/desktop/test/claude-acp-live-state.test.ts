@@ -561,7 +561,7 @@ function claudeOwnerFixture(status = "idle") {
   return { owner, id, boot, directory, run, request, readOnlyProbes };
 }
 
-describe.skipIf(process.platform !== "darwin")("Claude offline owner fences", () => {
+describe.skipIf(!["darwin", "linux"].includes(process.platform))("Claude offline owner fences", () => {
   it.each(["send", "release"])(
     "returns a correlated compaction rejection before revision checking for %s",
     async (operation) => {

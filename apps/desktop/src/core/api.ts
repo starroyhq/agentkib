@@ -230,6 +230,7 @@ export const api = {
     if (kind === "doctor") return desktop.home.refreshDoctor(force);
     return Promise.reject(new Error(`Unsupported Electron refresh kind: ${kind}`));
   },
+  requestDiscoveryAndWait: () => desktopApi().home.refreshDiscovery(true, true),
   refreshStatus: () => desktopApi().home.refreshStatus(),
   storageOverview: () => desktopApi().home.storageOverview(),
   workspaceStorageChildren: (workspaceId: string, relativePath: string) =>

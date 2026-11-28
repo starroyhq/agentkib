@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   DiscoveryReport,
   InsightsStatus,
@@ -10,7 +11,12 @@ import type {
   RuntimeInfo,
 } from "../../src/core/types";
 import { RUNTIME_METHODS } from "../generated/runtime-protocol";
-import { RuntimeUnavailableError, type RuntimeHost } from "./runtime-host";
+import {
+  isRuntimeQueueFull,
+  retryRuntimeQueueRead,
+  RuntimeUnavailableError,
+  type RuntimeHost,
+} from "./runtime-host";
 
 const REFRESH_KINDS: RefreshKind[] = [
   "discovery",
@@ -211,6 +217,13 @@ export class ElectronRefreshCoordinator {
     return promise;
   }
 
+  requestDiscovery(force: boolean, waitForCurrent = false): Promise<RefreshReceipt> {
+    const receipt = this.request("discovery", force);
+    // Capture the task in this IPC call. An already-running acknowledgment can
+    // reach the caller after the task's final event.
+    return waitForCurrent ? (this.#active.get("discovery") ?? receipt) : receipt;
+  }
+
   requestQuota(provider?: string, force = true): Promise<RefreshReceipt> {
     if (provider === undefined) return this.request("quota", force);
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(provider))
@@ -224,8 +237,8 @@ export class ElectronRefreshCoordinator {
       .request<RefreshReceipt>(RUNTIME_METHODS.refreshQuota, {
         provider,
       })
-      .then(async (receipt) => {
-        await this.#emitLatestQuotaSnapshot();
+      .then((receipt) => {
+        this.#publishLatestQuotaSnapshot();
         return receipt;
       });
     this.#quotaProviders.set(provider, task);
@@ -296,7 +309,6 @@ export class ElectronRefreshCoordinator {
 
       if (kind === "gateways") await this.#refreshGateways(record);
       else await this.#requestRuntimeRefresh(kind, force || this.#forcedRequests.has(kind));
-      if (kind === "quota") await this.#emitLatestQuotaSnapshot();
       // Newly discovered workspaces have no diagnostics yet; this run checks only those and
       // outdated ones, after discovery in the same lane.
       if (kind === "discovery") void this.request("doctor", false, true).catch(() => undefined);
@@ -312,6 +324,7 @@ export class ElectronRefreshCoordinator {
       };
       if (kind === "quota") await this.#persistQuotaSchedule();
       this.#emit(record.status);
+      if (kind === "quota") this.#publishLatestQuotaSnapshot();
       return {
         kind,
         disposition: "queued",
@@ -331,7 +344,12 @@ export class ElectronRefreshCoordinator {
         ...record.status,
         state: "failed",
         finished_at: new Date().toISOString(),
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          kind === "discovery" && isRuntimeQueueFull(error)
+            ? REMOTE_ERROR_CODES.queueFull
+            : error instanceof Error
+              ? error.message
+              : String(error),
         next_allowed_at: nextAllowedAt,
       };
       if (kind === "quota") await this.#persistQuotaSchedule();
@@ -382,11 +400,19 @@ export class ElectronRefreshCoordinator {
     }
   }
 
-  async #emitLatestQuotaSnapshot(): Promise<void> {
-    const snapshot = await this.#options
-      .runtime()
-      .request<QuotaSnapshot | undefined>(RUNTIME_METHODS.quotaSnapshot, {});
-    if (snapshot) this.#options.onQuotaSnapshot(snapshot);
+  #publishLatestQuotaSnapshot(): void {
+    // The refresh already committed. Read-lane admission affects only this notification.
+    void retryRuntimeQueueRead(async () => {
+      if (!this.#accepting || !this.#runtimeAvailable) return undefined;
+      return this.#options
+        .runtime()
+        .request<QuotaSnapshot | undefined>(RUNTIME_METHODS.quotaSnapshot, {});
+    })
+      .then((snapshot) => {
+        if (snapshot && this.#accepting && this.#runtimeAvailable)
+          this.#options.onQuotaSnapshot(snapshot);
+      })
+      .catch(() => undefined);
   }
 
   async #seedFreshness(): Promise<void> {

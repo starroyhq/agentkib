@@ -1196,31 +1196,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
     });
 
-    it("preserves an unresolved control discovered during catalogue preparation", async () => {
-      const f = fixture("2.1.286", 150);
-      const created = await create(f.owner);
-      const result = prepareSettings(f.owner, created.sessionId).catch((error: unknown) => error);
-      await expect
-        .poll(() => f.frames().some((frame) => frame.request?.subtype === "initialize"))
-        .toBe(true);
-      const requestId = randomUUID();
-      claimManagedCommand(
-        f.root,
-        requestId,
-        created.sessionId,
-        "independent host mutation",
-        "browser-device-b",
-        { operation: "queue-add" },
-      );
-      dispatchManagedCommand(f.root, requestId);
-      expect(await result).toBeInstanceOf(Error);
-      expect(await f.owner.live(created.sessionId, true)).toMatchObject({
-        status: "outcome-unknown",
-        sendEnabled: false,
-        reason: "control-outcome-unconfirmed",
-      });
-      expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
-    });
+    it.each(["queue-add", "settings"] as const)(
+      "retains an unresolved %s receipt and fences settings preparation only for a settings receipt",
+      async (operation) => {
+        const f = fixture();
+        const created = await create(f.owner);
+        const catalogReady = Promise.withResolvers<void>();
+        const finishCatalog = Promise.withResolvers<void>();
+        const prepareNative = ClaudeManagedRunnerProcess.prototype.prepare;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare").mockImplementation(
+          async function (this: ClaudeManagedRunnerProcess, executable) {
+            const result = await prepareNative.call(this, executable);
+            if (this.options.catalogOnly === true) {
+              catalogReady.resolve();
+              await finishCatalog.promise;
+            }
+            return result;
+          },
+        );
+        const result = prepareSettings(f.owner, created.sessionId).catch((error: unknown) => error);
+        await Promise.race([
+          catalogReady.promise,
+          result.then(() => {
+            throw new Error("Settings returned before the catalog was ready");
+          }),
+        ]);
+        const requestId = randomUUID();
+        const deviceId = "browser-device-b";
+        try {
+          claimManagedCommand(f.root, requestId, created.sessionId, "host mutation", deviceId, {
+            operation,
+          });
+          dispatchManagedCommand(f.root, requestId);
+        } finally {
+          finishCatalog.resolve();
+        }
+        if (operation === "settings")
+          expect(await result).toMatchObject({ message: "control-outcome-unconfirmed" });
+        else expect(await result).toMatchObject({ available: true });
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "unknown",
+          ack: null,
+        });
+        const live = await f.owner.live(created.sessionId, true);
+        expect(live).toMatchObject({ status: "idle", sendEnabled: true });
+        expect(live.reason).not.toBe("control-outcome-unconfirmed");
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+      },
+    );
 
     it("persists confirmed setting options across a host restart without relaunching the CLI", async () => {
       const f = fixture("2.1.286", 0, "inherited-plan");
@@ -2230,12 +2253,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect.arrayContaining(["--permission-mode", "plan"]),
         );
         expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
-        expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
-          {
-            status: "not-dispatched",
-            ack: sent,
-          },
-        );
+        expect(
+          readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" }),
+        ).toMatchObject({
+          status: "not-dispatched",
+          ack: sent,
+        });
       },
     );
 
@@ -3063,7 +3086,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.each(["independent-host-operation", "completing-send"] as const)(
-      "projects an authoritative unknown outcome above the resident runner and refreshes it after %s settles",
+      "keeps the observed turn running and settles only the matching receipt when %s is unresolved",
       async (kind) => {
         const f = fixture("2.1.286", 0, "steer");
         const created = await create(f.owner);
@@ -3102,25 +3125,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             ledger.close();
           }
         }
+        const lookup = () =>
+          readControlReceipt(f.root, {
+            requestId: unknownId,
+            deviceId: kind === "completing-send" ? "browser-device-a" : "browser-device-b",
+          });
+        expect(lookup()).toMatchObject({ status: "unknown", ack: null });
         expect(await f.owner.live(id, true)).toMatchObject({
-          status: "outcome-unknown",
-          reason: "control-outcome-unconfirmed",
+          status: "running",
+          sendEnabled: false,
+          stopEnabled: true,
+          reason: null,
         });
         expect(f.owner.catalogContinuation(id)).toMatchObject({
-          status: "outcome-unknown",
-          reason: "control-outcome-unconfirmed",
-          ownershipReason: null,
+          status: "running",
+          executionLocation: "agentkib",
         });
         f.releaseResult();
         const metadata = () =>
           JSON.parse(readFileSync(path.join(f.root, "claude-managed", `${id}.json`), "utf8"));
         await expect.poll(() => metadata().snapshot.status).toBe("idle");
+        expect(await f.owner.live(id, true)).toMatchObject({ status: "idle", reason: null });
         if (kind === "independent-host-operation") {
-          // A normal runner completion cannot settle another host mutation.
-          expect(f.owner.catalogContinuation(id)).toMatchObject({
-            status: "outcome-unknown",
-            reason: "control-outcome-unconfirmed",
-          });
+          expect(lookup()).toMatchObject({ status: "unknown", ack: null });
           finishManagedCommand(f.root, unknownId, {
             accepted: false,
             completed: false,
@@ -3128,8 +3155,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             requestId: unknownId,
             sessionId: id,
           });
-          expect(await f.owner.live(id, true)).toMatchObject({ status: "idle", reason: null });
-        }
+        } else expect(lookup()).toMatchObject({ status: "accepted", completionObserved: true });
         expect(f.owner.catalogContinuation(id)).toMatchObject({
           status: "idle",
           executionLocation: "agentkib",

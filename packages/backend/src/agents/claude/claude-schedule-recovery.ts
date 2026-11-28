@@ -30,7 +30,7 @@ export function fenceClaudeSchedulePermit(
 
 export function claudeScheduleListEntry(
   record: { id: string; workspaceId: string },
-  revision: unknown,
+  live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
 ) {
@@ -38,7 +38,8 @@ export function claudeScheduleListEntry(
     sessionId: record.id,
     workspaceId: record.workspaceId,
     runtimeBootId: host.bootId,
-    revision,
+    revision: live.revision,
+    ownershipBlocked: Boolean(live.ownershipReason),
     scheduleRevision: host.revision,
     paused: host.paused,
     reason: host.reason,

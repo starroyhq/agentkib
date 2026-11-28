@@ -592,12 +592,15 @@ export class ClaudeHostStateStore {
       state.settledRequests ??= [];
       recoverGoalUsage(state);
       const result = fn(state, database);
-      if (!writeState || writeState(result))
-        database
-          .prepare(
-            "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-          )
-          .run(sessionId, JSON.stringify(state));
+      if (!writeState || writeState(result)) {
+        const record = JSON.stringify(state);
+        if (record !== row?.record)
+          database
+            .prepare(
+              "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
+            )
+            .run(sessionId, record);
+      }
       database.exec("COMMIT");
       return result;
     } catch (error) {

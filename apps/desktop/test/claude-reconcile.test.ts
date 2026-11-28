@@ -314,6 +314,51 @@ it("automatically retires old settings after verified owner exit without changin
   }
 });
 
+it("retires old settings without claiming completion when terminal history has superseded the SDK turn", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-terminal-history-"));
+  try {
+    const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+    const request = add("settings", {}, true);
+    const terminalPrompt = randomUUID();
+    const later = [
+      { type: "api-request-blob", fixturePadding: "x".repeat(4 * 1024 * 1024) },
+      {
+        type: "user",
+        entrypoint: "cli",
+        uuid: terminalPrompt,
+        message: { role: "user", content: "Continued in the terminal" },
+      },
+      {
+        type: "assistant",
+        entrypoint: "cli",
+        uuid: randomUUID(),
+        parentUuid: terminalPrompt,
+        message: {
+          role: "assistant",
+          content: "Finished in the terminal",
+          stop_reason: "end_turn",
+        },
+      },
+      { type: "system", subtype: "compact_boundary", entrypoint: "cli" },
+    ];
+    const transcript =
+      bytes +
+      later.map((row) => JSON.stringify({ sessionId: record.nativeId, ...row }) + "\n").join("");
+    writeFileSync(file, transcript);
+    await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
+    expect(options.verifyNoOwner).toHaveBeenCalledOnce();
+    expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
+    expect(record.completedRequests).toEqual([]);
+    expect(lookup(request)).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command", completed: false },
+    });
+    expect(readFileSync(file, "utf8")).toBe(transcript);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it.each([
   { workspaceId: "another-workspace" },
   { runtimeBootId: "current-boot" },

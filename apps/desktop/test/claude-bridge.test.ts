@@ -109,6 +109,44 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     );
   });
 
+  it.each(["resolve", "admit"] as const)(
+    "keeps the pairing panel's identity feedback when managed state changes during %s",
+    async (stage) => {
+      const f = await fixture();
+      const challenge = (await f.manage("bridge-challenge")) as { challenge: string };
+      const ticket = JSON.parse(Buffer.from(challenge.challenge, "base64url").toString());
+      const priorTarget = f.options.target;
+      if (stage === "resolve")
+        Object.assign(f.options, {
+          target: (id: string, nativeId?: string, cwd?: string) => {
+            if (nativeId) throw new Error("session-already-managed");
+            return priorTarget(id, nativeId, cwd);
+          },
+        });
+      else
+        Object.assign(f.options, {
+          acquireTerminal: async () => {
+            throw new Error("held:lease-pending");
+          },
+        });
+      const response = await f.http("/v1/pair", {
+        ...f.hello,
+        ticket: ticket.ticket,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+      });
+      expect(response).toMatchObject({
+        status: 409,
+        body: {
+          error: "bridge-identity-mismatch",
+          reason: stage === "resolve" ? "session-already-managed" : "held:lease-pending",
+        },
+      });
+      expect(await f.manage("bridge-status")).toMatchObject({
+        connectionError: "bridge-identity-mismatch",
+      });
+    },
+  );
+
   it("rejects a terminal acquisition revoked before the host commits the handback", async () => {
     const f = await fixture();
     let markEntered!: () => void;

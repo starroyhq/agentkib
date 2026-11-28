@@ -47,6 +47,7 @@ import {
   acceptClaudeTerminal,
   claudeBridgeManagedRefusal,
   BridgeHandshakeError,
+  bridgePairRefusal,
   publicClaudeBridgeRequestError,
   reconnectFailureSchema,
   reportedCliVersion,
@@ -2348,11 +2349,7 @@ export class ClaudeBridge {
             !!this.options.acquireTerminal,
           );
         } catch (error) {
-          reply(409, {
-            error: "bridge-identity-mismatch",
-            reason: claudeBridgeManagedRefusal(error, detail),
-          });
-          return;
+          throw bridgePairRefusal(claudeBridgeManagedRefusal(error, detail));
         }
         if (stable(target) !== stable(challenge.target))
           throw new Error("bridge-identity-mismatch");
@@ -2378,7 +2375,7 @@ export class ClaudeBridge {
         } catch (error) {
           const reason = claudeBridgeManagedRefusal(error, detail);
           if (!reason) throw error;
-          reply(409, { error: "bridge-identity-mismatch", reason });
+          throw bridgePairRefusal(reason);
         }
         return;
       }
@@ -2919,10 +2916,7 @@ export class ClaudeBridge {
         ? this.#connectionAttempts.get(attemptedChallenge.target.sessionId)
         : undefined;
       // A replaced, revoked or successfully paired code no longer owns the panel's feedback.
-      const details =
-        error instanceof BridgeHandshakeError
-          ? { cliVersion: error.cliVersion, missingCapabilities: error.missingCapabilities }
-          : {};
+      const details = error instanceof BridgeHandshakeError ? error.details : {};
       if (attempt && attempt.challenge === attemptedChallenge) {
         attempt.error = reason;
         attempt.cliVersion = details.cliVersion;

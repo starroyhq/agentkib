@@ -85,9 +85,22 @@ export class BridgeHandshakeError extends Error {
     reason: string,
     readonly cliVersion?: string,
     readonly missingCapabilities?: string[],
+    readonly managedReason?: string,
   ) {
     super(reason);
   }
+
+  get details() {
+    return {
+      cliVersion: this.cliVersion,
+      missingCapabilities: this.missingCapabilities,
+      reason: this.managedReason,
+    };
+  }
+}
+
+export function bridgePairRefusal(reason?: string) {
+  return new BridgeHandshakeError("bridge-identity-mismatch", undefined, undefined, reason);
 }
 
 export function requireBridgeSupport(value: unknown): void {

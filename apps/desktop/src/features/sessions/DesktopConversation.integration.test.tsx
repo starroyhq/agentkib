@@ -1164,6 +1164,16 @@ describe("desktop embedded conversation", () => {
       expect(release).toHaveBeenCalledTimes(1);
     });
 
+    it("offers terminal handback only while the connection panel is open", async () => {
+      const release = vi.fn(async () => ({ status: 200, body: {} }));
+      await returnToTerminal(true, release);
+      const panel = screen.getByRole("dialog", { name: "连接终端" });
+      expect(await within(panel).findByRole("button", { name: "交还终端" })).toBeVisible();
+      fireEvent.click(within(panel).getByRole("button", { name: "关闭" }));
+      expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
+      expect(release).not.toHaveBeenCalled();
+    });
+
     it("checks only the original receipt when the return to terminal response is lost", async () => {
       const release = vi.fn(async (_body: ManagedActionBody) => ({
         status: 504,

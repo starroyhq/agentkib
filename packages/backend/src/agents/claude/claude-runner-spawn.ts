@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { restrictRemotePath } from "../../remote-tls";
+import { spawnClaudeSupervisor, type SupervisedClaudeChild } from "./claude-runner-supervisor";
 
 /** An owned process group cannot confirm the exit of descendants that made their own group. */
 export class UnixProcessGroup {
@@ -49,8 +50,13 @@ export function spawnClaudeRunner(
   args: (mcpConfigFile?: string) => string[],
   options: SpawnOptions,
   mcpConfig?: Record<string, unknown>,
-) {
-  if (!mcpConfig) return spawn(executable, args(), options);
+  supervise = false,
+): SupervisedClaudeChild {
+  const launch =
+    supervise && (process.platform === "linux" || process.platform === "win32")
+      ? spawnClaudeSupervisor
+      : spawn;
+  if (!mcpConfig) return launch(executable, args(), options);
 
   // The config contains loopback capabilities. Process arguments can be visible to other users.
   const directory = mkdtempSync(path.resolve(tmpdir(), "agentkib-claude-mcp-"));
@@ -70,7 +76,7 @@ export function spawnClaudeRunner(
     writeFileSync(file, JSON.stringify(mcpConfig), { flag: "wx", mode: 0o600 });
     if (process.platform === "win32") restrictRemotePath(file);
     // `close` also covers a spawn that fails before emitting `exit`.
-    return spawn(executable, args(file), options).once("exit", cleanup).once("close", cleanup);
+    return launch(executable, args(file), options).once("exit", cleanup).once("close", cleanup);
   } catch (error) {
     cleanup();
     throw error;

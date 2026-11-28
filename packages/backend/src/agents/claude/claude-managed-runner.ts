@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { isUtf8 } from "node:buffer";
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -59,8 +58,18 @@ import {
   type ClaudeSteeringSnapshot,
 } from "./claude-steering";
 
-const MAX_TEXT = 4 * 1024 * 1024;
-const MAX_LINE = 6 * MAX_TEXT + 1024 * 1024;
+import {
+  MAX_LINE,
+  MAX_TEXT,
+  object,
+  parseClaudeFrame,
+  validateClaudeContent,
+  type JsonObject,
+} from "./claude-managed-io";
+import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
+
+export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
+
 const MAX_INTERACTIONS = 1024 * 1024;
 // Stable texts that tests and logs match on.
 const BACKGROUND_REFUSED = "Claude background tasks are unsupported in managed sessions";
@@ -99,8 +108,6 @@ const PERMISSION_KEYS: ReadonlySet<string> = new Set([
   "requires_user_interaction",
 ]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-type JsonObject = Record<string, any>;
 
 function* todoWriteSteps(todos: unknown[]) {
   for (const todo of todos) {
@@ -211,8 +218,6 @@ export class ClaudeUndispatchedError extends Error {
     super(message);
   }
 }
-const object = (value: unknown): value is JsonObject =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 /** The text blocks of an assistant message, joined. */
 const claudeText = (content: unknown): string =>
   Array.isArray(content)
@@ -1903,7 +1908,7 @@ type RunnerLease = { release: () => void };
 /** Persistent Claude CLI stream-json process with an owned-process-tree fence. */
 export class ClaudeManagedRunnerProcess {
   readonly state: ClaudeRunnerState;
-  #child?: ChildProcess;
+  #child?: SupervisedClaudeChild;
   #tree?: ClaudeProcessTree;
   #steeringCleanupPending = false;
   #lease?: RunnerLease;
@@ -2283,7 +2288,8 @@ export class ClaudeManagedRunnerProcess {
   }
 
   get processId(): number | null {
-    return this.#child?.pid ?? null;
+    const child = this.#child;
+    return (child?.ready ? child.nativePid : child?.pid) ?? null;
   }
 
   get isRetiring(): boolean {
@@ -2655,7 +2661,7 @@ export class ClaudeManagedRunnerProcess {
     this.#effectiveSettings = { model: null, effort: null, permissionMode: null };
     this.#observedPermissionMode = null;
     this.#wroteUserMessage = false;
-    let child: ChildProcess;
+    let child: ReturnType<typeof spawnClaudeRunner>;
     try {
       child = spawnClaudeRunner(
         executable,
@@ -2688,6 +2694,7 @@ export class ClaudeManagedRunnerProcess {
           windowsHide: true,
         },
         this.options.mcpConfig,
+        true,
       );
     } catch (error) {
       this.#releaseLease();
@@ -2697,9 +2704,10 @@ export class ClaudeManagedRunnerProcess {
     this.#subagentEpoch = randomUUID();
     try {
       this.#tree =
-        process.platform === "darwin"
+        child.ownedProcessTree ??
+        (process.platform === "darwin"
           ? MacOwnedProcessTree.attach(child)
-          : UnixProcessGroup.attach(child);
+          : UnixProcessGroup.attach(child));
     } catch (error) {
       // A failed spawn has no process identity or descendants. A running root whose tree
       // could not be captured must retain its lease and unknown-state protection.
@@ -3327,6 +3335,7 @@ export class ClaudeManagedRunnerProcess {
     this.#serializedTail = new Promise<void>((resolve) => (release = resolve));
     await previous;
     try {
+      await child.ready;
       if (frame.type === "user" && this.#verifyPendingDispatch) {
         const verify = this.#verifyPendingDispatch;
         this.#verifyPendingDispatch = undefined;
@@ -3620,10 +3629,9 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
     try {
       await tree.terminate(child);
-      // A Unix process-group signal does not cover children that created another group.
-      // Only the owned-tree supervisor confirms all captured descendants have ended.
-      this.#startupCleanupKind =
-        tree instanceof MacOwnedProcessTree ? "mac-owned-process-tree" : undefined;
+      // Only contained trees can prove that no detached descendant remains.
+      const mac = tree instanceof MacOwnedProcessTree;
+      this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
       this.#child = undefined;
       this.#tree = undefined;
       this.#fragments = [];
@@ -3632,7 +3640,11 @@ export class ClaudeManagedRunnerProcess {
       this.#closed = false;
       this.#stopping = false;
       this.#initializing = undefined;
-      if (this.#steeringCleanupPending && this.#startupCleanupKind && !this.#cleanupError) {
+      if (
+        this.#steeringCleanupPending &&
+        !(tree instanceof UnixProcessGroup) &&
+        !this.#cleanupError
+      ) {
         this.state.confirmSteeringCleanup();
         this.#notify();
       }
@@ -3722,58 +3734,4 @@ function projectCommands(value: unknown): ClaudeRunnerOptionsSnapshot["commands"
       ...(aliases.length ? { aliases } : {}),
     };
   });
-}
-
-export function parseClaudeFrame(line: string | Buffer): JsonObject {
-  const bytes = Buffer.isBuffer(line) ? line : Buffer.from(line);
-  if (bytes.length > MAX_LINE) throw new Error("Claude frame exceeds 25 MiB");
-  if (!isUtf8(bytes)) throw new Error("malformed Claude stream JSON");
-  const value: unknown = JSON.parse(bytes.toString("utf8"));
-  if (!object(value)) throw new Error("malformed Claude stream JSON");
-  return value;
-}
-
-export function validateClaudeContent(content: unknown): void {
-  if (typeof content === "string") {
-    if (!content.trim() || Buffer.byteLength(content) > 128 * 1024)
-      throw new Error("invalid Claude text");
-    return;
-  }
-  if (!Array.isArray(content) || content.length === 0 || content.length > 32)
-    throw new Error("invalid Claude input blocks");
-  let textBytes = 0;
-  let imageBytes = 0;
-  for (const block of content) {
-    if (!object(block)) throw new Error("unsupported Claude input block");
-    if (block.type === "text") {
-      if (Object.keys(block).length !== 2 || typeof block.text !== "string" || !block.text.trim())
-        throw new Error("invalid Claude text block");
-      textBytes += Buffer.byteLength(block.text);
-      continue;
-    }
-    if (block.type !== "image" || Object.keys(block).length !== 2 || !object(block.source))
-      throw new Error("unsupported Claude input block");
-    const { type, media_type: mediaType, data } = block.source;
-    if (Object.keys(block.source).length !== 3 || type !== "base64" || typeof data !== "string")
-      throw new Error("invalid Claude image source");
-    if (data.length > Math.ceil((4 * 1024 * 1024) / 3) * 4)
-      throw new Error("Claude image exceeds 4 MiB");
-    const bytes = Buffer.from(data, "base64");
-    if (!bytes.length || bytes.length > 4 * 1024 * 1024)
-      throw new Error("Claude image exceeds 4 MiB");
-    if (bytes.toString("base64") !== data) throw new Error("invalid Claude image data");
-    const valid =
-      (mediaType === "image/png" &&
-        bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-      (mediaType === "image/jpeg" && bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) ||
-      (mediaType === "image/gif" &&
-        ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString())) ||
-      (mediaType === "image/webp" &&
-        bytes.subarray(0, 4).toString() === "RIFF" &&
-        bytes.subarray(8, 12).toString() === "WEBP");
-    if (!valid) throw new Error("Claude image format mismatch");
-    imageBytes += bytes.length;
-  }
-  if (textBytes > 128 * 1024) throw new Error("Claude text exceeds 128 KiB");
-  if (imageBytes > 12 * 1024 * 1024) throw new Error("Claude images exceed 12 MiB");
 }

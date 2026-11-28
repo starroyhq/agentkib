@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as supervisor from "../../../packages/backend/src/agents/claude/claude-runner-supervisor";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import {
   ClaudeManagedRunnerProcess,
@@ -28,7 +29,19 @@ function fixture(mode = "ordinary", options: ClaudeRunnerOptions = {}) {
   const config = path.join(root, "config");
   for (const directory of [home, workspace, config]) mkdirSync(directory, { mode: 0o700 });
   const log = path.join(root, "synthetic-frames.jsonl");
-  const executable = path.join(root, "synthetic-claude");
+  const windows = process.platform === "win32";
+  const executable = path.join(root, windows ? "synthetic-claude.cjs" : "synthetic-claude");
+  if (windows) {
+    const launch = supervisor.spawnClaudeSupervisor;
+    const executableScript = vi
+      .spyOn(supervisor, "spawnClaudeSupervisor")
+      .mockImplementation((script, args, options) =>
+        launch(process.execPath, [script, ...args], options),
+      );
+    cleanups.push(() => {
+      executableScript.mockRestore();
+    });
+  }
   const nativeReplyIds = [randomUUID(), randomUUID()];
   writeFileSync(
     executable,
@@ -198,6 +211,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     0,
     {
       HOME: home,
+      SystemRoot: process.env.SystemRoot,
       PATH: root,
       XDG_DATA_HOME: path.join(home, "data"),
       CLAUDE_CONFIG_DIR: config,
@@ -252,7 +266,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   };
 }
 
-describe.skipIf(!["darwin", "linux"].includes(process.platform))(
+describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
   "Claude remote runner protocol",
   () => {
     it("prepares and discovers options without sending a model turn; settings require native acknowledgements", async () => {
@@ -621,7 +635,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             deltas.push({ type: "text-delta", turnId: steerId, text: "Second reply" });
           }
           await f.runner.shutdown();
-          if (recoverable && process.platform === "darwin")
+          if (recoverable)
             expect(f.runner.snapshot().steeringRecovery).toEqual({
               version: 1,
               inputIds: secondSteer ? [steerId, secondSteerId] : [steerId],

@@ -98,7 +98,7 @@
 
 不允许后台任务时（偏好关闭、不是 macOS，或 CLI 早于 `2.1.299`），AgentKib 启动托管会话的 CLI 时设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`，并覆盖用户环境里的同名值，让正常路径不出现后台任务与自发轮次。后果：模型不能再用 `run_in_background` 把命令或子代理放到后台，也没有自动转入后台；长命令按 `BASH_DEFAULT_TIMEOUT_MS`（默认 2 分钟）超时。用户在 Claude Code 的 settings `env` 里设置同名变量可能反过来覆盖它，所以上表的帧级处理独立成立，不依赖这个变量。`Monitor` 工具（2.1.322 有）不受这个变量限制：关闭后台任务时调用它，会话仍会停止。
 
-停止之后，会话进入“结果待核对”，在 AgentKib 中保持只读，没有应用内恢复入口。Claude Code 自己保存着此前的对话（最后几条消息可能缺失），要继续请在 Claude Code 终端里继续同一会话。原因显示在会话状态里，后端重启后仍保留（同时有未决命令时显示通用的“结果待核对”）。
+停止之后，会话进入“结果未确认”。已派发的插话缺少启动帧或完整的结果 UUID 时，确认旧进程树已退出后可在会话页点“核对”。Linux 由独立监督进程回收已脱离进程组的后代，内核确认没有子进程后才记录退出证明。安全检查通过后可以发送新消息，原插话仍为结果未知。证据暂缺时可用“刷新状态”，此时仍只能查看历史。原因会写入会话状态，在后端重启后保留。
 
 认证失败是例外：它不停止会话。主线程 `assistant` 帧带 `error: "authentication_failed"`，或错误 `result` 的 `api_error_status` 为 401 时，本轮按已知失败结束，会话保持空闲、可以发送，原因码 `claude-auth-failed` 后附 CLI 原文、HTTP 状态和 `apiKeySource`（见下文“登录与 API key”）。其他带 `is_error` 的 `result` 仍按上面的规则进入“结果待核对”。
 
@@ -114,7 +114,7 @@ macOS 上、Claude Code `2.1.299` 或更新版本时，托管会话默认允许�
 - **定时任务。** `/loop`、提醒等用 `CronCreate`、`ScheduleWakeup` 安排的提示，到点时 CLI 也会自己开始一轮。AgentKib 按这两个工具（以及 `CronDelete` 和 `ScheduleWakeup` 的 `stop`）的结果，记下这个进程里还可能触发的定时任务：定时任务按 CLI 的规则最多留 7 天，`ScheduleWakeup` 按它的延迟（CLI 限在 60–3600 秒）再加 10 分钟。有它们时接受 CLI 自己开始的一轮，进程也不做闲置回收，否则周期超过空闲回收时间的 `/loop` 会随进程一起停掉。工作区 `.claude/scheduled_tasks.json` 里持久保存的定时任务（`durable: true`）若是这个会话建的，以后的进程同样接受它触发的一轮。不允许后台任务时，启动 CLI 带 `--disallowedTools=CronCreate,CronDelete,ScheduleWakeup`，模型安排不了定时任务。以前到点的那一轮被当作轮次外内容，会话进入“结果待核对”。2.1.323 实测（`claude-background-native.test.ts`）。
 - **上限。** 没有人发送消息时，CLI 连续自己开始的轮次超过 25 轮，AgentKib 正常结束进程（后台任务一并结束），这一轮记为取消，会话保持可发送，输入区上方提示“Claude Code 连续自动运行了太多轮，AgentKib 已停止它和后台任务”（`continuationNotice: "background-limit"`）。下次发送启动新进程时提示消失。
 - **空闲时的审批。** 没有进行中的轮次时，后台子代理发来的 `can_use_tool` 会被拒绝并附说明，不弹出审批。
-- **进程与退出。** 后台命令运行在自己的会话和进程组里，CLI 进程被强行结束后它们仍会存活。macOS 上 AgentKib 按进程树结束进程，后台命令随之结束；Linux 的进程组清理做不到，所以只在 macOS 开放。有后台任务时进程不做闲置回收，空闲计时从后台任务全部结束后才开始。退出 AgentKib 会结束它们，退出确认会把这些会话列为“正在运行”。
+- **进程与退出。** 后台命令运行在自己的会话和进程组里，CLI 进程被强行结束后它们仍会存活。macOS 上 AgentKib 按进程树结束进程，后台命令随之结束。后台任务仍只在 macOS 开放，Linux 的退出证明用于核对插话。有后台任务时进程不做闲置回收，空闲计时从后台任务全部结束后才开始。退出 AgentKib 会结束它们，退出确认会把这些会话列为“正在运行”。
 - **停止只结束这一轮。** 允许后台任务的进程上，“停止”（包括停止 CLI 自己开始的一轮）向 CLI 发 `interrupt` 控制请求（带 `cancel_queued`），像在终端里按 Esc：CLI 立即应答，撤回还没回答的审批或提问（`control_cancel_request`），结束正在跑的前台命令（报成前台任务的会先报 `stopped`），丢掉已加入本轮、还没用上的消息，以 `error_during_execution` 结果结束这一轮；进程和后台任务都留着，后台任务结束后照常由 CLI 自己接着处理。AgentKib 把这一轮记为取消，不当作失败，也不报告这一轮的结果。2.1.263、2.1.299、2.1.323 实测相同（见[中断实测](../../qa/claude-interrupt-2026-11-13.md)）。CLI 5 秒内没有这样结束这一轮、应答里仍有排着的消息（`still_queued`），或进程正在启动、更换设置时，改为原来的做法：结束整个进程，后台任务一并结束。不允许后台任务的进程仍直接结束进程。
 - **显示。** 输入区上方显示“后台运行中：<描述>”或“N 个后台任务运行中”；会话列表在没有轮次运行时显示同样的标记，目录在后台任务数变化时刷新。CLI 在会话文件里把通知记为 `origin.kind: "task-notification"` 的用户行，AgentKib 读历史时把它显示为 CLI 的一行说明（`<summary>`，Monitor 事件另附 `<event>`），不当作用户发的消息；在终端里跑过后台任务的会话同样如此。
 - **重启后的空结果。** 进程在后台命令还在运行时被结束后，下次启动同一会话，CLI 会先发这个命令 `stopped` 的通知和一个空的 `result`（`num_turns: 0`），只在第一次重启时出现，三个版本都有，关闭后台任务时也有。以前这个空结果会被当成刚发出的这一轮的结果，下一帧随即被判为轮次外内容，会话进入“结果待核对”；现在无论是否允许后台任务都忽略并计数。CLI 会在下一轮自己把命令被停止的事告诉模型。
@@ -129,7 +129,7 @@ macOS 上、Claude Code `2.1.299` 或更新版本时，托管会话默认允许�
 | --- | --- |
 | 模型、effort、工具权限 | 模型和 effort 来自原生初始化发现，不写死供应商列表。会话级设置分别调用 `set_model`、`apply_flag_settings`、`set_permission_mode`；权限开放 `default`、`plan`、`acceptEdits`，受 CLI 确认时也可在会话内选择 `auto`。仅提交用户修改的字段；未选择权限时不传 `--permission-mode`，继承 CLI 配置，不假定为 `default`。实际模式取自 CLI 的报告并如实显示，CLI 没有报告时保持未知；观察到 `dontAsk` 或 `bypassPermissions` 时，“当前值”里的权限项置空并给出界面提示（见“使用与边界”）。保留已选值、已确认当前值及 pending/unknown 状态，不把“已提交”当成生效。模型能力匹配同时识别原生别名及实际模型 ID。单独选择 effort 默认值会清除该项覆盖并重新继承 CLI 配置，保留模型和权限；切换模型时也会清除不兼容的旧 effort。完整恢复默认清除全部会话覆盖，不写用户全局配置。 |
 | 运行中修改设置 | 关闭原生后台自主回合的托管会话可在运行中保存模型、强度和权限。当前工作进程继续完成正在运行的轮次。下一次 AgentKib 发送或调度时，宿主以已保存的设置恢复同一会话。 |
-| 执行中插入 | 用原生 `priority: "next"` 用户帧绑定当前轮次及 revision；它不等于 Codex 的原生 steering 契约，也不等于 AgentKib 的持久队列。Claude 写入历史后，消息显示在本轮插入的位置。 |
+| 执行中插入 | 用原生 `priority: "next"` 用户帧提交。Claude 也可能在当前轮结束后用下一轮处理已接受的输入。AgentKib 按 CLI 报告的输入 UUID 核对开始和结果，等待期间保留该输入，下一条队列消息会等它结束。历史显示实际写入的位置。 |
 | 重命名 | 更新 AgentKib 标题，并向已验证的原生主会话日志追加 `custom-title`。新建空会话在产生原生日志后再同步标题。 |
 | 分叉 | 从已验证的原生主会话及已结束的 assistant 截止点，使用 `--resume`、`--fork-session`、`--resume-session-at` 准备新 UUID。准备后释放、重新发送或重启仍保留来源及截止点；执行前的原生身份校验绑定这些信息。未产生历史的空会话、无法验证的截止点不开放分叉。 |
 | 删除 | 永久删除，需要整理权限。按 Claude Desktop 2.37337 的删除做法移除会话日志 `<id>.jsonl`、同名目录和旁边的 `<id>.ccr-tip.json`、`<id>.precompact.json`、`<id>.desktop-released.json`，以及配置目录里 `file-history`、`session-env`、`uploads`、`tasks`、`image-cache`、`debug`、`usage-data`、`startup-perf` 下属于这个会话的内容；不跟随也不删除符号链接，先删日志，日志删不掉时什么都不动（`claude-delete-failed`）。macOS 上 Claude Desktop 也有这个会话（`~/Library/Application Support/Claude/claude-code-sessions` 里的记录，含已归档）时拒绝（`claude-desktop-session`），请在 Claude Desktop 里删；读不到这些记录时同样拒绝（`claude-desktop-check-unavailable`）；其他系统不做这项检查。别的进程或终端桥接正在用时不删。删除后主机移除它的上传文件。 |

@@ -77,6 +77,7 @@ type Retirement = {
   excludeId?: string;
   steeringIds?: string[];
   runtimeBootId?: string;
+  preparedScheduleIds?: ReadonlySet<string>;
   completedTurnId?: string;
   handback?: true;
 };
@@ -129,7 +130,14 @@ export function claudeHasColdRecovery(
 function retireOrphanedCommands(
   dataDir: string,
   record: ClaudeRecord,
-  { excludeId, steeringIds, runtimeBootId, completedTurnId, handback }: Retirement,
+  {
+    excludeId,
+    steeringIds,
+    runtimeBootId,
+    preparedScheduleIds,
+    completedTurnId,
+    handback,
+  }: Retirement,
 ): boolean {
   const database = openManagedLedger(dataDir);
   if (!database) return !steeringIds;
@@ -197,7 +205,9 @@ function retireOrphanedCommands(
               completed: false,
               controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
               reason: REMOTE_ERROR_CODES.requestInterrupted,
-              recovery: ORPHANED_CLAUDE_COMMAND,
+              ...(scope.operation === "send" && preparedScheduleIds?.has(requestId)
+                ? {}
+                : { recovery: ORPHANED_CLAUDE_COMMAND }),
             })
           : requestId === completedTurnId && kind === "send"
             ? JSON.stringify({
@@ -253,6 +263,7 @@ export async function reconcileColdClaudeSession(
     dataDir: string;
     reconcileId?: string;
     runtimeBootId?: string;
+    preparedScheduleIds?: ReadonlySet<string>;
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
@@ -299,6 +310,7 @@ export async function reconcileColdClaudeSession(
           excludeId: reconcileId,
           steeringIds,
           runtimeBootId: orphaned && !reconcileId ? runtimeBootId : undefined,
+          preparedScheduleIds: options.preparedScheduleIds,
           completedTurnId: proof ? turnId : undefined,
         })
       : pending()

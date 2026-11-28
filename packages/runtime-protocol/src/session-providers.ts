@@ -48,6 +48,16 @@ export type SessionQueueItemActions = Partial<
   Record<"update" | "delete" | "reorder" | "steer", SessionActionAvailability>
 >;
 
+/** Host queue state, independent of the running turn and Project Agent delegation. */
+export interface SessionSchedule {
+  paused: boolean;
+  reason: string | null;
+  /** Queue revision only. Session controls use the live revision. */
+  revision: number;
+  /** The original queued dispatch needs verification before resuming. */
+  requiresReconcile?: true;
+}
+
 export interface SessionCommandEntry {
   name: string;
   description?: string;

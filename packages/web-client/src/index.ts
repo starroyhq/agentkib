@@ -1,3 +1,5 @@
+import type { SessionCapabilities } from "./session-capabilities";
+export type { SessionCapabilities } from "./session-capabilities";
 import { resolveWebConnection, type WebConnection } from "./web-connection";
 export { parseLanOrigin, resolveWebConnection, type WebConnection } from "./web-connection";
 import type {
@@ -109,7 +111,6 @@ import type {
   SessionApprovalAuditPage,
   ConversationReadState,
   ConversationReadStateMark,
-  ClaudeCommandEntry,
   HistorySearchQuery,
   HistorySearchResult,
   HistoryLocation,
@@ -119,15 +120,14 @@ import type {
   HistorySearchStatus,
   SessionActivity,
   SessionApprovalKind,
-  SessionCommandMenu,
   SessionExecution,
   SessionFeedback,
   SessionInteractionQuestion,
   SessionPendingInteraction,
   SessionPlanProgress,
   SessionProjectAgentCapabilities,
-  SessionProviderDeclaration,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export type {
@@ -189,6 +189,7 @@ export type {
   SessionQuestionReplyFields,
   SessionQueueAction,
   SessionQueueItemActions,
+  SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 export {
@@ -600,6 +601,7 @@ export interface Live {
   settings?: SessionSettings;
   usage?: ContextUsage;
   goal?: SessionGoal;
+  schedule?: SessionSchedule;
   /**
    * Claude only. A `state` patch merges shallowly, so omitting this field leaves the previous
    * value in place; clearing it takes an explicit `{ mode: null }`.
@@ -716,48 +718,6 @@ export interface LivePermission {
   previous?: true;
   /** Only with `mode: null`, no selection and Claude Code 2.1.285+, where the CLI may start in auto. */
   possiblyAuto?: true;
-}
-export interface SessionCapabilities {
-  sessionId: string;
-  /** The current provider mode can report a native turn plan. */
-  planProgress?: { live: true };
-  /** This managed session was explicitly adopted from the original Claude terminal. */
-  returnToTerminal?: true;
-  provider?: SessionProviderDeclaration;
-  execution?: SessionExecution;
-  commandMenu?: SessionCommandMenu;
-  feedback?: readonly SessionFeedback[];
-  executionMode: string;
-  codexDesktopVersion?: string;
-  status: string;
-  reason?: string;
-  features: Partial<
-    Record<
-      | SessionAction
-      | "reconcile"
-      | "end-process"
-      | "recovery-fork"
-      | "release"
-      | "settings-state"
-      | "goal"
-      | "goal-draft"
-      | "queue-list"
-      | "attachments"
-      | "context"
-      | "resources"
-      | "send"
-      | "stop"
-      | "files"
-      | "usage",
-      { available: boolean; reason?: string; attachmentKinds?: { image: boolean; files: boolean } }
-    >
-  >;
-  /**
-   * The agent's slash-command catalog: Claude Code's as its last worker reported it (empty before
-   * any worker has run in the session), or the one a running DeepSeek Harness reports. Absent
-   * for devices that cannot send.
-   */
-  commands?: ClaudeCommandEntry[];
 }
 /** @deprecated Use SessionCapabilities. */
 export type CodexCapabilities = SessionCapabilities;

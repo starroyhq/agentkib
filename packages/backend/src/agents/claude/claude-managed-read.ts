@@ -4560,14 +4560,20 @@ export class ClaudeManagedReadOwner {
       this.#hostState
         .peek(id)
         ?.work.some((item) => item.status === "claimed" || item.status === "dispatched");
-    if (busy() || (!reconcileId && !claudeHasColdRecovery(this.dataDir, record, this.bootId)))
+    const preparedScheduleIds = this.#hostState.unknownScheduleRequestIds(id);
+    // The queue reconciles its work item and receipt together on an explicit request.
+    if (
+      busy() ||
+      (!reconcileId &&
+        (preparedScheduleIds.size || !claudeHasColdRecovery(this.dataDir, record, this.bootId)))
+    )
       return false;
     this.#validate(record);
     const settled = await reconcileColdClaudeSession(record, {
       dataDir: this.dataDir,
       reconcileId,
       runtimeBootId: this.bootId,
-      preparedScheduleIds: this.#hostState.unknownScheduleRequestIds(id),
+      preparedScheduleIds,
       current: () =>
         !busy() &&
         this.#runners.get(id) === runner &&

@@ -3,6 +3,7 @@ import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../../src/test/deferred";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -558,8 +559,8 @@ describe("shared Claude host scheduler", () => {
   it("coalesces a grant change during an in-flight authorization into one fresh attempt", async () => {
     useScheduleClock();
     const f = fixture();
-    const started = Promise.withResolvers<void>();
-    const firstGrant = Promise.withResolvers<void>();
+    const started = deferred<void>();
+    const firstGrant = deferred<void>();
     const authorize = vi.mocked(f.authority.authorize).mockImplementationOnce(() => {
       started.resolve();
       return firstGrant.promise;

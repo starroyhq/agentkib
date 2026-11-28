@@ -1,0 +1,58 @@
+name: Desktop upgrade acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: Upgrade 0.35.0 on ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64
+            slug: macos-arm64
+            runner: macos-15
+          - name: Windows x64
+            slug: windows-x64
+            runner: windows-2025
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install desktop automation client
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").devDependencies["playwright-core"]')"
+          npm install --prefix "$RUNNER_TEMP/upgrade-tools" --ignore-scripts --no-audit --no-fund "playwright-core@$version"
+
+      - name: Install and update the official desktop package
+        timeout-minutes: 18
+        env:
+          UPGRADE_ROOT: ${{ runner.temp }}/desktop-upgrade
+          UPGRADE_PLAYWRIGHT_MODULE: ${{ runner.temp }}/upgrade-tools/node_modules/playwright-core
+        run: node .github/scripts/run-desktop-upgrade-acceptance.mjs
+
+      - name: Upload upgrade evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-upgrade-${{ matrix.slug }}
+          path: ${{ runner.temp }}/desktop-upgrade/results/
+          if-no-files-found: warn
+          retention-days: 7

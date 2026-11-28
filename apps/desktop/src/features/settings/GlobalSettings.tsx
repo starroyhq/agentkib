@@ -224,9 +224,9 @@ export function GlobalSettings({
         <ApprovalOversightSettings
           workspaces={workspaces.filter((workspace) => !workspace.remote)}
         />
-        <NotificationPolicySettings />
       </SettingsPage>
     );
+  if (section === "notifications") return <NotificationPolicySettings />;
   if (section === "tools")
     return (
       <SettingsPage variant="workspace">

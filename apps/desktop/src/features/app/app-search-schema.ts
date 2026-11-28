@@ -38,6 +38,7 @@ export const appSearchSchema = z.object({
     .enum([
       "general",
       "sessions",
+      "notifications",
       "appearance",
       "shortcuts",
       "discovery",

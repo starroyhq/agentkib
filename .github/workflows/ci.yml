@@ -76,6 +76,11 @@ jobs:
       - name: Verify desktop test partition
         run: node .github/scripts/verify-ci-quality-partition.mjs
 
+      - name: Check platform-limited test coverage
+        env:
+          PLATFORM_COVERAGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node .github/scripts/test-platform-coverage.mjs check
+
       - name: Typecheck frontend
         run: pnpm typecheck
 
@@ -152,6 +157,29 @@ jobs:
       - name: Test serial safety projects
         run: pnpm --filter @agentkib/desktop exec vitest run --project=filesystem --project=mcp-latency
 
+  macos:
+    name: macOS platform tests
+    needs: changes
+    if: ${{ needs.changes.outputs.mode != 'docs' }}
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
+        with:
+          node-version: "24"
+
+      - name: Build desktop test backend
+        run: pnpm --filter @agentkib/desktop backend:build
+
+      - name: Run required macOS tests
+        run: node .github/scripts/test-platform-coverage.mjs run-macos
+
   web:
     name: Web tests
     needs: changes
@@ -173,7 +201,7 @@ jobs:
   quality:
     # Preserve the existing required check; skipped or cancelled work must fail it.
     name: Test, lint and build
-    needs: [changes, checks, desktop, safety, web]
+    needs: [changes, checks, desktop, safety, macos, web]
     if: ${{ always() }}
     runs-on: ubuntu-22.04
     timeout-minutes: 20

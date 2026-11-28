@@ -14,7 +14,7 @@ const scopedDocumentation = /^(?:docs|qa)\/[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const rawHeader =
   /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([A-Z][0-9]*)$/;
-const leafJobs = ["checks", "desktop", "safety", "web"];
+const leafJobs = ["checks", "desktop", "safety", "macos", "web"];
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

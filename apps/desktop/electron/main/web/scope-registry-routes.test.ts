@@ -60,7 +60,7 @@ describe("host workspace registry routes", () => {
           return { boot, registry: version, attribution, digest } as T;
         }
         case RUNTIME_METHODS.listWorkspaces:
-          return structuredClone(registry.workspaces.toReversed()) as T;
+          return structuredClone([...registry.workspaces].reverse()) as T;
         case RUNTIME_METHODS.sessionsSubscribe: {
           const subscriptionId = `${name}-${++subscriptions}`;
           return {

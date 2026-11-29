@@ -85,12 +85,16 @@ export function beginShadowRead(
   if (!shadow || !candidate) return;
   shadow.begin(key, candidate.operation, candidate.sessionId, () => {
     const { stamp, workspaces, allRegistered, codexOnly, lan } = authorize();
+    const lanCapabilities = lan && candidate.operation === "capabilities";
+    const lanRegistered =
+      lanCapabilities ||
+      (lan && (candidate.operation === "live" || candidate.operation === "events"));
     return {
       stamp,
       tier: lan ? "lan" : allRegistered ? "full" : "allowlist",
       claim: {
-        workspaces: allRegistered ? "registered" : (workspaces ?? []),
-        ...(codexOnly ? { agents: ["codex"] } : {}),
+        workspaces: allRegistered || lanRegistered ? "registered" : (workspaces ?? []),
+        ...(codexOnly || lanCapabilities ? { agents: ["codex"] } : {}),
       },
     };
   });

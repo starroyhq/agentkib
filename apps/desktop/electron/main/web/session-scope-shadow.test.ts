@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { REMOTE_ERROR_CONTRACT, type ScopeStamp } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CONTRACT, REMOTE_ROUTE, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeRequestError } from "../runtime-host";
 import { HttpError } from "./http-error";
@@ -9,6 +9,7 @@ import {
   type ShadowScopeEnvelope,
   type ShadowScopeOperation,
 } from "./session-scope-shadow";
+import { beginShadowRead } from "./session-scope-shadow-http";
 
 const boot = "fixture-boot";
 const sessionId = "fixture-session-id";
@@ -180,13 +181,38 @@ it.each([
   { workspaces: ["other"] },
   { workspaces: "registered", agents: ["claude-code"] },
   { workspaces: "registered", expect: { workspaceId: "previous-workspace" } },
-] as const)("detects disallowed workspace, Agent and expected binding under %j", async (claim) => {
+] as const)("does not count an allowed proof outside the supplied claim %j", async (claim) => {
   const f = fixture(claim);
   f.start();
   f.shadow.complete(f.key, true);
   await f.entered;
   f.settle(reply());
-  expect(await f.completed).toMatchObject({ outcome: "current-wider" });
+  expect(await f.completed).toMatchObject({ outcome: "skipped" });
+});
+
+it.each([
+  [REMOTE_ROUTE.readState, []],
+  [REMOTE_ROUTE.sessionImages, []],
+  [REMOTE_ROUTE.live, "registered"],
+  [REMOTE_ROUTE.events, "registered"],
+  [REMOTE_ROUTE.managedCapabilities, "registered", ["codex"]],
+] as const)("samples the LAN route %s with its own claim", async (route, workspaces, agents) => {
+  const f = fixture(undefined, true, "lan");
+  const url = new URL(`http://localhost${route}?sessionId=${sessionId}`);
+  if (route === REMOTE_ROUTE.sessionImages) url.searchParams.set("imageId", "test-image");
+  beginShadowRead(f.shadow, f.key, route, url, () => ({
+    stamp: "host-authorization",
+    workspaces: undefined,
+    allRegistered: false,
+    codexOnly: false,
+    lan: true,
+  }));
+  f.shadow.complete(f.key, true);
+  expect(await f.entered).toMatchObject({
+    host: { scope: { workspaces, ...(agents && { agents }) } },
+  });
+  f.settle(undefined);
+  expect(await f.completed).toMatchObject({ tier: "lan" });
 });
 
 it("skips comparison when the claim changes even if the host stamp stays the same", async () => {

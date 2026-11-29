@@ -6537,8 +6537,9 @@ export class WebAccessService {
       return {
         stamp: this.grantStamp(hash),
         workspaces: this.config.allowedWorkspaceIds,
-        allRegistered: lan || this.isFullAccess(device),
-        codexOnly: lan || codexOnly, lan,
+        allRegistered: this.isFullAccess(device),
+        codexOnly,
+        lan,
       };
     });
   }

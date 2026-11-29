@@ -228,7 +228,10 @@ export class SessionScopeShadow {
       this.#record(operation, authority.tier, "skipped");
       return;
     }
-    const timer = setTimeout(() => this.#finish(key, "skipped"), deadlineMs);
+    const timer = setTimeout(
+      () => this.#finish(key, this.#sameWindow(pending) ? "skipped" : "window"),
+      deadlineMs,
+    );
     timer.unref?.();
     const pending: Pending = {
       operation,
@@ -312,12 +315,14 @@ export class SessionScopeShadow {
     }
     // A shadow outcome may only go to the trace. It must never update the
     // replica or invalidate streams that the foreground request relies on.
-    const refusal =
-      reply.kind === "refused"
-        ? reply.reason
-        : permits(pending.authority.claim, reply.workspaceId, reply.agent)
-          ? undefined
-          : "outside-claim";
+    if (
+      reply.kind === "proof" &&
+      !permits(pending.authority.claim, reply.workspaceId, reply.agent)
+    ) {
+      this.#finish(key, "skipped");
+      return;
+    }
+    const refusal = reply.kind === "refused" ? reply.reason : undefined;
     const current = pending.current!.allowed;
     const shadow = refusal === undefined;
     this.#finish(

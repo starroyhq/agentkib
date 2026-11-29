@@ -200,12 +200,16 @@ async function fixture(withShadow = true) {
       binding = outside;
       attribution++;
     },
-    denyShadow: (detail = "access-changed") =>
+    denyShadow: (detail = "access-changed", stampRefusal = false) =>
       shadowResult.reject(
         new RuntimeRequestError({
           code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           message: "AgentKib command failed",
-          data: { detail, stage: "not-dispatched" },
+          data: {
+            detail,
+            stage: "not-dispatched",
+            ...(stampRefusal && { scope: watermark(), scopeReason: "outside-claim" }),
+          },
         }),
       ),
     settleShadow: (bootId = boot) =>
@@ -393,6 +397,32 @@ it("preserves restricted Codex capabilities without comparing an unstamped denia
     tier: "allowlist",
     operation: "capabilities",
     outcome: "skipped",
+  });
+});
+
+it("counts limited legacy Codex metadata as an allowed read when the scope probe refuses it", async () => {
+  const f = await fixture();
+  f.restrict();
+  f.move();
+  f.enable();
+  f.read.mockResolvedValueOnce({
+    status: "running",
+    executionMode: "managed",
+    features: { send: { available: true } },
+  });
+  const response = await f.http(routes[2][1]);
+  expect(response.status).toBe(200);
+  expect(JSON.parse(response.body)).toMatchObject({
+    status: "running",
+    features: { send: { available: false, reason: "permission_denied" } },
+  });
+  f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized, true);
+  expect(await f.recorded).toEqual({
+    kind: "session-scope-shadow",
+    tier: "allowlist",
+    operation: "capabilities",
+    outcome: "current-wider",
+    refusal: "outside-claim",
   });
 });
 

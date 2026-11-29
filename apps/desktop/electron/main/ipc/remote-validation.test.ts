@@ -1,3 +1,4 @@
+import { PEER_RESPONSE_CAPABILITIES } from "@agentkib/runtime-protocol";
 import { describe, expect, it } from "vitest";
 import { requireRemoteRequest } from "./remote-validation";
 
@@ -33,6 +34,23 @@ describe("remote IPC allowlist", () => {
       requireRemoteRequest({ operation: "pair", address: "192.168.1.9:39091", code: "01234567" }),
     ).toMatchObject({ code: "01234567" });
   });
+  it("declares the packaged controller's capabilities only for negotiated reads", () => {
+    expect(requireRemoteRequest({ operation: "catalog", id: "host" })).toEqual({
+      operation: "catalog",
+      id: "host",
+      accepts: PEER_RESPONSE_CAPABILITIES,
+    });
+    expect(
+      requireRemoteRequest({ operation: "events", id: "host", sessionId: "session" }),
+    ).toHaveProperty("accepts", PEER_RESPONSE_CAPABILITIES);
+    expect(requireRemoteRequest({ operation: "connect", id: "host" })).not.toHaveProperty(
+      "accepts",
+    );
+    expect(() => requireRemoteRequest({ operation: "catalog", id: "host", accepts: {} })).toThrow(
+      "Unexpected remote request field",
+    );
+  });
+
   it.each([
     { operation: "read-state", id: "host", sessionId: "opaque", readerScope: "other" },
     { operation: "read-state", id: "host", sessionId: "opaque", mark: "unread" },

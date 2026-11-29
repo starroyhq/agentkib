@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
+import {
+  PEER_CATALOG_AGENTS,
+  PEER_HISTORY_EVENT_KINDS,
+  REMOTE_CONVERSATION_EVENTS,
+  REMOTE_FEATURE_VERSIONS,
+} from "@agentkib/runtime-protocol";
 import type { RemoteCatalog } from "@/core/remote-types";
 import type { ConversationEventPage } from "@/core/types";
 
@@ -97,58 +102,43 @@ export function parseRemoteReadState(input: unknown) {
   if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
   return result.data;
 }
+const workspaceRow = z.object({
+  id,
+  name: z.string(),
+  path: z.string(),
+  status: z.enum(["healthy", "attention"]).default("healthy"),
+  asset_count: count.default(0),
+  warning_count: count.default(0),
+  last_active_at: optionalTimestamp,
+  last_scanned_at: optionalTimestamp,
+  checkout,
+});
+const sessionRow = z.object({
+  id,
+  workspace_id: id,
+  agent: z.enum(PEER_CATALOG_AGENTS),
+  title: optionalText,
+  created_at: optionalTimestamp,
+  updated_at: optionalTimestamp,
+  git_branch: optionalText,
+  message_count: count.nullish(),
+  archived: z.boolean(),
+  sidechain: z.boolean(),
+  origin,
+  spawned_by_session_id: relationshipId,
+  forked_from_session_id: relationshipId,
+  availability: z.enum(["readable", "metadata-only"]),
+  readState: readState.optional(),
+  worktree,
+  orchestration,
+});
 const catalog = z.object({
   readStateMarkVersion: z
     .literal(REMOTE_FEATURE_VERSIONS.readStateMarkVersion)
     .optional()
     .catch(undefined),
-  workspaces: z
-    .array(
-      z.object({
-        id,
-        name: z.string(),
-        path: z.string(),
-        status: z.enum(["healthy", "attention"]).default("healthy"),
-        asset_count: count.default(0),
-        warning_count: count.default(0),
-        last_active_at: optionalTimestamp,
-        last_scanned_at: optionalTimestamp,
-        checkout,
-      }),
-    )
-    .max(20_000),
-  sessions: z
-    .array(
-      z.object({
-        id,
-        workspace_id: id,
-        agent: z.enum([
-          "codex",
-          "claude-code",
-          "antigravity",
-          "opencode",
-          "open-claw",
-          "hermes",
-          "grok-build",
-          "devin",
-        ]),
-        title: optionalText,
-        created_at: optionalTimestamp,
-        updated_at: optionalTimestamp,
-        git_branch: optionalText,
-        message_count: count.nullish(),
-        archived: z.boolean(),
-        sidechain: z.boolean(),
-        origin,
-        spawned_by_session_id: relationshipId,
-        forked_from_session_id: relationshipId,
-        availability: z.enum(["readable", "metadata-only"]),
-        readState: readState.optional(),
-        worktree,
-        orchestration,
-      }),
-    )
-    .max(20_000),
+  workspaces: z.array(z.unknown()).max(20_000),
+  sessions: z.array(z.unknown()).max(20_000),
 });
 const label = z.string().min(1).max(1025);
 const questionDetail = z.string().max(8193);
@@ -188,59 +178,71 @@ const questionnaire = z
   })
   .optional()
   .catch(undefined);
-const events = z.object({
-  events: z
-    .array(
-      z.object({
-        id,
-        kind: z.enum(["user-message", "agent-message", "tool-summary"]),
-        timestamp: optionalTimestamp,
-        content: optionalText,
-        turn_id: z
-          .string()
-          .trim()
-          .min(1)
-          .max(256)
-          .nullish()
-          .transform((value) => value ?? undefined),
-        message_phase: z
-          .unknown()
-          .optional()
-          .transform((value) =>
-            value === "commentary" || value === "final_answer" ? value : undefined,
-          ),
-        turn_meta: turnMeta,
-        cli_output: z.literal(true).optional().catch(undefined),
-        tool_name: optionalText,
-        tool_status: optionalText,
-        duration_ms: z.number().nonnegative().nullish(),
-        attachment_count: count,
-        truncated: z.boolean(),
-        questionnaire,
-      }),
-    )
-    .max(100),
+const eventRow = z.object({
+  id,
+  kind: z.enum(PEER_HISTORY_EVENT_KINDS),
+  timestamp: optionalTimestamp,
+  compaction_trigger: z
+    .enum(REMOTE_CONVERSATION_EVENTS.compactionBoundary.triggers)
+    .optional()
+    .catch(undefined),
+  content: optionalText,
+  turn_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .nullish()
+    .transform((value) => value ?? undefined),
+  message_phase: z
+    .unknown()
+    .optional()
+    .transform((value) => (value === "commentary" || value === "final_answer" ? value : undefined)),
+  turn_meta: turnMeta,
+  cli_output: z.literal(true).optional().catch(undefined),
+  tool_name: optionalText,
+  tool_status: optionalText,
+  duration_ms: z.number().nonnegative().nullish(),
+  attachment_count: count,
+  truncated: z.boolean(),
+  questionnaire,
+});
+const eventPage = z.object({
+  events: z.array(z.unknown()).max(100),
   next_cursor: optionalText,
   warnings: z.array(z.string()).max(1000),
 });
+
+function parseRows<Row>(schema: z.ZodType<Row>, input: readonly unknown[]): Row[] {
+  const rows: Row[] = [];
+  for (const item of input) {
+    const result = schema.safeParse(item);
+    if (result.success) rows.push(result.data);
+  }
+  return rows;
+}
+
+function hasDuplicateIds(rows: Array<{ id: string }>): boolean {
+  return new Set(rows.map((item) => item.id)).size !== rows.length;
+}
 
 // A paired host is authorized, not a trusted producer of renderer object shapes.
 // Strip extra fields (including forged local provenance); never expose raw payload errors.
 export function parseRemoteCatalog(input: unknown): RemoteCatalog {
   const result = catalog.safeParse(input);
   if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
-  const data = result.data;
-  const workspaces = new Set(data.workspaces.map((item) => item.id));
-  if (
-    workspaces.size !== data.workspaces.length ||
-    new Set(data.sessions.map((item) => item.id)).size !== data.sessions.length ||
-    data.sessions.some((item) => !workspaces.has(item.workspace_id))
-  )
-    throw new Error("REMOTE_INVALID_RESPONSE");
+  const workspaces = parseRows(workspaceRow, result.data.workspaces);
+  const workspaceIds = new Set(workspaces.map((item) => item.id));
+  // Ambiguous workspace IDs cannot safely provide a parent for the session rows.
+  if (workspaceIds.size !== workspaces.length) throw new Error("REMOTE_INVALID_RESPONSE");
+  const sessions = parseRows(sessionRow, result.data.sessions).filter((item) =>
+    workspaceIds.has(item.workspace_id),
+  );
+  if (hasDuplicateIds(sessions)) throw new Error("REMOTE_INVALID_RESPONSE");
   return {
-    ...data,
-    workspaces: data.workspaces.map((item) => ({ ...item, sources: [] })),
-    sessions: data.sessions.map((item) => ({
+    ...result.data,
+    workspaces: workspaces.map((item) => ({ ...item, sources: [] })),
+    sessions: sessions.map((item) => ({
       ...item,
       spawned_by_session_id:
         item.spawned_by_session_id === item.id ? undefined : item.spawned_by_session_id,
@@ -251,11 +253,9 @@ export function parseRemoteCatalog(input: unknown): RemoteCatalog {
 }
 
 export function parseRemoteEvents(input: unknown): ConversationEventPage {
-  const result = events.safeParse(input);
-  if (
-    !result.success ||
-    new Set(result.data.events.map((item) => item.id)).size !== result.data.events.length
-  )
-    throw new Error("REMOTE_INVALID_RESPONSE");
-  return result.data;
+  const result = eventPage.safeParse(input);
+  if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
+  const events = parseRows(eventRow, result.data.events);
+  if (hasDuplicateIds(events)) throw new Error("REMOTE_INVALID_RESPONSE");
+  return { ...result.data, events };
 }

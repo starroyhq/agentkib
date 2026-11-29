@@ -59,7 +59,7 @@ describe("trusted desktop conversation routes", () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks();
-    await service.shutdown();
+    await service.shutdown("application-quit");
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -735,6 +735,33 @@ describe("trusted desktop conversation routes", () => {
     const revoked = await fetch(nextUrl, { headers: { Origin: "app://bundle" } });
     expect(revoked.status).toBe(403);
     await revoked.arrayBuffer();
+  });
+
+  it("keeps the renderer's allowed artifact origin stable while rotating desktop tickets", async () => {
+    const origin = await service.prepareArtifactOrigin();
+    expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(service.previewPorts()).toContain(Number(new URL(origin!).port));
+    await writeFile(join(directory, "report.html"), "<h1>Desktop report</h1>");
+    async function issueReport() {
+      const files = await service.localRequest("/files/list?workspaceId=w");
+      const artifactId = (files.body as { entries: { id: string; name: string }[] }).entries.find(
+        (entry) => entry.name === "report.html",
+      )!.id;
+      const result = await service.localRequest("/artifact-tickets", {
+        workspaceId: "w",
+        artifactId,
+      });
+      expect(result.status).toBe(200);
+      return (result.body as { url: string }).url;
+    }
+    const previous = await issueReport();
+    await service.shutdown();
+    const current = await issueReport();
+    expect(new URL(current).origin).toBe(origin);
+    expect((await fetch(previous, { headers: { Origin: "app://bundle" } })).status).toBe(410);
+    const response = await fetch(current, { headers: { Origin: "app://bundle" } });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("Desktop report");
   });
 
   it.each(["create", "release", "reconcile"])(

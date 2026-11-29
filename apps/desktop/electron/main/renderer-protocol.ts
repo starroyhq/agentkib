@@ -1,12 +1,16 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { app, protocol } from "electron";
-import { LOCAL_PREVIEW_FRAME_SOURCES } from "./live-preview-frames";
+import { DESKTOP_LIVE_PREVIEW_ORIGIN, type DesktopLivePreview } from "./desktop-live-preview";
 
-export async function registerRendererProtocol(): Promise<void> {
+export async function registerRendererProtocol(
+  livePreview: DesktopLivePreview,
+  artifactOrigin: () => Promise<string | undefined>,
+): Promise<void> {
   const rendererRoot = path.resolve(app.getAppPath(), "dist");
   await protocol.handle("app", async (request) => {
     const url = new URL(request.url);
+    if (livePreview.respondsTo(url)) return livePreview.response(request);
     if (url.host !== "bundle") return new Response("Not found", { status: 404 });
 
     const relativePath = decodeURIComponent(url.pathname).replace(/^\/+/, "") || "index.html";
@@ -24,13 +28,38 @@ export async function registerRendererProtocol(): Promise<void> {
       contents = await readFile(assetPath);
     }
 
+    const origin =
+      path.extname(assetPath) === ".html"
+        ? await artifactOrigin().catch(() => undefined)
+        : undefined;
     return new Response(contents as unknown as BodyInit, {
       headers: {
         "content-type": contentType(assetPath),
-        "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:*; media-src blob: http://127.0.0.1:*; frame-src http://127.0.0.1:* ${LOCAL_PREVIEW_FRAME_SOURCES}; font-src 'self' data:; connect-src 'self'; object-src 'none'`,
+        "content-security-policy": rendererContentSecurityPolicy(origin),
       },
     });
   });
+}
+
+export function rendererContentSecurityPolicy(artifactOrigin?: string): string {
+  const artifact =
+    artifactOrigin && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(artifactOrigin)
+      ? ` ${artifactOrigin}`
+      : "";
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob:${artifact}`,
+    `media-src blob:${artifact}`,
+    `frame-src ${DESKTOP_LIVE_PREVIEW_ORIGIN}${artifact}`,
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
 }
 
 function isWithin(root: string, candidate: string): boolean {

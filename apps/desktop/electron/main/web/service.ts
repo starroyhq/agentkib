@@ -706,6 +706,7 @@ export class WebAccessService {
   private previewOrigin = "";
   private previewServer?: Server;
   private desktopPreviewServer?: Server;
+  private desktopPreviewPinned = false;
   /** Remote browsers' web preview, on the same isolated origin as artifact previews. */
   private livePreview?: LivePreviewService;
   private relay?: RelayManager;
@@ -885,7 +886,7 @@ export class WebAccessService {
       const sessionId = this.field(body.sessionId);
       const lease = await this.workspaceFileLease();
       const { scope } = await this.localArtifactScope(sessionId, lease);
-      await this.startDesktopPreview();
+      await this.startPreview(true);
       const artifacts = this.desktopArtifacts;
       if (!artifacts) throw new Error(REMOTE_ERROR_CODES.previewUnavailable);
       if (body.operation === "files") {
@@ -1378,7 +1379,7 @@ export class WebAccessService {
         path.includes(REMOTE_ROUTE.codexContextOptions) ||
         path.includes(REMOTE_ROUTE.managedResources)
       )
-        await this.startDesktopPreview();
+        await this.startPreview(true);
       const bytes = upload ?? Buffer.from(body === undefined ? "" : JSON.stringify(body));
       if (upload && upload.byteLength > 25 * 1024 * 1024)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentTooLarge);
@@ -2836,9 +2837,13 @@ export class WebAccessService {
     this.artifacts?.clear();
     this.desktopArtifacts?.clear();
     this.livePreview?.close();
-    const previews = [this.previewServer, this.desktopPreviewServer];
+    const keepDesktopPreview = this.desktopPreviewPinned && invalidation !== "application-quit";
+    const previews = [
+      this.previewServer,
+      keepDesktopPreview ? undefined : this.desktopPreviewServer,
+    ];
     this.previewServer = undefined;
-    this.desktopPreviewServer = undefined;
+    if (!keepDesktopPreview) this.desktopPreviewServer = undefined;
     this.artifacts = undefined;
     this.desktopArtifacts = undefined;
     this.livePreview = undefined;
@@ -3026,25 +3031,23 @@ export class WebAccessService {
     this.artifacts?.setOrigins(appOrigin, previewOrigin, [`http://127.0.0.1:${this.config.port}`]);
     await saved;
   }
-  private async startPreview() {
-    if (this.previewServer) return;
-    if (this.previewStarting) return this.previewStarting;
-    this.previewStarting = this.createPreview();
-    try {
-      await this.previewStarting;
-    } finally {
-      this.previewStarting = undefined;
-    }
+  async prepareArtifactOrigin() {
+    this.desktopPreviewPinned = true;
+    await this.startPreview(true);
+    return this.desktopArtifacts?.previewOrigin;
   }
-  private async startDesktopPreview() {
-    if (this.desktopPreviewServer) return;
-    if (this.desktopPreviewStarting) return this.desktopPreviewStarting;
-    this.desktopPreviewStarting = this.createPreview(true);
-    try {
-      await this.desktopPreviewStarting;
-    } finally {
-      this.desktopPreviewStarting = undefined;
-    }
+  previewPorts() {
+    return reservedPreviewPorts(this.config.port, this.previewServer, this.desktopPreviewServer);
+  }
+  private async startPreview(desktop = false) {
+    if (desktop ? this.desktopArtifacts : this.previewServer) return;
+    if (desktop)
+      return (this.desktopPreviewStarting ??= this.createPreview(true).finally(() => {
+        this.desktopPreviewStarting = undefined;
+      }));
+    return (this.previewStarting ??= this.createPreview().finally(() => {
+      this.previewStarting = undefined;
+    }));
   }
   private async createPreview(desktop = false) {
     let artifacts: ArtifactService;
@@ -3057,13 +3060,13 @@ export class WebAccessService {
             ancestors: artifacts.frameAncestors(),
           }),
           authorize: (deviceId) => this.livePreviewAllowed(deviceId),
-          reservedPorts: () =>
-            reservedPreviewPorts(this.config.port, this.previewServer, this.desktopPreviewServer),
+          reservedPorts: () => this.previewPorts(),
         });
     const { server, previewOrigin } = await startFilePreviewServer(
-      () => artifacts,
+      () => (desktop ? this.desktopArtifacts : artifacts),
       live,
       this.json.bind(this),
+      desktop ? this.desktopPreviewServer : undefined,
     );
     artifacts = new ArtifactService({
       bytesPerSecond: this.config.previewBytesPerSecond,

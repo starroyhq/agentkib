@@ -119,6 +119,7 @@ import {
   resolveArtifactReference,
   startFilePreviewServer,
   workspaceFileLease,
+  workspaceFileScope,
   type WorkspaceFileLease,
 } from "./workspace-file-scope";
 import type { HostScopeReplica } from "./scope-replica";
@@ -3151,12 +3152,6 @@ export class WebAccessService {
   }
   private workspaceFileLease = (verified = false) =>
     workspaceFileLease(this.options.scopeReplica?.(), verified);
-  private async fileScopeFor(device: WebDevice, workspaceId: string, lease?: WorkspaceFileLease) {
-    const roots = await this.fileRoots(device, lease);
-    if (!roots.some((w) => w.id === workspaceId))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    return { deviceId: device.id, workspaceId };
-  }
   private async files(res: ConversationResponse, hash: string, path: string, url: URL) {
     const grant = () => this.grant(hash, REMOTE_CAPABILITIES.device.files);
     const device = grant();
@@ -3184,7 +3179,8 @@ export class WebAccessService {
       return { workspaces: roots.map(({ id, name }) => ({ id, name })) };
     }
     const workspaceId = this.field(url.searchParams.get("workspaceId"));
-    const scope = await this.fileScopeFor(device, workspaceId, lease);
+    const roots = await this.fileRoots(device, lease);
+    const scope = workspaceFileScope(device.id, workspaceId, roots);
     if (path === REMOTE_ROUTE.diff) {
       if (!(await this.workspaceAllowed(workspaceId, device, this.admission)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -7534,7 +7530,8 @@ export class WebAccessService {
         const workspaceId = this.field(body.workspaceId);
         const device = this.grant(hash, REMOTE_CAPABILITIES.device.files);
         const lease = await this.workspaceFileLease(true);
-        const scope = await this.fileScopeFor(device, workspaceId, lease);
+        const roots = await this.fileRoots(device, lease);
+        const scope = workspaceFileScope(device.id, workspaceId, roots);
         this.grant(hash, REMOTE_CAPABILITIES.device.files);
         const artifacts = this.artifactsFor(scope.deviceId);
         if (!artifacts) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.previewUnavailable);

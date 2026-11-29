@@ -41,6 +41,16 @@ export async function workspaceFileLease(
   };
 }
 
+export function workspaceFileScope(
+  deviceId: string,
+  workspaceId: string,
+  roots: readonly { id: string }[],
+): ArtifactScope {
+  if (!roots.some((root) => root.id === workspaceId))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  return { deviceId, workspaceId };
+}
+
 export async function startFilePreviewServer(
   artifactService: () => ArtifactService,
   live: LivePreviewService | undefined,

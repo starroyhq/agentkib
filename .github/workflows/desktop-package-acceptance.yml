@@ -1,19 +1,32 @@
-name: Desktop package acceptance
+name: Desktop upgrade acceptance
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      previous_version:
+        description: Stable desktop version to install first, without the v prefix
+        type: string
+        required: true
+      expected_latest:
+        description: Expected latest stable version, without the v prefix (optional)
+        type: string
+      macos_only:
+        description: Run only the macOS ARM64 upgrade
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  at01:
-    name: AT01 packaged desktop (macOS arm64)
-    runs-on: macos-15
+  upgrade:
+    name: Upgrade on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.macos_only && '["macos-15"]' || '["macos-15","windows-2025"]') }}
     steps:
       - name: Checkout selected revision
         uses: actions/checkout@v7
@@ -21,28 +34,34 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Verify native runner architecture
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install desktop automation client
         shell: bash
-        run: test "$(uname -m)" = arm64
-
-      - name: Setup quality environment
-        uses: ./.github/actions/setup-quality
-
-      - name: Build desktop application
-        timeout-minutes: 10
-        run: pnpm --filter @agentkib/desktop build:electron
-
-      - name: Package the macOS arm64 application
-        timeout-minutes: 10
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: pnpm --filter @agentkib/desktop exec electron-builder --mac --arm64 --dir --publish never -c.mac.identity=null
-
-      - name: Verify AT01 in the packaged desktop
-        timeout-minutes: 6
-        shell: bash
+        timeout-minutes: 3
         run: |
           set -euo pipefail
-          app="$PWD/apps/desktop/release-electron/mac-arm64/AgentKib.app/Contents/MacOS/AgentKib"
-          test -x "$app"
-          node .github/scripts/run-desktop-acceptance.mjs "$app"
+          version="$(node -p 'require("./package.json").devDependencies["playwright-core"]')"
+          npm install --prefix "$RUNNER_TEMP/upgrade-tools" --ignore-scripts --no-audit --no-fund "playwright-core@$version"
+
+      - name: Install and update the official desktop package
+        timeout-minutes: 18
+        env:
+          UPGRADE_ROOT: ${{ runner.temp }}/desktop-upgrade
+          UPGRADE_PLAYWRIGHT_MODULE: ${{ runner.temp }}/upgrade-tools/node_modules/playwright-core
+          UPGRADE_PREVIOUS_VERSION: ${{ inputs.previous_version }}
+          UPGRADE_EXPECTED_LATEST: ${{ inputs.expected_latest }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/run-desktop-upgrade-acceptance.mjs
+
+      - name: Upload upgrade evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-upgrade-${{ runner.os == 'macOS' && 'macos-arm64' || 'windows-x64' }}
+          path: ${{ runner.temp }}/desktop-upgrade/results/
+          if-no-files-found: warn
+          retention-days: 7

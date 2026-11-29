@@ -245,7 +245,14 @@ function createHost({
     if (path === "events") return Response.json({ events, warnings: [] });
     if (path === "live") return Response.json(state.live);
     if (path === "managed/capabilities")
-      return Response.json({ sessionId: "session", features: state.features });
+      return Response.json({
+        sessionId: "session",
+        ...(state.live.execution && {
+          execution: state.live.execution,
+          executionMode: state.live.executionMode,
+        }),
+        features: state.features,
+      });
     if (path === "managed/settings") return Response.json(state.settings);
     if (path === "managed/inspect")
       return Response.json({ sessionId: "session", handoffFingerprint: "verified-history" });
@@ -362,6 +369,129 @@ describe("idle Claude settings and retirement", () => {
     expect(screen.queryByRole("menu", { name: "工具权限" })).not.toBeInTheDocument();
     expect(state.mutations).toHaveLength(0);
   });
+
+  it.each([false, true])(
+    "clears managed settings until the new terminal snapshot (external owner observed: %s)",
+    async (externalOwnerObserved) => {
+      const { state, fetcher } = createHost();
+      state.settings.executionMode = "claude-managed";
+      state.live.execution = { owner: "agentkib", observed: true, confidence: "live" };
+      await openSession();
+      expect(
+        await screen.findByRole("button", { name: "选择推理强度: Host Claude · 中" }),
+      ).toBeVisible();
+      expect(screen.getByRole("button", { name: "工具权限: 手动审批" })).toBeVisible();
+
+      const respond = fetcher.getMockImplementation()!;
+      const writable = {
+        model: unavailable,
+        effort: unavailable,
+        permissionMode: unavailable,
+        restoreDefaults: unavailable,
+        mode: unavailable,
+        policy: unavailable,
+        serviceTier: unavailable,
+      };
+      async function checkUnobservedSettings(observation: Partial<Live>) {
+        let signalRead!: () => void;
+        const readStarted = new Promise<void>((resolve) => (signalRead = resolve));
+        let finishRead!: (response: Response) => void;
+        const heldRead = new Promise<Response>((resolve) => (finishRead = resolve));
+        const revision = state.live.revision + 1;
+        fetcher.mockImplementation((...args) => {
+          if (
+            state.live.revision === revision &&
+            new URL(String(args[0]), "http://localhost").pathname.endsWith("/managed/settings")
+          ) {
+            signalRead();
+            return heldRead.then((response) => response.clone());
+          }
+          return respond(...args);
+        });
+        state.settings = {
+          ...state.settings,
+          executionMode: observation.executionMode ?? state.live.executionMode,
+          revision,
+          available: false,
+          applicationStatus: "unknown",
+          current: {},
+          defaults: {},
+          options: { models: [], permissionModes: [], policies: [], serviceTiers: [] },
+          writable,
+        };
+        state.live = {
+          ...state.live,
+          ...observation,
+          revision,
+          settings: state.settings,
+          permission: { mode: null },
+          sendEnabled: false,
+          stopEnabled: false,
+          terminalSend: false,
+        };
+        await reportNativeSettings(state);
+        await readStarted;
+        const expectUnavailable = () => {
+          expect(screen.queryByRole("button", { name: /Host Claude|推理强度:.*· 中/ })).toBeNull();
+          expect(screen.queryByRole("button", { name: "工具权限: 手动审批" })).toBeNull();
+          expect(
+            screen.getByRole("button", { name: /^(模型设置|选择模型|模型)(?::|$)/ }),
+          ).toBeDisabled();
+          expect(screen.getByRole("button", { name: "工具权限" })).toBeDisabled();
+        };
+        expectUnavailable();
+        fetcher.mockImplementation(respond);
+        await act(async () => finishRead(Response.json(state.settings)));
+        expectUnavailable();
+      }
+      if (externalOwnerObserved)
+        await checkUnobservedSettings({
+          executionLocation: "external",
+          execution: { owner: "external", observed: false, confidence: "inferred" },
+          reason: "claude-owner-busy",
+        });
+
+      const lease = "terminal-lease";
+      state.features.settings = unavailable;
+      state.features.send = unavailable;
+      await checkUnobservedSettings({
+        status: "unsupported",
+        executionMode: "claude-follower",
+        executionLocation: null,
+        execution: { owner: null, observed: false, confidence: "unknown" },
+        connectionGeneration: lease,
+        reason: "claude-bridge-disconnected",
+      });
+
+      state.settings = {
+        ...state.settings,
+        revision: state.live.revision + 1,
+        available: true,
+        executionMode: "claude-follower",
+        applicationStatus: "confirmed",
+        current: { modelId: "claude-fable-5-2", permissionMode: "acceptEdits" },
+      };
+      state.live = {
+        ...state.live,
+        revision: state.settings.revision,
+        status: "idle",
+        settings: state.settings,
+        executionMode: "claude-follower",
+        executionLocation: "terminal",
+        execution: { owner: "terminal", observed: true, confidence: "live" },
+        connectionGeneration: lease,
+        permission: { mode: "acceptEdits" },
+        reason: undefined,
+        terminalSend: true,
+        sendEnabled: true,
+      };
+      state.features.send = available;
+      await reportNativeSettings(state);
+      expect(screen.getByRole("button", { name: "模型: Fable 5.2" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "工具权限: 自动接受编辑" })).toBeVisible();
+      expect(state.mutations).toHaveLength(0);
+    },
+  );
 
   it("reuses the loaded native catalog when the user opens the model picker", async () => {
     const { fetcher } = createHost();

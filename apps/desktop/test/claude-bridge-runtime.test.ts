@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -27,6 +27,7 @@ import {
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { ConversationHub } from "../electron/main/conversation-hub";
@@ -1956,24 +1957,60 @@ describe.skipIf(process.platform !== "darwin")(
       expect(reconnected.body.bindingId).toBe(priorBinding);
       binding = reconnected.body;
       seq = 0;
-      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      const unobservedSettings = { available: false, applicationStatus: "unknown", current: {} };
+      const pendingSettings = await settings();
+      expect(pendingSettings).toMatchObject({
+        status: 200,
+        body: { executionMode: "claude-follower", ...unobservedSettings },
+      });
+      expect(pendingSettings.body).not.toHaveProperty("historicalSettings");
+      expect(await live()).toMatchObject({
+        executionMode: "claude-follower",
+        status: "unsupported",
+        permission: { mode: null },
+        settings: unobservedSettings,
+        modelPickerEnabled: false,
+      });
+
+      sourceBytes +=
+        JSON.stringify({
+          type: "permission-mode",
+          permissionMode: "acceptEdits",
+          sessionId: nativeId,
+          cwd: workspace,
+          timestamp: "2026-10-16T00:02:00Z",
+        }) + "\n";
+      writeFileSync(source, sourceBytes);
+      await events({
+        type: "snapshot",
+        snapshot: { ...snapshot, instanceId, model: "claude-sonnet-4-5" },
+      });
       expect(await live()).toMatchObject({
         executionMode: "claude-follower",
         executionLocation: "terminal",
         execution: { owner: "terminal", observed: true },
         status: "idle",
+        permission: { mode: "acceptEdits" },
       });
       expect(await capabilities()).toMatchObject({
         body: { executionMode: "claude-follower", features: { settings: { available: false } } },
       });
-      expect(await settings()).toMatchObject({ body: { executionMode: "claude-follower" } });
+      expect(await settings()).toMatchObject({
+        status: 200,
+        body: {
+          executionMode: "claude-follower",
+          available: true,
+          applicationStatus: "confirmed",
+          current: { modelId: "claude-sonnet-4-5", permissionMode: "acceptEdits" },
+        },
+      });
       expect(await catalogRow()).toMatchObject({
         continuation: { executionLocation: "terminal", status: "idle" },
       });
       await expectWorker("terminal");
     });
 
-    it("retires cold settings without a proven turn and hands back only after a dispatched input settles", async () => {
+    it("keeps a handed-back owner released and its report pending when the first snapshot fails", async () => {
       const local = "agentkib-local-owner";
       await connect({ pluginVersion: "0.5.17", handover: true });
       await disconnectTerminalForAdoption();
@@ -2031,6 +2068,7 @@ describe.skipIf(process.platform !== "darwin")(
         completionObserved: false,
         ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
       });
+      await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
 
       const inputId = claimDispatched("send", before.runtimeBootId);
       mockResumedTerminal(managedRecord);
@@ -2057,6 +2095,10 @@ describe.skipIf(process.platform !== "darwin")(
       ).toMatchObject({ status: "unknown", ack: null });
 
       finishManagedCommand(data, inputId, { accepted: false, controlOutcome: "not-dispatched" });
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      const host = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const report = { id: randomUUID(), text: "One synthetic pending Worker report" };
+      host.addReport(sessionId, local, report.text, report.id);
       const resumed = await reconnect();
       expect(resumed.status).toBe(200);
       expect(resumed.body.bindingId).toBe(binding.bindingId);
@@ -2065,13 +2107,75 @@ describe.skipIf(process.platform !== "darwin")(
       binding = resumed.body;
       instanceId = resumedInstance;
       seq = 0;
-      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      const firstSnapshot = {
+        ...lease(),
+        events: [
+          { seq: ++seq, event: { type: "snapshot", snapshot: { ...snapshot, instanceId } } },
+        ],
+      };
+      // Fail before delivery to the real bridge. The reconnect and later retry use its socket.
+      const unavailableSocket = join(dirname(ticket.socketPath), "snapshot-503.sock");
+      const unavailable = createServer((req, res) => {
+        req.resume();
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "service_unavailable" }));
+      });
+      await new Promise<void>((resolve, reject) => {
+        unavailable.once("error", reject);
+        unavailable.listen(unavailableSocket, resolve);
+      });
+      try {
+        expect(
+          await plugin(CLAUDE_BRIDGE_PATHS.events, firstSnapshot, true, unavailableSocket),
+        ).toMatchObject({ status: 503 });
+      } finally {
+        await new Promise<void>((resolve) => unavailable.close(() => resolve()));
+      }
+
+      const bridgeStatus = () =>
+        rpc("claude.managed", { operation: "bridge-status", sessionId, deviceId: local });
+      const managedLock = join(data, "claude-managed", `${sessionId}.lock`);
+      expect(await bridgeStatus()).toMatchObject({ connected: false, hasBinding: true });
+      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({ released: true });
+      expect(existingFileLeaseBusy(managedLock)).toBe(false);
+      expect(host.peek(sessionId)?.work).toMatchObject([
+        { kind: "report", status: "pending", workerReportIds: [report.id] },
+      ]);
+
+      for (let retry = 0; retry < 2; retry++) {
+        expect(await plugin(CLAUDE_BRIDGE_PATHS.events, firstSnapshot)).toMatchObject({
+          status: 200,
+          body: { ackSeq: 1 },
+        });
+      }
+      expect(await bridgeStatus()).toMatchObject({ connected: true, hasBinding: true });
       expect(await live()).toMatchObject({
         executionMode: "claude-follower",
         execution: { owner: "terminal", observed: true },
         status: "idle",
         sendEnabled: true,
       });
+      const pollReports = async (reportAckIds: string[]) => {
+        const result = await plugin<{ lead: { reports: unknown[] } }>(
+          CLAUDE_BRIDGE_PATHS.commands,
+          {
+            ...lease(),
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+            reportAckIds,
+          },
+        );
+        expect(result.status, JSON.stringify(result.body)).toBe(200);
+        return result.body.lead.reports;
+      };
+      expect(await pollReports([])).toEqual([report]);
+      expect(host.peek(sessionId)?.work).toEqual([]);
+      expect(await pollReports([report.id])).toEqual([]);
+      expect(await pollReports([report.id])).toEqual([]);
+      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({ released: true });
+      expect(existingFileLeaseBusy(managedLock)).toBe(false);
+      expect(send).not.toHaveBeenCalled();
     });
 
     it("waits for the managed CLI to exit before handing an active turn back to the resumed terminal", async () => {

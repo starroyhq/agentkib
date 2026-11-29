@@ -1305,14 +1305,12 @@ describe("composer sending shortcuts", () => {
     await waitFor(() => expect(sendButton).not.toHaveAttribute("aria-busy", "true"));
   });
 
-  it("shows an unconfirmed floating notice with an explicit unlock action while keeping the draft selectable", () => {
+  it("keeps the draft selectable and omits the yellow send outcome notice while send is fenced", () => {
     const receipt = {
       requestId: "req-unconfirmed",
       sessionId: "session",
       kind: "send",
     } as const;
-    const continueOutcome = vi.fn();
-    let canContinue = false;
     doubles.session.locale = "zh-CN";
     doubles.session.t = {
       message: "输入消息",
@@ -1321,21 +1319,25 @@ describe("composer sending shortcuts", () => {
     } as SessionController["t"];
     doubles.session.selectedOutcomes = [receipt];
     doubles.session.blocksOutcome = (kind) => kind === "send";
-    doubles.session.canContinueOutcome = () => canContinue;
-    doubles.session.continueOutcome = continueOutcome;
+    doubles.session.canContinueOutcome = () => false;
 
     const { rerender } = render(<SessionComposer />);
     const input = screen.getByRole("textbox", { name: "输入消息" });
     expect(input).toHaveAttribute("readonly");
     expect(input).not.toBeDisabled();
-    expect(screen.getByText(/上次发送结果尚未确认.*正在核对状态/)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
+    expect(screen.queryByText(/不会自动重发|上次发送结果尚未确认/)).not.toBeInTheDocument();
 
-    canContinue = true;
+    doubles.session.canContinueOutcome = () => true;
     rerender(<SessionComposer />);
-    const unlock = screen.getByRole("button", { name: "已核对，解锁输入" });
-    expect(unlock).toBeEnabled();
-    fireEvent.click(unlock);
-    expect(continueOutcome).toHaveBeenCalledExactlyOnceWith("req-unconfirmed");
+    expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+
+    doubles.session.selectedOutcomes = [];
+    doubles.session.blocksOutcome = () => false;
+    rerender(<SessionComposer />);
+    expect(input).not.toHaveAttribute("readonly");
   });
 });

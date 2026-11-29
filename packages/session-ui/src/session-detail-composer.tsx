@@ -99,6 +99,39 @@ export function BasicSessionComposer({
   );
 }
 
+export function noticeHandledExternally({
+  agent,
+  accessMode,
+  live,
+  notice,
+  noticeSource,
+  noticeReason,
+  hasSeparateBanner,
+}: {
+  agent?: string;
+  accessMode?: NonNullable<Access["device"]>["accessMode"];
+  live?: Pick<Live, "approvals" | "questions">;
+  notice?: string;
+  noticeSource?: string;
+  noticeReason?: string;
+  hasSeparateBanner: boolean;
+}): boolean {
+  const handledByInteraction =
+    (noticeSource === "approve" || noticeSource === "answer") &&
+    !!(live?.approvals.length || live?.questions?.length);
+  const handledBySettings =
+    notice === "notDispatched" &&
+    ((agent === "codex" &&
+      (noticeReason === "unsupported-model" || noticeReason === "unsupported-effort")) ||
+      (agent === "claude-code" &&
+        accessMode === "full" &&
+        (noticeReason === "claude-model-unsupported" ||
+          noticeReason === "claude-effort-unsupported")) ||
+      (agent === "devin" && DEVIN_TURN_REASONS.includes(noticeReason ?? "")));
+  const handledByBanner = hasSeparateBanner && notice === "uncertain";
+  return handledByInteraction || handledBySettings || handledByBanner;
+}
+
 export function SessionDetailComposerNotices({
   agent,
   accessMode,
@@ -122,26 +155,19 @@ export function SessionDetailComposerNotices({
   noticeText?: string;
   hasSeparateBanner: boolean;
 }) {
-  const handledByInteraction =
-    (noticeSource === "approve" || noticeSource === "answer") &&
-    !!(live?.approvals.length || live?.questions?.length);
-  const handledBySettings =
-    notice === "notDispatched" &&
-    ((agent === "codex" &&
-      (noticeReason === "unsupported-model" || noticeReason === "unsupported-effort")) ||
-      (agent === "claude-code" &&
-        accessMode === "full" &&
-        (noticeReason === "claude-model-unsupported" ||
-          noticeReason === "claude-effort-unsupported")) ||
-      (agent === "devin" && DEVIN_TURN_REASONS.includes(noticeReason ?? "")));
-  const handledByBanner = hasSeparateBanner && notice === "uncertain";
   const showNotice =
     notice &&
     notice !== "accepted" &&
     noticeReason !== "antigravity-acp-disabled" &&
-    !handledByInteraction &&
-    !handledBySettings &&
-    !handledByBanner;
+    !noticeHandledExternally({
+      agent,
+      accessMode,
+      live,
+      notice,
+      noticeSource,
+      noticeReason,
+      hasSeparateBanner,
+    });
   const bannerClass = "mx-auto w-full max-w-3xl px-3 text-xs leading-5 text-muted-foreground";
   return (
     <>

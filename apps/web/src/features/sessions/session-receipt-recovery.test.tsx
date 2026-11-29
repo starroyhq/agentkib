@@ -35,7 +35,7 @@ it.each(["adopt", "release", "reconcile"] as const)(
 
     view.rerender(panel(expired));
     const choice = screen.getByRole("button", { name: "Continue" });
-    expect(choice).toHaveAttribute("title", "Previous result unconfirmed");
+    expect(choice).not.toHaveAttribute("title");
     fireEvent.click(choice);
     expect(continueOutcome).toHaveBeenCalledExactlyOnceWith(saved.requestId);
 

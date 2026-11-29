@@ -71,28 +71,12 @@ describe("Codex capability reasons", () => {
   });
 
   it.each([
-    [
-      "zh-CN",
-      "无法确认 Codex 版本，目前仅可查看。请检查 Codex CLI 后刷新重试。",
-      "无法确认这条会话是否正在 Codex 中使用，目前仅可查看。请刷新重试。",
-    ],
-    [
-      "zh-Hant",
-      "無法確認 Codex 版本，目前僅可查看。請檢查 Codex CLI 後重新整理再試。",
-      "無法確認這段對話是否正在 Codex 中使用，目前僅可查看。請重新整理再試。",
-    ],
-    [
-      "en-US",
-      "The Codex version could not be confirmed. This session is view only. Check Codex CLI, then refresh to retry.",
-      "Could not confirm whether this session is in use in Codex. It remains view only. Refresh to retry.",
-    ],
-    [
-      "ja-JP",
-      "Codex のバージョンを確認できないため、この会話は閲覧のみです。Codex CLI を確認してから再読み込みしてください。",
-      "この会話が Codex で使用中か確認できないため、閲覧のみです。再読み込みしてお試しください。",
-    ],
+    ["zh-CN", "Codex 版本未确认，仅供查看", "Codex 占用状态未确认，仅供查看"],
+    ["zh-Hant", "Codex 版本未確認，僅供查看", "Codex 佔用狀態未確認，僅供查看"],
+    ["en-US", "Codex version unconfirmed, read-only", "Codex usage unconfirmed, read-only"],
+    ["ja-JP", "Codex バージョン未確認（閲覧のみ）", "Codex の使用状況未確認（閲覧のみ）"],
   ] as const)(
-    "keeps failed version and owner checks view only with specific recovery advice in %s",
+    "keeps failed version and owner checks view only with short status phrases in %s",
     (locale, version, ownership) => {
       expect(sessionReason(locale, "codex-cli-version-unavailable")).toEqual({ text: version });
       expect(sessionReason(locale, "codex-owner-check-unavailable")).toEqual({ text: ownership });
@@ -145,21 +129,19 @@ describe("Codex capability reasons", () => {
   });
 
   it.each([
-    ["zh-CN", "已保存请求", "不会自动重发", "勿重复提交"],
-    ["zh-Hant", "已儲存請求", "不會自動重傳", "勿重複提交"],
-    ["en-US", "saved request", "not be sent again automatically", "do not resubmit"],
-    ["ja-JP", "保存済みリクエスト", "自動で再送しません", "再送しないでください"],
-  ] as const)(
-    "requires checking an unknown outcome without resending in %s",
-    (locale, request, noAutomaticResend, noResubmit) => {
-      const reason = sessionReason(locale, "control-outcome-unconfirmed").text;
-      expect(reason).toContain(request);
-      expect(reason).toContain(noAutomaticResend);
-      expect(reason).toContain(noResubmit);
-      expect(dictionaries[locale].controlUnconfirmed).toContain(noResubmit);
-      expect(dictionaries[locale].uncertain).toContain(request);
-    },
-  );
+    ["zh-CN", "结果未确认"],
+    ["zh-Hant", "結果未確認"],
+    ["en-US", "Outcome unconfirmed"],
+    ["ja-JP", "結果未確認"],
+  ] as const)("keeps unknown outcome status concise without prose in %s", (locale, expected) => {
+    const banned =
+      /不会自动重发|勿重复提交|請重新整理|不会自動重傳|勿重複提交|do not resubmit|automatically|自動で再送|再送しないで/i;
+    const reason = sessionReason(locale, "control-outcome-unconfirmed").text;
+    expect(reason).toBe(expected);
+    expect(reason).not.toMatch(banned);
+    expect(dictionaries[locale].controlUnconfirmed).toBe(expected);
+    expect(dictionaries[locale].uncertain).toBe(expected);
+  });
   it.each(locales)(
     "explains state restrictions without reporting a read failure in %s",
     (locale) => {
@@ -261,7 +243,7 @@ describe("reasons a Claude session was stopped for", () => {
 
   it("keeps general unknown outcomes separate from stopped Claude sessions", () => {
     expect(sessionReason("en-US", "control-outcome-unconfirmed")).toEqual({
-      text: "The previous outcome is unconfirmed. Refresh to check the saved request; do not resubmit. It will not be sent again automatically.",
+      text: "Outcome unconfirmed",
     });
     expect(sessionReason("en-US", "codex-connection-failed").technical).toBeUndefined();
     expect(sessionReason("en-US", "Claude process exited (1)").technical).toBe(

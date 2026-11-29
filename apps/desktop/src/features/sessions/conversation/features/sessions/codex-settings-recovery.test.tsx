@@ -453,7 +453,7 @@ describe("Codex settings recovery on desktop", () => {
     });
     mounted.rerender(controls("pending"));
     const trigger = screen.getByRole("button", { name: /Listed model · Low/ });
-    const message = "Settings outcome needs checking. Wait before retrying.";
+    const message = "Settings outcome unconfirmed";
     const feedback = screen.getByText(message);
     expect(feedback.closest("[role=alert]")).toHaveClass("absolute", "bottom-full");
     expect(trigger).toBeEnabled();

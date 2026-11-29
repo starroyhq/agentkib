@@ -48,7 +48,7 @@ const zh = {
   missingCapabilities:
     "Claude Code {version} 暂时不支持连接终端。可以继续在终端里使用，AgentKib 后续版本会适配。",
   identityMismatch: "目标终端与所选会话不匹配。请在所选会话的终端重新连接。",
-  connectionUnconfirmed: "上次操作结果尚未确认。请先核对终端状态，再重新连接。",
+  connectionUnconfirmed: "终端结果未确认",
   managedUnconfirmed: "结果未确认",
   reconcileOutcome: "核对",
   connectionLimit: "终端连接数量已达上限。请先断开不再使用的连接，再重试。",
@@ -151,7 +151,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
     missingCapabilities:
       "Claude Code {version} 暫時不支援連接終端。可以繼續在終端裡使用，AgentKib 後續版本會適配。",
     identityMismatch: "目標終端與所選對話不符。請在所選對話的終端重新連接。",
-    connectionUnconfirmed: "上次操作結果尚未確認。請先核對終端狀態，再重新連接。",
+    connectionUnconfirmed: "終端結果未確認",
     managedUnconfirmed: "結果未確認",
     reconcileOutcome: "核對",
     connectionLimit: "終端連線數量已達上限。請先中斷不再使用的連線，再重試。",
@@ -257,8 +257,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
       "Claude Code {version} does not currently support connecting a terminal. You can keep using it in the terminal; a future AgentKib release will add support.",
     identityMismatch:
       "The terminal does not match the selected session. Reconnect from that session’s terminal.",
-    connectionUnconfirmed:
-      "The previous outcome is unconfirmed. Check the terminal state before reconnecting.",
+    connectionUnconfirmed: "Outcome unconfirmed",
     managedUnconfirmed: "Result unconfirmed",
     reconcileOutcome: "Verify",
     connectionLimit:
@@ -376,8 +375,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
       "Claude Code {version} は現在ターミナル接続に対応していません。ターミナルでは引き続き利用できます。AgentKib の今後のバージョンで対応します。",
     identityMismatch:
       "ターミナルが選択した会話と一致しません。その会話のターミナルから再接続してください。",
-    connectionUnconfirmed:
-      "前回の操作結果が未確認です。ターミナルの状態を確認してから再接続してください。",
+    connectionUnconfirmed: "結果未確認",
     managedUnconfirmed: "結果は未確認",
     reconcileOutcome: "確認",
     connectionLimit:
@@ -533,7 +531,7 @@ const webStatus: Record<
     permissionUnconfirmed: "当前审批状态尚未核实。",
     sendUnverified: "当前会话仅供查看。",
     attachments: "当前会话无法发送附件。",
-    connectionUnconfirmed: "上次操作结果尚未确认。",
+    connectionUnconfirmed: "终端结果未确认",
     cliTooOld: "Claude Code {version} 低于连接所需版本 {minimum}。",
     pluginOutdated: "终端插件版本低于连接要求。",
   },
@@ -546,7 +544,7 @@ const webStatus: Record<
     permissionUnconfirmed: "目前核准狀態尚未確認。",
     sendUnverified: "目前的對話僅供查看。",
     attachments: "目前的對話無法傳送附件。",
-    connectionUnconfirmed: "上次操作結果尚未確認。",
+    connectionUnconfirmed: "終端結果未確認",
     cliTooOld: "Claude Code {version} 低於連線所需版本 {minimum}。",
     pluginOutdated: "終端外掛版本低於連線要求。",
   },
@@ -559,7 +557,7 @@ const webStatus: Record<
     permissionUnconfirmed: "The current approval status is unconfirmed.",
     sendUnverified: "This session is read-only.",
     attachments: "Attachments are unavailable in this session.",
-    connectionUnconfirmed: "The last operation's outcome is unconfirmed.",
+    connectionUnconfirmed: "Outcome unconfirmed",
     cliTooOld: "Claude Code {version} is below the minimum supported version {minimum}.",
     pluginOutdated: "The terminal plugin is below the supported version.",
   },
@@ -572,7 +570,7 @@ const webStatus: Record<
     permissionUnconfirmed: "現在の承認状況は未確認です。",
     sendUnverified: "この会話は読み取り専用です。",
     attachments: "この会話では添付ファイルを送信できません。",
-    connectionUnconfirmed: "前回の操作結果は未確認です。",
+    connectionUnconfirmed: "結果未確認",
     cliTooOld: "Claude Code {version} は接続に必要な最小バージョン {minimum} より古いです。",
     pluginOutdated: "ターミナルのプラグインは接続に必要なバージョンより古いです。",
   },

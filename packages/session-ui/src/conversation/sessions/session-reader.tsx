@@ -18,6 +18,7 @@ import {
   BasicSessionComposer,
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
+  noticeHandledExternally,
 } from "../../session-detail-composer";
 import { SessionDetailHeader } from "../../session-detail-header";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
@@ -205,6 +206,32 @@ export function SessionReader({
     noticeReason,
     actionUnavailableReason: session.actionUnavailableReason,
   });
+  const noticeExternallyHandled = noticeHandledExternally({
+    agent: current?.agent,
+    accessMode: access.device?.accessMode,
+    live: selectedLive,
+    notice,
+    noticeSource: session.noticeSource,
+    noticeReason,
+    hasSeparateBanner: !!banner,
+  });
+  const slotNotDispatched =
+    !turnStartError &&
+    !codexFollowUnavailable &&
+    notice === "notDispatched" &&
+    noticeReason !== "antigravity-acp-disabled" &&
+    !noticeExternallyHandled;
+  const slotNotDispatchedText =
+    slotNotDispatched && (session.actionUnavailableReason || noticeReason)
+      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+      : slotNotDispatched
+        ? t.notDispatched
+        : undefined;
+  const slotUncertain =
+    !turnStartError &&
+    notice === "uncertain" &&
+    !session.selectedOutcomes?.length &&
+    !noticeExternallyHandled;
   return (
     <ArtifactWorkspace
       browser={
@@ -278,27 +305,35 @@ export function SessionReader({
           />
         }
         composer={
-          <>
-            <SessionUnavailableSlot
-              sessionId={selected}
-              access={access}
-              live={selectedLive}
-              capabilities={session.capabilities}
-              client={client}
-              online={online}
-              controlReady={session.controlReady}
-              busy={busy}
-              locale={locale}
-              bannerReconcileOutcome={banner?.reconcileOutcome === true}
-              notice={notice}
-              noticeReason={noticeReason}
-              actionUnavailableReason={session.actionUnavailableReason}
-              blocksOutcome={session.blocksOutcome}
-              revision={selectedLive?.revision}
-              fork={session.forkContinuation}
-              refresh={() => session.refresh(true, true)}
-              runSessionAction={session.runSessionAction}
-            />
+          <div className="relative flex flex-col gap-2">
+            <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
+              <SessionUnavailableSlot
+                sessionId={selected}
+                access={access}
+                live={selectedLive}
+                capabilities={session.capabilities}
+                client={client}
+                online={online}
+                controlReady={session.controlReady}
+                busy={busy}
+                locale={locale}
+                bannerReconcileOutcome={banner?.reconcileOutcome === true}
+                notice={notice}
+                noticeReason={noticeReason}
+                actionUnavailableReason={session.actionUnavailableReason}
+                selectedOutcomes={session.selectedOutcomes}
+                canContinueOutcome={session.canContinueOutcome}
+                continueOutcome={session.continueOutcome}
+                notDispatchedText={slotNotDispatchedText}
+                showNotDispatched={slotNotDispatched}
+                showUncertain={slotUncertain}
+                blocksOutcome={session.blocksOutcome}
+                revision={selectedLive?.revision}
+                fork={session.forkContinuation}
+                refresh={() => session.refresh(true, true)}
+                runSessionAction={session.runSessionAction}
+              />
+            </div>
             <SessionDetailComposerNotices
               agent={current?.agent}
               accessMode={access.device?.accessMode}
@@ -322,9 +357,11 @@ export function SessionReader({
                   ? "notDispatched"
                   : codexFollowUnavailable && notice === "notDispatched"
                     ? undefined
-                    : notice === "uncertain" && session.selectedOutcomes?.length
+                    : slotNotDispatched || slotUncertain
                       ? undefined
-                      : notice
+                      : notice === "uncertain" && session.selectedOutcomes?.length
+                        ? undefined
+                        : notice
               }
               noticeSource={session.noticeSource}
               noticeReason={turnStartError?.reason ?? noticeReason}
@@ -427,7 +464,7 @@ export function SessionReader({
                 }
               />
             )}
-          </>
+          </div>
         }
       />
     </ArtifactWorkspace>

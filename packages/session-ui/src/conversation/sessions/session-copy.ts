@@ -69,8 +69,8 @@ const zh = {
   accepted: "请求已接收，请以原客户端显示的状态为准",
   context: "原客户端上下文",
   secret: "敏感回答不会保存为草稿",
-  unknown: "上次操作结果尚未确认，正在查询请求处理状态；不会自动重发",
-  error: "读取失败，请刷新",
+  unknown: "核对中",
+  error: "读取失败",
   confirmation: "确认操作",
   close: "关闭",
   text: "消息内容",
@@ -168,8 +168,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "請求已接收，請以原客戶端顯示的狀態為準",
     context: "原客戶端上下文",
     secret: "敏感回答不會儲存為草稿",
-    unknown: "上次操作結果尚未確認，正在查詢請求處理狀態；不會自動重傳",
-    error: "讀取失敗，請重新整理",
+    unknown: "核對中",
+    error: "讀取失敗",
     confirmation: "確認操作",
     close: "關閉",
     text: "訊息內容",
@@ -266,9 +266,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "Request accepted; check the original client for its current state",
     context: "Original-client context",
     secret: "Sensitive answers are never saved as drafts",
-    unknown:
-      "The last outcome is unconfirmed. Checking the request status without sending it again.",
-    error: "Could not load. Refresh to retry.",
+    unknown: "Checking",
+    error: "Could not load",
     confirmation: "Confirm action",
     close: "Close",
     text: "Message text",
@@ -366,8 +365,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "リクエストを受け付けました。元のクライアントで現在の状態を確認してください",
     context: "元のクライアントのコンテキスト",
     secret: "機密の回答は下書きとして保存されません",
-    unknown: "前回の結果を確認中です。リクエストを再送しません",
-    error: "読み込みに失敗しました。更新してください",
+    unknown: "確認中",
+    error: "読み込みに失敗しました",
     confirmation: "操作を確認",
     close: "閉じる",
     text: "メッセージ内容",
@@ -438,16 +437,13 @@ const reasons: Record<Locale, Record<string, string>> = {
     "native-policy-sandbox-slash-tmp-mismatch": "原生沙盒的 /tmp 权限与支持的策略不符。",
     "native-policy-sandbox-read-access-mismatch": "原生沙盒的读取权限与支持的策略不符。",
     "native-policy-cwd-mismatch": "原生策略记录的工作目录与会话目录不符。",
-    "codex-cli-version-unavailable":
-      "无法确认 Codex 版本，目前仅可查看。请检查 Codex CLI 后刷新重试。",
-    "codex-owner-check-unavailable":
-      "无法确认这条会话是否正在 Codex 中使用，目前仅可查看。请刷新重试。",
+    "codex-cli-version-unavailable": "Codex 版本未确认，仅供查看",
+    "codex-owner-check-unavailable": "Codex 占用状态未确认，仅供查看",
     "codex-cli-unavailable": "未找到 Codex CLI，安装后可以在这里继续",
-    "claude-owner-check-unavailable":
-      "无法确认这条会话是否正在 Claude Code 中使用，目前仅可查看。请刷新重试。",
+    "claude-owner-check-unavailable": "Claude Code 占用状态未确认，仅供查看",
     "claude-cli-unavailable": "未找到 Claude Code，安装后可以在这里继续",
-    "codex-protocol-incompatible": "当前 Codex 原生协议与会话快照不兼容，请更新客户端后重试。",
-    "codex-connection-failed": "暂时无法连接 Codex，请检查这台电脑状态后重试。",
+    "codex-protocol-incompatible": "Codex 协议版本不兼容",
+    "codex-connection-failed": "无法连接 Codex",
     "codex-owner-changed": "Codex 的运行状态已变化，正在重新检查。",
     "session-compacting": "上下文正在压缩，请等待上下文压缩完成后继续。",
     "settings-not-applied": "设置尚未由 Codex 确认，请先发送一轮应用设置，再开始或恢复目标。",
@@ -523,19 +519,18 @@ const reasons: Record<Locale, Record<string, string>> = {
       "无法读取 Claude Desktop 的会话记录，不能确认它没有在用这个会话，所以没有删除。",
     "claude-delete-failed":
       "没能删除 Claude Code 的会话文件，会话保持原样。检查这台电脑上 Claude 配置目录的权限后再试。",
-    "session-released": "后台进程已结束，请刷新会话状态后重试。",
-    "recovery-required": "暂时无法继续这条会话，请刷新状态后重试。",
-    "native-session-unconfirmed": "无法确认这条会话的身份，请刷新状态后重试。",
+    "session-released": "后台进程已结束",
+    "recovery-required": "会话暂不可继续",
+    "native-session-unconfirmed": "会话身份未确认",
     "follower-operation-unverified": "这项操作请在 Codex 中完成。",
     "claude-follower-settings-unavailable": "请在 Claude Code 终端修改设置。",
     "follower-resource-input-unsupported":
       "当前执行方式支持浏览文件和文件夹，暂不支持将引用加入消息。",
     "control-disabled": "这台电脑上的 AgentKib 尚未开启执行控制。",
-    "session-state-unavailable": "暂时无法读取会话状态，请刷新后重试。",
+    "session-state-unavailable": "会话状态不可用",
     "unsupported-codex-cli-version": "当前 Codex 版本未经兼容验证，此能力保持只读。",
     "native-operation-not-integrated": "当前执行方式暂不支持这项操作。",
-    "control-outcome-unconfirmed":
-      "上次操作结果尚未确认。请刷新核对已保存请求的处理状态，勿重复提交；不会自动重发。",
+    "control-outcome-unconfirmed": "结果未确认",
     "claude-background-task":
       "Claude 启动了后台任务。AgentKib 无法监管后台任务，所以 AgentKib 停止了该会话，避免进程无人看管。Claude Code 自己保存着此前的会话（最后几条消息可能缺失）。该会话在 AgentKib 中保持只读，请在 Claude Code 终端里继续。",
     "claude-unrequested-turn":
@@ -611,16 +606,13 @@ const reasons: Record<Locale, Record<string, string>> = {
     "native-policy-sandbox-slash-tmp-mismatch": "原生沙箱的 /tmp 權限與支援的策略不符。",
     "native-policy-sandbox-read-access-mismatch": "原生沙箱的讀取權限與支援的策略不符。",
     "native-policy-cwd-mismatch": "原生策略記錄的工作目錄與對話目錄不符。",
-    "codex-cli-version-unavailable":
-      "無法確認 Codex 版本，目前僅可查看。請檢查 Codex CLI 後重新整理再試。",
-    "codex-owner-check-unavailable":
-      "無法確認這段對話是否正在 Codex 中使用，目前僅可查看。請重新整理再試。",
+    "codex-cli-version-unavailable": "Codex 版本未確認，僅供查看",
+    "codex-owner-check-unavailable": "Codex 佔用狀態未確認，僅供查看",
     "codex-cli-unavailable": "找不到 Codex CLI，安裝後可以在這裡繼續",
-    "claude-owner-check-unavailable":
-      "無法確認這段對話是否正在 Claude Code 中使用，目前僅可查看。請重新整理再試。",
+    "claude-owner-check-unavailable": "Claude Code 佔用狀態未確認，僅供查看",
     "claude-cli-unavailable": "找不到 Claude Code，安裝後可以在這裡繼續",
-    "codex-protocol-incompatible": "目前 Codex 原生協定與對話快照不相容，請更新客戶端後重試。",
-    "codex-connection-failed": "暫時無法連線至 Codex，請檢查這台電腦狀態後重試。",
+    "codex-protocol-incompatible": "Codex 協定版本不相容",
+    "codex-connection-failed": "無法連線至 Codex",
     "codex-owner-changed": "Codex 的執行狀態已變更，正在重新檢查。",
     "session-compacting": "上下文正在壓縮，請等待上下文壓縮完成後繼續。",
     "settings-not-applied": "設定尚未由 Codex 確認，請先傳送一回合套用設定，再開始或恢復目標。",
@@ -696,19 +688,18 @@ const reasons: Record<Locale, Record<string, string>> = {
       "無法讀取 Claude Desktop 的對話紀錄，不能確認它沒有在使用這段對話，因此沒有刪除。",
     "claude-delete-failed":
       "未能刪除 Claude Code 的對話檔案，對話保持原狀。請檢查這台電腦上 Claude 設定目錄的權限後再試。",
-    "session-released": "背景程序已結束，請重新整理對話狀態後重試。",
-    "recovery-required": "暫時無法繼續這段對話，請重新整理狀態後重試。",
-    "native-session-unconfirmed": "無法確認這段對話的身分，請重新整理狀態後重試。",
+    "session-released": "背景程序已結束",
+    "recovery-required": "對話暫不可繼續",
+    "native-session-unconfirmed": "對話身分未確認",
     "follower-operation-unverified": "這項操作請在 Codex 中完成。",
     "claude-follower-settings-unavailable": "請在 Claude Code 終端修改設定。",
     "follower-resource-input-unsupported":
       "目前執行方式支援瀏覽檔案和資料夾，暫不支援將引用加入訊息。",
     "control-disabled": "這台電腦上的 AgentKib 尚未啟用執行控制。",
-    "session-state-unavailable": "暫時無法讀取對話狀態，請重新整理後重試。",
+    "session-state-unavailable": "對話狀態無法使用",
     "unsupported-codex-cli-version": "目前 Codex 版本未經相容驗證，此能力保持唯讀。",
     "native-operation-not-integrated": "目前執行方式暫不支援這項操作。",
-    "control-outcome-unconfirmed":
-      "上次操作結果尚未確認。請重新整理核對已儲存請求的處理狀態，勿重複提交；不會自動重傳。",
+    "control-outcome-unconfirmed": "結果未確認",
     "claude-background-task":
       "Claude 啟動了背景任務。AgentKib 無法監管背景任務，所以 AgentKib 停止了該對話，避免程序無人看管。Claude Code 自己保存著先前的對話（最後幾則訊息可能缺失）。該對話在 AgentKib 中保持唯讀，請在 Claude Code 終端機裡繼續。",
     "claude-unrequested-turn":
@@ -794,17 +785,13 @@ const reasons: Record<Locale, Record<string, string>> = {
       "The sandbox read access differs from the supported policies.",
     "native-policy-cwd-mismatch":
       "The working directory in the native policy does not match the session directory.",
-    "codex-cli-version-unavailable":
-      "The Codex version could not be confirmed. This session is view only. Check Codex CLI, then refresh to retry.",
-    "codex-owner-check-unavailable":
-      "Could not confirm whether this session is in use in Codex. It remains view only. Refresh to retry.",
+    "codex-cli-version-unavailable": "Codex version unconfirmed, read-only",
+    "codex-owner-check-unavailable": "Codex usage unconfirmed, read-only",
     "codex-cli-unavailable": "Codex CLI was not found. Install it to continue here.",
-    "claude-owner-check-unavailable":
-      "Could not confirm whether this session is in use in Claude Code. It remains view only. Refresh to retry.",
+    "claude-owner-check-unavailable": "Claude Code usage unconfirmed, read-only",
     "claude-cli-unavailable": "Claude Code was not found. Install it to continue here.",
-    "codex-protocol-incompatible":
-      "The Codex native protocol or session snapshot is incompatible. Update the client and retry.",
-    "codex-connection-failed": "Codex could not be reached. Check this computer and retry.",
+    "codex-protocol-incompatible": "Codex protocol incompatible",
+    "codex-connection-failed": "Could not connect to Codex",
     "codex-owner-changed": "The Codex execution state changed. Checking it again.",
     "session-compacting":
       "Context is compacting. Wait for context compaction to finish before continuing.",
@@ -897,21 +884,19 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Claude Desktop's session records could not be read, so AgentKib could not confirm Desktop does not use this session. Nothing was deleted.",
     "claude-delete-failed":
       "Claude Code's session file could not be deleted, so the session is unchanged. Check the permissions of the Claude config folder on this computer, then retry.",
-    "session-released": "The background process ended. Refresh the session state and retry.",
-    "recovery-required": "This session cannot continue yet. Refresh its state and retry.",
-    "native-session-unconfirmed":
-      "This session's identity could not be confirmed. Refresh its state and retry.",
+    "session-released": "Background process ended",
+    "recovery-required": "Session cannot continue",
+    "native-session-unconfirmed": "Session identity unconfirmed",
     "follower-operation-unverified": "Use Codex for this action.",
     "claude-follower-settings-unavailable": "Change settings in the Claude Code terminal.",
     "follower-resource-input-unsupported":
       "You can browse files and folders, but this executor cannot add references to messages.",
     "control-disabled": "Execution control is not enabled in AgentKib on this computer.",
-    "session-state-unavailable": "Session state is unavailable. Refresh and retry.",
+    "session-state-unavailable": "Session state unavailable",
     "unsupported-codex-cli-version":
       "This Codex version has not passed compatibility verification. This capability remains read-only.",
     "native-operation-not-integrated": "This executor does not support this action yet.",
-    "control-outcome-unconfirmed":
-      "The previous outcome is unconfirmed. Refresh to check the saved request; do not resubmit. It will not be sent again automatically.",
+    "control-outcome-unconfirmed": "Outcome unconfirmed",
     "claude-background-task":
       "Claude started a background task. AgentKib cannot supervise background work, so AgentKib stopped it rather than leave processes running unattended. Claude Code keeps the session up to that point (the last messages may be missing). This session is read-only in AgentKib; continue it in the Claude Code terminal.",
     "claude-unrequested-turn":
@@ -1000,19 +985,14 @@ const reasons: Record<Locale, Record<string, string>> = {
       "ネイティブのサンドボックスの読み取り権限がサポート対象のポリシーと異なります。",
     "native-policy-cwd-mismatch":
       "ネイティブポリシーの作業ディレクトリが会話のディレクトリと一致しません。",
-    "codex-cli-version-unavailable":
-      "Codex のバージョンを確認できないため、この会話は閲覧のみです。Codex CLI を確認してから再読み込みしてください。",
-    "codex-owner-check-unavailable":
-      "この会話が Codex で使用中か確認できないため、閲覧のみです。再読み込みしてお試しください。",
+    "codex-cli-version-unavailable": "Codex バージョン未確認（閲覧のみ）",
+    "codex-owner-check-unavailable": "Codex の使用状況未確認（閲覧のみ）",
     "codex-cli-unavailable": "Codex CLI が見つかりません。インストールすると、ここで続けられます。",
-    "claude-owner-check-unavailable":
-      "この会話が Claude Code で使用中か確認できないため、閲覧のみです。再読み込みしてお試しください。",
+    "claude-owner-check-unavailable": "Claude Code の使用状況未確認（閲覧のみ）",
     "claude-cli-unavailable":
       "Claude Code が見つかりません。インストールすると、ここで続けられます。",
-    "codex-protocol-incompatible":
-      "Codex のネイティブプロトコルまたは会話スナップショットに互換性がありません。更新後に再試行してください。",
-    "codex-connection-failed":
-      "Codex に接続できません。このコンピューターの状態を確認して再試行してください。",
+    "codex-protocol-incompatible": "Codex プロトコル非互換",
+    "codex-connection-failed": "Codex に接続できません",
     "codex-owner-changed": "Codex の実行状態が変わりました。再確認しています。",
     "session-compacting": "コンテキストを圧縮中です。圧縮が完了するまでお待ちください。",
     "settings-not-applied":
@@ -1106,22 +1086,19 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Claude Desktop の会話記録を読み取れず、Desktop がこの会話を使っていないことを確認できないため、削除していません。",
     "claude-delete-failed":
       "Claude Code の会話ファイルを削除できなかったため、会話はそのままです。このコンピューターの Claude 設定フォルダーの権限を確認してから再試行してください。",
-    "session-released":
-      "バックグラウンドプロセスは終了しました。会話の状態を更新して再試行してください。",
-    "recovery-required": "この会話はまだ続けられません。状態を更新して再試行してください。",
-    "native-session-unconfirmed":
-      "この会話の識別情報を確認できません。状態を更新して再試行してください。",
+    "session-released": "バックグラウンドプロセスは終了しました",
+    "recovery-required": "会話を続けられません",
+    "native-session-unconfirmed": "会話の識別情報が未確認",
     "follower-operation-unverified": "この操作は Codex で行ってください。",
     "claude-follower-settings-unavailable": "Claude Code のターミナルで設定を変更してください。",
     "follower-resource-input-unsupported":
       "ファイルとフォルダーは閲覧できますが、現在の実行方式では参照をメッセージに追加できません。",
     "control-disabled": "このコンピューター上の AgentKib で実行操作が有効になっていません。",
-    "session-state-unavailable": "会話の状態を取得できません。更新して再試行してください。",
+    "session-state-unavailable": "会話の状態を利用できません",
     "unsupported-codex-cli-version":
       "この Codex バージョンは互換性が未検証のため、この機能は読み取り専用です。",
     "native-operation-not-integrated": "現在の実行方式ではこの操作にまだ対応していません。",
-    "control-outcome-unconfirmed":
-      "前回の結果は未確認です。更新して保存済みリクエストの処理状況を確認し、再送しないでください。自動で再送しません。",
+    "control-outcome-unconfirmed": "結果未確認",
     "claude-background-task":
       "Claude がバックグラウンドタスクを開始しました。AgentKib はバックグラウンド作業を監督できないため、プロセスが放置されないよう AgentKib が会話を停止しました。Claude Code はそれまでの会話を保存しています（最後の数件は欠けている可能性があります）。この会話は AgentKib では読み取り専用です。続きは Claude Code のターミナルで行ってください。",
     "claude-unrequested-turn":

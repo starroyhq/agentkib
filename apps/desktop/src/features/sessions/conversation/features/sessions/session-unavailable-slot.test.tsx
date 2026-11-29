@@ -509,4 +509,125 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     fireEvent.click(screen.getByRole("button", { name: "另开分叉继续" }));
     expect(fork).toHaveBeenCalledOnce();
   });
+
+  it("renders pending send outcomes as short Slot B checking/unconfirmed states with U16 button and no yellow strip", () => {
+    const continueOutcome = vi.fn();
+    const pending = {
+      requestId: "req-1",
+      sessionId: "s-1",
+      kind: "send" as const,
+    };
+
+    const view = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ status: "running", sendEnabled: true })}
+        capabilities={baseCaps()}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        selectedOutcomes={[pending]}
+        canContinueOutcome={() => false}
+        continueOutcome={continueOutcome}
+        refresh={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText("核对中")).toBeVisible();
+    expect(screen.queryByText(/不会自动重发|上次发送结果/)).not.toBeInTheDocument();
+    const disabledContinue = screen.getByRole("button", { name: "继续" });
+    expect(disabledContinue).toBeDisabled();
+    expect(disabledContinue).not.toHaveAttribute("title");
+
+    view.rerender(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ status: "running", sendEnabled: true })}
+        capabilities={baseCaps()}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        selectedOutcomes={[pending]}
+        canContinueOutcome={() => true}
+        continueOutcome={continueOutcome}
+        refresh={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText("未确认")).toBeVisible();
+    const enabledContinue = screen.getByRole("button", { name: "继续" });
+    expect(enabledContinue).toBeEnabled();
+    fireEvent.click(enabledContinue);
+    expect(continueOutcome).toHaveBeenCalledExactlyOnceWith("req-1");
+  });
+
+  it("shows Slot B checking/unconfirmed for a running Claude managed pending send even when bannerReconcileOutcome is set by client notice", () => {
+    const continueOutcome = vi.fn();
+    const pending = {
+      requestId: "req-claude-running",
+      sessionId: "s-1",
+      kind: "steer" as const,
+    };
+
+    render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ executionMode: "claude-managed", status: "running", sendEnabled: true })}
+        capabilities={baseCaps()}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome
+        notice="uncertain"
+        selectedOutcomes={[pending]}
+        canContinueOutcome={() => false}
+        continueOutcome={continueOutcome}
+        refresh={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText("核对中")).toBeVisible();
+    expect(screen.getByRole("button", { name: "继续" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+  });
+
+  it("renders notDispatched as short Slot B status with Refresh action and no explanatory prose", async () => {
+    const refresh = vi.fn(async () => undefined);
+    render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive()}
+        capabilities={baseCaps()}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        showNotDispatched
+        notDispatchedText="未发送"
+        refresh={refresh}
+      />,
+    );
+
+    expect(screen.getByText("未发送")).toBeVisible();
+    expect(screen.queryByText(/不会自动重发|请刷新/)).not.toBeInTheDocument();
+    const refreshButton = screen.getByRole("button", { name: "刷新" });
+    expect(refreshButton).toBeEnabled();
+    expect(refreshButton).not.toHaveAttribute("title");
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  });
 });

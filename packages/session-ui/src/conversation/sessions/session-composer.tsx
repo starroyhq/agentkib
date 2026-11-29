@@ -74,11 +74,7 @@ import { SessionSendQueue } from "./dsh-queue";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
-import {
-  SessionOutcomeAction,
-  SessionSendOutcomeNotice,
-  type SessionOutcomeControls,
-} from "./session-outcome-action";
+import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
@@ -1043,7 +1039,6 @@ export function SessionComposer({
       />
       {/* These come and go. Floating above the composer, they never move it. */}
       <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
-        <SessionSendOutcomeNotice session={session} actions={sendActions} />
         {terminalInteraction && (
           <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
             {terminalInteraction}

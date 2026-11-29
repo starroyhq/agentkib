@@ -66,7 +66,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyCatalogAgents037` | 对端未声明可解析的 Agent 时，只发 0.37 能读的目录行，避免新增来源导致整份目录解析失败。 | 仍受支持且未声明目录能力的桌面对端，含 0.37 | 所有受支持的控制端均为目录请求声明 Agent 清单，且经混合版本测试确认无需无声明格式后移除。 |
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyEventKinds037` | 对端未声明可解析的事件时，只发 0.37 能读的历史行，保留原分页游标。 | 仍受支持且未声明历史能力的桌面对端，含 0.37 | 所有受支持的控制端均为历史请求声明事件清单，且经混合版本分页测试确认无需无声明格式后移除。 |
 | `packages/backend/src/remote-tls.ts` | `LEGACY_HISTORY_ERROR_CODES` | 已配对电脑的 TLS v1 历史失败保留旧 `error`，细分原因通过可选的 `reason` 传递。 | 支持 TLS v1 的新旧桌面，含 0.36.4 及更早客户端 | 新的桌面协议主版本直接登记细分错误，且所有支持的对端都已迁出 TLS v1 后，移除旧线码和配对映射。 |
-| `apps/desktop/test/remote-tls-native.test.ts` | `readLegacyHistoryFrame` | 用 TLS v1 原始响应帧核对旧桌面消费的错误字段。 | 仍需和 TLS v1 旧客户端互通的版本 | 不再支持 TLS v1 旧客户端时，随宿主的旧线码映射移除此夹具。 |
+| `apps/desktop/test/remote-tls-native.test.ts` | `readLegacyPeerFrame` | 用 TLS v1 原始响应帧核对旧桌面消费的历史和目录错误字段。 | 仍需和 TLS v1 旧客户端互通的版本 | 不再支持 TLS v1 旧客户端时，随宿主的旧线码映射移除此夹具。 |
+| `apps/desktop/test/remote-read-state.test.ts` | `legacyReply` | 未协商目录版本时保留原目录形状，并由 0.37 控制端解析器验证。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 全部受支持的控制端均发送版本协商字段，混合版本验收通过后移除此夹具。 |
 | `packages/ui/src/button.tsx` | `legacyClasses` | 从桌面基础按钮迁入共用组件包时保留既有 className 语义标记映射（`ghost`/`reject`/`icon-button` 等）。 | 仍通过 className 传递旧按钮标记的桌面页面 | 核对所有桌面调用方全部改用显式 `variant` 与 `size` prop 后，连同 `button.test.tsx` 中的旧标记用例一并移除。 |
 | `packages/ui/src/button.tsx` | `legacyVariant` | 同上，按既有优先级将旧按钮 className 标记映射到按钮 `variant`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `variant` prop 后移除。 |
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |

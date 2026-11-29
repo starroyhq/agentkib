@@ -2,13 +2,13 @@ import { usageLimitContinue } from "../../usage-limit";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
-export type ClaudeTaskObserver = (sessionId: string, requestId: string) => void;
+export type TaskStartObserver = (sessionId: string, requestId: string) => void;
 
-export function observeScheduledClaudeTaskStart(
+export function observeScheduledStart(
   store: Pick<ClaudeHostStateStore, "peek">,
   sessionId: string,
   requestId: string,
-  notify?: ClaudeTaskObserver,
+  notify?: TaskStartObserver,
 ): void {
   if (!notify) return;
   preserveWorkerOutcome(() => {

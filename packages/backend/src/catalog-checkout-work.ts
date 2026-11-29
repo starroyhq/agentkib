@@ -61,11 +61,33 @@ export async function catalogCheckoutFacts(
 ) {
   currentTask()?.checkpoint();
   if (Date.now() >= deadlineAt) return;
-  const input = {
+  return readCatalogCheckoutWithinBudget(
+    catalogCheckoutInput(store, environment, registrations, rows),
+    read,
+    deadlineAt,
+  );
+}
+
+export function catalogCheckoutInput(
+  store: CatalogCheckoutStore,
+  environment: NodeJS.ProcessEnv,
+  registrations: readonly CheckoutWorkspace[],
+  rows: readonly unknown[],
+): CatalogCheckoutInput {
+  return {
     workspaces: registrations,
     directories: catalogCheckoutDirectories(store, rows),
     codexHome: checkoutCodexHome(environment),
   };
+}
+
+export async function readCatalogCheckoutWithinBudget(
+  input: CatalogCheckoutInput,
+  read: CatalogCheckoutRead,
+  deadlineAt: number,
+) {
+  currentTask()?.checkpoint();
+  if (Date.now() >= deadlineAt) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const expired = new Promise<undefined>((resolve) => {

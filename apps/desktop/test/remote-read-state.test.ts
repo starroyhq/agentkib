@@ -9,6 +9,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
 import { compactionBoundaryEvent } from "../../../packages/backend/src/session-compaction-boundary";
@@ -20,6 +21,7 @@ import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SESSION_AGENTS, SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import type {
   exchangeRemotePeer,
   RemoteTlsRequestHandler,
@@ -534,6 +536,71 @@ it("skips index reads and Git checkout work for a matching catalog version", asy
   expect(parser037.parseRemoteCatalog(legacyReply).sessions).toMatchObject([{ id: f.sessionId }]);
   expect(readIndex).toHaveBeenCalledTimes(2);
   expect(readCheckouts).toHaveBeenCalledOnce();
+});
+
+it("keeps the catalog version across normal polling and refreshes changed Git facts", async () => {
+  let elapsed = 1_000;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>(async (input) =>
+    readCatalogCheckoutFacts(input),
+  );
+  const f = await fixture({ checkoutWork: { read: readCheckouts } });
+  const readIndex = vi.spyOn(f.index, "read");
+  const workspace = f.store.workspaces.registrations().find(({ id }) => id === "w")!;
+  mkdirSync(path.join(workspace.path, ".git"));
+  const head = path.join(workspace.path, ".git", "HEAD");
+  writeFileSync(head, "ref: refs/heads/main\n");
+
+  const first = (await f.request({ op: "catalog", ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(first).toHaveProperty("catalogVersion", expect.stringMatching(/^[a-f0-9]{64}$/));
+  expect(parseRemoteCatalog(first).workspaces.find(({ id }) => id === "w")?.checkout?.branch).toBe(
+    "main",
+  );
+  const poll = { op: "catalog", ifCatalogVersion: first.catalogVersion };
+  readIndex.mockClear();
+  readCheckouts.mockClear();
+  elapsed += 31_000;
+
+  await expect(f.request(poll)).resolves.toEqual({
+    notModified: true,
+    catalogVersion: first.catalogVersion,
+  });
+  expect(readIndex).not.toHaveBeenCalled();
+  expect(readCheckouts).toHaveBeenCalledOnce();
+
+  readCheckouts.mockClear();
+  writeFileSync(head, "ref: refs/heads/topic\n");
+  elapsed += 31_000;
+  const updated = await f.request(poll);
+  expect(updated).not.toHaveProperty("notModified");
+  expect(updated).not.toHaveProperty("catalogVersion", first.catalogVersion);
+  expect(updated).toMatchObject({ catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(
+    parseRemoteCatalog(updated).workspaces.find(({ id }) => id === "w")?.checkout?.branch,
+  ).toBe("topic");
+  expect(readIndex).toHaveBeenCalledTimes(2);
+});
+
+it("returns a directory without a version when Git facts cannot be rechecked", async () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>().mockResolvedValueOnce({
+    workspaces: new Map(),
+    sessions: [],
+  });
+  readCheckouts.mockRejectedValue(new BackendTaskError("worker-failed"));
+  const f = await fixture({ checkoutWork: { read: readCheckouts } });
+  const first = (await f.request({ op: "catalog", ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(first.catalogVersion).toMatch(/^[a-f0-9]{64}$/);
+  clock.mockReturnValue(32_000);
+
+  const reply = await f.request({ op: "catalog", ifCatalogVersion: first.catalogVersion });
+  expect(reply).not.toHaveProperty("notModified");
+  expect(reply).not.toHaveProperty("catalogVersion");
+  expect(parseRemoteCatalog(reply).sessions).toMatchObject([{ id: f.sessionId }]);
 });
 
 it.each(["revision", "registry", "attribution"] as const)(

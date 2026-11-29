@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeProtocolError } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
+import blockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 
 // What the runner state does with frames it does not fully understand. Every frame is hand-built
 // after the stream-json shape of the Agent SDK reference and the 2.1.285 QA capture. No Claude
@@ -1037,8 +1038,7 @@ describe("P11, P13: whose frames are whose", () => {
 });
 
 describe("Claude SDK singleton assistant blocks", () => {
-  const messageId = "msg_synthetic_response";
-  const text = "I will check the fixture before continuing.";
+  const { messageId, text } = blockReplay.native;
 
   function streamBlock(state: ClaudeRunnerState, index: number) {
     state.frame({

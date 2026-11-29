@@ -2,6 +2,7 @@ import type { ProjectAgentWorkerAction } from "./project-agent-eligibility";
 import type { ManagedAgent } from "./agents";
 import type { ApprovalRuleCapability } from "./approval-oversight";
 import type { SubagentStatus } from "./subagents";
+import { claudeModelIdentity, claudeModelOption } from "./claude-models";
 
 export const SESSION_RESOURCE_LIMIT = 10;
 export const SESSION_OUTCOME_GRACE_MS = 2 * 60_000;
@@ -427,6 +428,23 @@ const PROVIDERS = {
 
 export type SessionProviderAgent = keyof typeof MANAGED_CAPABILITIES;
 export type LiveSessionAgent = keyof typeof PROVIDERS;
+
+const modelCatalogPolicies: Partial<
+  Record<
+    LiveSessionAgent,
+    { option: typeof claudeModelOption; identity: typeof claudeModelIdentity }
+  >
+> = {
+  "claude-code": { option: claudeModelOption, identity: claudeModelIdentity },
+};
+
+/** Model matching policy stays local to the provider registry, outside the wire declaration. */
+export function sessionModelCatalogPolicy(agent: unknown) {
+  return typeof agent === "string" && Object.hasOwn(modelCatalogPolicies, agent)
+    ? modelCatalogPolicies[agent as LiveSessionAgent]
+    : undefined;
+}
+
 export type SessionProviderDeclaration =
   | SessionProviderCapabilities
   | BasicSessionProviderCapabilities;

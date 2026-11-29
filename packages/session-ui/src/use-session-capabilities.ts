@@ -44,6 +44,7 @@ export function useSessionCapabilities({
   live: Live | undefined;
   epoch: number;
 }) {
+  const owner = live?.sessionId === selected ? live.execution?.owner : undefined;
   const identity =
     selected && access?.status === "approved" && isLiveSessionAgent(agent)
       ? JSON.stringify([
@@ -52,6 +53,7 @@ export function useSessionCapabilities({
           capabilityAccessBinding(access),
           live?.executionMode,
           live?.connectionGeneration,
+          owner,
         ])
       : "";
   const [visit, setVisit] = useState({ identity, client, version: 0 });
@@ -98,7 +100,8 @@ export function useSessionCapabilities({
           if (
             value.sessionId !== selected ||
             !value.features ||
-            (mode && value.executionMode && mode !== value.executionMode)
+            (mode && value.executionMode && mode !== value.executionMode) ||
+            (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
             setSnapshot(undefined);
             return;
@@ -118,7 +121,7 @@ export function useSessionCapabilities({
       });
     request.current = { key, abort, promise };
     return promise;
-  }, [agent, binding, client, key, mode, selected]);
+  }, [agent, binding, client, key, mode, owner, selected]);
   useEffect(() => {
     void verifyCapabilities();
     return () => {

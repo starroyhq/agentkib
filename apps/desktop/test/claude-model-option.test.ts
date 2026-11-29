@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { claudeModelDisplayName, claudeModelOption } from "@agentkib/runtime-protocol";
+import {
+  claudeModelDisplayName,
+  claudeModelIdentity,
+  claudeModelOption,
+} from "@agentkib/runtime-protocol";
 import type { ClaudeModelOption } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 
 // The list CLI 2.1.311 reports at initialize (offline, local API stub), trimmed to what matters.
@@ -23,6 +27,32 @@ describe("the model /model names", () => {
     ["claude-opus-5-5", "opus"],
   ])("%s → %s", (typed, value) => {
     expect(claudeModelOption(models, typed)?.value).toBe(value);
+  });
+
+  it("selects the same Fable when a native catalog uses the alias or the concrete ID", () => {
+    const resolvedModel = "claude-fable-5-2";
+    for (const value of [resolvedModel, "fable"]) {
+      const option = {
+        value,
+        ...(value !== resolvedModel && { resolvedModel }),
+        displayName: "Fable 5.2",
+      };
+      const catalog = [...models.filter((row) => row.value !== "fable"), option];
+      expect(claudeModelOption(catalog, resolvedModel)).toBe(option);
+      expect(claudeModelOption(catalog, "FABLE")).toBe(option);
+      expect(claudeModelIdentity(catalog, " FABLE ")).toBe(resolvedModel);
+      expect(claudeModelIdentity(catalog, resolvedModel)).toBe(resolvedModel);
+    }
+  });
+
+  it("does not infer a family alias from an ambiguous catalog or a display label", () => {
+    const catalog = [
+      { value: "claude-fable-5-2" },
+      { value: "claude-fable-5-1" },
+      { value: "custom-model", displayName: "Fable" },
+    ];
+    expect(claudeModelOption(catalog, "fable")).toBeUndefined();
+    expect(claudeModelOption(catalog.slice(2), "fable")).toBeUndefined();
   });
 
   it("uses default when only default resolves to the model", () => {

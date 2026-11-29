@@ -251,7 +251,10 @@ function fixture(
     return (await web.request({ operation: "catalog" })) as Catalog;
   }
   async function pairedCatalog() {
-    return projectPairedManagedSessions(store, readers, root, store.sessions.list("workspace"));
+    const result = await projectPairedManagedSessions(
+      store, readers, root, store.sessions.list("workspace"),
+    );
+    return result.sessions;
   }
   async function startRemote() {
     mkdirSync(path.join(root, "remote"));

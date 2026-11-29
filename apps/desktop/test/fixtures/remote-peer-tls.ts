@@ -35,6 +35,7 @@ type RequestObserver = (
 const peerWire = vi.hoisted(() => ({
   address: "192.168.20.10:39091",
   interfaceAddresses: ["192.168.20.10"],
+  interfacesWithoutMac: new Set<string>(),
   hasInterface: true,
   browsers: new Map<EventEmitter, EventEmitter>(),
   advertisements: new Map<string, unknown[]>(),
@@ -60,7 +61,9 @@ function fixtureInterfaces(): Record<string, NetworkInterfaceInfo[]> {
           address,
           family: "IPv4",
           internal: false,
-          mac: "01:23:45:67:89:ab",
+          mac: peerWire.interfacesWithoutMac.has(address)
+            ? "00:00:00:00:00:00"
+            : "01:23:45:67:89:ab",
           netmask: "255.255.255.0",
           cidr: `${address}/24`,
         }))
@@ -187,6 +190,7 @@ vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   peerWire.interfaceAddresses = ["192.168.20.10"];
+  peerWire.interfacesWithoutMac.clear();
   peerWire.hasInterface = true;
   peerWire.beforeListen = undefined;
   peerWire.beforeRequest = undefined;

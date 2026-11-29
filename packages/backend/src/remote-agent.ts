@@ -10,6 +10,7 @@ import {
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -256,7 +257,10 @@ export class RemoteAgent {
     readonly store: BackendStore,
     readonly readers: SessionReaders,
     readonly index: SessionIndex,
-    readonly readStates: Pick<ConversationReadStates, "get" | "update" | "project"> | undefined,
+    readonly readStates:
+      | (Pick<ConversationReadStates, "get" | "update" | "project"> &
+          Partial<Pick<ConversationReadStates, "touchCatalogObservation">>)
+      | undefined,
     readonly scopeStamp: () => ScopeStamp,
     readonly catalogRevision: () => number = () => 0,
     readonly checkoutWork?: Pick<CatalogCheckoutWork, "read">,
@@ -563,11 +567,11 @@ export class RemoteAgent {
     const id = properties && typeof properties.id === "string" ? properties.id : "";
     if (!/^[a-fA-F0-9]{64}$/.test(id) || id === this.#identity.id) return;
     const listenIp: unknown = properties.listenIp;
+    // Bonjour omits some interfaces from A records. The address is only a hint;
+    // the paired device certificate is still verified before saving it.
     // Legacy announcements omitted the listener IP.
     const address =
-      typeof listenIp === "string" &&
-      isPrivateHost(listenIp) &&
-      service.addresses?.includes(listenIp)
+      typeof listenIp === "string" && isIPv4(listenIp) && isPrivateHost(listenIp)
         ? listenIp
         : service.addresses?.find(isPrivateHost);
     if (!address || !Number.isInteger(service.port) || service.port < 1 || service.port > 65535)
@@ -1078,6 +1082,7 @@ export class RemoteAgent {
             if (previous !== catalogVersion())
               throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
           });
+          this.readStates?.touchCatalogObservation?.();
           this.#touchDevice(peerId);
           return { notModified: true, catalogVersion: previous };
         }
@@ -1102,12 +1107,13 @@ export class RemoteAgent {
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
-        const { catalog, input, facts, checkedAt } = assembled;
+        const { catalog, input, facts, checkedAt, ownershipComplete } = assembled;
         const registrations = this.store.workspaces.registrations();
         const workspaces = new Set(registrations.map(({ id }) => id));
         const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
         const version =
           !legacyCatalogResponse &&
+          ownershipComplete &&
           input &&
           facts &&
           input.workspaces.length <= catalogRowLimit &&
@@ -1116,6 +1122,7 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
+        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
@@ -1271,13 +1278,13 @@ export class RemoteAgent {
     return history && scope?.availability !== "readable" ? undefined : scope;
   }
   async #indexedSessions(workspaceIds: string[]) {
-    let sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
+    const sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
     for (const id of workspaceIds) {
       sessions.push(...(await this.index.read(id)));
       if (sessions.length > catalogRowLimit) throw new Error("response-too-large");
     }
     try {
-      sessions = await projectPairedManagedSessions(
+      return await projectPairedManagedSessions(
         this.store,
         this.readers,
         path.dirname(path.dirname(this.#file)),
@@ -1287,14 +1294,16 @@ export class RemoteAgent {
       // Ownership enrichment is optional. Never log native/ledger paths or IDs,
       // and retain the untouched native catalog when ownership cannot be proved.
       console.warn("Managed session catalog projection unavailable");
+      return { sessions, complete: false };
     }
-    return sessions;
   }
   async #catalog(checkoutDeadline?: number) {
     const pendingWorkspaces = this.store.listWorkspaces() as Array<
       CheckoutWorkspace & Record<string, unknown>
     >;
-    const indexed = await this.#indexedSessions(pendingWorkspaces.map(({ id }) => id));
+    const { sessions: indexed, complete: ownershipComplete } = await this.#indexedSessions(
+      pendingWorkspaces.map(({ id }) => id),
+    );
     const registered = new Set(this.store.workspaces.registrations().map(({ id }) => id));
     const workspaces = pendingWorkspaces.filter(({ id }) => registered.has(id));
     const sessions = indexed.filter((session) => registered.has(session.workspace_id));
@@ -1345,7 +1354,7 @@ export class RemoteAgent {
         return worktree ? { ...row, worktree } : row;
       }),
     };
-    return { catalog, input, facts, checkedAt };
+    return { catalog, input, facts, checkedAt, ownershipComplete };
   }
   #prepareReadState(request: Record<string, unknown>, sessionId: string, update: boolean) {
     const states = this.readStates;

@@ -7,7 +7,6 @@ import {
   ClaudeRunnerState,
 } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
-import { ClaudeTurnFailure } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
 import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { Commands } from "../../../packages/backend/src/commands";
@@ -128,17 +127,24 @@ describe("managed Claude authentication failures", () => {
     });
   });
 
-  it("keeps every other failed result on the path that stops the session", () => {
+  it("settles other native failures without retiring the authenticated worker", () => {
     const other = running();
-    expect(() => other.frame(failedResult("API Error: 500 overloaded", 500))).toThrow(
-      ClaudeTurnFailure,
-    );
-    // A sub-agent's rejected request does not make the main turn's failure an auth failure.
+    other.frame(failedResult("API Error: 500 overloaded", 500));
+    expect(other.snapshot()).toMatchObject({
+      status: "idle",
+      lastOutcome: "failed",
+      reason: "Claude turn failed: API Error: 500 overloaded",
+    });
+    expect(other.retireRequested).toBe(false);
+
     const sub = running();
     sub.frame(rejection(invalidKey, 401, "toolu_agent"));
-    expect(() => sub.frame(failedResult("API Error: 500", 500))).toThrow(
-      "Claude turn failed: API Error: 500",
-    );
+    sub.frame(failedResult("API Error: 500", 500));
+    expect(sub.snapshot()).toMatchObject({
+      status: "idle",
+      lastOutcome: "failed",
+      reason: "Claude turn failed: API Error: 500",
+    });
     expect(sub.retireRequested).toBe(false);
   });
 

@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
-import { ClaudeTurnFailure } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
 
 // Stopping a turn with the CLI's `interrupt` control request where background work is allowed,
 // so that only the turn ends. The captures in fixtures/claude-interrupt are frames of the real
@@ -180,7 +179,7 @@ describe("stopping a managed Claude turn with interrupt", () => {
     expect(state.terminalResult).toMatchObject({ turnId, success: true });
   });
 
-  it("synthetic: still fails a turn that ends in an error nobody asked for", () => {
+  it("synthetic: an unsolicited native failure ends the turn without being marked cancelled", () => {
     const state = new ClaudeRunnerState(randomUUID());
     state.foregroundBashContract = true;
     state.backgroundTasksEnabled = true;
@@ -192,13 +191,16 @@ describe("stopping a managed Claude turn with interrupt", () => {
     });
     state.frame({ type: "command_lifecycle", command_uuid: turn, state: "queued" });
     state.frame({ type: "command_lifecycle", command_uuid: turn, state: "started" });
-    expect(() =>
-      state.frame({
-        type: "result",
-        subtype: "error_during_execution",
-        is_error: true,
-        num_turns: 1,
-      }),
-    ).toThrow(ClaudeTurnFailure);
+    state.frame({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 1,
+    });
+    expect(state.snapshot()).toMatchObject({
+      status: "idle",
+      lastOutcome: "failed",
+      terminalResult: { turnId: turn, success: false },
+    });
   });
 });

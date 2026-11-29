@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.37.1
+
+### Managed sessions and Workers
+
+- On macOS and Linux, managed agents such as Claude Code can use tools on your login shell's PATH. AgentKib can find Homebrew tools and Node.js installed with nvm even when opened from the Dock.
+- Fix duplicate Worker reports after restarting AgentKib.
+- On Linux and Windows, use **Verify** to recover an unconfirmed message added to a running Claude Code turn once the previous process is confirmed to have exited. The original input is never resent by verification.
+- When a session returns to the Claude Code terminal, model and permission labels stay clear until the terminal reports its current settings. AgentKib retries the first status update after a dropped connection or temporary unavailability.
+
+### Read-only connections between computers
+
+- History and read status follow the workspaces currently registered on the sharing computer. AgentKib checks the workspace scope again before returning the result.
+- Browse Cursor and DeepSeek Harness conversations and see context compaction markers in history. Other valid entries remain visible when a record is unrecognized.
+
 ## 0.37.0
 
 ### Conversations and recovery

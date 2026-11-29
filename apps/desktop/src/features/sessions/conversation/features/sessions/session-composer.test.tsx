@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
@@ -171,6 +171,41 @@ describe("composer sending shortcuts", () => {
       await act(async () => fireEvent.click(send));
       expect(doubles.control).toHaveBeenCalledTimes(advertised ? 1 : 0);
       expect(input).toHaveValue(advertised ? "" : report);
+    },
+  );
+
+  it.each([undefined, SESSION_MESSAGE_LIMITS.bytes])(
+    "disables sending an oversized draft while Claude is running (host limit %s)",
+    (hostLimit) => {
+      doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
+      doubles.session.access = {
+        ...doubles.session.access!,
+        status: "approved",
+        device: { ...doubles.session.access!.device, advancedControl: true },
+        messageTextLimitBytes: hostLimit,
+      } as SessionController["access"];
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.live = {
+        ...doubles.session.live!,
+        sendEnabled: false,
+        status: "running",
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        turnId: "turn",
+      };
+      const report = "中".repeat(Math.floor(sessionMessageLimit(hostLimit) / 3) + 1);
+      const { input } = renderComposer(report);
+
+      expect(input).toHaveValue(report);
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(doubles.control).not.toHaveBeenCalled();
+
+      fireEvent.change(input, { target: { value: "" } });
+      expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
     },
   );
 

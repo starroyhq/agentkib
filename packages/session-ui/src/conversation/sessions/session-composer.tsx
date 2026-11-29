@@ -1,5 +1,6 @@
-import { sessionMessageLimit } from "@agentkib/web-client";
 import {
+  sessionMessageFits,
+  sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
   type ResolvedHistoryReference,
@@ -55,7 +56,7 @@ import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
-import { validHistoryMessage } from "../history/history-reference-model";
+import { historyMessageText, validHistoryMessage } from "../history/history-reference-model";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -792,6 +793,7 @@ export function SessionComposer({
   const stopping =
     !runningReady &&
     canStop &&
+    (valid || sessionMessageFits(historyMessageText(draft, historyReferences), limit)) &&
     sessionStopCapabilityAllows(
       live,
       capabilities,

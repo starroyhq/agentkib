@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { SESSION_MESSAGE_LIMITS } from "@agentkib/web-client";
+import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/web-client";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
@@ -299,6 +299,27 @@ describe("composer sending shortcuts", () => {
       };
     }
   }
+
+  it.each([undefined, SESSION_MESSAGE_LIMITS.bytes])(
+    "disables sending an oversized draft while Claude is running (host limit %s)",
+    (hostLimit) => {
+      runningFixture("claude-code");
+      doubles.session.access = { ...doubles.session.access!, messageTextLimitBytes: hostLimit };
+      doubles.session.live = { ...doubles.session.live!, executionMode: "claude-managed" };
+      const report = "中".repeat(Math.floor(sessionMessageLimit(hostLimit) / 3) + 1);
+      const { input } = renderComposer(report);
+
+      expect(input).toHaveValue(report);
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(doubles.control).not.toHaveBeenCalled();
+
+      fireEvent.change(input, { target: { value: "" } });
+      expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+    },
+  );
 
   it("steers by default and queues one follow-up with Ctrl+Enter", async () => {
     runningFixture();

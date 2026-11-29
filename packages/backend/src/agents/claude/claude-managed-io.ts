@@ -8,6 +8,47 @@ export const MAX_LINE = 6 * MAX_TEXT + 1024 * 1024;
 export const object = (value: unknown): value is JsonObject =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+export type FinalizedClaudeTextBlock = {
+  index: number;
+  temporaryId: string;
+  id: string;
+  text: string;
+};
+
+export function finalizeClaudeTextBlocks(
+  blocks: readonly unknown[],
+  nativeId: string,
+  messageId: unknown,
+  stream: {
+    messageId: string | undefined;
+    activeIndex: number;
+    blocks: Map<number, { id: string; text: string }>;
+  },
+): FinalizedClaudeTextBlock[] {
+  const hasMessageIds = !!stream.messageId && typeof messageId === "string" && !!messageId;
+  const sameMessage = hasMessageIds && stream.messageId === messageId;
+  // Claude Code emits a singleton assistant frame before the streamed block's stop event.
+  // Its local index is always zero, even when thinking or tools precede the text in the API.
+  const singleton = sameMessage && blocks.length === 1;
+  return blocks.flatMap((block, index) => {
+    if (!object(block) || block.type !== "text") return [];
+    if (typeof block.text !== "string") throw new Error("invalid Claude text");
+
+    const previewIndex = singleton ? stream.activeIndex : index;
+    const preview = !hasMessageIds || sameMessage ? stream.blocks.get(previewIndex) : undefined;
+    const matches = preview && (!singleton || block.text.startsWith(preview.text));
+    if (matches) stream.blocks.delete(previewIndex);
+    return [
+      {
+        index,
+        temporaryId: matches ? preview.id : "",
+        id: index === 0 ? nativeId : `${nativeId}:text:${index}`,
+        text: block.text,
+      },
+    ];
+  });
+}
+
 export function parseClaudeFrame(line: string | Buffer): JsonObject {
   const bytes = Buffer.isBuffer(line) ? line : Buffer.from(line);
   if (bytes.length > MAX_LINE) throw new Error("Claude frame exceeds 25 MiB");

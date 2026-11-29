@@ -534,6 +534,19 @@
         }
       }
     },
+    "sessionScopeChanged": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "access-changed"
+          }
+        }
+      }
+    },
     "accountLoginRequired": {
       "http": {
         "status": 401,

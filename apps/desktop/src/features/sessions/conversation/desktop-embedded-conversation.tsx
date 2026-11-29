@@ -9,6 +9,7 @@ import {
 import {
   ComposerPrimaryAction,
   PendingCenter,
+  presentHistoryFailure,
   requestReadStateRefresh,
   sessionContinuationCopy,
   sessionContinuationRegistration,
@@ -252,27 +253,42 @@ function EmbeddedShell() {
         }}
       />
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {session.error && (!statusInToolbar || session.online || session.incompatible) && (
-          <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-4">
-            <p
-              role="alert"
-              data-floating-session-error="true"
-              className="pointer-events-auto flex max-w-3xl flex-wrap items-center gap-3 rounded-xl border border-destructive/30 bg-popover/95 px-4 py-2 text-sm text-destructive-text shadow-md backdrop-blur-sm"
-            >
-              <span>{session.incompatible ? session.t.lanIncompatible : session.t.error}</span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  requestReadStateRefresh("desktop-local", session.selected);
-                  void session.refresh(true);
-                }}
-              >
-                {session.t.retry}
-              </Button>
-            </p>
-          </div>
-        )}
+        {session.error &&
+          (!statusInToolbar || session.online || session.incompatible) &&
+          (() => {
+            const protocolMismatch = session.incompatible;
+            const failure = protocolMismatch
+              ? undefined
+              : presentHistoryFailure(session.historyFailure, session.locale);
+            const phrase = protocolMismatch
+              ? session.t.lanIncompatible
+              : (failure?.phrase ?? session.t.error);
+            const showAction = !failure || failure.action !== "none";
+            const actionLabel = failure?.actionLabel ?? session.t.retry;
+            return (
+              <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-4">
+                <p
+                  role="alert"
+                  data-floating-session-error="true"
+                  className="pointer-events-auto flex max-w-3xl flex-wrap items-center gap-3 rounded-xl border border-destructive/30 bg-popover/95 px-4 py-2 text-sm text-destructive-text shadow-md backdrop-blur-sm"
+                >
+                  <span>{phrase}</span>
+                  {showAction && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        requestReadStateRefresh("desktop-local", session.selected);
+                        void session.refresh(true);
+                      }}
+                    >
+                      {actionLabel}
+                    </Button>
+                  )}
+                </p>
+              </div>
+            );
+          })()}
         {session.catalogNotice && (
           <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4">
             <p

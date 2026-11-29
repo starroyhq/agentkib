@@ -49,12 +49,12 @@ import {
 } from "../../usage-limit";
 import { DevinRoleLogin } from "./devin-role-login";
 import { devinExecutable } from "./devin-executable";
+import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
 import { devinLimitReset, readDevinUsage, type DevinUsageWindow } from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
 import {
   DEVIN_EXECUTION_MODE,
-  DEVIN_MAX_PROMPT_BYTES,
   DEVIN_MODEL_EFFORTS,
   DEVIN_PERMISSION_MODES,
   DevinManagedRunner,
@@ -71,31 +71,6 @@ import {
   type DevinTurnEnd,
   type DevinTurnSettings,
 } from "./devin-managed-runner";
-
-/** A Devin session starts with its first message: Devin stores a session only once a turn runs. */
-const devinCreateSchema = z
-  .object({
-    operation: z.literal("devin-create"),
-    requestId: z.string().uuid(),
-    deviceId: z
-      .string()
-      .min(1)
-      .max(256)
-      .regex(/^[A-Za-z0-9_:-]+$/),
-    workspaceId: z.string().min(1).max(256),
-    prompt: z
-      .string()
-      .min(1)
-      .refine((value) => Buffer.byteLength(value, "utf8") <= DEVIN_MAX_PROMPT_BYTES),
-    model: z
-      .string()
-      .regex(/^[A-Za-z0-9._:@/+-]{1,128}$/)
-      .optional(),
-    effort: z.string().min(1).max(64).optional(),
-    serviceTier: z.string().min(1).max(128).optional(),
-    permissionMode: z.enum(DEVIN_PERMISSION_MODES).optional(),
-  })
-  .strict();
 
 type DevinModelSelection = Pick<
   Extract<SessionProviderRequest, { operation: "settings" }>,
@@ -357,6 +332,15 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
 
   leadCapable(sessionId: string): boolean {
     return this.host.store.sessions.get(sessionId)?.agent === "devin";
+  }
+
+  boundScope(sessionId: string) {
+    const record = this.#runners.get(sessionId);
+    if (!record) return null;
+    const workspace = canonicalize(this.host.store.workspacePath(record.workspaceId));
+    const sameRoot =
+      lexicalPathIdentity(workspace) === lexicalPathIdentity(record.runner.workspace);
+    return { agent: this.agent, workspace_id: sameRoot ? record.workspaceId : null };
   }
   #roleLogin = new DevinRoleLogin();
 

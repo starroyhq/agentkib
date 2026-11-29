@@ -1054,19 +1054,14 @@ export function dshConversationEvents(
   return events;
 }
 
-/**
- * A borrowed DeepSeek Harness execution host. Every DSH process with the AgentKib plugin
- * registers here; closing this broker never signals a DSH process.
- */
 type DshSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
-
 type DshSessionScope = {
   value: Record<string, unknown>;
   id: string;
   nativeId: string;
   controls: boolean;
 };
-
+/** Borrowed execution host for the DeepSeek Harness plugin. Closing it never signals DSH. */
 export class DshBridge {
   readonly root: string;
   #runtimes = new Map<string, Runtime>();
@@ -1335,6 +1330,13 @@ export class DshBridge {
   }
   handles(sessionId: string): boolean {
     return this.#ids.has(sessionId);
+  }
+  boundScope(sessionId: string) {
+    const nativeId = this.nativeId(sessionId);
+    if (!nativeId) return null;
+    const row = this.#catalog.get(nativeId);
+    const workspace_id = row ? (this.options.workspaceFor(row.cwd)?.id ?? null) : null;
+    return { agent: "deepseek-harness", workspace_id };
   }
   #pinTarget(sessionId: string) {
     const nativeId = this.#ids.get(sessionId);
@@ -2419,8 +2421,6 @@ export class DshBridge {
       this.#inflight.delete(id);
     }
   }
-
-  // ---- live projection --------------------------------------------------------------------
 
   live(id: string, controls: boolean): Record<string, unknown> {
     const nativeId = this.#ids.get(id);

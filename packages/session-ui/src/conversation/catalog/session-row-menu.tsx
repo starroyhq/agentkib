@@ -5,6 +5,8 @@ import {
   ClipboardCopy,
   FolderOpen,
   GitBranch,
+  Mail,
+  MailOpen,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -12,13 +14,17 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
   managedAgentOf,
   runSessionManagement,
+  sessionDetailCapabilities,
   sessionManagementCapabilities,
   sessionManagementFeatures,
   sessionProviderDeclaration,
+  type ConversationReadState,
+  type ConversationReadStateMark,
   type ConversationSessionSummary,
   type SessionManagementAction,
   type SessionManagementFeatures,
@@ -87,6 +93,49 @@ const sidebarCopy = {
   },
 };
 
+const readStateMarkCopy = {
+  "zh-CN": {
+    markRead: "标为已读",
+    markUnread: "标为未读",
+    failed: "操作未完成",
+  },
+  "zh-Hant": {
+    markRead: "標為已讀",
+    markUnread: "標為未讀",
+    failed: "操作未完成",
+  },
+  "en-US": {
+    markRead: "Mark as read",
+    markUnread: "Mark as unread",
+    failed: "Action incomplete",
+  },
+  "ja-JP": {
+    markRead: "既読にする",
+    markUnread: "未読にする",
+    failed: "操作を完了できませんでした",
+  },
+};
+
+export interface ManualReadStateTarget {
+  mark: ConversationReadStateMark;
+  expectedVersion: string;
+  seenResultId: string | null;
+}
+
+export function manualReadStateTarget(
+  readState: ConversationReadState | undefined,
+): ManualReadStateTarget | null {
+  if (!readState || readState.freshness !== "current") return null;
+  if (readState.status !== "read" && readState.status !== "unread") return null;
+  const expectedVersion = readState.manualVersion || readState.version;
+  if (!expectedVersion) return null;
+  return {
+    mark: readState.status === "unread" ? "read" : "unread",
+    expectedVersion,
+    seenResultId: readState.latestResult?.id ?? null,
+  };
+}
+
 export function hasSessionPinning(
   session: Pick<ConversationSessionSummary, "pinned" | "pinningAvailable">,
 ) {
@@ -104,6 +153,27 @@ export function SessionPinnedMark({ locale }: { locale: InteractionLocale }) {
   );
 }
 
+const readStateMarkRegistrationCache = new WeakMap<object, Map<string, boolean>>();
+
+function readCachedReadStateMarkRegistration(host: object, scopeKey: string): boolean | undefined {
+  return readStateMarkRegistrationCache.get(host)?.get(scopeKey);
+}
+
+function writeCachedReadStateMarkRegistration(host: object, scopeKey: string, registered: boolean) {
+  let scoped = readStateMarkRegistrationCache.get(host);
+  if (!scoped) {
+    scoped = new Map<string, boolean>();
+    readStateMarkRegistrationCache.set(host, scoped);
+  }
+  scoped.set(scopeKey, registered);
+}
+
+export type ReadStateMarkDispatch = {
+  scopeKey?: string;
+  version: string | null | undefined;
+  manualVersion: string | null | undefined;
+};
+
 export type SessionManagementRowMenuProps = {
   session: ConversationSessionSummary;
   client: WebClient;
@@ -111,6 +181,19 @@ export type SessionManagementRowMenuProps = {
   canPin?: boolean;
   pinOnly?: boolean;
   canManage?: boolean;
+  readStateMark?: {
+    supported?: boolean;
+    available?: boolean;
+    scopeKey?: string;
+    getScopeKey?: () => string | undefined;
+    cacheHost?: object;
+    submit?: (
+      expectedVersion: string,
+      seenResultId: string | null,
+      mark: ConversationReadStateMark,
+    ) => Promise<{ readState: ConversationReadState; acknowledged: boolean; conflict?: true }>;
+    onUpdated?: (readState: ConversationReadState, dispatch: ReadStateMarkDispatch) => void;
+  };
   sidebar?: {
     local?: boolean;
     isMacOS?: boolean;
@@ -165,6 +248,7 @@ export function SessionManagementRowMenu({
   canPin = false,
   pinOnly = false,
   canManage: managementAllowed = true,
+  readStateMark,
   sidebar,
   copy,
   sessionTitle,
@@ -198,6 +282,21 @@ export function SessionManagementRowMenu({
   const [open, setOpen] = useState(false);
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
   const [features, setFeatures] = useState<SessionManagementFeatures>();
+  const cacheHost = readStateMark?.cacheHost ?? client;
+  const cacheScopeKey = readStateMark?.scopeKey ?? "";
+  const latestScopeKey = useRef(readStateMark?.scopeKey);
+  latestScopeKey.current = readStateMark?.scopeKey;
+  const [probeState, setProbeState] = useState<{
+    host: object;
+    scopeKey: string;
+    registered?: boolean;
+    available: boolean;
+  }>(() => ({
+    host: cacheHost,
+    scopeKey: cacheScopeKey,
+    registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+    available: true,
+  }));
   const [resumeCommand, setResumeCommand] = useState<string>();
   const [dialog, setDialog] = useState<
     "rename" | "delete" | "notice" | "pin-notice" | "action-notice" | null
@@ -212,12 +311,68 @@ export function SessionManagementRowMenu({
     hasSessionPinning(session) || (!!sidebar && !!sessionProviderDeclaration(agent)?.pinning);
   const canManage = !pinOnly && !!managedAgentOf(agent);
   const registered = sessionManagementCapabilities(agent);
+  const readStateProvider = sessionDetailCapabilities(agent).history.readState;
+  const sameProbeScope = probeState.host === cacheHost && probeState.scopeKey === cacheScopeKey;
+  const cachedRegistration = readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey);
+  const detectedReadStateMark =
+    (sameProbeScope ? probeState.registered : undefined) ?? cachedRegistration ?? false;
+  const probeAvailable = sameProbeScope ? probeState.available : true;
+  const readStateMarkSupported = readStateMark?.supported ?? detectedReadStateMark;
+  const showReadStateMark = readStateProvider && readStateMarkSupported;
   const loadResume = sidebar?.local && sessionContinuationRegistration(agent)?.loadResumeCommand;
   const pin = pinCopy[locale];
+  const readMark = readStateMarkCopy[locale];
   const rowCopy = sidebarCopy[locale];
   const pinLabel = session.pinned ? pin.unpin : pin.pin;
   const pinEnabled = canPin && session.pinningAvailable === true;
+  const readTarget = manualReadStateTarget(session.readState);
+  const readStateLabel =
+    session.readState?.status === "read" ? readMark.markUnread : readMark.markRead;
+  const readStateEnabled =
+    showReadStateMark &&
+    !busy &&
+    readStateMark?.available !== false &&
+    (readStateMark?.supported !== undefined || probeAvailable) &&
+    readTarget !== null;
   const sidebarMenu = !!sidebar;
+  const shouldProbeReadStateMark =
+    readStateProvider && readStateMark?.supported === undefined && !pinOnly;
+  useEffect(() => {
+    if (!open || !shouldProbeReadStateMark || typeof client.access !== "function") return;
+    const abort = new AbortController();
+    client
+      .access(abort.signal)
+      .then((access) => {
+        if (abort.signal.aborted) return;
+        if (access.status === "approved") {
+          const isRegistered = access.readStateMarkVersion === 1;
+          writeCachedReadStateMarkRegistration(cacheHost, cacheScopeKey, isRegistered);
+          setProbeState({
+            host: cacheHost,
+            scopeKey: cacheScopeKey,
+            registered: isRegistered,
+            available: true,
+          });
+        } else {
+          setProbeState({
+            host: cacheHost,
+            scopeKey: cacheScopeKey,
+            registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+            available: false,
+          });
+        }
+      })
+      .catch(() => {
+        if (abort.signal.aborted) return;
+        setProbeState({
+          host: cacheHost,
+          scopeKey: cacheScopeKey,
+          registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+          available: false,
+        });
+      });
+    return () => abort.abort();
+  }, [open, shouldProbeReadStateMark, client, cacheHost, cacheScopeKey]);
   useEffect(() => {
     if (!open || !canManage || !managementAllowed) return;
     const abort = new AbortController();
@@ -270,7 +425,49 @@ export function SessionManagementRowMenu({
       row.removeEventListener("keydown", onKeyDown);
     };
   }, [sidebarMenu]);
-  if (!canManage && !showPin && !sidebar) return null;
+  if (!canManage && !showPin && !sidebar && !showReadStateMark) return null;
+
+  async function toggleReadState() {
+    if (!readStateEnabled || !readTarget || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    const dispatchScopeKey = readStateMark?.getScopeKey?.() ?? readStateMark?.scopeKey;
+    const dispatch: ReadStateMarkDispatch = {
+      scopeKey: dispatchScopeKey,
+      version: session.readState?.version,
+      manualVersion: session.readState?.manualVersion,
+    };
+    const isSameScope = () =>
+      dispatchScopeKey === undefined ||
+      (readStateMark?.getScopeKey?.() ?? latestScopeKey.current) === dispatchScopeKey;
+    try {
+      const result = readStateMark?.submit
+        ? await readStateMark.submit(
+            readTarget.expectedVersion,
+            readTarget.seenResultId,
+            readTarget.mark,
+          )
+        : await client.markReadState(
+            id,
+            readTarget.expectedVersion,
+            readTarget.seenResultId,
+            readTarget.mark,
+          );
+      if (!isSameScope()) return;
+      readStateMark?.onUpdated?.(result.readState, dispatch);
+      publishSessionInvalidation(client, id, ["catalog", "read-state"]);
+      onChanged?.();
+    } catch {
+      if (!isSameScope()) return;
+      onChanged?.();
+      setFailure(readMark.failed);
+      setNoticeTitle(readStateLabel);
+      setDialog("action-notice");
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
 
   async function togglePin() {
     if (!pinEnabled || inFlight.current) return;
@@ -372,7 +569,7 @@ export function SessionManagementRowMenu({
             setPointerAnchor(undefined);
             returnFocus.current = null;
           } else {
-            // What the host offers can change between openings.
+            // What the host offers can change between openings; keep confirmed capability registration.
             setFeatures(undefined);
             setResumeCommand(undefined);
           }
@@ -450,10 +647,22 @@ export function SessionManagementRowMenu({
               {shortcut("p")}
             </DropdownMenuItem>
           )}
+          {showReadStateMark && (
+            <DropdownMenuItem disabled={!readStateEnabled} onClick={() => void toggleReadState()}>
+              {session.readState?.status === "read" ? (
+                <Mail aria-hidden="true" />
+              ) : (
+                <MailOpen aria-hidden="true" />
+              )}
+              {readStateLabel}
+            </DropdownMenuItem>
+          )}
           {canManage && extraMenuItems?.(features)}
           {sidebar && (
             <>
-              {(offers("rename") || showPin || extraMenuItems) && <DropdownMenuSeparator />}
+              {(offers("rename") || showPin || showReadStateMark || extraMenuItems) && (
+                <DropdownMenuSeparator />
+              )}
               {offers("fork") && (
                 <DropdownMenuItem
                   disabled={unavailable("fork") || !sidebar.onOpenFork}

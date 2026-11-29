@@ -312,6 +312,67 @@ function fixture(
 }
 
 describe("managed directory ownership", () => {
+  it("suppresses a hidden managed alias without requesting its rollout or workspace facts", async () => {
+    const f = fixture();
+    const nested = path.join(f.workspace, "nested");
+    mkdirSync(nested);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "nested",
+      nested,
+      "Nested",
+      "healthy",
+      f.owner.created_at,
+    );
+    const ref = f.owner.native_id!.toUpperCase();
+    f.saveOwners([f.owner]);
+    f.addNative(ref, "vscode", null, nested);
+    f.sync("nested");
+    expect(f.store.sessions.get(f.store.sessions.id("codex", ref))).not.toBeNull();
+
+    const native = vi.spyOn(f.readers, "verifiedCodexIndexedIdentities");
+    const catalog = await f.web.request({ operation: "catalog" }, undefined, {
+      workspaces: new Set(["nested"]),
+    });
+    expect(catalog).toMatchObject({ sessions: [], workspaces: [{ id: "nested" }] });
+    expect(native).not.toHaveBeenCalled();
+    expect((await f.localCatalog()).sessions.map(({ id }) => id)).toContain(f.owner.id);
+  });
+
+  it("limits scoped index and checkout reads to the selected registered workspace", async () => {
+    const checkout = vi.fn(readCatalogCheckoutFacts);
+    const f = fixture(false, checkout);
+    const other = path.join(f.root, "other-project");
+    mkdirSync(other);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "other",
+      other,
+      "Other",
+      "healthy",
+      "2026-10-06T00:00:00Z",
+    );
+    const read = vi.spyOn(f.index, "read");
+    await expect(
+      f.web.request({ operation: "catalog" }, undefined, {
+        workspaces: new Set(["workspace"]),
+        agents: new Set(["codex"]),
+      }),
+    ).resolves.toMatchObject({
+      workspaces: [{ id: "workspace" }],
+      sessions: [],
+      taskSummarySourceCoverage: {
+        sources: [{ workspaceId: "workspace", agent: "codex" }],
+      },
+    });
+    expect(read).toHaveBeenCalledExactlyOnceWith("workspace");
+    expect(checkout.mock.calls[0]?.[0].workspaces.map(({ id }) => id)).toEqual(["workspace"]);
+    expect((await f.localCatalog()).workspaces.map(({ id }) => id).sort()).toEqual([
+      "other",
+      "workspace",
+    ]);
+  });
+
   it.each(["unchanged", "index", "registration"] as const)(
     "lets targeted reads finish during Git checkout projection and verifies %s before publishing",
     async (change) => {

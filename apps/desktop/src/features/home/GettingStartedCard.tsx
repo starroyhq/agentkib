@@ -2,7 +2,6 @@ import { AgentMark } from "@agentkib/agent-identity";
 import { useDelayedBusy } from "@agentkib/session-ui";
 import { ArrowRight, FolderGit2, Network, Smartphone, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
-import logoUrl from "@/assets/logo.svg";
 import { Button } from "@agentkib/ui/button";
 import { Card } from "@/components/ui/card";
 import { AGENT_LABELS } from "@/core/agents";
@@ -158,25 +157,17 @@ export function GettingStartedCard({
       className="mx-auto grid w-full max-w-3xl gap-5 py-2"
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-3.5">
-          <img
-            src={logoUrl}
-            alt=""
-            aria-hidden="true"
-            className="size-9 shrink-0 rounded-xl dark:invert"
-          />
-          <div className="min-w-0">
-            <h2 className="text-xl font-semibold tracking-[-.025em] text-foreground">
-              {hasSessions
-                ? tr("onboarding.foundSessions", { count: visibleSessions.length })
-                : tr("onboarding.title")}
-            </h2>
-            {hasWorkspaces && (
-              <p className="mt-0.5 text-sm text-muted-foreground">
-                {tr("onboarding.workspaceCount", { count: workspaces.length })}
-              </p>
-            )}
-          </div>
+        <div className="min-w-0">
+          <h2 className="text-xl font-semibold tracking-[-.025em] text-foreground">
+            {hasSessions
+              ? tr("onboarding.foundSessions", { count: visibleSessions.length })
+              : tr("onboarding.title")}
+          </h2>
+          {hasWorkspaces && (
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              {tr("onboarding.workspaceCount", { count: workspaces.length })}
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {installationsPending && showInstallationLoading ? (

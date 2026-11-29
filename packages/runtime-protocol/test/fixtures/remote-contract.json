@@ -520,6 +520,19 @@
         }
       }
     },
+    "sessionScopeChanged": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "access-changed"
+          }
+        }
+      }
+    },
     "accountLoginRequired": {
       "http": {
         "status": 401,
@@ -4556,6 +4569,9 @@
       }
     },
     "runtimeUnavailable": {
+      "httpStatusOverrides": {
+        "accessRuntimeStarting": 503
+      },
       "http": {
         "status": 500,
         "body": {

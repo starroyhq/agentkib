@@ -1,0 +1,498 @@
+// @vitest-environment node
+import {
+  CONVERSATION_PROTOCOL_VERSION,
+  REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_PROOF_CAPABILITY,
+  type ScopeStamp,
+} from "@agentkib/runtime-protocol";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, request, Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { RuntimeRequestError } from "../runtime-host";
+import { approveLegacyBrowser } from "./legacy-pairing-fixture";
+import { HostScopeReplica } from "./scope-replica";
+import { HOSTED_ORIGIN, WebAccessService, type HostSessionRequest } from "./service";
+import { SessionScopeShadow } from "./session-scope-shadow";
+
+const boot = "scope-fixture-runtime";
+const sessionId = "s";
+const allowed = "allowed";
+const outside = "outside";
+const lanAddress = "192.168.20.10";
+const tiers = ["full", "restricted", "lan"] as const;
+type Tier = (typeof tiers)[number];
+const routes = {
+  "read-state": "/read-state?sessionId=s",
+  live: "/live?sessionId=s",
+  capabilities: "/managed/capabilities?sessionId=s",
+  events: "/events?sessionId=s&limit=12",
+  "session-image": "/session-images?sessionId=s&imageId=opaque",
+} as const;
+type Operation = keyof typeof routes;
+const operations = Object.keys(routes) as Operation[];
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
+});
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  const promise = new Promise<Value>((complete) => (resolve = complete));
+  return { promise, resolve };
+}
+
+function scopeFault(denial: { rpcCode: number; detail: string }) {
+  return new RuntimeRequestError({
+    code: denial.rpcCode,
+    message: "AgentKib command failed",
+    data: { detail: denial.detail },
+  });
+}
+
+async function fixture(tier: Tier, withShadow = false) {
+  const dir = await mkdtemp(join(tmpdir(), "agentkib-scoped-read-route-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const lan = tier === "lan";
+  const state = {
+    enabled: false,
+    capability: true,
+    agent: "codex",
+    workspaceId: allowed,
+    registered: true,
+    attribution: 1,
+    desktopDirect: true,
+    defer: undefined as (() => Promise<void>) | undefined,
+    denied: false,
+  };
+  const scopeStamp = (): ScopeStamp => ({ boot, registry: 1, attribution: state.attribution });
+  const scopeRuntime = () => ({
+    boot,
+    capabilities: state.capability ? [SESSION_SCOPE_PROOF_CAPABILITY] : [],
+  });
+  const probe = vi.fn(async () => null);
+  const sampled = deferred<void>();
+  const scopeShadow = withShadow
+    ? new SessionScopeShadow({
+        request: probe,
+        runtime: scopeRuntime,
+        watermark: scopeStamp,
+        record: () => sampled.resolve(),
+      })
+    : undefined;
+  const readVersion = vi.fn(async () => ({ ...scopeStamp(), digest: "fixture" }));
+  const replica = new HostScopeReplica({
+    version: readVersion,
+    registry: async () => ({
+      ...(await readVersion()),
+      workspaces: [allowed, outside].map((id) => ({ id, name: id, path: join(dir, id) })),
+      indexEnabled: true,
+    }),
+  });
+  replica.connect(boot);
+  const calls = vi.fn(async ({ host: { request: input, scope } }: HostSessionRequest) => {
+    const { operation } = input;
+    const row =
+      state.registered && !state.denied
+        ? {
+            id: sessionId,
+            workspace_id: state.workspaceId,
+            agent: state.agent,
+            workspaceRegistered: true,
+          }
+        : null;
+    if (operation === "catalog-scope") return { handled: true, session: row };
+    if (
+      scope &&
+      (!row ||
+        (scope.workspaces !== "registered" && !scope.workspaces.includes(row.workspace_id)) ||
+        (scope.agents && !scope.agents.includes(row.agent)) ||
+        (scope.expect && scope.expect.workspaceId !== row.workspace_id))
+    )
+      throw scopeFault(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc);
+    const before = state.attribution;
+    if (scope) await state.defer?.();
+    if (scope && before !== state.attribution)
+      throw scopeFault(REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc);
+    const page = { events: [], next_cursor: "older", warnings: [] };
+    const results: Record<string, unknown> = {
+      "read-state": { readState: { status: "unread", version: "native:one" } },
+      live: {
+        sessionId,
+        workspaceId: state.workspaceId,
+        status: "idle",
+        executionMode: "codex-managed",
+      },
+      capabilities: {
+        status: "idle",
+        executionMode: "codex-managed",
+        features: { send: { available: true } },
+      },
+      events: page,
+      "desktop-events": state.desktopDirect ? { handled: true, page } : { handled: false },
+      "session-image": { mimeType: "image/png", base64: "YWJj" },
+    };
+    if (typeof operation !== "string" || !Object.hasOwn(results, operation))
+      throw new Error("Unexpected fixture read");
+    const result = results[operation];
+    if (!scope) return result;
+    return {
+      scope: {
+        ...scopeStamp(),
+        session: {
+          requested: sessionId,
+          canonical: sessionId,
+          agent: row!.agent,
+          workspaceId: row!.workspace_id,
+          registered: true,
+        },
+      },
+      result,
+    };
+  });
+  const service = new WebAccessService({
+    dataDir: dir,
+    staticDir: dir,
+    mode: lan ? "lan" : undefined,
+    addresses: () => [{ name: "fixture", address: lanAddress }],
+    verifiedCodex: true,
+    supportsCatalogScope: true,
+    scopeReplica: () => replica,
+    scopeRuntime,
+    scopeShadow,
+    scopedSessionReads: async () => state.enabled,
+    sessionRequest: calls,
+    conversationHub: {} as ConstructorParameters<typeof WebAccessService>[0]["conversationHub"],
+  });
+  cleanups.push(() => service.shutdown());
+  await service.initialize();
+  const reservation = createServer().listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const address = reservation.address();
+  if (!address || typeof address === "string") throw new Error("Fixture port unavailable");
+  const { port } = address;
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  if (lan) {
+    const listen = Server.prototype.listen;
+    vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+      this: Server,
+      ...args: unknown[]
+    ) {
+      args[1] = "127.0.0.1";
+      return Reflect.apply(listen, this, args);
+    } as typeof listen);
+  }
+  const origin = lan ? HOSTED_ORIGIN : `http://127.0.0.1:${port}`;
+  await service.request({
+    operation: "configure",
+    enabled: true,
+    port,
+    externalOrigin: lan ? HOSTED_ORIGIN : "",
+    experimentalEnabled: true,
+    ...(lan ? { lanAddress, allowPlaintext: true } : { allowedWorkspaceIds: [allowed] }),
+  });
+  let cookie: string | undefined;
+  let csrf: string | undefined;
+  let bearer: string | undefined;
+  function http(path: string, body?: unknown) {
+    return new Promise<{ status: number; contentType: string | undefined; body: string }>(
+      (resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: `/api/web/v1${path}`,
+            method: body === undefined ? "GET" : "POST",
+            headers: {
+              Host: `${lan ? lanAddress : "127.0.0.1"}:${port}`,
+              Origin: origin,
+              ...(cookie && { Cookie: cookie }),
+              ...(bearer && { Authorization: `Bearer ${bearer}` }),
+              ...(body !== undefined && {
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf!,
+              }),
+            },
+          },
+          (response) => {
+            cookie = response.headers["set-cookie"]?.[0]?.split(";")[0] ?? cookie;
+            const chunks: Buffer[] = [];
+            response.on("data", (chunk: Buffer) => chunks.push(chunk));
+            response.on("end", () =>
+              resolve({
+                status: response.statusCode!,
+                contentType: response.headers["content-type"],
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+            response.on("error", reject);
+          },
+        );
+        req.on("error", reject);
+        req.end(body === undefined ? undefined : JSON.stringify(body));
+      },
+    );
+  }
+  const access = JSON.parse((await http("/access")).body) as {
+    bearerToken?: string;
+    csrfToken: string;
+  };
+  csrf = access.csrfToken;
+  bearer = access.bearerToken;
+  if (tier === "restricted") {
+    await approveLegacyBrowser(service, cookie!, { send: false });
+  } else {
+    const pairing = await service.request({ operation: "generate-code", access: "read" });
+    const paired = await http("/pair", { code: pairing.code?.value, name: "Synthetic device" });
+    expect(paired.status).toBe(200);
+    if (lan) {
+      const { pending } = JSON.parse(paired.body) as { pending: { id: string } };
+      await service.request({ operation: "approve", id: pending.id, send: false, approve: false });
+    }
+  }
+  const { device } = JSON.parse((await http("/access")).body) as { device: { id: string } };
+  const get = (operation: Operation) =>
+    http(
+      lan && operation === "capabilities" ? "/codex/capabilities?sessionId=s" : routes[operation],
+    );
+  return {
+    state,
+    calls,
+    service,
+    get,
+    http,
+    readVersion,
+    replica,
+    probe,
+    sampled: sampled.promise,
+    revoke: () => service.request({ operation: "revoke", id: device.id }),
+  };
+}
+
+it("keeps explicitly scoped reads out of the old-versus-new observation period", async () => {
+  const host = await fixture("full", true);
+  const baseline = await host.get("read-state");
+  await host.sampled;
+  expect(host.probe).toHaveBeenCalledOnce();
+  host.probe.mockClear();
+  host.state.enabled = true;
+  expect(await host.get("read-state")).toEqual(baseline);
+  expect(host.probe).not.toHaveBeenCalled();
+});
+
+it("reads unread state with one request on a cold replica", async () => {
+  const host = await fixture("full");
+  host.replica.disconnect();
+  host.replica.connect(boot);
+  expect(host.replica.watermark()).toBeUndefined();
+  host.calls.mockClear();
+  host.readVersion.mockClear();
+  host.state.enabled = true;
+  expect((await host.get("read-state")).status).toBe(200);
+  expect(host.calls).toHaveBeenCalledOnce();
+  expect(host.calls.mock.calls[0]?.[0].host.scope).toEqual({ workspaces: "registered" });
+  expect(host.readVersion).not.toHaveBeenCalled();
+});
+
+it.each(tiers)(
+  "preserves the five %s route responses and the old request sequence",
+  async (tier) => {
+    const host = await fixture(tier);
+    for (const operation of operations) {
+      host.state.enabled = false;
+      host.state.capability = true;
+      host.calls.mockClear();
+      const baseline = await host.get(operation);
+      const oldCalls = host.calls.mock.calls.slice();
+      const deniedLan =
+        tier === "lan" && (operation === "read-state" || operation === "session-image");
+      expect(baseline.status).toBe(deniedLan ? 403 : 200);
+      expect(oldCalls.some(([{ host }]) => host.scope !== undefined)).toBe(false);
+
+      host.state.enabled = true;
+      host.state.capability = false;
+      host.calls.mockClear();
+      expect(await host.get(operation)).toEqual(baseline);
+      expect(host.calls.mock.calls).toEqual(oldCalls);
+
+      host.state.capability = true;
+      host.calls.mockClear();
+      host.readVersion.mockClear();
+      expect(await host.get(operation)).toEqual(baseline);
+      expect(host.calls).toHaveBeenCalledExactlyOnceWith({
+        host: expect.objectContaining({
+          request: expect.objectContaining({ operation }),
+          scope: {
+            workspaces: tier === "restricted" ? [allowed] : deniedLan ? [] : "registered",
+            ...(tier === "lan" && operation === "capabilities" && { agents: ["codex"] }),
+          },
+        }),
+      });
+      expect(host.readVersion).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("preserves the restricted live refusal and legacy stream handshake without a scoped retry", async () => {
+  const host = await fixture("restricted");
+  host.state.workspaceId = outside;
+  const live = await host.get("live");
+  const stream = `/stream?sessionId=s&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`;
+  const handshake = await host.http(stream);
+  expect(live.status).toBe(200);
+  expect(JSON.parse(live.body)).toMatchObject({ status: "unavailable", revision: 0 });
+  expect(handshake.status).toBe(200);
+  expect(handshake.body).toContain("unavailable");
+  host.state.enabled = true;
+  host.calls.mockClear();
+  expect(await host.get("live")).toEqual(live);
+  expect(host.calls).toHaveBeenCalledTimes(1);
+  expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+  host.calls.mockClear();
+  expect(await host.http(stream)).toEqual(handshake);
+  expect(host.calls.mock.calls.every(([{ host }]) => host.scope === undefined)).toBe(true);
+});
+
+it.each(["full", "restricted"] as const)(
+  "uses the existing %s responses when the backend cannot prove a session",
+  async (tier) => {
+    const host = await fixture(tier);
+    host.state.denied = true;
+    for (const operation of operations) {
+      host.state.enabled = false;
+      const baseline = await host.get(operation);
+      expect(baseline.status).toBe(tier === "restricted" && operation === "live" ? 200 : 403);
+      host.state.enabled = true;
+      host.calls.mockClear();
+      expect(await host.get(operation)).toEqual(baseline);
+      expect(host.calls).toHaveBeenCalledTimes(1);
+      expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+    }
+  },
+);
+
+it("keeps generic LAN capabilities limited to Codex", async () => {
+  const host = await fixture("lan");
+  host.state.agent = "devin";
+  const baseline = await host.http(routes.capabilities);
+  expect(baseline.status).toBe(403);
+  host.state.enabled = true;
+  host.calls.mockClear();
+  expect(await host.http(routes.capabilities)).toEqual(baseline);
+  expect(host.calls).toHaveBeenCalledExactlyOnceWith({
+    host: {
+      request: expect.objectContaining({ operation: "capabilities" }),
+      scope: { workspaces: "registered", agents: ["codex"] },
+    },
+  });
+});
+
+it("does not fetch Codex capability metadata to shape a scoped refusal", async () => {
+  const host = await fixture("restricted");
+  host.state.workspaceId = outside;
+  const baseline = await host.get("capabilities");
+  expect(baseline.status).toBe(200);
+  expect(JSON.parse(baseline.body)).toMatchObject({
+    status: "idle",
+    executionMode: "codex-managed",
+    features: { send: { available: false, reason: "permission_denied" } },
+  });
+  host.state.enabled = true;
+  host.calls.mockClear();
+  expect(await host.get("capabilities")).toMatchObject({
+    status: 403,
+    body: '{"error":"workspace_not_authorized"}',
+  });
+  expect(host.calls).toHaveBeenCalledTimes(1);
+  expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+});
+
+it.each(["read-state", "events", "session-image"] as const)(
+  "returns the existing %s denial when outside the device scope",
+  async (operation) => {
+    const host = await fixture("restricted");
+    host.state.workspaceId = outside;
+    const baseline = await host.get(operation);
+    expect(baseline).toMatchObject({ status: 403, body: '{"error":"workspace_not_authorized"}' });
+    host.state.enabled = true;
+    host.calls.mockClear();
+    expect(await host.get(operation)).toEqual(baseline);
+    expect(host.calls).toHaveBeenCalledTimes(1);
+    expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+  },
+);
+
+it.each(operations)(
+  "discards an in-flight %s response after device revocation",
+  async (operation) => {
+    const host = await fixture("full");
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    host.state.enabled = true;
+    host.state.defer = () => {
+      entered.resolve();
+      return finish.promise;
+    };
+    host.calls.mockClear();
+    const request = host.get(operation);
+    await entered.promise;
+    await host.revoke();
+    finish.resolve();
+    expect(await request).toMatchObject({ status: 401, body: '{"error":"access_ended"}' });
+    expect(
+      host.calls.mock.calls.filter(([{ host }]) => host.request.operation === operation),
+    ).toHaveLength(1);
+  },
+);
+
+it("keeps the optimized desktop events selection and claims the ordinary reader if necessary", async () => {
+  const host = await fixture("full");
+  const baseline = await host.service.localRequest(routes.events);
+  expect(baseline.status).toBe(200);
+  host.state.enabled = true;
+  host.calls.mockClear();
+  expect(await host.service.localRequest(routes.events)).toEqual(baseline);
+  expect(host.calls.mock.calls.map(([{ host }]) => [host.request.operation, host.scope])).toEqual([
+    ["desktop-events", { workspaces: "registered" }],
+  ]);
+  host.state.desktopDirect = false;
+  host.calls.mockClear();
+  expect(await host.service.localRequest(routes.events)).toEqual(baseline);
+  expect(host.calls.mock.calls.map(([{ host }]) => [host.request.operation, host.scope])).toEqual([
+    ["desktop-events", { workspaces: "registered" }],
+    ["events", { workspaces: "registered", expect: { workspaceId: allowed } }],
+  ]);
+});
+
+it.each([
+  ["read-state", 403, "workspace_not_authorized"],
+  ["live", 403, "workspace_not_authorized"],
+  ["capabilities", 409, "access_changed"],
+  ["events", 409, "access_changed"],
+  ["session-image", 403, "access_changed"],
+] as const)(
+  "discards an in-flight %s result after the session moves",
+  async (operation, status, code) => {
+    const host = await fixture("full");
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    host.state.enabled = true;
+    host.state.defer = () => {
+      entered.resolve();
+      return finish.promise;
+    };
+    host.calls.mockClear();
+    const reading = host.get(operation);
+    await entered.promise;
+    host.state.workspaceId = outside;
+    host.state.attribution++;
+    finish.resolve();
+    expect(await reading).toMatchObject({ status, body: JSON.stringify({ error: code }) });
+    expect(host.calls).toHaveBeenCalledTimes(1);
+    expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+  },
+);

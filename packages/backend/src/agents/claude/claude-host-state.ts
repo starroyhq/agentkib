@@ -615,7 +615,8 @@ export class ClaudeHostStateStore {
     }
   }
 
-  read(sessionId: string): ClaudeHostState {
+  read(sessionId: string, observeOnly = false): ClaudeHostState {
+    if (observeOnly) return this.peek(sessionId) ?? fresh(this.bootId);
     return this.#transaction(sessionId, (state, database) => {
       normalizeSchedulePause(database, sessionId, state);
       return structuredClone(state);
@@ -638,9 +639,7 @@ export class ClaudeHostStateStore {
 
   /** Catalog readers must not take over another process's recovery generation. */
   peek(sessionId: string): ClaudeHostState | null {
-    const database = openManagedLedger(this.dataDir);
-    if (!database) return null;
-    try {
+    return withManagedLedgerReader(this.dataDir, (database) => {
       if (
         !database
           .prepare(
@@ -656,9 +655,7 @@ export class ClaudeHostStateStore {
       const state = JSON.parse(row.record) as ClaudeHostState;
       retireLegacyArchive(state);
       return state;
-    } finally {
-      database.close();
-    }
+    });
   }
 
   keysWithPrefix(prefix: string): string[] {

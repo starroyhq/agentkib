@@ -318,6 +318,7 @@ export function SessionComposerControls({
   const settingsApplicationUnknown =
     settingsChangedHere && scopedSettings?.applicationStatus === "unknown";
   const settingsUnknown = settingsReceiptUncertain || settingsApplicationUnknown;
+  const legacyNoticeUnknown = !session.blocksOutcome && notice === "uncertain";
   const settingsAdmissionUnknown =
     settingsApplicationUnknown || (!session.blocksOutcome && settingsReceiptUncertain);
   const provider =
@@ -380,7 +381,7 @@ export function SessionComposerControls({
       settingsReadable &&
       feature("settings")?.available === true &&
       !settingsAdmissionUnknown &&
-      (session.blocksOutcome || notice !== "uncertain") &&
+      !legacyNoticeUnknown &&
       live?.status !== "outcome-unknown" &&
       live?.reason !== "control-outcome-unconfirmed" &&
       capabilities?.reason !== "control-outcome-unconfirmed",
@@ -1162,7 +1163,7 @@ export function SessionComposerControls({
   const goalDraftLocked =
     disabled ||
     saving ||
-    (!session.blocksOutcome && notice === "uncertain") ||
+    legacyNoticeUnknown ||
     live?.status === "outcome-unknown" ||
     live?.reason === "control-outcome-unconfirmed" ||
     capabilities?.reason === "control-outcome-unconfirmed";
@@ -1222,9 +1223,7 @@ export function SessionComposerControls({
     busy: disabled || busy || saving || preparingSettings || turnActive,
     stale: settingsReadStale,
     uncertain:
-      settingsAdmissionUnknown ||
-      !!session.blocksOutcome?.("settings") ||
-      (!session.blocksOutcome && notice === "uncertain"),
+      settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || legacyNoticeUnknown,
     live,
     capabilities,
     feature: feature("settings"),
@@ -1336,7 +1335,7 @@ export function SessionComposerControls({
       compacting ||
       editingGoalDraft ||
       goalDirty ||
-      (!session.blocksOutcome && notice === "uncertain") ||
+      legacyNoticeUnknown ||
       live?.sessionId !== selected ||
       live.status !== "idle" ||
       live.revision == null ||

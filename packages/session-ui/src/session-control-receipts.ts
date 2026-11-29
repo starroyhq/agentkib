@@ -31,6 +31,67 @@ export function settingsNoticeGroup(
   return model === permission ? "settings" : model ? "model" : "permissions";
 }
 
+export type SettingsFeedback = {
+  scope: string;
+  sessionId: string;
+  requestId?: string;
+  target: ReturnType<typeof settingsNoticeGroup>;
+  status: "writing" | "uncertain" | "notDispatched";
+  reason?: string;
+};
+
+export function reconciledSettingsFeedback(
+  previous: SettingsFeedback | undefined,
+  input: {
+    scope: string;
+    sessionId: string;
+    desktop: boolean;
+    pendingRequestId?: string;
+    resolvedRequestId?: string;
+    refusal?: string;
+    awaitsReceiptResponse: (requestId: string) => boolean;
+  },
+): SettingsFeedback | undefined {
+  const {
+    scope,
+    sessionId,
+    desktop,
+    pendingRequestId,
+    resolvedRequestId,
+    refusal,
+    awaitsReceiptResponse,
+  } = input;
+  const scoped = previous?.scope === scope && previous.sessionId === sessionId;
+  if (pendingRequestId !== undefined) {
+    if (
+      scoped &&
+      ((previous.status === "uncertain" && previous.requestId === pendingRequestId) ||
+        (previous.status === "writing" &&
+          previous.requestId &&
+          awaitsReceiptResponse(previous.requestId)))
+    )
+      return previous;
+    return {
+      scope,
+      sessionId,
+      requestId: pendingRequestId,
+      target: desktop && scoped ? previous.target : "settings",
+      status: "uncertain",
+    };
+  }
+  if (scoped && previous.requestId && previous.requestId !== resolvedRequestId) return previous;
+  return refusal
+    ? {
+        scope,
+        sessionId,
+        requestId: resolvedRequestId,
+        target: scoped ? previous.target : "settings",
+        status: "notDispatched",
+        reason: refusal,
+      }
+    : undefined;
+}
+
 export function dispatchSessionAction(
   client: WebClient,
   agent: string | undefined,

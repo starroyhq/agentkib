@@ -177,6 +177,15 @@ export function isSessionInputControl(kind: PendingControl["kind"]): boolean {
   return kind === "send" || kind === "steer" || kind === "queue-add";
 }
 
+export function newestPendingInputIds(entries: readonly PendingControl[]): Map<string, string> {
+  const newest = new Map<string, string>();
+  for (const entry of entries)
+    if (entry.sessionId && isSessionInputControl(entry.kind))
+      newest.set(entry.sessionId, entry.requestId);
+  return newest;
+}
+
+/** Keep these old receipts readable while distinct requests use current native admission. */
 export function tracksReceiptWithoutBlocking(kind: PendingControl["kind"]): boolean {
   return (
     isSessionInputControl(kind) ||

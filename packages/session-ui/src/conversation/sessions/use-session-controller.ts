@@ -17,8 +17,10 @@ import {
   canRecoverByFork as canFork,
   dispatchSessionAction,
   readPendingControlReceipt,
+  reconciledSettingsFeedback,
   verifySettingsWrite,
   settingsNoticeGroup,
+  type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
@@ -32,6 +34,7 @@ import {
   abandonPending,
   forgetPending,
   isSessionInputControl,
+  newestPendingInputIds,
   pendingScope,
   readPending,
   rememberPending,
@@ -136,15 +139,7 @@ export type SettingsNotice = {
   target?: SettingsTarget;
   sessionId?: string;
   scope?: string;
-  status: "writing" | "uncertain" | "notDispatched";
-  reason?: string;
-};
-type SettingsFeedback = {
-  scope: string;
-  sessionId: string;
-  requestId?: string;
-  target: SettingsTarget;
-  status: SettingsNotice["status"];
+  status: SettingsFeedback["status"];
   reason?: string;
 };
 
@@ -585,11 +580,7 @@ export function useSessionController<Words extends ControllerWords>(
         durablePending.current = pending;
         setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
         const active = new Set(pending.map((entry) => entry.requestId));
-        const inputSessions = new Set(
-          pending
-            .filter((entry) => isSessionInputControl(entry.kind))
-            .map((entry) => entry.sessionId),
-        );
+        const inputSessions = newestPendingInputIds(pending);
         for (const sessionId of latestInput.current.keys())
           if (!inputSessions.has(sessionId)) latestInput.current.delete(sessionId);
         for (const [requestId, draft] of outcomeDrafts.current)
@@ -607,7 +598,6 @@ export function useSessionController<Words extends ControllerWords>(
     return subscribePending(update);
   }, [pendingScopeKey]);
   const blocksOutcome = useCallback((id: string, action: PendingControl["kind"]) => {
-    // These receipts stay readable while distinct requests use current native admission.
     if (tracksReceiptWithoutBlocking(action)) return false;
     return durablePending.current.some((entry) => entry.sessionId === id && entry.kind === action);
   }, []);
@@ -1031,10 +1021,7 @@ export function useSessionController<Words extends ControllerWords>(
         refreshFlight.current?.generation === visit && refreshFlight.current.readiness === epoch;
       // Read again so other components sharing this tab's scope see the same fence.
       durablePending.current = readPending(scope);
-      const newestInputs = new Map<string, string>();
-      for (const entry of durablePending.current)
-        if (entry.sessionId && isSessionInputControl(entry.kind))
-          newestInputs.set(entry.sessionId, entry.requestId);
+      const newestInputs = newestPendingInputIds(durablePending.current);
       const pending = durablePending.current.filter(
         (entry) =>
           entry.kind !== "create" &&
@@ -1209,41 +1196,18 @@ export function useSessionController<Words extends ControllerWords>(
         .filter((entry) => isSessionSettingsAction(entry.kind))
         .at(-1);
       const pendingOther = selectedPending.some((entry) => !isSessionSettingsAction(entry.kind));
-      if ((pendingSettings && (desktop || !pendingOther)) || (desktop && resolvedSettings === id)) {
-        setSettingsFeedback((previous) => {
-          const scoped = previous?.scope === scope && previous.sessionId === id;
-          if (pendingSettings) {
-            if (
-              scoped &&
-              ((previous.status === "uncertain" &&
-                previous.requestId === pendingSettings.requestId) ||
-                (previous.status === "writing" &&
-                  previous.requestId &&
-                  awaitsReceiptResponse(previous.requestId)))
-            )
-              return previous;
-            return {
-              scope,
-              sessionId: id,
-              requestId: pendingSettings.requestId,
-              target: desktop && scoped ? previous.target : "settings",
-              status: "uncertain",
-            };
-          }
-          if (scoped && previous.requestId && previous.requestId !== resolvedSettingsRequest)
-            return previous;
-          return settingsRefusal
-            ? {
-                scope,
-                sessionId: id,
-                requestId: resolvedSettingsRequest,
-                target: scoped ? previous.target : "settings",
-                status: "notDispatched",
-                reason: settingsRefusal,
-              }
-            : undefined;
-        });
-      }
+      if ((pendingSettings && (desktop || !pendingOther)) || (desktop && resolvedSettings === id))
+        setSettingsFeedback((previous) =>
+          reconciledSettingsFeedback(previous, {
+            scope,
+            sessionId: id,
+            desktop,
+            pendingRequestId: pendingSettings?.requestId,
+            resolvedRequestId: resolvedSettingsRequest,
+            refusal: settingsRefusal,
+            awaitsReceiptResponse,
+          }),
+        );
       if (
         !readSettings &&
         (!resolvedSettings || !refreshOwnsReadiness()) &&

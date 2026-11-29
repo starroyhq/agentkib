@@ -672,8 +672,8 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       const { reason, detail } = blocker;
       const recovery = recoveryFor(key, blocker, facts, ctx, allowed);
       if (!recovery) missingRecovery.push({ control: key, reason });
-      const fallback = recovery ?? unavailableRecovery(reason);
-      const recoveries = [fallback];
+      const diagnosticsRecovery = recovery ?? unavailableRecovery(reason);
+      const recoveries = [diagnosticsRecovery];
       if (
         allowed("fork") &&
         reason === "writer-unconfirmed" &&

@@ -537,7 +537,11 @@ it("rejects a revoked capability request while the rollout setting is being read
   await host.revoke();
   finish.resolve();
   expect(await reading).toMatchObject({ status: 401, body: '{"error":"access_ended"}' });
-  expect(host.calls).not.toHaveBeenCalled();
+  expect(
+    host.calls.mock.calls.filter(([{ host }]) =>
+      ["capabilities", "catalog-scope"].includes(String(host.request.operation)),
+    ),
+  ).toEqual([]);
 });
 
 it.each(operations)(

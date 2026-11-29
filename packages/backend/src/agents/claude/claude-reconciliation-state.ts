@@ -8,6 +8,7 @@ export type ClaudeConversationPublisher = (
   type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
   payload: Live,
   live?: Live,
+  observationOnly?: true,
 ) => void;
 
 function publishClaudeReconciliation(
@@ -15,7 +16,7 @@ function publishClaudeReconciliation(
   sessionId: string,
   live: Live,
 ): void {
-  publish?.(sessionId, "state", live, live);
+  publish?.(sessionId, "state", live, live, true);
   publish?.(sessionId, "invalidate", { domains: ["capabilities"] });
 }
 

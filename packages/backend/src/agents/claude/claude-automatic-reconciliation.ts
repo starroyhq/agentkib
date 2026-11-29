@@ -22,9 +22,6 @@ export const CLAUDE_WRITE_BEFORE_RECONCILIATION = new Set([
   "approve",
   "answer",
   "queue-steer",
-  "release",
-  "settings",
-  "settings-prepare",
   "schedule-prepare",
   "schedule-dispatch",
 ]);

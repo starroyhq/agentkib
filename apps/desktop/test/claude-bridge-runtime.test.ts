@@ -1985,7 +1985,7 @@ describe.skipIf(process.platform !== "darwin")(
         },
       });
       expect(await reconcile()).toMatchObject({ reconciled: false });
-      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
       expect(await receipt(manualStop)).toMatchObject({ status: "unknown", ack: null });
       writeFileSync(
         managedRecord,
@@ -2043,13 +2043,6 @@ describe.skipIf(process.platform !== "darwin")(
           usage: null,
         });
       });
-      expect(await capabilities()).toMatchObject({
-        body: { returnToTerminal: true, features: { release: { available: false } } },
-      });
-      await expect(release()).rejects.toThrow("control-outcome-unconfirmed");
-      host.update(sessionId, (state) => {
-        state.work = state.work.filter((work) => work.id !== item);
-      });
       const releaseSettingsId = randomUUID();
       claim(releaseSettingsId, "settings", before.runtimeBootId);
       dispatchManagedCommand(data, releaseSettingsId);
@@ -2057,6 +2050,10 @@ describe.skipIf(process.platform !== "darwin")(
         body: { returnToTerminal: true, features: { release: { available: true } } },
       });
       expect(await release()).toMatchObject({ accepted: true, completed: true });
+      expect(host.read(sessionId).work.find((entry) => entry.id === item)).toMatchObject({
+        status: "cancelled",
+        outcomeUnconfirmed: true,
+      });
       expect(await receipt(releaseSettingsId)).toMatchObject({
         status: "unknown",
         completionObserved: false,

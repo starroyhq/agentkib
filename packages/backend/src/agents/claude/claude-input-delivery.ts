@@ -96,6 +96,7 @@ function matchingTerminalInput(
   terminal: TerminalInputIdentity,
   markedRange: boolean,
 ): boolean {
+  if (row.entrypoint === "sdk-cli") return false;
   const origin = record(row.origin);
   // Compatibility: Recognize a bridge steer written as a user row with plugin metadata.
   const bridgeSteer =

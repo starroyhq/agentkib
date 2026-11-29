@@ -3718,6 +3718,8 @@ export class ClaudeManagedReadOwner {
   }
 
   #commitTerminalReturn(record: ClaudeRecord) {
+    if (record.terminalHandover)
+      this.#hostState.retireScheduleDispatchAfterReconcile(record.id, record.completedRequests);
     this.#runners.delete(record.id);
     this.invalidateSchedulePermits(record.id);
     this.#hostState.pause(record.id, "released");

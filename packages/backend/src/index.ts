@@ -893,8 +893,16 @@ export class TypeScriptBackend {
           { ...process.env, ...this.environment },
           undefined,
           {
-            publish: (sessionId, type, payload, live) =>
-              this.#publishSession(sessionId, type, payload, live),
+            publish: (sessionId, type, payload, live, observationOnly) =>
+              this.#publishSession(
+                sessionId,
+                type,
+                payload,
+                live,
+                undefined,
+                false,
+                observationOnly,
+              ),
             alias: (sessionId, previousId, itemId, live) =>
               this.#sessionStream?.aliasItem(
                 sessionId,
@@ -3687,6 +3695,7 @@ export class TypeScriptBackend {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
+    observationOnly = false,
   ) {
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (type === "invalidate") {
@@ -3724,7 +3733,8 @@ export class TypeScriptBackend {
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
       contentInvalidated ||
-      (type === "state" &&
+      (!observationOnly &&
+        type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )
       this.#historySearch?.refresh(sessionId);

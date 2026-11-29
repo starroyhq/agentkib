@@ -242,7 +242,6 @@ type Retirement = {
   completedTurnId?: string;
   delivered?: ReadonlySet<string>;
   incompleteRanges?: ReadonlySet<string>;
-  stopResultKnown?: true;
   holdUnproven?: boolean;
   endedForegroundTurnId?: string;
   handback?: true;
@@ -312,7 +311,6 @@ function retireOrphanedCommands(
     completedTurnId,
     delivered,
     incompleteRanges,
-    stopResultKnown,
     holdUnproven,
     endedForegroundTurnId,
     handback,
@@ -368,8 +366,7 @@ function retireOrphanedCommands(
       )
         continue;
       const identity = { requestId, sessionId: record.id };
-      const stopped = stopResultKnown && scope?.operation === "stop";
-      const completed = stopped || (kind === "send" && requestId === completedTurnId);
+      const completed = kind === "send" && requestId === completedTurnId;
       const accepted = completed || delivered?.has(requestId);
       if (phase === "dispatched" && !accepted && (holdUnproven || incompleteRanges?.has(requestId)))
         continue;
@@ -392,7 +389,6 @@ function retireOrphanedCommands(
                 completed: completed === true,
                 controlOutcome: "accepted",
                 completionObserved: completed === true,
-                ...(stopped && typeof scope?.turnId === "string" ? { turnId: scope.turnId } : {}),
                 reconciled: true,
               })
             : orphanedCommand(record.id, requestId);
@@ -515,7 +511,6 @@ export async function retireClaudeManagedReceiptsForHandback(
   return retireOrphanedCommands(dataDir, record, {
     excludeId: releaseRequestId,
     delivered: stillDelivered(delivery),
-    stopResultKnown: true,
     ...(Array.isArray(ids) && ids.length ? { steeringIds: ids } : {}),
     handback: true,
   });
@@ -610,7 +605,6 @@ export async function reconcileColdClaudeSession(
           completedTurnId: proof ? turnId : undefined,
           delivered,
           incompleteRanges: options.forWrite ? undefined : delivery?.incompleteRanges,
-          stopResultKnown: true,
           holdUnproven: options.holdUnproven,
           endedForegroundTurnId: expiredForegroundTurn,
         })

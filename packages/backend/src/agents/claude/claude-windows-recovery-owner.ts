@@ -28,7 +28,6 @@ const ERROR_INVALID_PARAMETER = 87;
 const WAIT_OBJECT_0 = 0;
 const WAIT_TIMEOUT = 258;
 const WINDOWS_EPOCH_TICKS = 116_444_736_000_000_000n;
-const DOTNET_EPOCH_TICKS = 621_355_968_000_000_000n;
 const localWindowsPidDomain = `win32:${hostname().toLowerCase()}`;
 // ProcessCommandLineInformation returns an inline UNICODE_STRING on supported Windows versions.
 // https://github.com/winsiderss/systeminformer/blob/master/phnt/include/ntpsapi.h
@@ -185,19 +184,11 @@ function clockTicks(value: unknown): bigint | undefined {
 }
 
 function registeredProcessStart(value: Record<string, unknown>) {
-  // The native Windows registry uses decimal FILETIME (procStartFt). Its older
-  // procStart field had .NET ticks on Windows, including local-clock variants.
+  // Only the registry's UTC FILETIME can be paired with GetProcessTimes.
   const fileTime = clockTicks(value.procStartFt);
-  if (value.procStartFt !== undefined && value.procStartFt !== null)
-    return fileTime !== undefined && fileTime > WINDOWS_EPOCH_TICKS
-      ? { processStartedAt: (fileTime - WINDOWS_EPOCH_TICKS) * 100n, exactProcessStart: true }
-      : { processStartedAt: null };
-  const ticks = clockTicks(value.procStart);
-  if (ticks !== undefined && ticks > WINDOWS_EPOCH_TICKS) {
-    const epoch = ticks > DOTNET_EPOCH_TICKS ? DOTNET_EPOCH_TICKS : WINDOWS_EPOCH_TICKS;
-    return { processStartedAt: (ticks - epoch) * 100n };
-  }
-  return value.procStart === undefined ? {} : { processStartedAt: null };
+  return fileTime !== undefined && fileTime > WINDOWS_EPOCH_TICKS
+    ? { processStartedAt: (fileTime - WINDOWS_EPOCH_TICKS) * 100n, exactProcessStart: true }
+    : {};
 }
 
 function localRegistrationDomain(pidDomain: unknown): boolean {
@@ -377,6 +368,8 @@ function confirmsOtherSession(
     latest !== undefined &&
     localRegistrationDomain(first.pidDomain) &&
     localRegistrationDomain(latest.pidDomain) &&
+    first.exactProcessStart === true &&
+    latest.exactProcessStart === true &&
     first.processStartedAt === createdAt &&
     latest.processStartedAt === createdAt &&
     first.sessionId === latest.sessionId &&

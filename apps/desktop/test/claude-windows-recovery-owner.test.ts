@@ -236,6 +236,25 @@ describe("Windows recovery ownership observations", () => {
     ).toThrow("claude-owner-busy");
   });
 
+  it.each(["first", "latest", "both"] as const)(
+    "does not exclude a live writer when %s registration times are inexact even if the value matches",
+    (inexact) => {
+      const exact = registration(other);
+      const inexactRegistration = { ...exact, exactProcessStart: false };
+      const registrations = vi
+        .fn()
+        .mockReturnValueOnce(registry(inexact === "latest" ? exact : inexactRegistration))
+        .mockReturnValue(registry(inexact === "first" ? exact : inexactRegistration));
+      expect(() =>
+        verifyWindowsRecoveryOwner(target, {
+          snapshot: () => snapshot("claude.exe"),
+          registrations,
+          open: () => ({ ...processHandle("claude.exe"), namesTarget: true }),
+        }),
+      ).toThrow("claude-owner-busy");
+    },
+  );
+
   it("blocks if a process registers the target between the two observations", () => {
     const handle = processHandle("launcher.exe");
     const registrations = vi
@@ -354,17 +373,28 @@ describe.skipIf(process.platform !== "win32")("Windows external Claude recovery 
     try {
       const [message] = await once(child, "message", { signal: AbortSignal.timeout(5_000) });
       expect(message).toBe("ready");
+      const registrationPath = path.join(sessions, `${child.pid}.json`);
+      const identity = {
+        pid: child.pid,
+        pidDomain: `win32:${hostname().toLowerCase()}`,
+        sessionId: nativeId,
+      };
+      const environment = { HOME: root, CLAUDE_CONFIG_DIR: config, PATH: root };
+      const otherSession = randomUUID();
+      const procStartFt = windowsProcessStart(child.pid!);
+      const dotNetEpochOffset = 504_911_232_000_000_000n;
       writeFileSync(
-        path.join(sessions, `${child.pid}.json`),
+        registrationPath,
         JSON.stringify({
-          pid: child.pid,
-          pidDomain: `win32:${hostname().toLowerCase()}`,
-          procStartFt: windowsProcessStart(child.pid!),
-          sessionId: nativeId,
+          ...identity,
+          procStart: (BigInt(procStartFt) + dotNetEpochOffset).toString(),
         }),
       );
-      const environment = { HOME: root, CLAUDE_CONFIG_DIR: config, PATH: root };
-      expect(await readVerdict(environment, randomUUID())).toEqual({ verdict: "idle" });
+      expect(await readVerdict(environment, otherSession)).toMatchObject({
+        verdict: "claude-owner-busy",
+      });
+      writeFileSync(registrationPath, JSON.stringify({ ...identity, procStartFt }));
+      expect(await readVerdict(environment, otherSession)).toEqual({ verdict: "idle" });
       expect(await readVerdict(environment, nativeId)).toMatchObject({
         verdict: "claude-owner-busy",
       });

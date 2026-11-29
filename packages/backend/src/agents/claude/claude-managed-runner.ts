@@ -67,9 +67,11 @@ import {
 import {
   MAX_LINE,
   MAX_TEXT,
+  finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
   validateClaudeContent,
+  type FinalizedClaudeTextBlock,
   type JsonObject,
 } from "./claude-managed-io";
 import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
@@ -298,15 +300,12 @@ export class ClaudeRunnerState {
   // Whether the CLI wrote the item `streamItemId` names itself (a local command's output, an API
   // error) rather than the model. Set wherever that id is set to an item.
   streamItemCliOutput = false;
+  streamMessageId: string | undefined;
   textBlockSerial = 0;
   activeTextBlockIndex = -1;
+  // Unconfirmed previews in the current API response, keyed by the original block index.
   textBlocks = new Map<number, { id: string; text: string }>();
-  finalizedTextBlocks: Array<{
-    index: number;
-    temporaryId: string;
-    id: string;
-    text: string;
-  }> = [];
+  finalizedTextBlocks: FinalizedClaudeTextBlock[] = [];
   reason: string | null = null;
   initialized = false;
   initId = "";
@@ -321,7 +320,6 @@ export class ClaudeRunnerState {
   modelWindows = new Map<string, number>();
   lastOutcome: string | null = null;
   exitedForegroundTurnId?: string;
-  partial = false;
   foregroundBashContract = false;
   bashToolIds = new Set<string>();
   foregroundTasks = new Map<string, string>();
@@ -403,6 +401,7 @@ export class ClaudeRunnerState {
       streamItemId: this.streamItemId,
       streamItemText: this.streamItemText,
       streamItemCliOutput: this.streamItemCliOutput,
+      streamMessageId: this.streamMessageId,
       textBlockSerial: this.textBlockSerial,
       activeTextBlockIndex: this.activeTextBlockIndex,
       textBlocks: structuredClone(this.textBlocks),
@@ -420,7 +419,6 @@ export class ClaudeRunnerState {
       modelWindows: new Map(this.modelWindows),
       lastOutcome: this.lastOutcome,
       exitedForegroundTurnId: this.exitedForegroundTurnId,
-      partial: this.partial,
       foregroundBashContract: this.foregroundBashContract,
       bashToolIds: new Set(this.bashToolIds),
       foregroundTasks: new Map(this.foregroundTasks),
@@ -550,11 +548,11 @@ export class ClaudeRunnerState {
     this.streamText = "";
     this.streamItemId = "";
     this.streamItemText = "";
+    this.streamMessageId = undefined;
     this.textBlockSerial = 0;
     this.activeTextBlockIndex = -1;
     this.textBlocks.clear();
     this.finalizedTextBlocks = [];
-    this.partial = false;
     this.reason = null;
     this.lastOutcome = null;
     this.exitedForegroundTurnId = undefined;
@@ -801,7 +799,7 @@ export class ClaudeRunnerState {
     this.initialized = false;
     this.initId = "";
     this.seenRequests.clear();
-    this.partial = false;
+    this.textBlocks.clear();
     this.approvals = [];
     this.questions = [];
     this.pendingUser = null;
@@ -841,7 +839,6 @@ export class ClaudeRunnerState {
     this.questions = [];
     this.pendingUser = null;
     this.reason = null;
-    this.partial = false;
     this.revision++;
   }
 
@@ -859,6 +856,7 @@ export class ClaudeRunnerState {
     this.activity = null;
     this.apiRetry = null;
     this.streamText = "";
+    this.textBlocks.clear();
   }
 
   fail(reason: string): void {
@@ -954,15 +952,15 @@ export class ClaudeRunnerState {
           this.#observeUsage(event.message);
           this.streamItemId = "";
           this.streamItemText = "";
+          this.streamMessageId =
+            typeof event.message?.id === "string" ? event.message.id : undefined;
           this.activeTextBlockIndex = -1;
           this.textBlocks.clear();
-          this.partial = false;
         }
         if (event?.type === "content_block_start" && event.content_block?.type === "text") {
           const index = Number.isSafeInteger(event.index) ? event.index : this.textBlockSerial;
           this.#startTextBlock(index);
           if (typeof event.content_block.text === "string") this.#append(event.content_block.text);
-          this.partial = true;
         }
         if (event?.type === "content_block_start") {
           this.#observeBash(event.content_block, origin);
@@ -975,7 +973,6 @@ export class ClaudeRunnerState {
           else this.activeTextBlockIndex = index;
           this.#append(event.delta.text);
           if (event.delta.text.length) this.workerProgress++;
-          this.partial = true;
         }
         if (
           event?.type === "content_block_delta" &&
@@ -1022,29 +1019,21 @@ export class ClaudeRunnerState {
             this.#observeWorkerBlock(block);
           }
         if (hasText && nativeId && Array.isArray(blocks)) {
-          const textBlocks = blocks.flatMap((block: JsonObject, index: number) => {
-            if (block?.type !== "text") return [];
-            if (typeof block.text !== "string") throw new Error("invalid Claude text");
-            const streamed = this.textBlocks.get(index);
-            return [
-              {
-                index,
-                temporaryId: streamed?.id ?? "",
-                id: index === 0 ? nativeId : `${nativeId}:text:${index}`,
-                text: block.text,
-              },
-            ];
+          const textBlocks = finalizeClaudeTextBlocks(blocks, nativeId, frame.message?.id, {
+            messageId: this.streamMessageId,
+            activeIndex: this.activeTextBlockIndex,
+            blocks: this.textBlocks,
           });
           this.finalizedTextBlocks = textBlocks;
-          // A frame that was not streamed (a local command's output) adds its text here. Do it
-          // before naming the item: appending extends the current item's text as well.
-          if (!this.partial) for (const block of textBlocks) this.#append(block.text);
-          this.streamItemId = textBlocks[0]?.id ?? nativeId;
-          this.streamItemText = textBlocks[0]?.text ?? "";
-          // The CLI's own text (a local command's output, an API error) names this model.
-          this.streamItemCliOutput = frame.message?.model === "<synthetic>";
+          for (const block of textBlocks)
+            if (!block.temporaryId) this.#appendOutputText(block.text);
+          // A confirmation for another block can arrive before the active preview finishes.
+          if (!this.textBlocks.has(this.activeTextBlockIndex)) {
+            this.streamItemId = textBlocks[0]?.id ?? nativeId;
+            this.streamItemText = textBlocks[0]?.text ?? "";
+            this.streamItemCliOutput = frame.message?.model === "<synthetic>";
+          }
         }
-        this.partial = false;
         break;
       }
       case "result":
@@ -1447,10 +1436,14 @@ export class ClaudeRunnerState {
     this.textBlocks.set(index, { id: this.streamItemId, text: "" });
   }
 
-  #append(value: string): void {
+  #appendOutputText(value: string): void {
     if (Buffer.byteLength(this.streamText) + Buffer.byteLength(value) > MAX_TEXT)
       throw new Error("Claude output exceeds 4 MiB");
     this.streamText += value;
+  }
+
+  #append(value: string): void {
+    this.#appendOutputText(value);
     this.streamItemText += value;
     const block = this.textBlocks.get(this.activeTextBlockIndex);
     if (block) block.text += value;
@@ -2971,7 +2964,11 @@ export class ClaudeManagedRunnerProcess {
         const itemText = this.state.streamItemText;
         const hasFinalizedText = this.state.finalizedTextBlocks.length > 0;
         // Kept on every copy of the item, including the one re-sent after a later frame.
-        const cliOutput = this.state.streamItemCliOutput ? { cli_output: true as const } : {};
+        const cliOutput = (
+          hasFinalizedText ? frame.message?.model === "<synthetic>" : this.state.streamItemCliOutput
+        )
+          ? { cli_output: true as const }
+          : {};
         if (frame.type === "assistant" && hasFinalizedText) {
           const ordered = [
             ...this.state.finalizedTextBlocks.map((block) => {

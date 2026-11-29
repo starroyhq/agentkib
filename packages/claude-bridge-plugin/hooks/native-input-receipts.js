@@ -18,7 +18,7 @@ export function recordInputMessage(state, commandId, inputRequestId, messageId) 
 
 export function inputResultForHost(result, features) {
   const { inputRequestId, messageId, ...base } = result;
-  return features.includes(INPUT_MESSAGE_IDS_FEATURE) && messageId
+  return features?.includes(INPUT_MESSAGE_IDS_FEATURE) && messageId
     ? { ...base, inputRequestId, messageId }
     : base;
 }

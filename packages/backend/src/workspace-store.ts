@@ -2,6 +2,7 @@ import { timestamp } from "./timestamps";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { canonicalize, isDirectory, isProbeWorkspace, pathIdentity } from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import {
@@ -23,7 +24,16 @@ type Row = Record<string, unknown>;
 
 /** Own workspace/discovery writes while the remaining modules continue to share schema 15. */
 export class WorkspaceStore {
-  constructor(readonly database: DatabaseSync) {}
+  constructor(
+    readonly database: DatabaseSync,
+    private readonly onRegistryChanged?: (removed: boolean) => void,
+  ) {}
+
+  registrations(): ScopeWorkspace[] {
+    return this.#rows("SELECT id, name, canonical_path AS path FROM workspaces ORDER BY id").map(
+      ({ id, name, path }) => ({ id: String(id), name: String(name), path: String(path) }),
+    );
+  }
 
   prepareWorkspace(
     operation: "add" | "refresh",
@@ -81,7 +91,7 @@ export class WorkspaceStore {
   }
 
   addWorkspace(plan: WorkspacePlan, inspection: WorkspaceInspection): string {
-    return this.#transaction(() => {
+    return this.#writeRegistry(() => {
       const excluded = this.#matchingPath("excluded_workspaces", plan.path);
       if (excluded) this.#run("DELETE FROM excluded_workspaces WHERE canonical_path = ?", excluded);
       const id = this.#upsert(plan);
@@ -91,7 +101,7 @@ export class WorkspaceStore {
   }
 
   refreshWorkspace(plan: WorkspacePlan, inspection: WorkspaceInspection): string {
-    const error = this.#transaction(() => {
+    const error = this.#writeRegistry(() => {
       // A failure records attention while preserving the last usable partial scan.
       return this.#applyInspection(plan.id, inspection);
     });
@@ -106,19 +116,22 @@ export class WorkspaceStore {
       id,
     )[0];
     if (!workspace) throw new Error("Workspace does not exist");
-    this.#transaction(() => {
+    this.#writeRegistry(() => {
       this.#run(
         "INSERT OR REPLACE INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?)",
         String(workspace.canonical_path),
         storedTime(utcNow()),
       );
-      this.#run("DELETE FROM workspaces WHERE id = ?", id);
-    });
+      return this.#run("DELETE FROM workspaces WHERE id = ?", id);
+    }, Boolean);
   }
 
   restoreExcludedWorkspace(value: string): void {
     const stored = this.#matchingPath("excluded_workspaces", value);
-    if (stored) this.#run("DELETE FROM excluded_workspaces WHERE canonical_path = ?", stored);
+    if (stored)
+      this.#writeRegistry(() =>
+        this.#run("DELETE FROM excluded_workspaces WHERE canonical_path = ?", stored),
+      );
   }
 
   addScanRoot(value: string, maxDepth: number) {
@@ -200,73 +213,78 @@ export class WorkspaceStore {
     // Validate before taking the write transaction: missing scans must never erase existing data.
     if (plan.workspaces.some((workspace) => !inspections.has(workspace.id)))
       throw new Error("Incomplete native workspace inspection");
-    return this.#transaction(() => {
-      const errors = [...snapshot.errors];
-      for (const workspace of plan.workspaces) {
-        const id = this.#upsert(workspace);
-        const error = this.#applyInspection(id, inspections.get(workspace.id)!);
-        if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
-      }
-      const homes = new Set(plan.managed_homes);
-      const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
-      const planned = new Set(plan.workspaces.map((workspace) => pathIdentity(workspace.path)));
-      const stale = this.#rows("SELECT id, canonical_path FROM workspaces").filter((row) => {
-        const value = String(row.canonical_path);
-        if (nonWorkspaces.has(pathIdentity(value)) && !planned.has(pathIdentity(value))) {
-          const sources = this.#rows(
-            "SELECT agent,evidence FROM workspace_sources WHERE workspace_id=?",
-            String(row.id),
-          );
-          if (
-            sources.length > 0 &&
-            sources.every((source) => source.agent === "codex" && source.evidence === "session-cwd")
-          )
-            return true;
+    return this.#writeRegistry(
+      () => {
+        const errors = [...snapshot.errors];
+        for (const workspace of plan.workspaces) {
+          const id = this.#upsert(workspace);
+          const error = this.#applyInspection(id, inspections.get(workspace.id)!);
+          if (error) errors.push(`Workspace ${workspace.path} scan failed: ${error}`);
         }
-        return !isDirectory(value) || isProbeWorkspace(value) || homes.has(pathIdentity(value));
-      });
-      for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
-      this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");
-      for (const asset of snapshot.home_assets) this.#insertAsset(asset);
-      this.#run("DELETE FROM agent_installations");
-      for (const installation of snapshot.installations)
+        const homes = new Set(plan.managed_homes);
+        const nonWorkspaces = new Set((snapshot.non_workspace_paths ?? []).map(pathIdentity));
+        const planned = new Set(plan.workspaces.map((workspace) => pathIdentity(workspace.path)));
+        const stale = this.#rows("SELECT id, canonical_path FROM workspaces").filter((row) => {
+          const value = String(row.canonical_path);
+          if (nonWorkspaces.has(pathIdentity(value)) && !planned.has(pathIdentity(value))) {
+            const sources = this.#rows(
+              "SELECT agent,evidence FROM workspace_sources WHERE workspace_id=?",
+              String(row.id),
+            );
+            if (
+              sources.length > 0 &&
+              sources.every(
+                (source) => source.agent === "codex" && source.evidence === "session-cwd",
+              )
+            )
+              return true;
+          }
+          return !isDirectory(value) || isProbeWorkspace(value) || homes.has(pathIdentity(value));
+        });
+        for (const row of stale) this.#run("DELETE FROM workspaces WHERE id = ?", String(row.id));
+        this.#run("DELETE FROM catalog_assets WHERE scope IN ('agent-home', 'agentkib-home')");
+        for (const asset of snapshot.home_assets) this.#insertAsset(asset);
+        this.#run("DELETE FROM agent_installations");
+        for (const installation of snapshot.installations)
+          this.#run(
+            "INSERT INTO agent_installations(agent, installed, configured, version, home, warnings) VALUES (?, ?, ?, ?, ?, ?)",
+            installation.agent,
+            Number(installation.installed),
+            Number(installation.configured),
+            installation.version,
+            installation.home,
+            JSON.stringify(installation.warnings),
+          );
+        const finishedAt = utcNow();
         this.#run(
-          "INSERT INTO agent_installations(agent, installed, configured, version, home, warnings) VALUES (?, ?, ?, ?, ?, ?)",
-          installation.agent,
-          Number(installation.installed),
-          Number(installation.configured),
-          installation.version,
-          installation.home,
-          JSON.stringify(installation.warnings),
+          "INSERT INTO discovery_runs(id, started_at, finished_at, discovered_count, removed_count, errors, source_diagnostics) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          randomUUID(),
+          storedTime(startedAt),
+          storedTime(finishedAt),
+          plan.workspaces.length,
+          stale.length,
+          JSON.stringify(errors),
+          JSON.stringify(snapshot.source_diagnostics),
         );
-      const finishedAt = utcNow();
-      this.#run(
-        "INSERT INTO discovery_runs(id, started_at, finished_at, discovered_count, removed_count, errors, source_diagnostics) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        randomUUID(),
-        storedTime(startedAt),
-        storedTime(finishedAt),
-        plan.workspaces.length,
-        stale.length,
-        JSON.stringify(errors),
-        JSON.stringify(snapshot.source_diagnostics),
-      );
-      this.#run(
-        "INSERT INTO audit_events(id, project_id, action, detail, created_at) VALUES (?, NULL, 'discovery.complete', ?, ?)",
-        randomUUID(),
-        `${plan.workspaces.length} workspaces, ${errors.length} errors`,
-        storedTime(finishedAt),
-      );
-      return {
-        started_at: startedAt,
-        finished_at: finishedAt,
-        discovered_count: plan.workspaces.length,
-        removed_count: stale.length,
-        errors,
-        ...(snapshot.source_diagnostics.length
-          ? { source_diagnostics: snapshot.source_diagnostics }
-          : {}),
-      };
-    });
+        this.#run(
+          "INSERT INTO audit_events(id, project_id, action, detail, created_at) VALUES (?, NULL, 'discovery.complete', ?, ?)",
+          randomUUID(),
+          `${plan.workspaces.length} workspaces, ${errors.length} errors`,
+          storedTime(finishedAt),
+        );
+        return {
+          started_at: startedAt,
+          finished_at: finishedAt,
+          discovered_count: plan.workspaces.length,
+          removed_count: stale.length,
+          errors,
+          ...(snapshot.source_diagnostics.length
+            ? { source_diagnostics: snapshot.source_diagnostics }
+            : {}),
+        };
+      },
+      (report) => report.removed_count > 0,
+    );
   }
 
   discoveryReport() {
@@ -402,8 +420,13 @@ export class WorkspaceStore {
     statement.setReadBigInts(true);
     return statement.all(...params);
   }
-  #run(sql: string, ...params: SQLInputValue[]): void {
-    this.database.prepare(sql).run(...params);
+  #run(sql: string, ...params: SQLInputValue[]): number | bigint {
+    return this.database.prepare(sql).run(...params).changes;
+  }
+  #writeRegistry<T>(operation: () => T, removed?: (value: T) => boolean): T {
+    const result = this.#transaction(operation);
+    this.onRegistryChanged?.(removed?.(result) ?? false);
+    return result;
   }
   #transaction<T>(operation: () => T): T {
     beginSqliteWrite(this.database, "shared-store");

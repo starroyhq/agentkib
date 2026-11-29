@@ -8,8 +8,10 @@ import { timestamp } from "./timestamps";
 import type { WorkspaceStorage } from "./storage";
 export { timestamp } from "./timestamps";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import path from "node:path";
 import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
+import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -27,6 +29,12 @@ const AGENTS = [
 ];
 const EVIDENCE = ["session-cwd", "configured-workspace", "scan-marker", "manual"];
 
+interface BackendStoreOptions {
+  readOnly?: boolean;
+  onWorkspaceRegistryChanged?: (removed: boolean) => void;
+  onSessionAttributionChanged?: () => void;
+}
+
 /** Each migrated module owns its writes to shared schema 15. */
 export class BackendStore {
   readonly #database: DatabaseSync;
@@ -36,11 +44,19 @@ export class BackendStore {
   readonly insights: Insights;
   readonly sessions: SessionStore;
 
-  constructor(databasePath: string) {
-    if (databasePath && databasePath !== ":memory:") preparePrivateDatabase(databasePath);
-    this.#database = new DatabaseSync(databasePath);
+  constructor(
+    databasePath: string,
+    {
+      readOnly = false,
+      onWorkspaceRegistryChanged,
+      onSessionAttributionChanged,
+    }: BackendStoreOptions = {},
+  ) {
+    if (!readOnly && databasePath && databasePath !== ":memory:")
+      preparePrivateDatabase(databasePath);
+    this.#database = new DatabaseSync(databasePath, { readOnly });
     try {
-      migrateSharedSchema(this.#database);
+      if (!readOnly) migrateSharedSchema(this.#database);
       this.#database.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
       const row = this.#database
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
@@ -50,11 +66,19 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database);
+      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
       this.sql = new Sql(this.#database);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
-      this.sessions = new SessionStore(this.sql, (id) => this.workspacePath(id));
+      this.sessions = new SessionStore(
+        this.sql,
+        (id) => this.workspacePath(id),
+        onSessionAttributionChanged,
+        onSessionAttributionChanged && databasePath !== ":memory:"
+          ? (workspace, candidates) =>
+              newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+          : undefined,
+      );
     } catch (error) {
       this.#database.close();
       throw error;

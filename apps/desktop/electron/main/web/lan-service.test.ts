@@ -2,7 +2,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
-import { approveLegacyBrowser } from "./legacy-pairing-fixture";
+import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -88,6 +88,44 @@ describe("hosted LAN transport", () => {
       approve: false,
     });
     return response.data.pending.id as string;
+  }
+  function changeDuringStream(change: () => void | Promise<void>) {
+    return new Promise<string>((resolve, reject) => {
+      const req = request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/web/v1/stream?sessionId=session&protocolVersion=2",
+          headers: {
+            Host: `192.168.20.10:${port}`,
+            Origin: HOSTED_ORIGIN,
+            Authorization: `Bearer ${bearer}`,
+          },
+        },
+        (res) => {
+          res.setEncoding("utf8");
+          let chunks = "";
+          let changing: Promise<void> | undefined;
+          res.on("data", (chunk: string) => {
+            chunks += chunk;
+            if (!changing && chunks.includes("event: session-ready")) {
+              changing = Promise.resolve().then(change);
+              void changing.catch((error: unknown) => {
+                req.destroy();
+                reject(error);
+              });
+            }
+          });
+          res.on("error", reject);
+          res.on("end", () => {
+            if (!changing) return reject(new Error("Stream ended before becoming ready"));
+            void changing.then(() => resolve(chunks), reject);
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
   }
   beforeEach(async () => {
     bearer = "";
@@ -575,8 +613,16 @@ describe("hosted LAN transport", () => {
     await bootstrap();
     const deviceId = await pair();
     const { config } = await service.request({ operation: "status" });
-    const reset = await service.request({ operation: "configure", ...config });
-    expect(reset.devices).toEqual([]);
+    const before = readGrantEpochs(service, bearer);
+    const stream = await changeDuringStream(async () => {
+      const reset = await service.request({ operation: "configure", ...config });
+      expect(reset.devices).toEqual([]);
+    });
+    const after = readGrantEpochs(service, bearer);
+    expect(after[0]).not.toBe(before[0]);
+    expect(after[2]).toBe(before[2] + 1);
+    expect(stream).toContain("event: access-ended");
+    expect((await http("/catalog")).status).toBe(401);
     expect(managed).toHaveBeenCalledExactlyOnceWith({
       operation: "schedule-invalidate",
       deviceId,
@@ -614,41 +660,18 @@ describe("hosted LAN transport", () => {
     await bootstrap();
     await pair();
     const previousBoot = bootId;
-    const stream = await new Promise<string>((resolve, reject) => {
-      const req = request(
-        {
-          hostname: "127.0.0.1",
-          port,
-          path: "/api/web/v1/stream?sessionId=session&protocolVersion=2",
-          headers: {
-            Host: `192.168.20.10:${port}`,
-            Origin: HOSTED_ORIGIN,
-            Authorization: `Bearer ${bearer}`,
-          },
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let restarted = false;
-          res.on("data", (chunk) => {
-            chunks.push(chunk);
-            if (!restarted) {
-              restarted = true;
-              service.runtimeUnavailable();
-            }
-          });
-          res.on("error", reject);
-          res.on("end", () => resolve(Buffer.concat(chunks).toString()));
-        },
-      );
-      req.on("error", reject);
-      req.end();
-    });
+    const before = readGrantEpochs(service, bearer);
+    const stream = await changeDuringStream(() => service.runtimeUnavailable());
     expect(stream).toContain("event: session-event");
     expect(stream).toContain("event: unavailable");
     expect(stream).not.toContain("event: access-ended");
     const access = await http("/access");
     expect(access.data.status).toBe("approved");
     expect(access.data.bootId).not.toBe(previousBoot);
+    const after = readGrantEpochs(service, bearer);
+    expect(after[0]).not.toBe(before[0]);
+    expect(after.slice(1)).toEqual(before.slice(1));
+    expect(managed).not.toHaveBeenCalled();
     expect(access.data.bearerToken).toBeUndefined();
     expect((await http("/catalog")).status).toBe(200);
   });

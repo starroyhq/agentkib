@@ -39,7 +39,7 @@ export type SessionTerminalPanelProps = {
     locale: InteractionLocale;
     notice?: ControlNotice;
     t?: { close: string };
-    client: Pick<WebClient, "claudeResumeCommand">;
+    client: Pick<WebClient, "claudeResumeCommand" | "managedAction" | "receipt">;
     refresh(manual: boolean): Promise<void>;
     runSessionAction?(
       action: "adopt-terminal" | "handover-terminal",

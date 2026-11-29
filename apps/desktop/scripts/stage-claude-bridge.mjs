@@ -12,6 +12,8 @@ const entries = [
   "hooks/hooks.json",
   "hooks/register.js",
   "hooks/compatibility.js",
+  "hooks/connection-discovery.js",
+  "hooks/connection-status.js",
   "hooks/lead-report-receipts.js",
   "hooks/lead-tools.js",
   "hooks/terminal-subagents.js",

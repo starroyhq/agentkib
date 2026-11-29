@@ -55,8 +55,6 @@ import { McpHub, type McpNetworkSettings } from "./mcp-hub";
 import { McpOAuth } from "./mcp-oauth";
 import { planSessionMcpConnection } from "./mcp-continuation";
 import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp-connection";
-import { markPossiblyOverwritten } from "./agents/claude/claude-global-writes";
-import { scanNativeMcp } from "./mcp-native-scan";
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
 import type { WebReadRequests } from "./web-read";
@@ -154,11 +152,13 @@ import {
   rpcFailure,
   type RpcResponse,
 } from "./rpc";
+import { mcpReadMethods } from "./runtime-mcp-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
   ownerReadMethods,
   readMethod,
+  runtimeHandshake,
   runtimeInfo,
   runtimePreferences,
   workspaceSessionsReadKey,
@@ -172,11 +172,9 @@ import { TYPESCRIPT_CATALOG_METHODS } from "./migration";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CONTRACT,
-  PROTOCOL_VERSION,
   HISTORY_SEARCH_METHODS,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
@@ -207,6 +205,7 @@ import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-repo
 import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
+import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
 import { canonicalize } from "./paths";
 import {
   writePreference,
@@ -246,17 +245,8 @@ const HANDOFF_TASK_METHODS = new Set<string>([
   RUNTIME_METHODS.launchSessionHandoff,
 ]);
 
-import { NativeMemoryOwner } from "./native-memory";
+import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
-
-const nativeMemoryQuerySchema = z
-  .object({
-    workspaceId: z.string().min(1).max(256).optional(),
-    sourceId: z.string().min(1).max(256).optional(),
-    query: z.string().max(512).optional(),
-    offset: z.number().int().min(0).max(1000000).optional(),
-  })
-  .strict();
 
 const directMethodSignal = new AbortController().signal;
 
@@ -265,6 +255,8 @@ export { quitWorkDecisionSchema };
 export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
+  #scope = new ScopeVersions((method, params) => this.notify(method, params));
+  #stopObservingCodexAttribution?: () => void;
   #nativeMemory?: NativeMemoryOwner;
   #quitWork?: QuitWork;
   #dataDir?: string;
@@ -431,6 +423,8 @@ export class TypeScriptBackend {
     this.#doctor = undefined;
     this.#releaseManagedLedgerReaders?.();
     this.#releaseManagedLedgerReaders = undefined;
+    this.#stopObservingCodexAttribution?.();
+    this.#stopObservingCodexAttribution = undefined;
     this.#store?.close();
     this.#store = undefined;
     this.#dataDir = undefined;
@@ -550,6 +544,14 @@ export class TypeScriptBackend {
           quota: () => this.#quota!,
           dataDir: () => this.#dataDir!,
         }),
+        ...mcpReadMethods({
+          manager: () => this.#mcp!,
+          management: () => this.#mcpManagement!,
+          connections: () => this.#mcpConnections!,
+          worker: () => this.#nativeHistory?.mcpReads,
+          hub: () => this.#mcpHub!.connectionStatus(),
+          environment: () => this.environment,
+        }),
         [rpc.listActivity]: readMethod(({ limit = 200 }) => {
           if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
             invalid("Activity limit must be a nonnegative integer");
@@ -613,37 +615,8 @@ export class TypeScriptBackend {
   }
 
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
-    if (method === RUNTIME_METHODS.handshake) {
-      const client = object(params.client);
-      if (
-        !Number.isInteger(params.protocolVersion) ||
-        typeof client.name !== "string" ||
-        typeof client.version !== "string"
-      )
-        throw new RpcFault(
-          REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
-          "Invalid handshake parameters",
-        );
-      if (params.protocolVersion !== PROTOCOL_VERSION)
-        throw new RpcFault(
-          REMOTE_ERROR_CONTRACT.rpcIncompatibleProtocol.ipc.rpcCode,
-          "Incompatible protocol version",
-          {
-            expected: PROTOCOL_VERSION,
-            received: params.protocolVersion,
-            client,
-          },
-        );
-      return {
-        protocolVersion: PROTOCOL_VERSION,
-        runtime: {
-          name: "agentkib-typescript",
-          version: this.environment.AGENTKIB_APP_VERSION ?? "0.13.0",
-        },
-        pid: process.pid,
-        capabilities: [...REMOTE_CAPABILITIES.runtime],
-      };
-    }
+    if (method === RUNTIME_METHODS.handshake)
+      return runtimeHandshake(params, this.environment, this.#scope.boot);
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
       if (!decision && params.reason === "application-update")
@@ -663,7 +636,14 @@ export class TypeScriptBackend {
       return this.closeAsync().then(() => {
         this.#methodScheduler = new RuntimeMethodScheduler();
         const databasePath = path.join(dataDir, "agentkib.db");
-        const store = new BackendStore(databasePath);
+        const store = new BackendStore(databasePath, {
+          onWorkspaceRegistryChanged: this.#scope.registryChanged,
+          onSessionAttributionChanged: this.#scope.attributionChanged,
+        });
+        this.#stopObservingCodexAttribution = observeCodexAttribution(
+          dataDir,
+          this.#scope.attributionChanged,
+        );
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
         this.#handoffWork = new HandoffWork();
@@ -908,6 +888,7 @@ export class TypeScriptBackend {
                 withSessionActivities(live, this.#childSnapshots.current(sessionId, live)),
               ),
             catalogChanged: () => this.#catalogChanged(false),
+            attributionChanged: this.#scope.attributionChanged,
             forgetIndexed: (ids) =>
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
@@ -1110,8 +1091,7 @@ export class TypeScriptBackend {
             userSpoke: (sessionId) => {
               if (this.#orchestration?.status(sessionId)) this.#orchestration.userSpoke(sessionId);
             },
-            // Its CLI's own turns count as a managed one's do; past the limit the turn stops, in
-            // the name of the device that set the Project Agent up.
+            // Its own turns count toward the limit and can stop as the device that set the lead up.
             selfTurn: (sessionId) => {
               const lead = this.#orchestration?.status(sessionId);
               if (!lead) return null;
@@ -1123,6 +1103,8 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            drainReturnedReports: (sessionId, save) =>
+              claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {
               const orchestration = this.#orchestration;
               const lead = orchestration?.status(sessionId);
@@ -1132,8 +1114,10 @@ export class TypeScriptBackend {
                 return orchestration.limitEnded(sessionId);
             },
           },
-          target: (id, nativeId, activeWorkspace) =>
-            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace),
+          target: (id, nativeId, activeWorkspace, acquiring) =>
+            claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
+          acquireTerminal: (target, claim, accept) =>
+            claudeOwner.acquireNativeTerminal(target, claim, accept),
           discoveryFile: path.join(
             this.environment.AGENTKIB_HOME ??
               path.join(
@@ -1145,7 +1129,7 @@ export class TypeScriptBackend {
             "claude-bridge",
             "auto-v1.json",
           ),
-          autoTarget: async (nativeId, cwd) => {
+          autoTarget: async (nativeId, cwd, acquiring) => {
             // The terminal's directory selects the innermost registered workspace.
             const directory = canonicalize(cwd);
             const workspace = (store.listWorkspaces() as { id: string; path: string }[])
@@ -1158,7 +1142,7 @@ export class TypeScriptBackend {
             if (!store.sessions.get(id))
               await this.#sessionIndex?.refresh({ workspaceId: workspace.id, force: true });
             const target = await claudeOwner
-              .nativeBridgeTarget(id, nativeId, cwd)
+              .nativeBridgeTarget(id, nativeId, cwd, acquiring)
               .catch((error) => {
                 // A managed record can resolve without an index row. Diagnose absence only
                 // after resolution fails, and keep other identity failures generic.
@@ -1173,10 +1157,10 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: (target, forControl, bindingId) => {
+          validate: (target, forControl, bindingId, acquiring) => {
             if (readPreferences(dataDir).session_index_enabled === false)
               throw new Error("session-index-disabled");
-            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId);
+            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId, acquiring);
             if (forControl) return;
             const readers = this.#sessions!;
             const source = readers.claudeControlWorkspace(
@@ -1430,6 +1414,7 @@ export class TypeScriptBackend {
           this.#sessions,
           this.#sessionIndex,
           this.#readStates,
+          () => this.#scope.stamp(),
         );
         this.#historySearch.refresh();
         return Promise.all([
@@ -1632,6 +1617,7 @@ export class TypeScriptBackend {
       case RUNTIME_METHODS.clearSessionIndex:
         this.#snapshotHistory?.invalidate();
         this.#sessionIndex!.clear(params);
+        this.#scope.registryChanged();
         this.#catalogChanged();
         return this.#historySearch!.clear().then(() => null);
       case RUNTIME_METHODS.applyChanges: {
@@ -1752,6 +1738,7 @@ export class TypeScriptBackend {
         return null;
       case RUNTIME_METHODS.restoreExcludedWorkspace:
         this.#store.workspaces.restoreExcludedWorkspace(string(params, "path"));
+        this.#catalogChanged();
         return null;
       case RUNTIME_METHODS.addScanRoot: {
         const value = string(params, "path");
@@ -1816,12 +1803,18 @@ export class TypeScriptBackend {
           this.#sessionIndex!.invalidate();
           this.#catalogChanged();
         }
-        writePreferences(this.#dataDir, {
-          [keys[method]!]: params[aliases[0]!],
-          ...(method === RUNTIME_METHODS.setQuotaAutoRefresh
-            ? { quota_auto_refresh_prompt_seen: true }
-            : {}),
-        });
+        writePreferences(
+          this.#dataDir,
+          {
+            [keys[method]!]: params[aliases[0]!],
+            ...(method === RUNTIME_METHODS.setQuotaAutoRefresh
+              ? { quota_auto_refresh_prompt_seen: true }
+              : {}),
+          },
+          method === RUNTIME_METHODS.setSessionIndexEnabled
+            ? this.#scope.registryChanged
+            : undefined,
+        );
         if (method === RUNTIME_METHODS.setQuotaAutoRefresh)
           this.#quota!.setCostAutoRefresh(params[aliases[0]!] === true);
         if (method === RUNTIME_METHODS.setSessionIndexEnabled && !params[aliases[0]!]) {
@@ -1869,12 +1862,17 @@ export class TypeScriptBackend {
         return catalogCheckouts(this.#store, { ...process.env, ...this.environment }).workspaces(
           this.#store.listWorkspaces() as Array<{ id: unknown }>,
         );
+      case RUNTIME_METHODS.scopeRegistry:
+        return this.#scope.registry(this.#store.workspaces, this.#dataDir);
+      case RUNTIME_METHODS.scopeVersion:
+        return this.#scope.version(this.#store.workspaces, this.#dataDir);
       case RUNTIME_METHODS.runtimeInfo:
         return runtimeInfo(
           this.#dataDir!,
           this.environment,
           this.#preferences(),
           this.#mcpHub!.status(),
+          this.#scope.boot,
         );
       case RUNTIME_METHODS.setCloseBehavior: {
         const value = params.value ?? null;
@@ -1935,8 +1933,6 @@ export class TypeScriptBackend {
         return this.#mcpManagement!.previewMigration(params, this.#mcpHub!.status());
       case RUNTIME_METHODS.applyMcpMigration:
         return this.#mcpManagement!.applyMigration(params, this.#mcpHub!.status());
-      case RUNTIME_METHODS.mcpManagementState:
-        return this.#mcpManagement!.state(params);
       case RUNTIME_METHODS.saveMcpConfiguration:
         return this.#mcpManagement!.save(params);
       case RUNTIME_METHODS.removeMcpConfiguration:
@@ -1945,16 +1941,10 @@ export class TypeScriptBackend {
         return this.#mcpManagement!.previewImport(params);
       case RUNTIME_METHODS.applyMcpImport:
         return this.#mcpManagement!.applyImport(params);
-      case RUNTIME_METHODS.checkMcpConnections:
-        return this.#mcpConnections!.check(params);
       case RUNTIME_METHODS.planMcpConnections:
         return this.#mcpConnections!.plan(params);
       case RUNTIME_METHODS.applyMcpConnections:
         return this.#mcpConnections!.apply(params);
-      case RUNTIME_METHODS.getMcpPolicy: {
-        const request = parameters(z.object({ project: z.string().optional() }).strict(), params);
-        return manager.getPolicy(request.project);
-      }
       case RUNTIME_METHODS.saveMcpPolicy: {
         const request = parameters(
           z
@@ -1970,10 +1960,6 @@ export class TypeScriptBackend {
           { revision: request.revision, rules: request.rules },
           request.project,
         );
-      }
-      case RUNTIME_METHODS.listMcpServers: {
-        const request = parameters(z.object({ project: z.string().nullable().optional() }), params);
-        return manager.list(request.project ?? undefined);
       }
       case RUNTIME_METHODS.mcpHubStatus:
         return this.#mcpHub!.status();
@@ -2030,13 +2016,6 @@ export class TypeScriptBackend {
           ...process.env,
           ...this.environment,
         });
-      case RUNTIME_METHODS.getMcpServer: {
-        const request = parameters(
-          z.object({ serverId: z.string(), project: z.string().nullable().optional() }),
-          params,
-        );
-        return manager.get(request.serverId, request.project ?? undefined);
-      }
       case RUNTIME_METHODS.saveMcpServer: {
         const request = parameters(
           z.object({ server: z.unknown(), project: z.string().nullable().optional() }),
@@ -2094,16 +2073,6 @@ export class TypeScriptBackend {
         );
         return manager.stop(request.serverId ?? undefined);
       }
-      case RUNTIME_METHODS.scanNativeMcp: {
-        const request = parameters(z.object({ project: z.string().nullable().optional() }), params);
-        return markPossiblyOverwritten(
-          scanNativeMcp({ project: request.project ?? undefined }, this.#store!, {
-            ...process.env,
-            ...this.environment,
-          }),
-          this.#dataDir!,
-        );
-      }
       case RUNTIME_METHODS.planMcpMigration:
         return planNativeMcpMigration(params, this.#store!, manager, {
           ...process.env,
@@ -2114,8 +2083,6 @@ export class TypeScriptBackend {
         const request = parameters(z.object({ query: z.string() }), params);
         return manager.searchRegistry(request.query, method === RUNTIME_METHODS.refreshMcpRegistry);
       }
-      case RUNTIME_METHODS.listMcpInstallations:
-        return manager.installations();
       case RUNTIME_METHODS.installMcp: {
         const request = parameters(
           z.object({

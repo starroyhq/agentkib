@@ -61,6 +61,7 @@ type ReaderSession = ReadState["session"] &
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
     refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
+    forkContinuation?: () => Promise<unknown>;
     liveContentVersion?: number;
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
@@ -275,6 +276,8 @@ export function SessionReader({
               client={client}
               busy={busy}
               locale={locale}
+              revision={selectedLive?.revision}
+              fork={session.forkContinuation}
               refresh={() => session.refresh(true, true)}
             />
             <SessionDetailComposerNotices

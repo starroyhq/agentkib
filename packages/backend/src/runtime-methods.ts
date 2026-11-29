@@ -1,11 +1,18 @@
 import path from "node:path";
-import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  PROTOCOL_VERSION,
+  REMOTE_CAPABILITIES,
+  REMOTE_ERROR_CONTRACT,
+  RUNTIME_METHODS,
+  type RuntimeHandshakeResult,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import type { Doctor } from "./doctor";
 import type { Git } from "./git";
 import { userHome } from "./mcp-config-read";
 import { parseQuotaPreferences, preferenceSnapshot, readPreferences } from "./preferences";
 import type { QuotaOwner } from "./quota";
+import { objectParams, RpcFault } from "./rpc";
 import type { RuntimeMethodRegistration } from "./runtime-method-scheduler";
 import type { BackendStore } from "./store";
 
@@ -101,11 +108,42 @@ export function runtimePreferences(dataDir: string, environment: NodeJS.ProcessE
   };
 }
 
+export function runtimeHandshake(
+  params: Record<string, unknown>,
+  environment: NodeJS.ProcessEnv,
+  boot: string,
+): RuntimeHandshakeResult {
+  const client = objectParams(params.client);
+  if (
+    !Number.isInteger(params.protocolVersion) ||
+    typeof client.name !== "string" ||
+    typeof client.version !== "string"
+  )
+    throw new RpcFault(
+      REMOTE_ERROR_CONTRACT.rpcInvalidParams.ipc.rpcCode,
+      "Invalid handshake parameters",
+    );
+  if (params.protocolVersion !== PROTOCOL_VERSION)
+    throw new RpcFault(
+      REMOTE_ERROR_CONTRACT.rpcIncompatibleProtocol.ipc.rpcCode,
+      "Incompatible protocol version",
+      { expected: PROTOCOL_VERSION, received: params.protocolVersion, client },
+    );
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    runtime: { name: "agentkib-typescript", version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" },
+    pid: process.pid,
+    capabilities: [...REMOTE_CAPABILITIES.runtime],
+    boot,
+  };
+}
+
 export function runtimeInfo(
   dataDir: string,
   environment: NodeJS.ProcessEnv,
   preferences: object,
   mcpHub: unknown,
+  boot: string,
 ) {
   const home = userHome({ ...process.env, ...environment });
   const development = environment.AGENTKIB_APP_FLAVOR === "ai.agentkib.dev";
@@ -122,5 +160,6 @@ export function runtimeInfo(
     hermes_config: path.join(home, ".hermes", "config.yaml"),
     tray_available: false,
     ...preferences,
+    boot,
   };
 }

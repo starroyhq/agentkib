@@ -1,0 +1,60 @@
+import { isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import {
+  canSteerClaudeQueueItem,
+  type ClaudeHostState,
+  type ClaudeSettings,
+} from "./claude-host-state";
+
+export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
+  return {
+    available: true,
+    revision: state.revision,
+    paused: state.paused,
+    requiresResume: state.paused,
+    reason: state.reason,
+    data: state.work
+      .filter(
+        (item) =>
+          item.kind === "queue" &&
+          ["pending", "claimed", "dispatched", "unknown"].includes(item.status),
+      )
+      .map((item) => ({
+        id: item.id,
+        clientUserMessageId: item.originRequestId,
+        requestId: item.requestId,
+        deviceId: item.deviceId,
+        input: typeof item.input === "string" ? [{ type: "text", text: item.input }] : item.input,
+        status: item.status,
+        createdAt: item.createdAt,
+        requiresAttachments: item.requiresAttachments,
+        actions: { steer: { available: canSteerClaudeQueueItem(item) } },
+        queueSteerDeviceId: item.deviceId,
+      })),
+    nextCursor: null,
+  };
+}
+
+export function readClaudeSettingsInput(
+  value: Record<string, unknown>,
+  previous: ClaudeSettings = {},
+): ClaudeSettings {
+  if (value.resetDefaults === true) return {};
+  const result = { ...previous };
+  if (value.model !== undefined) {
+    if (typeof value.model !== "string" || !value.model.trim() || value.model.length > 256)
+      throw new Error("invalid-model");
+    result.model = value.model;
+  }
+  if (value.effort !== undefined) {
+    if (value.effort === null) delete result.effort;
+    else if (!["low", "medium", "high", "xhigh", "max"].includes(String(value.effort)))
+      throw new Error("unsupported-effort");
+    else result.effort = value.effort as ClaudeSettings["effort"];
+  }
+  if (value.permissionMode !== undefined) {
+    if (!isClaudePermissionMode(value.permissionMode))
+      throw new Error("unsupported-permission-mode");
+    result.permissionMode = value.permissionMode;
+  }
+  return result;
+}

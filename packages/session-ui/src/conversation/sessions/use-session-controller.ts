@@ -14,6 +14,7 @@ import {
 } from "../../session-controller-history";
 import {
   completedForkReceipt,
+  canRecoverByFork as canFork,
   dispatchSessionAction,
   readPendingControlReceipt,
   verifySettingsWrite,
@@ -2303,6 +2304,7 @@ export function useSessionController<Words extends ControllerWords>(
       (settingsAction && !!sessionTurnStatus(selected, live)) ||
       (action !== "inspect" &&
         !dismissingOwnerWait &&
+        !canFork(action, capabilities) &&
         (live.status === "outcome-unknown" ||
           live.reason === "control-outcome-unconfirmed" ||
           capabilities?.reason === "control-outcome-unconfirmed")) ||
@@ -2375,6 +2377,7 @@ export function useSessionController<Words extends ControllerWords>(
       (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
       (action !== "inspect" &&
         !dismissingOwnerWait &&
+        !canFork(action, checked) &&
         (liveValue.current?.status === "outcome-unknown" ||
           liveValue.current?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed")) ||
@@ -2382,7 +2385,8 @@ export function useSessionController<Words extends ControllerWords>(
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
-        (refreshRequired.current || !streamReady.current || blocksOutcome(id, action)))
+        ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
+          blocksOutcome(id, action)))
     ) {
       if (g === generation.current && selection.current === id) {
         const outcomeUnknown =

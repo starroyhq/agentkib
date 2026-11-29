@@ -3512,7 +3512,7 @@ export class ClaudeManagedReadOwner {
         currentClaudeHandoverSource(source, bridge.source(record.id)),
         bridge.reportOwner,
         settings,
-        bridge.finish,
+        (current) => bridge.finish(current),
       );
   }
 

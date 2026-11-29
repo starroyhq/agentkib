@@ -295,6 +295,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
           {
             type: "user",
             uuid: user,
+            parentUuid: null,
             sessionId: id,
             cwd: workspace,
             message: { role: "user", content: "Existing native turn" },

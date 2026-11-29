@@ -2083,28 +2083,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         workspace.replace(/[^a-zA-Z0-9]/g, "-"),
       );
       mkdirSync(project, { recursive: true });
-      const initialMessage = randomUUID();
       const transcript = join(project, `${nativeId}.jsonl`);
-      const terminalTurn =
-        [
-          {
-            type: "user",
-            uuid: initialMessage,
-            message: { role: "user", content: "Existing offline terminal turn" },
-          },
-          {
-            type: "assistant",
-            uuid: randomUUID(),
-            parentUuid: initialMessage,
-            message: {
-              role: "assistant",
-              model: "fixture-model",
-              stop_reason: "end_turn",
-              content: [{ type: "text", text: "Existing offline terminal reply" }],
-            },
-          },
-          { type: "permission-mode", permissionMode: "plan" },
-        ]
+      const transcriptRows = (rows: readonly Record<string, unknown>[]) =>
+        rows
           .map((row) =>
             JSON.stringify({
               sessionId: nativeId,
@@ -2114,10 +2095,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }),
           )
           .join("\n") + "\n";
+      const turn = (parentUuid: string | null, answerId: string) => {
+        const userId = randomUUID();
+        return transcriptRows([
+          {
+            type: "user",
+            uuid: userId,
+            parentUuid,
+            message: { role: "user", content: "Existing offline terminal turn" },
+          },
+          {
+            type: "assistant",
+            uuid: answerId,
+            parentUuid: userId,
+            message: {
+              role: "assistant",
+              model: "fixture-model",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: "Existing offline terminal reply" }],
+            },
+          },
+          { type: "permission-mode", permissionMode: "plan" },
+        ]);
+      };
+      const firstAnswer = randomUUID();
+      const terminalTurn = turn(null, firstAnswer);
       writeFileSync(transcript, terminalTurn);
       if (largeHistory) {
+        // Claude compaction starts the current physical chain after the large prefix.
+        const boundaryId = randomUUID();
+        const summaryId = randomUUID();
+        const compacted = transcriptRows([
+          {
+            type: "system",
+            subtype: "compact_boundary",
+            uuid: boundaryId,
+            parentUuid: null,
+            logicalParentUuid: firstAnswer,
+          },
+          {
+            type: "user",
+            uuid: summaryId,
+            parentUuid: boundaryId,
+            isCompactSummary: true,
+            message: { role: "user", content: "Existing context summary" },
+          },
+        ]);
         truncateSync(transcript, 300 * 1024 ** 2);
-        appendFileSync(transcript, "\n" + terminalTurn);
+        appendFileSync(transcript, "\n" + compacted + turn(summaryId, randomUUID()));
       }
       writeFileSync(
         join(data, "preferences.json"),

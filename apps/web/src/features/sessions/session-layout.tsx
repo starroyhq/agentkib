@@ -1,6 +1,6 @@
 import { Navigate, Outlet, useLocation } from "@tanstack/react-router";
 import { Settings2 } from "lucide-react";
-import { SessionPlatformProvider } from "@agentkib/session-ui";
+import { presentHistoryFailure, SessionPlatformProvider } from "@agentkib/session-ui";
 import { useEnvironment } from "@/providers/environment";
 import { SessionProvider, useSession } from "@/features/conversation/web-session-context";
 import { SessionDialogs } from "@/features/conversation/web-session-dialogs";
@@ -29,11 +29,13 @@ export function SessionLayout() {
 function SessionShell() {
   const {
     t,
+    locale,
     access,
     origin,
     connection,
     disconnect,
     error,
+    historyFailure,
     incompatible,
     setIncompatible,
     refresh,
@@ -76,30 +78,41 @@ function SessionShell() {
           </Button>
         </div>
       )}
-      {error && (
-        <div
-          role="alert"
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-destructive/20 bg-destructive/5 px-5 py-2 text-sm text-destructive-text"
-        >
-          <span>
-            {connection.type === "lan-http"
-              ? incompatible
+      {error &&
+        (() => {
+          const failure = presentHistoryFailure(historyFailure, locale);
+          const protocolMismatch = incompatible;
+          const activeFailure = protocolMismatch ? undefined : failure;
+          const phrase = activeFailure
+            ? activeFailure.phrase
+            : connection.type === "lan-http"
+              ? protocolMismatch
                 ? t.lanIncompatible
                 : t.lanFailure
-              : t.error}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setIncompatible(false);
-              void refresh(true);
-            }}
-          >
-            {t.retry}
-          </Button>
-        </div>
-      )}
+              : t.error;
+          const showAction = !activeFailure || activeFailure.action !== "none";
+          const actionLabel = activeFailure?.actionLabel ?? t.retry;
+          return (
+            <div
+              role="alert"
+              className="flex shrink-0 items-center justify-between gap-3 border-b border-destructive/20 bg-destructive/5 px-5 py-2 text-sm text-destructive-text"
+            >
+              <span>{phrase}</span>
+              {showAction && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setIncompatible(false);
+                    void refresh(true);
+                  }}
+                >
+                  {actionLabel}
+                </Button>
+              )}
+            </div>
+          );
+        })()}
       {access?.status === "approved" ? <Outlet /> : <PairingPage />}
       {access && access.status !== "approved" && pathname !== "/pair" && (
         <Navigate

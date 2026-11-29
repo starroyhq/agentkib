@@ -93,6 +93,8 @@ function defaultHub(): ReturnType<typeof useSessionHub> {
     workspacesLoading: false,
     workspacesError: "",
     catalogError: "",
+    sourceIssues: undefined,
+    catalogComplete: true,
     hiddenSessionNotice: false,
     visibility: { execution: false },
     select: vi.fn(),
@@ -464,5 +466,20 @@ describe("session directory notices", () => {
     fireEvent.click(directory().getByRole("button", { name: tr("sessions.retry") }));
     expect(hub.retryWorkspaces).toHaveBeenCalledOnce();
     expect(hub.refresh).not.toHaveBeenCalled();
+  });
+
+  it("shows response_too_large directly without a retry or details button", () => {
+    const tooLarge = new ApiError(413, "response_too_large");
+    hub = {
+      ...hub,
+      catalogError: catalogReadError(tooLarge, tr),
+      catalogErrorRaw: tooLarge,
+    };
+    render(sessionSurface());
+
+    expect(directory().getByText(tr("sessions.catalogReadTooLarge"))).toBeVisible();
+    expect(directory().queryByText(tr("sessions.catalogReadIncomplete"))).toBeNull();
+    expect(directory().queryByRole("button", { name: tr("sessions.retry") })).toBeNull();
+    expect(directory().queryByRole("button", { name: tr("common.details") })).toBeNull();
   });
 });

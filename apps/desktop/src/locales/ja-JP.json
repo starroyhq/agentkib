@@ -2723,6 +2723,7 @@
   "sessions.catalogReadChanged": "読み取り中にセッションディレクトリが変更されました。",
   "sessions.catalogReadSignIn": "セッションディレクトリを読み取るにはサインインしてください。",
   "sessions.catalogReadDenied": "セッションディレクトリを読み取る権限がありません。",
+  "sessions.catalogReadTooLarge": "会話一覧が読み込み上限を超えました",
   "sessions.sourceReason.database": "ローカルのセッションデータベースを読み取れませんでした。",
   "sessions.sourceReason.databaseRecord": "ローカルのデータベース内の一部の記録を読み取れませんでした。",
   "sessions.sourceReason.summary": "ローカルのセッション概要ストアを読み取れませんでした。",

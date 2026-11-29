@@ -2,6 +2,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ApiError, decodeApiError } from "@agentkib/web-client";
+import { presentReasonCode } from "@agentkib/session-ui";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
 import { HistoryError, HistoryWarning } from "./HistoryFeedback";
 
@@ -10,25 +12,45 @@ describe("HistoryFeedback", () => {
   afterEach(cleanup);
 
   it.each([
-    ["TRANSCRIPT_CURSOR_INVALID", "history.error.cursor"],
-    ["TRANSCRIPT_CURSOR_STALE", "history.error.cursor"],
-    ["TRANSCRIPT_UNREADABLE", "history.error.unavailable"],
-    ["REMOTE_SESSION_NOT_FOUND", "history.error.unavailable"],
-    ["TRANSCRIPT_SCAN_STATE_LIMIT", "history.error.scanState"],
-    ["Transcript exceeds the 256 MiB read limit", "history.error.legacyLimit"],
-    ["Unexpected provider detail", "history.error.read"],
-  ])("presents %s with a translated explanation and collapsed diagnostic", (code, key) => {
+    ["TRANSCRIPT_CURSOR_INVALID", "TRANSCRIPT_CURSOR_INVALID", false],
+    ["TRANSCRIPT_CURSOR_STALE", "TRANSCRIPT_CURSOR_STALE", true],
+    ["TRANSCRIPT_UNREADABLE", "TRANSCRIPT_UNREADABLE", true],
+    ["REMOTE_SESSION_NOT_FOUND", "REMOTE_SESSION_NOT_FOUND", false],
+    ["TRANSCRIPT_SCAN_STATE_LIMIT", "TRANSCRIPT_SCAN_STATE_LIMIT", false],
+    ["Transcript exceeds the 256 MiB read limit", "transcript-size-limit", false],
+    ["Unexpected provider detail", undefined, false],
+  ] as const)(
+    "presents %s with shared phrase, gated action, and no raw details",
+    (rawError, expectedCode, hasAction) => {
+      const retry = vi.fn();
+      render(
+        <HistoryError error={new Error(`RuntimeRequestError: ${rawError}`)} onRetry={retry} />,
+      );
+      const expected = presentReasonCode(expectedCode, "en-US");
+      expect(screen.getByText(expected.phrase)).toBeVisible();
+      expect(screen.queryByRole("button", { name: tr("errors.details") })).toBeNull();
+      expect(screen.queryByText(`RuntimeRequestError: ${rawError}`)).toBeNull();
+      if (hasAction) {
+        fireEvent.click(screen.getByRole("button", { name: expected.actionLabel! }));
+        expect(retry).toHaveBeenCalledOnce();
+      } else {
+        expect(screen.queryByRole("button")).toBeNull();
+      }
+    },
+  );
+
+  it("maps unregistered ApiError reasons to Action incomplete with no button or raw text", () => {
     const retry = vi.fn();
-    render(<HistoryError error={new Error(`RuntimeRequestError: ${code}`)} onRetry={retry} />);
-    expect(screen.getByText(tr(key))).toBeVisible();
-    const disclosure = screen.getByRole("button", { name: tr("errors.details") });
-    expect(disclosure).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByText(`RuntimeRequestError: ${code}`)).toBeNull();
-    fireEvent.click(disclosure);
-    expect(disclosure).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText(`RuntimeRequestError: ${code}`)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: tr("sessions.retry") }));
-    expect(retry).toHaveBeenCalledOnce();
+    const err = decodeApiError(
+      500,
+      { error: "request_failed", reason: "neon32_unknown_example" },
+      "events?sessionId=s",
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    render(<HistoryError error={err} onRetry={retry} />);
+    expect(screen.getByText("Action incomplete")).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByText(/neon32_unknown_example/)).toBeNull();
   });
 
   it("updates known errors and budget warnings across all languages without remounting", async () => {
@@ -44,7 +66,9 @@ describe("HistoryFeedback", () => {
       for (const locale of ["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const) {
         await act(() => changeLocale(locale));
         expect(screen.getByRole("alert")).toBe(alert);
-        expect(screen.getByText(tr("history.error.cursor"))).toBeVisible();
+        expect(
+          screen.getByText(presentReasonCode("TRANSCRIPT_CURSOR_STALE", locale).phrase),
+        ).toBeVisible();
         expect(screen.getByText(tr("history.warning.scanBudget"))).toBeVisible();
         expect(screen.getByText(tr("history.warning.associationWindow"))).toBeVisible();
       }

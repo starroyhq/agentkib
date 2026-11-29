@@ -190,7 +190,8 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { invalidatesContent, reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
+import { reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
+import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -3731,12 +3732,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.publish(sessionId, type, payload, live, textItem);
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
-    if (
-      contentInvalidated ||
-      (!observationOnly &&
-        type === "state" &&
-        ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
-    )
+    if (contentInvalidated || endedSessionState(type, live ?? payload, observationOnly))
       this.#historySearch?.refresh(sessionId);
   }
 

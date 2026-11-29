@@ -15,6 +15,7 @@ import {
 import { dirname, extname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { AttachmentStore } from "./attachments";
 
 describe("private attachment input storage", () => {
@@ -293,7 +294,14 @@ describe("private attachment input storage", () => {
     const cwd = await terminalWorkspace();
     const file = await store.upload(bytes(), owner, "notes.txt", "text/plain", () => {});
     await expect(
-      store.inputForTerminal("phone", "task", [file.id], "x".repeat(16_000), cwd, "large"),
+      store.inputForTerminal(
+        "phone",
+        "task",
+        [file.id],
+        "x".repeat(SESSION_MESSAGE_LIMITS.bytes),
+        cwd,
+        "large",
+      ),
     ).rejects.toThrow("attachments_too_large");
     expect(await readdir(cwd)).toEqual([]);
     expect(await store.pendingRequests("task")).toEqual([]);

@@ -42,10 +42,13 @@ import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_PLUGIN_VERSION,
   CONVERSATION_PROTOCOL_VERSION,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
+  SESSION_MESSAGE_LIMITS,
   SESSION_EVENT_NOTIFICATION,
   SESSION_NOTIFICATION_INTERACTIONS_CHANGED,
   type SessionNotificationInteractions,
@@ -77,6 +80,7 @@ interface LiveState {
   sendEnabled: boolean;
   stopEnabled: boolean;
   turnId?: string;
+  messageTextLimitBytes?: number;
   activities?: readonly SessionActivity[];
 }
 
@@ -254,7 +258,11 @@ describe.skipIf(process.platform !== "darwin")(
       });
       expect(result.status, JSON.stringify(result.body)).toBe(200);
     }
-    async function connect({ pluginVersion = "0.4.0", handover = false } = {}) {
+    async function connect({
+      pluginVersion = "0.4.0",
+      handover = false,
+      longMessages = false,
+    } = {}) {
       const result = await rpc<{ challenge: string }>("claude.managed", {
         operation: "bridge-challenge",
         sessionId,
@@ -270,6 +278,7 @@ describe.skipIf(process.platform !== "darwin")(
         cwd: workspace,
         cliVersion: "2.1.301",
         pluginVersion,
+        ...(longMessages && { clientFeatures: [CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE] }),
         nativeCapabilities: {
           version: 1 as const,
           available: [
@@ -772,6 +781,49 @@ describe.skipIf(process.platform !== "darwin")(
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({
         completionObserved: true,
       });
+    });
+
+    it("negotiates expanded prompt bytes with the original terminal and forwards UTF-8 intact", async () => {
+      await connect({ pluginVersion: CLAUDE_BRIDGE_PLUGIN_VERSION, longMessages: true });
+      expect(binding.features).toContain(CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE);
+      const initial = await live();
+      expect(initial.messageTextLimitBytes).toBe(SESSION_MESSAGE_LIMITS.bytes);
+      const text = "长报告正文".repeat(40_000);
+      const requestId = randomUUID();
+      const pendingCommands = commands(2_000);
+      const result = http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: initial.revision,
+        requestId,
+        text,
+      });
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", requestId });
+      expect(command?.kind === "send" && command.text === text).toBe(true);
+      const turnId = randomUUID();
+      await events({ type: "turn-start", turnId, revision: 2 });
+      await accept(command!, turnId, 2);
+      expect(await result).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(await commands()).toEqual([]);
+    });
+
+    it("rejects an oversized prompt before dispatch to an older terminal plugin", async () => {
+      await connect();
+      const initial = await live();
+      expect(initial.messageTextLimitBytes).toBe(SESSION_MESSAGE_LIMITS.legacyBytes);
+      const result = await http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: initial.revision,
+        requestId: randomUUID(),
+        text: "长报告正文".repeat(40_000),
+      });
+      expect(result.body).toMatchObject({
+        error: "invalid_text",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await commands()).toEqual([]);
     });
 
     it("observes consecutive terminal approvals without a catalog subscription or their contents", async () => {

@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import {
   HISTORY_REFERENCE_LIMIT,
   HISTORY_REFERENCE_BYTES,
+  SESSION_MESSAGE_LIMITS,
   formatHistoryReferences,
+  sessionMessageFits,
   type HistoryLocation,
   type HistoryReference,
   type ResolvedHistoryReference,
@@ -79,8 +81,7 @@ export function historyText(
   )
     throw new Error("invalid_history_resolution");
   const result = [text.trim(), formatHistoryReferences(resolved)].filter(Boolean).join("\n\n");
-  if (result.length > 16_000 || Buffer.byteLength(result, "utf8") > 16_384)
-    throw new Error("invalid_text");
+  if (!sessionMessageFits(result, SESSION_MESSAGE_LIMITS.bytes)) throw new Error("invalid_text");
   return result;
 }
 /** Hash the reviewed input, independently of later source availability or expanded text. */

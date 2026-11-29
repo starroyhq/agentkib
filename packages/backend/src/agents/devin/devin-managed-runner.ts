@@ -16,6 +16,7 @@ import { devinSessionDatabase } from "./devin-sessions";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
+  MAX_ACP_PROMPT_BYTES,
   initializeAcpProbe,
   type AcpId,
   type AcpMcpServer,
@@ -50,7 +51,7 @@ export const DEVIN_EXECUTION_MODE = "devin-print";
 /** Devin's own permission modes, applied to a whole turn. */
 export const DEVIN_PERMISSION_MODES = ["auto", "accept-edits", "smart", "dangerous"] as const;
 export type DevinPermissionMode = (typeof DEVIN_PERMISSION_MODES)[number];
-export const DEVIN_MAX_PROMPT_BYTES = 64 * 1024;
+export const DEVIN_MAX_PROMPT_BYTES = MAX_ACP_PROMPT_BYTES;
 
 const POLL_MS = 1_000;
 /** After `session/cancel`, the ACP process is ended if the turn has not ended by then. */

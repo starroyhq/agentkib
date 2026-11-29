@@ -17,6 +17,9 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   claudeBridgeFeatures,
   CLAUDE_BRIDGE_PATHS,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
   claudeBridgeCompatibility,
   type ClaudeBridgeConnectionFailure,
   type ClaudeBridgeIdentity,
@@ -108,7 +111,7 @@ const terminalAttachmentInputSchema = z.tuple([
   z.strictObject({
     type: z.literal("claude-terminal-attachments"),
     cwd: z.string().min(1).max(4096),
-    text: z.string().max(16_000),
+    text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
   }),
 ]);
 const targetSchema = z
@@ -1385,6 +1388,11 @@ export class ClaudeBridge {
       workspaceId: row.target.workspaceId,
       runtimeBootId: this.options.bootId,
       executionMode: "claude-follower",
+      messageTextLimitBytes: connection?.identity.clientFeatures?.includes(
+        CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+      )
+        ? SESSION_MESSAGE_LIMITS.bytes
+        : SESSION_MESSAGE_LIMITS.legacyBytes,
       executionLocation: online ? "terminal" : null,
       execution: projectSessionExecution({ executionLocation: online ? "terminal" : null }),
       ownershipReason: null,
@@ -1827,8 +1835,7 @@ export class ClaudeBridge {
       if (
         typeof text !== "string" ||
         !text.trim() ||
-        text.length > 16_000 ||
-        Buffer.byteLength(text) > 16_384
+        !sessionMessageFits(text, Number(live.messageTextLimitBytes))
       )
         throw new Error("invalid-text-input");
       return text;
@@ -2841,11 +2848,8 @@ export class ClaudeBridge {
               (Array.isArray(completedTurns) && completedTurns.includes(input.turnId));
             if (completed) row.inflight = null;
             this.#save();
-            finishManagedCommand(
-              this.options.dataDir,
-              requestId,
-              this.#result(row, requestId, "accepted", completed),
-            );
+            const result = this.#result(row, requestId, "accepted", completed);
+            finishManagedCommand(this.options.dataDir, requestId, result);
             this.#workerObserver?.taskStarted?.(row.target.sessionId, requestId);
           } else if (input.status === "rejected") {
             const requestId = row.inflight!.requestId;

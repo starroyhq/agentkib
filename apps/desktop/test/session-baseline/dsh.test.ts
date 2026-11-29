@@ -8,6 +8,7 @@ import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
   RUNTIME_METHODS,
+  sessionRouteMessageLimit,
   type DshBridgeCommand,
   type DshBridgeDiscovery,
   type DshBridgeInteraction,
@@ -622,6 +623,8 @@ describe.skipIf(process.platform !== "darwin")("DeepSeek Harness HTTP behavior b
     expect(plugin.drainCommands()).toEqual([{ type: "models" }]);
 
     const live = await getLive();
+    const { messageTextLimitBytes, ...inspectLive } = live.body;
+    expect(messageTextLimitBytes).toBe(sessionRouteMessageLimit("dsh-follower"));
     expect(live).toMatchObject({
       status: 200,
       body: {
@@ -667,7 +670,7 @@ describe.skipIf(process.platform !== "darwin")("DeepSeek Harness HTTP behavior b
         sourceSessionId: nativeId,
         workspaceId: "workspace",
         reconciled: false,
-        live: live.body,
+        live: inspectLive,
       },
     });
     expect(host.calls).toEqual(

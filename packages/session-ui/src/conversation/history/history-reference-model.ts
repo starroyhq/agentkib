@@ -24,9 +24,10 @@ export function validHistoryMessage(
   message: string,
   references: readonly ResolvedHistoryReference[],
   attachments = false,
+  limitBytes?: number,
 ): boolean {
   return (
     referencesWithinBudget(references) &&
-    isValidMessage(historyMessageText(message, references), attachments)
+    isValidMessage(historyMessageText(message, references), attachments, limitBytes)
   );
 }

@@ -19,6 +19,7 @@ import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
   RUNTIME_METHODS,
+  SESSION_MESSAGE_LIMITS,
   SESSION_EVENT_NOTIFICATION,
   sessionProviderCapabilities,
   type DshBridgeHistoryRecord,
@@ -1834,6 +1835,41 @@ describe("DeepSeek Harness bridge", () => {
       );
     },
   );
+
+  it.each([
+    ["native UTF-8 limit", "中", Math.floor(SESSION_MESSAGE_LIMITS.legacyBytes / 3)],
+    ["native character limit", "a", SESSION_MESSAGE_LIMITS.legacyCharacters],
+  ] as const)("keeps DSH's %s for plain and attached text", async (_limit, character, count) => {
+    const f = await fixture();
+    const file = path.join(f.root, "shot.png");
+    writeFileSync(file, PNG);
+    const image = {
+      type: "image",
+      path: file,
+      sha256: createHash("sha256").update(PNG).digest("hex"),
+      size: PNG.length,
+      mediaType: "image/png",
+      name: "shot.png",
+    };
+    const oversized = character.repeat(count + 1);
+    const content = (text: string) => [{ type: "text", text }, image];
+    await expect(f.control("send", { text: oversized })).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "invalid-text-input",
+    });
+    await expect(f.control("send", { input: content(oversized) })).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "invalid-managed-control",
+    });
+    expect(f.dsh.prompts).toHaveLength(0);
+
+    const accepted = character.repeat(count);
+    await expect(f.control("send", { input: content(accepted) })).resolves.toMatchObject({
+      controlOutcome: "accepted",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+    expect(f.dsh.prompts[0].content[0]).toEqual({ type: "text", text: accepted });
+  });
 
   it("refuses images DSH cannot take, whether AgentKib or DSH finds out", async () => {
     const f = await fixture();

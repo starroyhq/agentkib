@@ -2,6 +2,7 @@
 export const CLAUDE_BRIDGE_PROTOCOL = 1 as const;
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
 } from "../../claude-bridge-plugin/hooks/compatibility.js";
 import {
@@ -18,6 +19,7 @@ export {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_LEASE_REFUSALS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   claudeBridgeCompatibility,
@@ -76,6 +78,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  *   an opaque activity counter in snapshots.
  * - `terminal-approval-observation`: a plugin may describe a pending native approval for display.
  * - `terminal-attachments`: a plugin may accept text containing links to attachments in its workspace.
+ * - `terminal-long-messages`: Runtime and plugin both confirm the expanded prompt byte limit.
  * - `terminal-handover`: a foreground plugin may invoke the native exit command when requested.
  * - `terminal-steer-started`: a native append with a message UUID can confirm a Worker's
  *   input joined its existing turn, independently of the command's queue receipt.
@@ -92,6 +95,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "terminal-worker-activity",
   "terminal-approval-observation",
   "terminal-attachments",
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   "terminal-handover",
   "terminal-transcript-history",
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,

@@ -12,6 +12,7 @@ import {
   AcpCompactionState,
   AcpUndispatchedError,
   AntigravityAcp as AcpClient,
+  MAX_ACP_PROMPT_BYTES,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { stringifyAcpJson } from "../../acp-json";
@@ -413,7 +414,7 @@ export class AntigravityManagedRunner {
         : input.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
     const attachmentCount =
       typeof input === "string" ? 0 : input.filter((block) => block.type !== "text").length;
-    if ((!text.trim() && !attachmentCount) || Buffer.byteLength(text) > 65_536)
+    if ((!text.trim() && !attachmentCount) || Buffer.byteLength(text) > MAX_ACP_PROMPT_BYTES)
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#liveCompactionIds.size) throw new AcpUndispatchedError();

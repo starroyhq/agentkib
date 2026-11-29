@@ -244,6 +244,35 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the final fast batch even when the previous timer fires late", async () => {
+    vi.useFakeTimers();
+    let now = 1_000;
+    const time = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const row = { id: "running", workspace_id: "workspace", continuation: { status: "idle" } };
+    const { hub, notify } = createHub(async () => catalogSnapshot([row]));
+    const publish = (status: string) =>
+      hub.catalogContinuation(row.id, { status, workspaceId: row.workspace_id });
+    const statuses = () =>
+      notify.mock.calls.map(([event]) => event.payload.catalogPatch.updates[0].continuation.status);
+    try {
+      await hub.subscribe("");
+      publish("starting");
+      publish("running");
+      // Cross the first deadline without giving its timer a turn.
+      now += 125;
+      publish("idle");
+      publish("running");
+      expect(statuses()).toEqual(["starting", "idle"]);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(statuses()).toEqual(["starting", "idle"]);
+      now += 100;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(statuses()).toEqual(["starting", "idle", "running"]);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
   it("batches a burst across sessions and keeps only the last observation for each row", async () => {
     vi.useFakeTimers();
     const rows = Array.from({ length: 32 }, (_, i) => ({

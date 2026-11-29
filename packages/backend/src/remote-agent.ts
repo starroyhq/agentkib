@@ -27,15 +27,18 @@ import {
   exchangeRemotePeer,
   listenRemoteAgent,
   loadRemoteTlsIdentity,
+  RemotePeerScopeError,
   restrictRemotePath,
   type RemoteTlsIdentity,
   type RemoteTlsListener,
+  type RemoteTlsWriteGuard,
 } from "./remote-tls";
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
 import type { SessionIndex } from "./session-index";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
+import { peerSessionScope } from "./remote-peer-session-scope";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
 import { catalogCheckouts } from "./git-checkouts";
 import type { ConversationReadStates } from "./conversation-read-state";
@@ -359,8 +362,11 @@ export class RemoteAgent {
     const nextListener =
       same || !target
         ? null
-        : await listenRemoteAgent(this.#identity, target.address, (peer, verify, request, signal) =>
-            this.#serveRequest(peer, verify, request, signal),
+        : await listenRemoteAgent(
+            this.#identity,
+            target.address,
+            (peer, verify, request, signal, guardWrite) =>
+              this.#serveRequest(peer, verify, request, signal, guardWrite),
           );
     const next = {
       ...current,
@@ -719,6 +725,7 @@ export class RemoteAgent {
     verification: string,
     request: Record<string, unknown>,
     signal: AbortSignal,
+    guardWrite?: RemoteTlsWriteGuard,
   ): Promise<unknown> {
     if (!this.#config.enabled) throw new Error("sharing-disabled");
     const op = validText(request.op, "op");
@@ -787,28 +794,34 @@ export class RemoteAgent {
     const authorize = () => {
       if (signal.aborted) throw new Error("REMOTE_DISCONNECTED");
       this.#ensureIndex();
-      if (this.index.generation() !== epoch) throw new Error("index-disabled");
+      if (this.index.generation() !== epoch) throw new RemotePeerScopeError("index-disabled");
       if (!this.#config.enabled || this.#config.authorized[peerId]?.grant_id !== device.grant_id)
-        throw new Error("revoked");
+        throw new RemotePeerScopeError("revoked");
     };
+    guardWrite?.(authorize);
     if (op === "catalog") {
       // A directory assembled across ownership changes may carry an old workspace ID.
       for (let attempt = 0; attempt < 2; attempt++) {
         const stamp = this.scopeStamp();
+        const current = () => {
+          authorize();
+          return this.#sameScope(stamp);
+        };
+        guardWrite?.(() => {
+          if (!current()) throw new RemotePeerScopeError("request-failed");
+        });
         let catalog: unknown;
         try {
           catalog = await this.#catalog();
         } catch (error) {
-          authorize();
-          if (this.#sameScope(stamp)) throw error;
+          if (current()) throw error;
           continue;
         }
-        authorize();
-        if (!this.#sameScope(stamp)) continue;
+        if (!current()) continue;
         this.#touchDevice(peerId);
         return catalog;
       }
-      throw new Error("request-failed");
+      throw new RemotePeerScopeError("request-failed");
     }
     const sessionId = validText(request.session_id, "session_id");
     const history = op === "events";
@@ -826,10 +839,10 @@ export class RemoteAgent {
         : REMOTE_ERROR_CODES.readStateUnavailableDetail;
     const stamp = this.scopeStamp();
     const session = this.#sessionScope(sessionId, history);
-    if (!session) throw new Error(unavailable);
+    if (!session) throw new RemotePeerScopeError(unavailable);
     const checkScope = () => {
       authorize();
-      if (!this.#sameScope(stamp)) throw new Error(changed);
+      if (!this.#sameScope(stamp)) throw new RemotePeerScopeError(changed);
       const current = this.#sessionScope(sessionId, history);
       if (
         !current ||
@@ -838,21 +851,21 @@ export class RemoteAgent {
         current.agent !== session.agent ||
         current.availability !== session.availability
       )
-        throw new Error(changed);
+        throw new RemotePeerScopeError(changed);
     };
+    guardWrite?.(checkScope);
     let output: unknown;
     try {
-      // Project only the session's own workspace, using the same alias and index
-      // filtering as the directory. No checkout or read-state metadata is needed.
-      const candidates = await this.#indexedSessions([session.workspaceId]);
-      checkScope();
       if (
-        !candidates.some(
-          (candidate) =>
-            candidate.id === sessionId && candidate.workspace_id === session.workspaceId,
+        !peerSessionScope(
+          this.store,
+          this.readers,
+          path.dirname(path.dirname(this.#file)),
+          sessionId,
         )
       )
-        throw new Error(unavailable);
+        throw new RemotePeerScopeError(unavailable);
+      checkScope();
       output = await read();
     } catch (error) {
       checkScope();

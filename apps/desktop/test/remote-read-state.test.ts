@@ -249,16 +249,44 @@ it("redacts history failures and rechecks the peer before disclosing a history r
 
 it("does not dispatch an acknowledgement after revocation during session preflight", async () => {
   const f = await fixture();
-  const read = f.index.read.bind(f.index);
-  vi.spyOn(f.index, "read").mockImplementationOnce(async (workspaceId) => {
-    await f.agent.request({ operation: "revoke", id: f.peer });
-    return read(workspaceId);
+  const scope = f.store.sessions.registeredCatalogScope.bind(f.store.sessions);
+  let revocation: Promise<unknown> | undefined;
+  vi.spyOn(f.store.sessions, "registeredCatalogScope").mockImplementationOnce((sessionId) => {
+    const session = scope(sessionId);
+    revocation = f.agent.request({ operation: "revoke", id: f.peer });
+    return session;
   });
   await expect(f.request(f.update)).rejects.toThrow("revoked");
+  await revocation;
   expect(f.receipts.update).not.toHaveBeenCalled();
 });
 
 const page: ConversationEventPage = { events: [], next_cursor: "synthetic-cursor", warnings: [] };
+
+it("serves targeted reads even when their workspace exceeds the catalog limit", async () => {
+  const f = await fixture();
+  f.store.sql.run(
+    `WITH RECURSIVE fixture_rows(n) AS (
+       SELECT 1 UNION ALL SELECT n+1 FROM fixture_rows WHERE n<20000
+     )
+     INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at)
+     SELECT 'fixture-' || n,'w','claude-code','readable','2026-11-03T00:00:00Z'
+     FROM fixture_rows`,
+  );
+  await expect(f.request({ op: "catalog" })).rejects.toThrow("response-too-large");
+
+  const indexRead = vi.spyOn(f.index, "read");
+  const list = vi.spyOn(f.store.sessions, "list");
+  const read = vi.spyOn(f.readers, "events").mockResolvedValue(page);
+  await expect(f.request(f.events)).resolves.toEqual(page);
+  await expect(f.request(f.readState)).resolves.toEqual({ readState: f.state });
+  await expect(f.request(f.update)).resolves.toEqual({ readState: f.state });
+  expect(read).toHaveBeenCalledOnce();
+  expect(f.receipts.get).toHaveBeenCalledOnce();
+  expect(f.receipts.update).toHaveBeenCalledOnce();
+  expect(indexRead).not.toHaveBeenCalled();
+  expect(list).not.toHaveBeenCalled();
+});
 
 it("keeps a session readable after it moves between registered workspaces", async () => {
   const f = await fixture();

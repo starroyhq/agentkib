@@ -158,6 +158,17 @@ export class SessionStore {
         availability: String(row.availability),
       };
   }
+  preferredCatalogAlias(workspace: string, ids: Iterable<string>): string | undefined {
+    const row = this.sql.one(
+      `SELECT s.id FROM json_each(?) AS alias CROSS JOIN conversation_sessions AS s
+       ON s.id=alias.value WHERE s.workspace_id=? AND s.origin IS NOT 'auxiliary'
+       AND ${visibleClassification("s")}
+       ORDER BY COALESCE(s.updated_at,s.created_at) DESC,s.id DESC LIMIT 1`,
+      JSON.stringify([...ids]),
+      workspace,
+    );
+    if (typeof row?.id === "string") return row.id;
+  }
   catalogCollections(agent: Agent): SessionCollection[] {
     return this.sql
       .rows(

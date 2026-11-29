@@ -21,6 +21,10 @@ import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 
+type HandlerOutcome = { result: unknown } | { error: unknown };
+const boundary = vi.hoisted(() => ({
+  wait: undefined as ((operation: unknown, outcome: HandlerOutcome) => Promise<void>) | undefined,
+}));
 vi.mock("node:os", async (original) => ({
   ...(await original<typeof import("node:os")>()),
   networkInterfaces: () => ({
@@ -32,16 +36,34 @@ vi.mock("../../../packages/backend/src/remote-tls", async (original) => {
   return {
     ...tls,
     // Keep the TLS protocol and request handler intact while binding an isolated listener.
+    // The optional gate lets scope change after the handler settles and before TLS makes a frame.
     listenRemoteAgent: (
       identity: RemoteTlsIdentity,
       _address: string,
       handler: RemoteTlsRequestHandler,
-    ) => tls.listenRemoteAgent(identity, "127.0.0.1:0", handler, { allowLoopback: true }),
+    ) =>
+      tls.listenRemoteAgent(
+        identity,
+        "127.0.0.1:0",
+        async (peerId, verification, request, signal, guardWrite) => {
+          let result: unknown;
+          try {
+            result = await handler(peerId, verification, request, signal, guardWrite);
+          } catch (error) {
+            await boundary.wait?.(request.op, { error });
+            throw error;
+          }
+          await boundary.wait?.(request.op, { result });
+          return result;
+        },
+        { allowLoopback: true },
+      ),
   };
 });
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
+  boundary.wait = undefined;
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -50,7 +72,18 @@ const message = "Synthetic peer history";
 const workspaceId = "fixture-workspace";
 const nativeId = "thread-0";
 
-async function fixture() {
+function holdReply(operation: string) {
+  const settled = Promise.withResolvers<HandlerOutcome>();
+  const send = Promise.withResolvers<void>();
+  boundary.wait = async (requestOperation, outcome) => {
+    if (requestOperation !== operation) return;
+    settled.resolve(outcome);
+    await send.promise;
+  };
+  return { settled: settled.promise, send: send.resolve };
+}
+
+async function fixture(readStates?: ConstructorParameters<typeof RemoteAgent>[4]) {
   const root = canonicalize(mkdtempSync(path.join(tmpdir(), "agentkib-peer-scope-tls-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "codex");
@@ -116,7 +149,7 @@ async function fixture() {
   // Use real index reads and explicit committed fixture updates, with no background file watcher.
   const index = new SessionIndex(store.sessions, { list: readers.list.bind(readers) }, () => true);
   cleanups.push(() => index.close());
-  const host = new RemoteAgent(root, store, readers, index, undefined, versions.stamp);
+  const host = new RemoteAgent(root, store, readers, index, readStates, versions.stamp);
   cleanups.push(() => host.close());
   const { local } = (await host.request({
     operation: "configure",
@@ -140,6 +173,7 @@ async function fixture() {
     index,
     versions,
     sessionId,
+    exchange,
     catalog: () => exchange({ op: "catalog" }),
     history: (limit = 50) => exchange({ op: "events", session_id: sessionId, limit }),
     moveToProjectless: () => {
@@ -176,7 +210,7 @@ it("shares registered history through the paired TLS connection and denies it af
   await expect(f.history()).rejects.toHaveProperty("message", REMOTE_ERROR_CODES.historyReadFailed);
 });
 
-it("withholds a completed history page when its workspace is removed before the TLS response", async () => {
+it("withholds a provider's history page when its workspace is removed before the service rechecks scope", async () => {
   const f = await fixture();
   const pageRead = Promise.withResolvers<void>();
   const sendPage = Promise.withResolvers<void>();
@@ -200,4 +234,81 @@ it("withholds a completed history page when its workspace is removed before the 
     sendPage.resolve();
   }
   expect(await response).toMatchObject({ message: REMOTE_ERROR_CODES.historyReadFailed });
+});
+
+it.each(["history page", "history error"])(
+  "rechecks scope at the TLS boundary after the service produced a %s",
+  async (outcome) => {
+    const f = await fixture();
+    if (outcome === "history error") {
+      vi.spyOn(f.readers, "events").mockRejectedValueOnce(
+        new Error(REMOTE_ERROR_CODES.historyReadMissing),
+      );
+    }
+    const gate = holdReply("events");
+    const response = f.history().catch((error: unknown) => error);
+    try {
+      const settled = await Promise.race([gate.settled, response]);
+      expect(settled).toMatchObject(
+        outcome === "history page"
+          ? { result: { events: [{ content: message }] } }
+          : { error: { message: REMOTE_ERROR_CODES.historyReadMissing } },
+      );
+      f.store.workspaces.excludeWorkspace(workspaceId);
+    } finally {
+      gate.send();
+    }
+    expect(await response).toMatchObject({ message: REMOTE_ERROR_CODES.historyReadFailed });
+  },
+);
+
+it("rechecks catalog scope at the TLS boundary after the service has returned the directory", async () => {
+  const f = await fixture();
+  const gate = holdReply("catalog");
+  const response = f.catalog().catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.settled, response])).toMatchObject({
+      result: { sessions: [{ id: f.sessionId, workspace_id: workspaceId }] },
+    });
+    f.moveToProjectless();
+  } finally {
+    gate.send();
+  }
+  expect(await response).toMatchObject({ message: "REMOTE_REQUEST_FAILED" });
+});
+
+it("returns a read-state conflict if scope changes after an applied update and before TLS writes", async () => {
+  const state = {
+    source: "agentkib" as const,
+    status: "read" as const,
+    freshness: "current" as const,
+    version: "v2",
+    firstUnread: null,
+    latestResult: null,
+  };
+  const update = vi.fn(async () => state);
+  const f = await fixture({
+    get: async () => state,
+    update,
+    project: (rows) => rows,
+  });
+  const gate = holdReply("read-state-update");
+  const response = f
+    .exchange({
+      op: "read-state-update",
+      session_id: f.sessionId,
+      expectedVersion: "v1",
+      seenResultId: null,
+    })
+    .catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.settled, response])).toMatchObject({
+      result: { readState: state },
+    });
+    f.moveToProjectless();
+  } finally {
+    gate.send();
+  }
+  expect(await response).toMatchObject({ message: "REMOTE_READ_STATE_CONFLICT" });
+  expect(update).toHaveBeenCalledTimes(1);
 });

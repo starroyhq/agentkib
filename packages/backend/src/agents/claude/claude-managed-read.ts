@@ -45,16 +45,17 @@ import {
 } from "./claude-command-fences";
 import {
   claudeHasColdRecovery,
+  completedClaudeRunnerTurn,
   claudeReconcileBlockReason,
   claudeReconcileUnavailableReason,
   hasOtherPendingClaudeReceipts,
-  completedClaudeRunnerTurn,
   ORPHANED_CLAUDE_COMMAND,
   readClaudeReconcileRequest,
   reconcileColdClaudeSession,
   retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
   supportsClaudeReconcile,
+  unresolvedClaudeRunnerTurn,
 } from "./claude-reconcile";
 import {
   ClaudeReconciliationState,
@@ -1622,11 +1623,7 @@ export class ClaudeManagedReadOwner {
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
-        const unresolvedTurn =
-          snapshot.exitedForegroundTurnId ||
-          (snapshot.status === "outcome-unknown" && snapshot.terminalResult?.turnId !== turnId
-            ? turnId
-            : "");
+        const unresolvedTurn = unresolvedClaudeRunnerTurn(snapshot);
         if (unresolvedTurn)
           this.#hostState.complete(id, unresolvedTurn, {
             success: false,

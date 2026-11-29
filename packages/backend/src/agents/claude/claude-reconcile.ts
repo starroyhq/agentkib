@@ -63,6 +63,12 @@ export function completedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): boole
   return status === "idle" && lastOutcome === "cancelled";
 }
 
+export function unresolvedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): string | undefined {
+  if (snapshot.exitedForegroundTurnId) return snapshot.exitedForegroundTurnId;
+  if (snapshot.status === "outcome-unknown" && snapshot.terminalResult?.turnId !== snapshot.turnId)
+    return snapshot.turnId;
+}
+
 const legacyForegroundResult =
   /^claude-protocol-violation: Claude result with unresolved foreground tasks(?: \(Claude Code [\d.]+, newer than the [\d.]+ AgentKib verified\))?$/;
 

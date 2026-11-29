@@ -56,6 +56,10 @@ export class SessionCatalogRead {
   #revision = 0;
   #flight?: { generation: number; revision: number; promise: Promise<unknown> };
 
+  revision(): number {
+    return this.#revision;
+  }
+
   invalidate() {
     this.#generation += 1;
     this.#revision += 1;

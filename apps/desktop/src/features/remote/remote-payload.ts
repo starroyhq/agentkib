@@ -1,11 +1,12 @@
 import { z } from "zod";
 import {
+  isPeerCatalogVersion,
   PEER_CATALOG_AGENTS,
   PEER_HISTORY_EVENT_KINDS,
   REMOTE_CONVERSATION_EVENTS,
   REMOTE_FEATURE_VERSIONS,
 } from "@agentkib/runtime-protocol";
-import type { RemoteCatalog } from "@/core/remote-types";
+import type { RemoteCatalog, RemoteCatalogResponse } from "@/core/remote-types";
 import type { ConversationEventPage } from "@/core/types";
 
 const id = z.string().min(1).max(4096);
@@ -132,13 +133,19 @@ const sessionRow = z.object({
   worktree,
   orchestration,
 });
+const catalogVersion = z.custom<string>(isPeerCatalogVersion);
 const catalog = z.object({
+  catalogVersion: catalogVersion.optional().catch(undefined),
   readStateMarkVersion: z
     .literal(REMOTE_FEATURE_VERSIONS.readStateMarkVersion)
     .optional()
     .catch(undefined),
   workspaces: z.array(z.unknown()).max(20_000),
   sessions: z.array(z.unknown()).max(20_000),
+});
+const notModifiedCatalog = z.strictObject({
+  notModified: z.literal(true),
+  catalogVersion,
 });
 const label = z.string().min(1).max(1025);
 const questionDetail = z.string().max(8193);
@@ -250,6 +257,15 @@ export function parseRemoteCatalog(input: unknown): RemoteCatalog {
         item.forked_from_session_id === item.id ? undefined : item.forked_from_session_id,
     })),
   };
+}
+
+export function parseRemoteCatalogResponse(input: unknown): RemoteCatalogResponse {
+  if (input && typeof input === "object" && Object.hasOwn(input, "notModified")) {
+    const result = notModifiedCatalog.safeParse(input);
+    if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
+    return result.data;
+  }
+  return parseRemoteCatalog(input);
 }
 
 export function parseRemoteEvents(input: unknown): ConversationEventPage {

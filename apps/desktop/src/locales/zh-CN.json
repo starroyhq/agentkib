@@ -138,6 +138,7 @@
   "remote.error.index": "对方电脑的会话索引已关闭，请在那里开启索引后查看历史。",
   "remote.error.protocol": "两端远程协议版本不兼容，请更新两台设备上的 AgentKib。",
   "remote.error.limit": "已达到远程服务限制，请减少活动连接或请求后重试。",
+  "remote.error.catalogTooLarge": "远程会话目录过大。",
   "remote.error.request": "远程操作失败。请检查连接后重试，或展开技术详情查看原因。",
   "remote.error.approval": "配对尚未获批。请核对两端校验数字，并等待对方电脑批准。",
   "remote.error.self": "此地址属于这台电脑，请输入另一台运行 AgentKib 的电脑的地址。",

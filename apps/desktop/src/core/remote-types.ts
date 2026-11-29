@@ -10,7 +10,7 @@ export type RemoteRequest =
   | { operation: "configure"; enabled: boolean; address: string; name: string }
   | { operation: "pair"; address: string; code: string }
   | { operation: "approve" | "reject" | "connect" | "disconnect" | "remove" | "revoke"; id: string }
-  | { operation: "catalog"; id: string }
+  | { operation: "catalog"; id: string; ifCatalogVersion?: string | null }
   | { operation: "read-state"; id: string; sessionId: string }
   | {
       operation: "read-state-update";
@@ -75,13 +75,16 @@ export interface RemotePairingResult {
 export interface RemoteCatalog {
   workspaces: WorkspaceSummary[];
   sessions: ConversationSessionSummary[];
+  catalogVersion?: string;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
 }
+
+export type RemoteCatalogResponse = RemoteCatalog | { notModified: true; catalogVersion: string };
 
 export type RemoteResponse<T extends RemoteRequest> = T extends { operation: "pair" }
   ? RemotePairingResult
   : T extends { operation: "catalog" }
-    ? RemoteCatalog
+    ? RemoteCatalogResponse
     : T extends { operation: "read-state" | "read-state-update" }
       ? { readState: ConversationReadState }
       : T extends { operation: "events" }

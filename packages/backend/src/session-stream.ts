@@ -16,6 +16,7 @@ import {
   SessionCatalogStream,
   type SessionCatalogChange,
 } from "./session-catalog-stream";
+import { invalidatesContent } from "./session-history-invalidation";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;

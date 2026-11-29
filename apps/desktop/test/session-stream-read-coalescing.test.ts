@@ -244,6 +244,35 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the final fast batch even when the previous timer fires late", async () => {
+    vi.useFakeTimers();
+    let now = 1_000;
+    const time = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const row = { id: "running", workspace_id: "workspace", continuation: { status: "idle" } };
+    const { hub, notify } = createHub(async () => catalogSnapshot([row]));
+    const publish = (status: string) =>
+      hub.catalogContinuation(row.id, { status, workspaceId: row.workspace_id });
+    const statuses = () =>
+      notify.mock.calls.map(([event]) => event.payload.catalogPatch.updates[0].continuation.status);
+    try {
+      await hub.subscribe("");
+      publish("starting");
+      publish("running");
+      // Cross the first deadline without giving its timer a turn.
+      now += 125;
+      publish("idle");
+      publish("running");
+      expect(statuses()).toEqual(["starting", "idle"]);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(statuses()).toEqual(["starting", "idle"]);
+      now += 100;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(statuses()).toEqual(["starting", "idle", "running"]);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
   it("batches a burst across sessions and keeps only the last observation for each row", async () => {
     vi.useFakeTimers();
     const rows = Array.from({ length: 32 }, (_, i) => ({
@@ -829,6 +858,45 @@ describe("session stream snapshot reads", () => {
     expect(reader).toHaveBeenCalledTimes(2);
     expect(notify).not.toHaveBeenCalled();
   });
+
+  it.each(["scope", "workspace", "external turn", "overflow"])(
+    "retires a cached projection before activity reconciliation for %s",
+    async (change) => {
+      vi.useFakeTimers();
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const rows = Array.from({ length: change === "overflow" ? 258 : 1 }, (_, index) => ({
+        id: `session-${index}`,
+        agent: "claude-code",
+        workspace_id: "workspace",
+        continuation: { status: "idle" },
+        ...(change === "external turn" && { externalTurn: { turnId: "native" } }),
+      }));
+      const catalog = new SessionCatalogRead();
+      const reader = vi.fn().mockResolvedValue({ sessions: rows });
+      const hub = new SessionStreamHub(
+        "boot",
+        async () => catalogSnapshot(rows),
+        vi.fn(),
+        undefined,
+        () => scope,
+        (updates) => catalog.continuationChanged(updates),
+      );
+      hubs.push(hub);
+      await hub.subscribe("");
+      await catalog.read(reader);
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledOnce();
+      if (change === "scope") scope = { ...scope, attribution: 2 };
+      for (const row of rows) {
+        hub.catalogContinuation(row.id, {
+          status: "running",
+          workspaceId: change === "workspace" ? "moved" : row.workspace_id,
+        });
+      }
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("shares a catalog read until a mutation, then waits for a fresh serialized projection", async () => {
     const first = deferred<string>();

@@ -2888,14 +2888,13 @@ export class ClaudeManagedRunnerProcess {
         const previousItemId = this.state.streamItemId;
         const previousItemText = this.state.streamItemText;
         const origin = frameOrigin(frame);
-        const blockProof = this.#blockEvidence.observe(
-          frame,
-          previousTurnId,
-          this.options.blockScope,
-        );
-        if (blockProof) {
-          await blockProof;
-          if (!this.#acceptsFrames(child)) return;
+        const blockScope = this.options.blockScope;
+        if (frame.type === "assistant") {
+          const proof = this.#blockEvidence.observe(frame, previousTurnId, blockScope);
+          if (proof) {
+            await proof;
+            if (!this.#acceptsFrames(child)) return;
+          }
         }
         const verifiedText = this.#blockEvidence.confirm(frame, previousTurnId, 0, "text");
         let response: JsonObject | null;
@@ -2967,6 +2966,14 @@ export class ClaudeManagedRunnerProcess {
         }
         if (frame.type === "system" && frame.subtype === "commands_changed")
           this.#commands = projectCommands(frame.commands);
+        if (frame.type !== "assistant") {
+          // A streamed message can itself start an autonomous turn.
+          const proof = this.#blockEvidence.observe(frame, this.state.turnId, blockScope);
+          if (proof) {
+            await proof;
+            if (!this.#acceptsFrames(child)) return;
+          }
+        }
         const conversationItems = this.#conversationItems(frame);
         const live = this.state.snapshot();
         const itemId = this.state.streamItemId;

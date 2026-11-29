@@ -17,6 +17,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/web/service.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
 | `apps/desktop/electron/main/web/service.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
 | `apps/desktop/electron/main/web/session-read-scope-routes.test.ts` | `approveLegacyBrowser` | 用旧浏览器配对形状核对回包，包含旧手机依赖的空终止流。 | 仍支持连接的旧配对记录和旧手机 | 确认支持范围内的客户端不再依赖旧流握手后移除该夹具。 |
+| `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyCharacters` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/remote-contract.json` | `Legacy live fields remain available` | `live.state` 是协商后的新增字段。旧宿主、客户端及未接线的 Provider 继续使用既有实时状态和能力字段。 | 未声明或未识别 v1 的受支持桌面、配对 Web 和手机，以及未迁移的 Provider | 所有受支持的宿主、Provider 和客户端均已迁移，并核对已载入的 Web、手机及冷启动后，再移除旧字段的读取适配。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Hosts outside the negotiated version still use the legacy session fields.` | 未协商版本或未在覆盖表内的 Provider 保留既有字段。已覆盖 Provider 的状态校验失败时，写入保持停用。 | 仍受支持的旧宿主、未接线 Provider，以及使用不同状态版本的客户端 | 确认全部受支持的版本组合均能在同一 Provider 上协商完整状态，且已核对混合 Provider 和快照丢失的路径后，再移除旧字段的读取分支。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Claude managed reconciliation on the legacy live snapshot and state patches.` | 在旧实时消息的共享类型中声明可选的 `reconciliation`。旧宿主没有此字段时，客户端仍可读取其他实时字段。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 下列旧快照和增量的投影均已移除，受支持客户端仅从协商后的状态读取核对结论后，删除可选声明。 |

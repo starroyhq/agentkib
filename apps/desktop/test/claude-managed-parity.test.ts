@@ -26,6 +26,7 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -235,6 +236,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } as unknown as SessionReaders;
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const attributionChanged = vi.fn();
+  const capabilitiesInvalidated = vi.fn();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -247,8 +249,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       environment,
       randomUUID(),
       {
-        publish: (_id, type, _payload, live) => {
+        publish: (id, type, payload, live) => {
           if (publish && type === "state") publish(structuredClone(live));
+          if (
+            type === "invalidate" &&
+            Array.isArray(payload.domains) &&
+            payload.domains.includes("capabilities")
+          )
+            capabilitiesInvalidated(id, payload);
         },
         alias: () => {},
         attributionChanged,
@@ -270,6 +278,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     root,
     workspace,
     attributionChanged,
+    capabilitiesInvalidated,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -3779,6 +3788,154 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(schedule.next.requestId).not.toBe(work.requestId);
         } else expect(schedule.next).toBeNull();
         expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(0);
+      },
+    );
+
+    it.each([
+      { scenario: "another writer still exists", reason: "writer-unconfirmed" },
+      { scenario: "the owner probe throws", reason: "state-unknown" },
+    ] as const)(
+      "invalidates capabilities at both transitions and persists reconciliation when $scenario",
+      async ({ reason }) => {
+        const entered = deferred<void>();
+        const continueProbe = deferred<void>();
+        const unexpected = new Error("fixture owner probe failed unexpectedly");
+        let gateNextProbe = false;
+        let gated = false;
+        const f = fixture("2.1.332", 0, "ordinary", (live) => {
+          if (
+            !gated &&
+            (live.reconciliation as { phase?: unknown } | null)?.phase === "reconciling"
+          )
+            gateNextProbe = true;
+        });
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        const recordFile = path.join(f.root, "claude-managed", sessionId + ".json");
+        const record = JSON.parse(readFileSync(recordFile, "utf8"));
+        const deviceId = "browser-device-a";
+        const turnId = randomUUID();
+        record.snapshot = {
+          ...record.snapshot,
+          status: "outcome-unknown",
+          reason: "control-outcome-unconfirmed",
+          turnId,
+          turnOrigin: "host",
+          sendEnabled: false,
+        };
+        writeFileSync(recordFile, JSON.stringify(record));
+        claimManagedCommand(f.root, turnId, sessionId, "abandoned input", deviceId, {
+          operation: "send",
+          executionMode: "claude-managed",
+          workspaceId: "workspace",
+          runtimeBootId: f.owner.bootId,
+        });
+        dispatchManagedCommand(f.root, turnId);
+        await f.owner.shutdown();
+        f.setExternalOwner(sourceSessionId);
+        const owner = f.makeOwner();
+        const read = (target = owner) =>
+          target.request({ operation: "live", sessionId, experimentalEnabled: true });
+        const before = (await read()) as Record<string, unknown>;
+        const unchanged = {
+          status: "outcome-unknown",
+          reason: before.reason,
+          revision: before.revision,
+        };
+        expect(before).toMatchObject({ ...unchanged, reconciliation: null });
+        expect(f.capabilitiesInvalidated).not.toHaveBeenCalled();
+
+        const originalProbe = ClaudeSessionOwnerProbe.prototype.check;
+        const probe = vi
+          .spyOn(ClaudeSessionOwnerProbe.prototype, "check")
+          .mockImplementation(async function (this: ClaudeSessionOwnerProbe, ...args) {
+            if (gateNextProbe && args[0] === sourceSessionId) {
+              gateNextProbe = false;
+              gated = true;
+              entered.resolve();
+              await continueProbe.promise;
+              if (reason === "state-unknown") throw unexpected;
+            }
+            return originalProbe.apply(this, args);
+          });
+        const request = { operation: "reconcile", sessionId, requestId: randomUUID(), deviceId };
+        const lookup = (requestId: string) => readControlReceipt(f.root, { requestId, deviceId });
+        const attempt = owner.request(request);
+        try {
+          await Promise.race([
+            entered.promise,
+            attempt.then(() => {
+              throw new Error("reconcile did not reach the gated ownership probe");
+            }),
+          ]);
+          expect(lookup(request.requestId)).toMatchObject({ found: true, operation: "reconcile" });
+          expect(f.capabilitiesInvalidated).toHaveBeenCalledExactlyOnceWith(sessionId, {
+            domains: ["capabilities"],
+          });
+          expect(await read()).toMatchObject({
+            ...unchanged,
+            reconciliation: { phase: "reconciling" },
+            sendEnabled: false,
+          });
+          expect(
+            await owner.request({
+              operation: "capabilities",
+              sessionId,
+              experimentalEnabled: true,
+            }),
+          ).toMatchObject({
+            features: {
+              reconcile: { available: false },
+              "end-process": { available: false },
+              "recovery-fork": { available: false },
+            },
+          });
+          const duplicate = { ...request, requestId: randomUUID() };
+          await expect(owner.request(duplicate)).rejects.toThrow("session-busy");
+          expect(lookup(duplicate.requestId)).toMatchObject({ found: false });
+
+          continueProbe.resolve();
+          if (reason === "writer-unconfirmed")
+            await expect(attempt).resolves.toMatchObject({
+              reconciled: false,
+              reason: "claude-owner-busy",
+              live: { reconciliation: { phase: "reconcile-failed", reason } },
+            });
+          else {
+            await expect(attempt).rejects.toBe(unexpected);
+            expect(lookup(request.requestId)).toMatchObject({ status: "unknown" });
+          }
+        } finally {
+          continueProbe.resolve();
+          await attempt.catch(() => undefined);
+          probe.mockRestore();
+        }
+
+        const failed = { phase: "reconcile-failed", reason };
+        expect(await read()).toMatchObject({ ...unchanged, reconciliation: failed });
+        expect(f.capabilitiesInvalidated.mock.calls).toEqual([
+          [sessionId, { domains: ["capabilities"] }],
+          [sessionId, { domains: ["capabilities"] }],
+        ]);
+        expect(await owner.capabilities(sessionId, true)).toMatchObject({
+          features: { reconcile: { available: true } },
+        });
+        expect(lookup(turnId)).toMatchObject({
+          status: "unknown",
+          ack: null,
+        });
+        await owner.shutdown();
+        const restarted = f.makeOwner();
+        expect(await read(restarted)).toMatchObject({
+          status: "outcome-unknown",
+          reconciliation: failed,
+        });
+
+        f.setExternalOwner(null);
+        await expect(
+          restarted.request({ ...request, requestId: randomUUID() }),
+        ).resolves.toMatchObject({ reconciled: true, live: { reconciliation: null } });
+        expect(await read(restarted)).toMatchObject({ status: "idle", reconciliation: null });
+        expect(f.frames()).toEqual([]);
       },
     );
 

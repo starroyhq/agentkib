@@ -17,7 +17,11 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
-import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state-projection";
+import {
+  projectClaudeQueue,
+  projectManagedClaudeSettings,
+  readClaudeSettingsInput,
+} from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
   claudeCatalogIdentity,
@@ -51,6 +55,12 @@ import {
   runClaudeReconcile,
   supportsClaudeReconcile,
 } from "./claude-reconcile";
+import {
+  ClaudeReconciliationState,
+  projectClaudeRecoveryFeatures,
+  restrictClaudeLiveControls,
+  type ClaudeConversationPublisher,
+} from "./claude-reconciliation-state";
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
@@ -176,7 +186,6 @@ import {
   beginManagedLedgerWrite,
   finishManagedCommand,
   readUnknownManagedCommands,
-  readPendingManagedCommands,
   openManagedLedger,
 } from "../../managed-ledger";
 import type { ManagedAttributionChange } from "../../scope-versions";
@@ -272,12 +281,6 @@ const supportedStartupCleanupKind = (kind: unknown) =>
 
 const supportsClaudeManagedRunner = () =>
   process.platform === "darwin" || process.platform === "linux";
-type ClaudeConversationPublisher = (
-  sessionId: string,
-  type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
-  payload: Record<string, unknown>,
-  live?: Record<string, unknown>,
-) => void;
 type ClaudeConversationAliaser = (
   sessionId: string,
   previousId: string,
@@ -368,6 +371,7 @@ export class ClaudeManagedReadOwner {
   // release forgets it rather than presenting a stale mode as current.
   #lastPermission = new Map<string, ClaudeObservedPermissionMode>();
   #publishConversationEvent?: ClaudeConversationPublisher;
+  readonly #reconciliation = new ClaudeReconciliationState();
   #aliasConversationItem?: ClaudeConversationAliaser;
   #catalogChanged?: () => void;
   #attributionChanged?: (change: ManagedAttributionChange) => void;
@@ -752,7 +756,14 @@ export class ClaudeManagedReadOwner {
     if (name === "session-image") return operation(value, id);
     if (id && this.continuation.isSessionObserved?.(id)) this.#observed.add(id);
     const run = () => this.#requestLocked(name, () => operation(value, id), id);
-    return id ? this.#serializeSession(id, run) : run();
+    if (!id) return run();
+    if (name === "reconcile")
+      return this.#reconciliation.run(id, stableJson(value), () => this.#serializeSession(id, run));
+    if (this.#reconciliation.checking(id)) {
+      if (name === "live" || name === "capabilities") return operation(value, id);
+      if (name === "fork") throw new Error("session-busy");
+    }
+    return this.#serializeSession(id, run);
   }
 
   async #requestLocked(operation: string, run: () => unknown, id?: string): Promise<unknown> {
@@ -4227,13 +4238,17 @@ export class ClaudeManagedReadOwner {
       throw new Error("session-unavailable");
     }
     const release = this.#runners.has(id) ? this.#ownerLocks.get(id) : undefined;
-    const read = () => this.#live(id, false);
+    const read = () => this.#live(id, true);
     const before = end ? await read() : undefined;
     if (before && (before.revision !== expectedRevision || before.status !== "outcome-unknown"))
       throw new Error("stale-Claude-revision");
     const runner = end ? this.#runners.get(id) : undefined;
     if (end && (!release || !runner?.canEndOwnedProcess))
       throw new Error("claude-owner-check-unavailable");
+    const phase = this.#reconciliation.observe(id, this.#publishConversationEvent, {
+      load: () => this.#load(id),
+      save: (current) => this.#save(current),
+    });
     try {
       return await runClaudeReconcile(
         receipt,
@@ -4268,17 +4283,17 @@ export class ClaudeManagedReadOwner {
         },
         () =>
           scheduleRequiresReconcile(this.#observedHostState(id)) ||
-          (process.platform === "win32"
-            ? hasOtherPendingClaudeReceipts(this.dataDir, id, requestId)
-            : readPendingManagedCommands(this.dataDir, id).some(
-                (row) => row.requestId !== requestId,
-              )),
+          hasOtherPendingClaudeReceipts(this.dataDir, id, requestId),
+        phase.started,
+        phase.settled,
       );
     } finally {
+      this.#reconciliation.finish(id);
       if (release && !this.#runners.has(id) && this.#ownerLocks.get(id) === release) {
         this.#ownerLocks.delete(id);
         release();
       }
+      phase.publishSettled();
     }
   }
 
@@ -4551,6 +4566,7 @@ export class ClaudeManagedReadOwner {
           : this.#ensureNoExternalOwner(record.nativeId),
     });
     if (!settled) return false;
+    delete record.reconcileFailure;
     this.#save(record);
     if (reconcileId && !steeringOnly)
       this.#hostState.retireScheduleDispatchAfterReconcile(id, record.completedRequests);
@@ -4693,6 +4709,7 @@ export class ClaudeManagedReadOwner {
   }
 
   #save(record: ClaudeRecord, attributionChanged = false): void {
+    if (record.released) delete record.reconcileFailure;
     this.#privateDirectory(true);
     writeClaudeRecord(
       this.#path(record.id),
@@ -5083,11 +5100,7 @@ export class ClaudeManagedReadOwner {
       ].includes(live.reason)
     )
       live.reason = null;
-    if (!controls) {
-      live.sendEnabled = false;
-      live.stopEnabled = false;
-    }
-    if (!controls || fenced("interaction")) {
+    if (fenced("interaction")) {
       for (const key of ["approvals", "questions"])
         if (Array.isArray(live[key]))
           live[key] = (live[key] as Array<Record<string, unknown>>).map((item) => ({
@@ -5103,37 +5116,23 @@ export class ClaudeManagedReadOwner {
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     if (record.released) this.#lastPermission.delete(id);
-    if (
+    const settingsUnknown =
       record.terminalHandover &&
       (record.released ||
         ownershipReason ||
-        (!runner?.hasWorker && (live.status === "outcome-unknown" || fenced("settings"))))
-    ) {
-      // The saved managed choices do not describe the current native writer.
-      live.settings = { available: false, current: {}, applicationStatus: "unknown" };
-      live.permission = { mode: null };
-      live.execution = projectSessionExecution(live, !record.released);
-      return live;
-    }
-    const options = runner?.optionsSnapshot.settingsAcknowledged
-      ? runner.optionsSnapshot
-      : host.lastConfirmedOptions?.options;
-    const confirmed =
-      live.status !== "outcome-unknown" &&
-      (!runner?.hasWorker || runner.optionsSnapshot.settingsAcknowledged) &&
-      options !== undefined &&
-      stableJson(host.lastConfirmedOptions?.selection) === stableJson(host.settings);
-    live.settings = {
-      current: options?.settings ?? { model: null, effort: null, permissionMode: null },
-      selected: host.settings,
-      applicationStatus: confirmed ? "confirmed" : "pending",
-    };
-    const permission = record.released
-      ? { mode: null }
-      : this.#permissionView(id, version, () => host.settings.permissionMode);
+        (!runner?.hasWorker && (live.status === "outcome-unknown" || fenced("settings"))));
+    live.settings = settingsUnknown
+      ? { available: false, current: {}, applicationStatus: "unknown" }
+      : projectManagedClaudeSettings(host, live.status, runner);
+    const permission =
+      settingsUnknown || record.released
+        ? { mode: null }
+        : this.#permissionView(id, version, () => host.settings.permissionMode);
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
-    return live;
+    // Compatibility: Project Claude reconciliation on the legacy live snapshot.
+    live.reconciliation = this.#reconciliation.project(id, record, live);
+    return controls ? live : restrictClaudeLiveControls(live);
   }
 
   #streamLive(
@@ -5177,6 +5176,8 @@ export class ClaudeManagedReadOwner {
     projectClaudeSteeringRecovery(live);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     live.execution = projectSessionExecution(live, !!record && !record.released);
+    // Compatibility: Project Claude reconciliation on legacy live state patches.
+    live.reconciliation = this.#reconciliation.project(id, record, live);
     projectClaudeManagedActivities(live, {
       bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
@@ -5244,7 +5245,7 @@ export class ClaudeManagedReadOwner {
   }
 
   async live(id: string, controls = false) {
-    return this.#live(id, controls);
+    return this.#reconciliation.current(id, controls) ?? this.#live(id, controls);
   }
 
   #runningForQuit(id: string) {
@@ -6056,10 +6057,11 @@ export class ClaudeManagedReadOwner {
   }
 
   async capabilities(id: string, controls = false): Promise<Record<string, unknown>> {
-    const live = await this.#live(id, controls);
-    const record = this.#load(id);
     const version = supportsClaudeManagedRunner() && (await this.#installationVersion()) !== null;
+    const live = await this.live(id, controls);
+    const record = this.#load(id);
     const owned = Boolean(record && !record.released);
+    const checking = isObject(live.reconciliation) && live.reconciliation.phase === "reconciling";
     const returnToTerminal = owned && record?.terminalHandover === true;
     const reconcileBlock = claudeReconcileUnavailableReason(
       this.dataDir,
@@ -6076,6 +6078,7 @@ export class ClaudeManagedReadOwner {
     const idle = idleTurn && !live.ownershipReason;
     const unconfirmed = fenced("send");
     const recoveryFork =
+      !checking &&
       version &&
       controls &&
       record !== null &&
@@ -6129,7 +6132,7 @@ export class ClaudeManagedReadOwner {
         claudeReleaseOwnerAvailable(live.ownershipReason, returnToTerminal) &&
         !claudeReleaseHasPendingInput(this.dataDir, id, host?.work, returnToTerminal),
       inspect: true,
-      reconcile: owned && !reconcileBlock,
+      reconcile: owned && !checking && !reconcileBlock,
       usage: true,
       context: readableResources,
       resources: readableResources,
@@ -6156,6 +6159,7 @@ export class ClaudeManagedReadOwner {
       "usage-limit-continue":
         writable && !live.ownershipReason && usageLimitArmable(host?.usageLimit, this.bootId),
       fork:
+        !checking &&
         version &&
         controls &&
         live.activity !== "compacting" &&
@@ -6224,7 +6228,6 @@ export class ClaudeManagedReadOwner {
       ]),
     );
     if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
-    if (recoveryFork && map.fork) features["recovery-fork"] = { available: true };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
     const desktopClaimed = this.#desktopClaimed(record?.nativeId ?? live.sourceSessionId);
@@ -6253,13 +6256,16 @@ export class ClaudeManagedReadOwner {
     features.delete = deleteReason
       ? { available: false, reason: deleteReason }
       : { available: true };
-    if (
-      controls &&
-      live.status === "outcome-unknown" &&
-      this.#ownerLocks.has(id) &&
-      this.#runners.get(id)?.canEndOwnedProcess
-    )
-      features["end-process"] = { available: true };
+    if (controls)
+      projectClaudeRecoveryFeatures(
+        features,
+        live,
+        !checking &&
+          live.status === "outcome-unknown" &&
+          this.#ownerLocks.has(id) &&
+          this.#runners.get(id)?.canEndOwnedProcess === true,
+        recoveryFork && map.fork,
+      );
     return {
       sessionId: id,
       executionMode: live.executionMode,

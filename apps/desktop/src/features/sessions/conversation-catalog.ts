@@ -40,7 +40,7 @@ interface ConversationCatalogState {
   complete?: boolean;
   incompleteSources?: IncompleteSessionSource[];
   sourceIssues?: ConversationCatalog["sourceIssues"];
-  error?: unknown;
+  failure?: { error: unknown; staleRefresh?: true };
   codexRuntimeReason?: ConversationCatalog["codexRuntimeReason"];
 }
 
@@ -83,12 +83,10 @@ function clearReadFailure() {
 }
 
 function visibleReadFailure() {
-  if (
-    readFailure &&
-    (!useConversationCatalogStore.getState().usable ||
-      Date.now() >= readFailure.firstAt + READ_FAILURE_GRACE_MS)
-  )
-    return readFailure.error;
+  if (!readFailure) return;
+  if (!useConversationCatalogStore.getState().usable) return { error: readFailure.error };
+  if (Date.now() >= readFailure.firstAt + READ_FAILURE_GRACE_MS)
+    return { error: readFailure.error, staleRefresh: true as const };
 }
 
 function recordReadFailure(error: unknown) {
@@ -98,13 +96,13 @@ function recordReadFailure(error: unknown) {
   readFailure = { error, firstAt, delayIndex, nextAt: now + READ_RETRY_DELAYS_MS[delayIndex]! };
   const visible = visibleReadFailure();
   if (visible !== undefined) {
-    useConversationCatalogStore.setState({ error: visible });
+    useConversationCatalogStore.setState({ failure: visible });
   } else if (catalogObservers && scheduledFailureNotice === undefined) {
     scheduledFailureNotice = setTimeout(
       () => {
         scheduledFailureNotice = undefined;
         const failure = visibleReadFailure();
-        if (failure !== undefined) useConversationCatalogStore.setState({ error: failure });
+        if (failure !== undefined) useConversationCatalogStore.setState({ failure });
       },
       firstAt + READ_FAILURE_GRACE_MS - now,
     );
@@ -138,7 +136,7 @@ function resetConversationCatalog() {
     complete: undefined,
     incompleteSources: undefined,
     sourceIssues: undefined,
-    error: undefined,
+    failure: undefined,
     codexRuntimeReason: undefined,
   });
 }
@@ -164,7 +162,7 @@ function keepCatalogScope() {
       ),
       ready: false,
       refreshing: false,
-      error: undefined,
+      failure: undefined,
     }));
     if (catalogObservers && desktopReadScope().ready) scheduleCatalogRefresh();
   });
@@ -387,7 +385,7 @@ export function refreshConversationCatalog({
         complete: catalog.complete !== false,
         incompleteSources,
         sourceIssues: catalog.sourceIssues,
-        error: observationError,
+        failure: observationError === undefined ? undefined : { error: observationError },
         codexRuntimeReason: catalog.codexRuntimeReason,
       });
       waitingForSettlement = false;
@@ -403,7 +401,7 @@ export function refreshConversationCatalog({
         (error.status === 401 || error.status === 403)
       ) {
         resetConversationCatalog();
-        useConversationCatalogStore.setState({ accessDenied: true, error });
+        useConversationCatalogStore.setState({ accessDenied: true, failure: { error } });
         throw error;
       }
       if (generation === request && !isBusyRead(error) && !isStaleCatalogRead(error)) {
@@ -412,7 +410,7 @@ export function refreshConversationCatalog({
         else {
           clearReadFailure();
           backgroundDirty = false;
-          useConversationCatalogStore.setState({ error });
+          useConversationCatalogStore.setState({ failure: { error } });
         }
       }
       throw error;
@@ -518,7 +516,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     if (catalogObservers > 1) return releaseCatalogObserver;
     clearReadFailure();
     observationError = undefined;
-    useConversationCatalogStore.setState({ ready: false, error: undefined });
+    useConversationCatalogStore.setState({ ready: false, failure: undefined });
     void refreshConversationCatalog().catch(() => {});
     const store = createConversationStore("");
     let closed = false;
@@ -535,7 +533,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
         if (resets > 3) {
           exhausted = true;
           observationError = error;
-          useConversationCatalogStore.setState({ error });
+          useConversationCatalogStore.setState({ failure: { error } });
           return;
         }
         store.reset();
@@ -549,7 +547,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
         error: (error) => {
           if (closed) return;
           observationError = error;
-          useConversationCatalogStore.setState({ error });
+          useConversationCatalogStore.setState({ failure: { error } });
         },
         event: (type, data) => {
           if (closed || resyncing) return false;
@@ -567,8 +565,8 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
               const state = store.getSnapshot();
               if (state.cursor && state.cursor === ready.cursor && !state.resyncRequired) {
                 resets = 0;
-                if (useConversationCatalogStore.getState().error === observationError)
-                  useConversationCatalogStore.setState({ error: visibleReadFailure() });
+                if (useConversationCatalogStore.getState().failure?.error === observationError)
+                  useConversationCatalogStore.setState({ failure: visibleReadFailure() });
                 observationError = undefined;
               }
             } catch {
@@ -642,10 +640,12 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     return releaseCatalogObserver;
   }, [enabled, indexEnabled, bridge]);
   const currentHost = bridge === cacheBridge;
+  const { failure, ...catalogState } = state;
   return {
-    ...state,
+    ...catalogState,
     sessions: enabled && indexEnabled && currentHost ? state.sessions : emptySessions,
-    error: enabled && indexEnabled && currentHost ? state.error : undefined,
+    error: enabled && indexEnabled && currentHost ? failure?.error : undefined,
+    staleRefresh: enabled && indexEnabled && currentHost && failure?.staleRefresh === true,
     codexRuntimeReason:
       enabled && indexEnabled && currentHost ? state.codexRuntimeReason : undefined,
     usable: !enabled || !indexEnabled || !bridge || (currentHost && state.usable),

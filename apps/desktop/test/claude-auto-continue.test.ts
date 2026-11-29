@@ -397,6 +397,93 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "managed Claude quit continuation",
   () => {
     const continuation = "Continue the interrupted task.";
+    it("skips live reads and leases when all managed Claude queues are empty", async () => {
+      const f = fixture();
+      const sessions = Array.from({ length: 8 }, () => f.create());
+      const first = sessions[0]!.id;
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      host.update(first, (state) => {
+        state.paused = true;
+        state.reason = "user-paused";
+      });
+      const probe = vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check");
+      const readHostState = vi.spyOn(ClaudeHostStateStore.prototype, "read");
+
+      expect(await f.owner.request({ operation: "schedule-list" })).toEqual({ sessions: [] });
+      expect(probe).not.toHaveBeenCalled();
+      expect(readHostState).not.toHaveBeenCalled();
+      for (const { id } of sessions)
+        expect(existsSync(path.join(f.root, "claude-managed", `${id}.lock`))).toBe(false);
+
+      // Targeted list requests still return the session's full schedule even when it's empty.
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: first })).toMatchObject(
+        {
+          sessions: [{ sessionId: first, paused: true, next: null }],
+        },
+      );
+      const queued = sessions[1]!.id;
+      await expect(f.control(queued, "queue-add", { text: "Next task" })).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(await f.owner.request({ operation: "schedule-list" })).toMatchObject({
+        sessions: [{ sessionId: queued, paused: false, next: { kind: "queue" } }],
+      });
+    });
+
+    it("checks live again after new goal work and retains an armed usage-limit pause", async () => {
+      const f = fixture();
+      const goal = f.create().id;
+      const limited = f.create().id;
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      host.update(goal, (state) => {
+        state.goal = {
+          id: randomUUID(),
+          generation: randomUUID(),
+          objective: "Run the next fixture step",
+          status: "active",
+          deviceId: "agentkib-local-owner",
+          tokenBudget: null,
+          tokensUsed: 0,
+          elapsedMs: 0,
+          reason: null,
+          lastReport: null,
+        };
+      });
+      const before = host.peek(goal)!.revision;
+      const continueAt = Date.now() + 60_000;
+      host.update(limited, (state) => {
+        state.paused = true;
+        state.reason = "usage-limit";
+        state.usageLimit = {
+          agent: "claude-code",
+          resetsAt: continueAt,
+          continueAt,
+          kind: "five-hour",
+          scope: null,
+          message: "Synthetic rate limit",
+          manual: null,
+          autoContinues: 0,
+          deviceId: "agentkib-local-owner",
+          bootId: f.owner.bootId,
+        };
+      });
+      const { sessions } = (await f.owner.request({ operation: "schedule-list" })) as {
+        sessions: Array<Record<string, unknown>>;
+      };
+      expect(sessions).toHaveLength(2);
+      expect(sessions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sessionId: goal,
+            revision: before + 1,
+            scheduleRevision: before + 1,
+            next: expect.objectContaining({ kind: "goal" }),
+          }),
+          expect.objectContaining({ sessionId: limited, paused: true, continueAt, next: null }),
+        ]),
+      );
+    });
+
     async function running(f: ReturnType<typeof fixture>, id: string) {
       await expect(f.control(id, "send", { text: "hold result" })).resolves.toMatchObject({
         accepted: true,

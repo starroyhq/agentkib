@@ -83,7 +83,8 @@ export interface ClaudeScheduleAuthority {
   authorize(session: ClaudeScheduledSession): Promise<void | { restrictNativePolicy: boolean }>;
   reserve(sessionId: string): boolean;
   release(sessionId: string): void;
-  settled(sessionId: string): Promise<void>;
+  /** True once no attachment receipts still need verification. */
+  settled(sessionId: string): Promise<boolean | void>;
 }
 
 /** A single desktop coordinator serves every transport. The backend never starts an
@@ -436,6 +437,16 @@ export class ClaudeHostScheduler {
         authority.release(session.sessionId);
         await authority.settled(session.sessionId);
       }
+    }
+    if (this.serialOnly) return;
+    // The runtime can omit empty Claude queues. Previously observed attachment
+    // receipts still need their own verification after the queue drops out.
+    for (const [id, session] of this.sessions) {
+      const previous = session.next;
+      if (reported.has(id) || blocked.has(id) || session.agent || !previous?.requiresAttachments)
+        continue;
+      const authority = [...this.authorities].find((entry) => entry.owns(previous.deviceId));
+      if ((await authority?.settled(id)) === true) this.sessions.delete(id);
     }
   }
 }

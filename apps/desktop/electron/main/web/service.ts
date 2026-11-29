@@ -72,6 +72,7 @@ import { isReadStateUpdateBody } from "./read-state-request";
 import {
   dispatchClaude,
   requestSessionWithTerminalDisplay,
+  settingsWriteStateRequest,
   terminalHandoverRefusal,
 } from "./claude-dispatch";
 import {
@@ -4960,8 +4961,8 @@ export class WebAccessService {
         body.restoreDefaults !== undefined ||
         body.resourceIds !== undefined;
       if (usesFullAccessFields) this.fullAccess(hash);
-      const state = await this.runtime({ operation: "settings-state", sessionId }, undefined, true);
-      // Only the setting fields reach the Provider's parameter validator.
+      const read = settingsWriteStateRequest(sessionId, capabilities.executionMode, body);
+      const state = await this.runtime(read, undefined, true);
       const settingFields = [
         "expectedRevision",
         "expectedSettingsScope",

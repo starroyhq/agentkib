@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyCharacters` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/remote-contract.json` | `Legacy live fields remain available` | `live.state` 是协商后的新增字段。旧宿主、客户端及未接线的 Provider 继续使用既有实时状态和能力字段。 | 未声明或未识别 v1 的受支持桌面、配对 Web 和手机，以及未迁移的 Provider | 所有受支持的宿主、Provider 和客户端均已迁移，并核对已载入的 Web、手机及冷启动后，再移除旧字段的读取适配。 |

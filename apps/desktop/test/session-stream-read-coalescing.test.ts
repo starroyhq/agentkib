@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mergeNativeCoverage, type ConversationEvent } from "@agentkib/conversation-state";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import {
   afterCatalogMutation,
@@ -33,10 +33,14 @@ function snapshot(sessionId = "session"): Snapshot {
   };
 }
 
-function createHub(read: (sessionId: string) => Promise<Snapshot>) {
+function catalogSnapshot(sessions: unknown[]): Snapshot {
+  return { live: { sessions }, items: [], completeItems: true };
+}
+
+function createHub(read: (sessionId: string) => Promise<Snapshot>, scopeStamp?: () => ScopeStamp) {
   const notify = vi.fn();
   const observed = vi.fn();
-  const hub = new SessionStreamHub("boot", read, notify, observed);
+  const hub = new SessionStreamHub("boot", read, notify, observed, scopeStamp);
   hubs.push(hub);
   return { hub, notify, observed };
 }
@@ -137,6 +141,233 @@ describe("session stream snapshot reads", () => {
         ],
       },
     });
+  });
+
+  it("immediately publishes managed starts and ends while a directory reconciliation is pending", async () => {
+    vi.useFakeTimers();
+    const rows = ["codex", "claude-code"].map((agent) => ({
+      id: `${agent}-managed`,
+      agent,
+      workspace_id: "approved-workspace",
+      origin: "interactive",
+      continuation: { status: "idle", executionLocation: "agentkib" },
+    }));
+    const read = vi.fn().mockResolvedValue(catalogSnapshot(rows));
+    const { hub, notify } = createHub(read, () => ({ boot: "boot", registry: 1, attribution: 1 }));
+    const subscribed = await hub.subscribe("");
+    hub.invalidateCatalog(false);
+
+    for (const row of rows) {
+      for (const status of ["running", "idle"]) {
+        const live = {
+          status,
+          workspaceId: row.workspace_id,
+          executionLocation: "agentkib",
+          content: "discarded by the catalog projection",
+        };
+        const delivered = notify.mock.calls.length;
+        hub.catalogContinuation(row.id, live);
+        expect(notify).toHaveBeenCalledTimes(delivered + 1);
+        expect(notify.mock.lastCall?.[0]).toMatchObject({
+          subscriptionId: subscribed.subscriptionId,
+          seq: delivered + 1,
+          type: "invalidate",
+        });
+        expect(notify.mock.lastCall?.[1]).toBe(true);
+        expect(notify.mock.lastCall?.[0].payload).toEqual({
+          domains: ["catalog"],
+          catalogPatch: {
+            updates: [
+              {
+                sessionId: row.id,
+                workspaceId: row.workspace_id,
+                auxiliary: false,
+                continuation: { status, executionLocation: "agentkib" },
+              },
+            ],
+          },
+        });
+        hub.catalogContinuation(row.id, live);
+        expect(notify).toHaveBeenCalledTimes(delivered + 1);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledTimes(4);
+  });
+
+  it("retains a fast status across an older directory read, reconnect, and a fresh subscription", async () => {
+    vi.useFakeTimers();
+    const row = {
+      id: "known-managed",
+      agent: "codex",
+      workspace_id: "workspace",
+      title: "Old title",
+      continuation: { status: "idle" },
+    };
+    const oldRead = deferred<Snapshot>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(catalogSnapshot([row]))
+      .mockReturnValueOnce(oldRead.promise);
+    const { hub, notify } = createHub(read, () => ({ boot: "boot", registry: 1, attribution: 1 }));
+    const first = await hub.subscribe("");
+    hub.invalidateCatalog(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(notify).not.toHaveBeenCalled();
+
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: row.workspace_id });
+    expect(notify.mock.calls[0]?.[0].payload.catalogPatch.updates).toEqual([
+      {
+        sessionId: row.id,
+        workspaceId: row.workspace_id,
+        auxiliary: false,
+        continuation: { status: "running" },
+      },
+    ]);
+    oldRead.resolve(catalogSnapshot([{ ...row, title: "New title" }]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const replay = await hub.subscribe("", first.cursor);
+    expect(replay.events.map((event) => [event.seq, event.payload.catalogPatch])).toEqual([
+      [1, notify.mock.calls[0]?.[0].payload.catalogPatch],
+      [
+        2,
+        {
+          updates: [
+            {
+              sessionId: row.id,
+              workspaceId: row.workspace_id,
+              auxiliary: false,
+              title: "New title",
+            },
+          ],
+        },
+      ],
+    ]);
+    const fresh = await hub.subscribe("");
+    expect(fresh.events[0]?.payload.live).toEqual({
+      sessions: [{ ...row, title: "New title", continuation: { status: "running" } }],
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { workspace_id: "another-workspace" },
+    { agent: "claude-code" },
+    { origin: "auxiliary" },
+    { externalTurn: { status: "running", startedAt: null, turnId: "native-turn" } },
+  ])(
+    "keeps an incoming catalog row authoritative when its identity changes (%j)",
+    async (changes) => {
+      vi.useFakeTimers();
+      const before = {
+        id: "known-managed",
+        agent: "codex",
+        workspace_id: "workspace",
+        origin: "interactive",
+        continuation: { status: "idle" },
+      };
+      const after = { ...before, ...changes };
+      const pending = deferred<Snapshot>();
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(catalogSnapshot([before]))
+        .mockReturnValueOnce(pending.promise);
+      const { hub, notify } = createHub(read, () => ({
+        boot: "boot",
+        registry: 1,
+        attribution: 1,
+      }));
+      await hub.subscribe("");
+      hub.invalidateCatalog(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      hub.catalogContinuation(before.id, { status: "running", workspaceId: before.workspace_id });
+      expect(notify.mock.calls[0]?.[0].payload.catalogPatch.updates[0].continuation).toEqual({
+        status: "running",
+      });
+      pending.resolve(catalogSnapshot([after]));
+      await vi.advanceTimersByTimeAsync(0);
+      const fresh = await hub.subscribe("");
+      expect(fresh.events[0]?.payload.live).toEqual({ sessions: [after] });
+    },
+  );
+
+  it("uses the directory read after a scope change and never promotes an unverified running hint", async () => {
+    vi.useFakeTimers();
+    const row = {
+      id: "known-managed",
+      agent: "codex",
+      workspace_id: "workspace",
+      continuation: { status: "idle" },
+    };
+    let attribution = 1;
+    const read = vi.fn().mockResolvedValue(catalogSnapshot([row]));
+    const { hub, notify } = createHub(read, () => ({ boot: "boot", registry: 1, attribution }));
+    await hub.subscribe("");
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: "another-workspace" });
+    hub.catalogContinuation("unknown-session", {
+      status: "running",
+      workspaceId: row.workspace_id,
+    });
+    expect(notify).not.toHaveBeenCalled();
+
+    const moved = { ...row, workspace_id: "another-workspace" };
+    read.mockResolvedValue(catalogSnapshot([moved]));
+    attribution++;
+    hub.invalidateCatalog(false);
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: row.workspace_id });
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: moved.workspace_id });
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(notify).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    const fresh = await hub.subscribe("");
+    expect(fresh.events[0]?.payload.live).toEqual({ sessions: [moved] });
+
+    notify.mockClear();
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: moved.workspace_id });
+    expect(notify.mock.calls[0]?.[0].payload.catalogPatch.updates).toEqual([
+      {
+        sessionId: row.id,
+        workspaceId: moved.workspace_id,
+        auxiliary: false,
+        continuation: { status: "running" },
+      },
+    ]);
+  });
+
+  it("discards an in-flight catalog snapshot made before the scope changed", async () => {
+    vi.useFakeTimers();
+    const row = { id: "managed", workspace_id: "old-workspace", continuation: { status: "idle" } };
+    const moved = { ...row, workspace_id: "new-workspace" };
+    const stale = deferred<Snapshot>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(catalogSnapshot([row]))
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValue(catalogSnapshot([moved]));
+    let registry = 1;
+    const { hub, notify } = createHub(read, () => ({ boot: "boot", registry, attribution: 1 }));
+    await hub.subscribe("");
+    hub.invalidateCatalog(false);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(read).toHaveBeenCalledTimes(2);
+    hub.catalogContinuation(row.id, { status: "running", workspaceId: row.workspace_id });
+    expect(notify).toHaveBeenCalledTimes(1);
+
+    registry++;
+    stale.resolve(catalogSnapshot([{ ...row, title: "Stale title" }]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notify).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect((await hub.subscribe("")).events[0]?.payload.live).toEqual({ sessions: [moved] });
   });
 
   it("coalesces title, archive and removal into scoped row changes", async () => {
@@ -270,6 +501,35 @@ describe("session stream snapshot reads", () => {
     await checking.promise;
     second.resolve("current");
     await expect(Promise.all([firstCheck, secondCheck])).resolves.toEqual(["current", "current"]);
+    expect(reader).toHaveBeenCalledTimes(2);
+  });
+
+  it("fences new catalog reads after a continuation change without invalidating a scope check", async () => {
+    const idle = deferred<string>();
+    const running = deferred<string>();
+    const newRead = deferred<void>();
+    const reader = vi
+      .fn()
+      .mockReturnValueOnce(idle.promise)
+      .mockImplementationOnce(() => {
+        newRead.resolve();
+        return running.promise;
+      });
+    const catalog = new SessionCatalogRead();
+    const verified = catalog.read(reader, true);
+    const before = catalog.read(reader);
+    catalog.continuationChanged();
+    const after = catalog.read(reader);
+    const overlapping = catalog.read(reader);
+    await Promise.resolve();
+    expect(reader).toHaveBeenCalledTimes(1);
+
+    idle.resolve("idle");
+    await expect(verified).resolves.toBe("idle");
+    await expect(before).resolves.toBe("idle");
+    await newRead.promise;
+    running.resolve("running");
+    await expect(Promise.all([after, overlapping])).resolves.toEqual(["running", "running"]);
     expect(reader).toHaveBeenCalledTimes(2);
   });
 

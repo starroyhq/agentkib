@@ -3,10 +3,15 @@ import {
   CLAUDE_FOLLOWER_TOOL_PREFIX,
   CONVERSATION_PROTOCOL_VERSION,
   nativeIdOfClaudeFollowerTool,
+  type ScopeStamp,
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { CATALOG_RECONCILE_MS, SessionCatalogStream } from "./session-catalog-stream";
+import {
+  CATALOG_RECONCILE_MS,
+  SessionCatalogStream,
+  type SessionCatalogChange,
+} from "./session-catalog-stream";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -80,8 +85,9 @@ export class SessionStreamHub {
   constructor(
     private readonly bootId: string,
     private readonly readSnapshot: (sessionId: string) => Promise<Snapshot>,
-    private readonly notify: (event: SessionStreamEvent) => void,
+    private readonly notify: (event: SessionStreamEvent, continuationOnly?: true) => void,
     private readonly onSubscribed?: (sessionId: string) => void,
+    private readonly catalogScope?: () => ScopeStamp,
   ) {
     this.#timer = setInterval(() => this.#poll(), SNAPSHOT_INTERVAL_MS);
     this.#timer.unref();
@@ -104,6 +110,7 @@ export class SessionStreamHub {
   async #subscribe(sessionId: string, afterCursor?: string): Promise<SessionSubscription> {
     const previousSource = this.#sources.get(sessionId);
     const previousHistoryRevision = previousSource?.historyRevision;
+    const scope = sessionId ? undefined : this.catalogScope?.();
     // A running catalog subscription maintains one baseline for all observers.
     const snapshot =
       previousSource && !sessionId
@@ -132,7 +139,7 @@ export class SessionStreamHub {
         replay: [],
         replayBytes: 0,
         nextPollAt: Date.now() + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS),
-        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live) }),
+        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live, scope) }),
         removedItemIds: new Set(),
         removedTurnIds: new Set(),
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
@@ -214,9 +221,18 @@ export class SessionStreamHub {
     this.#sources.get("")?.catalog?.invalidate(undefined, full);
   }
 
-  catalogContinuation(sessionId: string, live: Record<string, unknown>): void {
-    const catalog = this.#sources.get("");
-    catalog?.catalog?.update(catalog.snapshot.live, sessionId, live);
+  catalogContinuation(sessionId: string, live: Record<string, unknown>): boolean {
+    const source = this.#sources.get("");
+    if (!source) return false;
+    const transition = source.catalog?.update(
+      source.snapshot.live,
+      sessionId,
+      live,
+      this.catalogScope?.(),
+    );
+    if (!transition) return false;
+    this.#publishCatalogChange(source, transition, true);
+    return true;
   }
 
   publish(
@@ -387,13 +403,8 @@ export class SessionStreamHub {
     const now = Date.now();
     for (const [sessionId, source] of this.#sources) {
       if (source.polling) continue;
-      const pending = source.catalog?.take(source.snapshot.live, now);
-      if (pending && typeof pending === "object") {
-        source.snapshot = { ...source.snapshot, live: pending.live };
-        source.historyRevision += 1;
-        this.#append(sessionId, source, "invalidate", pending.payload);
-        this.#broadcastLatest(sessionId, source);
-      }
+      const pending = source.catalog?.take(source.snapshot.live, now, this.catalogScope?.());
+      if (pending && typeof pending === "object") this.#publishCatalogChange(source, pending);
       if (typeof pending !== "string" && source.nextPollAt > now) continue;
       source.nextPollAt = now + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS);
       // A slow provider read occupies only its own session's poll slot.
@@ -401,25 +412,42 @@ export class SessionStreamHub {
     }
   }
 
+  #publishCatalogChange(
+    source: Source,
+    change: SessionCatalogChange,
+    continuationOnly?: true,
+  ): void {
+    source.snapshot = { ...source.snapshot, live: change.live };
+    source.historyRevision += 1;
+    this.#append("", source, "invalidate", change.payload);
+    this.#broadcastLatest("", source, continuationOnly);
+  }
+
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
     source.polling = true;
+    source.catalog?.beginRead(this.catalogScope?.());
     try {
       const historyRevision = source.historyRevision;
       const read = await this.#readSnapshot(sessionId, source);
       if (this.#sources.get(sessionId) !== source) return;
       source.pollFailures = 0;
-      if (source.historyRevision !== historyRevision) {
-        source.nextPollAt = Date.now();
-        return;
-      }
       if (source.catalog) {
-        const payload = source.catalog.reconcile(source.snapshot.live, read.live, forceCatalog);
-        source.snapshot = read;
+        const live = source.catalog.finishRead(read.live, this.catalogScope?.());
+        if (!live) {
+          source.catalog.invalidate(undefined, forceCatalog);
+          return;
+        }
+        const payload = source.catalog.reconcile(source.snapshot.live, live, forceCatalog);
+        source.snapshot = { ...read, live };
         source.historyRevision += 1;
         if (payload) {
           this.#append(sessionId, source, "invalidate", payload);
           this.#broadcastLatest(sessionId, source);
         }
+        return;
+      }
+      if (source.historyRevision !== historyRevision) {
+        source.nextPollAt = Date.now();
         return;
       }
       const previousCacheEpoch = source.historyCacheEpoch;
@@ -452,6 +480,7 @@ export class SessionStreamHub {
         );
       if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
     } finally {
+      source.catalog?.cancelRead();
       source.polling = false;
     }
   }
@@ -635,12 +664,14 @@ export class SessionStreamHub {
     }
   }
 
-  #broadcastLatest(sessionId: string, source: Source): void {
+  #broadcastLatest(sessionId: string, source: Source, continuationOnly?: true): void {
     const event = source.replay.at(-1);
     if (!event) return;
     for (const subscription of this.#subscriptions.values()) {
       if (subscription.sessionId !== sessionId) continue;
-      this.notify({ ...event, subscriptionId: subscription.id });
+      const update = { ...event, subscriptionId: subscription.id };
+      if (continuationOnly) this.notify(update, true);
+      else this.notify(update);
       subscription.delivered = event.seq;
     }
   }

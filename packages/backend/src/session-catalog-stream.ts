@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { parameters } from "./rpc";
 
@@ -36,6 +36,8 @@ type CatalogUpdate = {
   auxiliary: boolean;
 } & CatalogFields & { row?: RecordValue; removed?: true };
 type CatalogPayload = typeof CATALOG_DOMAIN & { catalogPatch?: { updates: CatalogUpdate[] } };
+type ContinuationUpdate = CatalogUpdate & { continuation: RecordValue };
+export type SessionCatalogChange = { live: RecordValue; payload: CatalogPayload };
 
 export function catalogRequestParams(params: RecordValue) {
   const assignmentScopeCheck =
@@ -59,6 +61,11 @@ export class SessionCatalogRead {
   invalidate() {
     this.#generation += 1;
     this.#revision += 1;
+  }
+
+  continuationChanged() {
+    // Subsequent callers must read after the patch. The workspace proof is unchanged.
+    this.#generation += 1;
   }
 
   read<T>(read: () => Promise<T>, fresh = false): Promise<T> {
@@ -232,19 +239,59 @@ function patch(updates: CatalogUpdate[]): CatalogPayload {
 /** Known runtime states change only their existing row. Discovery and scoped fields still reconcile. */
 export class SessionCatalogStream {
   #rows = new Map<string, number>();
-  #updates = new Map<string, CatalogUpdate & { continuation: RecordValue }>();
+  #updates = new Map<string, ContinuationUpdate>();
   #reconcile?: "refresh" | "reconcile";
   #dueAt = Infinity;
+  #scope?: ScopeStamp;
+  #reading?: {
+    scope?: ScopeStamp;
+    transitions: Map<string, { update: ContinuationUpdate; agent: unknown }>;
+  };
 
-  constructor(live: RecordValue) {
+  constructor(live: RecordValue, scope?: ScopeStamp) {
+    this.#scope = scope;
     this.index(live);
   }
 
   index(live: RecordValue) {
     this.#rows.clear();
     if (!Array.isArray(live.sessions)) return;
-    for (const [index, row] of live.sessions.entries())
-      if (isCatalogRecord(row) && typeof row.id === "string") this.#rows.set(row.id, index);
+    const ambiguous = new Set<string>();
+    for (const [index, row] of live.sessions.entries()) {
+      if (!isCatalogRecord(row) || typeof row.id !== "string") continue;
+      if (this.#rows.has(row.id)) ambiguous.add(row.id);
+      this.#rows.set(row.id, index);
+    }
+    for (const id of ambiguous) this.#rows.delete(id);
+  }
+
+  beginRead(scope?: ScopeStamp) {
+    this.#reading = { scope, transitions: new Map() };
+  }
+
+  cancelRead() {
+    this.#reading = undefined;
+  }
+
+  /** Keep newer status patches without replacing metadata or the new row's scope. */
+  finishRead(live: RecordValue, scope?: ScopeStamp): RecordValue | undefined {
+    const reading = this.#reading;
+    if (!reading || !isDeepStrictEqual(reading.scope, scope)) return;
+    this.#scope = scope;
+    if (!reading.transitions.size || !Array.isArray(live.sessions)) return live;
+    const sessions = live.sessions.map((row) => {
+      if (!isCatalogRecord(row) || typeof row.id !== "string" || row.externalTurn) return row;
+      const transition = reading.transitions.get(row.id);
+      if (
+        !transition ||
+        row.agent !== transition.agent ||
+        row.workspace_id !== transition.update.workspaceId ||
+        (row.origin === "auxiliary") !== transition.update.auxiliary
+      )
+        return row;
+      return { ...row, continuation: transition.update.continuation };
+    });
+    return { ...live, sessions };
   }
 
   invalidate(dueAt = Date.now() + CATALOG_SETTLE_MS, full = true) {
@@ -253,8 +300,13 @@ export class SessionCatalogStream {
     this.#dueAt = Math.min(this.#dueAt, dueAt);
   }
 
-  update(live: RecordValue, sessionId: string, observed: RecordValue) {
-    if (this.#reconcile || !Array.isArray(live.sessions)) return;
+  update(
+    live: RecordValue,
+    sessionId: string,
+    observed: RecordValue,
+    scope?: ScopeStamp,
+  ): SessionCatalogChange | undefined {
+    if (!Array.isArray(live.sessions)) return;
     const index = this.#rows.get(sessionId);
     // New / hidden sessions wait for discovery; a live event is not catalog admission.
     if (index === undefined) return;
@@ -262,6 +314,24 @@ export class SessionCatalogStream {
     const continuation = continuationOf(observed);
     const update = continuation && rowUpdate(row, { continuation });
     if (!update) return;
+    if (!isDeepStrictEqual(this.#scope, scope)) {
+      this.invalidate(undefined, false);
+      return;
+    }
+    const current = isCatalogRecord(row.continuation) ? row.continuation.status : undefined;
+    if (
+      !row.externalTurn &&
+      observed.workspaceId === update.workspaceId &&
+      current !== continuation.status
+    ) {
+      const sessions = live.sessions.slice();
+      sessions[index] = { ...row, continuation };
+      this.#updates.delete(sessionId);
+      if (!this.#reconcile && !this.#updates.size) this.#dueAt = Infinity;
+      this.#reading?.transitions.set(sessionId, { update, agent: row.agent });
+      return { live: { ...live, sessions }, payload: patch([update]) };
+    }
+    if (this.#reconcile) return;
     const previous = this.#updates.get(sessionId)?.continuation ?? row.continuation;
     if (isDeepStrictEqual(previous, continuation)) return;
     // External activity also carries a verified native turn identity. Reconcile
@@ -283,8 +353,10 @@ export class SessionCatalogStream {
   take(
     live: RecordValue,
     now: number,
-  ): "refresh" | "reconcile" | { live: RecordValue; payload: CatalogPayload } | undefined {
+    scope?: ScopeStamp,
+  ): "refresh" | "reconcile" | SessionCatalogChange | undefined {
     if (now < this.#dueAt) return;
+    if (!isDeepStrictEqual(this.#scope, scope)) this.invalidate(now, false);
     this.#dueAt = Infinity;
     if (this.#reconcile) {
       const reconcile = this.#reconcile;

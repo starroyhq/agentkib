@@ -443,7 +443,7 @@
       }
     }
   },
-  "reconcileFailedWithFork": {
+  "reconcileFailedWithoutWriter": {
     "access": {
       "status": "approved",
       "sessionStateVersion": 1,
@@ -468,10 +468,7 @@
           "send": {
             "state": "disabled",
             "reason": "outcome-unknown",
-            "recoveries": [
-              { "kind": "action", "action": "reconcile" },
-              { "kind": "action", "action": "fork" }
-            ]
+            "recoveries": [{ "kind": "action", "action": "reconcile" }]
           },
           "stop": { "state": "hidden" },
           "settings": { "state": "hidden" },

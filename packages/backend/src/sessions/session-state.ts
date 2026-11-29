@@ -367,8 +367,7 @@ function stateBlocker(
   )
     return blocked("reconciling");
   if (control === "endProcess")
-    return facts.recovery.canEndProcess &&
-      (lease.reason === "writer-unconfirmed" || facts.reconciliation?.phase === "reconcile-failed")
+    return lease.reason === "writer-unconfirmed" && facts.recovery.canEndProcess
       ? undefined
       : blocked("not-applicable");
   if (control === "fork") return facts.recovery.canFork ? undefined : blocked("not-applicable");
@@ -667,15 +666,15 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       const recovery = recoveryFor(key, blocker, facts, ctx, allowed);
       const firstAction = recovery?.kind === "action" ? recovery.action : null;
       const recoveries = recovery ? [recovery] : [];
-      const afterFailure =
-        facts.reconciliation?.phase === "reconcile-failed" && !terminalReasons.has(reason);
+      const recoverWriter =
+        ctx.lease.reason === "writer-unconfirmed" && !terminalReasons.has(reason);
       // Preserve the established primary recovery for readers that use only the first entry.
-      if (afterFailure && allowed("endProcess") && firstAction !== "end-process")
+      if (recoverWriter && allowed("endProcess") && firstAction !== "end-process")
         recoveries.push(action("end-process"));
       if (
         allowed("fork") &&
         firstAction !== "fork" &&
-        (afterFailure || reason === "handover-workspace-mismatch" || firstAction === "end-process")
+        (recoverWriter || reason === "handover-workspace-mismatch")
       )
         recoveries.push(action("fork"));
       const hasRecovery = recoveries.length > 0;

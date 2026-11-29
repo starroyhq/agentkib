@@ -49,18 +49,16 @@ void main() {
         throw StateError('Cleanup recovery lost its existing primary choice');
       }
     }
-    if (sample.key == 'reconcileFailedWithFork') {
+    if (sample.key == 'reconcileFailedWithoutWriter') {
       final send = state!.controls.send as SessionControlDisabled;
       final reconciliation = state.reconciliation;
       final liveReconciliation = SessionReconciliation.fromJson(
         live['reconciliation'],
       );
       if (send.reason != SessionControlReason.outcomeUnknown ||
-          send.recoveries.length != 2 ||
-          (send.recoveries.first as SessionControlActionRecovery).action !=
+          send.recoveries.length != 1 ||
+          (send.recoveries.single as SessionControlActionRecovery).action !=
               SessionRecoveryAction.reconcile ||
-          (send.recoveries.last as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.fork ||
           state.controls.reconcile is! SessionControlEnabled ||
           state.controls.endProcess is! SessionControlDisabled ||
           state.controls.fork is! SessionControlEnabled ||
@@ -70,7 +68,7 @@ void main() {
           liveReconciliation is! SessionReconciliationFailed ||
           liveReconciliation.reason != reconciliation.reason) {
         throw StateError(
-          'Reconcile failure lost the primary action or independent availability',
+          'Reconcile failure changed the recovery without an unconfirmed writer',
         );
       }
     }

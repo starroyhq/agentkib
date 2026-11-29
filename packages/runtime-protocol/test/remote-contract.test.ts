@@ -67,7 +67,7 @@ const sessionStateSamples = JSON.parse(
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
   | "writerCleanupUnconfirmed"
-  | "reconcileFailedWithFork"
+  | "reconcileFailedWithoutWriter"
   | "reconcilingSettings",
   SessionStateSample
 >;
@@ -137,16 +137,13 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.equal(cleanup.controls.endProcess.state, "enabled");
   assert.equal(cleanup.controls.fork.state, "enabled");
 
-  const failed = parseSessionState(samples.reconcileFailedWithFork.live.state)!;
+  const failed = parseSessionState(samples.reconcileFailedWithoutWriter.live.state)!;
   assert.deepEqual(failed.reconciliation, { phase: "reconcile-failed", reason: "outcome-unknown" });
-  assert.deepEqual(failed.reconciliation, samples.reconcileFailedWithFork.live.reconciliation);
+  assert.deepEqual(failed.reconciliation, samples.reconcileFailedWithoutWriter.live.reconciliation);
   assert.deepEqual(failed.controls.send, {
     state: "disabled",
     reason: "outcome-unknown",
-    recoveries: [
-      { kind: "action", action: "reconcile" },
-      { kind: "action", action: "fork" },
-    ],
+    recoveries: [{ kind: "action", action: "reconcile" }],
   });
   assert.equal(failed.controls.reconcile.state, "enabled");
   assert.equal(failed.controls.endProcess.state, "disabled");

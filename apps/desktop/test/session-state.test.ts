@@ -308,12 +308,13 @@ describe("session state v1", () => {
   });
 
   it.each(["desktop", "remote"] as const)(
-    "projects independently authorized recovery actions after failure on %s",
+    "projects independently authorized writer recovery actions on %s",
     (surface) => {
       const base = facts({
         surface,
+        managedWriter: "cleanup-unconfirmed",
         turn: rawTurn("outcome-unknown"),
-        reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
+        reconciliation: { phase: "reconcile-failed", reason: "writer-unconfirmed" },
         recovery: hints({ canEndProcess: true, canFork: true }),
       });
       const full = deriveSessionState(base);
@@ -322,7 +323,7 @@ describe("session state v1", () => {
       expect(full.controls.fork.state).toBe("enabled");
       expect(full.controls.send).toEqual({
         state: "disabled",
-        reason: "outcome-unknown",
+        reason: "writer-unconfirmed",
         recoveries: [
           { kind: "action", action: "end-process" },
           { kind: "action", action: "fork" },
@@ -374,7 +375,7 @@ describe("session state v1", () => {
       expect(missingRecovery).toEqual([]);
       expect(state.controls.send).toMatchObject({
         reason: "outcome-unknown",
-        recoveries: [primary, { kind: "action", action: "fork" }],
+        recoveries: [primary],
       });
       expect(state.controls.endProcess).toMatchObject({ state: "disabled" });
       expect(state.controls.fork).toEqual({ state: "enabled" });
@@ -383,7 +384,7 @@ describe("session state v1", () => {
   );
 
   it.each(["desktop", "remote"] as const)(
-    "adds independently available recoveries after a failed reconciliation of a contested lease on %s",
+    "keeps a contested lease's recovery when the saved reconciliation reason names a writer on %s",
     (surface) => {
       const input = facts({
         surface,
@@ -406,10 +407,7 @@ describe("session state v1", () => {
       const forkOnly = stateWithRecovery({ ...input, reconciliation });
       expect(forkOnly.controls.endProcess).toMatchObject({ state: "disabled" });
       expect(forkOnly.controls.fork).toEqual({ state: "enabled" });
-      expect(forkOnly.controls.send).toEqual({
-        ...blocked,
-        recoveries: [primary, { kind: "action", action: "fork" }],
-      });
+      expect(forkOnly.controls.send).toEqual(blocked);
 
       const both = stateWithRecovery({
         ...input,
@@ -417,16 +415,10 @@ describe("session state v1", () => {
         reconciliation,
         recovery: hints({ ownershipUpdates: true, canEndProcess: true, canFork: true }),
       });
-      expect(both.controls.endProcess).toEqual({ state: "enabled" });
+      expect(both.lease).toMatchObject({ reason: "contested" });
+      expect(both.controls.endProcess).toMatchObject({ state: "disabled", reason: "not-applicable" });
       expect(both.controls.fork).toEqual({ state: "enabled" });
-      expect(both.controls.send).toEqual({
-        ...blocked,
-        recoveries: [
-          primary,
-          { kind: "action", action: "end-process" },
-          { kind: "action", action: "fork" },
-        ],
-      });
+      expect(both.controls.send).toEqual(blocked);
       expect(parseSessionState(both)).toEqual(both);
     },
   );
@@ -449,7 +441,7 @@ describe("session state v1", () => {
     expect(missingRecovery).toEqual([]);
     expect(state.controls.send).toMatchObject({
       reason: "state-unknown",
-      recoveries: [primary, { kind: "action", action: "fork" }],
+      recoveries: [primary],
     });
     expect(parseSessionState(state)).toEqual(state);
   });

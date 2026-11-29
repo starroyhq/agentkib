@@ -81,7 +81,7 @@ export function shadowCurrentDecision(
   if (denials.has(snapshotField(data, "error"))) return false;
   if (status < 200 || status >= 300) return;
   // In-scope read-only devices can also have no controls. Use the route's
-  // existing workspace check to distinguish the legacy out-of-scope reply.
+  // existing workspace check to identify a scope denial.
   if (status === 200 && capabilitiesOutsideScope && allCapabilitiesDenied(data)) return false;
   return !(
     snapshotField(data, "status") === "unavailable" &&

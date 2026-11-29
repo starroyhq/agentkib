@@ -374,9 +374,12 @@ it("records an older runtime proof as outside the comparison window without chan
   });
 });
 
-it.each(["managed", "codex"])(
-  "preserves restricted %s capabilities and matches a stamped scope denial",
-  async (route) => {
+it.each([
+  { route: "managed", scope: { workspaces: [workspaceId] } },
+  { route: "codex", scope: { workspaces: [workspaceId], agents: ["codex"] } },
+])(
+  "preserves restricted $route capabilities and matches a stamped scope denial",
+  async ({ route, scope }) => {
     const f = await fixture();
     f.restrict();
     f.move();
@@ -399,7 +402,7 @@ it.each(["managed", "codex"])(
     expect(f.shadow).toHaveBeenCalledExactlyOnceWith({
       host: {
         request: { operation: "catalog-scope", sessionId },
-        scope: { workspaces: [workspaceId], ...(route === "codex" && { agents: ["codex"] }) },
+        scope,
       },
     });
     f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized, true);

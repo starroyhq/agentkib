@@ -56,6 +56,7 @@ import {
   type AcquireClaudeTerminal,
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
+import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
 import {
   claudeTerminalSettings,
@@ -193,6 +194,7 @@ type Connection = {
   wake?: () => void;
   pollActive: boolean;
   completed: Map<string, boolean>;
+  workerStarts: ClaudeBridgeWorkerStarts;
   turnTools: Map<string, ClaudeBridgeTool>;
   publishedTools: Map<string, ClaudeBridgeTool>;
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
@@ -2733,6 +2735,7 @@ export class ClaudeBridge {
             const offered = lead();
             pending.receipt.dispatch();
             pending.delivered = true;
+            connection.workerStarts.remember(pending.command);
             reply(200, { commands: [pending.command], ...offered });
           } else reply(200, { commands: [], ...lead() });
         } finally {
@@ -2936,6 +2939,7 @@ export class ClaudeBridge {
       returnedReports,
       pollActive: false,
       completed: new Map(),
+      workerStarts: new ClaudeBridgeWorkerStarts(identity),
       turnTools: new Map(),
       publishedTools: new Map(),
     };
@@ -2951,6 +2955,7 @@ export class ClaudeBridge {
     const id = row.target.sessionId;
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "gap") {
+      connection.workerStarts.forgetTurn();
       connection.gap = true;
       connection.revision = ++this.#revision;
       this.invalidate(undefined, id);
@@ -3008,7 +3013,6 @@ export class ClaudeBridge {
         throw new Error("stale-bridge-event");
       snapshot.revision = Math.max(snapshot.revision, event.revision);
       if (event.type === "turn-start") {
-        if (event.taskRequestId) this.#workerObserver?.taskStarted?.(id, event.taskRequestId);
         snapshot.currentTurnId = event.turnId;
         snapshot.status = "running";
         snapshot.waiting = null;
@@ -3063,6 +3067,8 @@ export class ClaudeBridge {
         }
       }
     }
+    const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
+    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     this.#publish(id);

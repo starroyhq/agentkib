@@ -1,6 +1,9 @@
 /** Private local transport. These credentials never cross Renderer or Web RPC. */
 export const CLAUDE_BRIDGE_PROTOCOL = 1 as const;
-import { CLAUDE_BRIDGE_COMPATIBILITY } from "../../claude-bridge-plugin/hooks/compatibility.js";
+import {
+  CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+} from "../../claude-bridge-plugin/hooks/compatibility.js";
 import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
@@ -16,6 +19,7 @@ export {
   CLAUDE_BRIDGE_LEASE_REFUSALS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
   missingClaudeBridgeCapabilities,
@@ -73,6 +77,8 @@ export const CLAUDE_BRIDGE_PATHS = {
  * - `terminal-approval-observation`: a plugin may describe a pending native approval for display.
  * - `terminal-attachments`: a plugin may accept text containing links to attachments in its workspace.
  * - `terminal-handover`: a foreground plugin may invoke the native exit command when requested.
+ * - `terminal-steer-started`: a native append with a message UUID can confirm a Worker's
+ *   input joined its existing turn, independently of the command's queue receipt.
  * - `terminal-transcript-history`: the host gets durable history from the transcript and live tools
  *   from events, so the plugin may leave the snapshot's message and tool previews empty.
  */
@@ -88,6 +94,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "terminal-attachments",
   "terminal-handover",
   "terminal-transcript-history",
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
@@ -293,6 +300,7 @@ export type ClaudeBridgeEvent =
       /** Feature `lead-tools`: who started the turn. */
       origin?: "terminal" | "agentkib";
     }
+  | { type: "steer-started"; turnId: string; taskRequestId: string; revision: number }
   | { type: "text"; turnId: string; text: string; revision: number }
   | {
       type: "turn-complete";

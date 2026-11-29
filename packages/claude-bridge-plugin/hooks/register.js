@@ -12,6 +12,7 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
 } from "./compatibility.js";
@@ -42,6 +43,7 @@ import {
   refusedManagedTool,
   reportManagedConnection,
 } from "./connection-status.js";
+import { appendNativeSteer, outboxItem } from "./outbox.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 
 export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
@@ -770,7 +772,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
-    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE, CLAUDE_BRIDGE_STEER_STARTED_FEATURE],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1773,40 +1775,28 @@ async function note($, text) {
   }
 }
 
-function outboxItem(command, kind, turnId) {
-  return {
-    // The host lists and withdraws the message under the command that sent it.
-    id: command.commandId,
-    requestId: validNativeMessageId(command.requestId) ? command.requestId : undefined,
-    kind,
-    text: command.text,
-    // The turn a steer waits for; null once it waits for the next one.
-    turnId,
-    status: "pending",
-    // The revision a refused dispatch was tried at; it is tried again once that changes.
-    retryRevision: null,
-    // A refused append waits for the end of its turn and goes out as the next prompt.
-    appendRefused: false,
-    createdAt: Date.now(),
-  };
-}
-
 function toolRunning(state) {
   return [...state.activeTools.values()].some((tool) => tool.turnId === state.currentTurnId);
 }
 
 /** Appends a user row to the running turn; the model reads it with the tool's result. */
 async function appendSteer($, state, item) {
-  let appended;
-  try {
-    appended = await $.session.append({
-      message: { type: "user", content: [{ type: "text", text: item.text }] },
+  const connection = state.connection;
+  const outcome = await appendNativeSteer($, item.text);
+  if (outcome.status !== "delivered") return outcome.status;
+  if (
+    validNativeMessageId(outcome.messageId) &&
+    connection === state.connection &&
+    connection?.features?.includes(CLAUDE_BRIDGE_STEER_STARTED_FEATURE) &&
+    item.turnId === state.currentTurnId &&
+    item.requestId
+  )
+    record(state, {
+      type: "steer-started",
+      turnId: item.turnId,
+      taskRequestId: item.requestId,
+      revision: state.revision,
     });
-  } catch {
-    return "unknown";
-  }
-  if (!appended || typeof appended !== "object" || "deny" in appended) return "refused";
-  if (typeof appended.uuid !== "string") return "unknown";
   await note($, `AgentKib added to this turn: ${previewText(item.text, 512)}`);
   state.dirty = true;
   return "delivered";

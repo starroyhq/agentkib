@@ -5161,7 +5161,10 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
       .fn()
       .mockResolvedValueOnce({ data: [{ clientUserMessageId: requestId }] })
       .mockResolvedValue({ data: [] });
-    const started = vi.fn();
+    const observedStart = Promise.withResolvers<void>();
+    const started = vi.fn((id: string, observedRequestId: string) => {
+      if (id === sessionId && observedRequestId === requestId) observedStart.resolve();
+    });
     const taskStarts = dshTaskStarts(
       { nativeId: () => "session-a", request, events },
       () => registry,
@@ -5170,6 +5173,7 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     expect(await taskStarts.read(sessionId)).toEqual([]);
     expect(events).not.toHaveBeenCalled();
     expect(await taskStarts.read(sessionId)).toEqual([]);
+    expect(started).not.toHaveBeenCalled();
 
     const watch = new DshLaneWatch({
       isLane: () => true,
@@ -5181,7 +5185,8 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     try {
       nativeHistory.push(record(requestId, 2));
       watch.observeTasks(sessionId, ["history"]);
-      await vi.waitFor(() => expect(started).toHaveBeenCalledExactlyOnceWith(sessionId, requestId));
+      await observedStart.promise;
+      expect(started).toHaveBeenCalledExactlyOnceWith(sessionId, requestId);
     } finally {
       watch.close();
     }

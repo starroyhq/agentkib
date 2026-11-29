@@ -7,6 +7,7 @@ export const CLAUDE_BRIDGE_COMPATIBILITY: Readonly<{
 }>;
 export const CLAUDE_BRIDGE_REQUIRED_CAPABILITIES: readonly string[];
 export const CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE: "terminal-lease-refusals";
+export const CLAUDE_BRIDGE_STEER_STARTED_FEATURE: "terminal-steer-started";
 export const CLAUDE_BRIDGE_LEASE_REFUSALS: readonly [
   "held:writer-unconfirmed",
   "held:lease-pending",

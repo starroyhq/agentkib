@@ -21,6 +21,7 @@ import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
@@ -371,6 +372,75 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     });
     await f.events({ type: "turn-complete", turnId, revision: 5, text: "", aborted: true });
     expect(f.live()).toMatchObject({ status: "idle", approvals: [] });
+  });
+
+  it("advances the task title only with an exact native start for the current turn", async () => {
+    const f = await fixture();
+    const taskStarted = vi.fn();
+    f.bridge.observeWorkers({
+      isWorker: () => true,
+      turnEnded: () => {},
+      waiting: () => {},
+      controlled: () => {},
+      taskStarted,
+    });
+    const turnId = randomUUID();
+    await f.events({ type: "turn-start", turnId, revision: 1 });
+    const input = f.control("steer", { text: "A different task" });
+    const sending = f.bridge.request(input);
+    const [command] = (await f.poll()).body.commands;
+    expect(command.kind).toBe("steer");
+    await f.post("/v1/results", {
+      commandId: command.commandId,
+      status: "accepted",
+      revision: 1,
+      turnId,
+    });
+    expect(await sending).toMatchObject({ accepted: true });
+    expect(taskStarted).not.toHaveBeenCalled();
+
+    const start = { type: "steer-started", turnId, taskRequestId: input.requestId, revision: 1 };
+    expect((await f.events({ ...start, turnId: randomUUID() })).status).toBe(200);
+    expect(taskStarted).not.toHaveBeenCalled();
+    expect((await f.events(start)).status).toBe(200);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+  });
+
+  it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
+    const f = await fixture(1000, undefined, undefined, undefined, "0.5.18");
+    const taskStarted = vi.fn();
+    f.bridge.observeWorkers({
+      isWorker: () => true,
+      turnEnded: () => {},
+      waiting: () => {},
+      controlled: () => {},
+      taskStarted,
+    });
+    const input = f.control("queue-add", { text: "A queued task", turnId: undefined });
+    const sending = f.bridge.request(input);
+    const [command] = (await f.poll()).body.commands;
+    expect(command.kind).toBe("queue");
+    await f.post("/v1/results", { commandId: command.commandId, status: "accepted", revision: 0 });
+    expect(await sending).toMatchObject({ accepted: true });
+    const item = {
+      id: command.commandId,
+      kind: "queue",
+      text: input.text,
+      status: "dispatching",
+      createdAt: 1,
+    };
+    const turnId = randomUUID();
+    const snapshot = { ...f.snapshot, status: "running", currentTurnId: turnId };
+    await f.events({ type: "snapshot", snapshot: { ...f.snapshot, outbox: [item] } });
+    expect(taskStarted).not.toHaveBeenCalled();
+    await f.events({ type: "turn-start", turnId, origin: "agentkib", revision: 1 });
+    await f.events({
+      type: "snapshot",
+      snapshot: { ...snapshot, revision: 1, outbox: [{ ...item, id: randomUUID() }] },
+    });
+    expect(taskStarted).not.toHaveBeenCalled();
+    await f.events({ type: "snapshot", snapshot: { ...snapshot, revision: 1, outbox: [item] } });
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
   });
 
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {
@@ -3044,6 +3114,7 @@ describe.skipIf(process.platform === "win32")(
         "terminal-attachments",
         "terminal-handover",
         "terminal-transcript-history",
+        CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
         "lead-rate-limit-pause",
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
@@ -3520,6 +3591,7 @@ describe.skipIf(process.platform === "win32")(
         "terminal-attachments",
         "terminal-handover",
         "terminal-transcript-history",
+        CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
       ]);
       expect((await leadPoll(plain)).body).toEqual({ commands: [] });
       expect(plain.bridge.leadCapable(plain.target.sessionId)).toBe(false);

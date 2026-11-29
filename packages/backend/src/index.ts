@@ -100,13 +100,9 @@ import {
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
 import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
-import {
-  OrchestrationService,
-  type LaneHost,
-  type SessionRole,
-  type WorkerObserver,
-} from "./orchestration-service";
-import { publishWorkerTaskStart, workerToolTransportFailure } from "./orchestration-tool-results";
+import { OrchestrationService, type LaneHost, type SessionRole } from "./orchestration-service";
+import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { workerObserver } from "./orchestration-worker-observer";
 import {
   assertAssignmentWorkspace,
   authorizedLeadWorkspaces,
@@ -2646,25 +2642,7 @@ export class TypeScriptBackend {
     });
   }
 
-  readonly #workerObserver: WorkerObserver = {
-    taskStarted: publishWorkerTaskStart(() => this.#orchestration),
-    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText) => {
-      void this.#orchestration
-        ?.laneTurnEnded(sessionId, turnId, outcome, durationMs, historyTurnId, replyText)
-        .catch(() => undefined);
-    },
-    waiting: (sessionId, turnId, status) => {
-      void this.#orchestration?.laneWaiting(sessionId, turnId, status).catch(() => undefined);
-    },
-    controlled: (sessionId, operation) => {
-      try {
-        this.#orchestration?.laneControlled(sessionId, operation);
-      } catch {
-        // The person's control has its own result, independent of delegation.
-      }
-    },
-    isWorker: (sessionId) => !!this.#orchestration?.registry.leadOfLane(sessionId),
-  };
+  readonly #workerObserver = workerObserver(() => this.#orchestration);
 
   #laneHost(store: BackendStore, dataDir: string, claudeBootId: string): LaneHost {
     const startedAt = Date.now();

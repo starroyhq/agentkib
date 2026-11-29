@@ -348,6 +348,7 @@ async function startApplication(): Promise<void> {
   runtimeHost = selectedRuntimeHost;
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
+    observeVisibleWorker();
     startupBenchmark.setRuntimePid(handshake.pid);
     startupBenchmark.mark("runtime-handshake");
     refreshCoordinator?.setRuntimeAvailable(true);
@@ -1292,7 +1293,12 @@ async function requestWhenRuntimeReady<TResult = unknown>(
 
 function observeVisibleWorker(): void {
   const sessionId =
-    mainWindow?.isVisible() && !mainWindow.isMinimized() && !screenLocked && !systemSuspended
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized() &&
+    !screenLocked &&
+    !systemSuspended
       ? viewingSession
       : null;
   void requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, {

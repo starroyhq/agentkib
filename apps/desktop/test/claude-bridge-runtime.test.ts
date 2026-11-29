@@ -1260,124 +1260,159 @@ describe.skipIf(process.platform !== "darwin")(
       return cli;
     }
 
-    it("takes over a disconnected assigned Claude Worker only when opened on the desktop", async () => {
-      const cli = installScriptedCli("ak-claude-worker-adoption-");
-      cli.setPlan({ lifecycle: true });
-      await connect({ pluginVersion: "0.5.17", handover: true });
-      const local = "agentkib-local-owner";
-      const claude = <T>(operation: string, fields: Record<string, unknown>) =>
-        rpc<T>("claude.managed", { operation, deviceId: local, ...fields });
-      const { sessionId: lead } = await claude<{ sessionId: string }>("create", {
-        workspaceId: "workspace",
-        requestId: randomUUID(),
-      });
-      expect(
-        await claude("lead-assign-workers", { sessionId: lead, workers: [sessionId] }),
-      ).toMatchObject({ lead: { workers: [{ name: "worker-1", sessionId }] } });
-      const observe = (viewed: string | null = sessionId) =>
-        rpc<boolean>(RUNTIME_METHODS.sessionRequest, {
-          host: { request: { operation: "observe-worker", sessionId: viewed } },
-        });
-      // Opening a still-connected Worker must leave its terminal in control.
-      expect(await observe()).toBe(false);
-      expect(await live()).toMatchObject({ executionMode: "claude-follower" });
-      expect(await observe(null)).toBe(false);
-      const leadLive = await claude<LiveState>("live", { sessionId: lead });
-      expect(
-        await claude("send", {
-          sessionId: lead,
+    it.each(["opened after terminal exit", "still open after a backend restart"] as const)(
+      "takes over a disconnected assigned Claude Worker when %s",
+      async (scenario) => {
+        const cli = installScriptedCli("ak-claude-worker-adoption-");
+        cli.setPlan({ lifecycle: true });
+        await connect({ pluginVersion: "0.5.17", handover: true });
+        const local = "agentkib-local-owner";
+        const claude = <T>(operation: string, fields: Record<string, unknown>) =>
+          rpc<T>("claude.managed", { operation, deviceId: local, ...fields });
+        const { sessionId: lead } = await claude<{ sessionId: string }>("create", {
+          workspaceId: "workspace",
           requestId: randomUUID(),
-          runtimeBootId: leadLive.runtimeBootId,
-          expectedRevision: leadLive.revision,
-          experimentalEnabled: true,
-          text: "Start the scoped Worker tools",
-        }),
-      ).toMatchObject({ accepted: true });
-      const leadArgs = cli.frames().find(({ args }) => Array.isArray(args))!.args as string[];
-      expect(leadArgs).toContain("--mcp-config");
-      const config = JSON.parse(
-        readFileSync(leadArgs[leadArgs.indexOf("--mcp-config") + 1]!, "utf8"),
-      );
-      const requireBackend = createRequire(
-        new URL("../../../packages/backend/package.json", import.meta.url),
-      );
-      const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
-      const { StreamableHTTPClientTransport } = requireBackend(
-        "@modelcontextprotocol/sdk/client/streamableHttp.js",
-      );
-      const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
-      try {
-        await client.connect(
-          new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
-        );
-        const target = { worker: "worker-1" };
-        const call = async (name: string, input: Record<string, unknown> = {}) => {
-          const result = await client.callTool({ name, arguments: input });
-          return JSON.parse(result.content[0].text);
-        };
-        expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
-        await disconnectTerminalForAdoption();
-
-        const disconnected = {
-          status: "unavailable",
-          reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
-        };
-        const refused = {
-          accepted: false,
-          reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
-          controlOutcome: "not-dispatched",
-        };
-        expect(await call("worker_list")).toMatchObject({ workers: [disconnected] });
-        expect(await call("worker_read", target)).toMatchObject(disconnected);
-        expect(await call("worker_send", { ...target, text: "Before opening" })).toMatchObject(
-          refused,
-        );
-        const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
-        await live();
-        const stream = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
-          sessionId,
         });
-        try {
-          expect(
-            await call("worker_send", { ...target, text: "Read-only observation" }),
-          ).toMatchObject(refused);
-          expect(existsSync(managedRecord)).toBe(false);
-        } finally {
-          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId: stream.subscriptionId });
-        }
-
-        expect(await observe()).toBe(true);
+        expect(
+          await claude("lead-assign-workers", { sessionId: lead, workers: [sessionId] }),
+        ).toMatchObject({ lead: { workers: [{ name: "worker-1", sessionId }] } });
+        const observe = (viewed: string | null = sessionId) =>
+          rpc<boolean>(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId: viewed } },
+          });
+        // Opening a still-connected Worker must leave its terminal in control.
         expect(await observe()).toBe(false);
-        expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
-          adopted: true,
-          released: false,
-        });
-        expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(1);
-        expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+        expect(await live()).toMatchObject({ executionMode: "claude-follower" });
+        if (scenario === "still open after a backend restart") {
+          const environment = backend.environment;
+          await backend.close();
+          backend = new TypeScriptBackend(environment);
+          await rpc("backend.initialize", { dataDir: join(directory, "data") });
 
-        const work = await call("worker_send", { ...target, text: "One managed delegation" });
-        expect(work).toMatchObject({ accepted: true, operation: "send" });
+          await claude("bridge-challenge", { sessionId });
+          const reconnected = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+            protocol: snapshot.protocol,
+            nativeId,
+            cwd: workspace,
+            cliVersion: snapshot.cliVersion,
+            pluginVersion: snapshot.pluginVersion,
+            nativeCapabilities: snapshot.nativeCapabilities,
+            instanceId,
+            bindingId: binding.bindingId,
+          });
+          expect(reconnected.status).toBe(200);
+          binding = reconnected.body;
+          seq = 0;
+          await events({ type: "snapshot", snapshot });
+          // The desktop's ready handler replays the still-open view without another navigation.
+          expect(await observe()).toBe(false);
+        } else {
+          expect(await observe(null)).toBe(false);
+        }
+        const leadLive = await claude<LiveState>("live", { sessionId: lead });
         expect(
-          cli
-            .frames()
-            .find(
-              ({ args }) =>
-                args?.includes(`--resume=${nativeId}`) &&
-                !args.includes("--no-session-persistence"),
-            )?.args,
-        ).toEqual(
-          expect.arrayContaining(["--model", "loopback-model", "--permission-mode", "plan"]),
+          await claude("send", {
+            sessionId: lead,
+            requestId: randomUUID(),
+            runtimeBootId: leadLive.runtimeBootId,
+            expectedRevision: leadLive.revision,
+            experimentalEnabled: true,
+            text: "Start the scoped Worker tools",
+          }),
+        ).toMatchObject({ accepted: true });
+        const leadArgs = cli.frames().find(({ args }) => Array.isArray(args))!.args as string[];
+        expect(leadArgs).toContain("--mcp-config");
+        const config = JSON.parse(
+          readFileSync(leadArgs[leadArgs.indexOf("--mcp-config") + 1]!, "utf8"),
         );
-        expect(
-          cli
-            .frames()
-            .filter(({ type }) => type === "user")
-            .map(({ message }) => message.content),
-        ).toEqual(["Start the scoped Worker tools", "One managed delegation"]);
-      } finally {
-        await client.close();
-      }
-    }, 20_000);
+        const requireBackend = createRequire(
+          new URL("../../../packages/backend/package.json", import.meta.url),
+        );
+        const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+        const { StreamableHTTPClientTransport } = requireBackend(
+          "@modelcontextprotocol/sdk/client/streamableHttp.js",
+        );
+        const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+        try {
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
+          );
+          const target = { worker: "worker-1" };
+          const call = async (name: string, input: Record<string, unknown> = {}) => {
+            const result = await client.callTool({ name, arguments: input });
+            return JSON.parse(result.content[0].text);
+          };
+          expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+          await disconnectTerminalForAdoption();
+
+          const disconnected = {
+            status: "unavailable",
+            reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
+          };
+          const refused = {
+            accepted: false,
+            reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
+            controlOutcome: "not-dispatched",
+          };
+          expect(await call("worker_list")).toMatchObject({ workers: [disconnected] });
+          expect(await call("worker_read", target)).toMatchObject(disconnected);
+          const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+          if (scenario === "opened after terminal exit") {
+            expect(await call("worker_send", { ...target, text: "Before opening" })).toMatchObject(
+              refused,
+            );
+            await live();
+            const stream = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+              sessionId,
+            });
+            try {
+              expect(
+                await call("worker_send", { ...target, text: "Read-only observation" }),
+              ).toMatchObject(refused);
+              expect(existsSync(managedRecord)).toBe(false);
+            } finally {
+              await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+                subscriptionId: stream.subscriptionId,
+              });
+            }
+
+            expect(await observe()).toBe(true);
+            expect(await observe()).toBe(false);
+            expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+          } else {
+            expect(existsSync(managedRecord)).toBe(false);
+          }
+
+          expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+          const work = await call("worker_send", { ...target, text: "One managed delegation" });
+          expect(work).toMatchObject({ accepted: true, operation: "send" });
+          expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+            adopted: true,
+            released: false,
+          });
+          expect(
+            cli
+              .frames()
+              .find(
+                ({ args }) =>
+                  args?.includes(`--resume=${nativeId}`) &&
+                  !args.includes("--no-session-persistence"),
+              )?.args,
+          ).toEqual(
+            expect.arrayContaining(["--model", "loopback-model", "--permission-mode", "plan"]),
+          );
+          expect(
+            cli
+              .frames()
+              .filter(({ type }) => type === "user")
+              .map(({ message }) => message.content),
+          ).toEqual(["Start the scoped Worker tools", "One managed delegation"]);
+        } finally {
+          await client.close();
+        }
+      },
+      20_000,
+    );
 
     function mockResumedTerminal(managedRecord: string) {
       const { terminalHandoverAt } = JSON.parse(readFileSync(managedRecord, "utf8"));

@@ -35,6 +35,12 @@ import {
   type ClaudeBridgeSnapshot,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
+import {
+  createConversationStore,
+  groupConversationEvents,
+  type ConversationItem,
+  type SessionStreamEvent,
+} from "@agentkib/conversation-state";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
 import { AttachmentStore } from "../electron/main/web/attachments";
@@ -215,6 +221,56 @@ const append = row => {
   if (mode() !== 'no-history')
     fs.appendFileSync(transcript,JSON.stringify({sessionId:nativeId,cwd:process.cwd(),timestamp:new Date().toISOString(),...row})+'\n');
 };
+const emitCommentaryAndTools = async port => {
+  let parentUuid = first;
+  const stream = event => send({type:'stream_event',session_id:nativeId,parent_tool_use_id:null,event});
+  const assistant = (messageId, block) => {
+    const uuid = crypto.randomUUID();
+    const message = {id:messageId,role:'assistant',model:'fixture-model',content:[block]};
+    append({type:'assistant',uuid,parentUuid,entrypoint:'sdk-cli',message:{...message,stop_reason:'tool_use'}});
+    send({type:'assistant',uuid,session_id:nativeId,parent_tool_use_id:null,message});
+    parentUuid = uuid;
+  };
+  const result = toolId => {
+    const uuid = crypto.randomUUID();
+    const message = {role:'user',content:[{type:'tool_result',tool_use_id:toolId,content:'Fixture tool result'}]};
+    append({type:'user',uuid,parentUuid,entrypoint:'sdk-cli',message});
+    send({type:'user',uuid,session_id:nativeId,parent_tool_use_id:null,message});
+    parentUuid = uuid;
+  };
+  const tool = id => ({type:'tool_use',id,name:'Read',input:{file_path:path.join(process.cwd(),'notes.txt')}});
+  const before = 'toolu_fixture_before_commentary';
+  assistant('msg_fixture_before_commentary',tool(before));
+  result(before);
+
+  // Real SDK output gives each completed block a singleton assistant frame and its JSONL UUID.
+  // Stream indices are API-message-wide, while the singleton text frame has index zero.
+  const messageId = 'msg_fixture_commentary';
+  stream({type:'message_start',message:{id:messageId,role:'assistant',model:'fixture-model',content:[]}});
+  const thinking = {type:'thinking',thinking:'Fixture reasoning',signature:'fixture'};
+  stream({type:'content_block_start',index:0,content_block:{type:'thinking',thinking:''}});
+  assistant(messageId,thinking);
+  stream({type:'content_block_stop',index:0});
+  const text = {type:'text',text:'Continue after the first tool.'};
+  stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
+  stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:text.text}});
+  assistant(messageId,text);
+  stream({type:'content_block_stop',index:1});
+  const after = 'toolu_fixture_after_commentary';
+  stream({type:'content_block_start',index:2,content_block:{...tool(after),input:{}}});
+  assistant(messageId,tool(after));
+  stream({type:'content_block_stop',index:2});
+  stream({type:'message_stop'});
+  result(after);
+  fs.appendFileSync(transcript, JSON.stringify({
+    type:'api-request-blob',hash:'fixture',sessionId:nativeId,
+    message:{id:messageId,role:'assistant',content:[thinking,text,tool(after)]},
+  }) + '\n');
+
+  const barrier = await fetch('http://127.0.0.1:'+port+'/finish');
+  if (!barrier.ok) throw new Error('fixture finish barrier failed');
+  return parentUuid;
+};
 const finish = async () => {
   const m = mode();
   const configArg = args[args.indexOf('--mcp-config')+1];
@@ -242,6 +298,7 @@ const finish = async () => {
     }
   }
   const uuid=crypto.randomUUID();
+  const commentaryParent = m.startsWith('commentary-tools:') ? await emitCommentaryAndTools(m.split(':')[1]) : undefined;
   if (m === 'tool-details') {
     const call = {role:'assistant',content:[
       {type:'tool_use',id:'toolu_bash',name:'Bash',input:{command:'printf fixture-output'}},
@@ -264,7 +321,7 @@ const finish = async () => {
     append({type:'system',subtype:'local_command',uuid,parentUuid:first,content:'<local-command-stdout>'+output+'</local-command-stdout>',level:'info',isMeta:false});
     send({type:'assistant',uuid,parent_tool_use_id:null,message:{id:uuid,role:'assistant',model:'<synthetic>',stop_reason:'stop_sequence',content:[{type:'text',text:output}],usage:{input_tokens:0,output_tokens:0}}});
   } else {
-  append({type:'assistant',uuid,parentUuid:questionTool?.resultId ?? first,message:{id:uuid,role:'assistant',model:'fixture-model',stop_reason:'end_turn',content:[{type:'text',text:'Offline response'}],usage:{input_tokens:3,output_tokens:2}}});
+  append({type:'assistant',uuid,parentUuid:commentaryParent ?? questionTool?.resultId ?? first,...(commentaryParent && {entrypoint:'sdk-cli'}),message:{id:uuid,role:'assistant',model:'fixture-model',stop_reason:'end_turn',content:[{type:'text',text:'Offline response'}],usage:{input_tokens:3,output_tokens:2}}});
   send({type:'assistant',uuid,parent_tool_use_id:null,message:{id:uuid,role:'assistant',model:'fixture-model',stop_reason:'end_turn',content:[{type:'text',text:'Offline response'}],usage:{input_tokens:3,output_tokens:2}}});
   }
   if (m === 'terminal-lost') { process.exit(0); return; }
@@ -292,7 +349,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       const match = block.type === 'text' && /^User attached file .*\((file:[^)]*)\)$/.exec(block.text);
       if (match) log({attachmentBytes:fs.readFileSync(new URL(match[1]),'utf8')});
     }
-    append({type:'user',uuid:frame.uuid,message:{role:'user',content:frame.message.content}});
+    append({type:'user',uuid:frame.uuid,...(mode().startsWith('commentary-tools:') && {entrypoint:'sdk-cli'}),message:{role:'user',content:frame.message.content}});
     if(mode()==='hold' && !frame.priority) return;
     if(frame.priority === 'next') {
       steering=frame.uuid;
@@ -1489,7 +1546,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(passive.body.options.models).toEqual([]);
           const changed = await action(sessionId, "settings", { model: "low-model" });
           expect(changed.status, JSON.stringify(changed.body)).toBe(200);
-          expect((await http(`/managed/settings?sessionId=${sessionId}`)).body.selected).toMatchObject({
+          expect(
+            (await http(`/managed/settings?sessionId=${sessionId}`)).body.selected,
+          ).toMatchObject({
             modelId: "low-model",
           });
           expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(
@@ -1515,7 +1574,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(cleanup).toHaveBeenCalled();
           const changed = await action(sessionId, "settings", { model: "low-model" });
           expect(changed.status, JSON.stringify(changed.body)).toBe(200);
-          expect((await http(`/managed/settings?sessionId=${sessionId}`)).body.selected).toMatchObject({
+          expect(
+            (await http(`/managed/settings?sessionId=${sessionId}`)).body.selected,
+          ).toMatchObject({
             modelId: "low-model",
           });
           expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(1);
@@ -2135,7 +2196,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       55_000,
     );
 
-    async function terminalSession(largeHistory = false) {
+    async function terminalSession(largeHistory: boolean | number = false) {
       const nativeId = randomUUID();
       const project = join(
         environment.CLAUDE_CONFIG_DIR!,
@@ -2201,7 +2262,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             message: { role: "user", content: "Existing context summary" },
           },
         ]);
-        truncateSync(transcript, 300 * 1024 ** 2);
+        truncateSync(transcript, typeof largeHistory === "number" ? largeHistory : 300 * 1024 ** 2);
         appendFileSync(transcript, "\n" + compacted + turn(summaryId, randomUUID()));
       }
       writeFileSync(
@@ -2216,6 +2277,172 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .id as string;
       return { nativeId, sessionId, transcript, terminalTurn };
     }
+
+    async function checkManagedCommentary(
+      sessionId: string,
+      openTurn: (id: string) => Promise<unknown>,
+    ) {
+      const finishTurn = Promise.withResolvers<void>();
+      const gateServer = createServer((_, res) => {
+        void finishTurn.promise.then(() => res.writeHead(204, { Connection: "close" }).end());
+      });
+      const turnId = randomUUID();
+      const client = createConversationStore(sessionId);
+      const commentary = "Continue after the first tool.";
+      const firstTool = "toolu_fixture_before_commentary";
+      const secondTool = "toolu_fixture_after_commentary";
+      const toolsFinished = Promise.withResolvers<void>();
+      const turnEnded = Promise.withResolvers<void>();
+      let sawPreview = false;
+      let subscriptionId: string | undefined;
+      try {
+        await new Promise<void>((resolve) => gateServer.listen(0, "127.0.0.1", resolve));
+        writeFileSync(
+          modeFile,
+          `commentary-tools:${(gateServer.address() as { port: number }).port}`,
+        );
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        subscriptionId = subscription.subscriptionId;
+        for (const event of subscription.events as SessionStreamEvent[]) client.dispatch(event);
+        sessionNotifications = (raw) => {
+          const event = raw as SessionStreamEvent;
+          if (event.subscriptionId !== subscriptionId) return;
+          const snapshot = client.dispatch(event);
+          sawPreview ||= snapshot.items.some(
+            (item) => item.ephemeral === true && item.content === commentary,
+          );
+          if (
+            event.type === "item-upsert" &&
+            event.payload.id === secondTool &&
+            event.payload.tool_status === "completed"
+          )
+            toolsFinished.resolve();
+          if (snapshot.live?.status === "idle" && snapshot.live?.turnId === turnId)
+            turnEnded.resolve();
+        };
+        await openTurn(turnId);
+        await toolsFinished.promise;
+        const running = client.getSnapshot();
+        const liveItems = running.items.filter(
+          (item) => item.id === firstTool || item.id === secondTool || item.content === commentary,
+        );
+
+        const historyUrl = `/events?sessionId=${sessionId}&limit=2`;
+        const tail = await http(historyUrl);
+        expect(tail.status).toBe(200);
+        expect(tail.body.next_cursor).toEqual(expect.any(String));
+        const older = await http(
+          `${historyUrl}&cursor=${encodeURIComponent(tail.body.next_cursor)}`,
+        );
+        expect(older.status).toBe(200);
+        const history: ConversationItem[] = [...older.body.events, ...tail.body.events];
+        const nativeItems = history.filter(
+          (item) => item.id === firstTool || item.id === secondTool || item.content === commentary,
+        );
+
+        finishTurn.resolve();
+        await turnEnded.promise;
+        const settled = client.getSnapshot();
+        await rpc("sessions.unsubscribe", { subscriptionId });
+        subscriptionId = undefined;
+        const reopened = await rpc("sessions.subscribe", { sessionId });
+        subscriptionId = reopened.subscriptionId;
+        const reopenedClient = createConversationStore(sessionId);
+        for (const event of reopened.events as SessionStreamEvent[]) reopenedClient.dispatch(event);
+
+        expect(sawPreview).toBe(true);
+        expect(running.live).toMatchObject({
+          status: "running",
+          executionMode: "claude-managed",
+          executionLocation: "agentkib",
+        });
+        expect(
+          nativeItems.map((item) => (item.kind === "agent-message" ? item.content : item.id)),
+        ).toEqual([firstTool, commentary, secondTool]);
+        expect(nativeItems[1]).toMatchObject({ content: commentary, message_phase: "commentary" });
+        expect(nativeItems.every((item) => item.turn_id === turnId)).toBe(true);
+        const commentaryIds = (items: ConversationItem[]) =>
+          items.filter(({ content }) => content === commentary).map(({ id }) => id);
+        expect({
+          running: liveItems.map(({ id }) => id),
+          settled: commentaryIds(settled.items),
+          reopened: commentaryIds(reopenedClient.getSnapshot().items),
+        }).toEqual({
+          running: nativeItems.map(({ id }) => id),
+          settled: [nativeItems[1]?.id],
+          reopened: [nativeItems[1]?.id],
+        });
+        const completed = groupConversationEvents(reopenedClient.getSnapshot().items).find(
+          (group) => group.turnId === turnId,
+        );
+        expect(completed?.segments.filter(({ kind }) => kind === "process")).toEqual([
+          expect.objectContaining({ toolCount: 2 }),
+        ]);
+      } finally {
+        finishTurn.resolve();
+        sessionNotifications = undefined;
+        try {
+          if (subscriptionId) await rpc("sessions.unsubscribe", { subscriptionId });
+        } finally {
+          const closed = new Promise<void>((resolve) => gateServer.close(() => resolve()));
+          gateServer.closeAllConnections();
+          await closed;
+        }
+      }
+    }
+
+    it("keeps one managed Claude commentary item between native tools while running", async () => {
+      const sessionId = await create();
+      await checkManagedCommentary(sessionId, async (requestId) => {
+        expect(await send(sessionId, "Read twice", { requestId })).toMatchObject({
+          status: 200,
+          body: { accepted: true },
+        });
+      });
+    });
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps one managed Claude commentary item after taking over a 1.13 GB transcript",
+      async () => {
+        const { sessionId, nativeId } = await terminalSession(1_130_000_000);
+        const { post, snapshot } = await connectTerminal(sessionId, nativeId);
+        await post("/v1/events", {
+          events: [
+            {
+              seq: 2,
+              event: {
+                type: "snapshot",
+                snapshot: {
+                  ...snapshot,
+                  revision: 1,
+                  status: "disconnected",
+                  terminalModelAtExit: true,
+                  capabilities: { ...snapshot.capabilities, read: false },
+                },
+              },
+            },
+            { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
+          ],
+        });
+        await checkManagedCommentary(sessionId, async (requestId) => {
+          const state = await live(sessionId);
+          expect(state.sendEnabled).toBe(true);
+          expect(
+            await service.localRequest("/send", {
+              sessionId,
+              bootId,
+              expectedRevision: state.revision,
+              requestId,
+              text: "Read twice after terminal handover",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        });
+        expect(frames()).toContainEqual(
+          expect.objectContaining({ args: expect.arrayContaining([`--resume=${nativeId}`]) }),
+        );
+      },
+      25_000,
+    );
 
     async function connectTerminal(sessionId: string, nativeId: string) {
       const local = (operation: string, params: Record<string, unknown> = {}) =>
@@ -2307,156 +2534,161 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { local, post, snapshot, reconnect };
     }
 
-    it.skipIf(process.platform !== "darwin")("keeps a running terminal Claude's AgentKib title across reindex, restart and adoption", async () => {
-      const { nativeId, sessionId, transcript, terminalTurn } = await terminalSession();
-      const { post, snapshot } = await connectTerminal(sessionId, nativeId);
-      await post("/v1/events", {
-        events: [
-          {
-            seq: 2,
-            event: {
-              type: "snapshot",
-              snapshot: {
-                ...snapshot,
-                revision: 1,
-                currentTurnId: randomUUID(),
-                status: "running",
+    it.skipIf(process.platform !== "darwin")(
+      "keeps a running terminal Claude's AgentKib title across reindex, restart and adoption",
+      async () => {
+        const { nativeId, sessionId, transcript, terminalTurn } = await terminalSession();
+        const { post, snapshot } = await connectTerminal(sessionId, nativeId);
+        await post("/v1/events", {
+          events: [
+            {
+              seq: 2,
+              event: {
+                type: "snapshot",
+                snapshot: {
+                  ...snapshot,
+                  revision: 1,
+                  currentTurnId: randomUUID(),
+                  status: "running",
+                },
               },
             },
-          },
-        ],
-      });
-      expect(await live(sessionId)).toMatchObject({
-        status: "running",
-        executionMode: "claude-follower",
-      });
+          ],
+        });
+        expect(await live(sessionId)).toMatchObject({
+          status: "running",
+          executionMode: "claude-follower",
+        });
 
-      const capabilities = () =>
-        http(`/managed/capabilities?sessionId=${sessionId}&agent=claude-code`);
-      const expectTitle = async (title: string) => {
-        // Both the directory and the opened conversation header use the catalog summary.
-        for (const catalog of [await service.localRequest("/catalog"), await http("/catalog")]) {
-          expect(catalog).toMatchObject({
-            status: 200,
-            body: { sessions: [expect.objectContaining({ id: sessionId, title })] },
-          });
-          const sessions = (catalog.body as { sessions: { notificationTitle?: string }[] })
-            .sessions;
-          expect(sessions[0]?.notificationTitle).toBe(title === localTitle ? title : undefined);
-        }
-      };
-      const nativeTitle = "Existing offline terminal turn";
-      const localTitle = "Project lead in AgentKib";
-      await expectTitle(nativeTitle);
-      await service.request({ operation: "set-access", id: deviceId, access: "read" });
-      expect(await capabilities()).toMatchObject({
-        status: 200,
-        body: { features: { rename: { available: false } } },
-      });
-      expect(await action(sessionId, "rename", { name: "Read-only rename" })).toMatchObject({
-        status: 403,
-        body: { error: "permission_denied" },
-      });
-      await service.request({ operation: "set-access", id: deviceId, access: "full" });
-      expect(await capabilities()).toMatchObject({
-        status: 200,
-        body: { features: { rename: { available: true } } },
-      });
-      expect(
-        await action(sessionId, "rename", {
-          name: "Stale rename",
-          expectedRevision: (await live(sessionId)).revision + 1,
-        }),
-      ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
-      await expectTitle(nativeTitle);
-      const priorRevision = (await live(sessionId)).revision;
-      expect(await action(sessionId, "rename", { name: localTitle })).toMatchObject({
-        status: 200,
-        body: { accepted: true, controlOutcome: "accepted" },
-      });
-      await expectTitle(localTitle);
-      expect(readFileSync(transcript, "utf8")).toBe(terminalTurn);
-      expect(
-        await action(sessionId, "rename", {
-          expectedRevision: priorRevision,
-          name: "Obsolete title",
-        }),
-      ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        const capabilities = () =>
+          http(`/managed/capabilities?sessionId=${sessionId}&agent=claude-code`);
+        const expectTitle = async (title: string) => {
+          // Both the directory and the opened conversation header use the catalog summary.
+          for (const catalog of [await service.localRequest("/catalog"), await http("/catalog")]) {
+            expect(catalog).toMatchObject({
+              status: 200,
+              body: { sessions: [expect.objectContaining({ id: sessionId, title })] },
+            });
+            const sessions = (catalog.body as { sessions: { notificationTitle?: string }[] })
+              .sessions;
+            expect(sessions[0]?.notificationTitle).toBe(title === localTitle ? title : undefined);
+          }
+        };
+        const nativeTitle = "Existing offline terminal turn";
+        const localTitle = "Project lead in AgentKib";
+        await expectTitle(nativeTitle);
+        await service.request({ operation: "set-access", id: deviceId, access: "read" });
+        expect(await capabilities()).toMatchObject({
+          status: 200,
+          body: { features: { rename: { available: false } } },
+        });
+        expect(await action(sessionId, "rename", { name: "Read-only rename" })).toMatchObject({
+          status: 403,
+          body: { error: "permission_denied" },
+        });
+        await service.request({ operation: "set-access", id: deviceId, access: "full" });
+        expect(await capabilities()).toMatchObject({
+          status: 200,
+          body: { features: { rename: { available: true } } },
+        });
+        expect(
+          await action(sessionId, "rename", {
+            name: "Stale rename",
+            expectedRevision: (await live(sessionId)).revision + 1,
+          }),
+        ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        await expectTitle(nativeTitle);
+        const priorRevision = (await live(sessionId)).revision;
+        expect(await action(sessionId, "rename", { name: localTitle })).toMatchObject({
+          status: 200,
+          body: { accepted: true, controlOutcome: "accepted" },
+        });
+        await expectTitle(localTitle);
+        expect(readFileSync(transcript, "utf8")).toBe(terminalTurn);
+        expect(
+          await action(sessionId, "rename", {
+            expectedRevision: priorRevision,
+            name: "Obsolete title",
+          }),
+        ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
 
-      const nativeRename =
-        JSON.stringify({
-          type: "custom-title",
-          customTitle: "Renamed in Claude Code",
-          sessionId: nativeId,
-        }) + "\n";
-      appendFileSync(transcript, nativeRename);
+        const nativeRename =
+          JSON.stringify({
+            type: "custom-title",
+            customTitle: "Renamed in Claude Code",
+            sessionId: nativeId,
+          }) + "\n";
+        appendFileSync(transcript, nativeRename);
 
-      await post("/v1/events", {
-        events: [
-          {
-            seq: 3,
-            event: {
-              type: "snapshot",
-              snapshot: {
-                ...snapshot,
-                revision: 2,
-                status: "disconnected",
-                terminalModelAtExit: true,
-                capabilities: { ...snapshot.capabilities, read: false },
+        await post("/v1/events", {
+          events: [
+            {
+              seq: 3,
+              event: {
+                type: "snapshot",
+                snapshot: {
+                  ...snapshot,
+                  revision: 2,
+                  status: "disconnected",
+                  terminalModelAtExit: true,
+                  capabilities: { ...snapshot.capabilities, read: false },
+                },
               },
             },
+            {
+              seq: 4,
+              event: { type: "invalidated", revision: 2, reason: "native-session-ended" },
+            },
+          ],
+        });
+        await service.dispose();
+        await backend.close();
+        await startBackend();
+        await startService();
+        const access = await http("/access");
+        csrf = access.body.csrfToken;
+        bootId = access.body.bootId;
+        expect(
+          await rpc("workspace.refreshSessions", { workspaceId: "workspace", force: true }),
+        ).toContainEqual(
+          expect.objectContaining({ id: sessionId, title: "Renamed in Claude Code" }),
+        );
+        await expectTitle(localTitle);
+        expect(await http(`/events?sessionId=${sessionId}`)).toMatchObject({
+          status: 200,
+          body: {
+            events: expect.arrayContaining([
+              expect.objectContaining({
+                kind: "agent-message",
+                content: "Existing offline terminal reply",
+              }),
+            ]),
           },
-          {
-            seq: 4,
-            event: { type: "invalidated", revision: 2, reason: "native-session-ended" },
-          },
-        ],
-      });
-      await service.dispose();
-      await backend.close();
-      await startBackend();
-      await startService();
-      const access = await http("/access");
-      csrf = access.body.csrfToken;
-      bootId = access.body.bootId;
-      expect(
-        await rpc("workspace.refreshSessions", { workspaceId: "workspace", force: true }),
-      ).toContainEqual(expect.objectContaining({ id: sessionId, title: "Renamed in Claude Code" }));
-      await expectTitle(localTitle);
-      expect(await http(`/events?sessionId=${sessionId}`)).toMatchObject({
-        status: 200,
-        body: {
-          events: expect.arrayContaining([
-            expect.objectContaining({
-              kind: "agent-message",
-              content: "Existing offline terminal reply",
-            }),
-          ]),
-        },
-      });
+        });
 
-      const state = await live(sessionId);
-      expect(state).toMatchObject({ sendEnabled: true });
-      const adopted = await service.localRequest("/managed/action", {
-        operation: "adopt-terminal",
-        agent: "claude-code",
-        sessionId,
-        requestId: randomUUID(),
-        expectedRevision: state.revision,
-        bootId,
-      });
-      expect(adopted, JSON.stringify(adopted.body)).toMatchObject({
-        status: 200,
-        body: { accepted: true, sessionId },
-      });
-      expect(await live(sessionId)).toMatchObject({
-        executionMode: "claude-managed",
-        sourceSessionId: nativeId,
-      });
-      await expectTitle(localTitle);
-      expect(readFileSync(transcript, "utf8")).toBe(terminalTurn + nativeRename);
-      expect(frames()).toEqual([]);
-    });
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ sendEnabled: true });
+        const adopted = await service.localRequest("/managed/action", {
+          operation: "adopt-terminal",
+          agent: "claude-code",
+          sessionId,
+          requestId: randomUUID(),
+          expectedRevision: state.revision,
+          bootId,
+        });
+        expect(adopted, JSON.stringify(adopted.body)).toMatchObject({
+          status: 200,
+          body: { accepted: true, sessionId },
+        });
+        expect(await live(sessionId)).toMatchObject({
+          executionMode: "claude-managed",
+          sourceSessionId: nativeId,
+        });
+        await expectTitle(localTitle);
+        expect(readFileSync(transcript, "utf8")).toBe(terminalTurn + nativeRename);
+        expect(frames()).toEqual([]);
+      },
+    );
 
     async function terminalLeadHandover(desktopSends: boolean, signal?: AbortSignal) {
       const { nativeId, sessionId, transcript } = await terminalSession(desktopSends);
@@ -2720,48 +2952,51 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await lead("lead-release", otherSession, "phone-2");
     });
 
-    it.skipIf(process.platform !== "darwin")("keeps local Project Agents active across a terminal reconnect and scheduler invalidation", async () => {
-      const { nativeId, sessionId } = await terminalSession();
-      const terminal = await connectTerminal(sessionId, nativeId);
-      const worker = await create();
-      const localSession = await create();
-      const remoteSession = await create();
-      const managedLead = async (operation: string, sessionId: string, deviceId: string) =>
-        (await rpc("claude.managed", { operation, sessionId, deviceId })).lead;
-      const localOwner = "agentkib-local-owner";
-      const active = { paused: false, reason: null };
-      const terminalLead = {
-        ...active,
-        sessionId,
-        workers: [expect.objectContaining({ sessionId: worker })],
-      };
+    it.skipIf(process.platform !== "darwin")(
+      "keeps local Project Agents active across a terminal reconnect and scheduler invalidation",
+      async () => {
+        const { nativeId, sessionId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        const worker = await create();
+        const localSession = await create();
+        const remoteSession = await create();
+        const managedLead = async (operation: string, sessionId: string, deviceId: string) =>
+          (await rpc("claude.managed", { operation, sessionId, deviceId })).lead;
+        const localOwner = "agentkib-local-owner";
+        const active = { paused: false, reason: null };
+        const terminalLead = {
+          ...active,
+          sessionId,
+          workers: [expect.objectContaining({ sessionId: worker })],
+        };
 
-      await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
-      expect(
-        (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
-      ).toMatchObject(terminalLead);
-      expect(await managedLead("lead-designate", localSession, localOwner)).toMatchObject(active);
-      expect(await managedLead("lead-designate", remoteSession, deviceId)).toMatchObject(active);
+        await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        expect(
+          (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
+        ).toMatchObject(terminalLead);
+        expect(await managedLead("lead-designate", localSession, localOwner)).toMatchObject(active);
+        expect(await managedLead("lead-designate", remoteSession, deviceId)).toMatchObject(active);
 
-      await terminal.reconnect();
-      expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
+        await terminal.reconnect();
+        expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
 
-      await rpc("claude.managed", {
-        operation: "schedule-invalidate",
-        deviceId: localOwner,
-      });
-      expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
-      expect(await managedLead("lead-status", localSession, localOwner)).toMatchObject(active);
-      expect(await managedLead("lead-status", remoteSession, deviceId)).toMatchObject(active);
+        await rpc("claude.managed", {
+          operation: "schedule-invalidate",
+          deviceId: localOwner,
+        });
+        expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
+        expect(await managedLead("lead-status", localSession, localOwner)).toMatchObject(active);
+        expect(await managedLead("lead-status", remoteSession, deviceId)).toMatchObject(active);
 
-      await service.request({ operation: "revoke", id: deviceId });
-      expect(await managedLead("lead-status", remoteSession, deviceId)).toMatchObject({
-        paused: true,
-        reason: "authorization-changed",
-      });
-      expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
-      expect(await managedLead("lead-status", localSession, localOwner)).toMatchObject(active);
-    });
+        await service.request({ operation: "revoke", id: deviceId });
+        expect(await managedLead("lead-status", remoteSession, deviceId)).toMatchObject({
+          paused: true,
+          reason: "authorization-changed",
+        });
+        expect((await terminal.local("lead-status")).lead).toMatchObject(terminalLead);
+        expect(await managedLead("lead-status", localSession, localOwner)).toMatchObject(active);
+      },
+    );
 
     it("keeps the panel stop error code when a managed Claude Worker loses its runner", async () => {
       const sessionId = await create();

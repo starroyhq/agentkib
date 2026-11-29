@@ -17,7 +17,14 @@ import {
   completedForkReceipt,
   canRecoverByFork as canFork,
   dispatchSessionAction,
+  isDismissibleOwnerWait,
+  matchesPendingSettingsReceipt,
+  matchesQueueAppendState,
   readPendingControlReceipt,
+  refreshQueueAppendRevision,
+  retryStaleQueueAppend,
+  sameQueueAppendSession,
+  sessionActionOutcomeUnknown,
   verifySettingsWrite,
   settingsNoticeGroup,
 } from "../../session-control-receipts";
@@ -69,10 +76,12 @@ import {
 } from "@agentkib/conversation-state";
 import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
+  applyCatalogReadState,
   applyScopedCatalogPatch,
   changesCatalogMembership,
   observeSessionCatalog,
   readableCatalogEvidence,
+  type ForkNavigation,
 } from "./session-catalog-observation";
 import {
   useCallback,
@@ -89,7 +98,6 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   isLegacyPreparedReceipt,
-  matchesSettingsAck,
   isSessionSettingsAction,
   WebClient,
   rememberConversationCatalogPatch,
@@ -119,16 +127,6 @@ import type { InteractionLocale as Locale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import type { createSessionImageScope } from "./session-image-scope";
 
-type ForkNavigation = {
-  sourceId: string;
-  generation: number;
-  accessBinding: string;
-  runtimeBootId?: string;
-  requestId?: string;
-  childId?: string;
-  resolve: (id: string | undefined) => void;
-  completion?: Promise<string | undefined>;
-};
 type SettingsTarget = ReturnType<typeof settingsNoticeGroup>;
 export type SettingsNotice = {
   group?: SettingsTarget;
@@ -263,14 +261,13 @@ export function useSessionController<Words extends ControllerWords>(
   const isLan = client.connection.type === "lan-http";
   const [locale, setLocale] = useState<Locale>(initialLocale),
     [theme, setTheme] = useState(initialTheme),
-    [accent, setAccent] = useState("blue");
-  const t = words(locale);
-  const c = catalogCopy[locale];
-  const [access, setAccess] = useState<Access>(),
+    [accent, setAccent] = useState("blue"),
+    [access, setAccess] = useState<Access>(),
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
     [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
+    [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
     [{ page, historyDetailTurnId }, publishPage] = useState<{
@@ -296,6 +293,8 @@ export function useSessionController<Words extends ControllerWords>(
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
     [modal, setModal] = useState<"preferences" | "metadata" | Approval | UserQuestionRequest>();
+  const t = words(locale),
+    c = catalogCopy[locale];
   const controlReadyRef = useRef(false);
   const setMessage = useCallback(
     (text: string) => {
@@ -692,6 +691,7 @@ export function useSessionController<Words extends ControllerWords>(
     excludedIds.current = new Set();
     setExcludedSessionIds(excludedIds.current);
     setCatalogNotice(false);
+    setCatalogMeta({});
     if (!desktop) setCatalogStatus("loading");
     catalogWorkspaceIds.current = new Set();
     setWorkspaces(undefined);
@@ -855,6 +855,7 @@ export function useSessionController<Words extends ControllerWords>(
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
       acceptCatalog(catalog.sessions, catalog, { updates });
+      setCatalogMeta({ complete: catalog.complete, sourceIssues: catalog.sourceIssues });
       setWorkspaces(catalog.workspaces);
     },
     [client, clear, acceptCatalog, sessionImages],
@@ -1040,24 +1041,7 @@ export function useSessionController<Words extends ControllerWords>(
             // Continue or a late original response may have settled the entry during the read.
             if (!readPending(scope).some((item) => item.requestId === entry.requestId)) return;
             const settings = isSessionSettingsAction(entry.kind);
-            if (
-              settings &&
-              !isLegacyPreparedReceipt(result, entry.requestId) &&
-              ((result.runtimeBootId &&
-                entry.runtimeBootId &&
-                result.runtimeBootId !== entry.runtimeBootId) ||
-                (result.expectedRevision != null &&
-                  entry.expectedRevision !== undefined &&
-                  result.expectedRevision !== entry.expectedRevision))
-            )
-              return;
-            if (
-              settings &&
-              result.status === "accepted" &&
-              (!entry.sessionId ||
-                !matchesSettingsAck(result.ack, entry.requestId, entry.sessionId))
-            )
-              return;
+            if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -2287,11 +2271,7 @@ export function useSessionController<Words extends ControllerWords>(
       action === "queue-delete" &&
       !isLan &&
       accessRef.current?.device?.advancedControl === true &&
-      state?.sessionId === selected &&
-      state.ownerWait?.source === "user" &&
-      state.ownerWait.status === "paused" &&
-      state.ownerWait.dismissible === true &&
-      state.ownerWait.requestId === fields.queuedSubmissionId;
+      isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
     if (
       mutating.current ||
@@ -2303,9 +2283,7 @@ export function useSessionController<Words extends ControllerWords>(
       (action !== "inspect" &&
         !dismissingOwnerWait &&
         !canFork(action, capabilities) &&
-        (live.status === "outcome-unknown" ||
-          live.reason === "control-outcome-unconfirmed" ||
-          capabilities?.reason === "control-outcome-unconfirmed")) ||
+        sessionActionOutcomeUnknown(live, capabilities)) ||
       (action !== "inspect" &&
         action !== "resume" &&
         (!online || (!controlReady && action !== "fork"))) ||
@@ -2318,10 +2296,31 @@ export function useSessionController<Words extends ControllerWords>(
     const scope = durableScope.current;
     if (!scope) return;
     mutating.current = true;
-    const requestId = crypto.randomUUID();
+    let requestId = crypto.randomUUID();
     const id = selected;
     const g = generation.current;
     const accessBinding = capabilityAccessBinding(access);
+    const runtimeBootId = live.runtimeBootId;
+    const stillCurrent = () =>
+      generation.current === g &&
+      selection.current === id &&
+      durableScope.current === scope &&
+      (desktop || !excludedIds.current.has(id)) &&
+      capabilityAccessBinding(accessRef.current) === accessBinding &&
+      (runtimeBootId === undefined || liveValue.current?.runtimeBootId === runtimeBootId);
+    const queueAppend = action === "queue-add";
+    const session = catalogSessions.current.find((item) => item.id === id);
+    const currentQueueScope = () =>
+      stillCurrent() &&
+      !excludedIds.current.has(id) &&
+      !blocksOutcome(id, action) &&
+      accessRef.current?.historySearchScope === access.historySearchScope &&
+      matchesQueueAppendState(live, liveValue.current) &&
+      sameQueueAppendSession(session, catalogSessions.current);
+    const finishPending = () => {
+      forgetPending(scope, requestId);
+      if (durableScope.current === scope) durablePending.current = readPending(scope);
+    };
     const settingsContext = settingsAction
       ? {
           sessionId: id,
@@ -2364,21 +2363,20 @@ export function useSessionController<Words extends ControllerWords>(
         ? occupancyRead.promise
         : refresh(false, true));
     }
-    const checked = await verifyCapabilities();
+    // The host rechecks append capability against the current turn.
+    const checked = queueAppend ? capabilities : await verifyCapabilities();
     if (
       g !== generation.current ||
       selection.current !== id ||
       capabilityAccessBinding(accessRef.current) !== accessBinding ||
       liveValue.current?.sessionId !== id ||
-      liveValue.current?.status !== live.status ||
+      (queueAppend ? !currentQueueScope() : liveValue.current?.status !== live.status) ||
       (settingsAction && !!sessionTurnStatus(id, liveValue.current)) ||
       (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
       (action !== "inspect" &&
         !dismissingOwnerWait &&
         !canFork(action, checked) &&
-        (liveValue.current?.status === "outcome-unknown" ||
-          liveValue.current?.reason === "control-outcome-unconfirmed" ||
-          checked?.reason === "control-outcome-unconfirmed")) ||
+        sessionActionOutcomeUnknown(liveValue.current, checked)) ||
       (liveValue.current?.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
@@ -2388,10 +2386,7 @@ export function useSessionController<Words extends ControllerWords>(
     ) {
       if (g === generation.current && selection.current === id) {
         const outcomeUnknown =
-          blocksOutcome(id, action) ||
-          liveValue.current?.status === "outcome-unknown" ||
-          liveValue.current?.reason === "control-outcome-unconfirmed" ||
-          checked?.reason === "control-outcome-unconfirmed";
+          blocksOutcome(id, action) || sessionActionOutcomeUnknown(liveValue.current, checked);
         // This fork never dispatched, but a concurrent receipt can still fence
         // the conversation. Do not replace that outcome with this local refusal.
         const reason =
@@ -2419,15 +2414,7 @@ export function useSessionController<Words extends ControllerWords>(
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
       const expectedRevision = live.revision ?? 0;
-      const runtimeBootId = live.runtimeBootId;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
-      const stillCurrent = () =>
-        generation.current === g &&
-        selection.current === id &&
-        (desktop || !excludedIds.current.has(id)) &&
-        durableScope.current === scope &&
-        capabilityAccessBinding(accessRef.current) === accessBinding &&
-        (runtimeBootId === undefined || liveValue.current?.runtimeBootId === runtimeBootId);
       const readBack = () =>
         readSettingsControls.current?.(
           id,
@@ -2441,10 +2428,6 @@ export function useSessionController<Words extends ControllerWords>(
                     ? (liveValue.current?.revision ?? 0)
                     : Math.max(expectedRevision, liveValue.current?.revision ?? 0)))),
         );
-      const finishPending = () => {
-        forgetPending(scope, requestId);
-        if (durableScope.current === scope) durablePending.current = readPending(scope);
-      };
       const reconcileAfterEarlyChange = async () => {
         if (!settingsInFlight.current?.controlChanged || !stillCurrent()) return;
         activeReceipts.current.delete(requestId);
@@ -2536,7 +2519,8 @@ export function useSessionController<Words extends ControllerWords>(
         setBusy(false);
       }
     }
-    try {
+    const attempt = async (refreshedRevision?: number) => {
+      if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
         rememberPending(scope, { requestId, sessionId: id, kind: action });
@@ -2549,16 +2533,35 @@ export function useSessionController<Words extends ControllerWords>(
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
       }
-      const result = await perform({
+      return perform({
         ...fields,
         sessionId: id,
         bootId: access.bootId,
-        expectedRevision: live.revision ?? 0,
+        expectedRevision: refreshedRevision ?? live.revision ?? 0,
+        ...(queueAppend && live.queueAppendScope
+          ? { expectedQueueAppendScope: live.queueAppendScope }
+          : {}),
         requestId,
       });
-      forgetPending(scope, requestId);
-      if (durableScope.current === scope) durablePending.current = readPending(scope);
-      if (generation.current !== g) return;
+    };
+    try {
+      const result = await retryStaleQueueAppend(
+        action,
+        attempt,
+        async () => {
+          activeReceipts.current.delete(requestId);
+          finishPending();
+          return refreshQueueAppendRevision(
+            live,
+            currentQueueScope,
+            () => syncAccess(stillCurrent),
+            () => client.live(id),
+          );
+        },
+        currentQueueScope,
+      );
+      finishPending();
+      if (queueAppend ? !stillCurrent() : generation.current !== g) return;
       setNotice("accepted");
       if (["steer", "queue-add"].includes(action)) setHistoryReferences([]);
       if (action === "delete") dropDeletedSession(id);
@@ -2569,17 +2572,9 @@ export function useSessionController<Words extends ControllerWords>(
       activeReceipts.current.delete(requestId);
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
-      if (refusal) {
-        forgetPending(scope, requestId);
-        if (durableScope.current === scope) durablePending.current = readPending(scope);
-      }
-      if (generation.current === g) {
-        const reason =
-          refusal &&
-          sessionControlRefusalReason(
-            catalogSessions.current.find((session) => session.id === id)?.agent,
-            refusal.code,
-          );
+      if (refusal) finishPending();
+      if (queueAppend ? stillCurrent() : generation.current === g) {
+        const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
         setNotice(refusal ? "notDispatched" : "uncertain", reason);
         setControlReady(false);
         refreshRequired.current = true;
@@ -2889,6 +2884,8 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailableReason,
     runSessionAction,
     dropDeletedSession,
+    applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
+      applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
@@ -2912,6 +2909,7 @@ export function useSessionController<Words extends ControllerWords>(
     setShowExecution,
     catalogNotice,
     catalogStatus,
+    catalogMeta,
     workspaces,
     selected,
     page,

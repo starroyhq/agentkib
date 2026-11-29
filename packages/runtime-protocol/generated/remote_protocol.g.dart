@@ -113,6 +113,7 @@ abstract final class AgentKibRemoteContract {
       "context-doctor",
       "changesets",
       "catalog",
+      "session-scope-proof",
       "memory",
       "native-memory",
       "git",
@@ -594,6 +595,17 @@ abstract final class AgentKibRemoteContract {
         "turn": {
           "\$ref": "#/\$defs/SessionStateTurn",
         },
+        "reconciliation": {
+          "oneOf": [
+            {
+              "\$ref": "#/\$defs/SessionReconciliation",
+            },
+            {
+              "const": null,
+            },
+          ],
+          "description": "Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state.",
+        },
         "unknownCommands": {
           "\$ref": "#/\$defs/SessionStateUnknownCommands",
         },
@@ -704,6 +716,48 @@ abstract final class AgentKibRemoteContract {
             },
           },
         },
+        "SessionReconciliationFailureReason": {
+          "type": "string",
+          "enum": [
+            "writer-unconfirmed",
+            "outcome-unknown",
+            "state-unknown",
+          ],
+        },
+        "SessionReconciliation": {
+          "oneOf": [
+            {
+              "title": "SessionReconciliationInProgress",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "phase",
+              ],
+              "properties": {
+                "phase": {
+                  "const": "reconciling",
+                },
+              },
+            },
+            {
+              "title": "SessionReconciliationFailed",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "phase",
+                "reason",
+              ],
+              "properties": {
+                "phase": {
+                  "const": "reconcile-failed",
+                },
+                "reason": {
+                  "\$ref": "#/\$defs/SessionReconciliationFailureReason",
+                },
+              },
+            },
+          ],
+        },
         "SessionUnknownCommandKind": {
           "type": "string",
           "enum": [
@@ -762,6 +816,7 @@ abstract final class AgentKibRemoteContract {
             "no-active-turn",
             "awaiting-approval",
             "awaiting-answer",
+            "reconciling",
             "outcome-unknown",
             "command-outcome-unknown",
             "worker-ineligible",
@@ -898,7 +953,7 @@ abstract final class AgentKibRemoteContract {
                   "items": {
                     "\$ref": "#/\$defs/SessionControlRecovery",
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
+                  "description": "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled.",
                 },
                 "detail": {
                   "type": "string",
@@ -2174,6 +2229,7 @@ abstract final class AgentKibRemoteContract {
     "nativeSessionWorkspaceMismatch": "session-workspace-mismatch",
     "unverifiedSessionIdentity": "unverified-session-identity",
     "accessChanged": "access_changed",
+    "sessionScopeChanged": "access-changed",
     "accessEnded": "access_ended",
     "accountLoginRequired": "account_login_required",
     "accountLoginUnavailable": "account_login_unavailable",
@@ -2857,6 +2913,15 @@ abstract final class AgentKibRemoteContract {
       },
       "ipc": {
         "kind": "none",
+      },
+    },
+    "sessionScopeChanged": {
+      "code": "access-changed",
+      "retry": "after-refresh",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "access-changed",
       },
     },
     "accessEnded": {
@@ -3707,7 +3772,7 @@ abstract final class AgentKibRemoteContract {
     },
     "catalogStaleDetail": {
       "code": "catalog-stale",
-      "retry": "unclassified",
+      "retry": "after-refresh",
       "ipc": {
         "kind": "rpc",
         "rpcCode": -32000,
@@ -8244,6 +8309,76 @@ final class SessionStateTurn {
   }
 }
 
+enum SessionReconciliationFailureReason {
+  writerUnconfirmed("writer-unconfirmed"),
+  outcomeUnknown("outcome-unknown"),
+  stateUnknown("state-unknown");
+
+  const SessionReconciliationFailureReason(this.value);
+
+  final String value;
+
+  static SessionReconciliationFailureReason fromJson(Object? value) {
+    for (final option in values) {
+      if (option.value == value) return option;
+    }
+    throw FormatException("Invalid SessionReconciliationFailureReason", value);
+  }
+}
+
+sealed class SessionReconciliation {
+  const SessionReconciliation();
+
+  String get phase;
+
+  factory SessionReconciliation.fromJson(Object? json) {
+    if (json is Map<String, Object?>) {
+      switch (json["phase"]) {
+      case "reconciling":
+        return SessionReconciliationInProgress.fromJson(json);
+      case "reconcile-failed":
+        return SessionReconciliationFailed.fromJson(json);
+      }
+    }
+    throw FormatException("Invalid SessionReconciliation", json);
+  }
+}
+
+final class SessionReconciliationInProgress extends SessionReconciliation {
+  const SessionReconciliationInProgress();
+
+  @override
+  final String phase = "reconciling";
+
+  factory SessionReconciliationInProgress.fromJson(Object? json) {
+    final fields = _sessionStateFields(json, const ["phase"]);
+    if (fields["phase"] is! String || fields["phase"] != "reconciling") {
+      throw const FormatException("Invalid SessionReconciliationInProgress.phase");
+    }
+    return const SessionReconciliationInProgress();
+  }
+}
+
+final class SessionReconciliationFailed extends SessionReconciliation {
+  const SessionReconciliationFailed({
+    required this.reason,
+  });
+
+  @override
+  final String phase = "reconcile-failed";
+  final SessionReconciliationFailureReason reason;
+
+  factory SessionReconciliationFailed.fromJson(Object? json) {
+    final fields = _sessionStateFields(json, const ["phase", "reason"]);
+    if (fields["phase"] is! String || fields["phase"] != "reconcile-failed") {
+      throw const FormatException("Invalid SessionReconciliationFailed.phase");
+    }
+    return SessionReconciliationFailed(
+      reason: SessionReconciliationFailureReason.fromJson(fields["reason"]),
+    );
+  }
+}
+
 enum SessionUnknownCommandKind {
   send("send"),
   steer("steer"),
@@ -8305,6 +8440,7 @@ enum SessionControlReason {
   noActiveTurn("no-active-turn"),
   awaitingApproval("awaiting-approval"),
   awaitingAnswer("awaiting-answer"),
+  reconciling("reconciling"),
   outcomeUnknown("outcome-unknown"),
   commandOutcomeUnknown("command-outcome-unknown"),
   workerIneligible("worker-ineligible"),
@@ -8723,6 +8859,7 @@ final class SessionState {
     required this.revision,
     required this.execution,
     required this.turn,
+    this.reconciliation,
     required this.unknownCommands,
     required this.controls,
     required this.role,
@@ -8737,6 +8874,7 @@ final class SessionState {
   final int revision;
   final SessionStateExecution execution;
   final SessionStateTurn turn;
+  final SessionReconciliation? reconciliation;
   final SessionStateUnknownCommands unknownCommands;
   final SessionStateControls controls;
   final SessionStateRole role;
@@ -8747,7 +8885,7 @@ final class SessionState {
   final bool? projectAgentToolsReady;
 
   factory SessionState.fromJson(Object? json) {
-    final fields = _sessionStateFields(json, const ["version", "revision", "execution", "turn", "unknownCommands", "controls", "role", "read", "lease", "queue", "modelEntry", "projectAgentToolsReady"]);
+    final fields = _sessionStateFields(json, const ["version", "revision", "execution", "turn", "reconciliation", "unknownCommands", "controls", "role", "read", "lease", "queue", "modelEntry", "projectAgentToolsReady"], const ["version", "revision", "execution", "turn", "unknownCommands", "controls", "role", "read", "lease", "queue", "modelEntry", "projectAgentToolsReady"]);
     _checkSessionStateContract(fields);
     if (fields["version"] is! int || fields["version"] != 1) {
       throw const FormatException("Invalid SessionState.version");
@@ -8759,6 +8897,7 @@ final class SessionState {
       revision: fields["revision"] as int,
       execution: SessionStateExecution.fromJson(fields["execution"]),
       turn: SessionStateTurn.fromJson(fields["turn"]),
+      reconciliation: fields["reconciliation"] == null ? null : SessionReconciliation.fromJson(fields["reconciliation"]),
       unknownCommands: SessionStateUnknownCommands.fromJson(fields["unknownCommands"]),
       controls: SessionStateControls.fromJson(fields["controls"]),
       role: SessionStateRole.fromJson(fields["role"]),

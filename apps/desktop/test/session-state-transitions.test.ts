@@ -170,6 +170,60 @@ function shortestPath(
 }
 
 describe("session state transitions", () => {
+  it("keeps a failed attempt until a new reconciliation succeeds without replay", () => {
+    const initial = managed({
+      turn: { phase: "outcome-unknown", turnId: "stopped", cause: "protocol-stop" },
+      unknownCommands: pending({
+        kind: "steer",
+        requestId: "steer",
+        side: "agentkib",
+        phase: "dispatched",
+      }),
+    });
+    const start = (facts: SessionStateFacts) =>
+      ({
+        kind: "reconcile-started",
+        intent: "manual",
+        expectedRevision: facts.revision,
+      }) as const;
+    const started = applied(transitionSessionState(initial, start(initial)));
+    assert.deepEqual(started.facts.reconciliation, { phase: "reconciling" });
+    assert.deepEqual(started.facts.unknownCommands, initial.unknownCommands);
+    assert.deepEqual(started.receipts, []);
+    assert.deepEqual(transitionSessionState(started.facts, start(started.facts)), {
+      state: "refused",
+      facts: started.facts,
+      reason: "reconciling",
+    });
+
+    const failure = {
+      kind: "reconcile-failed",
+      expectedRevision: started.facts.revision,
+      reason: "state-unknown",
+    } as const;
+    const failed = applied(transitionSessionState(started.facts, failure));
+    assert.deepEqual(failed.facts.reconciliation, {
+      phase: "reconcile-failed",
+      reason: "state-unknown",
+    });
+    assert.deepEqual(failed.facts.unknownCommands, initial.unknownCommands);
+    assert.deepEqual(failed.receipts, []);
+    const stillOccupied = { ...failed.facts, managedWriter: "live" } as const;
+    assert.equal(transitionSessionState(stillOccupied, start(stillOccupied)).state, "refused");
+
+    const renewed = applied(transitionSessionState(failed.facts, start(failed.facts)));
+    assert.deepEqual(transitionSessionState(renewed.facts, failure), {
+      state: "refused",
+      facts: renewed.facts,
+      reason: "stale-revision",
+    });
+    assert.deepEqual(shortestPath(renewed.facts, "send", [reconcile]), ["reconcile"]);
+    const settled = applied(transitionSessionState(renewed.facts, reconcile(renewed.facts)));
+    assert.equal(settled.facts.reconciliation, null);
+    assert.deepEqual(settled.facts.turn, idle);
+    assert.deepEqual(settled.receipts, [{ requestId: "steer", outcome: "unknown" }]);
+  });
+
   it.each([
     ["the result omitted a steer UUID", "later-steer"],
     ["the native start frame was absent but stream frames arrived", "original-turn"],
@@ -272,6 +326,7 @@ describe("session state transitions", () => {
         side: "agentkib",
         phase: "dispatched",
       }),
+      reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
       recovery: { ...initial.recovery, automaticReconcile: true },
     });
     assert.deepEqual(deriveSessionState(facts).controls.send, {
@@ -288,6 +343,7 @@ describe("session state transitions", () => {
       }),
     );
     assert.deepEqual(result.receipts, [{ requestId: "old-settings", outcome: "unknown" }]);
+    assert.equal(result.facts.reconciliation, null);
     const state = deriveSessionState(result.facts);
     assert.equal(state.controls.send.state, "enabled");
     assert.equal(state.controls.settings.state, "enabled");

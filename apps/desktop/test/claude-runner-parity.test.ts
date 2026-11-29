@@ -157,10 +157,11 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         const gate = process.env.PARITY_ROLLOVER_GATE;
         const release = () => {
           if(!fs.existsSync(gate)) return;
-          watching.close();
+          clearInterval(poll);
           continueTurn();
         };
-        const watching = fs.watch(require('node:path').dirname(gate), {persistent:false}, release);
+        // The gate is durable even if its creation event would have been missed.
+        const poll = setInterval(release, 25).unref();
         release();
       } else continueTurn();
       return;
@@ -177,10 +178,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       id: first, model:'fixture-model', usage:{input_tokens:7},content:[],
     }});
     if(process.env.PARITY_MODE === 'missing-result') {
-      // Let macOS capture the still-owned CLI after EOF. On other platforms,
-      // the supervisor also holds stdout and confirms the actual exit.
-      if (process.platform === 'darwin') process.stdout.end();
-      else process.stdout.end(() => process.exit(0));
+      // Report EOF without racing the host's owned-process cleanup.
+      process.stdout.end();
       return;
     }
     send({type:'result',subtype:process.env.PARITY_MODE === 'error' ? 'error_during_execution' : 'success',
@@ -883,13 +882,15 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       expect(launches[1].args).not.toContain("--fork-session");
     });
 
-    it("does not infer completion or usage totals when the CLI closes the stream without a result", async () => {
+    it("does not infer completion or usage totals when CLI output closes without a native result", async () => {
       const f = fixture("missing-result");
       await f.runner.send(f.executable, "unfinished", randomUUID(), 0);
       const unknown = await f.waitForSnapshot((snapshot) => snapshot.status === "outcome-unknown");
       expect(unknown.terminalResult).toBeNull();
       expect(f.results).toEqual([]);
       expect(unknown.sendEnabled).toBe(false);
+      await f.runner.shutdown();
+      expect(f.runner.hasWorker).toBe(false);
     });
   },
 );

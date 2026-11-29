@@ -9,6 +9,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import type { Commands } from "../../commands";
 import { resolveCommand } from "../../command-resolution";
@@ -31,6 +32,115 @@ export type ClaudeOwnerObservation = {
 /** Lets one maintenance tick evaluate all of its workers against a single observation. */
 export type ClaudeOwnerObservationShare = { current?: Promise<ClaudeOwnerObservation> };
 export type ClaudeForegroundProcess = { pid: number; start: string };
+
+type QueueAppendRecord = {
+  workspaceId: string;
+  registeredWorkspace: string | null;
+  workspace: string;
+  home: string;
+  nativeId: string;
+  createdAt: string;
+  released: boolean;
+};
+
+/** Display observations can be shared. A revision-relaxed write needs its own observation. */
+export class ClaudeOwnershipCache {
+  #reasons = new Map<string, { at: number; reason: string | null }>();
+  #queueScopes = new Map<string, { identity: string; scope: string }>();
+  #observation?: { at: number; share: ClaudeOwnerObservationShare };
+
+  constructor(private readonly changed: () => void) {}
+
+  get(id: string) {
+    return this.#reasons.get(id);
+  }
+
+  entries() {
+    return this.#reasons.entries();
+  }
+
+  set(id: string, observation: { at: number; reason: string | null }) {
+    this.#reasons.set(id, observation);
+    if (observation.reason !== null) this.invalidateQueue(id);
+  }
+
+  forget(id: string) {
+    this.#reasons.delete(id);
+    this.#observation = undefined;
+  }
+
+  invalidateQueue(id: string) {
+    this.#queueScopes.delete(id);
+  }
+
+  freshObservation(): ClaudeOwnerObservationShare {
+    const share: ClaudeOwnerObservationShare = {};
+    this.#observation = { at: Date.now(), share };
+    return share;
+  }
+
+  observation(maxAge: number) {
+    const cached = this.#observation;
+    return cached && Date.now() - cached.at < maxAge ? cached.share : this.freshObservation();
+  }
+
+  async reason(
+    probe: ClaudeSessionOwnerProbe,
+    id: string,
+    nativeId: string,
+    ownedPid: number | null,
+    interval: number,
+    fresh = false,
+  ): Promise<string | null> {
+    const cached = this.get(id);
+    if (!fresh && cached && Date.now() - cached.at < interval) return cached.reason;
+    const share = fresh ? this.freshObservation() : this.observation(interval);
+    const observedAt = this.#observation!.at;
+    let reason: string | null;
+    try {
+      const owner = await probe.check(nativeId, ownedPid, share);
+      reason =
+        owner.kind === "idle"
+          ? null
+          : owner.kind === "background"
+            ? "claude-background-session-running"
+            : "claude-owner-busy";
+    } catch {
+      reason = "claude-owner-check-unavailable";
+    }
+    this.set(id, { at: observedAt, reason });
+    if (cached?.reason !== reason) this.changed();
+    return reason;
+  }
+
+  // A normal transition between managed turns keeps the same queue. An external owner,
+  // a release or a change of attribution retires the binding.
+  queueScope(id: string, record: QueueAppendRecord | null, live: Record<string, unknown>) {
+    if (
+      !record ||
+      record.released ||
+      live.ownershipReason ||
+      live.executionLocation === "external"
+    ) {
+      this.invalidateQueue(id);
+      return null;
+    }
+    if (live.status === "outcome-unknown" || !live.cliVersion) return null;
+    const identity = JSON.stringify([
+      record.workspaceId,
+      record.registeredWorkspace,
+      record.workspace,
+      record.home,
+      record.nativeId,
+      record.createdAt,
+    ]);
+    const previous = this.#queueScopes.get(id);
+    if (previous?.identity === identity) return previous.scope;
+    const scope = randomBytes(32).toString("hex");
+    this.#queueScopes.set(id, { identity, scope });
+    return scope;
+  }
+}
 
 export type ClaudeRegistryTurn = {
   nativeId: string;

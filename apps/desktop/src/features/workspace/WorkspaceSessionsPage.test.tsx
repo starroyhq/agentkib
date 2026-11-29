@@ -876,12 +876,8 @@ describe("WorkspaceSessionsPage", () => {
     ).toBeTruthy();
     expect(screen.queryByText("No readable messages")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
-    expect(
-      await screen.findByText(
-        "This history page has expired or the file has changed. Retry to reload the latest records.",
-      ),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("History changed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText("Latest after retry")).toBeTruthy();
     expect(api.sessionEvents).toHaveBeenLastCalledWith(cachedSession.id);
   });

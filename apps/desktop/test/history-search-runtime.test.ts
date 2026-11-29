@@ -73,7 +73,7 @@ if (parentPort && workerData?.writable) {
 async function fixture(
   slow: boolean | "query" | "owner" = false,
   agent: "claude-code" | "hermes" = "claude-code",
-  options: { observeIndexCommits?: boolean } = {},
+  options: { observeIndexCommits?: boolean; assistantContent?: string } = {},
 ) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-runtime-")));
   cleanup.push(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -111,7 +111,7 @@ async function fixture(
       sessionId: native,
       cwd: project,
       timestamp,
-      message: { role: "assistant", content: body },
+      message: { role: "assistant", content: options.assistantContent ?? body },
     },
   ];
   if (agent === "claude-code")
@@ -138,7 +138,12 @@ async function fixture(
       .run(native, "Fixture", project, timestamp, timestamp);
     nativeDatabase
       .prepare("INSERT INTO messages VALUES(?,?,?,?)")
-      .run(native, "assistant", "runtime-marker-8de29 original body", timestamp);
+      .run(
+        native,
+        "assistant",
+        options.assistantContent ?? "runtime-marker-8de29 original body",
+        timestamp,
+      );
   }
   const store = new BackendStore(path.join(dataDir, "agentkib.db"));
   store.sql.run(
@@ -337,17 +342,15 @@ describe("history search runtime lifecycle", () => {
   it.each(["claude-code", "hermes"] as const)(
     "preserves %s NUL text through the real Router, Workers and reference preview",
     async (agent) => {
-      const f = await fixture(false, agent);
       const content = "runtime-marker-8de29 before\0AFTER_NUL_TOKEN🙂\0ending";
-      if (f.nativeDatabase) f.nativeDatabase.prepare("UPDATE messages SET content=?").run(content);
-      else {
-        f.values[1]!.message.content = content;
-        await fs.writeFile(
-          f.file,
-          f.values.map((value) => JSON.stringify(value)).join("\n") + "\n",
-        );
-      }
-      await f.enable();
+      // Seed the final native content before the directory watcher starts. This test
+      // checks NUL transport once indexed, so it must not race a source refresh.
+      const f = await fixture(false, agent, {
+        assistantContent: content,
+        observeIndexCommits: true,
+      });
+      await Promise.all([f.nextIndexCommit!(), f.request(methods.configure, { enabled: true })]);
+      expect((await f.status()).coverage).toMatchObject({ ready: 1, building: 0, stale: 0 });
       for (const query of ["NU", "NUL_TOKEN", "\0AFTER", "🙂\0e"]) {
         const result = await f.request<HistorySearchResult>(methods.query, { query });
         expect(result.hits).toHaveLength(1);

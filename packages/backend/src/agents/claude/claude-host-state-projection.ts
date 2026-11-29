@@ -1,5 +1,9 @@
 import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-protocol";
-import type { ClaudeRunnerOptionsSnapshot } from "./claude-managed-runner";
+import { stableJson } from "../../sessions/control-admission";
+import type {
+  ClaudeManagedRunnerProcess,
+  ClaudeRunnerOptionsSnapshot,
+} from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
   validClaudeDeviceId,
@@ -103,4 +107,23 @@ export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["m
     ...(resolvedModel !== undefined ? { resolvedModel } : {}),
     efforts: supportedEffortLevels ?? [],
   }));
+}
+
+export function projectManagedClaudeSettings(
+  host: ClaudeHostState,
+  status: unknown,
+  runner: Pick<ClaudeManagedRunnerProcess, "hasWorker" | "optionsSnapshot"> | undefined,
+): Record<string, unknown> {
+  const observed = runner?.optionsSnapshot;
+  const options = observed?.settingsAcknowledged ? observed : host.lastConfirmedOptions?.options;
+  const confirmed =
+    status !== "outcome-unknown" &&
+    (!runner?.hasWorker || observed?.settingsAcknowledged) &&
+    options !== undefined &&
+    stableJson(host.lastConfirmedOptions?.selection) === stableJson(host.settings);
+  return {
+    current: options?.settings ?? { model: null, effort: null, permissionMode: null },
+    selected: host.settings,
+    applicationStatus: confirmed ? "confirmed" : "pending",
+  };
 }

@@ -31,6 +31,8 @@ const routes = {
   events: "/events?sessionId=s&limit=12",
   "session-image": "/session-images?sessionId=s&imageId=opaque",
 } as const;
+const capabilitiesRoutes = [routes.capabilities, "/codex/capabilities?sessionId=s"] as const;
+const outsideScope = { status: 403, body: '{"error":"workspace_not_authorized"}' };
 type Operation = keyof typeof routes;
 const operations = Object.keys(routes) as Operation[];
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -68,6 +70,7 @@ async function fixture(tier: Tier, withShadow = false) {
     desktopDirect: true,
     defer: undefined as (() => Promise<void>) | undefined,
     denied: false,
+    alias: false,
   };
   const scopeStamp = (): ScopeStamp => ({ boot, registry: 1, attribution: state.attribution });
   const scopeRuntime = () => ({
@@ -89,33 +92,37 @@ async function fixture(tier: Tier, withShadow = false) {
     version: readVersion,
     registry: async () => ({
       ...(await readVersion()),
-      workspaces: [allowed, outside].map((id) => ({ id, name: id, path: join(dir, id) })),
+      workspaces: [allowed, outside]
+        .filter((id) => state.registered || id !== state.workspaceId)
+        .map((id) => ({ id, name: id, path: join(dir, id) })),
       indexEnabled: true,
     }),
   });
   replica.connect(boot);
   const calls = vi.fn(async ({ host: { request: input, scope } }: HostSessionRequest) => {
     const { operation } = input;
-    const row =
-      state.registered && !state.denied
-        ? {
-            id: sessionId,
-            workspace_id: state.workspaceId,
-            agent: state.agent,
-            workspaceRegistered: true,
-          }
-        : null;
-    if (operation === "catalog-scope") return { handled: true, session: row };
+    const row = !state.denied
+      ? {
+          id: state.alias ? "canonical-session" : sessionId,
+          workspace_id: state.workspaceId,
+          agent: state.agent,
+          workspaceRegistered: state.registered,
+        }
+      : null;
+    if (operation === "catalog-scope")
+      return { handled: true, session: row?.workspaceRegistered && !state.alias ? row : null };
     if (
       scope &&
       (!row ||
+        row.id !== sessionId ||
+        !row.workspaceRegistered ||
         (scope.workspaces !== "registered" && !scope.workspaces.includes(row.workspace_id)) ||
         (scope.agents && !scope.agents.includes(row.agent)) ||
         (scope.expect && scope.expect.workspaceId !== row.workspace_id))
     )
       throw scopeFault(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc);
     const before = state.attribution;
-    if (scope) await state.defer?.();
+    if (scope || operation === "capabilities") await state.defer?.();
     if (scope && before !== state.attribution)
       throw scopeFault(REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc);
     const page = { events: [], next_cursor: "older", warnings: [] };
@@ -244,7 +251,7 @@ async function fixture(tier: Tier, withShadow = false) {
   csrf = access.csrfToken;
   bearer = access.bearerToken;
   if (tier === "restricted") {
-    await approveLegacyBrowser(service, cookie!, { send: false });
+    await approveLegacyBrowser(service, cookie!, { send: true });
   } else {
     const pairing = await service.request({ operation: "generate-code", access: "read" });
     const paired = await http("/pair", { code: pairing.code?.value, name: "Synthetic device" });
@@ -323,6 +330,10 @@ it.each(tiers)(
       host.calls.mockClear();
       host.readVersion.mockClear();
       expect(await host.get(operation)).toEqual(baseline);
+      if (tier === "restricted" && operation === "capabilities") {
+        expect(host.calls.mock.calls).toEqual(oldCalls);
+        continue;
+      }
       expect(host.calls).toHaveBeenCalledExactlyOnceWith({
         host: expect.objectContaining({
           request: expect.objectContaining({ operation }),
@@ -364,51 +375,132 @@ it.each(["full", "restricted"] as const)(
     host.state.denied = true;
     for (const operation of operations) {
       host.state.enabled = false;
+      host.calls.mockClear();
       const baseline = await host.get(operation);
+      const oldCalls = host.calls.mock.calls.slice();
       expect(baseline.status).toBe(tier === "restricted" && operation === "live" ? 200 : 403);
       host.state.enabled = true;
       host.calls.mockClear();
       expect(await host.get(operation)).toEqual(baseline);
+      if (tier === "restricted" && operation === "capabilities") {
+        expect(host.calls.mock.calls).toEqual(oldCalls);
+        continue;
+      }
       expect(host.calls).toHaveBeenCalledTimes(1);
       expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
     }
   },
 );
 
-it("keeps generic LAN capabilities limited to Codex", async () => {
-  const host = await fixture("lan");
-  host.state.agent = "devin";
-  const baseline = await host.http(routes.capabilities);
-  expect(baseline.status).toBe(403);
-  host.state.enabled = true;
-  host.calls.mockClear();
-  expect(await host.http(routes.capabilities)).toEqual(baseline);
-  expect(host.calls).toHaveBeenCalledExactlyOnceWith({
-    host: {
-      request: expect.objectContaining({ operation: "capabilities" }),
-      scope: { workspaces: "registered", agents: ["codex"] },
-    },
-  });
-});
+it.each(tiers)(
+  "preserves both %s capability routes for stable session attribution",
+  async (tier) => {
+    const host = await fixture(tier);
+    const cases = [
+      { name: "in scope", state: {} },
+      { name: "outside allowlist", state: { workspaceId: outside } },
+      { name: "not registered", state: { workspaceId: outside, registered: false } },
+      { name: "missing", state: { denied: true } },
+      { name: "native alias", state: { alias: true } },
+      { name: "different agent", state: { agent: "devin" } },
+    ];
+    const initial = {
+      agent: "codex",
+      workspaceId: allowed,
+      registered: true,
+      alias: false,
+      denied: false,
+    };
+    for (const path of capabilitiesRoutes) {
+      const codexOnly = path === capabilitiesRoutes[1] || tier === "lan";
+      for (const scenario of cases) {
+        const label = `${path} / ${scenario.name}`;
+        Object.assign(host.state, initial, scenario.state, { enabled: false });
+        host.calls.mockClear();
+        const baseline = await host.http(path);
+        const oldCalls = host.calls.mock.calls.slice();
+        expect(oldCalls.length, label).toBeGreaterThan(0);
+        expect(
+          oldCalls.every(([{ host }]) => host.scope === undefined),
+          label,
+        ).toBe(true);
 
-it("does not fetch Codex capability metadata to shape a scoped refusal", async () => {
-  const host = await fixture("restricted");
-  host.state.workspaceId = outside;
-  const baseline = await host.get("capabilities");
-  expect(baseline.status).toBe(200);
-  expect(JSON.parse(baseline.body)).toMatchObject({
-    status: "idle",
-    executionMode: "codex-managed",
-    features: { send: { available: false, reason: "permission_denied" } },
-  });
-  host.state.enabled = true;
-  host.calls.mockClear();
-  expect(await host.get("capabilities")).toMatchObject({
-    status: 403,
-    body: '{"error":"workspace_not_authorized"}',
-  });
-  expect(host.calls).toHaveBeenCalledTimes(1);
-  expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+        if (
+          scenario.state.registered === false ||
+          scenario.state.denied ||
+          scenario.state.alias ||
+          (codexOnly && scenario.state.agent)
+        ) {
+          expect(baseline, label).toMatchObject(outsideScope);
+        } else {
+          expect(baseline.status, label).toBe(200);
+        }
+        if (
+          tier === "restricted" &&
+          scenario.state.workspaceId === outside &&
+          baseline.status === 200
+        )
+          expect(JSON.parse(baseline.body), label).toMatchObject({
+            status: "idle",
+            executionMode: "codex-managed",
+            features: { send: { available: false, reason: "permission_denied" } },
+          });
+        if (tier === "restricted" && scenario.name === "in scope")
+          expect(JSON.parse(baseline.body), label).toMatchObject({
+            features: { send: { available: true } },
+          });
+
+        host.state.enabled = true;
+        host.calls.mockClear();
+        expect(await host.http(path), label).toEqual(baseline);
+        if (tier === "restricted") {
+          expect(host.calls.mock.calls, label).toEqual(oldCalls);
+        } else {
+          expect(host.calls, label).toHaveBeenCalledExactlyOnceWith({
+            host: {
+              request: expect.objectContaining({ operation: "capabilities" }),
+              scope: { workspaces: "registered", ...(codexOnly && { agents: ["codex"] }) },
+            },
+          });
+        }
+      }
+    }
+  },
+);
+
+it.each(tiers)("keeps the selected %s capability path when attribution changes", async (tier) => {
+  const host = await fixture(tier);
+  async function readAfterMove(path: string, enabled: boolean) {
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    host.state.enabled = enabled;
+    host.state.workspaceId = allowed;
+    host.state.defer = () => {
+      entered.resolve();
+      return finish.promise;
+    };
+    host.calls.mockClear();
+    const reading = host.http(path);
+    await entered.promise;
+    host.state.workspaceId = outside;
+    host.state.attribution++;
+    finish.resolve();
+    const response = await reading;
+    return { response, calls: host.calls.mock.calls.slice() };
+  }
+  for (const path of capabilitiesRoutes) {
+    if (tier === "restricted") {
+      const baseline = await readAfterMove(path, false);
+      expect(baseline.response.status).toBe(200);
+      expect(baseline.calls.every(([{ host }]) => host.scope === undefined)).toBe(true);
+      expect(await readAfterMove(path, true)).toEqual(baseline);
+    } else {
+      const { response, calls } = await readAfterMove(path, true);
+      expect(response).toMatchObject({ status: 409, body: '{"error":"access_changed"}' });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]![0].host.scope).toBeDefined();
+    }
+  }
 });
 
 it.each(["read-state", "events", "session-image"] as const)(

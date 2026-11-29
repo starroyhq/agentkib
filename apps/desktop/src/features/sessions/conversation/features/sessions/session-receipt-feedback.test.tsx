@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { cleanup, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionReceiptRecovery, type SessionReceiptRecoveryProps } from "@agentkib/session-ui";
 import { render } from "../../desktop-reader-test-utils";

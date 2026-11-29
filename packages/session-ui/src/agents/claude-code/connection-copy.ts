@@ -50,7 +50,6 @@ const zh = {
   identityMismatch: "目标终端与所选会话不匹配。请在所选会话的终端重新连接。",
   connectionUnconfirmed: "终端结果未确认",
   managedUnconfirmed: "结果未确认",
-  reconcileOutcome: "核对",
   connectionLimit: "终端连接数量已达上限。请先断开不再使用的连接，再重试。",
   connectionRejected: "连接请求被拒绝。请检查终端与这台电脑状态后重新连接。",
 
@@ -153,7 +152,6 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
     identityMismatch: "目標終端與所選對話不符。請在所選對話的終端重新連接。",
     connectionUnconfirmed: "終端結果未確認",
     managedUnconfirmed: "結果未確認",
-    reconcileOutcome: "核對",
     connectionLimit: "終端連線數量已達上限。請先中斷不再使用的連線，再重試。",
     connectionRejected: "連線要求遭拒。請檢查終端與這台電腦狀態後重新連接。",
 
@@ -257,9 +255,8 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
       "Claude Code {version} does not currently support connecting a terminal. You can keep using it in the terminal; a future AgentKib release will add support.",
     identityMismatch:
       "The terminal does not match the selected session. Reconnect from that session’s terminal.",
-    connectionUnconfirmed: "Outcome unconfirmed",
+    connectionUnconfirmed: "Terminal outcome unconfirmed",
     managedUnconfirmed: "Outcome unconfirmed",
-    reconcileOutcome: "Verify",
     connectionLimit:
       "The terminal connection limit was reached. Disconnect unused connections and retry.",
     connectionRejected:
@@ -375,9 +372,8 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
       "Claude Code {version} は現在ターミナル接続に対応していません。ターミナルでは引き続き利用できます。AgentKib の今後のバージョンで対応します。",
     identityMismatch:
       "ターミナルが選択した会話と一致しません。その会話のターミナルから再接続してください。",
-    connectionUnconfirmed: "結果未確認",
+    connectionUnconfirmed: "ターミナル結果未確認",
     managedUnconfirmed: "結果未確認",
-    reconcileOutcome: "確認",
     connectionLimit:
       "ターミナルの接続数が上限に達しました。未使用の接続を切断して再試行してください。",
     connectionRejected:

@@ -924,8 +924,7 @@ export class WebAccessService {
       }
     }
     if (mutation && (this.admission || (sessionId && this.active.has(sessionId)))) {
-      // A rejected duplicate may already have run through either local surface.
-      // Only its authoritative receipt can establish that it was never dispatched.
+      // A duplicate may already have run through either local surface; only its receipt settles it.
       const control = { priorUncertain: true };
       if (requestId) {
         control.priorUncertain = this.requests.has(requestId);
@@ -1745,10 +1744,9 @@ export class WebAccessService {
   }
 
   private settleOutcome(sessionId: string, requestId: string) {
-    if (this.outcomeFences.settle(sessionId, requestId)) {
-      this.outcomeReceiptReads.forget(requestId);
-      this.notifyControlChanged(sessionId);
-    }
+    if (!this.outcomeFences.settle(sessionId, requestId)) return;
+    this.outcomeReceiptReads.forget(requestId);
+    this.notifyControlChanged(sessionId);
   }
 
   private trackOutcome(

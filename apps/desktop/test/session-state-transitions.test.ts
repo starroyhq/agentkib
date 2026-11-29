@@ -183,16 +183,12 @@ describe("session state transitions", () => {
       ),
     });
     const state = deriveSessionState(facts);
-    assert.deepEqual(state.controls.send, {
-      state: "disabled",
-      reason: "outcome-unknown",
-      recoveries: [{ kind: "action", action: "reconcile" }],
-    });
-    assert.equal(state.controls.assign.state, "disabled");
+    assert.equal(state.turn.phase, "outcome-unknown");
+    assert.deepEqual(state.controls.send, { state: "enabled" });
+    assert.equal(state.controls.assign.state, "enabled");
+    assert.deepEqual(shortestPath(facts, "send", []), []);
 
     const resolveOpener = (facts: SessionStateFacts) => reconcile(facts, ["opener", "prepared"]);
-    assert.equal(shortestPath(facts, "send", []), undefined);
-    assert.deepEqual(shortestPath(facts, "send", [resolveOpener]), ["reconcile"]);
     const result = applied(transitionSessionState(facts, resolveOpener(facts)));
     assert.deepEqual(result.receipts, [
       { requestId: "opener", outcome: "completed" },
@@ -274,11 +270,10 @@ describe("session state transitions", () => {
       }),
       recovery: { ...initial.recovery, automaticReconcile: true },
     });
-    assert.deepEqual(deriveSessionState(facts).controls.send, {
-      state: "disabled",
-      reason: "outcome-unknown",
-      recoveries: [{ kind: "automatic", signal: "receipt-reconciled" }],
-    });
+    const awaitingReceipt = deriveSessionState(facts);
+    assert.equal(awaitingReceipt.turn.phase, "outcome-unknown");
+    assert.deepEqual(awaitingReceipt.controls.send, { state: "enabled" });
+    assert.deepEqual(awaitingReceipt.controls.settings, { state: "enabled" });
     const result = applied(
       transitionSessionState(facts, {
         kind: "reconcile",

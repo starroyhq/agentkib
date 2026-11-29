@@ -769,8 +769,7 @@ export class ClaudeManagedReadOwner {
     const recover =
       CLAUDE_RECONCILIATION_TRIGGERS.has(operation) && this.automaticReconciliationNeeded(id);
     const needsLock =
-      (recover || CLAUDE_LOCKED_READS.has(operation)) &&
-      this.#load(id) &&
+      (recover || (CLAUDE_LOCKED_READS.has(operation) && this.#load(id))) &&
       !this.#ownerLocks.has(id) &&
       !this.#runners.has(id);
     const release = needsLock ? this.#tryLock(id, true) : null;
@@ -2081,7 +2080,8 @@ export class ClaudeManagedReadOwner {
       operation === "fork" &&
       live.status === "outcome-unknown" &&
       !this.#starting.has(id) &&
-      live.activity !== "compacting";
+      live.activity !== "compacting" &&
+      !!this.#runners.get(id)?.cleanupError;
     if (
       !recoveryFork &&
       (live.status === "outcome-unknown" ||
@@ -6095,6 +6095,7 @@ export class ClaudeManagedReadOwner {
       controls &&
       record !== null &&
       live.status === "outcome-unknown" &&
+      !!this.#runners.get(id)?.cleanupError &&
       live.activity !== "compacting" &&
       (await this.#canForkRecovery(record));
     const inactiveDraft =

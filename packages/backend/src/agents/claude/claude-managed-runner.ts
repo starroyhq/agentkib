@@ -2637,7 +2637,16 @@ export class ClaudeManagedRunnerProcess {
   }
 
   get canEndOwnedProcess(): boolean {
-    return this.#child !== undefined && this.#tree instanceof MacOwnedProcessTree;
+    try {
+      return Boolean(
+        this.#cleanupError &&
+        this.#child &&
+        this.#tree instanceof MacOwnedProcessTree &&
+        this.#tree.rootRunning(),
+      );
+    } catch {
+      return false;
+    }
   }
 
   #start(executable: string): ChildProcess {

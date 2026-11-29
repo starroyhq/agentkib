@@ -36,7 +36,7 @@ export function rememberNativeBlockScopes(
   return updated ?? previous;
 }
 
-export function foreignConversationPreview(
+export function foreignConversationBlock(
   scopes: NativeBlockScopes | undefined,
   turn: string | null | undefined,
   identity: unknown,
@@ -55,9 +55,21 @@ export function removeForeignConversationPreviews(
   if (!scopes?.size) return items;
   const visible = items.filter(
     (item) =>
-      !item.ephemeral || !foreignConversationPreview(scopes, item.turn_id, item.block_identity),
+      !item.ephemeral || !foreignConversationBlock(scopes, item.turn_id, item.block_identity),
   );
   return visible.length === items.length ? items : visible;
+}
+
+/** A stream row from a superseded scope cannot replace independently read history. */
+export function removeForeignConversationStreamRows(
+  items: ConversationItem[],
+  scopes: NativeBlockScopes | undefined,
+): ConversationItem[] {
+  if (!scopes?.size) return items;
+  const current = items.filter(
+    (item) => !foreignConversationBlock(scopes, item.turn_id, item.block_identity),
+  );
+  return current.length === items.length ? items : current;
 }
 
 export function visibleConversationBlock(item: ConversationItem): boolean {

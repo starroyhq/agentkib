@@ -23,6 +23,8 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
+  rememberNativeBlockScopes,
+  removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { checkLiveSession, retryBusyRead } from "../../session-read-retry";
 import type { useSessionHistoryRead } from "../../session-controller-history";
@@ -238,8 +240,9 @@ export function useSessionLive({
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
+            const previous = removeSupersededHistoryRows(old?.events ?? [], page.events);
             const retained = removePersistedOverlays(
-              old?.events ?? [],
+              previous,
               page.events,
               nativeCoverage.current.preserveItemsOutsideCoverage,
             );
@@ -247,7 +250,7 @@ export function useSessionLive({
             // Surviving raw history keeps the existing latest-page ordering.
             const baseline = !retained.some((item) => previousPersistedIds.has(item.id));
             const ordered = mergeOrderedPersistedHistory(
-              old?.events ?? [],
+              previous,
               page.events,
               baseline ? "older" : "latest",
               nativeCoverage.current.preserveItemsOutsideCoverage,
@@ -693,6 +696,10 @@ export function useSessionLive({
                   event.type === "snapshot"
                     ? (event.payload.authoritativeTurnIds ?? [])
                     : nativeCoverage.current.authoritativeTurnIds,
+                authoritativeBlockScopes:
+                  event.type === "snapshot"
+                    ? rememberNativeBlockScopes(undefined, event.payload.items ?? [])
+                    : nativeCoverage.current.authoritativeBlockScopes,
                 removedTurnIds: [
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],

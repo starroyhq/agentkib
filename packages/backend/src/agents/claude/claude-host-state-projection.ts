@@ -4,12 +4,29 @@ import type {
   ClaudeManagedRunnerProcess,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
+import type { ClaudeRecord } from "./claude-managed-record";
 import {
   canSteerClaudeQueueItem,
   validClaudeDeviceId,
   type ClaudeHostState,
   type ClaudeSettings,
 } from "./claude-host-state";
+
+export function projectClaudeManagedLiveSource(
+  record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
+  bootId: string,
+  blockScope: unknown,
+) {
+  return {
+    sourceSessionId: record?.nativeId ?? null,
+    workspaceId: record?.workspaceId ?? null,
+    runtimeBootId: bootId,
+    executionMode: "claude-managed",
+    ...(record &&
+      !record.released &&
+      typeof blockScope === "function" && { blockIdentityProjection: true }),
+  };
+}
 
 export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
   return {

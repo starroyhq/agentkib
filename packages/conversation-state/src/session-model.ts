@@ -1,14 +1,16 @@
 import {
   REMOTE_ERROR_CODES,
+  conversationBlockIdentity,
   conversationBlockKey,
   sessionMessageFits,
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
-  foreignConversationPreview,
   mergeConversationItems,
   removeForeignConversationPreviews,
+  removeForeignConversationStreamRows,
   visibleConversationBlock,
+  type NativeBlockScopes,
 } from "./block-overlays";
 import type { ConversationItem } from "./index";
 import type { HistoryPagination } from "./history-pagination";
@@ -52,9 +54,31 @@ function historyResult(items: ConversationEvent[]): ConversationEvent[] {
   assertUniqueConversationBlocks(projection, "history");
   return projection;
 }
+
+/** A verified latest page can reuse a native wire ID after a transcript replacement. */
+export function removeSupersededHistoryRows(
+  previous: ConversationEvent[],
+  incoming: readonly ConversationEvent[],
+): ConversationEvent[] {
+  if (!previous.length) return previous;
+  const currentScopes = new Map<string, string>();
+  for (const item of incoming) {
+    const identity = conversationBlockIdentity(item.block_identity);
+    if (identity && !item.ephemeral) currentScopes.set(item.id, identity.scope);
+  }
+  if (!currentScopes.size) return previous;
+  return previous.filter((item) => {
+    const current = currentScopes.get(item.id);
+    const existing = current && conversationBlockIdentity(item.block_identity);
+    return !existing || existing.scope === current;
+  });
+}
+
 export interface NativeCoverage {
   items: ConversationEvent[];
   authoritativeTurnIds: string[];
+  /** Witnesses carried by the snapshot that declared this coverage. */
+  authoritativeBlockScopes?: NativeBlockScopes;
   removedTurnIds: string[];
   removedItemIds?: string[];
   preserveItemsOutsideCoverage?: boolean;
@@ -97,23 +121,11 @@ export function hasAppliedNewerHistory(
 }
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
   const scope = coverage.historyPagination?.nativeBlockScopes;
-  const matchingNativeTurns = new Set<string>();
-  if (scope?.size) {
-    for (const item of coverage.items) {
-      if (
-        item.ephemeral !== true &&
-        item.turn_id &&
-        scope.has(item.turn_id) &&
-        conversationBlockKey(item) !== undefined &&
-        !foreignConversationPreview(scope, item.turn_id, item.block_identity)
-      )
-        matchingNativeTurns.add(item.turn_id);
-    }
-  }
-  // Coverage of another transcript generation cannot hide verified HTTP rows.
-  const authoritative = coverage.authoritativeTurnIds.filter(
-    (turn) => !scope?.has(turn) || matchingNativeTurns.has(turn),
-  );
+  // A later item upsert cannot add proof to an earlier complete-turn assertion.
+  const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
+    const current = scope?.get(turn);
+    return current === undefined || coverage.authoritativeBlockScopes?.get(turn) === current;
+  });
   const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
   const removed = new Set(coverage.removedTurnIds);
   const removedItems = new Set(coverage.removedItemIds);
@@ -123,7 +135,7 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   let visibleIds: Set<string> | undefined;
   const loaded = historyLookup(history);
   const native = removePersistedOverlays(
-    removeForeignConversationPreviews(coverage.items, scope),
+    removeForeignConversationStreamRows(coverage.items, scope),
     visible,
     coverage.preserveItemsOutsideCoverage,
   ).flatMap((item) => {
@@ -231,6 +243,21 @@ export function mergePersistedHistory(
   );
   assertUniqueConversationBlocks(result, "history");
   return result;
+}
+
+/** Start from HTTP order and retain newer live delivery if it arrived during the read. */
+export function mergeOpeningHistory(
+  previous: ConversationEvent[],
+  incoming: ConversationEvent[],
+  acceptNewScope: boolean,
+  preserveOutsideCoverage: boolean | undefined,
+) {
+  const loaded = acceptNewScope ? removeSupersededHistoryRows(previous, incoming) : previous;
+  const page = acceptNewScope ? incoming : removeSupersededHistoryRows(incoming, previous);
+  return mergeConversationItems(
+    mergeOrderedPersistedHistory(loaded, page, "older", preserveOutsideCoverage),
+    removePersistedOverlays(loaded, page, preserveOutsideCoverage),
+  );
 }
 
 /** Merge one contiguous history page without losing loaded pages or its native order. */

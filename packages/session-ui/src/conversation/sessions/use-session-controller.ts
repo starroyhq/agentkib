@@ -64,8 +64,10 @@ import {
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
+  mergeOpeningHistory,
   mergeOrderedPersistedHistory,
   removePersistedOverlays,
+  removeSupersededHistoryRows,
   mergeNativeCoverage,
   hasAppliedNewerHistory,
   type NativeCoverage,
@@ -1319,6 +1321,11 @@ export function useSessionController<Words extends ControllerWords>(
               // A newer latest read owns its whole projection, not only its
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
+              const sameDelivery = delivered === liveDelivery.current;
+              const previousItems = removeSupersededHistoryRows(
+                previous?.events ?? [],
+                sameDelivery ? history.events : [],
+              );
               // Admission contention does not invalidate loaded history. A
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
@@ -1326,7 +1333,7 @@ export function useSessionController<Words extends ControllerWords>(
                 ? {
                     ...history,
                     events: mergeOrderedPersistedHistory(
-                      previous?.events ?? [],
+                      previousItems,
                       history.events,
                       coverage.historyPagination?.persisted.size ? "latest" : "older",
                       nativeCoverage.current.preserveItemsOutsideCoverage,
@@ -1336,37 +1343,24 @@ export function useSessionController<Words extends ControllerWords>(
                 : mergeLatestPage(previous, history);
               // A read started before a native update must not replace its newer
               // item content or drop a reply appended while that read was pending.
-              const result =
-                delivered !== liveDelivery.current && previous
-                  ? {
-                      ...merged,
-                      events: mergeConversationItems(
-                        merged.events,
-                        removePersistedOverlays(
-                          previous.events,
-                          history.events,
-                          nativeCoverage.current.preserveItemsOutsideCoverage,
-                        ),
-                      ),
-                    }
-                  : {
-                      ...merged,
-                      events: mergeConversationItems(
-                        merged.events,
-                        removePersistedOverlays(
-                          previous?.events.filter((item) => item.ephemeral) ?? [],
-                          history.events,
-                          nativeCoverage.current.preserveItemsOutsideCoverage,
-                        ),
-                      ),
-                    };
+              const result = {
+                ...merged,
+                events: mergeConversationItems(
+                  merged.events,
+                  removePersistedOverlays(
+                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
+                    history.events,
+                    coverage.preserveItemsOutsideCoverage,
+                  ),
+                ),
+              };
               const nextCursor = recordRefreshedHistory(
                 coverage,
                 previous,
                 result,
                 history,
                 attempt.id,
-                delivered === liveDelivery.current,
+                sameDelivery,
               );
               return {
                 ...result,
@@ -1990,18 +1984,11 @@ export function useSessionController<Words extends ControllerWords>(
                 ...(newerHistory && previous ? previous : history),
                 next_cursor: nextCursor,
                 events: mergeNativeCoverage(
-                  mergeConversationItems(
-                    mergeOrderedPersistedHistory(
-                      previous?.events ?? [],
-                      history.events,
-                      "older",
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
-                    removePersistedOverlays(
-                      previous?.events ?? [],
-                      history.events,
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
+                  mergeOpeningHistory(
+                    previous?.events ?? [],
+                    history.events,
+                    !newerHistory && delivered === liveDelivery.current,
+                    nativeCoverage.current.preserveItemsOutsideCoverage,
                   ),
                   nativeCoverage.current,
                 ),

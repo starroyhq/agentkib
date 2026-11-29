@@ -12,4 +12,4 @@
 
 The `native` values are shared by the synthetic CLI and transcript tests. Those tests exercise native block confirmations, request-blob copies, and both a new managed session and a terminal takeover with a 1.13 GB sparse transcript. The sparse file is created in a temporary directory at test time. The fixture carries no real transcript content or paths.
 
-These scenarios fix the baseline from U96 and U113. Future optional block identities can extend the same fixtures while retaining cases without the field.
+The baseline covers U96 and U113. The identity cases also replay a change of transcript generation, reuse of a native wire ID, and a late confirmed block that cannot reinstate earlier coverage. The legacy-history cases pair a complete turn, which retires the preview, with a partial page, which retains it.

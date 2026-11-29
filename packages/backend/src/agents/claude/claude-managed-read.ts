@@ -16,6 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   prepareClaudeSettingsRevision,
+  projectClaudeManagedLiveSource,
   projectClaudeModelOptions,
   projectClaudeQueue,
   projectManagedClaudeSettings,
@@ -5067,12 +5068,10 @@ export class ClaudeManagedReadOwner {
       readIdentitySalt: () => this.store.sessions.identitySalt(),
     });
     if (live.turnOrigin !== "self") live.turnOrigin = "host";
-    live.sourceSessionId = record.nativeId;
-    live.workspaceId = record.workspaceId;
-    live.runtimeBootId = this.bootId;
-    live.executionMode = "claude-managed";
-    if (!record.released && typeof this.sessions.claudeBlockScope === "function")
-      live.blockIdentityProjection = true;
+    Object.assign(
+      live,
+      projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
+    );
     live.permissionMode = "cli-configured";
     live.cliVersion = version;
     if (!runner?.hasWorker && isObject(live.usage))
@@ -5179,13 +5178,7 @@ export class ClaudeManagedReadOwner {
         : {}),
       revision: snapshot.revision + host.revision,
       sessionId: id,
-      sourceSessionId: record?.nativeId ?? null,
-      workspaceId: record?.workspaceId ?? null,
-      runtimeBootId: this.bootId,
-      executionMode: "claude-managed",
-      ...(record &&
-        !record.released &&
-        typeof this.sessions.claudeBlockScope === "function" && { blockIdentityProjection: true }),
+      ...projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
       executionLocation:
         this.#runners.get(id)?.hasWorker || this.#starting.has(id) ? "agentkib" : null,
       ownershipReason: this.#ownershipCache.get(id)?.reason ?? null,

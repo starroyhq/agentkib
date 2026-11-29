@@ -1,8 +1,11 @@
 import {
   createConversationStore,
+  createHistoryPagination,
   groupConversationEvents,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
+  recordLatestHistoryPage,
+  rememberNativeBlockScopes,
   type ConversationEvent,
   type ConversationEventPage,
   type NativeCoverage,
@@ -29,6 +32,7 @@ type ReadSnapshot = {
   live: Record<string, unknown>;
   items: Record<string, unknown>[];
   completeItems: boolean;
+  authoritativeTurnIds?: string[];
 };
 type Coverage = Omit<NativeCoverage, "items">;
 
@@ -40,6 +44,7 @@ function coverageOf(event: Extract<ConversationStreamEvent, { type: "snapshot" }
   const payload = event.payload;
   return {
     authoritativeTurnIds: payload.authoritativeTurnIds ?? [],
+    authoritativeBlockScopes: rememberNativeBlockScopes(undefined, payload.items ?? []),
     removedTurnIds: payload.removedTurnIds ?? [],
     removedItemIds: payload.removedItemIds,
     preserveItemsOutsideCoverage: payload.preserveItemsOutsideCoverage,
@@ -58,6 +63,7 @@ it.each(replay.cases as Scenario[])(
     let store = createConversationStore(sessionId);
     let coverage = emptyCoverage();
     let history: ConversationEvent[] = [];
+    let pagination = createHistoryPagination();
     let subscription: string | undefined;
     const detachedEvents: SessionStreamEvent[] = [];
     let delivered: SessionStreamEvent[] = [];
@@ -77,12 +83,14 @@ it.each(replay.cases as Scenario[])(
         expect(duplicateConversationBlocks(event.payload.items)).toBe(0);
       const previous = store.getSnapshot();
       delivered.push(raw);
-      const next = store.dispatch(event);
+      const next = store.dispatch(event, pagination.nativeBlockScopes);
       expect(next.resyncRequired).toBeUndefined();
       if (next !== previous && event.type === "snapshot") {
         const updated = coverageOf(event);
-        if (updated.historyCacheEpoch && updated.historyCacheEpoch !== coverage.historyCacheEpoch)
+        if (updated.historyCacheEpoch && updated.historyCacheEpoch !== coverage.historyCacheEpoch) {
           history = [];
+          pagination = createHistoryPagination();
+        }
         coverage = updated;
       }
     };
@@ -135,6 +143,7 @@ it.each(replay.cases as Scenario[])(
                 live: payload.live as Record<string, unknown>,
                 items: [...omitted, ...items],
                 completeItems,
+                authoritativeTurnIds: payload.authoritativeTurnIds as string[] | undefined,
               };
               snapshots.set(sessionId, snapshot);
               if (subscription) {
@@ -159,7 +168,9 @@ it.each(replay.cases as Scenario[])(
           }
           case "history":
             history = mergeOrderedPersistedHistory(history, step.page.events, "latest");
+            recordLatestHistoryPage(pagination, step.page);
             store.rememberNativeBlocks(step.page.events);
+            store.reconcileNativeBlockScopes(pagination.nativeBlockScopes);
             break;
           case "resume": {
             const checkpoint = checkpoints[step.after - 1];
@@ -185,12 +196,14 @@ it.each(replay.cases as Scenario[])(
             store = createConversationStore(sessionId);
             coverage = emptyCoverage();
             history = [];
+            pagination = createHistoryPagination();
             delivered = [];
             checkpoints.length = 0;
             break;
           case "check": {
             const items = mergeNativeCoverage(history, {
               ...coverage,
+              historyPagination: pagination,
               items: store.getSnapshot().items,
             });
             expect(duplicateConversationBlocks(items)).toBe(0);

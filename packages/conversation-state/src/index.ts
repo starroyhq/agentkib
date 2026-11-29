@@ -8,10 +8,10 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
-  foreignConversationPreview,
+  foreignConversationBlock,
   mergeConversationItems,
   reconcileConversationSnapshot,
-  removeForeignConversationPreviews,
+  removeForeignConversationStreamRows,
   rememberSettledBlocks,
   visibleConversationBlock,
   type NativeBlockScopes,
@@ -19,7 +19,7 @@ import {
 
 export { nativeIdOfClaudeFollowerTool };
 export { duplicateConversationBlocks } from "@agentkib/runtime-protocol";
-export { mergeConversationItems };
+export { mergeConversationItems, rememberNativeBlockScopes } from "./block-overlays";
 
 /** Transport-independent conversation state shared by desktop and Remote. */
 export interface ConversationItem {
@@ -208,7 +208,7 @@ export function reduceSessionStreamEvent<Live extends object>(
       [],
       reconcileConversationSnapshot(
         state.items,
-        removeForeignConversationPreviews(
+        removeForeignConversationStreamRows(
           event.payload.items ?? [],
           sameBlockSource ? nativeBlockScopes : undefined,
         ),
@@ -260,12 +260,10 @@ export function reduceSessionStreamEvent<Live extends object>(
       const item = event.payload;
       if (item.ephemeral === true && item.block_identity === null)
         return { ...next, items: withdrawUnprovedBlock(state.items, item.id) };
+      if (foreignConversationBlock(nativeBlockScopes, item.turn_id, item.block_identity))
+        return next;
       const key = conversationBlockKey(item);
-      if (
-        item.ephemeral === true &&
-        ((key !== undefined && state.settledBlocks?.has(key)) ||
-          foreignConversationPreview(nativeBlockScopes, item.turn_id, item.block_identity))
-      )
+      if (item.ephemeral === true && key !== undefined && state.settledBlocks?.has(key))
         return next;
       const settledBlocks = rememberSettledBlocks(state.settledBlocks, [item]);
       return {
@@ -284,7 +282,7 @@ export function reduceSessionStreamEvent<Live extends object>(
       if (block_identity === null && itemId)
         return { ...next, items: withdrawUnprovedBlock(state.items, itemId) };
       const identity = conversationBlockIdentity(block_identity);
-      if (foreignConversationPreview(nativeBlockScopes, turnId, identity)) return next;
+      if (foreignConversationBlock(nativeBlockScopes, turnId, identity)) return next;
       if (block_identity !== undefined && (identity?.kind !== "text" || !itemId)) return next;
       const key = identity
         ? conversationBlockKey({ kind: "agent-message", block_identity: identity })
@@ -362,9 +360,9 @@ export function createConversationStore<Live extends object = Record<string, unk
       const settledBlocks = rememberSettledBlocks(state.settledBlocks, items);
       if (settledBlocks !== state.settledBlocks) state = { ...state, settledBlocks };
     },
-    /** Reconcile stream-held previews with the most recent accepted HTTP history. */
+    /** Reconcile stream-held rows with the most recent accepted HTTP history. */
     reconcileNativeBlockScopes(scopes: NativeBlockScopes | undefined) {
-      const items = removeForeignConversationPreviews(state.items, scopes);
+      const items = removeForeignConversationStreamRows(state.items, scopes);
       if (items !== state.items) publish({ ...state, items });
       return state;
     },

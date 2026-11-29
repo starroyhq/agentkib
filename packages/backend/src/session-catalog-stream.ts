@@ -424,7 +424,11 @@ export class SessionCatalogStream {
     started: number;
   };
 
-  constructor(live: RecordValue, scope?: ScopeStamp) {
+  constructor(
+    live: RecordValue,
+    scope?: ScopeStamp,
+    private readonly onActivityReconcile?: () => void,
+  ) {
     this.#scope = scope;
     this.index(live);
   }
@@ -496,6 +500,11 @@ export class SessionCatalogStream {
     this.#dueAt = Math.min(this.#dueAt, dueAt);
   }
 
+  #reconcileActivity(full = false) {
+    this.onActivityReconcile?.();
+    this.invalidate(undefined, full);
+  }
+
   update(
     live: RecordValue,
     sessionId: string,
@@ -511,12 +520,12 @@ export class SessionCatalogStream {
     if (!continuation) return;
     if (!isDeepStrictEqual(this.#scope, scope)) {
       this.#fast.clear();
-      this.invalidate(undefined, false);
+      this.#reconcileActivity();
       return;
     }
     if (typeof observed.workspaceId === "string" && observed.workspaceId !== row.workspace_id) {
       this.#fast.delete(sessionId);
-      this.invalidate(undefined, false);
+      this.#reconcileActivity();
       return;
     }
     const current = isCatalogRecord(row.continuation) ? row.continuation.status : undefined;
@@ -528,7 +537,7 @@ export class SessionCatalogStream {
     ) {
       if (isDeepStrictEqual(pending?.continuation, continuation)) return;
       if (!pending && this.#fast.size >= MAX_CATALOG_UPDATES) {
-        this.invalidate(undefined, false);
+        this.#reconcileActivity();
         return;
       }
       const update = rowUpdate(row, {
@@ -551,7 +560,7 @@ export class SessionCatalogStream {
       row.externalTurn ||
       (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES)
     ) {
-      this.invalidate(undefined, !row.externalTurn);
+      this.#reconcileActivity(!row.externalTurn);
       return;
     }
     if (isDeepStrictEqual(row.continuation, continuation)) this.#updates.delete(sessionId);

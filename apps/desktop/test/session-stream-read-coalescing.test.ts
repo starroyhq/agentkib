@@ -794,6 +794,45 @@ describe("session stream snapshot reads", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it.each(["scope", "workspace", "external turn", "overflow"])(
+    "retires a cached projection before activity reconciliation for %s",
+    async (change) => {
+      vi.useFakeTimers();
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const rows = Array.from({ length: change === "overflow" ? 258 : 1 }, (_, index) => ({
+        id: `session-${index}`,
+        agent: "claude-code",
+        workspace_id: "workspace",
+        continuation: { status: "idle" },
+        ...(change === "external turn" && { externalTurn: { turnId: "native" } }),
+      }));
+      const catalog = new SessionCatalogRead();
+      const reader = vi.fn().mockResolvedValue({ sessions: rows });
+      const hub = new SessionStreamHub(
+        "boot",
+        async () => catalogSnapshot(rows),
+        vi.fn(),
+        undefined,
+        () => scope,
+        (updates) => catalog.continuationChanged(updates),
+      );
+      hubs.push(hub);
+      await hub.subscribe("");
+      await catalog.read(reader);
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledOnce();
+      if (change === "scope") scope = { ...scope, attribution: 2 };
+      for (const row of rows) {
+        hub.catalogContinuation(row.id, {
+          status: "running",
+          workspaceId: change === "workspace" ? "moved" : row.workspace_id,
+        });
+      }
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("shares a catalog read until a mutation, then waits for a fresh serialized projection", async () => {
     const first = deferred<string>();
     const second = deferred<string>();

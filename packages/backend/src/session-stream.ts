@@ -275,7 +275,9 @@ export class SessionStreamHub {
         replay: [],
         replayBytes: 0,
         nextPollAt: Date.now() + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS),
-        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live, scope) }),
+        ...(!sessionId && {
+          catalog: new SessionCatalogStream(snapshot.live, scope, () => this.patchCatalog?.(null)),
+        }),
         removedItemIds: new Set(),
         removedTurnIds: new Set(),
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),

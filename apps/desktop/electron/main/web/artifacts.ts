@@ -19,6 +19,7 @@ import {
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { HttpError } from "./http-error";
+import type { WorkspaceFileLease } from "./workspace-file-scope";
 
 export interface ArtifactScope {
   deviceId: string;
@@ -66,8 +67,12 @@ export interface ArtifactOptions {
   additionalAppOrigins?: string[];
   /** Main-process supplied Electron origin, never accepted from remote configuration. */
   desktopAppOrigin?: string;
-  authorize: (scope: ArtifactScope, verifyRegistry?: boolean) => Promise<ArtifactGrant>;
-  workspaceConfirmation?: () => Promise<(() => Promise<void>) | undefined>;
+  authorize: (
+    scope: ArtifactScope,
+    verifyRegistry?: boolean,
+    lease?: WorkspaceFileLease,
+  ) => Promise<ArtifactGrant>;
+  workspaceLease?: () => Promise<WorkspaceFileLease | undefined>;
   /** Only for local integration tests; never permits plain HTTP on LAN addresses. */
   allowHttpLoopback?: boolean;
   now?: () => number;
@@ -439,9 +444,13 @@ export class ArtifactService {
     this.previewOrigin = previewOrigin;
     this.additionalAppOrigins = additional;
   }
-  private async binding(scope: ArtifactScope, verifyRegistry?: boolean): Promise<Binding> {
+  private async binding(
+    scope: ArtifactScope,
+    lease?: WorkspaceFileLease,
+    verifyRegistry?: boolean,
+  ): Promise<Binding> {
     if (!scope.deviceId || !scope.workspaceId) reject(403, REMOTE_ERROR_CODES.artifactAccessDenied);
-    const grant = await this.options.authorize({ ...scope }, verifyRegistry);
+    const grant = await this.options.authorize({ ...scope }, verifyRegistry, lease);
     if (!grant || !grant.root || !grant.epoch) reject(403, REMOTE_ERROR_CODES.artifactAccessDenied);
     const root = await realpath(grant.root).catch(() =>
       reject(404, REMOTE_ERROR_CODES.artifactRootUnavailable),
@@ -466,8 +475,8 @@ export class ArtifactService {
       left.epoch === right.epoch
     );
   }
-  private async check(binding: Binding, verifyRegistry?: boolean) {
-    if (!this.sameBinding(binding, await this.binding(binding.scope, verifyRegistry)))
+  private async check(binding: Binding, lease?: WorkspaceFileLease, verifyRegistry?: boolean) {
+    if (!this.sameBinding(binding, await this.binding(binding.scope, lease, verifyRegistry)))
       reject(403, REMOTE_ERROR_CODES.artifactAccessChanged);
   }
   private recordKey(binding: Binding, path: string) {
@@ -501,12 +510,12 @@ export class ArtifactService {
     }
     return id;
   }
-  private async record(scope: ArtifactScope, id: string) {
+  private async record(scope: ArtifactScope, id: string, lease?: WorkspaceFileLease) {
     const record = this.records.get(id);
     if (!record || scopeKey(record.scope) !== scopeKey(scope))
       reject(404, REMOTE_ERROR_CODES.artifactNotFound);
     this.touch(id, record);
-    await this.check(record);
+    await this.check(record, lease);
     return record;
   }
   private async inspect(binding: Binding, path: string) {
@@ -542,6 +551,7 @@ export class ArtifactService {
     binding: Binding,
     path: string,
     expectedRevision?: string,
+    lease?: WorkspaceFileLease,
     verifyGrant = true,
   ): Promise<Opened> {
     const before = await this.inspect(binding, path);
@@ -563,15 +573,21 @@ export class ArtifactService {
         revisionOf(after.stat) !== revision
       )
         reject(409, REMOTE_ERROR_CODES.artifactChanged);
-      if (verifyGrant) await this.check(binding);
+      if (verifyGrant) await this.check(binding, lease);
       return { handle, revision, size: stat.size };
     } catch (error) {
       await handle.close();
       throw error;
     }
   }
-  private async snapshot(binding: Binding, path: string, maxBytes: number, verifyGrant = true) {
-    const opened = await this.openFile(binding, path, undefined, verifyGrant);
+  private async snapshot(
+    binding: Binding,
+    path: string,
+    maxBytes: number,
+    lease?: WorkspaceFileLease,
+    verifyGrant = true,
+  ) {
+    const opened = await this.openFile(binding, path, undefined, lease, verifyGrant);
     try {
       if (opened.size > maxBytes) reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
       // A file can grow after fstat; do not let readFile allocate without a bound.
@@ -589,14 +605,20 @@ export class ArtifactService {
       }
       if (revisionOf(await opened.handle.stat()) !== opened.revision)
         reject(409, REMOTE_ERROR_CODES.artifactChanged);
-      if (verifyGrant) await this.check(binding);
+      if (verifyGrant) await this.check(binding, lease);
       return { bytes, revision: opened.revision };
     } finally {
       await opened.handle.close();
     }
   }
-  async list(scope: ArtifactScope, directoryId?: string): Promise<ArtifactListing> {
-    const binding = directoryId ? await this.record(scope, directoryId) : await this.binding(scope);
+  async list(
+    scope: ArtifactScope,
+    directoryId?: string,
+    lease?: WorkspaceFileLease,
+  ): Promise<ArtifactListing> {
+    const binding = directoryId
+      ? await this.record(scope, directoryId, lease)
+      : await this.binding(scope, lease);
     const path = "path" in binding ? (binding.path as string) : "";
     const directory = await this.inspect(binding, path);
     if (!directory.stat.isDirectory()) reject(400, REMOTE_ERROR_CODES.artifactNotDirectory);
@@ -622,7 +644,7 @@ export class ArtifactService {
         if (!(error instanceof ArtifactError && [403, 404].includes(error.status))) throw error;
       }
     }
-    await this.check(binding);
+    await this.check(binding, lease);
     return {
       directoryId: this.remember(binding, path),
       ...(path
@@ -636,14 +658,20 @@ export class ArtifactService {
       entries,
     };
   }
-  async readText(scope: ArtifactScope, artifactId: string, expectedRevision?: string) {
-    const record = await this.record(scope, artifactId);
+  async readText(
+    scope: ArtifactScope,
+    artifactId: string,
+    expectedRevision?: string,
+    lease?: WorkspaceFileLease,
+  ) {
+    const record = await this.record(scope, artifactId, lease);
     if (!["text", "html"].includes(kindFor(record.path)))
       reject(415, REMOTE_ERROR_CODES.artifactNotText);
     const snapshot = await this.snapshot(
       record,
       record.path,
       this.options.maxTextBytes ?? 1024 * 1024,
+      lease,
     );
     if (expectedRevision && snapshot.revision !== expectedRevision)
       reject(409, REMOTE_ERROR_CODES.artifactChanged);
@@ -668,7 +696,7 @@ export class ArtifactService {
       reject(403, REMOTE_ERROR_CODES.artifactPathDenied);
     const revision = revisionOf(inspected.stat);
     if (revision !== expectedRevision) reject(409, REMOTE_ERROR_CODES.artifactChanged);
-    await this.check(record, true);
+    await this.check(record, undefined, true);
     return {
       kind: inspected.stat.isDirectory() ? ("directory" as const) : ("file" as const),
       relativePath: record.path,
@@ -683,9 +711,14 @@ export class ArtifactService {
    * root or in a directory the root never serves (a hidden worktree, for example),
    * relative references are skipped rather than matched against a different checkout.
    */
-  async resolveReferences(scope: ArtifactScope, references: string[], directory?: string) {
+  async resolveReferences(
+    scope: ArtifactScope,
+    references: string[],
+    directory?: string,
+    lease?: WorkspaceFileLease,
+  ) {
     if (references.length > 100) reject(413, REMOTE_ERROR_CODES.artifactReferenceLimit);
-    const binding = await this.binding(scope);
+    const binding = await this.binding(scope, lease);
     // "" places relative references at the root; undefined means they cannot be placed.
     let base: string | undefined = "";
     if (directory !== undefined) {
@@ -729,7 +762,7 @@ export class ArtifactService {
         }
       }
     }
-    await this.check(binding);
+    await this.check(binding, lease);
     return results;
   }
   /** An absolute path as a slash-separated path under the root, or undefined outside it. */
@@ -745,13 +778,13 @@ export class ArtifactService {
   async issueTicket(
     scope: ArtifactScope,
     input: ArtifactTicketOptions,
-    confirmWorkspace?: () => Promise<void>,
+    lease?: WorkspaceFileLease,
   ) {
     // Preparing snapshots also consumes memory before a ticket is published.
     if (this.preparingTickets >= 2) reject(429, REMOTE_ERROR_CODES.artifactPreparationBusy);
     this.preparingTickets++;
     try {
-      return await this.prepareTicket(scope, input, confirmWorkspace);
+      return await this.prepareTicket(scope, input, lease);
     } finally {
       this.preparingTickets--;
     }
@@ -759,12 +792,12 @@ export class ArtifactService {
   private async prepareTicket(
     scope: ArtifactScope,
     input: ArtifactTicketOptions,
-    confirmWorkspace?: () => Promise<void>,
+    lease?: WorkspaceFileLease,
   ) {
     this.expire();
     if (this.tickets.size >= (this.options.maxTickets ?? 32))
       reject(429, REMOTE_ERROR_CODES.artifactTicketLimit);
-    const record = await this.record(scope, input.artifactId);
+    const record = await this.record(scope, input.artifactId, lease);
     const inspected = await this.inspect(record, record.path);
     if (!inspected.stat.isFile()) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
     const kind = kindFor(record.path);
@@ -775,7 +808,9 @@ export class ArtifactService {
       reject(409, REMOTE_ERROR_CODES.artifactChanged);
     let bundle: Map<string, BundleFile> | undefined;
     if (kind === "html" && !input.download) {
-      const rootRecord = input.bundleRootId ? await this.record(scope, input.bundleRootId) : record;
+      const rootRecord = input.bundleRootId
+        ? await this.record(scope, input.bundleRootId, lease)
+        : record;
       const bundleRoot = input.bundleRootId
         ? rootRecord.path
         : dirname(record.path) === "."
@@ -815,7 +850,7 @@ export class ArtifactService {
             continue;
           }
           if (bundle!.size >= maxFiles) reject(413, REMOTE_ERROR_CODES.artifactBundleTooLarge);
-          const snapshot = await this.snapshot(record, child, maxBytes - total, false);
+          const snapshot = await this.snapshot(record, child, maxBytes - total, lease, false);
           if (
             child === record.path &&
             input.expectedRevision &&
@@ -837,11 +872,11 @@ export class ArtifactService {
         hash.update(JSON.stringify([path, file.bytes.length])).update(file.bytes);
       revision = hash.digest("hex");
     } else {
-      const opened = await this.openFile(record, record.path, revision);
+      const opened = await this.openFile(record, record.path, revision, lease);
       await opened.handle.close();
     }
-    await this.check(record);
-    await confirmWorkspace?.();
+    await this.check(record, lease);
+    if (lease) await lease.confirm();
     const ttlMs = input.ttlMs ?? 10 * 60_000;
     if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 30 * 60_000)
       reject(400, REMOTE_ERROR_CODES.artifactInvalidTtl);
@@ -977,8 +1012,8 @@ export class ArtifactService {
     const ticket = this.tickets.get(match[1]);
     if (!ticket) reject(410, REMOTE_ERROR_CODES.artifactTicketExpired);
     this.reserveRequest(res, ticket.scope.deviceId);
-    const confirmWorkspace = await this.options.workspaceConfirmation?.();
-    await this.check(ticket);
+    const lease = this.options.workspaceLease ? await this.options.workspaceLease() : undefined;
+    await this.check(ticket, lease);
     const origin = req.headers.origin;
     if (
       origin &&
@@ -1022,7 +1057,7 @@ export class ArtifactService {
         requested.some((header) => !["range", "if-range"].includes(header))
       )
         reject(403, REMOTE_ERROR_CODES.artifactInvalidPreflight);
-      await confirmWorkspace?.();
+      if (lease) await lease.confirm();
       if (ticket.expiresAt <= this.now() || this.tickets.get(match[1]) !== ticket)
         reject(410, REMOTE_ERROR_CODES.artifactTicketExpired);
       res.writeHead(204, {
@@ -1039,8 +1074,9 @@ export class ArtifactService {
     let opened: Opened | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (!bundleFile) opened = await this.openFile(ticket, ticket.filePath, ticket.revision);
-      await confirmWorkspace?.();
+      if (!bundleFile)
+        opened = await this.openFile(ticket, ticket.filePath, ticket.revision, lease);
+      if (lease) await lease.confirm();
       const size = bundleFile?.bytes.length ?? opened!.size;
       let range: { start: number; end: number } | undefined;
       if (
@@ -1077,7 +1113,7 @@ export class ArtifactService {
       const revalidate = async () => {
         if (this.now() >= nextGrantCheck) {
           // Each periodic check compares the ticket to its current root and grant.
-          await this.check(ticket, true);
+          await this.check(ticket, undefined, true);
           nextGrantCheck = this.now() + 1000;
         }
         if (this.tickets.get(match[1]) !== ticket || ticket.expiresAt <= this.now())

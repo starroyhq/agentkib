@@ -1,5 +1,9 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  type ScopeRegistry,
+} from "@agentkib/runtime-protocol";
 import { ArtifactError, type ArtifactScope, type ArtifactService } from "./artifacts";
 import { HttpError } from "./http-error";
 import { LivePreviewError, LivePreviewService } from "./live-preview";
@@ -14,15 +18,26 @@ export async function readScopeRegistry(replica: HostScopeReplica, verified = fa
   }
 }
 
-/** Take a lease before using locally supplied content, and confirm it before returning. */
-export async function workspaceFileConfirmation(replica?: HostScopeReplica) {
+export interface WorkspaceFileLease {
+  readonly workspaces: ReadonlyArray<Readonly<ScopeRegistry["workspaces"][number]>>;
+  readonly confirm: () => Promise<void>;
+}
+
+/** Use these roots for the entire read and confirm the same snapshot at egress. */
+export async function workspaceFileLease(
+  replica?: HostScopeReplica,
+  verified = false,
+): Promise<WorkspaceFileLease | undefined> {
   if (!replica) return;
-  const snapshot = await readScopeRegistry(replica);
-  return async () => {
-    const unchanged = await replica.confirm(snapshot).catch(() => {
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable);
-    });
-    if (!unchanged) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+  const snapshot = await readScopeRegistry(replica, verified);
+  return {
+    workspaces: snapshot.workspaces,
+    async confirm() {
+      const unchanged = await replica.confirm(snapshot).catch(() => {
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable);
+      });
+      if (!unchanged) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    },
   };
 }
 
@@ -75,11 +90,12 @@ export async function resolveArtifactReference(
   scope: ArtifactScope,
   value: string,
   directory?: string,
+  lease?: WorkspaceFileLease,
 ) {
   // A missing or inaccessible reference deliberately returns the same answer.
   const reference = fileReferencePath(value);
   const [artifact] = reference
-    ? await artifacts.resolveReferences(scope, [reference], directory)
+    ? await artifacts.resolveReferences(scope, [reference], directory, lease)
     : [];
   return { artifact: artifact ?? null };
 }
@@ -89,11 +105,12 @@ export async function resolveArtifactPage(
   scope: ArtifactScope,
   page: { events: { content?: string }[]; next_cursor?: string },
   directory?: string,
+  lease?: WorkspaceFileLease,
 ) {
   const refs = [
     ...new Set(page.events.flatMap((event) => fileReferenceTargets(event.content ?? ""))),
   ].slice(0, 100);
-  const found = await artifacts.resolveReferences(scope, refs, directory);
+  const found = await artifacts.resolveReferences(scope, refs, directory, lease);
   return {
     artifacts: found.filter(
       (item, index) => found.findIndex((other) => other.id === item.id) === index,

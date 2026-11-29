@@ -37,7 +37,7 @@ export function attachHostScopeReplica(
     onChange,
   });
   runtime.on("ready", ({ boot }: RuntimeHandshakeResult) => {
-    // Older backends omitted boot and do not have registry RPCs.
+    // Legacy fallback for backends without a runtime boot ID or registry RPCs.
     supported = Boolean(boot);
     if (boot) replica.connect(boot);
     else replica.disconnect();

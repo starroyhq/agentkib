@@ -2,7 +2,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -56,7 +56,10 @@ describe("host workspace registry routes", () => {
     vi.restoreAllMocks();
   });
 
-  async function createHost(name: string, { pushRelay = false, managedOptions = false } = {}) {
+  async function createHost(
+    name: string,
+    { pushRelay = false, managedOptions = false, legacyRuntime = false } = {},
+  ) {
     const runtime = new EventEmitter();
     const methods: string[] = [];
     let subscriptions = 0;
@@ -100,7 +103,7 @@ describe("host workspace registry routes", () => {
     };
     const hub = new ConversationHub(request);
     const scopeReplica = attachHostScopeReplica(runtime, request, () => hub.scopesChanged());
-    runtime.emit("ready", { boot: registry.boot });
+    runtime.emit("ready", legacyRuntime ? {} : { boot: registry.boot });
     const service = new WebAccessService({
       dataDir: join(directory, name),
       staticDir: directory,
@@ -195,8 +198,9 @@ describe("host workspace registry routes", () => {
       .value;
     const paired = await post("/pair", { code, name: "Fixture phone" });
     expect(paired.status).toBe(200);
-    expect(await paired.json()).toMatchObject({ status: "approved" });
-    return { get, post, runtime, methods, service };
+    const pairing = await paired.json();
+    expect(pairing).toMatchObject({ status: "approved", device: { id: expect.any(String) } });
+    return { get, post, runtime, methods, service, scopeReplica, deviceId: pairing.device.id };
   }
 
   function removeWorkspace() {
@@ -402,6 +406,120 @@ describe("host workspace registry routes", () => {
     expect(await stale.json()).toEqual({ error: REMOTE_ERROR_CODES.accessChanged });
     expect(host.methods).not.toContain(RUNTIME_METHODS.listWorkspaces);
   });
+
+  it("uses the confirmed workspace root throughout a file read even if the replica refreshes", async () => {
+    const host = await createHost("host");
+    const initial = registry;
+    const alternateRoot = join(directory, "alternate");
+    await mkdir(alternateRoot);
+    await writeFile(join(alternateRoot, "alternate-note.md"), "Alternate workspace note");
+
+    const replica = host.scopeReplica()!;
+    await replica.current();
+    const readRegistry = replica.current.bind(replica);
+    vi.spyOn(replica, "current").mockImplementationOnce(() => {
+      const snapshot = readRegistry();
+      registry = {
+        ...initial,
+        registry: initial.registry + 1,
+        digest: "alternate",
+        workspaces: [{ ...initial.workspaces[0], path: alternateRoot }],
+      };
+      host.runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, registry);
+      return snapshot;
+    });
+    beforeVersionRead.mockImplementationOnce(async () => {
+      registry = { ...initial, registry: initial.registry + 2 };
+    });
+
+    const response = await host.get(`/files/list?workspaceId=${workspaceId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      entries: [expect.objectContaining({ name: "note.md" })],
+    });
+    expect(host.methods.filter((method) => method === RUNTIME_METHODS.scopeRegistry)).toHaveLength(
+      1,
+    );
+  });
+
+  it("keeps the confirmed file read when the workspace only changes its name", async () => {
+    const host = await createHost("host");
+    beforeVersionRead.mockImplementationOnce(async () => {
+      registry = {
+        ...registry,
+        registry: registry.registry + 1,
+        workspaces: [{ ...registry.workspaces[0], name: "Renamed" }],
+      };
+    });
+
+    const response = await host.get(`/files/list?workspaceId=${workspaceId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      entries: [expect.objectContaining({ name: "note.md" })],
+    });
+    const listing = await host.get("/files/workspaces");
+    expect(await listing.json()).toEqual({ workspaces: [{ id: workspaceId, name: "Renamed" }] });
+  });
+
+  it.each([
+    { name: "workspace display", path: "/files/workspaces", legacyRuntime: false },
+    {
+      name: "legacy file listing",
+      path: `/files/list?workspaceId=${workspaceId}`,
+      legacyRuntime: true,
+    },
+  ])(
+    "publishes $name synchronously after the last device check",
+    async ({ path, legacyRuntime }) => {
+      const host = await createHost("host", { legacyRuntime });
+      type Credential = { device: { id: string } };
+      const hooks = host.service as unknown as {
+        readFiles: (...args: unknown[]) => Promise<unknown>;
+        grant: (hash: string, permission?: string) => unknown;
+        json: (response: ServerResponse, status: number, body: unknown) => void;
+        credentials: Credential[];
+        revokeCredentials: (credentials: Credential[], source: "device-revoked") => Promise<void>;
+      };
+      const credential = hooks.credentials.find(({ device }) => device.id === host.deviceId)!;
+      let readFinished = false;
+      const readFiles = hooks.readFiles.bind(hooks);
+      vi.spyOn(hooks, "readFiles").mockImplementation(async (...args) => {
+        const result = await readFiles(...args);
+        readFinished = true;
+        return result;
+      });
+      const order: string[] = [];
+      let queued = false;
+      let revocation: Promise<void> | undefined;
+      const grant = hooks.grant.bind(hooks);
+      vi.spyOn(hooks, "grant").mockImplementation((hash, permission) => {
+        const device = grant(hash, permission);
+        if (readFinished && permission === "files" && !queued) {
+          queued = true;
+          queueMicrotask(() => {
+            revocation = hooks.revokeCredentials([credential], "device-revoked");
+            order.push("revoke");
+          });
+        }
+        return device;
+      });
+      const json = hooks.json.bind(hooks);
+      vi.spyOn(hooks, "json").mockImplementation((response, status, body) => {
+        if (status === 200) order.push("reply");
+        json(response, status, body);
+      });
+
+      host.methods.length = 0;
+      const response = await host.get(path);
+      expect(response.status).toBe(200);
+      await response.json();
+      await revocation;
+      expect(order).toEqual(["reply", "revoke"]);
+      expect(host.methods).not.toContain(RUNTIME_METHODS.scopeRegistry);
+      expect(host.methods).not.toContain(RUNTIME_METHODS.scopeVersion);
+      expect((await host.get(path)).status).toBe(401);
+    },
+  );
 
   it("rechecks registration before serving preview bytes for an existing ticket", async () => {
     const host = await createHost("host");

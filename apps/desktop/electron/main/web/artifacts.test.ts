@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { REMOTE_ERROR_CODES, type ScopeRegistry } from "@agentkib/runtime-protocol";
 import { ArtifactError, ArtifactService, parseByteRange, type ArtifactScope } from "./artifacts";
 import { HostScopeReplica } from "./scope-replica";
-import { readScopeRegistry, workspaceFileConfirmation } from "./workspace-file-scope";
+import { readScopeRegistry, workspaceFileLease } from "./workspace-file-scope";
 
 describe("authorized project artifacts", () => {
   let directory: string, root: string, outside: string, origin: string;
@@ -239,9 +239,10 @@ describe("authorized project artifacts", () => {
         allowHttpLoopback: true,
         bytesPerSecond: 1024 * 1024,
         now: () => now,
-        workspaceConfirmation: () => workspaceFileConfirmation(replica),
-        authorize: async ({ workspaceId }, verifyRegistry) => {
-          const { workspaces } = await readScopeRegistry(replica, verifyRegistry);
+        workspaceLease: () => workspaceFileLease(replica),
+        authorize: async ({ workspaceId }, verifyRegistry, lease) => {
+          const workspaces =
+            lease?.workspaces ?? (await readScopeRegistry(replica, verifyRegistry)).workspaces;
           const workspace = workspaces.find(({ id }) => id === workspaceId);
           if (!workspace) throw new ArtifactError(403, REMOTE_ERROR_CODES.workspaceNotAuthorized);
           return { root: workspace.path, epoch };
@@ -276,6 +277,35 @@ describe("authorized project artifacts", () => {
       else await expect(drain()).resolves.toBe(size);
     },
   );
+  it("uses the response lease's registration to admit ticket issuance and preview", async () => {
+    service.clear();
+    const lease = { workspaces: [], confirm: vi.fn(async () => {}) };
+    service = new ArtifactService({
+      previewOrigin: origin,
+      appOrigin: "http://localhost:1422",
+      allowHttpLoopback: true,
+      workspaceLease: async () => lease,
+      authorize: async ({ workspaceId }, _verifyRegistry, requestLease) => {
+        const rows = requestLease?.workspaces ?? [{ id: "project", name: "Project", path: root }];
+        const workspace = rows.find(({ id }) => id === workspaceId);
+        if (!workspace) throw new ArtifactError(403, REMOTE_ERROR_CODES.workspaceNotAuthorized);
+        return { root: workspace.path, epoch };
+      },
+    });
+    await writeFile(join(root, "report.txt"), "test report");
+    const file = await entry("report.txt");
+    await expect(service.issueTicket(scope, { artifactId: file.id }, lease)).rejects.toMatchObject({
+      code: REMOTE_ERROR_CODES.workspaceNotAuthorized,
+    });
+
+    const ticket = await service.issueTicket(scope, { artifactId: file.id });
+    const preview = await http(ticket.url);
+    expect(preview.status).toBe(403);
+    expect(JSON.parse(preview.body.toString())).toEqual({
+      code: REMOTE_ERROR_CODES.workspaceNotAuthorized,
+    });
+    expect(lease.confirm).not.toHaveBeenCalled();
+  });
   it("resolves only existing allowed references and never expands the granted root", async () => {
     await writeFile(join(root, "plot.png"), "png");
     await writeFile(join(root, ".env"), "secret");

@@ -360,7 +360,7 @@ async function run() {
     await record("install " + previousVersion);
     const executable = mac
       ? await installMac(root, oldAsset.file)
-      : (await windows("install", root, "-Installer", oldAsset.file)).stdout.trim();
+      : (await windows("install", root, "-Installer", oldAsset.file, "-ExpectedVersion", previousVersion)).stdout.trim();
     const bundle = mac ? path.resolve(executable, "../../..") : undefined;
     if (mac) report.initialSignature = await verifyMac(bundle, previousVersion);
 

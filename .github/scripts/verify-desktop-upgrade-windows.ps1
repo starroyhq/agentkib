@@ -252,8 +252,8 @@ function Wait-ForRestartedWindow([string] $Path, [int] $OriginalPid, [string] $T
 }
 
 if ($Action -eq "install") {
-  if (!$Installer -or (Test-Path -LiteralPath $installLocation)) {
-    throw "Install requires the v0.35.0 NSIS installer and an empty installation path."
+  if (!$Installer -or $ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or (Test-Path -LiteralPath $installLocation)) {
+    throw "Install requires the selected stable NSIS installer and an empty installation path."
   }
   $installerFile = (Get-Item -LiteralPath $Installer).FullName
   $installerSignature = Get-VerifiedSignature $installerFile
@@ -262,17 +262,17 @@ if ($Action -eq "install") {
   try {
     if (!$installProcess.WaitForExit(120000)) {
       $installProcess.Kill($true)
-      throw "v0.35.0 NSIS installer timed out."
+      throw "v$ExpectedVersion NSIS installer timed out."
     }
     if ($installProcess.ExitCode -ne 0) {
-      throw "v0.35.0 NSIS installer exited with code $($installProcess.ExitCode)."
+      throw "v$ExpectedVersion NSIS installer exited with code $($installProcess.ExitCode)."
     }
   } finally {
     $installProcess.Dispose()
   }
 
   $initial = [ordered]@{
-    version = Get-VerifiedVersion $executable "0.35.0"
+    version = Get-VerifiedVersion $executable $ExpectedVersion
     installerSignature = $installerSignature
     installedSignature = Get-VerifiedSignature $executable
   }

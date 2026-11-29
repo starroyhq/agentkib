@@ -59,6 +59,7 @@ const MAX_EVENTS = 256;
 // The existing 250ms pump skips these ticks before retrying: about 1/2/4/8s.
 const RECONNECT_BACKOFF_TICKS = [3, 7, 15, 31];
 const INITIAL_SNAPSHOT_TIMEOUT_MS = 2_000;
+const MAX_PENDING_SNAPSHOT_REQUESTS = 2;
 // First discovery also needs to recover when the terminal predates AgentKib.
 // Keep looking while idle, at most once every 30s after the initial backoff.
 const AUTO_BACKOFF_TICKS = [3, 7, 15, 31, 63, 119];
@@ -1127,30 +1128,34 @@ async function request($, state, path, body, authenticated = true) {
   const generation = state.generation;
   const connection = state.connection;
   const initialSnapshot = path === "/v1/events" && connection?.initialSnapshot;
-  let response;
-  try {
-    const fetch = $.http.fetch(`http://localhost${path}`, {
-      socketPath: state.socketPath,
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(authenticated ? { Authorization: `Bearer ${state.connection?.token ?? ""}` } : {}),
-      },
-      body: JSON.stringify(body),
-    });
-    response = initialSnapshot
-      ? await Promise.race([fetch, $.clock.sleep(INITIAL_SNAPSHOT_TIMEOUT_MS)])
-      : await fetch;
-  } catch {
-    if (
-      !initialSnapshot &&
-      state.generation === generation &&
-      state.connection === connection &&
-      !state.closed
-    )
-      state.needsReconnect = true;
-    throw new Error("bridge-unavailable");
-  }
+  const fetch = async () => {
+    try {
+      return await $.http.fetch(`http://localhost${path}`, {
+        socketPath: state.socketPath,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authenticated ? { Authorization: `Bearer ${connection?.token ?? ""}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      // A late failure from a timed-out request cannot retire an acknowledged lease.
+      if (
+        (!initialSnapshot || connection.initialSnapshot) &&
+        state.generation === generation &&
+        state.connection === connection &&
+        !state.closed
+      ) {
+        if (initialSnapshot && !state.needsReconnect) backOffReconnect(state);
+        state.needsReconnect = true;
+      }
+      throw new Error("bridge-unavailable");
+    }
+  };
+  const response = initialSnapshot
+    ? await fetchInitialSnapshot($, connection, fetch)
+    : await fetch();
   if (state.generation !== generation || (authenticated && state.connection !== connection))
     throw new Error("stale-bridge-response");
   const decoded = typeof response?.text === "string" ? JSON.parse(response.text) : null;
@@ -1201,6 +1206,17 @@ async function request($, state, path, body, authenticated = true) {
       state.identity?.cliVersion,
     );
   return decoded;
+}
+
+async function fetchInitialSnapshot($, connection, fetch) {
+  // A native fetch can outlive the waiting deadline. Allow one overlapping retry.
+  if (connection.pendingSnapshotRequests >= MAX_PENDING_SNAPSHOT_REQUESTS)
+    throw new Error("bridge-unavailable");
+  connection.pendingSnapshotRequests++;
+  const pending = fetch().finally(() => {
+    connection.pendingSnapshotRequests--;
+  });
+  return Promise.race([pending, $.clock.sleep(INITIAL_SNAPSHOT_TIMEOUT_MS)]);
 }
 
 function connectionFrom(value) {
@@ -2437,6 +2453,11 @@ async function reportReconnectFailure($, state, generation, failure) {
   });
 }
 
+function backOffReconnect(state) {
+  state.reconnectFailures = Math.min(state.reconnectFailures + 1, RECONNECT_BACKOFF_TICKS.length);
+  state.reconnectDelayTicks = RECONNECT_BACKOFF_TICKS[state.reconnectFailures - 1];
+}
+
 async function reconnect($, state) {
   const generation = state.generation;
   if (state.closed || state.reconnectGeneration === generation) return;
@@ -2447,18 +2468,10 @@ async function reconnect($, state) {
   state.terminalSubagents = null;
   try {
     await reconnectOnce($, state);
-    if (state.generation === generation && !state.closed) {
-      state.reconnectFailures = 0;
-      state.reconnectDelayTicks = 0;
-    }
   } catch (error) {
     if (state.generation === generation && !state.closed) {
       state.needsReconnect = error?.message !== "stale-instance";
-      state.reconnectFailures = Math.min(
-        state.reconnectFailures + 1,
-        RECONNECT_BACKOFF_TICKS.length,
-      );
-      state.reconnectDelayTicks = RECONNECT_BACKOFF_TICKS[state.reconnectFailures - 1];
+      backOffReconnect(state);
     }
     if (
       state.generation === generation &&
@@ -2487,14 +2500,13 @@ async function reconnect($, state) {
   const connection = state.connection;
   const current = () =>
     state.generation === generation &&
-    connection &&
     state.connection === connection &&
     !state.needsReconnect &&
     !state.closed;
   // A recovered lease must acknowledge a snapshot before it can take work.
   // Retry on this lease so a request applied before timing out keeps its sequence.
   let failures = 0;
-  while (current() && connection.initialSnapshot) {
+  while (current() && connection?.initialSnapshot) {
     if (state.flushing) await state.flushDone;
     if (!current()) return;
     if (await flush($, state, connection)) {
@@ -2505,7 +2517,11 @@ async function reconnect($, state) {
       await $.clock.sleep((ticks + 1) * 250);
     }
   }
-  if (current()) void pump($, state);
+  if (current()) {
+    state.reconnectFailures = 0;
+    state.reconnectDelayTicks = 0;
+    if (connection) void pump($, state);
+  }
 }
 
 async function reconnectOnce($, state) {
@@ -2571,7 +2587,11 @@ async function reconnectOnce($, state) {
     });
     if (state.generation !== generation || state.closed || state.connection !== connecting)
       throw new Error("stale-reconnect");
-    state.connection = { ...connectionFrom(response), initialSnapshot: true };
+    state.connection = {
+      ...connectionFrom(response),
+      initialSnapshot: true,
+      pendingSnapshotRequests: 0,
+    };
     if (state.connection.bindingId !== state.leadBindingId) resetLeadRateLimit(state);
     state.leadRateLimitReported = null;
     state.modelPickerSupported = undefined;

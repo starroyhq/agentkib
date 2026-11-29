@@ -147,7 +147,7 @@ async function connectedBridgeFixture(
     },
     clock: {
       every: (_ms: number, callback: () => Promise<void>) => timers.push(callback),
-      sleep: async () => undefined,
+      sleep: (ms: number) => (ms === 2_000 ? new Promise<void>(() => {}) : Promise.resolve()),
     },
     http: {
       fetch: async (url: string, init: Value) => {

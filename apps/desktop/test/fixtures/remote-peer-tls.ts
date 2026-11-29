@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,6 +31,7 @@ type RequestObserver = (
 const peerWire = vi.hoisted(() => ({
   address: "192.168.20.10:39091",
   hasInterface: true,
+  browsers: new Set<EventEmitter>(),
   endpoints: new Map<string, string>(),
   beforeListen: undefined as ((address: string) => void | Promise<void>) | undefined,
   beforeRequest: undefined as
@@ -40,7 +42,7 @@ const peerWire = vi.hoisted(() => ({
     | ((operation: unknown, outcome: HandlerOutcome) => void | Promise<void>)
     | undefined,
   afterExchange: undefined as
-    | ((request: Record<string, unknown>, outcome: HandlerOutcome) => void)
+    | ((request: Record<string, unknown>, outcome: HandlerOutcome, address: string) => void)
     | undefined,
 }));
 export { peerWire };
@@ -54,10 +56,18 @@ vi.mock("node:os", async (original) => ({
   }),
 }));
 
-vi.mock("bonjour-service", () => ({
+vi.mock("../../../../packages/backend/node_modules/bonjour-service", () => ({
   default: class {
     find() {
-      return { on() {}, start() {}, stop() {}, update() {} };
+      const browser = Object.assign(new EventEmitter(), {
+        start() {},
+        stop() {
+          peerWire.browsers.delete(browser);
+        },
+        update() {},
+      });
+      peerWire.browsers.add(browser);
+      return browser;
     }
     publish() {
       return { on() {}, stop() {} };
@@ -122,10 +132,10 @@ vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
           ...options,
           allowLoopback: true,
         });
-        peerWire.afterExchange?.(body, { result: exchanged.result });
+        peerWire.afterExchange?.(body, { result: exchanged.result }, address);
         return exchanged;
       } catch (error) {
-        peerWire.afterExchange?.(body, { error });
+        peerWire.afterExchange?.(body, { error }, address);
         throw error;
       }
     },
@@ -143,8 +153,20 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  peerWire.browsers.clear();
   peerWire.endpoints.clear();
 });
+
+export function announcePeer(id: string, address: string) {
+  const [host, port] = address.split(":");
+  for (const browser of peerWire.browsers)
+    browser.emit("up", {
+      fqdn: `fixture-peer-${id}.local`,
+      addresses: [host],
+      port: Number(port),
+      txt: { id, name: "Discovered fixture" },
+    });
+}
 
 export const message = "Synthetic peer history";
 export const workspaceId = "fixture-workspace";
@@ -170,7 +192,7 @@ export interface PeerStatus {
   pairing_expires_at: number | null;
   pending: { id: string; device_id: string; status: string; verification: string }[];
   authorized: { id: string; grant_id: string }[];
-  connections: { id: string; status: string; error: string | null }[];
+  connections: { id: string; address: string; status: string; error: string | null }[];
 }
 
 export function peerStatus(agent: RemoteAgent) {
@@ -345,6 +367,13 @@ export async function peerFixture({
         enabled: boolean;
         address: string | null;
         authorized: Record<string, { grant_id: string }>;
+      };
+    },
+    readViewerConfig() {
+      return JSON.parse(
+        readFileSync(path.join(viewerDirectory, "remote", "devices.json"), "utf8"),
+      ) as {
+        connections: Record<string, PeerStatus["connections"][number]>;
       };
     },
     catalog: () => exchange({ op: "catalog" }),

@@ -5,6 +5,7 @@ import {
   REMOTE_CONVERSATION_EVENTS,
   REMOTE_FEATURE_VERSIONS,
   SESSION_HISTORY_LIMITS,
+  SESSION_MESSAGE_LIMITS,
 } from "@agentkib/runtime-protocol";
 import type { RemoteCatalog } from "@/core/remote-types";
 import type { ConversationEventPage } from "@/core/types";
@@ -15,6 +16,7 @@ const warningBytes = 4096;
 const maxWarnings = 16;
 const controlCharacter = /[\p{Cc}\p{Bidi_Control}]/u;
 const displayControls = /[\p{Cc}\p{Bidi_Control}]/gu;
+const bidiEmbeddingAndIsolation = /[\u202a-\u202e\u2066-\u2069]/gu;
 
 function cleanDisplayText(value: string, multiline = false): string {
   if (!multiline) return value.replace(displayControls, "");
@@ -276,7 +278,7 @@ const eventPage = z.object({
     .transform((value) => value ?? undefined),
   warnings: z.preprocess(
     (input) => (Array.isArray(input) ? input.slice(0, maxWarnings) : input),
-    z.array(displayText(warningBytes)),
+    z.array(displayText(warningBytes)).transform((warnings) => Array.from(new Set(warnings))),
   ),
 });
 
@@ -324,20 +326,16 @@ export function parseRemoteEvents(input: unknown): ConversationEventPage {
   if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
   const events = parseRows(eventRow, result.data.events);
   if (hasDuplicateIds(events)) throw new Error("REMOTE_INVALID_RESPONSE");
-  // Charge the retained text and structured details, just as backend paging charges event data.
-  // IDs and the envelope have separate bounds. Dropped fields cannot consume the display budget.
-  let bytes = result.data.warnings.reduce(
-    (sum, warning) => sum + textEncoder.encode(warning).byteLength,
-    0,
-  );
+  // Count the retained subset of the fields sharing hosts charge when building pages.
+  // Labels, warnings and IDs have independent bounds.
+  let bytes = 0;
   for (const event of events) {
     if (event.content !== undefined) {
-      const prefix = clipUtf8(event.content, SESSION_HISTORY_LIMITS.messageBytes);
+      const prefix = clipUtf8(event.content, SESSION_MESSAGE_LIMITS.bytes);
       event.truncated ||= prefix.length < event.content.length;
-      event.content = cleanDisplayText(prefix, true);
+      event.content = prefix.replace(bidiEmbeddingAndIsolation, "");
+      bytes += textEncoder.encode(event.content).byteLength;
     }
-    for (const value of [event.content, event.tool_name, event.tool_status])
-      if (value !== undefined) bytes += textEncoder.encode(value).byteLength;
     for (const value of [event.questionnaire, event.turn_meta])
       if (value !== undefined) bytes += textEncoder.encode(JSON.stringify(value)).byteLength;
     if (bytes > SESSION_HISTORY_LIMITS.pageBytes) throw new Error("REMOTE_INVALID_RESPONSE");

@@ -1,8 +1,8 @@
-import { SESSION_HISTORY_LIMITS } from "@agentkib/runtime-protocol";
+import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 
 // Keep these helpers independent of history readers and their node:sqlite.
 // Web tests load them through conversation-tools and ManagedCodexState.
-export const MAX_MESSAGE_BYTES: number = SESSION_HISTORY_LIMITS.messageBytes;
+export const MAX_MESSAGE_BYTES: number = SESSION_MESSAGE_LIMITS.bytes;
 
 export function truncateUtf8(content: string, maximum = MAX_MESSAGE_BYTES) {
   const bytes = Buffer.from(content);

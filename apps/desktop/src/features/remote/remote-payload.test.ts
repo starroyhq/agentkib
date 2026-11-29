@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SESSION_HISTORY_LIMITS } from "@agentkib/runtime-protocol";
+import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import {
   parseRemoteCatalog as parseCatalog037,
   parseRemoteEvents as parseEvents037,
@@ -376,7 +376,7 @@ describe("remote display budgets", () => {
   const encoder = new TextEncoder();
 
   it("clips a large message on a UTF-8 boundary and marks it truncated", () => {
-    const { messageBytes } = SESSION_HISTORY_LIMITS;
+    const { bytes: messageBytes } = SESSION_MESSAGE_LIMITS;
     const [large] = parseRemoteEvents({
       events: [{ ...event, content: "a".repeat(3 * 1024 * 1024) }],
       warnings: [],
@@ -407,19 +407,55 @@ describe("remote display budgets", () => {
     ).toThrow("REMOTE_INVALID_RESPONSE");
   });
 
-  it("accepts an exact-budget page of ordinary messages", () => {
-    const { messageBytes, pageBytes } = SESSION_HISTORY_LIMITS;
-    const content = "a".repeat(messageBytes);
-    const { events } = parseRemoteEvents({
-      events: Array.from({ length: pageBytes / messageBytes }, (_, id) => ({
-        ...event,
-        id: `event-${id}`,
-        content,
-      })),
-      warnings: [],
+  function fullHistoryPage(extraBytes = 0) {
+    const { bytes: messageBytes } = SESSION_MESSAGE_LIMITS;
+    const { pageBytes } = SESSION_HISTORY_LIMITS;
+    const count = Math.ceil(pageBytes / messageBytes);
+    return {
+      events: [
+        ...Array.from({ length: count }, (_, id) => ({
+          ...event,
+          id: `event-${id}`,
+          content: "a".repeat(Math.min(messageBytes, pageBytes - id * messageBytes)),
+        })),
+        {
+          ...event,
+          id: "tool-row",
+          kind: "tool-summary",
+          tool_name: "tool",
+          tool_status: "completed",
+          content: "x".repeat(extraBytes),
+        },
+      ],
+      warnings: ["TRANSCRIPT_DAMAGED_LINES"],
+      next_cursor: "older-page",
+    };
+  }
+
+  it("accepts a full Hermes-shaped page with tool labels and a warning", () => {
+    const page = fullHistoryPage();
+    const result = parseRemoteEvents(page);
+    expect(result.events).toHaveLength(page.events.length);
+    expect(result.events.at(-1)).toMatchObject({
+      id: "tool-row",
+      kind: "tool-summary",
+      tool_name: "tool",
+      tool_status: "completed",
     });
-    expect(events).toHaveLength(pageBytes / messageBytes);
-    expect(events.every((item) => item.content === content && !item.truncated)).toBe(true);
+    expect(result.events.every((item) => !item.truncated)).toBe(true);
+    expect(result.warnings).toEqual(page.warnings);
+    expect(result.next_cursor).toBe(page.next_cursor);
+  });
+
+  it("rejects a full Hermes-shaped page with one more byte of content", () => {
+    expect(() => parseRemoteEvents(fullHistoryPage(1))).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
+  it("keeps a message at the send limit intact on the receiving peer", () => {
+    const prefix = "界".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3));
+    const content = prefix + "a".repeat(SESSION_MESSAGE_LIMITS.bytes % 3);
+    const { events } = parseRemoteEvents({ events: [{ ...event, content }], warnings: [] });
+    expect(events[0]).toMatchObject({ content, truncated: false });
   });
 
   it("counts structured questionnaire text against the history budget", () => {
@@ -489,11 +525,17 @@ describe("remote display budgets", () => {
       worktree: { name: "Worktree" },
     });
     const { events } = parseRemoteEvents({
-      events: [{ ...event, content: "line 1\r\n\tline\u000b 2\u202e", tool_name: "Read\u200f" }],
+      events: [
+        {
+          ...event,
+          content: "\u202eس\u061c\u202c\r\n\t\u2067עברית\u200f\u2069\u200e\u000b",
+          tool_name: "Read\u200f",
+        },
+      ],
       warnings: [],
     });
     expect(events[0]).toMatchObject({
-      content: "line 1\r\n\tline 2",
+      content: "س\u061c\r\n\tעברית\u200f\u200e\u000b",
       tool_name: "Read",
       truncated: false,
     });
@@ -522,6 +564,15 @@ describe("remote display budgets", () => {
     expect(warnings[15]).toBe("warning-14");
     expect(encoder.encode(warnings[0]).byteLength).toBeLessThanOrEqual(4096);
     expect(warnings[0].endsWith("…")).toBe(true);
+  });
+
+  it("retains one instance of repeated or equivalent sanitized warnings", () => {
+    const code = "UNKNOWN_FUTURE_CODE";
+    const { warnings } = parseRemoteEvents({
+      events: [],
+      warnings: Array.from({ length: 16 }, (_, index) => (index === 0 ? `\u202e${code}` : code)),
+    });
+    expect(warnings).toEqual([code]);
   });
 
   it("drops a questionnaire when cleaning option labels would change its answer keys", () => {

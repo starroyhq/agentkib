@@ -1,5 +1,11 @@
 {
   "contractVersion": 1,
+  "sessionMessageLimits": {
+    "legacyCharacters": 16000,
+    "legacyBytes": 16384,
+    "bytes": 655360,
+    "requestBodyBytes": 4194304
+  },
   "versions": {
     "runtime": {
       "major": 17,
@@ -301,7 +307,7 @@
     }
   },
   "sessionHistoryLimits": {
-    "messageBytes": 262144,
+    "description": "Sender-side UTF-8 limits for peer history: a message body uses sessionMessageLimits.bytes and a page uses pageBytes. The receiver counts the same retained fields and must accept these limits. A sender may increase either limit only when the peer advertises a higher limit in accepts.",
     "pageBytes": 2097152
   },
   "sessionQuestion": {

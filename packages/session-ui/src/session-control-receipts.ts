@@ -4,8 +4,12 @@ import {
   isSessionSettingsAction,
   managedAgentOf,
   matchesSettingsAck,
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
   settledReceipt,
   type ControlReceipt,
+  type ConversationSessionSummary,
+  type Live,
   type SessionAction,
   type SessionActionBody,
   type SessionActionResult,
@@ -14,6 +18,125 @@ import {
 } from "@agentkib/web-client";
 import type { SessionControlPending } from "./session-control";
 import { sessionQueuePanel } from "./agents/session-queue";
+import type { PendingControl } from "./conversation/sessions/pending-controls";
+import { retryBusyRead } from "./session-read-retry";
+
+export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
+  const reason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  return (
+    live?.status === "outcome-unknown" || live?.reason === reason || capabilities?.reason === reason
+  );
+}
+
+export function matchesQueueAppendState(previous: Live, next?: Live): next is Live {
+  return (
+    !!next &&
+    next.sessionId === previous.sessionId &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.executionMode === previous.executionMode &&
+    next.connectionGeneration === previous.connectionGeneration &&
+    (previous.executionMode !== "claude-managed" ||
+      (previous.queueAppendScope
+        ? next.queueAppendScope === previous.queueAppendScope &&
+          (next.executionLocation === "agentkib" || next.executionLocation === null) &&
+          !next.ownershipReason
+        : !next.queueAppendScope &&
+          next.executionLocation === previous.executionLocation &&
+          next.ownershipReason === previous.ownershipReason)) &&
+    !sessionActionOutcomeUnknown(next)
+  );
+}
+
+export function sameQueueAppendSession(
+  session: ConversationSessionSummary | undefined,
+  catalog: readonly ConversationSessionSummary[],
+) {
+  return (
+    !!session &&
+    catalog.some(
+      ({ id, agent, workspace_id }) =>
+        id === session.id && agent === session.agent && workspace_id === session.workspace_id,
+    )
+  );
+}
+
+export async function refreshQueueAppendRevision(
+  live: Live,
+  stillCurrent: () => boolean,
+  verifyAccess: () => Promise<unknown>,
+  readLive: () => Promise<Live>,
+) {
+  if (
+    !live.queueAppendScope ||
+    !live.runtimeBootId ||
+    !stillCurrent() ||
+    !(await verifyAccess()) ||
+    !stillCurrent()
+  )
+    return;
+  const next = await retryBusyRead(() => {
+    if (!stillCurrent()) throw new DOMException("Session scope changed", "AbortError");
+    return readLive();
+  });
+  if (matchesQueueAppendState(live, next) && Number.isSafeInteger(next.revision))
+    return next.revision;
+}
+
+export function isDismissibleOwnerWait(state: Live | undefined, id: string, requestId?: string) {
+  const wait = state?.ownerWait;
+  return (
+    state?.sessionId === id &&
+    wait?.source === "user" &&
+    wait.status === "paused" &&
+    wait.dismissible === true &&
+    wait.requestId === requestId
+  );
+}
+
+/** Only an explicitly unexecuted append may create a second command identity. */
+export async function retryStaleQueueAppend<T>(
+  action: SessionAction,
+  attempt: (revision?: number) => Promise<T>,
+  refreshRevision: () => Promise<number | undefined>,
+  stillCurrent: () => boolean,
+): Promise<T> {
+  try {
+    return await attempt();
+  } catch (error) {
+    if (
+      action !== "queue-add" ||
+      !(error instanceof ApiError) ||
+      error.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched ||
+      ![REMOTE_ERROR_CODES.staleState, REMOTE_ERROR_CODES.staleClaudeRevision].some(
+        (reason) => reason === (error.reason ?? error.code),
+      )
+    )
+      throw error;
+    const revision = await refreshRevision().catch(() => undefined);
+    if (revision === undefined || !stillCurrent()) throw error;
+    return attempt(revision);
+  }
+}
+
+export function matchesPendingSettingsReceipt(
+  result: Extract<ControlReceipt, { found: true }>,
+  entry: PendingControl,
+) {
+  if (
+    !isLegacyPreparedReceipt(result, entry.requestId) &&
+    ((result.runtimeBootId &&
+      entry.runtimeBootId &&
+      result.runtimeBootId !== entry.runtimeBootId) ||
+      (result.expectedRevision != null &&
+        entry.expectedRevision !== undefined &&
+        result.expectedRevision !== entry.expectedRevision))
+  )
+    return false;
+  return (
+    result.status !== "accepted" ||
+    (!!entry.sessionId && matchesSettingsAck(result.ack, entry.requestId, entry.sessionId))
+  );
+}
 
 export function canRecoverByFork(action: SessionAction, state: SessionCapabilities | undefined) {
   return action === "fork" && state?.features["recovery-fork"]?.available === true;

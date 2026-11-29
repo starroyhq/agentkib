@@ -22,6 +22,7 @@ export type ProviderValidation = {
   textOnlyQueue?: boolean;
   useCommandAccess?: boolean;
   inputFormat?: "codex" | "claude" | "claude-terminal" | "dsh";
+  appendToCurrentQueue?: true;
   idleExecutionMode?: string;
   settings?: Record<string, unknown>;
 };

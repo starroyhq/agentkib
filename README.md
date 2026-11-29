@@ -30,15 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.0
+## What’s new in 0.37.1
 
-- On macOS, resuming a Claude Code session in the terminal after AgentKib took it over automatically returns control to the terminal, canceling any running turn first. With the terminal closed, opening the session in AgentKib automatically checks any unconfirmed state. If the previous process’s exit is unconfirmed, use **End process** or **Continue in a fork** when available. If neither is available, start a new session in the same workspace. To hand it back manually, choose **Return to terminal** in the desktop **Connect terminal** panel.
-- On macOS, use **Verify** to recover when a message added to a running Claude Code turn is missing its start or result. AgentKib confirms that the previous process has exited and leaves the original input alone.
-- Scheduled Claude Code work checks the original receipt after a dispatch error. Work confirmed unsent can retry at increasing intervals without leaving the queue paused.
-- Get system notifications on your computer. The new top-level **Notifications** page in Settings includes computer notifications, phone push, shared categories, quiet hours, and the **Worker results** switch.
-- The host supports Worker assignment from compatible paired phones and web clients. The assignment dialog has short eligibility labels, and you can set each Worker’s role label and instructions.
-- When following a conversation still owned by the Codex app is unavailable, its history stays readable. Sending and stopping become available when control returns.
-- Slow reads are less likely to delay conversation controls. Git worktree reads for the conversation list run in the background, and a later discovery error no longer makes a saved scan setting look like it failed.
+- Managed agents on macOS and Linux can use tools on your login shell's PATH, including Homebrew tools and Node.js installed with nvm, even when AgentKib is opened from the Dock.
+- Fix duplicate Worker reports after restarting AgentKib.
+- On Linux and Windows, **Verify** can recover an unconfirmed message added to a running Claude Code turn once the previous process has exited. Verification leaves the original input alone.
+- After returning a Claude Code session to the terminal, model and permission labels wait for its current settings. AgentKib retries the first status update if the connection drops or the host is temporarily unavailable.
+- Read-only desktop connections check the sharing computer’s current workspace scope before returning history and read status.
+- Read-only desktop connections display Cursor and DeepSeek Harness conversations and context compaction markers. Other valid records stay visible when a record is unrecognized.
 
 See the [changelog](CHANGELOG.md) for details.
 

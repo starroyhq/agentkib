@@ -13,7 +13,6 @@ export function BasicSessionComposer({
   busy,
   canSend,
   canStop,
-  maxLength,
   onChange,
   onSend,
   onStop,
@@ -36,7 +35,6 @@ export function BasicSessionComposer({
   busy: boolean;
   canSend: boolean;
   canStop: boolean;
-  maxLength: number;
   onChange: (value: string) => void;
   onSend: () => Promise<unknown>;
   onStop: () => void;
@@ -65,7 +63,6 @@ export function BasicSessionComposer({
           id: "message",
           "aria-label": labels.message,
           value,
-          maxLength,
           onChange: (event) => onChange(event.currentTarget.value),
           placeholder: labels.message,
           disabled: busy,

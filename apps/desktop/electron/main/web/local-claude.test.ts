@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { AttachmentStore } from "./attachments";
 import { localClaudeRequest, type LocalClaudeDependencies } from "./local-claude";
 import { settleClaudeAttachments } from "./claude-attachment-receipts";
+import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 
 describe("trusted Claude owner boundary", () => {
   let dir: string;
@@ -40,6 +41,28 @@ describe("trusted Claude owner boundary", () => {
     expectedRevision: 1,
     text: "hello",
   };
+  it("hands a long Chinese message to its runtime intact", async () => {
+    const text = "始" + "中".repeat(199_998) + "终";
+    expect(Buffer.byteLength(text, "utf8")).toBe(600_000);
+    await localClaudeRequest(deps, { ...send, text });
+    expect(deps.managed).toHaveBeenLastCalledWith(
+      expect.objectContaining({ operation: "send", text }),
+    );
+  });
+  it("refuses both legacy native limits before dispatch", async () => {
+    live.messageTextLimitBytes = SESSION_MESSAGE_LIMITS.legacyBytes;
+    for (const text of [
+      "x".repeat(SESSION_MESSAGE_LIMITS.legacyCharacters + 1),
+      "中".repeat(Math.floor(SESSION_MESSAGE_LIMITS.legacyBytes / 3) + 1),
+    ]) {
+      await expect(localClaudeRequest(deps, { ...send, text })).resolves.toMatchObject({
+        error: "invalid_text",
+        controlOutcome: "not-dispatched",
+        accepted: false,
+      });
+    }
+    expect(deps.managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "send" }));
+  });
   it.each(["bridge-status", "bridge-challenge", "bridge-disconnect", "bridge-plugin-retry"])(
     "keeps %s on the local owner boundary and ignores caller paths and credentials",
     async (operation) => {
@@ -509,22 +532,26 @@ describe("trusted Claude owner boundary", () => {
         completionObserved: true,
       },
     ]) {
-      await settleClaudeAttachments(deps.attachments, async () => receipt, "session");
+      await expect(
+        settleClaudeAttachments(deps.attachments, async () => receipt, "session"),
+      ).resolves.toBe(false);
       await expect(
         deps.attachments.remove(owner.deviceId, owner.sessionId, item.id, item.version),
       ).rejects.toThrow("attachment_in_use");
     }
-    await settleClaudeAttachments(
-      deps.attachments,
-      async () => ({
-        found: true,
-        sessionId: "session",
-        requestId: "request",
-        status: "accepted",
-        completionObserved: true,
-      }),
-      "session",
-    );
+    await expect(
+      settleClaudeAttachments(
+        deps.attachments,
+        async () => ({
+          found: true,
+          sessionId: "session",
+          requestId: "request",
+          status: "accepted",
+          completionObserved: true,
+        }),
+        "session",
+      ),
+    ).resolves.toBe(true);
     await deps.attachments.remove(owner.deviceId, owner.sessionId, item.id, item.version);
     expect(await deps.attachments.list(owner.deviceId, owner.sessionId)).toEqual([]);
   });

@@ -369,6 +369,15 @@ test("the shared info and access responses negotiate current and legacy hosts", 
   assert.equal(fixture.access.unpaired[notesCapability], undefined);
 });
 
+test("approved hosts may advertise the shared UTF-8 message budget", () => {
+  const key = REMOTE_CAPABILITIES.access.messageTextLimitBytes;
+  assert.equal(fixture.access.approvedWithMessageTextLimit[key], SESSION_MESSAGE_LIMITS.bytes);
+  assert.equal(fixture.access.unpaired[key], undefined);
+  assert.equal(fixture.access.approved[key], undefined);
+  assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
+  assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
+});
+
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {
   const key = REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion;
   assert.equal(

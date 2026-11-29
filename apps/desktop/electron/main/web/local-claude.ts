@@ -4,11 +4,13 @@ import { continuationPreflightReason } from "./continuation-reason";
 import { AttachmentStore } from "./attachments";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
 import { historyInputHash } from "./history-references";
+import { liveMessageLimitBytes } from "./conversation-transport";
 import {
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
+  sessionMessageFits,
   type HistoryReference,
 } from "@agentkib/runtime-protocol";
 import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assignment";
@@ -367,10 +369,12 @@ async function localClaudeRequestInner(
       );
     let text = typeof input.text === "string" ? input.text : "";
     if (input.text !== undefined && typeof input.text !== "string") throw new Error("invalid_text");
-    if (text.length > 16_000 || Buffer.byteLength(text) > 16_384) throw new Error("invalid_text");
+    const limitBytes = liveMessageLimitBytes(live);
+    if (!sessionMessageFits(text, limitBytes)) throw new Error("invalid_text");
     if (input.historyReferences !== undefined) {
       if (!deps.history) throw new Error("capability_unavailable");
       const history = await deps.history(input);
+      if (!sessionMessageFits(history.text, limitBytes)) throw new Error("invalid_text");
       text = history.text;
       params.historyReferences = history.references;
       params.historyInputHash = history.inputHash;
@@ -393,6 +397,7 @@ async function localClaudeRequestInner(
         text,
         "claude",
         requestId,
+        limitBytes,
       );
     } else {
       if (!text.trim()) throw new Error("empty_input");

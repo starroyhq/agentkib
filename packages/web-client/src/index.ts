@@ -46,6 +46,8 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
+export { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
@@ -58,6 +60,7 @@ export {
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";
 import type { ConversationTaskSummary } from "./task-summary";
+import { sessionMessageRequestText } from "./message-text";
 import {
   projectAgentAssignmentPath,
   verifyProjectAgentAssignment,
@@ -95,6 +98,8 @@ import {
   REMOTE_ROUTE_PREFIXES,
   REMOTE_VERSIONS,
   sessionProviderCapabilities,
+  sessionMessageFits,
+  sessionMessageLimit,
   sessionManagementCapabilities,
   type ClaudePermissionMode,
   type ConversationCatalogSourceIssue,
@@ -237,8 +242,9 @@ export function isHistoryReadPath(path: string): boolean {
     REMOTE_REQUEST_PATH.historyReferences,
   ].some((route) => route === relativePath);
 }
-
 export interface ConversationSessionSummary {
+  /** When the host sampled the activity fields. Absent on older hosts. */
+  activityVersion?: number;
   /** Host-wide directory organization. Absent on older hosts. */
   pinned?: boolean;
   pinningAvailable?: boolean;
@@ -365,6 +371,8 @@ export interface LivePreviewTicket {
   expiresAt: number;
 }
 export interface Access extends SessionStateAccessFields {
+  /** UTF-8 message bytes, advertised only after pairing. */
+  messageTextLimitBytes?: number;
   /** Paired clients can send notes for a managed Claude question with a selected preview. */
   answerNotesVersion?: typeof REMOTE_FEATURE_VERSIONS.answerNotesVersion;
   pushPolicyVersion?:
@@ -492,6 +500,8 @@ export interface UsageLimitNotice {
   autoContinues: number;
 }
 export interface Live extends SessionStateLiveFields {
+  /** A narrower transport ceiling for this session. */
+  messageTextLimitBytes?: number;
   sessionId: string;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */
   planProgress?: SessionPlanProgress | null;
@@ -735,6 +745,7 @@ export interface DevinModelVariantOption {
 }
 export interface ManagedOptions {
   available: boolean;
+  messageTextLimitBytes?: number;
   reason?: string;
   provider?: SessionProviderCapabilities;
   cliVersion?: string;
@@ -1123,7 +1134,6 @@ export interface ConversationClientBridge {
     signal?: AbortSignal,
   ): Promise<UploadedAttachment>;
 }
-
 export class WebClient {
   readonly connection: WebConnection;
   readonly origin: string;
@@ -1131,6 +1141,7 @@ export class WebClient {
   private bearerToken = "";
   private compatible = false;
   private realtimeVersion = 0;
+  private messageTextLimit = sessionMessageLimit(undefined);
   private accessApproved = false;
   private accessFlight?: Promise<Access>;
   constructor(
@@ -1146,6 +1157,7 @@ export class WebClient {
     this.csrfToken = "";
     this.compatible = false;
     this.realtimeVersion = 0;
+    this.messageTextLimit = sessionMessageLimit(undefined);
     this.accessApproved = false;
   }
   async info(signal?: AbortSignal) {
@@ -1192,6 +1204,13 @@ export class WebClient {
       throw new ApiError(
         409,
         REMOTE_ERROR_CODES.incompatibleProtocol,
+        REMOTE_CONTROL_OUTCOMES.notDispatched,
+      );
+    const text = sessionMessageRequestText(operation, body);
+    if (text !== undefined && !sessionMessageFits(text, this.messageTextLimit))
+      throw new ApiError(
+        400,
+        REMOTE_ERROR_CODES.invalidText,
         REMOTE_CONTROL_OUTCOMES.notDispatched,
       );
     if (this.bridge) return this.bridge.request<T>(path, body, signal);
@@ -1269,6 +1288,9 @@ export class WebClient {
     this.csrfToken = result.csrfToken;
     this.realtimeVersion = result.protocolVersion ?? 0;
     this.accessApproved = result.status === "approved";
+    this.messageTextLimit = sessionMessageLimit(
+      this.accessApproved ? result.messageTextLimitBytes : undefined,
+    );
     const { bearerToken: _credential, ...publicAccess } = result;
     return publicAccess;
   }

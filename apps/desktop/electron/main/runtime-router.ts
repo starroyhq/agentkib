@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { CATALOG_SCOPE_PROOF_CAPABILITY } from "@agentkib/runtime-protocol";
 import { LOCAL_RUNTIME_PRESENCE } from "@agentkib/backend/local-runtime-ipc";
 import {
   BACKEND_INITIALIZE,
@@ -44,6 +45,26 @@ import {
   type RuntimeHostStatus,
   type RuntimeStop,
 } from "./runtime-host";
+
+/** Legacy shared backends reject new keys in the host envelope. */
+function supportedCatalogRequest(params: unknown, capabilities: readonly string[]): unknown {
+  if (!params || typeof params !== "object" || !("host" in params)) return params;
+  const { host } = params;
+  if (!host || typeof host !== "object") return params;
+  const display =
+    "catalogDisplay" in host &&
+    host.catalogDisplay === true &&
+    !capabilities.includes("catalog-display-cache");
+  const proof =
+    "catalogProof" in host &&
+    host.catalogProof === true &&
+    !capabilities.includes(CATALOG_SCOPE_PROOF_CAPABILITY);
+  if (!display && !proof) return params;
+  const request = { ...host } as Record<string, unknown>;
+  if (display) delete request.catalogDisplay;
+  if (proof) delete request.catalogProof;
+  return { ...params, host: request };
+}
 
 /** Own each method explicitly; failures are returned to the caller without replay. */
 export class RuntimeRouter extends EventEmitter implements RuntimeHost {
@@ -198,8 +219,13 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       return this.typescript.request<TResult>(method, params);
     if (method === RUNTIME_METHODS.controlReceipt)
       return this.typescript.request<TResult>(method, params);
-    if (method === RUNTIME_METHODS.sessionRequest)
-      return this.typescript.request<TResult>(method, params);
+    if (method === RUNTIME_METHODS.sessionRequest) {
+      const backendParams = supportedCatalogRequest(
+        params,
+        this.#typescriptHandshake?.capabilities ?? [],
+      );
+      return this.typescript.request<TResult>(method, backendParams);
+    }
 
     // Keep the old entry points' admission rules when accepting older callers.
     // The canonical channel lets the backend own operation validation.

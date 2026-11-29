@@ -7,12 +7,13 @@
 export const CLAUDE_BRIDGE_COMPATIBILITY = Object.freeze({
   minimumCliVersion: "2.1.301",
   verifiedCliVersions: Object.freeze(["2.1.301", "2.1.310"]),
-  pluginVersion: "0.5.18",
+  pluginVersion: "0.5.19",
   minimumPluginVersion: "0.4.0",
   capabilityVersion: 1,
 });
 
 export const CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE = "terminal-lease-refusals";
+export const CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE = "terminal-long-messages";
 export const CLAUDE_BRIDGE_LEASE_REFUSALS = Object.freeze([
   "held:writer-unconfirmed",
   "held:lease-pending",

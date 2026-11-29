@@ -23,6 +23,7 @@ export {
   catalogIncompletePhrase,
   dshCachedHistoryPhrase,
   lookupRegisteredReasonPhrase,
+  presentCatalogNotUpdated,
   presentCatalogReadError,
   presentCatalogSourceReason,
   presentHistoryFailure,

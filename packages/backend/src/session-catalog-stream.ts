@@ -5,6 +5,7 @@ import { parameters } from "./rpc";
 
 const CATALOG_SETTLE_MS = 2_500;
 const CATALOG_ACTIVITY_WINDOW_MS = 100;
+const CATALOG_PROJECTION_LIFETIME_MS = 15_000;
 const MAX_CATALOG_UPDATES = 256;
 // Keep a broad change below the stream's 2 MiB replay limit, including the event envelope.
 const MAX_CATALOG_PATCH_BYTES = 2 * 1024 * 1024 - 1024;
@@ -73,19 +74,42 @@ export function catalogRequestParams(params: RecordValue) {
   return { params: unscoped, assignmentScopeCheck, readerScope };
 }
 
-/** Only share overlapping projections. Readers arriving after a mutation wait for a fresh one. */
+interface CatalogReadVersion {
+  revision: number;
+  scope?: ScopeStamp;
+  index?: bigint;
+}
+
+interface CatalogReadOptions {
+  fresh?: boolean;
+  display?: boolean;
+}
+
+/** Reuse a completed projection only for display. Admission still takes a current read. */
 export class SessionCatalogRead {
   #generation = 0;
   #revision = 0;
+  #projectionEpoch = 0;
+  #completed?: { version: CatalogReadVersion; value: unknown; at: number };
   #flight?: {
     generation: number;
-    revision: number;
-    scope?: ScopeStamp;
+    version: CatalogReadVersion;
     continuations: Map<string, CatalogContinuationUpdate>;
     promise: Promise<unknown>;
   };
 
-  constructor(private readonly scopeStamp?: () => ScopeStamp) {}
+  constructor(
+    private readonly scopeStamp?: () => ScopeStamp,
+    private readonly indexGeneration?: () => bigint | undefined,
+  ) {}
+
+  #version(): CatalogReadVersion {
+    return {
+      revision: this.#revision,
+      scope: this.scopeStamp?.(),
+      index: this.indexGeneration?.(),
+    };
+  }
 
   revision(): number {
     return this.#revision;
@@ -94,11 +118,32 @@ export class SessionCatalogRead {
   invalidate() {
     this.#generation += 1;
     this.#revision += 1;
+    this.#invalidateProjection();
   }
 
-  continuationChanged(updates: readonly CatalogContinuationUpdate[], scope?: ScopeStamp) {
+  #invalidateProjection() {
+    this.#completed = undefined;
+    this.#projectionEpoch++;
+  }
+
+  continuationChanged(updates: readonly CatalogContinuationUpdate[] | null, scope?: ScopeStamp) {
+    if (!updates) return this.#invalidateProjection();
+    const version = this.#version();
+    const completed = this.#completed;
+    if (
+      completed &&
+      isDeepStrictEqual(completed.version, version) &&
+      isDeepStrictEqual(version.scope, scope)
+    ) {
+      const changes = new Map(updates.map((update) => [update.sessionId, update]));
+      completed.value = applyCatalogContinuations(completed.value, changes);
+    }
     const flight = this.#flight;
-    if (!flight || flight.revision !== this.#revision || !isDeepStrictEqual(flight.scope, scope))
+    if (
+      !flight ||
+      !isDeepStrictEqual(flight.version, version) ||
+      !isDeepStrictEqual(version.scope, scope)
+    )
       return;
     for (const update of updates) {
       const prior = flight.continuations.get(update.sessionId);
@@ -106,39 +151,62 @@ export class SessionCatalogRead {
       if (!prior && flight.continuations.size >= MAX_CATALOG_UPDATES) {
         // Bound the overlay. A later reader can take a fresh projection after this flight.
         this.#generation += 1;
+        this.#invalidateProjection();
         return;
       }
       flight.continuations.set(update.sessionId, update);
     }
   }
 
-  read<T>(read: () => Promise<T>, fresh = false): Promise<T> {
+  read<T>(read: () => Promise<T>, options: CatalogReadOptions = {}): Promise<T> {
     // A new scope check needs a fresh projection, but does not change the underlying catalog.
-    if (fresh) this.#generation += 1;
-    return this.#read(read, fresh);
+    if (options.fresh) this.#generation += 1;
+    return this.#read(read, options);
   }
 
-  #read<T>(read: () => Promise<T>, checkScope: boolean): Promise<T> {
+  #read<T>(read: () => Promise<T>, options: CatalogReadOptions): Promise<T> {
+    const version = this.#version();
+    const completed = this.#completed;
+    if (
+      options.display &&
+      !options.fresh &&
+      completed &&
+      performance.now() - completed.at < CATALOG_PROJECTION_LIFETIME_MS &&
+      isDeepStrictEqual(completed.version, version)
+    )
+      return Promise.resolve(completed.value as T);
     let flight = this.#flight;
-    if (flight && flight.generation !== this.#generation) {
-      const again = () => this.#read(read, checkScope);
+    if (
+      flight &&
+      (flight.generation !== this.#generation || !isDeepStrictEqual(flight.version, version))
+    ) {
+      const again = () => this.#read(read, options);
       return flight.promise.then(again, again);
     }
     if (!flight) {
-      const scope = this.scopeStamp?.();
+      const generation = this.#generation;
+      const projectionEpoch = this.#projectionEpoch;
       const continuations = new Map<string, CatalogContinuationUpdate>();
       const started = {
-        generation: this.#generation,
-        revision: this.#revision,
-        scope,
+        generation,
+        version,
         continuations,
         promise: Promise.resolve()
           .then(read)
-          .then((value) =>
-            continuations.size && isDeepStrictEqual(scope, this.scopeStamp?.())
+          .then((value) => {
+            if (!isDeepStrictEqual(version, this.#version())) return value;
+            const projected = continuations.size
               ? applyCatalogContinuations(value, continuations)
-              : value,
-          ),
+              : value;
+            if (
+              this.#generation === generation &&
+              this.#projectionEpoch === projectionEpoch &&
+              isCatalogRecord(projected) &&
+              Array.isArray(projected.sessions)
+            )
+              this.#completed = { version, value: projected, at: performance.now() };
+            return projected;
+          }),
       };
       this.#flight = flight = started;
       const release = () => {
@@ -146,11 +214,11 @@ export class SessionCatalogRead {
       };
       void started.promise.then(release, release);
     }
-    const { revision, promise } = flight;
-    const result = promise as Promise<T>;
-    if (!checkScope) return result;
+    const result = flight.promise as Promise<T>;
+    if (!options.fresh) return result;
     return result.then((value) => {
-      if (revision !== this.#revision) throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      if (!isDeepStrictEqual(version, this.#version()))
+        throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       return value;
     });
   }
@@ -360,7 +428,11 @@ export class SessionCatalogStream {
     started: number;
   };
 
-  constructor(live: RecordValue, scope?: ScopeStamp) {
+  constructor(
+    live: RecordValue,
+    scope?: ScopeStamp,
+    private readonly onActivityReconcile?: () => void,
+  ) {
     this.#scope = scope;
     this.index(live);
   }
@@ -432,6 +504,11 @@ export class SessionCatalogStream {
     this.#dueAt = Math.min(this.#dueAt, dueAt);
   }
 
+  #reconcileActivity(full = false) {
+    this.onActivityReconcile?.();
+    this.invalidate(undefined, full);
+  }
+
   update(
     live: RecordValue,
     sessionId: string,
@@ -447,12 +524,12 @@ export class SessionCatalogStream {
     if (!continuation) return;
     if (!isDeepStrictEqual(this.#scope, scope)) {
       this.#fast.clear();
-      this.invalidate(undefined, false);
+      this.#reconcileActivity();
       return;
     }
     if (typeof observed.workspaceId === "string" && observed.workspaceId !== row.workspace_id) {
       this.#fast.delete(sessionId);
-      this.invalidate(undefined, false);
+      this.#reconcileActivity();
       return;
     }
     const current = isCatalogRecord(row.continuation) ? row.continuation.status : undefined;
@@ -464,7 +541,7 @@ export class SessionCatalogStream {
     ) {
       if (isDeepStrictEqual(pending?.continuation, continuation)) return;
       if (!pending && this.#fast.size >= MAX_CATALOG_UPDATES) {
-        this.invalidate(undefined, false);
+        this.#reconcileActivity();
         return;
       }
       const update = rowUpdate(row, {
@@ -487,7 +564,7 @@ export class SessionCatalogStream {
       row.externalTurn ||
       (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES)
     ) {
-      this.invalidate(undefined, !row.externalTurn);
+      this.#reconcileActivity(!row.externalTurn);
       return;
     }
     if (isDeepStrictEqual(row.continuation, continuation)) this.#updates.delete(sessionId);

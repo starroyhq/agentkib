@@ -2916,18 +2916,18 @@ export class TypeScriptBackend {
     };
     if (!host?.scope) return dispatch();
     const store = this.#store!;
-    const registeredPath = (id: string) =>
-      this.#store === store ? store.workspaces.registrationPath(id) : undefined;
+    const registration = (id: string) =>
+      this.#store === store ? store.workspaces.scopeRegistration(id) : undefined;
     return runScopedSession(
       {
         stamp: () => this.#scope.stamp(),
-        registeredPath,
+        registration,
         watch: ({ workspaceId, session, nativeId }) =>
           watchScopeTarget(
             this.#scope,
             store,
             this.#dataDir!,
-            () => registeredPath(workspaceId),
+            () => registration(workspaceId) || undefined,
             session,
             nativeId,
             (id) => this.#claudeManaged?.savedScope(id),
@@ -2935,7 +2935,7 @@ export class TypeScriptBackend {
         session: (id, captureNative) =>
           this.#withWebRead(async (owner) =>
             checkedCatalogScope(
-              await owner.catalogScope(id, this.#claudeManaged!, captureNative),
+              await owner.catalogScope(id, this.#claudeManaged!, captureNative, true),
               store.sessions.get(id),
               this.#claudeManaged!.savedScope(id),
               this.#dshBridge?.boundScope(id),

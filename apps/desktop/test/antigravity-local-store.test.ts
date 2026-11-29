@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { DatabaseSync } from "node:sqlite";
 import {
   copyFileSync,
@@ -471,8 +472,9 @@ describe("offline Antigravity histories", () => {
         user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED
       ); BEGIN IMMEDIATE;`);
     const add = f.db.prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)");
-    const body = "x".repeat(256 * 1024);
-    const chunkCount = 320;
+    const messageBytes = SESSION_MESSAGE_LIMITS.bytes;
+    const body = "x".repeat(messageBytes);
+    const chunkCount = Math.floor((80 * 1024 * 1024) / messageBytes);
     for (let step = 0; step < chunkCount; step++)
       add.run(ID, step, step, step, `${step}:${body}`, "", `[[${step},0]]`, "[]");
     f.db.exec("COMMIT;");
@@ -480,13 +482,26 @@ describe("offline Antigravity histories", () => {
     const reads: number[] = [];
     const store = new AntigravityLocalStore({ HOME: f.home }, (bytes) => reads.push(bytes));
     const latest = store.events("app", ID, f.workspace, null, 3);
-    expect(latest.events.map((event) => event.id.split("-").at(-1))).toEqual(["317", "318", "319"]);
-    expect(latest.events.every((event) => event.truncated)).toBe(true);
-    expect(reads.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(2 * 1024 * 1024);
+    expect(latest.events.map((event) => event.id.split("-").at(-1))).toEqual(
+      [chunkCount - 3, chunkCount - 2, chunkCount - 1].map(String),
+    );
+    expect(
+      latest.events.every((event) => event.truncated && event.content?.length === messageBytes),
+    ).toBe(true);
+    // One extra chunk establishes the next page. It stays outside the returned page budget.
+    expect(reads).toHaveLength(4);
+    expect(reads.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(
+      SESSION_HISTORY_LIMITS.pageBytes + messageBytes,
+    );
     reads.length = 0;
     const older = store.events("app", ID, f.workspace, latest.next_cursor, 3);
-    expect(older.events.map((event) => event.id.split("-").at(-1))).toEqual(["314", "315", "316"]);
-    expect(reads.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(2 * 1024 * 1024);
+    expect(older.events.map((event) => event.id.split("-").at(-1))).toEqual(
+      [chunkCount - 6, chunkCount - 5, chunkCount - 4].map(String),
+    );
+    expect(reads).toHaveLength(4);
+    expect(reads.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(
+      SESSION_HISTORY_LIMITS.pageBytes + messageBytes,
+    );
 
     const history = new AntigravityHistory(
       { HOME: f.home },

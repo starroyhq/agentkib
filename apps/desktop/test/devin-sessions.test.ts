@@ -17,7 +17,12 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { setTimeout } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RUNTIME_METHODS, type SessionSubscription } from "@agentkib/runtime-protocol";
+import {
+  RUNTIME_METHODS,
+  SESSION_HISTORY_LIMITS,
+  SESSION_MESSAGE_LIMITS,
+  type SessionSubscription,
+} from "@agentkib/runtime-protocol";
 import {
   DevinSessions,
   type DevinSearchRecord,
@@ -948,7 +953,9 @@ describe("Devin sessions", () => {
     mkdirSync(project);
     const file = path.join(home, "devin", "sessions.db");
     const db = database(file);
-    const content = "s".repeat(512 * 1024);
+    const messageBytes = SESSION_MESSAGE_LIMITS.bytes;
+    const content = "s".repeat(messageBytes + 2);
+    const pageBodies = Math.floor(SESSION_HISTORY_LIMITS.pageBytes / messageBytes);
     const rows = process.env.AGENTKIB_READ_BENCHMARK === "large" ? 512 : 72;
     try {
       db.session("long", project, rows);
@@ -991,11 +998,14 @@ describe("Devin sessions", () => {
       }
     })();
     expect(statSync(file).size).toBeGreaterThan(36 * 1024 * 1024);
-    expect(reference.events).toHaveLength(7);
-    expect(reference.events.every((event) => event.truncated)).toBe(true);
-    expect(bodyReads).toBe(8);
+    expect(reference.events).toHaveLength(pageBodies);
+    expect(
+      reference.events.every((event) => event.truncated && event.content?.length === messageBytes),
+    ).toBe(true);
+    expect(bodyReads).toBe(pageBodies + 1);
+    expect(bodyBytes).toBe(bodyReads * (messageBytes + 1));
     expect(bodyBytes).toBeLessThan(3 * 1024 * 1024);
-    expect(reference.next_cursor).toBe(`devin-v1:devin-msg-${rows - 6}`);
+    expect(reference.next_cursor).toBe(`devin-v1:devin-msg-${rows - pageBodies + 1}`);
 
     const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
     const delay = monitorEventLoopDelay({ resolution: 1 });

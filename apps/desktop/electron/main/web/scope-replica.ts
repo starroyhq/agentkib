@@ -46,6 +46,13 @@ export class HostScopeReplica {
     this.#state = { kind: "empty" };
   }
 
+  watermark(): ScopeStamp | undefined {
+    const connection = this.#connection;
+    if (!connection?.registry || !connection.attribution) return;
+    const { boot, registry, attribution } = connection;
+    return { boot, registry, attribution };
+  }
+
   observe(stamp: ScopeStamp): boolean {
     const connection = this.#connection;
     if (!connection || stamp.boot !== connection.boot) return false;

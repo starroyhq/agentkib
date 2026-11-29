@@ -1,16 +1,17 @@
-import type {
-  ConversationCompactionTrigger,
-  ConversationEventKind,
-  ConversationQuestionnaire,
-  ConversationSentAttachment,
-  ConversationToolDetail,
-  ConversationTurnMeta,
+import {
+  SESSION_HISTORY_LIMITS,
+  type ConversationCompactionTrigger,
+  type ConversationEventKind,
+  type ConversationQuestionnaire,
+  type ConversationSentAttachment,
+  type ConversationToolDetail,
+  type ConversationTurnMeta,
 } from "@agentkib/runtime-protocol";
 import { sessionTitle } from "./agents/codex/codex-sessions";
 import { MAX_MESSAGE_BYTES, toolStatus, truncateUtf8 } from "./session-event-values";
 import { jsonTimestamp } from "./session-history";
 export { MAX_MESSAGE_BYTES, toolStatus, truncateUtf8 };
-export const MAX_PAGE_BYTES = 2 * 1024 * 1024;
+export const MAX_PAGE_BYTES: number = SESSION_HISTORY_LIMITS.pageBytes;
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
 export type CompatibleFormat = "open-claw" | "hermes" | "grok-build";
 export type HistoryFormat = CompatibleFormat | "codex" | "claude-code";

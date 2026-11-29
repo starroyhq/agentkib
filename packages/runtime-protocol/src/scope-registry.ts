@@ -6,6 +6,14 @@ export const CATALOG_SCOPE_PROOF_CAPABILITY =
 export const SESSION_SCOPE_PROOF_CAPABILITY =
   "session-scope-proof" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
 
+export const SESSION_SCOPE_REFUSAL_REASONS = [
+  "alias",
+  "binding-conflict",
+  "ambiguous-registration",
+  "outside-claim",
+] as const;
+export type SessionScopeRefusalReason = (typeof SESSION_SCOPE_REFUSAL_REASONS)[number];
+
 /** The trusted host supplies this outside the user's request and receipt fingerprint. */
 export interface SessionScopeClaim {
   workspaces: "registered" | string[];

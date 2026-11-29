@@ -19,6 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   prepareClaudeSettingsRevision,
+  projectClaudeModelOptions,
   projectClaudeQueue,
   readClaudeSettingsInput,
   verifyClaudeCatalogSelection,
@@ -648,7 +649,12 @@ export class ClaudeManagedReadOwner {
     ],
     ["subagents", this.#subagentOperation],
     ["subagent-events", this.#subagentOperation],
-    ["settings-state", this.#sessionOperation(({ id }) => this.settingsState(id))],
+    [
+      "settings-state",
+      this.#sessionOperation(({ id, value }) =>
+        this.settingsState(id, value.refreshModelCatalog === true ? "refresh" : undefined),
+      ),
+    ],
     [
       "settings-prepare",
       this.#sessionOperation(({ value, id }) => this.#prepareSettings(value, id)),
@@ -4868,12 +4874,7 @@ export class ClaudeManagedReadOwner {
             name,
           }))
         : [],
-      models: models.map((option) => ({
-        id: option.value,
-        name: option.displayName,
-        ...(option.resolvedModel !== undefined ? { resolvedModel: option.resolvedModel } : {}),
-        efforts: option.supportedEffortLevels ?? [],
-      })),
+      models: projectClaudeModelOptions(models),
       ...(model
         ? {
             defaults: {
@@ -6899,10 +6900,7 @@ export class ClaudeManagedReadOwner {
     return result;
   }
 
-  async settingsState(
-    id: string,
-    prepared?: ClaudeRunnerOptionsSnapshot,
-  ): Promise<Record<string, unknown>> {
+  async settingsState(id: string, prepared?: ClaudeRunnerOptionsSnapshot | "refresh") {
     const live = await this.#live(id, true);
     if (isObject(live.settings) && live.settings.applicationStatus === "unknown")
       return { ...live.settings, revision: live.revision, executionMode: "claude-managed" };
@@ -6917,15 +6915,23 @@ export class ClaudeManagedReadOwner {
     const native = runner?.optionsSnapshot.settingsAcknowledged
       ? runner.optionsSnapshot
       : state.lastConfirmedOptions?.options;
-    const importedCatalog =
-      inactiveDraft && !native
-        ? (prepared ??
-          this.#cachedNewSessionCatalog(
-            record?.workspace ?? this.sessions.verifiedClaudeReadSource(id).workspace,
-            cliVersion,
-            catalogResumeSession(record),
-          ))
-        : undefined;
+    let importedCatalog: ClaudeRunnerOptionsSnapshot | undefined;
+    if (inactiveDraft && !native) {
+      const workspace = record?.workspace ?? this.sessions.verifiedClaudeReadSource(id).workspace;
+      const resume = catalogResumeSession(record);
+      if (prepared === "refresh") {
+        importedCatalog = await this.#readNewSessionCatalog(
+          workspace,
+          cliVersion,
+          false,
+          undefined,
+          resume,
+        ).catch(() => undefined);
+        if (!importedCatalog?.settingsAcknowledged || !importedCatalog.models.length)
+          throw new Error(REMOTE_ERROR_CODES.claudeStartupModelsUnavailable);
+      } else
+        importedCatalog = prepared ?? this.#cachedNewSessionCatalog(workspace, cliVersion, resume);
+    }
     const models = importedCatalog?.models ?? native?.models ?? [];
     const model = state.settings.model;
     const selected = {
@@ -6981,12 +6987,7 @@ export class ClaudeManagedReadOwner {
         permissionMode: null,
       },
       applicationStatus: confirmed ? "confirmed" : "pending",
-      models: models.map((model) => ({
-        id: model.value,
-        ...(model.resolvedModel !== undefined ? { resolvedModel: model.resolvedModel } : {}),
-        name: model.displayName,
-        efforts: model.supportedEffortLevels ?? [],
-      })),
+      models: projectClaudeModelOptions(models),
       permissionModes: [
         ...CLAUDE_CREATION_PERMISSION_MODES.map((id) => ({ id, name: id })),
         { id: "auto", name: "auto", available: autoAvailable },

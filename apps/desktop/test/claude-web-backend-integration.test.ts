@@ -56,6 +56,7 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
+import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
@@ -1468,6 +1469,63 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await idle(sessionId);
     });
 
+    it.each([false, true])(
+      "refreshes a missing or expired native catalog before changing the model (prepared: %s)",
+      async (prepared) => {
+        const sessionId = await create();
+        if (prepared) {
+          const response = await prepareSettings(sessionId);
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+          expect(response.body.options.models).toContainEqual(
+            expect.objectContaining({ id: "low-model" }),
+          );
+        }
+        const now = Date.now.bind(Date);
+        const expiry = prepared
+          ? vi.spyOn(Date, "now").mockImplementation(() => now() + 30_001)
+          : undefined;
+        try {
+          const passive = await http(`/managed/settings?sessionId=${sessionId}`);
+          expect(passive.body.options.models).toEqual([]);
+          const changed = await action(sessionId, "settings", { model: "low-model" });
+          expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+          expect((await http(`/managed/settings?sessionId=${sessionId}`)).body.selected).toMatchObject({
+            modelId: "low-model",
+          });
+          expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(
+            prepared ? 2 : 1,
+          );
+          expect(frames().filter((row) => row.type === "user")).toEqual([]);
+        } finally {
+          expiry?.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "can change the model after an acknowledged catalog probe's cleanup is unconfirmed",
+      async () => {
+        const sessionId = await create();
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockRejectedValue(new Error("fixture: catalog probe cleanup unconfirmed"));
+        try {
+          const response = await prepareSettings(sessionId);
+          expect(response.status).toBeGreaterThanOrEqual(400);
+          expect(cleanup).toHaveBeenCalled();
+          const changed = await action(sessionId, "settings", { model: "low-model" });
+          expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+          expect((await http(`/managed/settings?sessionId=${sessionId}`)).body.selected).toMatchObject({
+            modelId: "low-model",
+          });
+          expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(1);
+          expect(frames().filter((row) => row.type === "user")).toEqual([]);
+        } finally {
+          cleanup.mockRestore();
+        }
+      },
+    );
+
     it("keeps isolated settings catalogue preparation out of target session events", async () => {
       const sessionId = await create();
       const subscription = await rpc("sessions.subscribe", { sessionId });
@@ -1779,7 +1837,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "clears an incompatible effort when selecting %s without resetting permissions",
       async (model) => {
         const sessionId = await create();
-        await prepareSettings(sessionId);
+        const prepared = await prepareSettings(sessionId);
+        expect(prepared.status, JSON.stringify(prepared.body)).toBe(200);
+        expect(prepared.body.options.models).toContainEqual(expect.objectContaining({ id: model }));
         const configured = await action(sessionId, "settings", {
           model: "fixture-model",
           effort: "high",

@@ -95,3 +95,12 @@ export function verifyClaudeCatalogSelection(
     throw new Error("unsupported-effort");
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
+
+export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["models"]) {
+  return models.map(({ value, displayName, resolvedModel, supportedEffortLevels }) => ({
+    id: value,
+    name: displayName,
+    ...(resolvedModel !== undefined ? { resolvedModel } : {}),
+    efforts: supportedEffortLevels ?? [],
+  }));
+}

@@ -6,12 +6,20 @@ import {
 } from "./claude-managed-runner";
 
 const AUTO_PERMISSION_TTL_MS = 10 * 60_000;
+const MAX_CATALOG_PROCESSES = 2;
+const CATALOG_CLEANUP_RETRY_MS = 5_000;
 
 type AutoPermissionObservation = {
   workspace: string;
   available: boolean;
   expiresAt: number;
   listeners?: Map<string, () => void>;
+};
+
+type QuarantinedCatalog = {
+  runner: ClaudeManagedRunnerProcess;
+  retryAt: number;
+  retry?: Promise<boolean>;
 };
 
 /** Reuse bounded, initialize-only workers across reads for a workspace and launch selection. */
@@ -23,12 +31,40 @@ export class ClaudeStartupDiscovery {
     runner: ClaudeManagedRunnerProcess;
     result: Promise<ClaudeRunnerOptionsSnapshot>;
   };
+  #quarantinedCatalogs = new Map<string, QuarantinedCatalog>();
   #shuttingDown = false;
 
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
     this.#autoPermissions.clear();
-    await this.#catalogProbe?.runner.shutdown();
+    const runners = Array.from(this.#quarantinedCatalogs.values(), ({ runner }) => runner);
+    if (this.#catalogProbe) runners.push(this.#catalogProbe.runner);
+    const results = await Promise.allSettled(runners.map((runner) => runner.shutdown()));
+    const failures = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length) throw new AggregateError(failures, "Claude catalog shutdown failed");
+  }
+
+  #retryCatalogCleanup(probe: QuarantinedCatalog): Promise<boolean> {
+    if (probe.retry) return probe.retry;
+    if (Date.now() < probe.retryAt) return Promise.resolve(false);
+    const retry = probe.runner
+      .shutdown()
+      .catch(() => undefined)
+      .then(() => {
+        if (probe.runner.hasWorker) {
+          probe.retryAt = Date.now() + CATALOG_CLEANUP_RETRY_MS;
+          return false;
+        }
+        this.#quarantinedCatalogs.delete(probe.runner.sessionId);
+        return true;
+      })
+      .finally(() => {
+        delete probe.retry;
+      });
+    probe.retry = retry;
+    return retry;
   }
 
   #newSessionCatalogKey(
@@ -162,11 +198,25 @@ export class ClaudeStartupDiscovery {
       if (cached) return cached;
       const probe = this.#catalogProbe;
       if (probe) {
-        if (probe.runner.cleanupError) return;
         if (probe.key === key && (!revalidate || autoModel === undefined)) return probe.result;
         await probe.result.catch(() => undefined);
         continue;
       }
+      const quarantined = [...this.#quarantinedCatalogs.values()];
+      const reusedSession = resumeSession
+        ? this.#quarantinedCatalogs.get(resumeSession)
+        : undefined;
+      // Keep unconfirmed runners owned. One such runner must leave room for an unrelated probe.
+      if (reusedSession || quarantined.length >= MAX_CATALOG_PROCESSES) {
+        const recovered = await Promise.all(
+          (reusedSession ? [reusedSession] : quarantined).map((entry) =>
+            this.#retryCatalogCleanup(entry),
+          ),
+        );
+        if (!recovered.some(Boolean)) return;
+        continue;
+      }
+      if (quarantined[0]) void this.#retryCatalogCleanup(quarantined[0]);
       const runner = new ClaudeManagedRunnerProcess(
         workspace,
         resumeSession ?? randomUUID(),
@@ -195,8 +245,9 @@ export class ClaudeStartupDiscovery {
                 autoPermissionAvailable: await runner.confirmsAutoPermission().catch(() => false),
               },
         )
-        .finally(() => runner.shutdown())
         .then((snapshot) => {
+          // A confirmed catalog can validate drafts before process cleanup finishes.
+          // The runner retains its native session lease until cleanup is confirmed.
           if (autoModel === undefined && snapshot.settingsAcknowledged) {
             this.#newSessionCatalogs.delete(key);
             this.#newSessionCatalogs.set(key, { at: Date.now(), snapshot });
@@ -207,10 +258,11 @@ export class ClaudeStartupDiscovery {
           }
           return snapshot;
         })
+        .finally(() => runner.shutdown())
         .finally(() => {
-          // An unconfirmed cleanup stays owned for shutdown. Do not start a replacement.
-          if (this.#catalogProbe?.runner === runner && !runner.hasWorker)
-            this.#catalogProbe = undefined;
+          if (runner.hasWorker)
+            this.#quarantinedCatalogs.set(runner.sessionId, { runner, retryAt: 0 });
+          if (this.#catalogProbe?.runner === runner) this.#catalogProbe = undefined;
         });
       this.#catalogProbe = { key, runner, result };
       return result;

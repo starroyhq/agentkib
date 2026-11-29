@@ -5,6 +5,7 @@ import { useI18n } from "@/core/useI18n";
 export interface ConversationTranscriptProps {
   events: ConversationEvent[];
   sessionKey: string;
+  remote?: boolean;
   incomplete?: boolean;
   hasEarlier?: boolean;
   historyDetailTurnId?: string;
@@ -15,6 +16,7 @@ export interface ConversationTranscriptProps {
 export function ConversationTranscript({
   events,
   sessionKey,
+  remote = false,
   incomplete,
   hasEarlier,
   historyDetailTurnId,
@@ -27,6 +29,7 @@ export function ConversationTranscript({
       key={sessionKey}
       events={events}
       locale={locale}
+      allowLocalPathCopy={!remote}
       incomplete={incomplete}
       hasEarlier={hasEarlier}
       historyDetailTurnId={historyDetailTurnId}

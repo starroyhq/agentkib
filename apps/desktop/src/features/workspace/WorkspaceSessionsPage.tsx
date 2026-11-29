@@ -1063,6 +1063,7 @@ export function WorkspaceSessionsPage({
                     <ConversationTranscript
                       events={events}
                       sessionKey={selected.id}
+                      remote={Boolean(selected.remote || workspace.remote)}
                       incomplete={warnings.length > 0}
                     />
                   )}

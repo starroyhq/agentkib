@@ -1,6 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SafeMarkdown, SessionPlatformProvider, type SessionPlatform } from "@agentkib/session-ui";
+import {
+  MAX_MARKDOWN_LENGTH,
+  MessageBodyErrorBoundary,
+  SafeMarkdown,
+  SessionPlatformProvider,
+  sanitizeLocalPathForCopy,
+  type SessionPlatform,
+} from "@agentkib/session-ui";
 
 // Replies CLI 2.1.311 wrote for bare commands, run offline against a local API stub. /context is
 // shortened to two table rows.
@@ -180,5 +188,199 @@ describe("Markdown for text Claude Code wrote itself", () => {
       "<first>",
       "second <arg>",
     ]);
+  });
+});
+
+class PageErrorBoundary extends Component<{ children: ReactNode }, { caught: boolean }> {
+  state = { caught: false };
+  static getDerivedStateFromError() {
+    return { caught: true };
+  }
+  render() {
+    return this.state.caught ? <div data-page-error="true">PAGE_ERROR</div> : this.props.children;
+  }
+}
+
+function ThrowingChild({ shouldThrow }: { shouldThrow: boolean }) {
+  if (shouldThrow) throw new Error("render boom");
+  return <p>Healthy body</p>;
+}
+
+describe("SafeMarkdown render guards and message-level error boundary", () => {
+  it.each([1_000, 10_000, 100_000])(
+    "renders deeply nested blockquotes and lists (n=%i) as plain text without throwing or adding notices",
+    (depth) => {
+      const payloads = [">".repeat(depth) + " x", "- ".repeat(depth) + "x"];
+      for (const payload of payloads) {
+        const { container, unmount } = render(
+          <PageErrorBoundary>
+            <SafeMarkdown text="**Before**" locale="zh-CN" />
+            <SafeMarkdown text={payload} locale="zh-CN" />
+            <SafeMarkdown text="**After**" locale="zh-CN" />
+          </PageErrorBoundary>,
+        );
+        expect(container.querySelector("[data-page-error]")).toBeNull();
+        expect(container.querySelectorAll("strong")).toHaveLength(2);
+        const plainBody = container.querySelector("[data-markdown-plain-text]");
+        expect(plainBody).not.toBeNull();
+        expect(plainBody?.textContent).toBe(payload);
+        unmount();
+      }
+    },
+  );
+
+  it("falls back to plain text for oversized inputs and additional deep nesting shapes without false positives", () => {
+    const oversized = "a".repeat(MAX_MARKDOWN_LENGTH + 1);
+    const oversizedView = render(<SafeMarkdown text={oversized} locale="zh-CN" />);
+    expect(oversizedView.container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(
+      oversized,
+    );
+    cleanup();
+
+    const pathological = [
+      Array.from({ length: 80 }, (_, i) => `${"  ".repeat(i)}- x`).join("\n"),
+      "1. ".repeat(80) + "x",
+      "*".repeat(80) + "x" + "*".repeat(80),
+      "[".repeat(80) + "x" + "](https://example.test)".repeat(80),
+    ];
+    for (const payload of pathological) {
+      const { container, unmount } = render(<SafeMarkdown text={payload} locale="zh-CN" />);
+      expect(container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(payload);
+      unmount();
+    }
+
+    // Normal Markdown structures must continue rendering as rich Markdown.
+    const normal = [
+      Array.from({ length: 50 }, (_, i) => `**item_${i}_name**`).join(", "),
+      "",
+      "***",
+      "",
+      Array.from({ length: 100 }, (_, i) => `- row ${i}`).join("\n"),
+      "",
+      "```markdown",
+      ">".repeat(200) + " inside fenced code",
+      "```",
+    ].join("\n");
+    const normalView = render(<SafeMarkdown text={normal} locale="zh-CN" />);
+    expect(normalView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+    expect(normalView.container.querySelectorAll("strong")).toHaveLength(50);
+    expect(normalView.container.querySelectorAll("li")).toHaveLength(100);
+    expect(normalView.container.querySelector("pre")).not.toBeNull();
+  });
+
+  it("isolates a render exception to plain text without explanatory notices and recovers when text changes", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { container, rerender } = render(
+        <PageErrorBoundary>
+          <p>Sibling message</p>
+          <MessageBodyErrorBoundary text="Raw message body">
+            <ThrowingChild shouldThrow />
+          </MessageBodyErrorBoundary>
+        </PageErrorBoundary>,
+      );
+      expect(container.querySelector("[data-page-error]")).toBeNull();
+      expect(screen.getByText("Sibling message")).toBeVisible();
+      const plain = container.querySelector("[data-markdown-plain-text]");
+      expect(plain).not.toBeNull();
+      expect(plain?.textContent).toBe("Raw message body");
+
+      rerender(
+        <PageErrorBoundary>
+          <p>Sibling message</p>
+          <MessageBodyErrorBoundary text="Recovered body">
+            <ThrowingChild shouldThrow={false} />
+          </MessageBodyErrorBoundary>
+        </PageErrorBoundary>,
+      );
+      expect(container.querySelector("[data-markdown-plain-text]")).toBeNull();
+      expect(screen.getByText("Healthy body")).toBeVisible();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("SafeMarkdown local path chip sanitization and remote gating", () => {
+  it("rejects file and relative links containing encoded or literal newlines and never copies newlines", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
+    const text = [
+      "[README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
+      "[cr.md](file:///tmp/x%0Dwhoami)",
+      "[ls.md](file:///tmp/x%E2%80%A8whoami)",
+      "[entity.md](src/x&#10;whoami)",
+      "[rel.md](src/x%0Awhoami)",
+      "[malformed.md](file:///tmp/%ZZ%0Awhoami)",
+    ].join(" ");
+
+    try {
+      const { container } = render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <SafeMarkdown text={text} locale="zh-CN" />
+        </SessionPlatformProvider>,
+      );
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+      expect(container.querySelectorAll("[data-local-path]")).toHaveLength(0);
+      fireEvent.click(screen.getByText("README.md"));
+      expect(writeText).not.toHaveBeenCalled();
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("strips control and bidi characters before display and clipboard copy", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
+
+    try {
+      expect(sanitizeLocalPathForCopy("/tmp/a\n\r\x1b[201~\x07\u202Eb.md")).toBe("/tmp/a[201~b.md");
+      render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <SafeMarkdown text="[notes](file:///tmp/a%1B[201~%07%E2%80%AEb.md)" locale="zh-CN" />
+        </SessionPlatformProvider>,
+      );
+      const button = screen.getByRole("button", { name: "复制路径：/tmp/a[201~b.md" });
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "已复制路径" });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("/tmp/a[201~b.md");
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("renders local path chips as non-copyable text when allowLocalPathCopy is false even on desktop", () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
+
+    try {
+      const { container } = render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <SafeMarkdown
+            text="See [guide](file:///Users/demo/docs/guide.md) and [notes](src/notes.md)"
+            locale="zh-CN"
+            allowLocalPathCopy={false}
+          />
+        </SessionPlatformProvider>,
+      );
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+      const chips = container.querySelectorAll("[data-local-path]");
+      expect(chips).toHaveLength(2);
+      expect(chips[0].tagName).toBe("SPAN");
+      expect(chips[1].tagName).toBe("SPAN");
+      fireEvent.click(chips[0]);
+      expect(writeText).not.toHaveBeenCalled();
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

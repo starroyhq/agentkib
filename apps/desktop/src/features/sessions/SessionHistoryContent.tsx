@@ -174,6 +174,7 @@ export function SessionHistoryContent({
           <ConversationTranscript
             events={history.events}
             sessionKey={sessionKey}
+            remote={Boolean(selected.remote)}
             incomplete={history.warnings.length > 0}
             hasEarlier={!!history.nextCursor}
             historyDetailTurnId={history.historyDetailTurnId}

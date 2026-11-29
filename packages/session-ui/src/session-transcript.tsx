@@ -4,6 +4,7 @@ import { ChevronRight, CircleAlert } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
+import { MessageBodyErrorBoundary } from "./message-body-error-boundary";
 import { MessageActions, messageActionGroups } from "./message-actions";
 import {
   ConversationImages,
@@ -239,11 +240,13 @@ function EventRow({
   labels,
   locale,
   imageLoader,
+  allowLocalPathCopy = true,
 }: {
   event: ConversationEvent;
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  allowLocalPathCopy?: boolean;
 }) {
   const isTool = event.kind === "tool-summary";
   const isUser = event.kind === "user-message";
@@ -357,7 +360,14 @@ function EventRow({
         >
           {hasText && (
             <div data-message-body className="select-text">
-              <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
+              <MessageBodyErrorBoundary text={content} resetKey={event.id}>
+                <SafeMarkdown
+                  text={content}
+                  literal={event.cli_output === true}
+                  locale={locale}
+                  allowLocalPathCopy={allowLocalPathCopy}
+                />
+              </MessageBodyErrorBoundary>
             </div>
           )}
           {(attachmentCount > 0 || event.truncated) && (
@@ -422,6 +432,7 @@ function MessageBlock({
   labels,
   locale,
   imageLoader,
+  allowLocalPathCopy = true,
   openProcesses,
   onToggleProcess,
   earlierProcessKey,
@@ -434,6 +445,7 @@ function MessageBlock({
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  allowLocalPathCopy?: boolean;
   openProcesses: Record<string, boolean>;
   onToggleProcess: (key: string, open: boolean) => void;
   earlierProcessKey?: string;
@@ -462,6 +474,7 @@ function MessageBlock({
               entries={entries}
               omittedDetails={omittedDetails}
               locale={locale}
+              allowLocalPathCopy={allowLocalPathCopy}
               agentMark={agentMark}
               onOpenSession={onOpenSession}
             />
@@ -532,6 +545,7 @@ function MessageBlock({
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
+                    allowLocalPathCopy={allowLocalPathCopy}
                   />
                 );
               }
@@ -628,6 +642,7 @@ function MessageBlock({
                             labels={labels}
                             locale={locale}
                             imageLoader={imageLoader}
+                            allowLocalPathCopy={allowLocalPathCopy}
                           />
                         ) : (
                           <MessageRows
@@ -636,6 +651,7 @@ function MessageBlock({
                             labels={labels}
                             locale={locale}
                             imageLoader={imageLoader}
+                            allowLocalPathCopy={allowLocalPathCopy}
                           />
                         ),
                       )}
@@ -666,6 +682,7 @@ export interface SessionTranscriptProps {
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  allowLocalPathCopy?: boolean;
   hasEarlier?: boolean;
   loadingEarlier?: boolean;
   earlierLabel: string;
@@ -689,6 +706,7 @@ export function SessionTranscript({
   labels,
   locale,
   imageLoader,
+  allowLocalPathCopy = true,
   hasEarlier = false,
   loadingEarlier = false,
   earlierLabel,
@@ -855,6 +873,7 @@ export function SessionTranscript({
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}
+            allowLocalPathCopy={allowLocalPathCopy}
             openProcesses={openProcesses}
             onToggleProcess={(key, open) =>
               setOpenProcesses((value) => ({ ...value, [key]: !open }))

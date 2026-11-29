@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { SQLInputValue } from "node:sqlite";
 import { z } from "zod";
 import {
   RUNTIME_METHODS,
@@ -8,6 +9,7 @@ import {
   type SessionCollection,
 } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import type { IndexedCodexCandidate } from "./agents/codex/indexed-scope-change";
 import { agentSchema, parameters, type AGENTS } from "./rpc";
 import { canRetrySessionSource, parseSessionSourceReasons } from "./session-source-reasons";
 import { Sql, positive, type Row } from "./sql";
@@ -114,6 +116,11 @@ export class SessionStore {
   constructor(
     readonly sql: Sql,
     readonly workspacePath: (id: string) => string,
+    private readonly onAttributionChanged?: () => void,
+    private readonly newlyIndexedChangesScope?: (
+      workspace: string,
+      candidates: readonly IndexedCodexCandidate[],
+    ) => boolean,
   ) {}
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
@@ -222,7 +229,7 @@ export class SessionStore {
       });
   }
   clear(workspace: string | null): void {
-    this.sql.transaction(() => {
+    this.#writeAttribution(() => {
       if (workspace === null)
         this.sql.run(
           "DELETE FROM schema_meta WHERE key GLOB 'codex_session_classification_pending:*' OR key GLOB 'codex_session_classification_stale:*'",
@@ -241,16 +248,24 @@ export class SessionStore {
           workspace,
           workspace,
         );
+      let changed = false;
       for (const table of [
         "conversation_sessions",
         "conversation_index_status",
         "conversation_collection_sessions",
         "conversation_collection_status",
       ]) {
-        if (workspace !== null)
-          this.sql.run(`DELETE FROM ${table} WHERE workspace_id=?`, workspace);
-        else this.sql.run(`DELETE FROM ${table}`);
+        const deleted =
+          workspace === null
+            ? this.sql.run(`DELETE FROM ${table}`)
+            : this.sql.run(`DELETE FROM ${table} WHERE workspace_id=?`, workspace);
+        if (
+          deleted &&
+          (table === "conversation_sessions" || table === "conversation_collection_sessions")
+        )
+          changed = true;
       }
+      return changed;
     });
   }
   id(agent: Agent, nativeRef: string): string {
@@ -324,20 +339,58 @@ export class SessionStore {
       };
     });
     const indexed = storedTime(utcNow());
-    this.sql.transaction(() => {
+    const isCodex = agent === "codex";
+    const probe = this.newlyIndexedChangesScope;
+    this.#writeAttribution(() => {
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
         ? (normalizedOwner ?? this.owner(workspace))
         : { id: workspace, aliases: [] };
       // The deepest registered workspace owns a session. An enclosing workspace (such as the
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
       const nested = JSON.stringify(collection ? [] : this.#nestedWorkspaces(workspace, owner));
-      for (const alias of owner.aliases.filter((id) => id !== owner.id)) {
-        this.sql.run(
-          "UPDATE conversation_sessions SET workspace_id=? WHERE workspace_id=? AND agent=?",
+      const preparedIds = JSON.stringify(prepared.map((session) => session.id));
+      // Use the same nested-workspace exclusion as the upsert. A Codex row
+      // hidden during classification changes scope once the marker is cleared.
+      let changed =
+        prepared.length > 0 &&
+        !!this.sql.one(
+          `SELECT 1 FROM ${table} AS session
+           WHERE id IN (SELECT value FROM json_each(?))
+             AND workspace_id NOT IN (SELECT value FROM json_each(?))
+             AND (workspace_id<>? OR agent<>? OR (agent='codex' AND EXISTS
+               (SELECT 1 FROM schema_meta WHERE key='codex_session_classification_stale:' || session.id)))
+           LIMIT 1`,
+          preparedIds,
+          nested,
           owner.id,
-          alias,
           agent,
         );
+      let checkCommitted: (() => boolean) | false = false;
+      if (!changed && probe && isCodex && prepared.length > 0) {
+        const existing = new Set(
+          this.sql
+            .rows(
+              `SELECT id FROM conversation_sessions WHERE id IN (SELECT value FROM json_each(?))
+               UNION ALL SELECT id FROM conversation_collection_sessions
+                 WHERE id IN (SELECT value FROM json_each(?))`,
+              preparedIds,
+              preparedIds,
+            )
+            .map(({ id }) => String(id)),
+        );
+        const newlyIndexed = prepared.filter(({ id }) => !existing.has(id));
+        if (newlyIndexed.length) checkCommitted = () => probe(workspace, newlyIndexed);
+      }
+      for (const alias of owner.aliases.filter((id) => id !== owner.id)) {
+        if (
+          this.sql.run(
+            "UPDATE conversation_sessions SET workspace_id=? WHERE workspace_id=? AND agent=?",
+            owner.id,
+            alias,
+            agent,
+          )
+        )
+          changed = true;
         this.sql.run(
           "UPDATE conversation_index_status SET session_count=0 WHERE workspace_id=? AND agent=?",
           alias,
@@ -346,20 +399,26 @@ export class SessionStore {
       }
       if (complete && owner.id === workspace) {
         if (nativeRefs) {
-          this.sql.run(
-            `DELETE FROM ${table} WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
-            workspace,
-            agent,
-            JSON.stringify(nativeRefs.map((ref) => this.id(agent, ref))),
-          );
+          changed =
+            this.#replaceRows(
+              table,
+              preparedIds,
+              "workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))",
+              workspace,
+              agent,
+              JSON.stringify(nativeRefs.map((ref) => this.id(agent, ref))),
+            ) || changed;
         } else if (retainedMetadataIds.length) {
           const retained = JSON.stringify(retainedMetadataIds);
-          this.sql.run(
-            `DELETE FROM ${table} WHERE workspace_id=? AND agent=? AND id NOT IN (SELECT value FROM json_each(?))`,
-            workspace,
-            agent,
-            retained,
-          );
+          changed =
+            this.#replaceRows(
+              table,
+              preparedIds,
+              "workspace_id=? AND agent=? AND id NOT IN (SELECT value FROM json_each(?))",
+              workspace,
+              agent,
+              retained,
+            ) || changed;
           this.sql.run(
             `UPDATE ${table} SET availability='metadata-only' WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
             workspace,
@@ -367,16 +426,21 @@ export class SessionStore {
             retained,
           );
         } else {
-          this.sql.run(`DELETE FROM ${table} WHERE workspace_id=? AND agent=?`, workspace, agent);
+          changed =
+            this.#replaceRows(table, preparedIds, "workspace_id=? AND agent=?", workspace, agent) ||
+            changed;
         }
       }
       for (const session of prepared) {
         // Moving into/out of a collection retains the stable opaque ID and removes
         // the old cached ownership, including records created by earlier releases.
-        this.sql.run(
-          `DELETE FROM ${collection ? "conversation_sessions" : "conversation_collection_sessions"} WHERE id=?`,
-          session.id,
-        );
+        if (
+          this.sql.run(
+            `DELETE FROM ${collection ? "conversation_sessions" : "conversation_collection_sessions"} WHERE id=?`,
+            session.id,
+          )
+        )
+          changed = true;
         this.sql.run(
           `INSERT INTO ${table}(${columns},cwd,git_origin_url,last_indexed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,agent=excluded.agent,title=excluded.title,created_at=excluded.created_at,updated_at=excluded.updated_at,message_count=excluded.message_count,git_branch=excluded.git_branch,archived=excluded.archived,sidechain=excluded.sidechain,availability=excluded.availability,origin=excluded.origin,spawned_by_session_id=excluded.spawned_by_session_id,forked_from_session_id=excluded.forked_from_session_id,cwd=excluded.cwd,git_origin_url=excluded.git_origin_url,last_indexed_at=excluded.last_indexed_at WHERE ${table}.workspace_id NOT IN (SELECT value FROM json_each(?))`,
           session.id,
@@ -401,7 +465,7 @@ export class SessionStore {
           nested,
         );
         // A row kept by a nested workspace was not rewritten, so its marker stays.
-        if (agent === "codex")
+        if (isCodex)
           this.sql.run(
             `DELETE FROM schema_meta WHERE key=? AND EXISTS (SELECT 1 FROM ${table} WHERE id=? AND workspace_id=?)`,
             `codex_session_classification_stale:${session.id}`,
@@ -440,7 +504,7 @@ export class SessionStore {
           indexed,
           indexed,
         );
-      if (!nativeRefs && agent === "codex") {
+      if (!nativeRefs && isCodex) {
         if (complete)
           this.sql.run(
             "DELETE FROM schema_meta WHERE key=? OR (key GLOB 'codex_session_classification_stale:*' AND value=?)",
@@ -458,7 +522,29 @@ export class SessionStore {
             workspace,
           );
       }
+      return changed || checkCommitted;
     });
+  }
+  #writeAttribution(operation: () => boolean | (() => boolean)): void {
+    const changed = this.sql.transaction(operation);
+    if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
+  }
+  #replaceRows(
+    table: string,
+    preparedIds: string,
+    where: string,
+    ...values: SQLInputValue[]
+  ): boolean {
+    // Complete scans replace their slice atomically. Rows reinserted in the same
+    // workspace preserve attribution even if their title or activity changed.
+    const missing = this.sql.one(
+      `SELECT 1 FROM ${table} WHERE (${where})
+       AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
+      ...values,
+      preparedIds,
+    );
+    this.sql.run(`DELETE FROM ${table} WHERE ${where}`, ...values);
+    return !!missing;
   }
   /** Registered workspaces strictly inside this one, except those merged into its owner. */
   #nestedWorkspaces(workspace: string, owner: SessionOwner): string[] {
@@ -480,7 +566,8 @@ export class SessionStore {
   }
   /** Drop the cached rows of conversations deleted at their source; the next scan agrees. */
   forget(ids: readonly string[]): void {
-    this.sql.transaction(() => {
+    this.#writeAttribution(() => {
+      let changed = false;
       for (const id of new Set(ids)) {
         const owners = this.sql.rows(
           `SELECT workspace_id,agent FROM (${cachedSessionAgents}) WHERE id=?`,
@@ -493,6 +580,7 @@ export class SessionStore {
           `codex_session_classification_stale:${id}`,
         );
         for (const owner of owners) {
+          changed = true;
           const workspace = String(owner.workspace_id);
           const agent = String(owner.agent);
           this.sql.run(
@@ -504,6 +592,7 @@ export class SessionStore {
           );
         }
       }
+      return changed;
     });
   }
   failure(workspace: string, agent: Agent, detail: string, retryable = true): void {

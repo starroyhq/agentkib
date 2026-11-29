@@ -2767,11 +2767,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ...historical,
       });
       if (ownerSnapshot.reason) return unavailable(ownerSnapshot.reason);
-      const checked = await this.#preflight.check();
-      if (!checked.executable || checked.reason) return unavailable(checked.reason);
+      const { executable, reason } = await this.#preflight.check();
+      if (!executable || reason) return unavailable(reason);
       const cwd = this.#managedCwd(record);
       const home = this.#assertManagedHome(record);
-      const executable = checked.executable;
       const key = codexCatalogKey(executable, home, cwd);
       const pending =
         !waitForCatalog && nativePolicy !== undefined && !this.#settingsCatalog.has(key);

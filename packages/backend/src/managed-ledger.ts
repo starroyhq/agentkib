@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 import { restrictRemotePath } from "./remote-tls";
+import { codexAttributionChanged } from "./scope-versions";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 
@@ -341,17 +342,52 @@ export function readManagedCatalogSnapshot(dataDir: string): {
   }
 }
 
+function upsertManagedRecord(database: DatabaseSync, id: string, record: Record<string, unknown>) {
+  let replacedRecord: string | undefined;
+  // Capture the row this statement actually replaces without a separate read or writer lock.
+  database.function("capture_managed_record", { directOnly: true }, (previous, next) => {
+    replacedRecord = String(previous);
+    return next;
+  });
+  database
+    .prepare(
+      `INSERT INTO managed_sessions(id,record) VALUES(?,?) ON CONFLICT(id) DO UPDATE
+       SET record=capture_managed_record(managed_sessions.record, excluded.record)`,
+    )
+    .run(id, JSON.stringify(record));
+  return replacedRecord;
+}
+
+function managedAttributionChanged(previous: string | undefined, next: Record<string, unknown>) {
+  if (previous === undefined) return true;
+  let prior: unknown;
+  try {
+    prior = JSON.parse(previous);
+  } catch {
+    // A valid replacement can restore attribution for an unreadable row.
+    return true;
+  }
+  if (!isObject(prior)) return true;
+  return [
+    "id",
+    "workspace_id",
+    "workspace",
+    "cwd",
+    "home",
+    "native_id",
+    "adopted",
+    "released",
+  ].some((key) => (prior[key] ?? null) !== (next[key] ?? null));
+}
+
 export function saveManagedRecord(dataDir: string, record: Record<string, unknown>): void {
-  if (typeof record.id !== "string" || record.id.length === 0)
-    throw new Error("invalid-managed-record");
+  const id = record.id;
+  if (typeof id !== "string" || id.length === 0) throw new Error("invalid-managed-record");
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
-    database
-      .prepare(
-        "INSERT INTO managed_sessions(id,record) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
-      )
-      .run(record.id, JSON.stringify(record));
+    const previous = upsertManagedRecord(database, id, record);
+    if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
   } finally {
     database.close();
   }
@@ -362,7 +398,8 @@ export function deleteManagedSessionRecord(dataDir: string, sessionId: string): 
   const database = openManagedLedger(dataDir);
   if (!database) return;
   try {
-    database.prepare("DELETE FROM managed_sessions WHERE id=?").run(sessionId);
+    const { changes } = database.prepare("DELETE FROM managed_sessions WHERE id=?").run(sessionId);
+    if (changes > 0) codexAttributionChanged(dataDir);
   } finally {
     database.close();
   }
@@ -541,6 +578,7 @@ export function claimManagedCommand(
 export function deleteManagedSessions(dataDir: string, ids: readonly string[]): void {
   const database = openManagedLedger(dataDir);
   if (!database) return;
+  let deleted = false;
   try {
     beginManagedLedgerWrite(database);
     const deleteReports = hasLedgerTable(database, "worker_report_deliveries")
@@ -550,12 +588,14 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       ? database.prepare("DELETE FROM worker_report_messages WHERE session_id=?")
       : undefined;
     for (const id of new Set(ids)) {
-      database.prepare("DELETE FROM managed_sessions WHERE id=?").run(id);
+      if (database.prepare("DELETE FROM managed_sessions WHERE id=?").run(id).changes > 0)
+        deleted = true;
       database.prepare("DELETE FROM managed_events WHERE session_id=?").run(id);
       deleteReports?.run(id);
       deleteBindings?.run(id);
     }
     database.exec("COMMIT");
+    if (deleted) codexAttributionChanged(dataDir);
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -672,12 +712,9 @@ export function saveManagedSettingsReceipt(
   try {
     beginManagedLedgerWrite(database);
     resolvePreparedSettings(database, record.id, { requestId, result });
-    database
-      .prepare(
-        "INSERT INTO managed_sessions(id,record) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
-      )
-      .run(record.id, JSON.stringify(record));
+    const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
+    if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
     throw error;
@@ -767,8 +804,9 @@ function managedSessionHasCommand(dataDir: string, sessionId: string, includePre
 
 export type UnknownManagedCommand = { requestId: string; evidence: Record<string, unknown> | null };
 export type UnknownManagedCommands = readonly UnknownManagedCommand[];
+export type PendingManagedCommand = UnknownManagedCommand & { phase: "prepared" | "dispatched" };
 
-function queryUnknownManagedCommands(dataDir: string, sessionId?: string) {
+function queryManagedCommands(dataDir: string, sessionId?: string, includePrepared = false) {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       // Old receipts remain readable; the next actual write performs schema migration.
@@ -776,19 +814,27 @@ function queryUnknownManagedCommands(dataDir: string, sessionId?: string) {
       if (columns.size === 0) return [];
       const evidence = columns.has("evidence") ? "evidence" : "NULL AS evidence";
       const scoped = sessionId === undefined ? "" : " AND session_id=?";
+      const phases = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
       const rows = database
         .prepare(
-          `SELECT session_id,request_id,${evidence} FROM managed_commands WHERE phase='dispatched'${scoped}`,
+          `SELECT session_id,request_id,phase,${evidence} FROM managed_commands WHERE ${phases}${scoped}`,
         )
         .all(...(sessionId === undefined ? [] : [sessionId])) as Array<{
         session_id: string;
         request_id: string;
+        phase: PendingManagedCommand["phase"];
         evidence: string | null;
       }>;
       return rows.map((row) => {
-        const value: unknown = row.evidence === null ? null : JSON.parse(row.evidence);
+        let value: unknown = null;
+        try {
+          if (row.evidence !== null) value = JSON.parse(row.evidence);
+        } catch {
+          // An unreadable scope is an unclassified command and cannot be retired automatically.
+        }
         return {
           sessionId: row.session_id,
+          phase: row.phase,
           command: { requestId: row.request_id, evidence: isObject(value) ? value : null },
         };
       });
@@ -800,14 +846,24 @@ export function readUnknownManagedCommands(
   dataDir: string,
   sessionId: string,
 ): UnknownManagedCommand[] {
-  return queryUnknownManagedCommands(dataDir, sessionId).map(({ command }) => command);
+  return queryManagedCommands(dataDir, sessionId).map(({ command }) => command);
+}
+
+export function readPendingManagedCommands(
+  dataDir: string,
+  sessionId: string,
+): PendingManagedCommand[] {
+  return queryManagedCommands(dataDir, sessionId, true).map(({ command, phase }) => ({
+    ...command,
+    phase,
+  }));
 }
 
 /** Read the durable fences for a whole directory from one ledger snapshot. */
 export function readUnknownManagedCommandsBySession(dataDir: string) {
   const commands = new Map<string, UnknownManagedCommand[]>();
   try {
-    for (const { sessionId, command } of queryUnknownManagedCommands(dataDir)) {
+    for (const { sessionId, command } of queryManagedCommands(dataDir)) {
       const known = commands.get(sessionId);
       if (known) known.push(command);
       else commands.set(sessionId, [command]);
@@ -1028,6 +1084,7 @@ export function persistManagedSnapshot(
     }
     if (receipt) resolvePreparedSettings(database, expected.id, receipt);
     database.exec("COMMIT");
+    if (currentNative !== updates.nativeId) codexAttributionChanged(dataDir);
     return nextRevision;
   } catch (error) {
     try {

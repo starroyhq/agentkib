@@ -32,6 +32,7 @@ export * from "./approval-oversight";
 export * from "./notification-activity";
 export * from "./notification-actions";
 export * from "./notification-policy";
+export * from "./scope-registry";
 export {
   SESSION_COLLECTIONS,
   sessionCollection,
@@ -71,6 +72,8 @@ export const RUNTIME_METHODS = {
   sessionEvents: "session.events",
   sessionDocument: "sessions.readDocument",
   runtimeInfo: "runtime.info",
+  scopeRegistry: "scope.registry",
+  scopeVersion: "scope.version",
   listWorkspaces: "workspaces.list",
   listAgentInstallations: "agents.listInstallations",
   agentToolsStatus: "agents.toolsStatus",
@@ -269,6 +272,8 @@ export interface RuntimeHandshakeResult {
   runtime: RuntimePeer;
   pid: number;
   capabilities: string[];
+  /** Omitted by runtimes that predate the workspace registry. */
+  boot?: string;
 }
 
 export interface RuntimeRpcError {

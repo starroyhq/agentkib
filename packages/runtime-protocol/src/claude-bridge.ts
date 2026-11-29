@@ -13,6 +13,8 @@ export {
 };
 export {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LEASE_REFUSALS,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -121,6 +123,8 @@ export interface ClaudeBridgeIdentity {
   instanceId: string;
   pluginVersion: string;
   nativeCapabilities: ClaudeBridgeNativeCapabilities;
+  /** Optional wire features understood by this plugin, including refusal reasons before a lease. */
+  clientFeatures?: string[];
 }
 
 export interface ClaudeBridgePairRequest extends ClaudeBridgeIdentity {

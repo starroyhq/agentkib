@@ -1,6 +1,13 @@
+import {
+  discoverAgentKib,
+  runtimeReachable,
+  safeAbsolute,
+  safeSocket,
+} from "./connection-discovery.js";
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -24,7 +31,17 @@ import {
   validLeadTool,
   workerSettingsOffered,
 } from "./lead-tools.js";
+import {
+  clearManagedConnection,
+  connectionStatusText,
+  describeConnectionFailure,
+  isManagedConnectionRefusal,
+  refusedManagedTool,
+  reportManagedConnection,
+} from "./connection-status.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
+
+export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
 
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -170,33 +187,6 @@ function appendStreamText(state, text) {
     state.streamText = previewText(state.streamText + text, MAX_STREAM);
     state.streamTruncated = true;
   }
-}
-
-/**
- * Whether an AgentKib Runtime answers on this socket. Any reply counts; a missing socket, or one
- * a closed Runtime left behind, refuses the connection. The probe it saves reads the session's
- * whole history and rewrites the plugin store, which used to happen every few seconds for as
- * long as AgentKib stayed closed. It never goes through `request`, which would take the
- * Runtime's refusal of this request as a revoked binding.
- */
-export async function runtimeReachable($, socketPath) {
-  if (!safeSocket(socketPath)) return false;
-  try {
-    await $.http.fetch("http://localhost/v1/ping", { socketPath, method: "GET" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function safeSocket(path) {
-  return (
-    typeof path === "string" &&
-    path.startsWith("/") &&
-    !path.includes("\0") &&
-    !path.split("/").includes("..") &&
-    new TextEncoder().encode(path).length <= 100
-  );
 }
 
 export function decodeTicket(text) {
@@ -357,7 +347,9 @@ async function leadCall($, state, name, e) {
     !state.connection ||
     state.connection.leaseId === "reconnecting"
   )
-    return refusedLeadTool("lead-unavailable");
+    return isManagedConnectionRefusal(state.connectionStatusReason)
+      ? refusedManagedTool(state.connectionStatusReason)
+      : refusedLeadTool("lead-unavailable");
   if (!acceptsLeadTool(name, state.connection.features)) return refusedLeadTool("tool-not-offered");
   const leadHostResources =
     name === "worker_list" &&
@@ -370,14 +362,19 @@ async function leadCall($, state, name, e) {
     requestMeta: _meta,
     ...input
   } = e;
-  return leadToolResult(name, input, () =>
-    request($, state, "/v1/lead-call", {
-      ...lease(state),
-      name,
-      input,
-      ...(leadHostResources ? { leadHostResources: true } : {}),
-    }),
-  );
+  return leadToolResult(name, input, async () => {
+    try {
+      return await request($, state, "/v1/lead-call", {
+        ...lease(state),
+        name,
+        input,
+        ...(leadHostResources ? { leadHostResources: true } : {}),
+      });
+    } catch (error) {
+      if (!isManagedConnectionRefusal(error?.message)) throw error;
+      return { isError: true, text: refusedManagedTool(error.message).deny };
+    }
+  });
 }
 
 /** Whether the Runtime takes a Project Agent on this connection (`features` of its reply). */
@@ -772,6 +769,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
+    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1147,6 +1145,17 @@ async function request($, state, path, body, authenticated = true) {
     throw new Error("stale-bridge-response");
   const decoded = typeof response?.text === "string" ? JSON.parse(response.text) : null;
   if (
+    response?.status === 409 &&
+    isManagedConnectionRefusal(decoded?.reason) &&
+    (path === "/v1/reconnect" || path === "/v1/pair" || decoded.error === "bridge-lease-expired")
+  ) {
+    const reason = decoded.reason;
+    state.connection = null;
+    state.needsReconnect = path !== "/v1/pair" && reason !== "stale-instance";
+    await reportManagedConnection($, state, reason, path !== "/v1/pair");
+    throw new Error(reason);
+  }
+  if (
     (response?.status === 409 && decoded?.error === "bridge-lease-expired") ||
     (response?.status === 410 && decoded?.error === "bridge-source-unavailable")
   ) {
@@ -1155,6 +1164,7 @@ async function request($, state, path, body, authenticated = true) {
     throw new Error("bridge-lease-expired");
   }
   if ([401, 403, 410].includes(response?.status)) {
+    clearManagedConnection($, state);
     invalidate(state, "binding-revoked");
     if (authenticated && response.status === 410 && decoded?.error === "bridge-binding-revoked")
       state.connectionStatusReason = "session-disconnected";
@@ -2139,6 +2149,7 @@ async function execute($, state, command) {
 }
 
 async function pump($, state, nativeEvent = false) {
+  if (state.connectionStatusReason === "stale-instance") return;
   if (!state.connection && !state.needsReconnect) {
     if (
       state.closed ||
@@ -2169,7 +2180,15 @@ async function pump($, state, nativeEvent = false) {
   state.pumping = true;
   try {
     if (state.needsReconnect && !state.pendingSend) await reconnect($, state);
-    if (state.generation !== generation || !state.connection || state.closed) return;
+    const recoveredConnection = state.connection;
+    if (recoveredConnection?.initialSnapshot) await recoveredConnection.initialSnapshot;
+    if (
+      state.generation !== generation ||
+      !recoveredConnection ||
+      state.connection !== recoveredConnection ||
+      state.closed
+    )
+      return;
     await identity($, state);
     for (const result of state.unacknowledgedResults.values()) await reportResult($, state, result);
     if (state.generation !== generation || !state.connection || state.closed) return;
@@ -2311,7 +2330,7 @@ async function adopt($, state, observed, response) {
   state.leadBindingId = null;
   resetLeadRateLimit(state);
   state.terminalSubagents = null;
-  state.connectionStatusReason = null;
+  clearManagedConnection($, state);
   state.modelPickerSupported = undefined;
   state.leadUnavailable = null;
   state.leadToolsKey = null;
@@ -2410,7 +2429,7 @@ async function reconnect($, state) {
     }
   } catch (error) {
     if (state.generation === generation && !state.closed) {
-      state.needsReconnect = true;
+      state.needsReconnect = error?.message !== "stale-instance";
       state.reconnectFailures = Math.min(
         state.reconnectFailures + 1,
         RECONNECT_BACKOFF_TICKS.length,
@@ -2441,6 +2460,18 @@ async function reconnect($, state) {
     if (state.generation === generation && state.reconnectGeneration === generation)
       state.reconnectGeneration = null;
   }
+  const connection = state.connection;
+  if (state.generation !== generation || !connection || state.closed) return;
+  // Publish the lease's first snapshot before asking for work. Native clock
+  // callbacks may not run immediately when a resumed terminal opens at its prompt.
+  connection.initialSnapshot = (async () => {
+    if (state.flushing) await state.flushDone;
+    if (state.generation === generation && state.connection === connection) await flush($, state);
+  })();
+  await connection.initialSnapshot;
+  delete connection.initialSnapshot;
+  if (state.generation === generation && state.connection === connection && !state.needsReconnect)
+    void pump($, state);
 }
 
 async function reconnectOnce($, state) {
@@ -2472,7 +2503,8 @@ async function reconnectOnce($, state) {
       throw new Error("bridge-unavailable");
     }
   }
-  state.connectionStatusReason = null;
+  if (!isManagedConnectionRefusal(state.connectionStatusReason))
+    state.connectionStatusReason = null;
   const observed = await probeCapabilities($, state);
   if (state.generation !== generation || state.closed) throw new Error("stale-reconnect");
   if (
@@ -2510,6 +2542,7 @@ async function reconnectOnce($, state) {
     state.leadRateLimitReported = null;
     state.modelPickerSupported = undefined;
     state.connectionFailure = null;
+    clearManagedConnection($, state);
     state.credentialPath = path;
     state.closed = false;
     state.needsReconnect = false;
@@ -2528,47 +2561,6 @@ async function reconnectOnce($, state) {
   }
 }
 
-function safeAbsolute(path) {
-  return (
-    typeof path === "string" &&
-    path.startsWith("/") &&
-    !path.includes("\0") &&
-    !path.split("/").includes("..")
-  );
-}
-
-/** AgentKib's 0600 discovery files, production first. Missing or invalid files are skipped. */
-export async function discoverAgentKib($) {
-  const roots = [];
-  try {
-    const custom = await $.env.get("AGENTKIB_HOME");
-    if (safeAbsolute(custom)) roots.push(custom);
-    const home = await $.env.get("HOME");
-    if (safeAbsolute(home)) roots.push(`${home}/.agentkib`, `${home}/.agentkib-dev`);
-  } catch {
-    return [];
-  }
-  const found = [];
-  for (const root of roots) {
-    const file = `${root.replace(/\/+$/, "")}/claude-bridge/auto-v1.json`;
-    try {
-      if (!(await $.fs.exists(file))) continue;
-      const value = JSON.parse(await $.fs.read(file));
-      if (
-        value?.protocol === 1 &&
-        safeSocket(value.socketPath) &&
-        typeof value.autoKey === "string" &&
-        /^[a-f0-9]{64}$/.test(value.autoKey) &&
-        !found.some((item) => item.socketPath === value.socketPath)
-      )
-        found.push({ socketPath: value.socketPath, autoKey: value.autoKey });
-    } catch {
-      // An unreadable discovery file means that AgentKib is not available here.
-    }
-  }
-  return found;
-}
-
 /**
  * Pairs this terminal's own session without a code when AgentKib allows it for
  * the session's workspace. A saved binding, an explicit code or a disconnect in
@@ -2576,6 +2568,7 @@ export async function discoverAgentKib($) {
  */
 export async function autoConnect($, state) {
   if (
+    state.connectionStatusReason === "stale-instance" ||
     state.connection ||
     state.needsReconnect ||
     state.autoConnecting ||
@@ -2660,6 +2653,10 @@ export async function autoConnect($, state) {
         state.autoDone.add(nativeId);
         return;
       }
+      if (response?.status === 409 && isManagedConnectionRefusal(decoded?.reason)) {
+        await reportManagedConnection($, state, decoded.reason);
+        return;
+      }
       if (INCOMPATIBLE_ERRORS.includes(decoded?.error)) {
         state.connectionFailure = {
           reason: decoded.error,
@@ -2719,56 +2716,10 @@ export async function autoConnect($, state) {
   }
 }
 
-function connectionStatusText(reason) {
-  switch (reason) {
-    case "agentkib-not-found":
-      return "AgentKib is not running or could not be found. Open AgentKib on this computer and wait for automatic connection.";
-    case "agentkib-unreachable":
-      return "AgentKib is not responding on this computer. Open AgentKib and wait for this terminal to connect.";
-    case "saved-connection-unreadable":
-      return "The saved AgentKib connection for this session could not be read. Generate a new connection code in AgentKib and run it in this terminal.";
-    case "workspace-not-registered":
-      return "This terminal's workspace is not registered in AgentKib. Add it in AgentKib, then wait for automatic connection.";
-    case "session-not-indexed":
-      return "AgentKib has not indexed this Claude Code session yet. Make sure session indexing is enabled in AgentKib, then start or continue the conversation in this terminal and wait for automatic connection.";
-    case "auto-connect-disabled":
-      return "Automatic connection is disabled for this workspace. Enable it in AgentKib or generate a new connection code.";
-    case "session-disconnected":
-      return "This session was disconnected or cleared in AgentKib. Generate a new connection code in AgentKib and run it in this terminal.";
-    default:
-      return "AgentKib bridge is not connected. Check the terminal connection in AgentKib or generate a new connection code.";
-  }
-}
-
 export function connectionFailureText(reason, cliVersion) {
   const version =
     claudeBridgeCompatibility(cliVersion) === "invalid" ? "(unknown version)" : cliVersion;
-  switch (reason) {
-    case "invalid-ticket":
-    case "invalid-bridge-challenge":
-      return "The connection code is invalid or already used. Generate a new connection code in AgentKib and copy the full command.";
-    case "expired-bridge-challenge":
-      return "The connection code has expired. Generate a new connection code in AgentKib and run the new command.";
-    case "bridge-cli-too-old":
-      return `This terminal uses Claude Code ${version}; AgentKib requires Claude Code ${CLI_VERSION} or later. Update Claude Code, then reconnect.`;
-    case "bridge-cli-unsupported":
-      return "AgentKib could not read a supported stable Claude Code version. Continue in the terminal; a future AgentKib release may support this version.";
-    case "bridge-capabilities-missing":
-      return `Claude Code ${version} does not currently support connecting to AgentKib. Continue in the terminal; a future AgentKib release will adapt to it.`;
-    case "bridge-version-mismatch":
-    case "bridge-plugin-update-required":
-      return "The terminal connection plugin needs updating. Reinstall it using step 1 in AgentKib, then generate a new connection code.";
-    case "bridge-identity-mismatch":
-    case "unsupported-native-identity":
-    case "native-identity-changed":
-      return "This terminal does not match the selected session or workspace. Open the original Claude Code session in the registered workspace and use a new connection code.";
-    case "already-connected":
-      return "This terminal is already connected to AgentKib. Use /agentkib-status to check the connection.";
-    case "control-outcome-unconfirmed":
-      return "A previous operation still needs to be checked. Open session actions in AgentKib and check its outcome before connecting again.";
-    default:
-      return "AgentKib could not connect. Check that AgentKib is running on this computer, then generate a new connection code and retry.";
-  }
+  return describeConnectionFailure(reason, version, CLI_VERSION);
 }
 
 function startBridge($, state) {
@@ -2846,6 +2797,12 @@ export function register(on) {
         state.dirty = true;
       }
     }
+    if (
+      e.surface === "terminal" &&
+      !e.props?.hasSurvey &&
+      isManagedConnectionRefusal(state.connectionStatusReason)
+    )
+      return { type: "Text", children: [connectionStatusText(state.connectionStatusReason)] };
     return next(e);
   });
   on("ui.render", { component: "ToolProgress" }, async ($, e, next) => {

@@ -42,15 +42,15 @@ Available controls depend on the agent, platform, and session state. You can als
 
 Already using AgentKib? See the [upgrade guide](docs/UPGRADING.md#english).
 
-## What’s new in 0.36.6
+## What’s new in 0.37.0
 
-- Stay at the bottom of an open conversation to mark it as read. AgentKib avoids redundant reads while you scroll. Claude Code terminal messages appear once, in order, as live previews give way to saved history.
-- Paired Web reconnects to live updates after an interruption, picks up where it left off, and respects the host’s retry delay.
-- When you quit or update, AgentKib checks which tasks can resume. Receipts keep the specific reason when a task cannot stop or resume.
-- Refreshing Insights no longer stalls the backend. When you reopen Worker assignment, it shows the last results while it refreshes them. A scheduling timeout only affects the current session.
-- Worker completions and failures are excluded from push notifications by default. Support for the **Worker results** option is included, and the Settings control will follow in a later release.
-- Choose **Verify** in supported managed Claude Code sessions to check an unconfirmed result. AgentKib never resends the original request during verification.
-- Project Agents can change an idle managed Claude Code Worker’s model even while its CLI process remains open.
+- On macOS, resuming a Claude Code session in the terminal after AgentKib took it over automatically returns control to the terminal, canceling any running turn first. With the terminal closed, opening the session in AgentKib automatically checks any unconfirmed state. If the previous process’s exit is unconfirmed, use **End process** or **Continue in a fork** when available. If neither is available, start a new session in the same workspace. To hand it back manually, choose **Return to terminal** in the desktop **Connect terminal** panel.
+- On macOS, use **Verify** to recover when a message added to a running Claude Code turn is missing its start or result. AgentKib confirms that the previous process has exited and leaves the original input alone.
+- Scheduled Claude Code work checks the original receipt after a dispatch error. Work confirmed unsent can retry at increasing intervals without leaving the queue paused.
+- Get system notifications on your computer. The new top-level **Notifications** page in Settings includes computer notifications, phone push, shared categories, quiet hours, and the **Worker results** switch.
+- The host supports Worker assignment from compatible paired phones and web clients. The assignment dialog has short eligibility labels, and you can set each Worker’s role label and instructions.
+- When following a conversation still owned by the Codex app is unavailable, its history stays readable. Sending and stopping become available when control returns.
+- Slow reads are less likely to delay conversation controls. Git worktree reads for the conversation list run in the background, and a later discovery error no longer makes a saved scan setting look like it failed.
 
 See the [changelog](CHANGELOG.md) for details.
 

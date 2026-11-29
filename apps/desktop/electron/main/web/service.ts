@@ -4160,16 +4160,20 @@ export class WebAccessService {
   ) {
     const sessionId = this.field(url.searchParams.get("sessionId"));
     const permission = operation === "inspect" ? "manage" : undefined;
+    const reserved = operation === "capabilities";
     const device = this.grant(hash, permission);
-    const session = await this.catalogSession(sessionId);
+    const session = await this.catalogSession(sessionId, reserved);
     if (!session || (codexOnly && session.agent !== "codex"))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    const currentDevice = this.grant(hash, permission);
-    const workspaceAllowed =
+    const allowed = (device: WebDevice) =>
       this.options.mode === "lan" && session.agent === "codex"
-        ? await this.lanCodexScopeAllowed(sessionId, session.workspace_id)
-        : await this.workspaceAllowed(session.workspace_id, currentDevice);
-    if (!workspaceAllowed && (session.agent !== "codex" || this.isFullAccess(currentDevice)))
+        ? this.lanCodexScopeAllowed(sessionId, session.workspace_id, reserved)
+        : this.workspaceAllowed(session.workspace_id, device, reserved);
+    const currentDevice = this.grant(hash, permission);
+    if (
+      !(await allowed(currentDevice)) &&
+      (session.agent !== "codex" || this.isFullAccess(currentDevice))
+    )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const request = {
       operation,
@@ -4177,21 +4181,22 @@ export class WebAccessService {
       experimentalEnabled: this.controlsEnabled(sessionId, this.grant(hash, permission)),
     };
     const claude = session.agent === "claude-code";
-    const claudeRequest = this.claudeSessionRequest;
+    const claudeRequest = claude ? this.claudeSessionRequest : undefined;
     if (claude && !claudeRequest)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
-    const result = await this.runtime(request, claude ? claudeRequest!(request) : undefined);
+    const result = await this.runtime(request, claudeRequest?.(request), reserved);
     const latest = this.grant(hash, permission);
-    if (latest.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    const stillAllowed =
-      this.options.mode === "lan" && session.agent === "codex"
-        ? await this.lanCodexScopeAllowed(sessionId, session.workspace_id)
-        : await this.workspaceAllowed(session.workspace_id, latest);
+    const stamp = this.grantStamp(hash);
+    const stillAllowed = await allowed(latest);
+    if (this.grant(hash, permission).id !== device.id)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     if (
       !stillAllowed &&
       (session.agent !== "codex" || operation === "inspect" || this.isFullAccess(latest))
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    if (stamp !== this.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     if (operation === "inspect") return this.json(res, 200, result);
     const verified =
       session.agent === "deepseek-harness"
@@ -4208,13 +4213,15 @@ export class WebAccessService {
       this.controlsEnabled(sessionId, latest) &&
       snapshotField(result, "ownerWaitQueue") === true
     ) {
-      lanOwnerWait = (await this.ownerWaitQueue(sessionId, session.workspace_id)).find(
+      lanOwnerWait = (await this.ownerWaitQueue(sessionId, session.workspace_id, reserved)).find(
         (item) => item.ownerWaitDeviceId === latest.id,
       );
-      if ((await this.queueScope(sessionId, hash)) !== session.workspace_id)
+      if ((await this.queueScope(sessionId, hash, reserved)) !== session.workspace_id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       if (latest.id !== this.grant(hash, REMOTE_CAPABILITIES.device.send).id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      if (stamp !== this.grantStamp(hash))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     }
     const projected =
       session.agent === "codex"

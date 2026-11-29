@@ -45,7 +45,9 @@ import {
   ClaudeReconciliationState,
   claudeReconcileFailure,
   projectClaudeRecoveryFeatures,
+  publishClaudeReconciliation,
   restrictClaudeLiveControls,
+  type ClaudeConversationPublisher,
 } from "./claude-reconciliation-state";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
@@ -261,12 +263,6 @@ const supportedStartupCleanupKind = (kind: unknown) =>
 
 const supportsClaudeManagedRunner = () =>
   process.platform === "darwin" || process.platform === "linux";
-type ClaudeConversationPublisher = (
-  sessionId: string,
-  type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
-  payload: Record<string, unknown>,
-  live?: Record<string, unknown>,
-) => void;
 type ClaudeConversationAliaser = (
   sessionId: string,
   previousId: string,
@@ -4300,7 +4296,7 @@ export class ClaudeManagedReadOwner {
         (live) => {
           observation = live;
           const checking = this.#reconciliation.start(id, live);
-          this.#publishConversationEvent?.(id, "state", checking, checking);
+          publishClaudeReconciliation(this.#publishConversationEvent, id, checking);
         },
         (live, failure) => {
           const current = this.#load(id);
@@ -4321,7 +4317,7 @@ export class ClaudeManagedReadOwner {
         this.#ownerLocks.delete(id);
         release();
       }
-      if (observation) this.#publishConversationEvent?.(id, "state", observation, observation);
+      if (observation) publishClaudeReconciliation(this.#publishConversationEvent, id, observation);
     }
   }
 
@@ -5146,6 +5142,7 @@ export class ClaudeManagedReadOwner {
       : this.#permissionView(id, version, () => host.settings.permissionMode);
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
+    // Compatibility: Project Claude reconciliation on the legacy live snapshot.
     live.reconciliation = this.#reconciliation.project(id, record, live);
     return controls ? live : restrictClaudeLiveControls(live);
   }
@@ -5190,6 +5187,7 @@ export class ClaudeManagedReadOwner {
     };
     projectClaudeSteeringRecovery(live);
     live.execution = projectSessionExecution(live, !!record && !record.released);
+    // Compatibility: Project Claude reconciliation on legacy live state patches.
     live.reconciliation = this.#reconciliation.project(id, record, live);
     projectClaudeManagedActivities(live, {
       bootId: this.bootId,
@@ -6066,11 +6064,11 @@ export class ClaudeManagedReadOwner {
   }
 
   async capabilities(id: string, controls = false): Promise<Record<string, unknown>> {
+    const version = supportsClaudeManagedRunner() && (await this.#installationVersion()) !== null;
     const live = await this.live(id, controls);
     const record = this.#load(id);
-    const version = supportsClaudeManagedRunner() && (await this.#installationVersion()) !== null;
     const owned = Boolean(record && !record.released);
-    const checking = this.#reconciliation.checking(id);
+    const checking = isObject(live.reconciliation) && live.reconciliation.phase === "reconciling";
     const returnToTerminal = owned && record?.terminalHandover === true;
     const reconcileBlock = owned
       ? claudeReconcileBlockReason(

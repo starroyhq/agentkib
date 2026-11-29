@@ -232,6 +232,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } as unknown as SessionReaders;
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const attributionChanged = vi.fn();
+  const capabilitiesInvalidated = vi.fn();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -244,8 +245,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       environment,
       randomUUID(),
       {
-        publish: (_id, type, _payload, live) => {
+        publish: (id, type, payload, live) => {
           if (publish && type === "state") publish(structuredClone(live));
+          if (
+            type === "invalidate" &&
+            Array.isArray(payload.domains) &&
+            payload.domains.includes("capabilities")
+          )
+            capabilitiesInvalidated(id, payload);
         },
         alias: () => {},
         attributionChanged,
@@ -267,6 +274,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     root,
     workspace,
     attributionChanged,
+    capabilitiesInvalidated,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -3589,7 +3597,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       { scenario: "another writer still exists", reason: "writer-unconfirmed" },
       { scenario: "the owner probe throws", reason: "state-unknown" },
     ] as const)(
-      "projects and persists manual reconciliation when $scenario",
+      "invalidates capabilities at both transitions and persists reconciliation when $scenario",
       async ({ reason }) => {
         const entered = deferred<void>();
         const continueProbe = deferred<void>();
@@ -3629,7 +3637,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const owner = f.makeOwner();
         const read = (target = owner) =>
           target.request({ operation: "live", sessionId, experimentalEnabled: true });
-        expect(await read()).toMatchObject({ status: "outcome-unknown", reconciliation: null });
+        const before = (await read()) as Record<string, unknown>;
+        const unchanged = {
+          status: "outcome-unknown",
+          reason: before.reason,
+          revision: before.revision,
+        };
+        expect(before).toMatchObject({ ...unchanged, reconciliation: null });
+        expect(f.capabilitiesInvalidated).not.toHaveBeenCalled();
 
         const originalProbe = ClaudeSessionOwnerProbe.prototype.check;
         const probe = vi
@@ -3655,8 +3670,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }),
           ]);
           expect(lookup(request.requestId)).toMatchObject({ found: true, operation: "reconcile" });
+          expect(f.capabilitiesInvalidated).toHaveBeenCalledExactlyOnceWith(sessionId, {
+            domains: ["capabilities"],
+          });
           expect(await read()).toMatchObject({
-            status: "outcome-unknown",
+            ...unchanged,
             reconciliation: { phase: "reconciling" },
             sendEnabled: false,
           });
@@ -3695,7 +3713,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         }
 
         const failed = { phase: "reconcile-failed", reason };
-        expect(await read()).toMatchObject({ status: "outcome-unknown", reconciliation: failed });
+        expect(await read()).toMatchObject({ ...unchanged, reconciliation: failed });
+        expect(f.capabilitiesInvalidated.mock.calls).toEqual([
+          [sessionId, { domains: ["capabilities"] }],
+          [sessionId, { domains: ["capabilities"] }],
+        ]);
+        expect(await owner.capabilities(sessionId, true)).toMatchObject({
+          features: { reconcile: { available: true } },
+        });
         expect(lookup(turnId)).toMatchObject({
           status: "unknown",
           ack: null,

@@ -187,7 +187,7 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { SessionStreamHub } from "./session-stream";
+import { reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -1324,6 +1324,8 @@ export class TypeScriptBackend {
                 : { sessionId, status: "unsupported" };
             // Optional child summaries must not fail the stream or keep an unverified count.
             delete live.subagents;
+            const checking = reconcilingSessionSnapshot(live);
+            if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.

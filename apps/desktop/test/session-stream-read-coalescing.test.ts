@@ -318,6 +318,70 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])(
+    "delivers reconciliation while a snapshot read is blocked (existing subscriber: %s)",
+    async (existing) => {
+      const history = deferred<Snapshot>();
+      const read = vi.fn(() => history.promise);
+      if (existing) read.mockResolvedValueOnce(snapshot());
+      const { hub } = createHub(read);
+      if (existing) await hub.subscribe("session");
+
+      const opened = hub.subscribe("session");
+      expect(read).toHaveBeenCalledTimes(existing ? 2 : 1);
+      const checking = {
+        sessionId: "session",
+        status: "outcome-unknown",
+        reconciliation: { phase: "reconciling" },
+      };
+      hub.publish("session", "state", checking, checking);
+
+      expect((await opened).events).toMatchObject([
+        {
+          type: "snapshot",
+          payload: {
+            live: checking,
+            items: existing ? snapshot().items : [],
+            replaceItems: existing,
+            preserveItemsOutsideCoverage: !existing,
+          },
+        },
+      ]);
+      history.resolve(snapshot());
+    },
+  );
+
+  it("refreshes capabilities when a cold stream missed the end of reconciliation", async () => {
+    const history = deferred<Snapshot>();
+    const checking = { ...snapshot().live, reconciliation: { phase: "reconciling" } };
+    const failed = {
+      ...snapshot(),
+      live: {
+        ...checking,
+        reconciliation: { phase: "reconcile-failed", reason: "writer-unconfirmed" },
+      },
+    };
+    const read = vi.fn(() => history.promise).mockImplementationOnce(() => history.promise);
+    read.mockResolvedValue(failed);
+    const { hub, notify } = createHub(read);
+    const opened = hub.subscribe("session");
+    hub.publish("session", "state", checking, checking);
+    hub.publish("session", "state", failed.live, failed.live);
+    const first = await opened;
+    expect(first.events[0]?.payload).toMatchObject({ live: checking });
+
+    await hub.subscribe("session");
+    expect(notify.mock.calls.map(([event]) => event)).toMatchObject([
+      { subscriptionId: first.subscriptionId, type: "snapshot", payload: { live: failed.live } },
+      {
+        subscriptionId: first.subscriptionId,
+        type: "invalidate",
+        payload: { domains: ["capabilities"] },
+      },
+    ]);
+    history.resolve(failed);
+  });
+
   it("does not share reads across different sessions", async () => {
     const a = deferred<Snapshot>();
     const b = deferred<Snapshot>();

@@ -668,7 +668,7 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       const firstAction = recovery?.kind === "action" ? recovery.action : null;
       const recoveries = recovery ? [recovery] : [];
       const afterFailure =
-        facts.reconciliation?.phase === "reconcile-failed" && reconciliationBlockers.has(reason);
+        facts.reconciliation?.phase === "reconcile-failed" && !terminalReasons.has(reason);
       // Preserve the established primary recovery for readers that use only the first entry.
       if (afterFailure && allowed("endProcess") && firstAction !== "end-process")
         recoveries.push(action("end-process"));

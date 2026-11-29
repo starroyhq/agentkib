@@ -382,6 +382,55 @@ describe("session state v1", () => {
     },
   );
 
+  it.each(["desktop", "remote"] as const)(
+    "adds independently available recoveries after a failed reconciliation of a contested lease on %s",
+    (surface) => {
+      const input = facts({
+        surface,
+        execution: { owner: "external", evidence: "live" },
+        managedWriter: "absent",
+        recovery: hints({ ownershipUpdates: true, canFork: true }),
+      });
+      const primary =
+        surface === "desktop"
+          ? { kind: "action", action: "handback" }
+          : { kind: "automatic", signal: "ownership-change" };
+      const blocked = {
+        state: "disabled",
+        reason: "lease-contested",
+        recoveries: [primary],
+      };
+      expect(stateWithRecovery(input).controls.send).toEqual(blocked);
+
+      const reconciliation = { phase: "reconcile-failed", reason: "writer-unconfirmed" } as const;
+      const forkOnly = stateWithRecovery({ ...input, reconciliation });
+      expect(forkOnly.controls.endProcess).toMatchObject({ state: "disabled" });
+      expect(forkOnly.controls.fork).toEqual({ state: "enabled" });
+      expect(forkOnly.controls.send).toEqual({
+        ...blocked,
+        recoveries: [primary, { kind: "action", action: "fork" }],
+      });
+
+      const both = stateWithRecovery({
+        ...input,
+        managedWriter: "live",
+        reconciliation,
+        recovery: hints({ ownershipUpdates: true, canEndProcess: true, canFork: true }),
+      });
+      expect(both.controls.endProcess).toEqual({ state: "enabled" });
+      expect(both.controls.fork).toEqual({ state: "enabled" });
+      expect(both.controls.send).toEqual({
+        ...blocked,
+        recoveries: [
+          primary,
+          { kind: "action", action: "end-process" },
+          { kind: "action", action: "fork" },
+        ],
+      });
+      expect(parseSessionState(both)).toEqual(both);
+    },
+  );
+
   it("keeps the primary read retry when the session facts are still unknown", () => {
     const base = facts({
       execution: { owner: "unknown", evidence: "unknown" },

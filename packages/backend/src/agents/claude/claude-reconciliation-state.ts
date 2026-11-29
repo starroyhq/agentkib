@@ -6,6 +6,22 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeRecord } from "./claude-managed-record";
 
 type Live = Record<string, unknown>;
+export type ClaudeConversationPublisher = (
+  sessionId: string,
+  type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
+  payload: Live,
+  live?: Live,
+) => void;
+
+export function publishClaudeReconciliation(
+  publish: ClaudeConversationPublisher | undefined,
+  sessionId: string,
+  live: Live,
+): void {
+  publish?.(sessionId, "state", live, live);
+  publish?.(sessionId, "invalidate", { domains: ["capabilities"] });
+}
+
 export type ClaudeReconcileFailure = {
   revision: number;
   turnId: string | null;
@@ -113,6 +129,7 @@ export class ClaudeReconciliationState {
   }
 }
 
+// Compatibility: Project Claude recovery in the legacy capability fields.
 export function projectClaudeRecoveryFeatures(
   features: Record<string, { available: boolean; reason?: unknown }>,
   live: Live,

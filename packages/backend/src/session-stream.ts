@@ -25,6 +25,15 @@ interface Snapshot {
   items: Record<string, unknown>[];
   completeItems: boolean;
   authoritativeTurnIds?: string[];
+  stateOnly?: true;
+}
+
+function isReconciling(live: Record<string, unknown>): boolean {
+  return isRecord(live.reconciliation) && live.reconciliation.phase === "reconciling";
+}
+
+export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
+  if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
 }
 
 interface HistoryPrefix {
@@ -71,7 +80,12 @@ export class SessionStreamHub {
   #subscriptions = new Map<string, Subscription>();
   #snapshotReads = new Map<
     string,
-    { source: Source | undefined; historyRevision: number | undefined; promise: Promise<Snapshot> }
+    {
+      source: Source | undefined;
+      historyRevision: number | undefined;
+      promise: Promise<Snapshot>;
+      complete: (snapshot: Snapshot) => void;
+    }
   >();
   #pendingSubscriptions = 0;
   #timer: ReturnType<typeof setInterval>;
@@ -152,11 +166,7 @@ export class SessionStreamHub {
       ) {
         // Keep the live object fresh even when its JSON projection is equal.
         source.snapshot = reconciled;
-      } else {
-        source.snapshot = reconciled;
-        this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-        this.#broadcastLatest(sessionId, source);
-      }
+      } else this.#publishReadSnapshot(sessionId, source, reconciled);
       // A completed read replaces the history projection even when its JSON
       // happens to match. In-flight older reads must not be allowed to commit.
       source.historyRevision += 1;
@@ -226,6 +236,9 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
+    const pending = type === "state" ? this.#snapshotReads.get(sessionId) : undefined;
+    const checking = pending && reconcilingSessionSnapshot(live ?? payload);
+    if (checking) pending?.complete(checking);
     const source = this.#sources.get(sessionId);
     if (!source || ![...this.#subscriptions.values()].some((item) => item.sessionId === sessionId))
       return;
@@ -373,7 +386,14 @@ export class SessionStreamHub {
 
     // Share overlapping reads only. A published update or retired source must
     // start a fresh read; reusing its older result could undo a newer event.
-    const read = { source, historyRevision, promise: this.readSnapshot(sessionId) };
+    // Reconciliation can take the provider queue after this read fetched live state.
+    // Its published state can also supply a cold subscriber while history is waiting.
+    let complete!: (snapshot: Snapshot) => void;
+    const promise = new Promise<Snapshot>((resolve, reject) => {
+      complete = resolve;
+      void this.readSnapshot(sessionId).then(resolve, reject);
+    });
+    const read = { source, historyRevision, promise, complete };
     this.#snapshotReads.set(sessionId, read);
     const release = () => {
       if (this.#snapshotReads.get(sessionId) === read) this.#snapshotReads.delete(sessionId);
@@ -430,16 +450,8 @@ export class SessionStreamHub {
       )
         return;
       this.#flushProgress(sessionId, source);
-      source.snapshot = snapshot;
       source.historyRevision += 1;
-      this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-      for (const subscription of this.#subscriptions.values()) {
-        if (subscription.sessionId !== sessionId) continue;
-        const event = source.replay.at(-1);
-        if (!event || event.seq <= subscription.delivered) continue;
-        this.notify({ ...event, subscriptionId: subscription.id });
-        subscription.delivered = event.seq;
-      }
+      this.#publishReadSnapshot(sessionId, source, snapshot);
     } catch {
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
@@ -453,6 +465,22 @@ export class SessionStreamHub {
       if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
     } finally {
       source.polling = false;
+    }
+  }
+
+  #publishReadSnapshot(sessionId: string, source: Source, snapshot: Snapshot): void {
+    // A cold subscriber can miss the transition while its first snapshot is being installed.
+    const missedReconcileEnd =
+      source.snapshot.stateOnly &&
+      !snapshot.stateOnly &&
+      isReconciling(source.snapshot.live) &&
+      !isReconciling(snapshot.live);
+    source.snapshot = snapshot;
+    this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
+    this.#broadcastLatest(sessionId, source);
+    if (missedReconcileEnd) {
+      this.#append(sessionId, source, "invalidate", { domains: ["capabilities"] });
+      this.#broadcastLatest(sessionId, source);
     }
   }
 
@@ -646,6 +674,7 @@ export class SessionStreamHub {
   }
 
   #reconcileSnapshot(source: Source, next: Snapshot): Snapshot {
+    if (next.stateOnly) return { ...source.snapshot, live: next.live };
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;
     const previous = new Map(source.snapshot.items.map((item) => [item.id, item]));
@@ -821,7 +850,7 @@ export class SessionStreamHub {
     return {
       live: source.snapshot.live,
       items: source.snapshot.items,
-      replaceItems: true,
+      replaceItems: !source.snapshot.stateOnly,
       preserveItemsOutsideCoverage: !source.snapshot.completeItems,
       authoritativeTurnIds: [
         ...new Set([

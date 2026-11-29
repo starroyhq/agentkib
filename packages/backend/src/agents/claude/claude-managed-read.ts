@@ -1666,6 +1666,8 @@ export class ClaudeManagedReadOwner {
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
         onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
+        onTaskStarted: (requestId) =>
+          this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
         beforeStart: () => this.#beforeRunnerStart(id),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#version?.value ? { cliVersion: this.#version.value } : {}),
@@ -3099,7 +3101,8 @@ export class ClaudeManagedReadOwner {
     return { model, permissionMode };
   }
 
-  async autoAdoptTerminalLead(
+  /** Verify and adopt a stopped terminal without starting a Claude process. */
+  async adoptExitedTerminal(
     id: string,
     bridge: TerminalHandoverBridge,
     reportOwner: (id: string) => string | undefined,

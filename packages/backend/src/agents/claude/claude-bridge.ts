@@ -2843,6 +2843,7 @@ export class ClaudeBridge {
               requestId,
               this.#result(row, requestId, "accepted", completed),
             );
+            this.#workerObserver?.taskStarted?.(row.target.sessionId, requestId);
           } else if (input.status === "rejected") {
             const requestId = row.inflight!.requestId;
             row.inflight = null;
@@ -2890,6 +2891,8 @@ export class ClaudeBridge {
               : "unknown";
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
+        if (outcome === "accepted" && pending.command.kind === "send")
+          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -3005,6 +3008,7 @@ export class ClaudeBridge {
         throw new Error("stale-bridge-event");
       snapshot.revision = Math.max(snapshot.revision, event.revision);
       if (event.type === "turn-start") {
+        if (event.taskRequestId) this.#workerObserver?.taskStarted?.(id, event.taskRequestId);
         snapshot.currentTurnId = event.turnId;
         snapshot.status = "running";
         snapshot.waiting = null;

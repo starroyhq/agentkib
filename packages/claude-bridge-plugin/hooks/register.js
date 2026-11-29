@@ -1777,6 +1777,7 @@ function outboxItem(command, kind, turnId) {
   return {
     // The host lists and withdraws the message under the command that sent it.
     id: command.commandId,
+    requestId: validNativeMessageId(command.requestId) ? command.requestId : undefined,
     kind,
     text: command.text,
     // The turn a steer waits for; null once it waits for the next one.
@@ -1964,6 +1965,7 @@ async function dispatchOutbox($, state) {
     return;
   const pending = {
     text: item.nativeReportText ?? item.text,
+    requestId: item.requestId,
     expectedRevision: state.revision,
     observed: false,
     competing: false,
@@ -2961,6 +2963,7 @@ export function register(on) {
       type: "turn-start",
       turnId: e.turnId,
       revision: state.revision,
+      ...(matchedPending && pending.requestId ? { taskRequestId: pending.requestId } : {}),
       // Who started it, for a Project Agent's count of turns without the person: the person
       // typing, or AgentKib. A turn no one typed (a continuation, background work's notice, a
       // schedule) has neither.

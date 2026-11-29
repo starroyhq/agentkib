@@ -289,6 +289,7 @@ export type ClaudeBridgeEvent =
       type: "turn-start";
       turnId: string;
       revision: number;
+      taskRequestId?: string;
       /** Feature `lead-tools`: who started the turn. */
       origin?: "terminal" | "agentkib";
     }

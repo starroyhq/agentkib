@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
+import { createRequire } from "node:module";
 import {
   existsSync,
   mkdirSync,
@@ -25,7 +26,10 @@ import {
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import type { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
@@ -70,6 +74,57 @@ interface LiveState {
   turnId?: string;
   activities?: readonly SessionActivity[];
 }
+
+it("waits for an already opened Claude Worker before checking where to send", async () => {
+  const opening = Promise.withResolvers<boolean>();
+  const adopt = vi.fn(() => opening.promise);
+  const provider = new ClaudeSessionProvider(
+    {
+      sessionOperations: new Map(),
+      adoptExitedTerminal: adopt,
+    } as unknown as ClaudeManagedReadOwner,
+    { sessionOperations: new Map() } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  const live = { status: "running", executionMode: "claude-managed" };
+  const native = vi.spyOn(provider, "native").mockResolvedValue(live);
+  const first = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
+  const duplicate = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
+
+  const send = provider.workerLive("fixture-worker", "send");
+  expect(native).not.toHaveBeenCalled();
+  expect(adopt).toHaveBeenCalledOnce();
+  // Supervision still samples immediately and cannot create a handover.
+  expect(await provider.workerLive("fixture-worker")).toEqual(live);
+  expect(native).toHaveBeenCalledOnce();
+  opening.resolve(true);
+
+  expect(await Promise.all([first, duplicate, send])).toEqual([true, true, live]);
+  expect(native).toHaveBeenCalledTimes(2);
+});
+
+it("rechecks a late terminal exit on send only while the Worker view remains open", async () => {
+  const adopt = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+  const provider = new ClaudeSessionProvider(
+    {
+      sessionOperations: new Map(),
+      adoptExitedTerminal: adopt,
+    } as unknown as ClaudeManagedReadOwner,
+    { sessionOperations: new Map() } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  vi.spyOn(provider, "native").mockResolvedValue({ status: "running" });
+  expect(await provider.adoptOpenedWorker("fixture-worker", "workspace", () => true)).toBe(false);
+  await provider.workerLive("fixture-worker");
+  expect(adopt).toHaveBeenCalledTimes(1);
+  await provider.workerLive("fixture-worker", "send");
+  expect(adopt).toHaveBeenCalledTimes(2);
+  provider.closeOpenedWorker();
+  await provider.workerLive("fixture-worker", "send");
+  expect(adopt).toHaveBeenCalledTimes(2);
+});
 
 describe.skipIf(process.platform !== "darwin")(
   "real Backend and Web original Claude bridge",
@@ -1187,6 +1242,143 @@ describe.skipIf(process.platform !== "darwin")(
       await events({ type: "invalidated", reason: "native-session-ended", revision: 2 });
     }
 
+    function installScriptedCli(prefix: string) {
+      const cli = createFakeClaude(prefix);
+      onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
+      const [shebang, ...script] = readFileSync(cli.executable, "utf8").split("\n");
+      const { FAKE_PLAN, FAKE_LOG } = cli.environment;
+      writeFileSync(
+        join(directory, "bin", "claude"),
+        [
+          shebang,
+          "if (process.argv[2] === '--version') { console.log('2.1.301 (Claude Code)'); process.exit(0); }",
+          "if (process.argv[2] === 'agents') { console.log('[]'); process.exit(0); }",
+          `Object.assign(process.env, ${JSON.stringify({ FAKE_PLAN, FAKE_LOG })});`,
+          ...script,
+        ].join("\n"),
+      );
+      return cli;
+    }
+
+    it("takes over a disconnected assigned Claude Worker only when opened on the desktop", async () => {
+      const cli = installScriptedCli("ak-claude-worker-adoption-");
+      cli.setPlan({ lifecycle: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      const local = "agentkib-local-owner";
+      const claude = <T>(operation: string, fields: Record<string, unknown>) =>
+        rpc<T>("claude.managed", { operation, deviceId: local, ...fields });
+      const { sessionId: lead } = await claude<{ sessionId: string }>("create", {
+        workspaceId: "workspace",
+        requestId: randomUUID(),
+      });
+      expect(
+        await claude("lead-assign-workers", { sessionId: lead, workers: [sessionId] }),
+      ).toMatchObject({ lead: { workers: [{ name: "worker-1", sessionId }] } });
+      const observe = (viewed: string | null = sessionId) =>
+        rpc<boolean>(RUNTIME_METHODS.sessionRequest, {
+          host: { request: { operation: "observe-worker", sessionId: viewed } },
+        });
+      // Opening a still-connected Worker must leave its terminal in control.
+      expect(await observe()).toBe(false);
+      expect(await live()).toMatchObject({ executionMode: "claude-follower" });
+      expect(await observe(null)).toBe(false);
+      const leadLive = await claude<LiveState>("live", { sessionId: lead });
+      expect(
+        await claude("send", {
+          sessionId: lead,
+          requestId: randomUUID(),
+          runtimeBootId: leadLive.runtimeBootId,
+          expectedRevision: leadLive.revision,
+          experimentalEnabled: true,
+          text: "Start the scoped Worker tools",
+        }),
+      ).toMatchObject({ accepted: true });
+      const leadArgs = cli.frames().find(({ args }) => Array.isArray(args))!.args as string[];
+      expect(leadArgs).toContain("--mcp-config");
+      const config = JSON.parse(
+        readFileSync(leadArgs[leadArgs.indexOf("--mcp-config") + 1]!, "utf8"),
+      );
+      const requireBackend = createRequire(
+        new URL("../../../packages/backend/package.json", import.meta.url),
+      );
+      const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+      const { StreamableHTTPClientTransport } = requireBackend(
+        "@modelcontextprotocol/sdk/client/streamableHttp.js",
+      );
+      const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
+        );
+        const target = { worker: "worker-1" };
+        const call = async (name: string, input: Record<string, unknown> = {}) => {
+          const result = await client.callTool({ name, arguments: input });
+          return JSON.parse(result.content[0].text);
+        };
+        expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+        await disconnectTerminalForAdoption();
+
+        const disconnected = {
+          status: "unavailable",
+          reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
+        };
+        const refused = {
+          accepted: false,
+          reason: REMOTE_ERROR_CODES.workerTerminalDisconnected,
+          controlOutcome: "not-dispatched",
+        };
+        expect(await call("worker_list")).toMatchObject({ workers: [disconnected] });
+        expect(await call("worker_read", target)).toMatchObject(disconnected);
+        expect(await call("worker_send", { ...target, text: "Before opening" })).toMatchObject(
+          refused,
+        );
+        const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+        await live();
+        const stream = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+          sessionId,
+        });
+        try {
+          expect(
+            await call("worker_send", { ...target, text: "Read-only observation" }),
+          ).toMatchObject(refused);
+          expect(existsSync(managedRecord)).toBe(false);
+        } finally {
+          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId: stream.subscriptionId });
+        }
+
+        expect(await observe()).toBe(true);
+        expect(await observe()).toBe(false);
+        expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+          adopted: true,
+          released: false,
+        });
+        expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+        expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+
+        const work = await call("worker_send", { ...target, text: "One managed delegation" });
+        expect(work).toMatchObject({ accepted: true, operation: "send" });
+        expect(
+          cli
+            .frames()
+            .find(
+              ({ args }) =>
+                args?.includes(`--resume=${nativeId}`) &&
+                !args.includes("--no-session-persistence"),
+            )?.args,
+        ).toEqual(
+          expect.arrayContaining(["--model", "loopback-model", "--permission-mode", "plan"]),
+        );
+        expect(
+          cli
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ message }) => message.content),
+        ).toEqual(["Start the scoped Worker tools", "One managed delegation"]);
+      } finally {
+        await client.close();
+      }
+    }, 20_000);
+
     function mockResumedTerminal(managedRecord: string) {
       const { terminalHandoverAt } = JSON.parse(readFileSync(managedRecord, "utf8"));
       // lstart has second precision. Advance the observed process start without waiting.
@@ -2035,22 +2227,8 @@ describe.skipIf(process.platform !== "darwin")(
     });
 
     it("waits for the managed CLI to exit before handing an active turn back to the resumed terminal", async () => {
-      const cli = createFakeClaude("ak-claude-active-handback-");
-      onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
+      const cli = installScriptedCli("ak-claude-active-handback-");
       cli.setPlan({ noResult: true, lifecycle: true });
-      const executable = join(directory, "bin", "claude");
-      const [shebang, ...script] = readFileSync(cli.executable, "utf8").split("\n");
-      const { FAKE_PLAN, FAKE_LOG } = cli.environment;
-      writeFileSync(
-        executable,
-        [
-          shebang,
-          "if (process.argv[2] === '--version') { console.log('2.1.301 (Claude Code)'); process.exit(0); }",
-          "if (process.argv[2] === 'agents') { console.log('[]'); process.exit(0); }",
-          `Object.assign(process.env, ${JSON.stringify({ FAKE_PLAN, FAKE_LOG })});`,
-          ...script,
-        ].join("\n"),
-      );
       const local = "agentkib-local-owner";
       await connect({ pluginVersion: "0.5.17", handover: true });
       await disconnectTerminalForAdoption();

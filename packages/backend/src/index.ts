@@ -19,7 +19,7 @@ import { DshHistoryImport, validateDshImportApplicationData } from "./agents/dsh
 import { dshLocalReaders } from "./agents/dsh/dsh-local-readers";
 import { DshManagedRuntime, dshHome } from "./agents/dsh/dsh-managed-runtime";
 import { probeDshWriter } from "./agents/dsh/dsh-writer";
-import { DshLaneWatch, DshLeadWatch } from "./agents/dsh/dsh-lanes";
+import { DshLaneWatch, DshLeadWatch, dshTaskStarts } from "./agents/dsh/dsh-lanes";
 import { listNativeImports } from "./session-native-imports";
 import {
   continueNativeImport,
@@ -64,6 +64,7 @@ import {
   legacySessionFields,
   readHostSessionRequest,
   readSessionRequest,
+  requireHostSessionMethod,
   restrictSessionCommands,
   type HostSessionRequest,
   type SessionMethod,
@@ -96,7 +97,10 @@ import {
   ClaudeManagedReadOwner,
 } from "./agents/claude/claude-managed-read";
 import { ProjectAgentCommandRefusal, projectAgentRpcRefusal } from "./project-agent-refusal";
-import { projectAgentRoleAdapters } from "./agents/project-agent-role-adapters";
+import {
+  observeOpenedWorker,
+  projectAgentRoleAdapters,
+} from "./agents/project-agent-role-adapters";
 import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
 import {
   OrchestrationService,
@@ -104,7 +108,7 @@ import {
   type SessionRole,
   type WorkerObserver,
 } from "./orchestration-service";
-import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { publishWorkerTaskStart, workerToolTransportFailure } from "./orchestration-tool-results";
 import {
   assertAssignmentWorkspace,
   authorizedLeadWorkspaces,
@@ -833,9 +837,8 @@ export class TypeScriptBackend {
             if (type === "state" && live.reason !== DSH_NATIVE_TURN_OBSERVED) {
               this.#dshLanes?.observe(id, live);
               this.#dshLeads?.observe(id, live);
-            }
+            } else if (type === "invalidate") this.#dshLanes?.observeTasks(id, payload.domains);
           },
-          // DSH sessions that are Project Agents get their worker tools from the plugin.
           lead: {
             sessions: () =>
               (this.#orchestration?.registry.list() ?? [])
@@ -999,7 +1002,9 @@ export class TypeScriptBackend {
           ownTurn: (sessionId, turnId) => this.#leadOwnTurn(sessionId, turnId),
         });
         this.#dshLanes?.close();
+        const registry = () => this.#orchestration?.registry;
         this.#dshLanes = new DshLaneWatch({
+          taskStarts: dshTaskStarts(dshBridge, registry, this.#workerObserver.taskStarted),
           isLane: (sessionId) => !!this.#orchestration?.registry.leadOfLane(sessionId),
           endedTurns: (sessionId) => dshBridge.endedTurns(sessionId),
           turnEnded: async (sessionId, turnId, outcome, durationMs) =>
@@ -2648,8 +2653,8 @@ export class TypeScriptBackend {
     });
   }
 
-  /** Worker observations never block the native session protocol. */
   readonly #workerObserver: WorkerObserver = {
+    taskStarted: publishWorkerTaskStart(() => this.#orchestration),
     turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText) => {
       void this.#orchestration
         ?.laneTurnEnded(sessionId, turnId, outcome, durationMs, historyTurnId, replyText)
@@ -2701,9 +2706,12 @@ export class TypeScriptBackend {
           ),
         );
       const request = { operation: "live", sessionId, experimentalEnabled: true };
-      return (await (agent === "claude-code"
-        ? this.#claudeSessionProvider!.native(request)
-        : this.#withWebRead((owner) => owner.request(request)))) as Record<string, unknown>;
+      if (agent === "claude-code")
+        return this.#claudeSessionProvider!.workerLive(sessionId, intent);
+      return (await this.#withWebRead((owner) => owner.request(request))) as Record<
+        string,
+        unknown
+      >;
     };
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
@@ -2915,13 +2923,13 @@ export class TypeScriptBackend {
   #routeSession(method: SessionMethod, params: Record<string, unknown>) {
     const host = readHostSessionRequest(method, params);
     const hostOperation = host?.request.operation;
-    if (
-      method !== RUNTIME_METHODS.sessionRequest &&
-      (hostOperation === "approval-audit-list" ||
-        hostOperation === "approval-audit-expired" ||
-        hostOperation === "notification-worker-status")
-    )
-      throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
+    requireHostSessionMethod(method, hostOperation);
+    if (host?.request.operation === "observe-worker" && !host.target)
+      return observeOpenedWorker(
+        host.request,
+        this.#orchestration?.registry,
+        this.#claudeSessionProvider,
+      );
     const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, () => {
       if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
         return readSessionHistory(() => this.#requestHostSession(host));
@@ -3463,6 +3471,7 @@ export class TypeScriptBackend {
         checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
+        taskStarted: this.#workerObserver.taskStarted,
         turnEnded: this.#workerObserver.turnEnded,
         waiting: this.#workerObserver.waiting,
         ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),

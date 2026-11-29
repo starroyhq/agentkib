@@ -34,8 +34,10 @@ import {
 import {
   createDshWorker,
   DshLaneWatch,
+  dshTaskStarts,
   type DshLaneBridge,
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
+import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -5130,6 +5132,59 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     await until(() => f.bridge.live("ak-session-a", true).status === "idle");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(ended).toHaveLength(1);
+  });
+
+  it("observes DSH Worker task starts from processed native prompts, not queue acceptance", async () => {
+    const sessionId = "ak-session-a";
+    const requestId = randomUUID();
+    const pendingTaskTitles = [{ requestId, title: "Next task" }];
+    const registry = {
+      leadOfLane: () => ({ lane: { pendingTaskTitles } }),
+    } as unknown as LeadRegistry;
+    const record = (rpcId: string, seq: number): DshBridgeHistoryRecord => ({
+      kind: "user",
+      id: null,
+      seq,
+      time: null,
+      text: "Identical task text",
+      truncated: false,
+      images: [],
+      files: 0,
+      rpcId,
+    });
+    const nativeHistory = [record(randomUUID(), 1)];
+    const events = vi.fn(async () => ({
+      events: dshConversationEvents(nativeHistory),
+      next_cursor: null,
+    }));
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [{ clientUserMessageId: requestId }] })
+      .mockResolvedValue({ data: [] });
+    const started = vi.fn();
+    const taskStarts = dshTaskStarts(
+      { nativeId: () => "session-a", request, events },
+      () => registry,
+      started,
+    );
+    expect(await taskStarts.read(sessionId)).toEqual([]);
+    expect(events).not.toHaveBeenCalled();
+    expect(await taskStarts.read(sessionId)).toEqual([]);
+
+    const watch = new DshLaneWatch({
+      isLane: () => true,
+      endedTurns: async () => [],
+      turnEnded: async () => undefined,
+      waiting: async () => undefined,
+      taskStarts,
+    });
+    try {
+      nativeHistory.push(record(requestId, 2));
+      watch.observeTasks(sessionId, ["history"]);
+      await vi.waitFor(() => expect(started).toHaveBeenCalledExactlyOnceWith(sessionId, requestId));
+    } finally {
+      watch.close();
+    }
   });
 
   it("waits for a turn's end to reach DSH's history, and reports waiting states once", async () => {

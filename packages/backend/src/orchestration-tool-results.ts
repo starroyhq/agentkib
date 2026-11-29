@@ -7,9 +7,9 @@ import {
 import { readControlReceipt } from "./control-receipt";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { isTraceWorkerWrite, LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "./local-runtime-trace";
-import { addLeadRecord, type Lead, type LeadRegistry } from "./orchestration-registry";
+import { addLeadRecord, discardWorkerTaskTitle, type LeadRegistry } from "./orchestration-registry";
 import type { EndpointResult } from "./orchestration-endpoint";
-import type { LaneHost } from "./orchestration-service";
+import type { LaneHost, OrchestrationService } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
@@ -133,6 +133,17 @@ export function preserveWorkerOutcome(record: () => void): void {
   } catch {
     traceWorkerFailure("worker-bookkeeping", started, codes.workerControlRecordFailed);
   }
+}
+
+export function publishWorkerTaskStart(
+  orchestration: () => OrchestrationService | undefined,
+): (sessionId: string, requestId: string) => void {
+  return (sessionId, requestId) => {
+    preserveWorkerOutcome(() => {
+      const current = orchestration();
+      if (current?.registry.taskStarted(sessionId, requestId)) current.delegationChanged();
+    });
+  };
 }
 
 export async function readWorkerState(
@@ -318,11 +329,14 @@ export function recordWorkerControl(
   operation: Parameters<typeof addLeadRecord>[1],
   requestId: string,
   outcome: WorkerControlOutcome | string,
-  change?: (current: Lead) => void,
 ) {
   preserveWorkerOutcome(() => {
     registry.update(leadId, (current) => {
-      change?.(current);
+      if (
+        (operation === "send" && outcome === "not-dispatched") ||
+        (operation === "stop" && outcome === "cancelled")
+      )
+        discardWorkerTaskTitle(current, laneId, requestId);
       addLeadRecord(
         current,
         operation,

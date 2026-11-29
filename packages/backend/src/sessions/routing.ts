@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  RUNTIME_METHODS,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   sessionResultProjectors,
@@ -6,7 +10,7 @@ import {
   type SessionProviderRequest,
   type SessionProviderResponse,
 } from "../session-provider";
-import { parameters } from "../rpc";
+import { parameters, RpcFault } from "../rpc";
 import { approvalAuditContextSchema } from "./approval-audit-decisions";
 
 export function isScopedSessionRead(operation: unknown): boolean {
@@ -35,6 +39,17 @@ const sessionMethods: ReadonlySet<string> = new Set<SessionMethod>([
 
 export function isSessionMethod(method: string): method is SessionMethod {
   return sessionMethods.has(method);
+}
+
+export function requireHostSessionMethod(method: SessionMethod, operation: unknown) {
+  if (
+    method !== RUNTIME_METHODS.sessionRequest &&
+    (operation === "approval-audit-list" ||
+      operation === "approval-audit-expired" ||
+      operation === "notification-worker-status" ||
+      operation === "observe-worker")
+  )
+    throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
 }
 
 const hostSessionEnvelope = z.strictObject({

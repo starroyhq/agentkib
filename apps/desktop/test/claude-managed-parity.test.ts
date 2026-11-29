@@ -478,7 +478,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           return f.source;
         });
       const take = () =>
-        f.owner.autoAdoptTerminalLead(
+        f.owner.adoptExitedTerminal(
           f.id,
           f.bridge,
           () => "lead-owner",
@@ -502,7 +502,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       async (reason) => {
         const f = handoverFixture();
         const take = () =>
-          f.owner.autoAdoptTerminalLead(
+          f.owner.adoptExitedTerminal(
             f.id,
             f.bridge,
             () => "lead-owner",
@@ -521,7 +521,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it("withholds managed settings while a resumed terminal has not rejoined the bridge", async () => {
       const f = handoverFixture();
       await expect(
-        f.owner.autoAdoptTerminalLead(
+        f.owner.adoptExitedTerminal(
           f.id,
           f.bridge,
           () => "lead-owner",
@@ -565,7 +565,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const f = handoverFixture();
       f.source.lastLeaseId = randomUUID();
       const take = () =>
-        f.owner.autoAdoptTerminalLead(
+        f.owner.adoptExitedTerminal(
           f.id,
           f.bridge,
           () => "lead-owner",
@@ -862,7 +862,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it("continues an exited terminal lead using its confirmed native auto mode", async () => {
       const f = handoverFixture("ordinary", "auto", { preflight: "auto", resumed: "auto" });
       await expect(
-        f.owner.autoAdoptTerminalLead(
+        f.owner.adoptExitedTerminal(
           f.id,
           f.bridge,
           () => "lead-owner",

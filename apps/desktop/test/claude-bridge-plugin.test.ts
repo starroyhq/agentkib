@@ -3704,12 +3704,36 @@ describe("Claude Code native session plugin", () => {
     ).toMatchObject([
       { type: "turn-start", turnId },
       { type: "turn-complete", turnId },
-      { type: "turn-start", turnId: nextTurnId },
+      { type: "turn-start", turnId: nextTurnId, taskRequestId: command.requestId },
     ]);
     expect(f.snapshots().at(-1).outbox).toEqual([]);
     await f.deliver(command);
     expect(f.results().at(-1)).toEqual(accepted);
     expect(submit).toHaveBeenCalledExactlyOnceWith({ text: command.text, asUser: true });
+  });
+
+  it("publishes the queued request ID only after its native prompt starts", async () => {
+    const f = await fixture();
+    const turnId = randomUUID();
+    await f.run("turn.start", { text: "terminal input", turnId });
+    const command = {
+      commandId: randomUUID(),
+      kind: "queue",
+      requestId: randomUUID(),
+      text: "queued task",
+    };
+    await f.deliver(command);
+    expect(f.results().at(-1)).toMatchObject({ status: "accepted" });
+    expect(f.events().some(({ event }) => event.taskRequestId === command.requestId)).toBe(false);
+    expect(f.dispatches).toBe(0);
+
+    await f.run("turn.complete", { turnId, reason: "answer", answer: "first reply" });
+    await f.tick();
+    await f.flush();
+    expect(f.events().map(({ event }) => event)).toContainEqual(
+      expect.objectContaining({ type: "turn-start", taskRequestId: command.requestId }),
+    );
+    expect(f.dispatches).toBe(1);
   });
 
   it("keeps an unconfirmed native result unknown and refuses the next send", async () => {

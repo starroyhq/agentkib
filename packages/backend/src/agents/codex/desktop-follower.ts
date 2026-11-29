@@ -203,7 +203,7 @@ export class CodexDesktopFollower {
     }
     let bridge: CodexFollowerBridge | undefined;
     const stream = new CodexFollowerStream();
-    const watch = { running: new Set<string>(), waiting: "" };
+    const watch = { running: new Set<string>(), tasks: new Set<string>(), waiting: "" };
     const publish = (snapshot: ReturnType<CodexFollowerState["streamSnapshot"]>) => {
       const state = bridge?.selectedState;
       if (!state) return;
@@ -252,9 +252,14 @@ export class CodexDesktopFollower {
     sessionId: string,
     state: CodexFollowerState,
     live: Record<string, unknown>,
-    watch: { running: Set<string>; waiting: string },
+    watch: { running: Set<string>; tasks: Set<string>; waiting: string },
   ): void {
     if (!this.dependencies.hasLaneObserver()) return;
+    const tasks = new Set(state.activeTaskRequestIds());
+    for (const requestId of tasks)
+      if (!watch.tasks.has(requestId))
+        this.dependencies.observeLane((observer) => observer.taskStarted?.(sessionId, requestId));
+    watch.tasks = tasks;
     for (const turn of state.turnOutcomes()) {
       if (turn.running) watch.running.add(turn.turnId);
       else if (watch.running.delete(turn.turnId) && turn.meta) {

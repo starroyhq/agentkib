@@ -18,6 +18,7 @@ import { stringifyAcpJson } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   antigravityAcpReportProof,
+  observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
 import type { AcpPromptBlock } from "../../acp-prompt-attachments";
@@ -61,6 +62,7 @@ type ReportableSend = {
   onNativeUserMessage?: (id: string) => void;
 };
 type AntigravityTurnObserver = {
+  started?(requestId: string): void;
   waiting(turnId: string): void;
   ended(turnId: string, outcome: string, durationMs: number, replyText: string | null): void;
 };
@@ -130,6 +132,7 @@ export class AntigravityManagedRunner {
   #planProgress: SessionPlanProgress | null = null;
   #reportableTurn?: ReportableSend & {
     startedAt: number;
+    nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
     prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
   };
   #streamText = "";
@@ -426,6 +429,9 @@ export class AntigravityManagedRunner {
       const reportableTurn = reporting && {
         ...reporting,
         startedAt,
+        nativeStart: observeAcpWorkerTaskStart(() =>
+          this.observeTurn?.started?.(reporting.requestId),
+        ),
         ...(reporting.onNativeUserMessage && attachmentCount === 0
           ? {
               prompt: trackAcpWorkerReportPrompt(
@@ -642,6 +648,7 @@ export class AntigravityManagedRunner {
         (typeof result.stopReason !== "string" || !PROMPT_STOP_REASONS.has(result.stopReason))
       )
         throw new Error("Antigravity prompt response has no valid stop reason");
+      if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
       outcome = event.error
         ? "failed"
         : result.stopReason === "end_turn"
@@ -705,7 +712,11 @@ export class AntigravityManagedRunner {
   #applyUpdate(update: JsonRecord, replay: boolean): void {
     if (!replay && ++this.#updateCount > MAX_UPDATES)
       throw new Error("too many Antigravity ACP updates");
-    if (!replay) this.#reportableTurn?.prompt?.observe(update);
+    const turn = this.#reportableTurn;
+    if (!replay && turn?.prompt) {
+      turn.prompt.observe(update);
+      turn.nativeStart(turn.prompt.match());
+    }
     if (update.sessionUpdate === "config_option_update") {
       this.#configOptions = configOptionsOf(update) ?? this.#configOptions;
       return;

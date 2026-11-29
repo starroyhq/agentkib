@@ -144,6 +144,7 @@ export type LaneEndedTurn = {
 };
 
 export interface WorkerObserver {
+  taskStarted?(sessionId: string, requestId: string): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -2091,7 +2092,7 @@ export class OrchestrationService {
           view: {
             name: lane.name,
             sessionId: lane.sessionId,
-            status: typeof live?.status === "string" ? live.status : "unavailable",
+            status: workerStatus(live, "panel"),
             ...(stateReason ? { stateReason } : {}),
             // Whether a turn runs that the person can stop from the panel.
             stopEnabled: typeof live?.turnId === "string" && live.stopEnabled === true,
@@ -2418,11 +2419,10 @@ export class OrchestrationService {
             worker: lane.name,
             agent: lane.agent ?? "codex",
             session: lane.sessionId,
-            status: wait?.status ?? workerStatus(live),
+            status: wait?.status ?? workerStatus(live, "tool"),
             ...(reason ? { reason } : {}),
             ...(await this.#healthView(lane, live)),
             settings: await this.#settingsSummary(lane, live, lead.paused, "worker"),
-            title: lane.title,
             lastReport: lane.lastReport,
           },
         };
@@ -2437,7 +2437,9 @@ export class OrchestrationService {
       ...(current.reason ? { reason: current.reason } : {}),
       workers: lanes.flatMap(({ id, view }) => {
         const lane = assigned.get(id);
-        return lane ? [{ ...view, ...(lane.role && { role: lane.role }) }] : [];
+        if (!lane) return [];
+        const { title, role } = lane;
+        return [{ ...view, title, ...(role && { role }) }];
       }),
       ...(host && { host }),
     });
@@ -2577,6 +2579,10 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
+    if (title)
+      preserveWorkerOutcome(() =>
+        this.registry.rememberTaskTitle(lead.sessionId, lane.id, request.requestId, title),
+      );
     const reply = await workerControl(this.registry.dataDir, request, () =>
       defer
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
@@ -2595,10 +2601,6 @@ export class OrchestrationService {
       "send",
       request.requestId,
       waiting ? CODEX_OWNER_WAIT_REASON : result.controlOutcome,
-      (current) => {
-        const target = current.lanes.find((item) => item.id === lane.id);
-        if (target && result.accepted && title) target.title = title;
-      },
     );
     return workerControlText(result, {
       operation,
@@ -2640,7 +2642,7 @@ export class OrchestrationService {
     const health = await this.#healthView(lane, live);
     const settings = await this.#settingsSummary(lane, live, lead.paused, "worker");
     const current = this.#currentAssignment(lead, lane, false);
-    const role = current.lanes.find(({ id }) => id === lane.id)?.role;
+    const currentLane = current.lanes.find(({ id }) => id === lane.id);
     const waiting = live ? waitingItems(live, current.scope) : [];
     const wait = deferredCodexSend(lane, live);
     const reason = wait
@@ -2649,12 +2651,12 @@ export class OrchestrationService {
     return text({
       worker: lane.name,
       agent: lane.agent ?? "codex",
-      status: wait?.status ?? workerStatus(live),
+      status: wait?.status ?? workerStatus(live, "tool"),
       ...(reason ? { reason } : {}),
       ...health,
       settings,
-      title: lane.title,
-      ...(role && { role }),
+      title: currentLane?.title ?? null,
+      ...(currentLane?.role && { role: currentLane.role }),
       waitingForUser: waiting,
       replies,
       ...(repliesReason ? { repliesReason } : {}),

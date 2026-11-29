@@ -509,22 +509,26 @@ describe("trusted Claude owner boundary", () => {
         completionObserved: true,
       },
     ]) {
-      await settleClaudeAttachments(deps.attachments, async () => receipt, "session");
+      await expect(
+        settleClaudeAttachments(deps.attachments, async () => receipt, "session"),
+      ).resolves.toBe(false);
       await expect(
         deps.attachments.remove(owner.deviceId, owner.sessionId, item.id, item.version),
       ).rejects.toThrow("attachment_in_use");
     }
-    await settleClaudeAttachments(
-      deps.attachments,
-      async () => ({
-        found: true,
-        sessionId: "session",
-        requestId: "request",
-        status: "accepted",
-        completionObserved: true,
-      }),
-      "session",
-    );
+    await expect(
+      settleClaudeAttachments(
+        deps.attachments,
+        async () => ({
+          found: true,
+          sessionId: "session",
+          requestId: "request",
+          status: "accepted",
+          completionObserved: true,
+        }),
+        "session",
+      ),
+    ).resolves.toBe(true);
     await deps.attachments.remove(owner.deviceId, owner.sessionId, item.id, item.version);
     expect(await deps.attachments.list(owner.deviceId, owner.sessionId)).toEqual([]);
   });

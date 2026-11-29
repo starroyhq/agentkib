@@ -2707,7 +2707,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.each([false, true])(
-      "checks recovery fork availability against a completed assistant cutoff (prior result=%s)",
+      "offers safe recovery after a restart with unconfirmed process cleanup (prior result=%s)",
       async (priorResult) => {
         const f = handoverFixture();
         const { id } = f;
@@ -2748,8 +2748,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
         const restarted = f.makeOwner();
         const before = f.frames();
+        const beforeEnd = await restarted.live(id, true);
         const features = (await restarted.capabilities(id, true)).features;
         expect(features).toMatchObject({ fork: { available: priorResult } });
+        expect(features).not.toHaveProperty("end-process");
+        const endRequestId = randomUUID();
+        const deviceId = "desktop-local";
+        await expect(
+          restarted.request({
+            operation: "reconcile",
+            sessionId: id,
+            requestId: endRequestId,
+            deviceId,
+            runtimeBootId: restarted.bootId,
+            expectedRevision: beforeEnd.revision,
+            endOwnedProcess: true,
+          }),
+        ).rejects.toThrow("claude-owner-check-unavailable");
+        expect(readControlReceipt(f.root, { requestId: endRequestId, deviceId })).toMatchObject({
+          found: false,
+        });
+        expect(readFileSync(recordFile, "utf8")).toBe(JSON.stringify(record));
         const requestId = randomUUID();
         const forkFile = path.join(f.root, "claude-managed", requestId + ".json");
         if (priorResult) {
@@ -2774,6 +2793,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(readFileSync(file, "utf8")).toBe(history + "\n");
         expect(await restarted.live(id, true)).toMatchObject({ status: "outcome-unknown" });
         expect(f.frames()).toEqual(before);
+        if (!priorResult) {
+          const fresh = await create(restarted);
+          expect(fresh.sessionId).not.toBe(id);
+          await expect(
+            control(restarted, fresh.sessionId, "send", { text: "Independent continuation" }),
+          ).resolves.toMatchObject({ accepted: true });
+          expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+          expect(readFileSync(file, "utf8")).toBe(history + "\n");
+          expect(readFileSync(recordFile, "utf8")).toBe(JSON.stringify(record));
+        }
       },
     );
 

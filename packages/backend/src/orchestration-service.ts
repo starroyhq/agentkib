@@ -124,6 +124,7 @@ import {
   reasonCode,
   ACCESS_REASONS,
   offlineState,
+  observedTurn,
   visibleWorkerLimit,
   workerCommands,
   workerIsRunning,
@@ -402,26 +403,6 @@ function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): num
     return parts?.length ? visibleParts(parts) : sources.length > 0;
   }).length;
   return held + queued;
-}
-
-function observedTurn(live: Record<string, unknown> | null): string | null {
-  const external = codexExternalTurn(live);
-  const turnId =
-    live?.turnId ??
-    external?.turnId ??
-    (typeof external?.startedAt === "string" && Number.isFinite(Date.parse(external.startedAt))
-      ? `external:${external.startedAt}`
-      : null);
-  if (
-    !live ||
-    workerStatus(live) !== "running" ||
-    live.activity === "compacting" ||
-    live.reason === "claude-terminal-permission-unconfirmed" ||
-    (Array.isArray(live.approvals) && live.approvals.length > 0) ||
-    (Array.isArray(live.questions) && live.questions.length > 0)
-  )
-    return null;
-  return typeof turnId === "string" && turnId ? turnId : null;
 }
 
 export class OrchestrationService {

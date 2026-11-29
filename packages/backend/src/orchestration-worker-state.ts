@@ -105,6 +105,26 @@ export function workerStatus(live: Record<string, unknown> | null): string {
     : status;
 }
 
+export function observedTurn(live: Record<string, unknown> | null): string | null {
+  const external = codexExternalTurn(live);
+  const turnId =
+    live?.turnId ??
+    external?.turnId ??
+    (typeof external?.startedAt === "string" && Number.isFinite(Date.parse(external.startedAt))
+      ? `external:${external.startedAt}`
+      : null);
+  if (
+    !live ||
+    workerStatus(live) !== "running" ||
+    live.activity === "compacting" ||
+    live.reason === "claude-terminal-permission-unconfirmed" ||
+    (Array.isArray(live.approvals) && live.approvals.length > 0) ||
+    (Array.isArray(live.questions) && live.questions.length > 0)
+  )
+    return null;
+  return typeof turnId === "string" && turnId ? turnId : null;
+}
+
 export function workerReason(live: Record<string, unknown> | null): string | undefined {
   return typeof live?.reason === "string"
     ? live.reason

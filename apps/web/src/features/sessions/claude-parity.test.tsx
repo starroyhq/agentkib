@@ -935,6 +935,82 @@ describe("Claude Remote parity", () => {
     );
   });
 
+  it("unlocks adopted Claude model and effort choices and locks them for the next turn", async () => {
+    const { state, fetcher } = createHost();
+    const idleSettings: SessionSettings = {
+      ...state.settings,
+      executionMode: "claude-managed",
+      applicationStatus: "confirmed",
+      current: { modelId: "claude-fable-5-2", effort: "high" },
+      options: {
+        ...state.settings.options,
+        models: [
+          {
+            id: "fable",
+            resolvedModel: "claude-fable-5-2",
+            name: "Fable 5.2",
+            efforts: ["high", "max"],
+            serviceTierIds: [],
+          },
+          { id: "second", name: "Second Claude", efforts: ["high", "max"], serviceTierIds: [] },
+        ],
+      },
+    };
+    state.live.execution = { owner: null, observed: false, confidence: "unknown" };
+    state.settings = {
+      ...idleSettings,
+      available: false,
+      applicationStatus: "unknown",
+      current: {},
+      defaults: {},
+    };
+    state.features.settings = unavailable;
+    await openSession();
+    expect(await screen.findByRole("button", { name: "模型设置" })).toBeDisabled();
+
+    // Adoption changes the executor before any turn or revision change.
+    const published = () =>
+      act(async () => {
+        for (const source of ClaudeConnection.instances) source.snapshot(state.live);
+      });
+    state.live = {
+      ...state.live,
+      execution: { owner: "agentkib", observed: false, confidence: "inferred" },
+    };
+    state.settings = idleSettings;
+    state.features.settings = available;
+    await published();
+
+    const model = await screen.findByRole("button", { name: "选择推理强度: Fable 5.2 · 高" });
+    await waitFor(() => expect(model).toBeEnabled());
+    fireEvent.click(model);
+    const panel = within(await screen.findByRole("dialog"));
+    fireEvent.click(panel.getByRole("button", { name: "选择模型: Fable 5.2" }));
+    const fable = await panel.findByRole("button", { name: "Fable 5.2" });
+    expect(fable).toBeEnabled();
+    expect(fable).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(panel.getByRole("button", { name: "Second Claude" }));
+    await waitFor(() => expect(state.mutations[0]).toMatchObject({ model: "second" }));
+
+    await chooseHighEffort(panel);
+    await waitFor(() => expect(state.mutations[1]).toMatchObject({ effort: "max" }));
+    state.settings = {
+      ...state.settings,
+      current: { modelId: "second", effort: "max" },
+      applicationStatus: "confirmed",
+    };
+    state.live = { ...state.live, status: "running", revision: state.settings.revision };
+    await published();
+    expect(
+      await screen.findByRole("button", { name: "选择推理强度: Second Claude · 最高" }),
+    ).toBeDisabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(state.mutations).toHaveLength(2);
+    expect(
+      fetcher.mock.calls.some(([url]) => String(url).endsWith("/managed/settings-prepare")),
+    ).toBe(false);
+  });
+
   it("does not write another effort against stale settings while the native revision advances", async () => {
     const host = createHost({ staleSettingsAfterMutation: true });
     host.state.settings.writable.restoreDefaults = unavailable;

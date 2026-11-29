@@ -15,7 +15,8 @@ import { sameClaudeTranscript } from "./claude-transcript-proof";
 export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_CACHED_TURNS = 32;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const turnStart = nativeHistoryRules["claude-code"]!.turnStart;
+const claudeHistory = nativeHistoryRules["claude-code"]!;
+const { turnStart } = claudeHistory;
 
 export interface ClaudeTerminalTurnEvidence {
   transcriptIdentity: string;
@@ -234,6 +235,101 @@ export async function readClaudeTerminalTurnEvidence(
     evidenceCache.delete(evidenceCache.keys().next().value!);
   evidenceCache.set(key, { version, turn });
   return { ...turn, transcriptIdentity };
+}
+
+type ModelLink = { id: string; parentId: string; assistant: boolean; model?: string };
+
+function modelOnMainChain(promptId: string, links: ModelLink[]): string | undefined {
+  const connected = new Set([promptId]);
+  let model: string | undefined;
+  for (const link of links.reverse()) {
+    if (!connected.has(link.parentId)) continue;
+    if (connected.has(link.id)) return;
+    connected.add(link.id);
+    if (!link.assistant) continue;
+    // The latest prompt needs one unambiguous final reply. Additional connected
+    // model output after a final reply can belong to a different native branch.
+    if (model !== undefined) return;
+    model = link.model;
+  }
+  return model;
+}
+
+async function latestMainModel(
+  lines: AsyncIterable<Buffer>,
+  nativeId: string,
+  includesStart: boolean,
+) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const links: ModelLink[] = [];
+  let proof: { ancestorId: string | null; model: string } | undefined;
+  for await (const line of lines) {
+    if (unknownHistoryHeader(line, claudeHistory)) continue;
+    const text = decoder.decode(line).trim();
+    if (!text) continue;
+    const row: unknown = JSON.parse(text);
+    if (!object(row)) return;
+    if (
+      !claudeHistory.include(row) ||
+      row.sessionId !== nativeId ||
+      row.isSidechain ||
+      row.agentId != null ||
+      row.parent_tool_use_id != null
+    )
+      continue;
+    const id = uuid(row.uuid);
+    if (proof) {
+      if (!id) continue;
+      // Only the first native record can anchor an ordinary null-root chain.
+      if (proof.ancestorId === null) return;
+      if (id !== proof.ancestorId) continue;
+    } else if (row.type === "user" && turnStart(row, 0) !== undefined) {
+      if (!id) return;
+      const model = modelOnMainChain(id, links);
+      if (!model) return;
+      proof = { ancestorId: id, model };
+    }
+    const parentId = uuid(row.parentUuid);
+    if (proof) {
+      // The reverse walk requires each actual parent before its child, up to an explicit root.
+      if (parentId) proof.ancestorId = parentId;
+      else if (row.parentUuid !== null) return;
+      else if (row.type === "system" && row.subtype === "compact_boundary") return proof.model;
+      else if (includesStart) proof.ancestorId = null;
+      else return;
+      continue;
+    }
+    if (row.isCompactSummary) continue;
+    if (!id || !parentId) continue;
+    const message = row.message;
+    const assistant =
+      row.type === "assistant" &&
+      !row.isMeta &&
+      !row.isSynthetic &&
+      (!object(message) || message.model !== "<synthetic>");
+    const model =
+      assistant &&
+      object(message) &&
+      message.role === "assistant" &&
+      row.error == null &&
+      message.stop_reason === "end_turn" &&
+      typeof message.model === "string" &&
+      message.model.length <= 128 &&
+      message.model.trim()
+        ? message.model
+        : undefined;
+    links.push({ id, parentId, assistant, model });
+  }
+  return proof?.ancestorId === null ? proof.model : undefined;
+}
+
+/** The actual model of the last complete main-thread response in a stable native tail. */
+export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
+  return readVerifiedClaudeTail(transcript, (log, version) => {
+    // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
+    const size = Number(version.size);
+    return latestMainModel(completeClaudeTail(log, size), nativeId, size <= MAX_CLAUDE_TAIL_BYTES);
+  });
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */

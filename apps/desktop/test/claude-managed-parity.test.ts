@@ -97,6 +97,10 @@ let firstSteerTurn;
 const args = process.argv.slice(2);
 const autoHandover = JSON.parse(process.env.PARITY_AUTO_HANDOVER || 'null');
 const resumed = args.some(arg=>arg.startsWith('--resume='));
+const sessionCatalog = mode==='session-model-catalog' ? [
+ {value:args.includes('--no-session-persistence')?'claude-fable-5-2':'fable',
+  resolvedModel:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['high','max']},
+] : undefined;
 const startupPermission = process.env.PARITY_MODE==='startup-ack-permission-mismatch' ? 'default'
   : autoHandover?.[resumed?'resumed':'preflight'] ?? undefined;
 log({args,...(autoHandover?{cwd:process.cwd(),config:process.env.CLAUDE_CONFIG_DIR}:{})});
@@ -116,6 +120,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='model-alias')
    send({type:'system',subtype:'init',model:'fixture-actual-model',permissionMode:'plan'});
+  if(frame.request.subtype==='initialize' && sessionCatalog)
+   send({type:'system',subtype:'init',model:'claude-fable-5-2',permissionMode:'plan'});
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='startup-permission-mismatch')
    send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'default'});
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='inherited-plan')
@@ -126,10 +132,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    return;
   }
   setTimeout(()=>send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:
-   frame.request.subtype==='initialize'?{models:process.env.PARITY_MODE==='model-alias'
+   frame.request.subtype==='initialize'?{models:sessionCatalog ?? (process.env.PARITY_MODE==='model-alias'
     ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
     : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:['low','high']},
-       ...(['effort-models','stage-next-settings'].includes(process.env.PARITY_MODE)?[{value:'fixture-low-model',displayName:'Low effort fixture',supportedEffortLevels:['low']}]:[])],commands:[{name:'fixture-skill',description:'Project fixture'},{name:'not-installed'}],
+       ...(['effort-models','stage-next-settings'].includes(process.env.PARITY_MODE)?[{value:'fixture-low-model',displayName:'Low effort fixture',supportedEffortLevels:['low']}]:[])]),commands:[{name:'fixture-skill',description:'Project fixture'},{name:'not-installed'}],
     current_permission_mode:startupPermission}:{}}}),frame.request.subtype==='initialize'?Number(process.env.PARITY_INIT_DELAY):0);
  } else if(frame.type==='user') {
   if(mode==='steer-exit' && frame.priority) {
@@ -342,6 +348,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
           {
             type: "user",
             uuid: user,
+            parentUuid: null,
             sessionId: id,
             cwd: workspace,
             message: { role: "user", content: "Existing native turn" },
@@ -734,6 +741,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(owner.managedWorkspace(id)).toBeNull();
       expect(f.frames()).toEqual([]);
       f.setExternalOwner(null);
+      // A model selected at exit need not be the model that ran the final main-thread turn.
       f.source.model = "model-selected-at-exit";
       await expect(f.take({ ...request, deviceId: "paired-browser" })).rejects.toThrow(
         "invalid-claude-terminal-handover",
@@ -749,7 +757,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(await owner.live(id, true)).toMatchObject({ sourceSessionId: id, sessionId: id });
       const host = new ClaudeHostStateStore(f.root, owner.bootId);
       expect(host.read(id)).toMatchObject({
-        settings: { model: "model-selected-at-exit", permissionMode: "plan" },
+        settings: { model: "fixture-model", permissionMode: "plan" },
         work: [
           {
             id: f.source.reports[0]!.id,
@@ -764,7 +772,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect.arrayContaining([
           `--resume=${id}`,
           "--model",
-          "model-selected-at-exit",
+          "fixture-model",
           "--permission-mode",
           "plan",
         ]),
@@ -1105,19 +1113,42 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         reason: "claude-terminal-handover-model-unconfirmed",
       });
 
-      appendFileSync(
-        transcript,
-        JSON.stringify({
+      const prior = readFileSync(transcript, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .findLast((row) => row.type === "assistant");
+      const promptId = randomUUID();
+      const next = [
+        {
+          type: "user",
+          uuid: promptId,
+          parentUuid: prior.uuid,
+          message: { role: "user", content: "A new main-thread prompt" },
+        },
+        {
           type: "assistant",
           uuid: randomUUID(),
-          sessionId: f.id,
-          cwd: f.workspace,
+          parentUuid: promptId,
           message: {
             role: "assistant",
             model: "observed-native-model",
+            stop_reason: "end_turn",
             content: [{ type: "text", text: "Native model observation" }],
           },
-        }) + "\n",
+        },
+      ];
+      appendFileSync(
+        transcript,
+        next
+          .map((row) =>
+            JSON.stringify({
+              ...row,
+              sessionId: f.id,
+              cwd: f.workspace,
+            }),
+          )
+          .join("\n") + "\n",
       );
       await expect(f.owner.terminalHandoverAvailability(f.id, live, f.source)).resolves.toEqual({
         available: true,
@@ -1494,13 +1525,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
       }
       expect(f.frames()).toEqual(before);
-      await prepareSettings(restored, created.sessionId);
-      const probe = f.frames().slice(before.length);
-      expect(probe.find((frame) => frame.args)?.args).toContain("--no-session-persistence");
-      expect(probe.some((frame) => frame.type === "user")).toBe(false);
-      expect(
-        probe.some((frame) => frame.args?.includes(`--resume=${created.sourceSessionId}`)),
-      ).toBe(false);
+      expect(await prepareSettings(restored, created.sessionId)).toMatchObject({
+        models: [{ id: "fixture-model" }],
+        writable: { model: { available: true }, effort: { available: true } },
+      });
+      expect(f.frames()).toEqual(before);
     });
 
     it.each(["retired", "restarted"])(
@@ -1537,12 +1566,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           selected: settings,
           applicationStatus: "pending",
         });
-        const stagedFrames = f.frames().slice(before);
-        expect(stagedFrames.filter((frame) => frame.type === "user")).toEqual([]);
-        expect(stagedFrames.filter((frame) => frame.args)).toHaveLength(1);
-        expect(stagedFrames.find((frame) => frame.args)!.args).toContain(
-          "--no-session-persistence",
-        );
+        expect(f.frames().slice(before)).toEqual([]);
         expect(await owner.live(created.sessionId, true)).toMatchObject({
           status: "idle",
           executionLocation: null,
@@ -1564,39 +1588,96 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("does not overwrite settings changed while a retired session reads the catalog", async () => {
-      const f = fixture("2.1.286", 150);
-      const sends = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+    it("keeps the initialized session catalog through retirement even when the workspace catalog differs", async () => {
+      const f = fixture("2.1.332", 0, "session-model-catalog");
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
       const created = await create(f.owner);
-      await start(f.owner, created.sessionId);
-      await expect(sends.mock.contexts[0]!.retireIfInactive()).resolves.toBe(true);
-      const before = f.frames().length;
-      const pending = control(f.owner, created.sessionId, "settings", {
-        model: "fixture-model",
-      }).catch((error: unknown) => error);
-      await expect
-        .poll(() =>
-          f
-            .frames()
-            .slice(before)
-            .some((frame) => frame.request?.subtype === "initialize"),
-        )
-        .toBe(true);
-      new ClaudeHostStateStore(f.root, f.owner.bootId).update(created.sessionId, (state) => {
-        state.settings = { permissionMode: "acceptEdits" };
+      const id = created.sessionId;
+      const full = "claude-fable-5-2";
+      const alias = "fable";
+      expect(await prepareSettings(f.owner, id)).toMatchObject({
+        models: [{ id: full, resolvedModel: full, efforts: ["high", "max"] }],
       });
+      expect(await control(f.owner, id, "settings", { model: alias, effort: "max" })).toMatchObject(
+        { accepted: true, settings: { model: full, effort: "max" } },
+      );
+      await start(f.owner, id);
+      expect(await f.owner.settingsState(id)).toMatchObject({
+        models: [{ id: alias, resolvedModel: full, efforts: ["high", "max"] }],
+      });
+      await expect(send.mock.contexts[0]!.retireIfInactive()).resolves.toBe(true);
+      const before = f.frames();
+      expect(await f.owner.settingsState(id)).toMatchObject({
+        models: [{ id: alias, resolvedModel: full, efforts: ["high", "max"] }],
+        writable: { model: { available: true }, effort: { available: true } },
+      });
+      expect(await prepareSettings(f.owner, id)).toMatchObject({
+        models: [{ id: alias, resolvedModel: full }],
+      });
+      for (const model of [full, alias]) {
+        expect(await control(f.owner, id, "settings", { model, effort: "max" })).toMatchObject({
+          accepted: true,
+          settings: { model: alias, effort: "max" },
+        });
+      }
+      await expect(
+        control(f.owner, id, "settings", { model: "claude-fable-5-1", effort: "max" }),
+      ).rejects.toMatchObject({
+        result: { accepted: false, controlOutcome: "not-dispatched", error: "unsupported-model" },
+      });
+      expect(f.frames()).toEqual(before);
+      await start(f.owner, id);
+      const launch = f
+        .frames()
+        .slice(before.length)
+        .find((frame) => frame.args);
+      expect(launch?.args).toContain(`--resume=${created.sourceSessionId}`);
+      expect(
+        launch?.args?.slice(launch.args.indexOf("--model"), launch.args.indexOf("--model") + 2),
+      ).toEqual(["--model", alias]);
+      expect(
+        launch?.args?.slice(launch.args.indexOf("--effort"), launch.args.indexOf("--effort") + 2),
+      ).toEqual(["--effort", "max"]);
+    });
+
+    it("does not overwrite settings changed while an imported session reads the catalog", async () => {
+      const f = fixture();
+      const id = f.indexNative();
+      const ready = deferred<void>();
+      const release = deferred<void>();
+      const native = ClaudeManagedRunnerProcess.prototype.prepare;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "prepare").mockImplementation(
+        async function (this: ClaudeManagedRunnerProcess, executable) {
+          const result = await native.call(this, executable);
+          if (this.options.catalogOnly === true) {
+            ready.resolve();
+            await release.promise;
+          }
+          return result;
+        },
+      );
+      const pending = control(f.owner, id, "settings", { model: "fixture-model" }).catch(
+        (error: unknown) => error,
+      );
+      await Promise.race([
+        ready.promise,
+        pending.then(() => {
+          throw new Error("Settings returned before the catalog was ready");
+        }),
+      ]);
+      const state = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      try {
+        state.update(id, (state) => {
+          state.settings = { permissionMode: "acceptEdits" };
+        });
+      } finally {
+        release.resolve();
+      }
       const rejected = await pending;
       expect(rejected).toBeInstanceOf(ClaudeHostControlPreflightError);
       expect((rejected as Error).message).toBe("stale-Claude-revision");
-      expect(
-        new ClaudeHostStateStore(f.root, f.owner.bootId).read(created.sessionId).settings,
-      ).toEqual({ permissionMode: "acceptEdits" });
-      expect(
-        f
-          .frames()
-          .slice(before)
-          .filter((frame) => frame.type === "user"),
-      ).toEqual([]);
+      expect(state.read(id).settings).toEqual({ permissionMode: "acceptEdits" });
+      expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
     });
 
     it("rejects stale preparation but reads an external session catalogue without restoring it", async () => {
@@ -1950,8 +2031,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ).rejects.toThrow();
         const extra = f.frames().slice(before);
         expect(extra.filter((frame) => frame.type === "user")).toEqual([]);
-        expect(extra.filter((frame) => frame.args)).toHaveLength(1);
-        expect(extra.find((frame) => frame.args)!.args).toContain("--no-session-persistence");
+        const launches = extra.filter((frame) => frame.args);
+        expect(launches).toHaveLength(lifecycle === "indexed" ? 1 : 0);
+        if (lifecycle === "indexed")
+          expect(launches[0]!.args).toContain("--no-session-persistence");
         expect(extra.some((frame) => frame.args?.includes(`--resume=${nativeId}`))).toBe(false);
         expect(readFileSync(f.transcript(nativeId), "utf8")).toBe(previousTranscript);
         if (lifecycle === "indexed")

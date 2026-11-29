@@ -39,21 +39,30 @@ import {
 import {
   PROTOCOL_VERSION,
   RUNTIME_METHODS,
+  SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
   type RuntimeHandshakeResult,
+  type ScopedSessionReply,
+  type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { Git } from "../../../packages/backend/src/git";
 import { LocalCosts } from "../../../packages/backend/src/local-costs";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders, type NativeListing } from "../../../packages/backend/src/session-readers";
-import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import {
+  isScopedSubscriptionRequest,
+  SessionStreamHub,
+} from "../../../packages/backend/src/session-stream";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
+import { BackendStore } from "../../../packages/backend/src/store";
+import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import type {
   DiscoveryPlan,
   DiscoverySnapshot,
@@ -209,8 +218,8 @@ const workspaceInspection = {
   error: null,
 } satisfies WorkspaceInspection;
 
-async function planNewWorkspace(desktop: DesktopClient, directory: string) {
-  const workspace = path.join(directory, "workspace");
+async function planNewWorkspace(desktop: DesktopClient, directory: string, name = "workspace") {
+  const workspace = path.join(directory, name);
   mkdirSync(workspace);
   return desktop.request<WorkspacePlan>(BACKEND_PLAN_WORKSPACE, {
     operation: "add",
@@ -235,6 +244,252 @@ async function scopeFixture() {
   const version = await desktop.request<ScopeVersion>("scope.version");
   return { desktop, version, workspace };
 }
+
+async function scopedSubscriptionFixture() {
+  const runtime = await fixture();
+  const subscriber = await runtime.attach("subscriber");
+  const other = await runtime.attach("other");
+  const workspace = await planNewWorkspace(subscriber, runtime.directory);
+  await registerWorkspace(subscriber, workspace);
+
+  const nativeAgent = "devin";
+  const nativeId = randomUUID();
+  const seedSession = () => {
+    const store = new BackendStore(path.join(runtime.dataDir, "agentkib.db"));
+    try {
+      store.sessions.sync(workspace.id, nativeAgent, [
+        {
+          native_ref: nativeId,
+          agent: nativeAgent,
+          title: "Synthetic subscription source",
+          created_at: workspaceTime,
+          updated_at: workspaceTime,
+          message_count: 0,
+          git_branch: null,
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+          origin: "interactive",
+          cwd: workspace.path,
+        },
+      ]);
+      return store.sessions.id(nativeAgent, nativeId);
+    } finally {
+      store.close();
+    }
+  };
+  const sessionId = seedSession();
+  vi.spyOn(DevinSessionProvider.prototype, "live").mockResolvedValue({
+    sessionId,
+    workspaceId: workspace.id,
+    status: "idle",
+  });
+  const history = { events: [], next_cursor: null, warnings: [] };
+  const readHistory = vi.spyOn(SessionReaders.prototype, "events").mockResolvedValue(history);
+  const subscribe = () =>
+    subscriber.request<ScopedSessionReply<SessionSubscription>>(RUNTIME_METHODS.sessionRequest, {
+      host: {
+        scope: { workspaces: [workspace.id] },
+        request: { operation: "subscribe", sessionId },
+      },
+    });
+  const exclude = () => other.request(RUNTIME_METHODS.excludeWorkspace, { id: workspace.id });
+  const unsubscribe = (client: DesktopClient, subscriptionId: string) =>
+    client.request(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
+  const unrelatedChange = async () => {
+    const unrelated = await planNewWorkspace(other, runtime.directory, "unrelated");
+    await registerWorkspace(other, unrelated);
+    await other.request(RUNTIME_METHODS.excludeWorkspace, { id: unrelated.id });
+  };
+  const restore = async () => {
+    await registerWorkspace(other, workspace);
+    seedSession();
+  };
+  return {
+    subscriber,
+    other,
+    workspace,
+    subscribe,
+    exclude,
+    restore,
+    unsubscribe,
+    readHistory,
+    history,
+    unrelatedChange,
+  };
+}
+
+function holdScopedSubscriptionReply() {
+  const completed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  cleanups.push(() => release.resolve());
+  const handleAsync = TypeScriptBackend.prototype.handleAsync;
+  vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+    async function (this: TypeScriptBackend, value, onAbort) {
+      const reply = await handleAsync.call(this, value, onAbort);
+      if (isScopedSubscriptionRequest(value) && !reply.error) {
+        completed.resolve();
+        await release.promise;
+      }
+      return reply;
+    },
+  );
+  return { completed, release };
+}
+
+describe("scoped subscriptions over shared IPC", () => {
+  it("returns only terminal state after another client excludes the workspace during seed", async () => {
+    const f = await scopedSubscriptionFixture();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    cleanups.push(() => release.resolve());
+    f.readHistory.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return f.history;
+    });
+    const pending = f.subscribe();
+    await Promise.race([
+      started.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before reading its seed");
+      }),
+    ]);
+    await f.exclude();
+    release.resolve();
+
+    const { scope, result } = await pending;
+    expect(scope.session).toMatchObject({ workspaceId: f.workspace.id, changed: true });
+    expect(result.events).toMatchObject([
+      { type: "invalidate", payload: { reason: "access-changed", terminal: true } },
+    ]);
+    expect(result.events[0]?.payload).toEqual({ reason: "access-changed", terminal: true });
+    await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
+      removed: false,
+    });
+  });
+
+  it("discards a seed that outlived its binding even after the original workspace returns", async () => {
+    const f = await scopedSubscriptionFixture();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    cleanups.push(() => release.resolve());
+    f.readHistory.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return f.history;
+    });
+    const pending = f.subscribe();
+    await Promise.race([
+      started.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before reading its seed");
+      }),
+    ]);
+    await f.exclude();
+    await f.restore();
+    const fresh = await f.subscribe();
+    expect(fresh.result.events[0]?.type).toBe("snapshot");
+    expect(fresh.scope.session?.changed).toBeUndefined();
+
+    release.resolve();
+    const old = await pending;
+    expect(old.scope.session).toMatchObject({ workspaceId: f.workspace.id, changed: true });
+    expect(old.result.events[0]?.payload).toEqual({ reason: "access-changed", terminal: true });
+  });
+
+  it("routes active termination only to the owning socket and removes its subscription", async () => {
+    const f = await scopedSubscriptionFixture();
+    const { scope, result } = await f.subscribe();
+    expect(scope.session).toMatchObject({ workspaceId: f.workspace.id, registered: true });
+    expect(result.events).toMatchObject([{ type: "snapshot" }]);
+    await expect(f.unsubscribe(f.other, result.subscriptionId)).resolves.toEqual({
+      removed: false,
+    });
+
+    const ended = Promise.withResolvers<SessionStreamEvent>();
+    const otherFrames: unknown[] = [];
+    f.subscriber.frames.on("frame", (frame) => {
+      if (frame.method === SESSION_EVENT_NOTIFICATION && frame.params.payload.terminal)
+        ended.resolve(frame.params);
+    });
+    f.other.frames.on("frame", (frame) => {
+      if (frame.method === SESSION_EVENT_NOTIFICATION) otherFrames.push(frame.params);
+    });
+    await f.exclude();
+    expect(await ended.promise).toMatchObject({
+      subscriptionId: result.subscriptionId,
+      type: "invalidate",
+      payload: { reason: "access-changed", terminal: true },
+    });
+    // The request reply is a barrier for any earlier frames on the other socket.
+    await f.other.request(RUNTIME_METHODS.scopeVersion);
+    expect(otherFrames).toEqual([]);
+    await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
+      removed: false,
+    });
+  });
+
+  it("fences a scoped seed when its RPC completed before the socket owns its subscription", async () => {
+    const f = await scopedSubscriptionFixture();
+    const { completed, release } = holdScopedSubscriptionReply();
+    const pending = f.subscribe();
+    await Promise.race([
+      completed.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before the transport handoff");
+      }),
+    ]);
+    await f.exclude();
+    const { boot, registry, attribution } = await f.other.request<ScopeVersion>("scope.version");
+    release.resolve();
+
+    const { scope, result } = await pending;
+    expect(scope).toMatchObject({
+      boot,
+      registry,
+      attribution,
+      session: { workspaceId: f.workspace.id, changed: true },
+    });
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        type: "invalidate",
+        payload: { reason: "access-changed", terminal: true },
+      }),
+    ]);
+    await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
+      removed: false,
+    });
+  });
+
+  it("keeps the checked seed across an unrelated change at transport egress", async () => {
+    const f = await scopedSubscriptionFixture();
+    const { completed, release } = holdScopedSubscriptionReply();
+    const pending = f.subscribe();
+    await Promise.race([
+      completed.promise,
+      pending.then(() => {
+        throw new Error("Subscription settled before the transport handoff");
+      }),
+    ]);
+    await f.unrelatedChange();
+    const { boot, registry, attribution } = await f.other.request<ScopeVersion>("scope.version");
+    release.resolve();
+
+    const { scope, result } = await pending;
+    expect(scope).toMatchObject({
+      boot,
+      registry,
+      attribution,
+      session: { workspaceId: f.workspace.id, registered: true },
+    });
+    expect(scope.session?.changed).toBeUndefined();
+    expect(result.events).toMatchObject([{ type: "snapshot" }]);
+    await expect(f.unsubscribe(f.subscriber, result.subscriptionId)).resolves.toEqual({
+      removed: true,
+    });
+  });
+});
 
 describe("runtime scope registry", () => {
   it("shares the boot identifier across handshake, info and registry until a restart", async () => {

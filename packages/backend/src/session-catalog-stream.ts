@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type CatalogScopeProof,
+  type ScopeStamp,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { parameters } from "./rpc";
 
@@ -85,6 +89,11 @@ interface CatalogReadOptions {
   display?: boolean;
 }
 
+interface CatalogProjectionOptions {
+  catalogDisplay?: true;
+  catalogProof?: true;
+}
+
 /** Reuse a completed projection only for display. Admission still takes a current read. */
 export class SessionCatalogRead {
   #generation = 0;
@@ -156,6 +165,40 @@ export class SessionCatalogRead {
       }
       flight.continuations.set(update.sessionId, update);
     }
+  }
+
+  readProjection(
+    read: () => Promise<unknown>,
+    options: CatalogProjectionOptions & { assignmentScopeCheck: boolean; readerScope?: string },
+    projectReadState: (rows: unknown[], readerScope: string) => unknown[],
+  ): Promise<unknown> {
+    const {
+      assignmentScopeCheck: fresh,
+      catalogDisplay: display,
+      catalogProof,
+      readerScope,
+    } = options;
+    const requiresScope = catalogProof && !fresh;
+    const scopeAtStart = requiresScope ? this.scopeStamp?.() : undefined;
+    const confirmScope = () => {
+      if (requiresScope && (!scopeAtStart || !isDeepStrictEqual(scopeAtStart, this.scopeStamp?.())))
+        throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      return scopeAtStart;
+    };
+    return this.read(read, { fresh, display }).then(
+      (value) => {
+        const result =
+          readerScope && isCatalogRecord(value) && Array.isArray(value.sessions)
+            ? { ...value, sessions: projectReadState(value.sessions, readerScope) }
+            : value;
+        const scope = confirmScope();
+        return scope ? ({ result, scope } satisfies CatalogScopeProof) : result;
+      },
+      (error: unknown) => {
+        confirmScope();
+        throw error;
+      },
+    );
   }
 
   read<T>(read: () => Promise<T>, options: CatalogReadOptions = {}): Promise<T> {

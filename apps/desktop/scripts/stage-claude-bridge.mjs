@@ -18,6 +18,7 @@ const entries = [
   "hooks/connection-status.js",
   "hooks/lead-report-receipts.js",
   "hooks/lead-tools.js",
+  "hooks/outbox.js",
   "hooks/terminal-subagents.js",
   "LICENSE",
   "NOTICE",

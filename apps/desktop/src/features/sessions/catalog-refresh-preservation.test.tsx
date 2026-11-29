@@ -151,6 +151,7 @@ beforeEach(() => {
   useSessionViewStore.getState().setCreatingConversation(false);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   cleanup();
   await act(async () => {
     for (const resolve of pendingScans.splice(0)) resolve();
@@ -217,6 +218,7 @@ describe("real desktop catalog and selection refresh composition", () => {
     const { request } = setup({ status: 504, body: { error: "catalog_read_timeout" } });
     await waitFor(() => expect(api.refreshWorkspaceSessions).toHaveBeenCalledOnce());
     expect(screen.getByText("sessions.catalogReadTimeout")).toBeVisible();
+    expect(screen.queryByText("目录未更新")).not.toBeInTheDocument();
     expect(screen.getByTestId("refreshing")).toHaveTextContent("true");
     const retry = screen.getByRole("button", { name: "sessions.retry" });
     expect(retry).toBeEnabled();
@@ -229,6 +231,33 @@ describe("real desktop catalog and selection refresh composition", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByTestId("directory-row")).toHaveTextContent(cached.title);
     await act(async () => scan.resolve([cached]));
+  });
+
+  it("shows the retained directory as not updated after 60 seconds and retries immediately", async () => {
+    const { request } = setup();
+    await waitFor(() => expect(screen.getByTestId("ready")).toHaveTextContent("true"));
+    vi.useFakeTimers();
+    request.mockResolvedValue({ status: 504, body: { error: "catalog_read_timeout" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh directory" }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(59_999));
+    expect(screen.queryByText("目录未更新")).not.toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByText("目录未更新")).toBeVisible();
+    expect(screen.queryByText("sessions.catalogReadTimeout")).not.toBeInTheDocument();
+    expect(screen.getByTestId("directory-row")).toHaveTextContent(cached.title);
+
+    const reads = request.mock.calls.length;
+    request.mockResolvedValueOnce({
+      status: 200,
+      body: { workspaces: [workspace], sessions: [cached], indexEnabled: true },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "sessions.retry" }));
+    });
+    expect(request).toHaveBeenCalledTimes(reads + 1);
+    expect(screen.queryByText("目录未更新")).not.toBeInTheDocument();
   });
 
   it("preserves an incomplete source's current conversation, then accepts a complete deletion", async () => {

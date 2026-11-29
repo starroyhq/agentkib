@@ -2690,7 +2690,11 @@ describe.skipIf(process.platform !== "darwin")(
       ).toMatchObject({
         status: "unknown",
         completionObserved: false,
-        ack: null,
+        ack: {
+          requestId: settingsId,
+          controlOutcome: "unknown",
+          recovery: "orphaned-claude-command",
+        },
       });
       await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
 

@@ -1,6 +1,17 @@
 {
   "unsupported version": { "version": 2 },
   "negative revision": { "revision": -1 },
+  "unsupported reconciliation phase": { "reconciliation": { "phase": "complete" } },
+  "failure reason absent": { "reconciliation": { "phase": "reconcile-failed" } },
+  "unsupported reconciliation failure reason": {
+    "reconciliation": { "phase": "reconcile-failed", "reason": "session-busy" }
+  },
+  "failure reason on an in-progress reconciliation": {
+    "reconciliation": { "phase": "reconciling", "reason": "writer-unconfirmed" }
+  },
+  "private reconciliation detail": {
+    "reconciliation": { "phase": "reconciling", "requestId": "opaque-request-id" }
+  },
   "private execution detail": {
     "execution": { "owner": "agentkib", "evidence": "live", "pid": 123 }
   },

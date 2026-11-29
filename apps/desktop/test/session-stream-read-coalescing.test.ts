@@ -1009,6 +1009,81 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])(
+    "delivers reconciliation while a snapshot read is blocked (existing subscriber: %s)",
+    async (existing) => {
+      const history = deferred<Snapshot>();
+      const read = vi.fn(() => history.promise);
+      if (existing) read.mockResolvedValueOnce(snapshot());
+      const { hub } = createHub(read);
+      if (existing) await hub.subscribe("session");
+
+      const opened = hub.subscribe("session");
+      expect(read).toHaveBeenCalledTimes(existing ? 2 : 1);
+      const checking = {
+        sessionId: "session",
+        status: "outcome-unknown",
+        reconciliation: { phase: "reconciling" },
+      };
+      hub.publish("session", "state", checking, checking);
+
+      expect((await opened).events).toMatchObject([
+        {
+          type: "snapshot",
+          payload: {
+            live: checking,
+            items: existing ? snapshot().items : [],
+            replaceItems: existing,
+            preserveItemsOutsideCoverage: !existing,
+          },
+        },
+      ]);
+      history.resolve(snapshot());
+    },
+  );
+
+  it.each([{ phase: "reconcile-failed", reason: "writer-unconfirmed" }, null])(
+    "delivers the end of reconciliation to concurrent cold subscribers with broken history (%j)",
+    async (reconciliation) => {
+      vi.useFakeTimers();
+      const history = deferred<Snapshot>();
+      const checking = { ...snapshot().live, reconciliation: { phase: "reconciling" } };
+      const settled = { ...snapshot().live, reconciliation };
+      const broken = new Error("transcript unavailable");
+      const read = vi.fn().mockRejectedValue(broken).mockReturnValueOnce(history.promise);
+      const { hub, notify } = createHub(read);
+      const first = hub.subscribe("session");
+      const second = hub.subscribe("session");
+      hub.publish("session", "state", checking, checking);
+      hub.publish("session", "invalidate", { domains: ["capabilities"] });
+      hub.publish("session", "state", settled, settled);
+      hub.publish("session", "invalidate", { domains: ["capabilities"] });
+
+      for (const opened of await Promise.all([first, second])) {
+        expect(opened.events).toMatchObject([
+          {
+            type: "snapshot",
+            seq: 0,
+            subscriptionId: opened.subscriptionId,
+            payload: { live: settled, items: [], replaceItems: false },
+          },
+          {
+            type: "invalidate",
+            seq: 1,
+            cursor: opened.cursor,
+            subscriptionId: opened.subscriptionId,
+            payload: { domains: ["capabilities"] },
+          },
+        ]);
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+      history.reject(broken);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(notify).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not share reads across different sessions", async () => {
     const a = deferred<Snapshot>();
     const b = deferred<Snapshot>();

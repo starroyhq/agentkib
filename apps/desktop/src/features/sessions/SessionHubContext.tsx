@@ -30,7 +30,8 @@ import {
 } from "@/features/remote/remote-catalog-store";
 
 // The catalog store retains the error for the page's retry notice.
-const refreshControlledCatalog = () => refreshConversationCatalog().catch(() => undefined);
+const refreshControlledCatalog = (automatic = false) =>
+  refreshConversationCatalog({ respectBackoff: automatic }).catch(() => undefined);
 
 function useHub(active: boolean) {
   const { tr } = useI18n();
@@ -148,19 +149,22 @@ function useHub(active: boolean) {
   const scanLocalCatalog = active && localEnabled && localWorkspaces.length > 0;
   const [historyRevision, setHistoryRevision] = useState(0);
   const [conversationRefreshRevision, setConversationRefreshRevision] = useState(0);
-  const refresh = useCallback(async () => {
-    for (const host of remote.hosts) requestReadStateRefresh(`remote:${host.id}`);
-    await Promise.all([
-      scanLocalCatalog
-        ? refreshCatalog()
-        : failedControlledCatalog
-          ? refreshControlledCatalog()
-          : Promise.resolve(),
-      ...remote.hosts.map((host) => refreshRemoteCatalog(host.id, true)),
-    ]);
-    setHistoryRevision((revision) => revision + 1);
-    setConversationRefreshRevision((revision) => revision + 1);
-  }, [scanLocalCatalog, refreshCatalog, failedControlledCatalog, remote.hosts]);
+  const refresh = useCallback(
+    async ({ skipCatalogRead = false } = {}) => {
+      for (const host of remote.hosts) requestReadStateRefresh(`remote:${host.id}`);
+      await Promise.all([
+        scanLocalCatalog
+          ? refreshCatalog(skipCatalogRead)
+          : failedControlledCatalog && !skipCatalogRead
+            ? refreshControlledCatalog()
+            : Promise.resolve(),
+        ...remote.hosts.map((host) => refreshRemoteCatalog(host.id, true)),
+      ]);
+      setHistoryRevision((revision) => revision + 1);
+      setConversationRefreshRevision((revision) => revision + 1);
+    },
+    [scanLocalCatalog, refreshCatalog, failedControlledCatalog, remote.hosts],
+  );
   const wasRefreshing = useRef(false);
   useEffect(() => {
     if (wasRefreshing.current && !catalog.refreshing && catalog.ready && enabled) {
@@ -341,6 +345,7 @@ function useHub(active: boolean) {
     statuses: catalog.statuses,
     errors: catalog.errors,
     refreshing: catalog.refreshing || controlledCatalog.refreshing,
+    catalogRefreshing: controlledCatalog.refreshing,
     ready: catalog.ready && controlledCatalog.ready,
     usable: directoryUsable,
     loading:
@@ -379,6 +384,7 @@ function useHub(active: boolean) {
     workspacesLoading: workspaceQuery.isPending && remote.sessions.length === 0,
     workspacesError: workspaceQuery.error ? catalogReadError(workspaceQuery.error, tr) : "",
     retryWorkspaces: () => void workspaceQuery.refetch(),
+    retryCatalogRead: refreshControlledCatalog,
   };
 }
 

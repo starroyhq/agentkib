@@ -1812,17 +1812,53 @@ describe.skipIf(process.platform !== "darwin")(
       expect(reconnected.body.bindingId).toBe(priorBinding);
       binding = reconnected.body;
       seq = 0;
-      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      const unobservedSettings = { available: false, applicationStatus: "unknown", current: {} };
+      const pendingSettings = await settings();
+      expect(pendingSettings).toMatchObject({
+        status: 200,
+        body: { executionMode: "claude-follower", ...unobservedSettings },
+      });
+      expect(pendingSettings.body).not.toHaveProperty("historicalSettings");
+      expect(await live()).toMatchObject({
+        executionMode: "claude-follower",
+        status: "unsupported",
+        permission: { mode: null },
+        settings: unobservedSettings,
+        modelPickerEnabled: false,
+      });
+
+      sourceBytes +=
+        JSON.stringify({
+          type: "permission-mode",
+          permissionMode: "acceptEdits",
+          sessionId: nativeId,
+          cwd: workspace,
+          timestamp: "2026-10-16T00:02:00Z",
+        }) + "\n";
+      writeFileSync(source, sourceBytes);
+      await events({
+        type: "snapshot",
+        snapshot: { ...snapshot, instanceId, model: "claude-sonnet-4-5" },
+      });
       expect(await live()).toMatchObject({
         executionMode: "claude-follower",
         executionLocation: "terminal",
         execution: { owner: "terminal", observed: true },
         status: "idle",
+        permission: { mode: "acceptEdits" },
       });
       expect(await capabilities()).toMatchObject({
         body: { executionMode: "claude-follower", features: { settings: { available: false } } },
       });
-      expect(await settings()).toMatchObject({ body: { executionMode: "claude-follower" } });
+      expect(await settings()).toMatchObject({
+        status: 200,
+        body: {
+          executionMode: "claude-follower",
+          available: true,
+          applicationStatus: "confirmed",
+          current: { modelId: "claude-sonnet-4-5", permissionMode: "acceptEdits" },
+        },
+      });
       expect(await catalogRow()).toMatchObject({
         continuation: { executionLocation: "terminal", status: "idle" },
       });

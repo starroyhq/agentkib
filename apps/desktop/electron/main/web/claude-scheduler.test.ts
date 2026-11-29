@@ -941,6 +941,23 @@ describe("shared Claude host scheduler", () => {
     await f.scheduler.tick();
     expect(f.operations()).toEqual(["schedule-list", "schedule-list"]);
   });
+
+  it("picks up an idle queue on the next one-second tick after an empty list", async () => {
+    useScheduleClock();
+    const f = fixture();
+    f.invoke.mockResolvedValueOnce({ sessions: [] });
+    await f.scheduler.tick();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(f.operations()).toEqual(["schedule-list"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.operations()).toEqual([
+      "schedule-list",
+      "schedule-list",
+      "schedule-prepare",
+      "schedule-dispatch",
+    ]);
+  });
+
   it("settles receipts when the native turn no longer presents runnable work", async () => {
     const f = fixture();
     await f.scheduler.tick();
@@ -948,6 +965,34 @@ describe("shared Claude host scheduler", () => {
     f.session.next = null;
     await f.scheduler.tick();
     expect(f.authority.settled).toHaveBeenCalledWith("session");
+  });
+
+  it("still checks previously observed attachment receipts when an empty Claude queue is omitted", async () => {
+    const f = fixture();
+    await f.scheduler.tick();
+    const settled = vi.mocked(f.authority.settled);
+    settled.mockClear();
+    f.invoke.mockClear().mockResolvedValueOnce({ sessions: [] });
+    await f.scheduler.tick();
+    expect(f.operations()).toEqual(["schedule-list"]);
+    expect(settled).toHaveBeenCalledExactlyOnceWith("session");
+
+    settled.mockClear();
+    vi.spyOn(f.authority, "owns").mockReturnValue(false);
+    f.invoke.mockResolvedValueOnce({ sessions: [] });
+    await f.scheduler.tick();
+    expect(settled).not.toHaveBeenCalled();
+
+    vi.mocked(f.authority.owns).mockReturnValue(true);
+    settled.mockResolvedValueOnce(true);
+    f.invoke.mockResolvedValueOnce({ sessions: [] });
+    await f.scheduler.tick();
+    expect(settled).toHaveBeenCalledExactlyOnceWith("session");
+
+    settled.mockClear();
+    f.invoke.mockResolvedValueOnce({ sessions: [] });
+    await f.scheduler.tick();
+    expect(settled).not.toHaveBeenCalled();
   });
 
   it("leaves another desktop's browser work to the authorized desktop", async () => {

@@ -30,6 +30,12 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
+import {
+  matchesScheduleReceipt,
+  receiptObject,
+  receiptProvesScheduleDelivery,
+  scheduleReceipt,
+} from "./claude-schedule-recovery";
 import { z } from "zod";
 
 const localTitleRequest = z.strictObject({
@@ -218,40 +224,6 @@ function isSchedulePaused(state: ClaudeHostState): boolean {
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-type ScheduleReceipt = {
-  phase: string;
-  session_id: string;
-  device_id: string;
-  evidence: string | null;
-  result: string | null;
-};
-
-function scheduleReceipt(database: DatabaseSync, requestId: string): ScheduleReceipt | undefined {
-  return database
-    .prepare(
-      "SELECT phase,session_id,device_id,evidence,result FROM managed_commands WHERE request_id=?",
-    )
-    .get(requestId) as ScheduleReceipt | undefined;
-}
-
-function receiptObject(json: string | null): Record<string, unknown> | null {
-  if (!json) return null;
-  try {
-    const value: unknown = JSON.parse(json);
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function matchesScheduleReceipt(row: ScheduleReceipt, sessionId: string, deviceId: string) {
-  if (row.session_id !== sessionId || row.device_id !== deviceId) return false;
-  const evidence = receiptObject(row.evidence);
-  return evidence?.operation === "send" && evidence.executionMode === "claude-managed";
-}
-
 function settlePreparedScheduleReceipt(
   database: DatabaseSync,
   sessionId: string,
@@ -299,14 +271,6 @@ function resetScheduleWork(
 }
 
 const unconfirmedQueuePause = "scheduled-input-unconfirmed";
-
-function receiptProvesScheduleDelivery(result: Record<string, unknown> | null): boolean {
-  return (
-    result?.completed === true ||
-    result?.completionObserved === true ||
-    (result?.accepted === true && result.reconciled === true)
-  );
-}
 
 function retireScheduleWork(state: ClaudeHostState, work: ClaudeHostWork, completed: boolean) {
   work.status = completed ? "succeeded" : "cancelled";

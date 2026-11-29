@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { usageLimitContinue } from "../../usage-limit";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
 
@@ -63,4 +64,49 @@ export function claudeScheduleListEntry(
         }
       : null,
   };
+}
+
+type ScheduleReceipt = {
+  phase: string;
+  session_id: string;
+  device_id: string;
+  evidence: string | null;
+  result: string | null;
+};
+
+export function scheduleReceipt(
+  database: DatabaseSync,
+  requestId: string,
+): ScheduleReceipt | undefined {
+  return database
+    .prepare(
+      "SELECT phase,session_id,device_id,evidence,result FROM managed_commands WHERE request_id=?",
+    )
+    .get(requestId) as ScheduleReceipt | undefined;
+}
+
+export function receiptObject(json: string | null): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const value: unknown = JSON.parse(json);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function matchesScheduleReceipt(row: ScheduleReceipt, sessionId: string, deviceId: string) {
+  if (row.session_id !== sessionId || row.device_id !== deviceId) return false;
+  const evidence = receiptObject(row.evidence);
+  return evidence?.operation === "send" && evidence.executionMode === "claude-managed";
+}
+
+export function receiptProvesScheduleDelivery(result: Record<string, unknown> | null): boolean {
+  return (
+    result?.completed === true ||
+    result?.completionObserved === true ||
+    (result?.accepted === true && result.reconciled === true)
+  );
 }

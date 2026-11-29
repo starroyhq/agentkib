@@ -538,7 +538,6 @@ export class TypeScriptBackend {
       return rpcFailure(response.id, error);
     }
   }
-
   #registerReadAndBatchMethods() {
     const rpc = RUNTIME_METHODS;
     return new Map(

@@ -13,6 +13,10 @@ export type RetryableSessionAction = {
   fields: RetryableSessionActionFields;
 };
 
+export function isDraftBoundControl(source?: string) {
+  return source === "send" || source === "steer" || source === "queue-add";
+}
+
 /**
  * Tracks the exact refused (`not-dispatched`) non-send or follow-up session action and its
  * parameters so Slot B's Retry button retries only that operation without touching unrelated drafts.
@@ -22,20 +26,23 @@ export function useRetryableSessionAction() {
   const pendingRef = useRef<RetryableSessionAction | undefined>(undefined);
   const actions = useMemo(
     () => ({
-      remember(entry: RetryableSessionAction) {
-        pendingRef.current = entry;
-        setCanRetry(true);
+      sync(keep: boolean, entry: RetryableSessionAction) {
+        pendingRef.current = keep ? entry : undefined;
+        setCanRetry(keep);
       },
       clear() {
         pendingRef.current = undefined;
         setCanRetry(false);
       },
-      readCurrent(sessionId: string, generation: number) {
+      async runCurrent<T>(
+        sessionId: string,
+        generation: number,
+        run: (action: SessionAction, fields: RetryableSessionActionFields) => Promise<T>,
+      ) {
         const entry = pendingRef.current;
-        if (!entry || entry.sessionId !== sessionId || entry.generation !== generation) {
+        if (!entry || entry.sessionId !== sessionId || entry.generation !== generation)
           return undefined;
-        }
-        return entry;
+        return run(entry.action, entry.fields);
       },
     }),
     [],

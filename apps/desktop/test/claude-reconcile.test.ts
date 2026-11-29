@@ -802,6 +802,40 @@ it("keeps the first 64 sessions and discovers the overflow when slots free up", 
   }
 });
 
+it("reaches a settled lease behind an overflow cursor without evicting any of the 64 held leases", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const durable = new Set([...held, "overflow-held", "overflow-settled"]);
+  const check = vi.fn(async (id: string, _finalize: boolean) =>
+    id === "overflow-settled" ? durable.delete(id) : false,
+  );
+  const overflowCalls = () => check.mock.calls.filter(([id]) => id.startsWith("overflow-"));
+  try {
+    pending.start(check, () => durable);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(overflowCalls()).toEqual([
+      ["overflow-held", false],
+      ["overflow-held", false],
+    ]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(overflowCalls()).toEqual([
+      ["overflow-held", false],
+      ["overflow-held", false],
+      ["overflow-held", true],
+      ["overflow-settled", false],
+    ]);
+    expect(durable).toEqual(new Set([...held, "overflow-held"]));
+    expect(held.every((id) => pending.has(id))).toBe(true);
+    expect(pending.has("overflow-held")).toBe(false);
+    expect(pending.has("overflow-settled")).toBe(false);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
 it("discovers unopened durable receipts, then keeps only the discovery timer", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(0);

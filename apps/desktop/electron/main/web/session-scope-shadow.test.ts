@@ -191,10 +191,10 @@ it.each([
 });
 
 it.each([
-  [REMOTE_ROUTE.readState, []],
-  [REMOTE_ROUTE.sessionImages, []],
-  [REMOTE_ROUTE.live, "registered"],
-  [REMOTE_ROUTE.events, "registered"],
+  [REMOTE_ROUTE.readState, [], undefined],
+  [REMOTE_ROUTE.sessionImages, [], undefined],
+  [REMOTE_ROUTE.live, "registered", undefined],
+  [REMOTE_ROUTE.events, "registered", undefined],
   [REMOTE_ROUTE.managedCapabilities, "registered", ["codex"]],
 ] as const)("samples the LAN route %s with its own claim", async (route, workspaces, agents) => {
   const f = fixture(undefined, true, "lan");

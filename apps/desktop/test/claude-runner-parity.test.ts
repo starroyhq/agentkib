@@ -174,6 +174,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       if(!frame.priority) return;
       send({type:'system', subtype:'status', status:'requesting', user_message_uuids:[first,frame.uuid]});
     }
+    if(mode === 'self-block-identity') {
+      lifecycle(frame.uuid, 'started');
+      send({type:'system',subtype:'task_started',task_type:'local_bash',task_id:'fixture-task',is_backgrounded:true});
+    }
     send({type:'assistant',parent_tool_use_id:null,message:{
       id: first, model:'fixture-model', usage:{input_tokens:7},content:[],
     }});
@@ -192,6 +196,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       lifecycle(first, 'completed');
       lifecycle(frame.uuid, 'completed');
     }
+    if(mode === 'self-block-identity') {
+      const stream = event => send({type:'stream_event',parent_tool_use_id:null,event});
+      stream({type:'message_start',message:{id:'msg_fixture_self',role:'assistant',model:'fixture-model'}});
+      stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
+      stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:'Synthetic self turn'}});
+    }
   }
 });
 `}`,
@@ -200,7 +210,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const results: ClaudeRunnerTerminalResult[] = [];
   const observations: Array<Parameters<NonNullable<ClaudeRunnerOptions["onResult"]>>[1]> = [];
-  const events: Array<{ type: string; turnId: string; text: unknown }> = [];
+  const events: Array<{ type: string; turnId: string; text: unknown; blockIdentity?: unknown }> =
+    [];
   const listeners = new Set<(snapshot: ClaudeRunnerSnapshot) => void>();
   const completions = new Map<string, () => void>();
   const waitForResult = (turnId: string) => {
@@ -228,7 +239,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       for (const listener of listeners) listener(snapshot);
     },
     true,
-    (type, payload, live) => events.push({ type, turnId: live.turnId, text: payload.text }),
+    (type, payload, live) =>
+      events.push({
+        type,
+        turnId: live.turnId,
+        text: payload.text,
+        ...(payload.block_identity !== undefined && { blockIdentity: payload.block_identity }),
+      }),
     {
       ...options,
       onResult: (result, observation) => {
@@ -273,6 +290,30 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
   "Claude remote runner protocol",
   () => {
+    it("uses the self turn opened by a message-start frame for its block identity", async () => {
+      const scope = "synthetic-file-scope";
+      const f = fixture("self-block-identity", {
+        blockScope: async () => ({ scope, isCurrent: () => true, revalidate: async () => true }),
+      });
+      await f.runner.prepare(f.executable);
+      // The child only emits synthetic lifecycle frames, so this tests the runner on every OS.
+      f.runner.state.backgroundTasksEnabled = true;
+      const opener = randomUUID();
+      const preview = f.waitForSnapshot(
+        (snapshot) => snapshot.streamText === "Synthetic self turn",
+      );
+      await f.runner.send(f.executable, "start", opener, f.runner.snapshot().revision);
+      const live = await preview;
+      expect(live.turnOrigin).toBe("self");
+      expect(live.turnId).not.toBe(opener);
+      expect(f.events.find(({ type }) => type === "text-delta")).toMatchObject({
+        type: "text-delta",
+        turnId: live.turnId,
+        text: "Synthetic self turn",
+        blockIdentity: { scope, index: 1, kind: "text" },
+      });
+    });
+
     it("prepares and discovers options without sending a model turn; settings require native acknowledgements", async () => {
       const f = fixture();
       const discovered = await f.runner.prepare(f.executable);

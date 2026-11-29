@@ -13,7 +13,10 @@ import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { ClaudeTerminalDisplay } from "../../../packages/backend/src/agents/claude/claude-terminal-display";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
-import { readClaudeTerminalTurnEvidence } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
+import {
+  readClaudeTerminalMainModel,
+  readClaudeTerminalTurnEvidence,
+} from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -87,6 +90,82 @@ it("keeps the latest prompt open when an older end arrives after it", async () =
   append(secondAnswer, end(secondAnswer.uuid));
   expect(await read()).toMatchObject({ promptId: second.uuid, completed: true });
 });
+
+it("reads the latest main reply's model across tool and attachment links, ignoring later background models", async () => {
+  const { sessionId, transcript, record, prompt, answer, end, write } = fixture();
+  const first = prompt();
+  const oldReply = answer(first.uuid, { model: "claude-haiku-5-5" });
+  const user = prompt(oldReply.uuid);
+  const tool = answer(user.uuid, { model: "claude-fable-5-2", stop_reason: "tool_use" });
+  const result = record("user", tool.uuid, {
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool" }] },
+  });
+  const attachment = record("attachment", result.uuid, {
+    attachment: { type: "prompt_snapshot" },
+  });
+  const reply = answer(attachment.uuid, { model: "claude-fable-5-2" });
+  const background = answer(user.uuid, { model: "claude-haiku-5-5" });
+  write(
+    first,
+    oldReply,
+    end(oldReply.uuid),
+    user,
+    tool,
+    result,
+    attachment,
+    reply,
+    end(reply.uuid),
+    { ...background, uuid: randomUUID(), isSidechain: true },
+    { ...background, uuid: randomUUID(), agentId: "subagent" },
+    { ...background, uuid: randomUUID(), parent_tool_use_id: "tool" },
+    { ...background, uuid: randomUUID(), isCompactSummary: true },
+    { ...background, uuid: randomUUID(), isSynthetic: true },
+    { ...background, parentUuid: randomUUID() },
+    { type: "ai-title", sessionId, model: "claude-haiku-5-5" },
+  );
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+});
+
+it("uses a linked end-turn reply without a duration and forgets it for a newer unanswered prompt", async () => {
+  const { sessionId, transcript, prompt, answer, write, append } = fixture();
+  const user = prompt();
+  const reply = answer(user.uuid, { model: "claude-fable-5-2" });
+  write(user, reply);
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+  append(prompt(reply.uuid));
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+});
+
+it("withholds the model of a newer prompt with no native ancestor", async () => {
+  const { transcript, sessionId, prompt, answer, write } = fixture();
+  const main = prompt();
+  const fable = answer(main.uuid, { model: "claude-fable-5-2" });
+  const orphan = prompt(randomUUID());
+  write(main, fable, orphan, answer(orphan.uuid, { model: "claude-haiku-5-5" }));
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+
+  const next = prompt(fable.uuid);
+  write(main, fable, next, answer(next.uuid, { model: "claude-fable-5-2" }));
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+});
+
+it.each(["detached", "competing", "incomplete"] as const)(
+  "leaves the model unknown for %s native evidence",
+  async (example) => {
+    const { sessionId, transcript, prompt, answer, end, write } = fixture();
+    const user = prompt();
+    const reply = answer(user.uuid, { model: "claude-fable-5-2" });
+    const background = answer(randomUUID(), { model: "claude-haiku-5-5" });
+    if (example === "detached") write(user, background);
+    else if (example === "competing")
+      write(user, reply, end(reply.uuid), { ...background, parentUuid: user.uuid });
+    else {
+      write(user, reply, end(reply.uuid));
+      appendFileSync(transcript, '{"type":"user"');
+    }
+    expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+  },
+);
 
 it.each([
   "synthetic assistant",

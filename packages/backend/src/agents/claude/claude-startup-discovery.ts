@@ -37,13 +37,14 @@ export class ClaudeStartupDiscovery {
     cliVersion: string,
     home: string,
     autoModel?: string | null,
+    resumeSession?: string,
   ) {
     return JSON.stringify([
       workspace,
       executable,
       cliVersion,
       home,
-      autoModel === undefined ? "catalog" : ["auto", autoModel],
+      autoModel === undefined ? ["catalog", resumeSession] : ["auto", autoModel],
     ]);
   }
 
@@ -53,8 +54,16 @@ export class ClaudeStartupDiscovery {
     cliVersion: string,
     home: string,
     autoModel?: string | null,
+    resumeSession?: string,
   ) {
-    const key = this.#newSessionCatalogKey(workspace, executable, cliVersion, home, autoModel);
+    const key = this.#newSessionCatalogKey(
+      workspace,
+      executable,
+      cliVersion,
+      home,
+      autoModel,
+      resumeSession,
+    );
     const cached = this.#newSessionCatalogs.get(key);
     if (!cached || Date.now() - cached.at >= 30_000) return;
     this.#newSessionCatalogs.delete(key);
@@ -134,13 +143,21 @@ export class ClaudeStartupDiscovery {
     environment: NodeJS.ProcessEnv,
     revalidate: boolean,
     autoModel?: string | null,
+    resumeSession?: string,
   ) {
-    const key = this.#newSessionCatalogKey(workspace, executable, cliVersion, home, autoModel);
+    const key = this.#newSessionCatalogKey(
+      workspace,
+      executable,
+      cliVersion,
+      home,
+      autoModel,
+      resumeSession,
+    );
     // Overlapping requests share the initialize, including during rapid workspace changes.
     while (!this.#shuttingDown) {
       const cached =
         !revalidate && autoModel === undefined
-          ? this.cached(workspace, executable, cliVersion, home)
+          ? this.cached(workspace, executable, cliVersion, home, undefined, resumeSession)
           : undefined;
       if (cached) return cached;
       const probe = this.#catalogProbe;
@@ -152,8 +169,8 @@ export class ClaudeStartupDiscovery {
       }
       const runner = new ClaudeManagedRunnerProcess(
         workspace,
-        randomUUID(),
-        true,
+        resumeSession ?? randomUUID(),
+        resumeSession === undefined,
         0,
         environment,
         () => undefined,

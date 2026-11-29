@@ -25,6 +25,26 @@ describe("the model /model names", () => {
     expect(claudeModelOption(models, typed)?.value).toBe(value);
   });
 
+  it("selects the same Fable when a native catalog uses the alias or the concrete ID", () => {
+    const resolvedModel = "claude-fable-5-2";
+    for (const value of [resolvedModel, "fable"]) {
+      const option = { value, resolvedModel, displayName: "Fable 5.2" };
+      const catalog = [...models.filter((row) => row.value !== "fable"), option];
+      expect(claudeModelOption(catalog, resolvedModel)).toBe(option);
+      expect(claudeModelOption(catalog, "FABLE")).toBe(option);
+    }
+  });
+
+  it("does not infer a family alias from an ambiguous catalog or a display label", () => {
+    const catalog = [
+      { value: "claude-fable-5-2" },
+      { value: "claude-fable-5-1" },
+      { value: "custom-model", displayName: "Fable" },
+    ];
+    expect(claudeModelOption(catalog, "fable")).toBeUndefined();
+    expect(claudeModelOption(catalog.slice(2), "fable")).toBeUndefined();
+  });
+
   it("uses default when only default resolves to the model", () => {
     const only = [models[0], models[3]];
     expect(claudeModelOption(only, "claude-opus-5-5")?.value).toBe("default");

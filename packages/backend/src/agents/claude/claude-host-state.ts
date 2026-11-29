@@ -852,6 +852,7 @@ export class ClaudeHostStateStore {
       throw new Error("claude-terminal-report-owner-unavailable");
     return this.update(sessionId, (state, database) => {
       state.settings = settings;
+      delete state.lastConfirmedOptions;
       if (state.reason === "released") {
         state.paused = false;
         state.reason = null;

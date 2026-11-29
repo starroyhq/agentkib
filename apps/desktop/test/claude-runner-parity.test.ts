@@ -22,7 +22,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture(mode = "ordinary", options: ClaudeRunnerOptions = {}) {
+function fixture(mode = "ordinary", options: ClaudeRunnerOptions = {}, fresh = true) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-runner-parity-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -95,7 +95,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     const response = frame.request.subtype === 'initialize' ? {
       models: process.env.PARITY_MODE === 'model-alias'
         ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
-        : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:['low','high'],
+        : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:mode === 'hold-startup-effort' ? ['low','high','max'] : ['low','high'],
             ...(process.env.PARITY_MODE === 'bad-resolved-model' ? {resolvedModel:[]} : {})}],
       commands: [{name:'fixture:check',description:'Synthetic command'}],
       account: {apiKeySource:'must-not-be-forwarded'},
@@ -165,7 +165,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     }
     if(process.env.PARITY_MODE === 'inherited-plan-late')
       send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
-    if(mode === 'steer') {
+    if(mode === 'steer' || mode === 'hold-startup-effort') {
       lifecycle(frame.uuid, 'queued');
       lifecycle(frame.uuid, 'started');
       if(!frame.priority) return;
@@ -207,7 +207,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   const runner = new ClaudeManagedRunnerProcess(
     workspace,
     randomUUID(),
-    true,
+    fresh,
     0,
     {
       HOME: home,
@@ -486,6 +486,36 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
         settingsAcknowledged: true,
       });
     });
+
+    it.each([
+      ["new", true],
+      ["resumed", false],
+    ] as const)(
+      "carries explicit max effort into the %s worker's first turn",
+      async (_name, fresh) => {
+        const f = fixture("hold-startup-effort", { model: "fixture-model", effort: "max" }, fresh);
+        const turnId = randomUUID();
+        await f.runner.send(
+          f.executable,
+          "Ask the synthetic model",
+          turnId,
+          f.runner.snapshot().revision,
+        );
+        const { args } = f.frames()[0];
+        expect(args[0]).toBe(`${fresh ? "--session-id" : "--resume"}=${f.runner.sessionId}`);
+        expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 4)).toEqual([
+          "--model",
+          "fixture-model",
+          "--effort",
+          "max",
+        ]);
+        expect(f.runner.snapshot()).toMatchObject({ status: "running", turnId });
+        expect(f.runner.optionsSnapshot).toMatchObject({
+          settings: { model: "fixture-model", effort: "max" },
+          settingsAcknowledged: true,
+        });
+      },
+    );
 
     it.each(["timeout", "wrong-id"])(
       "keeps uncertain settings blocked on %s instead of claiming success",

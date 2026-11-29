@@ -14,7 +14,8 @@ import { sameClaudeTranscript } from "./claude-transcript-proof";
 export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_CACHED_TURNS = 32;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const turnStart = nativeHistoryRules["claude-code"]!.turnStart;
+const claudeHistory = nativeHistoryRules["claude-code"]!;
+const { turnStart } = claudeHistory;
 
 export interface ClaudeTerminalTurnEvidence {
   transcriptIdentity: string;
@@ -26,6 +27,7 @@ type Link = { parentId: string; order: number };
 type Node = Link & { kind: "attachment" | "message" | "answer" };
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
+const mainModelCache = new Map<string, { version: BigIntStats; model: string | undefined }>();
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -203,6 +205,100 @@ export async function readClaudeTerminalTurnEvidence(
     evidenceCache.delete(evidenceCache.keys().next().value!);
   evidenceCache.set(key, { version, turn });
   return { ...turn, transcriptIdentity };
+}
+
+type ModelLink = { id: string; parentId: string; assistant: boolean; model?: string };
+
+function modelOnMainChain(promptId: string, links: ModelLink[]): string | undefined {
+  const connected = new Set([promptId]);
+  let model: string | undefined;
+  for (const link of links.reverse()) {
+    if (!connected.has(link.parentId)) continue;
+    if (connected.has(link.id)) return;
+    connected.add(link.id);
+    if (!link.assistant) continue;
+    // The latest prompt needs one unambiguous final reply. Additional connected
+    // model output after a final reply can belong to a different native branch.
+    if (model !== undefined) return;
+    model = link.model;
+  }
+  return model;
+}
+
+async function latestMainModel(lines: AsyncIterable<Buffer>, nativeId: string) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const links: ModelLink[] = [];
+  let promptProof: { parentId: string; model: string } | undefined;
+  for await (const line of lines) {
+    if (unknownHistoryHeader(line, claudeHistory)) continue;
+    const text = decoder.decode(line).trim();
+    if (!text) continue;
+    const row: unknown = JSON.parse(text);
+    if (!object(row)) return;
+    if (
+      !claudeHistory.include(row) ||
+      row.sessionId !== nativeId ||
+      row.isSidechain ||
+      row.agentId != null ||
+      row.parent_tool_use_id != null
+    )
+      continue;
+    const id = uuid(row.uuid);
+    if (promptProof) {
+      if (id === promptProof.parentId) return promptProof.model;
+      continue;
+    }
+    if (row.isCompactSummary) continue;
+    const parentId = uuid(row.parentUuid);
+    if (row.type === "user" && turnStart(row, 0) !== undefined) {
+      const model = id && modelOnMainChain(id, links);
+      if (!model || row.parentUuid == null) return model;
+      // A plausible reply rooted in an orphaned prompt cannot prove a main model.
+      if (!parentId) return;
+      promptProof = { parentId, model };
+      continue;
+    }
+    if (!id || !parentId) continue;
+    const message = row.message;
+    const assistant =
+      row.type === "assistant" &&
+      !row.isMeta &&
+      !row.isSynthetic &&
+      (!object(message) || message.model !== "<synthetic>");
+    const model =
+      assistant &&
+      object(message) &&
+      message.role === "assistant" &&
+      row.error == null &&
+      message.stop_reason === "end_turn" &&
+      typeof message.model === "string" &&
+      message.model.length <= 128 &&
+      message.model.trim()
+        ? message.model
+        : undefined;
+    links.push({ id, parentId, assistant, model });
+  }
+  return undefined;
+}
+
+/** The actual model of the last complete main-thread response in a stable native tail. */
+export async function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
+  const observation = await readVerifiedClaudeTail(transcript, async (log, version) => {
+    const key = `${nativeId}\0${sessionLogIdentity(version)}:${version.birthtimeNs}`;
+    const saved = mainModelCache.get(key);
+    const model =
+      saved && sameClaudeTranscript(saved.version, version)
+        ? saved.model
+        : await latestMainModel(completeClaudeTail(log, Number(version.size)), nativeId);
+    return { key, version, model };
+  });
+  if (!observation) return undefined;
+  const { key, version, model } = observation;
+  mainModelCache.delete(key);
+  if (mainModelCache.size >= MAX_CACHED_TURNS)
+    mainModelCache.delete(mainModelCache.keys().next().value!);
+  mainModelCache.set(key, { version, model });
+  return model;
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */

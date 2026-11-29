@@ -17,7 +17,12 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
-import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state-projection";
+import {
+  prepareClaudeSettingsRevision,
+  projectClaudeQueue,
+  readClaudeSettingsInput,
+  verifyClaudeCatalogSelection,
+} from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
   claudeManagedSessionIdPattern as sessionIdPattern,
@@ -45,6 +50,8 @@ import {
   supportsClaudeReconcile,
 } from "./claude-reconcile";
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
+import { readClaudeHandoverSettings } from "./claude-terminal-handover-settings";
+import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
 import {
@@ -90,7 +97,6 @@ import {
   REMOTE_ERROR_CODES,
   CLAUDE_COMMAND_REFUSALS,
   CLAUDE_CREATION_PERMISSION_MODES,
-  isClaudePermissionMode,
   claudeInputCommandRefusal,
   claudeModelOption,
   isClaudeCommandRefusal,
@@ -245,6 +251,8 @@ type StagedTerminalAdoption = {
 };
 const isObject = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+const catalogResumeSession = (record: ClaudeRecord | null) =>
+  record && !record.released && !record.fresh ? record.nativeId : undefined;
 const isClaudeTurnInput = (operation: unknown): boolean =>
   operation === "send" || operation === "steer" || operation === "queue-steer";
 const startupFailureCodes = new Set([
@@ -2184,25 +2192,10 @@ export class ClaudeManagedReadOwner {
       )
         this.#startupDiscovery.invalidateAutoPermission(record.workspace);
       let runner = stageSettings ? settingsRunner : await this.#prepareRunner(record);
-      const models = runner.optionsSnapshot.models;
-      // `/model` passes the name as typed; keep the listed value it means.
-      let requested = value;
-      if (typeof value.model === "string" && value.resetDefaults !== true) {
-        const option = claudeModelOption(models, value.model);
-        if (!option) throw new Error("unsupported-model");
-        requested = { ...value, model: option.value };
-        nextSettings = readClaudeSettingsInput(requested, state.settings);
-      }
-      const model = nextSettings.model ?? runner.optionsSnapshot.settings.model;
-      if (nextSettings.model && !models.some((model) => model.value === nextSettings!.model))
-        throw new Error("unsupported-model");
-      if (
-        nextSettings.effort &&
-        !models
-          .find((option) => option.value === model || option.resolvedModel === model)
-          ?.supportedEffortLevels?.includes(nextSettings.effort)
-      )
-        throw new Error("unsupported-effort");
+      const catalog = runner.optionsSnapshot;
+      nextSettings = verifyClaudeCatalogSelection(nextSettings, catalog);
+      const model = nextSettings.model ?? catalog.settings.model;
+      const requested = value.model === undefined ? value : { ...value, model: nextSettings.model };
       if (
         nextSettings.permissionMode === "auto" &&
         (value.permissionMode === "auto" || value.model !== undefined) &&
@@ -3044,7 +3037,7 @@ export class ClaudeManagedReadOwner {
     if (reason) {
       if (remote && supportsClaudeManagedRunner()) {
         try {
-          this.#terminalHandoverSettings(source);
+          await this.#terminalHandoverSettings(source, source.model);
           if (!this.#displayObservation || Date.now() - this.#displayObservation.at >= 3000)
             this.#displayObservation = { at: Date.now(), share: {} };
           if (
@@ -3062,7 +3055,7 @@ export class ClaudeManagedReadOwner {
       return { available: false, reason };
     }
     try {
-      this.#terminalHandoverSettings(source);
+      await this.#terminalHandoverSettings(source);
       return { available: true };
     } catch (error) {
       return {
@@ -3072,11 +3065,7 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #terminalHandoverSettings({
-    target,
-    bindingId,
-    model: observedModel,
-  }: ClaudeTerminalHandoverSource) {
+  #terminalHandoverTranscript({ target, bindingId }: ClaudeTerminalHandoverSource) {
     this.validateNativeBridgeTarget(target, false, bindingId);
     const historyWorkspace = this.sessions.claudeControlWorkspace(
       target.nativeId,
@@ -3086,17 +3075,22 @@ export class ClaudeManagedReadOwner {
     // Resume there would silently change the session's working directory.
     if (historyWorkspace !== target.workspace)
       throw new Error("claude-terminal-handover-workspace-unavailable");
-    const transcript = this.sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace);
-    const { permissionMode } = readClaudeTranscriptObservation(
-      transcript,
-      target.nativeId,
-      "terminal-usage",
+    return this.sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace);
+  }
+
+  async terminalHandoverModel(source: ClaudeTerminalHandoverSource) {
+    return readClaudeTerminalMainModel(
+      this.#terminalHandoverTranscript(source),
+      source.target.nativeId,
     );
-    const model = observedModel ?? readClaudeTranscriptModel(transcript, target.nativeId);
-    if (!model) throw new Error("claude-terminal-handover-model-unconfirmed");
-    if (!isClaudePermissionMode(permissionMode))
-      throw new Error("claude-terminal-handover-permission-unconfirmed");
-    return { model, permissionMode };
+  }
+
+  #terminalHandoverSettings(source: ClaudeTerminalHandoverSource, liveModel?: string) {
+    return readClaudeHandoverSettings(
+      this.#terminalHandoverTranscript(source),
+      source.target.nativeId,
+      liveModel,
+    );
   }
 
   async autoAdoptTerminalLead(
@@ -3236,7 +3230,7 @@ export class ClaudeManagedReadOwner {
             terminal.turnId !== (turnId ?? null)
           )
             throw new Error("stale-Claude-revision");
-          const settings = this.#terminalHandoverSettings(source);
+          const settings = await this.#terminalHandoverSettings(source, source.model);
           if (settings.permissionMode === "auto") autoModelAtAdmission = settings.model;
           const autoReady =
             autoModelAtAdmission === undefined ||
@@ -3330,7 +3324,10 @@ export class ClaudeManagedReadOwner {
         const handoverSource = { ...current, model: current.model ?? modelAtAdmission };
         let settings;
         try {
-          settings = this.#terminalHandoverSettings(handoverSource);
+          settings = await this.#terminalHandoverSettings(
+            handoverSource,
+            remote ? handoverSource.model : undefined,
+          );
         } catch (error) {
           if (autoModelAtAdmission === undefined) throw error;
         }
@@ -3405,7 +3402,7 @@ export class ClaudeManagedReadOwner {
     record: ClaudeRecord,
     source: ClaudeTerminalHandoverSource,
     reportOwner: (id: string) => string | undefined,
-    settings: ClaudeSettings = this.#terminalHandoverSettings(source),
+    settings: ClaudeSettings,
   ) {
     const id = record.id;
     const reportDeviceId = reportOwner(id);
@@ -3413,6 +3410,7 @@ export class ClaudeManagedReadOwner {
       throw new Error("claude-terminal-report-owner-unavailable");
     return (continuation?: { id: string; deviceId: string; text: string }) => {
       record.terminalHandover = true;
+      this.#lastPermission.delete(id);
       if (source.lastLeaseId) record.terminalHandoverLeaseId = source.lastLeaseId;
       record.terminalHandoverInstanceId = source.lastInstanceId;
       record.terminalHandoverAt = new Date().toISOString();
@@ -3506,7 +3504,8 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("claude-terminal-handover-unavailable");
     if (source.reason) throw new Error(source.reason);
-    const adopt = this.#prepareTerminalAdoption(record, source, bridge.reportOwner);
+    const settings = await this.#terminalHandoverSettings(source);
+    const adopt = this.#prepareTerminalAdoption(record, source, bridge.reportOwner, settings);
     return () => {
       adopt();
       bridge.finish(source);
@@ -4777,10 +4776,17 @@ export class ClaudeManagedReadOwner {
     return this.#version?.installation.reason ?? "claude-cli-unavailable";
   }
 
-  #cachedNewSessionCatalog(workspace: string, cliVersion: string) {
+  #cachedNewSessionCatalog(workspace: string, cliVersion: string, resumeSession?: string) {
     const executable = this.#version?.value && this.#version.installation.executable;
     if (executable)
-      return this.#startupDiscovery.cached(workspace, executable, cliVersion, this.#home());
+      return this.#startupDiscovery.cached(
+        workspace,
+        executable,
+        cliVersion,
+        this.#home(),
+        undefined,
+        resumeSession,
+      );
   }
 
   async #readNewSessionCatalog(
@@ -4788,6 +4794,7 @@ export class ClaudeManagedReadOwner {
     cliVersion: string,
     revalidate = false,
     autoModel?: string | null,
+    resumeSession?: string,
   ) {
     const executable = this.#version?.value && this.#version.installation.executable;
     if (executable && !this.#shuttingDown)
@@ -4799,6 +4806,7 @@ export class ClaudeManagedReadOwner {
         this.environment,
         revalidate,
         autoModel,
+        resumeSession,
       );
   }
 
@@ -6685,33 +6693,24 @@ export class ClaudeManagedReadOwner {
   }
 
   async #prepareSettings(value: Record<string, unknown>, id: string) {
-    const allowed = new Set([
-      "operation",
-      "sessionId",
-      "deviceId",
-      "runtimeBootId",
-      "expectedRevision",
-      "experimentalEnabled",
-    ]);
-    if (
-      !validClaudeDeviceId(value.deviceId) ||
-      value.runtimeBootId !== this.bootId ||
-      value.experimentalEnabled !== true ||
-      typeof value.expectedRevision !== "number" ||
-      !Number.isSafeInteger(value.expectedRevision) ||
-      value.expectedRevision < 0 ||
-      Object.keys(value).some((key) => !allowed.has(key))
-    )
-      throw new Error("invalid-managed-settings-prepare");
+    const revision = prepareClaudeSettingsRevision(value, this.bootId);
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     const cliVersion = await this.#installationVersion();
     if (!cliVersion || !supportsClaudeVersion(cliVersion, "2.1.286"))
       throw new Error("unsupported-Claude-version");
+    const remembered = this.#observedHostState(id).lastConfirmedOptions?.options;
     if (!this.#runners.get(id)?.hasWorker) {
-      const { source } = await this.#inactiveSettingsSource(id, value.expectedRevision);
-      const catalog = await this.#readNewSessionCatalog(source.workspace, cliVersion);
+      const { source } = await this.#inactiveSettingsSource(id, revision);
+      if (remembered) return this.settingsState(id);
+      const catalog = await this.#readNewSessionCatalog(
+        source.workspace,
+        cliVersion,
+        false,
+        undefined,
+        catalogResumeSession(this.#load(id)),
+      );
       if (!catalog?.settingsAcknowledged) throw new Error("claude-startup-models-unavailable");
-      await this.#inactiveSettingsSource(id, value.expectedRevision, source);
+      await this.#inactiveSettingsSource(id, revision, source);
       return this.settingsState(id, catalog);
     }
     const owned = this.#ownerLocks.has(id);
@@ -6732,7 +6731,7 @@ export class ClaudeManagedReadOwner {
         claudeCommandUnconfirmed(this.dataDir, id, "settings")
       )
         throw new Error("control-outcome-unconfirmed");
-      if (live.revision !== value.expectedRevision) throw new Error("stale-Claude-revision");
+      if (live.revision !== revision) throw new Error("stale-Claude-revision");
       if (live.status !== "idle" || live.activity === "compacting") throw new Error("session-busy");
       if (live.ownershipReason) throw new Error(String(live.ownershipReason));
       // The live read can recover a proved, interrupted startup. Prepare from that durable
@@ -6849,17 +6848,17 @@ export class ClaudeManagedReadOwner {
       const version = await this.#installationVersion();
       if (!version || !supportsClaudeVersion(version, "2.1.286"))
         throw new Error("unsupported-Claude-version");
-      const catalog = await this.#readNewSessionCatalog(source.workspace, version);
-      if (!catalog?.settingsAcknowledged || !catalog.models.length)
-        throw new Error("claude-startup-models-unavailable");
-      const selected = next.model ?? catalog.settings.model;
-      const model = selected ? claudeModelOption(catalog.models, selected) : undefined;
-      if (next.model) {
-        if (!model) throw new Error("unsupported-model");
-        next = { ...next, model: model.value };
-      }
-      if (next.effort && !model?.supportedEffortLevels?.includes(next.effort))
-        throw new Error("unsupported-effort");
+      const catalog =
+        state.lastConfirmedOptions?.options ??
+        (await this.#readNewSessionCatalog(
+          source.workspace,
+          version,
+          false,
+          undefined,
+          catalogResumeSession(this.#load(id)),
+        ));
+      if (!catalog?.models.length) throw new Error("claude-startup-models-unavailable");
+      next = verifyClaudeCatalogSelection(next, catalog);
     }
     if (
       next.permissionMode === "auto" &&
@@ -6910,18 +6909,20 @@ export class ClaudeManagedReadOwner {
       return { available: false, reason: "unsupported-Claude-version", revision: live.revision };
     const settingsBlocked = claudeCommandUnconfirmed(this.dataDir, id, "settings");
     const inactiveDraft = this.#inactiveDraftAvailable(id, live) && !settingsBlocked;
-    const importedCatalog = inactiveDraft
-      ? (prepared ??
-        this.#cachedNewSessionCatalog(
-          record?.workspace ?? this.sessions.verifiedClaudeReadSource(id).workspace,
-          cliVersion,
-        ))
-      : undefined;
     const state = this.#hostState.read(id);
     const runner = this.#runners.get(id);
     const native = runner?.optionsSnapshot.settingsAcknowledged
       ? runner.optionsSnapshot
       : state.lastConfirmedOptions?.options;
+    const importedCatalog =
+      inactiveDraft && !native
+        ? (prepared ??
+          this.#cachedNewSessionCatalog(
+            record?.workspace ?? this.sessions.verifiedClaudeReadSource(id).workspace,
+            cliVersion,
+            catalogResumeSession(record),
+          ))
+        : undefined;
     const selected = {
       model: state.settings.model ?? null,
       effort: state.settings.effort ?? null,

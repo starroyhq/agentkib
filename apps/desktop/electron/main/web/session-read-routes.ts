@@ -47,11 +47,15 @@ function verifySameGrant<Device extends { id: string }>(access: SessionReadAcces
 export function mapScopeFailure(
   error: unknown,
   scopeChanged = HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged),
+  restricted = false,
 ): unknown {
   if (!(error instanceof ScopedSessionReadError)) return error;
   switch (error.refusal) {
     case "refused":
       return HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    case "scope-unavailable":
+      if (restricted) return HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      return scopeChanged;
     case "scope-changed":
       return scopeChanged;
     case "access-changed":
@@ -59,6 +63,25 @@ export function mapScopeFailure(
     case "stale-boot":
       return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   }
+}
+
+export function mapTimelineScopeFailure(
+  error: unknown,
+  live: boolean,
+  lan: boolean,
+  restricted: boolean,
+): unknown {
+  // LAN historically lets the native reader report failures for unavailable sessions.
+  if (lan && error instanceof ScopedSessionReadError && error.refusal === "refused") {
+    const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
+    return new HttpError(
+      http.status,
+      code,
+      undefined,
+      live ? undefined : REMOTE_ERROR_CODES.historyReadFailed,
+    );
+  }
+  return mapScopeFailure(error, undefined, restricted);
 }
 
 export function mapReadStateFailure(error: unknown): never {

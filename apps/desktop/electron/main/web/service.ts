@@ -19,7 +19,6 @@ import {
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
   SESSION_RESOURCE_LIMIT,
-  SESSION_SCOPE_PROOF_CAPABILITY,
   managedAgentOf,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
@@ -130,6 +129,7 @@ import type { HostScopeReplica } from "./scope-replica";
 import {
   beginScopedSessionRead,
   ScopedSessionReadError,
+  supportsScopedHttpReads,
   type ScopedSessionRead,
   type ScopedSessionReadResult,
 } from "./session-read-exit";
@@ -6503,7 +6503,7 @@ export class WebAccessService {
       !sessionRequest ||
       !scopedSessionReads ||
       !scopeRuntime ||
-      !runtime?.capabilities.includes(SESSION_SCOPE_PROOF_CAPABILITY)
+      !supportsScopedHttpReads(runtime)
     )
       return;
     const authorize = () => {
@@ -6527,10 +6527,7 @@ export class WebAccessService {
       this.options.scopeShadow?.cancel(res);
       this.grant(hash);
       const current = scopeRuntime();
-      if (
-        current?.boot !== runtime.boot ||
-        !current?.capabilities.includes(SESSION_SCOPE_PROOF_CAPABILITY)
-      )
+      if (current?.boot !== runtime?.boot || !supportsScopedHttpReads(current))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (requestedGrant !== this.grantStamp(hash))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
@@ -6786,7 +6783,11 @@ export class WebAccessService {
         result = reply.result;
       } catch (error) {
         sessionReads.mapSessionImageFailure(
-          sessionReads.mapScopeFailure(error, sessionReads.imageScopeChanged()),
+          sessionReads.mapScopeFailure(
+            error,
+            sessionReads.imageScopeChanged(),
+            this.options.mode !== "lan" && !this.isFullAccess(this.grant(hash)),
+          ),
         );
       }
     } else {
@@ -9225,9 +9226,11 @@ export class WebAccessService {
     let proof: ScopedSessionReadResult | undefined;
     let historyFailure: { error: unknown } | undefined;
     const mapReadFailure = (error: unknown) =>
-      sessionReads.mapScopeFailure(
+      sessionReads.mapTimelineScopeFailure(
         error,
-        liveRead ? HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized) : undefined,
+        liveRead,
+        lan,
+        !lan && !this.isFullAccess(this.grant(hash)),
       );
     try {
       if (scopedRead) {

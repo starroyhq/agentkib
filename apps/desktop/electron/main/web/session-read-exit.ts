@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
   SESSION_SCOPE_PROOF_CAPABILITY,
   type ScopeStamp,
   type SessionScopeBinding,
@@ -7,8 +8,22 @@ import {
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 
+export function supportsScopedHttpReads(runtime?: { capabilities: readonly string[] }) {
+  return (
+    runtime?.capabilities.includes(SESSION_SCOPE_PROOF_CAPABILITY) === true &&
+    runtime.capabilities.includes(SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY)
+  );
+}
+
 export class ScopedSessionReadError extends Error {
-  constructor(readonly refusal: "refused" | "scope-changed" | "access-changed" | "stale-boot") {
+  constructor(
+    readonly refusal:
+      | "refused"
+      | "scope-changed"
+      | "scope-unavailable"
+      | "access-changed"
+      | "stale-boot",
+  ) {
     super(refusal);
   }
 }
@@ -108,7 +123,9 @@ function rejectRead(error: unknown): never {
     if (error.code === refused.rpcCode && error.data.detail === refused.detail)
       throw new ScopedSessionReadError("refused");
     if (error.code === changed.rpcCode && error.data.detail === changed.detail)
-      throw new ScopedSessionReadError("scope-changed");
+      throw new ScopedSessionReadError(
+        error.data.scopeReadUnavailable === true ? "scope-unavailable" : "scope-changed",
+      );
   }
   throw error;
 }
@@ -120,8 +137,8 @@ function rejectRead(error: unknown): never {
 export function beginScopedSessionRead(options: ScopedReadOptions): ScopedSessionRead | undefined {
   if (!options.enabled) return;
   const initialRuntime = options.runtime();
-  if (!initialRuntime?.capabilities.includes(SESSION_SCOPE_PROOF_CAPABILITY)) return;
-  const boot = initialRuntime.boot;
+  if (!supportsScopedHttpReads(initialRuntime)) return;
+  const boot = initialRuntime?.boot;
   const before = options.authorize();
   if (!identifier(boot)) throw new ScopedSessionReadError("stale-boot");
   const claim = copyClaim(before.claim);

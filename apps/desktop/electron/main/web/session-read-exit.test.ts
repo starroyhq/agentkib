@@ -1,6 +1,7 @@
 // @vitest-environment node
 import {
   REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
   SESSION_SCOPE_PROOF_CAPABILITY,
   type ScopeStamp,
   type SessionScopeClaim,
@@ -29,7 +30,10 @@ function harness() {
     claim: { workspaces: ["w"], agents: ["codex"] } as SessionScopeClaim,
     runtime: {
       boot: stamp.boot as string | undefined,
-      capabilities: [SESSION_SCOPE_PROOF_CAPABILITY] as string[],
+      capabilities: [
+        SESSION_SCOPE_PROOF_CAPABILITY,
+        SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
+      ] as string[],
     },
     watermark: undefined as ScopeStamp | undefined,
     grantError: undefined as Error | undefined,
@@ -58,11 +62,11 @@ function deferred<Value>() {
   return { promise, resolve, reject };
 }
 
-function runtimeFault(denial: { rpcCode: number; detail: string }) {
+function runtimeFault(denial: { rpcCode: number; detail: string }, scopeReadUnavailable = false) {
   return new RuntimeRequestError({
     code: denial.rpcCode,
     message: "AgentKib command failed",
-    data: { detail: denial.detail },
+    data: { detail: denial.detail, ...(scopeReadUnavailable && { scopeReadUnavailable }) },
   });
 }
 
@@ -72,6 +76,8 @@ describe("scoped session read exit", () => {
     expect(beginScopedSessionRead({ ...options, enabled: false })).toBeUndefined();
     expect(options.runtime).not.toHaveBeenCalled();
     state.runtime.capabilities = [];
+    expect(beginScopedSessionRead(options)).toBeUndefined();
+    state.runtime.capabilities = [SESSION_SCOPE_PROOF_CAPABILITY];
     expect(beginScopedSessionRead(options)).toBeUndefined();
     expect(options.authorize).not.toHaveBeenCalled();
   });
@@ -221,14 +227,15 @@ describe("scoped session read exit", () => {
   });
 
   it.each([
-    [REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc, "refused"],
-    [REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc, "scope-changed"],
-  ])(
+    [REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc, "refused", false],
+    [REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc, "scope-changed", false],
+    [REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc, "scope-unavailable", true],
+  ] as const)(
     "preserves the scope refusal class for route-specific responses ($detail)",
-    async (fault, refusal) => {
+    async (fault, refusal, scopeReadUnavailable) => {
       const { options } = harness();
       const read = beginScopedSessionRead(options)!;
-      const error = runtimeFault(fault);
+      const error = runtimeFault(fault, scopeReadUnavailable);
       const request = vi.fn().mockRejectedValue(error);
       await expect(read.execute(request)).rejects.toMatchObject({ refusal });
       expect(request).toHaveBeenCalledTimes(1);

@@ -17,37 +17,7 @@ import type { ClaudeRecord } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
 import { readClaudeManagedCompletion } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
-import { validClaudeDeviceId } from "./claude-host-state";
 import { restrictClaudeLiveControls } from "./claude-reconciliation-state";
-
-export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
-  const { requestId, deviceId, expectedRevision } = value;
-  const end = value.endOwnedProcess === true;
-  const allowed = new Set([
-    "operation",
-    "sessionId",
-    "requestId",
-    "deviceId",
-    "endOwnedProcess",
-    "runtimeBootId",
-    "expectedRevision",
-  ]);
-  if (
-    !validClaudeDeviceId(deviceId) ||
-    typeof requestId !== "string" ||
-    !uuidPattern.test(requestId) ||
-    (value.endOwnedProcess !== undefined && !end) ||
-    (end && (value.runtimeBootId !== bootId || !Number.isSafeInteger(expectedRevision))) ||
-    Object.keys(value).some((key) => !allowed.has(key))
-  )
-    throw new Error("invalid-managed-reconcile");
-  return {
-    requestId,
-    deviceId,
-    end,
-    expectedRevision: end ? (expectedRevision as number) : undefined,
-  };
-}
 
 export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
   const { requestId, deviceId, expectedRevision } = value;

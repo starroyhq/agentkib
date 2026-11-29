@@ -242,7 +242,6 @@ export function isHistoryReadPath(path: string): boolean {
     REMOTE_REQUEST_PATH.historyReferences,
   ].some((route) => route === relativePath);
 }
-
 export interface ConversationSessionSummary {
   /** Host-wide directory organization. Absent on older hosts. */
   pinned?: boolean;
@@ -1133,7 +1132,6 @@ export interface ConversationClientBridge {
     signal?: AbortSignal,
   ): Promise<UploadedAttachment>;
 }
-
 export class WebClient {
   readonly connection: WebConnection;
   readonly origin: string;

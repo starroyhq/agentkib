@@ -16,9 +16,9 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
+  sessionRouteMessageLimit,
   SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
-  sessionRouteMessageLimit,
 } from "@agentkib/runtime-protocol";
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";

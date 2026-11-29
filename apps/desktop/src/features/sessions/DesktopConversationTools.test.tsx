@@ -204,6 +204,7 @@ function setHub(selected: ConversationSessionSummary | undefined) {
     errors: {},
     loading: false,
     refreshing: false,
+    catalogRefreshing: false,
     ready: true,
     usable: true,
     historyRevision: 0,
@@ -219,6 +220,7 @@ function setHub(selected: ConversationSessionSummary | undefined) {
     selectionVersion: () => 0,
     refresh: vi.fn().mockResolvedValue(undefined),
     retryWorkspaces: vi.fn(),
+    retryCatalogRead: vi.fn().mockResolvedValue(undefined),
   };
 }
 async function mount(

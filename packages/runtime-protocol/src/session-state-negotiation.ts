@@ -2,6 +2,7 @@ import {
   REMOTE_FEATURE_VERSIONS,
   REMOTE_SESSION_STATE_CONTRACT,
   parseSessionState,
+  type SessionReconciliation,
   type SessionState,
 } from "./generated/remote-contract";
 import type { LiveSessionAgent } from "./session-providers";
@@ -15,6 +16,8 @@ export interface SessionStateAccessFields {
 export interface SessionStateLiveFields {
   /** Whole state for a Provider covered by the current access negotiation. */
   state?: SessionState;
+  /** Claude managed reconciliation on the legacy live snapshot and state patches. */
+  reconciliation?: SessionReconciliation | null;
 }
 
 type Coverage = Partial<Record<keyof SessionStateAccessFields, unknown>>;

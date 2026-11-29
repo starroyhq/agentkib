@@ -120,6 +120,8 @@ class SessionLog {
           return version.generation;
         },
         currentGeneration: async () => {
+          // An append witness reads from the descriptor. Check the path after it completes.
+          await version.ready;
           const current = await logStat(file);
           if (sessionLogIdentity(current) !== this.id) return;
           const selected = this.#select(fd, current);

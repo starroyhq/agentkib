@@ -1,5 +1,6 @@
 import {
   appendFileSync,
+  lstatSync,
   mkdtempSync,
   renameSync,
   rmSync,
@@ -13,19 +14,31 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeStreamBlocks } from "../../../packages/backend/src/agents/claude/claude-block-identity";
 import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 
 const io = vi.hoisted(() => ({
   beforePageStat: undefined as { file: string; replace: () => void } | undefined,
+  appendProbe: undefined as { file: string; release: Promise<void> } | undefined,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...fs,
+    lstat: (async (...args: Parameters<typeof fs.lstat>) =>
+      args[0] === io.appendProbe?.file ? lstatSync(...args) : fs.lstat(...args)) as typeof fs.lstat,
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
+      const probe = io.appendProbe;
+      if (probe && args[0] === probe.file) {
+        const read = handle.read.bind(handle);
+        handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+          await probe.release;
+          return read(buffer, offset, length, position);
+        }) as FileHandle["read"];
+      }
       if (args[0] !== io.beforePageStat?.file) return handle;
       const stat = handle.stat.bind(handle);
       let calls = 0;
@@ -45,6 +58,7 @@ const directories: string[] = [];
 const pagers: SessionPaging[] = [];
 afterEach(() => {
   io.beforePageStat = undefined;
+  io.appendProbe = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -238,6 +252,26 @@ it("rejects a same-length replacement between opening and the first page stat", 
   const current = (await read()).events[0];
   expect(current?.content).toBe("Generation B");
   expect(current?.block_identity).toBeDefined();
+});
+
+it("checks the path after a pending append witness has finished", async () => {
+  const row = assistant(uuid(2), text, 1);
+  const { dir, file, read } = setup([row]);
+  expect((await read()).events[0]?.block_identity).toBeDefined();
+  appendFileSync(file, encode(assistant(uuid(3), text, 2)));
+  const probe = Promise.withResolvers<void>();
+  io.appendProbe = { file, release: probe.promise };
+  const opened = await openSessionLog(file);
+  try {
+    const verified = opened.currentGeneration();
+    renameSync(file, join(dir, "detached.jsonl"));
+    writeFileSync(file, encode(row));
+    probe.resolve();
+    expect(await verified).toBeUndefined();
+  } finally {
+    probe.resolve();
+    await opened.close();
+  }
 });
 
 it("keeps the generation and older cursor after byte-cache eviction and further appends", async () => {

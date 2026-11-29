@@ -13,11 +13,17 @@ type PreparationAuthority = {
   allowed: boolean;
 };
 
-/** A catalog read can refresh options without replacing settings from a newer observation. */
+/** A late preparation can supply missing options while retaining the newer observation. */
 export function mergePreparedCatalog(
   current: SessionSettings,
   prepared: SessionSettings,
 ): SessionSettings {
+  if (
+    !prepared.available ||
+    current.applicationStatus === "unknown" ||
+    current.options.models.length
+  )
+    return current;
   return {
     ...current,
     provider: prepared.provider ?? current.provider,

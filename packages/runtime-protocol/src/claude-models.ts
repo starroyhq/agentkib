@@ -20,12 +20,30 @@ export function claudeModelOption<T extends ClaudeListedModel>(
 ): T | undefined {
   const wanted = name.trim().toLowerCase();
   const resolves = (model: T) => model.resolvedModel?.toLowerCase() === wanted;
-  return (
+  const listed =
     models.find((model) => model.value === name) ??
     models.find((model) => model.value.toLowerCase() === wanted) ??
     models.find((model) => model.value !== "default" && resolves(model)) ??
-    models.find(resolves)
-  );
+    models.find(resolves);
+  if (listed || !/^[a-z]+$/.test(wanted)) return listed;
+
+  // A CLI pinned to a full version can list that ID in place of its family alias.
+  // Only use a concrete model from this catalog, and never pick between versions.
+  const family = models.filter((model) => {
+    const value = model.value.toLowerCase();
+    if (model.resolvedModel && model.resolvedModel.toLowerCase() !== value) return false;
+    const versioned =
+      /^claude-([a-z]+)-\d+(?:-\d+)*(?:-latest)?$/.exec(value) ??
+      /^claude-\d+(?:-\d+)?-([a-z]+)(?:-\d{8}|-latest)?$/.exec(value);
+    return versioned?.[1] === wanted;
+  });
+  return family.length === 1 ? family[0] : undefined;
+}
+
+/** The catalog's concrete model identity, or the listed token when no full ID is reported. */
+export function claudeModelIdentity(models: readonly ClaudeListedModel[], name: string): string {
+  const option = claudeModelOption(models, name);
+  return (option?.resolvedModel ?? option?.value ?? name).trim().toLowerCase();
 }
 
 /** Display-only name for a Claude Code ID when the CLI doesn't provide a label. */

@@ -8,7 +8,12 @@ import {
   readPendingManagedCommands,
   withManagedLedgerReader,
 } from "../../managed-ledger";
-import { readClaudeDeliveredInputs, readClaudeInputDelivery } from "./claude-input-delivery";
+import {
+  claudeInputReadBytesAvailable,
+  createClaudeInputReadBudget,
+  readClaudeDeliveredInputs,
+  readClaudeInputDelivery,
+} from "./claude-input-delivery";
 import type { bindControlReceipt } from "../../sessions/control-receipts";
 import { claudeCommandKind } from "./claude-receipt-scope";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
@@ -18,6 +23,9 @@ import type { ClaudeRecord } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
 import { readClaudeManagedCompletion } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
+import { restrictClaudeLiveControls } from "./claude-reconciliation-state";
+
+const CLAUDE_RECEIPT_READ_TIMEOUT_MS = 2_000;
 
 export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
   const { requestId, deviceId, expectedRevision } = value;
@@ -188,6 +196,10 @@ function hasProvenClaudeSteeringReceipts(dataDir: string, record: ClaudeRecord):
   }
 }
 
+export function hasPendingClaudeSteeringRecovery(dataDir: string, record: ClaudeRecord | null) {
+  return !!record && hasProvenClaudeSteeringReceipts(dataDir, record);
+}
+
 export function claudeReconcileUnavailableReason(
   dataDir: string,
   record: ClaudeRecord | null,
@@ -205,6 +217,10 @@ export function hasOtherPendingClaudeReceipts(
   sessionId: string,
   reconcileId: string,
 ): boolean {
+  if (process.platform !== "win32")
+    return readPendingManagedCommands(dataDir, sessionId).some(
+      (row) => row.requestId !== reconcileId,
+    );
   return (
     withManagedLedgerReader(dataDir, (database) =>
       Boolean(
@@ -440,12 +456,27 @@ async function readReceiptDeliveries(
   try {
     const file = transcript();
     const version = lstatSync(file, { bigint: true });
-    const delivered = new Set(await readClaudeDeliveredInputs(file, record.nativeId, requests));
+    const budget = createClaudeInputReadBudget({ timeoutMs: CLAUDE_RECEIPT_READ_TIMEOUT_MS });
+    const delivered = new Set(
+      await readClaudeDeliveredInputs(file, record.nativeId, requests, budget),
+    );
     const incompleteRanges = new Set<string>();
+    if (!claudeInputReadBytesAvailable(budget))
+      for (const { requestId } of requests)
+        if (!delivered.has(requestId)) incompleteRanges.add(requestId);
     for (const { mark, ...request } of marked) {
-      const proof = await readClaudeInputDelivery(file, record.nativeId, request, { mark });
+      if (delivered.has(request.requestId)) continue;
+      if (!claudeInputReadBytesAvailable(budget)) {
+        incompleteRanges.add(request.requestId);
+        continue;
+      }
+      const proof = await readClaudeInputDelivery(file, record.nativeId, request, { mark, budget });
       if (proof.status === "delivered") delivered.add(request.requestId);
-      else if (proof.coverage === "partial") incompleteRanges.add(request.requestId);
+      else if (
+        proof.coverage === "partial" ||
+        (proof.coverage === "unknown" && !claudeInputReadBytesAvailable(budget))
+      )
+        incompleteRanges.add(request.requestId);
     }
     return { delivered, incompleteRanges, file, version };
   } catch {
@@ -567,6 +598,7 @@ export async function reconcileColdClaudeSession(
     (proof && file && !sameClaudeTranscript(proof, lstatSync(file, { bigint: true })))
   )
     return false;
+  const delivered = stillDelivered(delivery);
   if (
     reconcileId || retire
       ? !retireOrphanedCommands(dataDir, record, {
@@ -576,7 +608,7 @@ export async function reconcileColdClaudeSession(
           runtimeBootId: options.holdUnproven ? runtimeBootId : undefined,
           preparedScheduleIds: steeringOnly ? undefined : options.preparedScheduleIds,
           completedTurnId: proof ? turnId : undefined,
-          delivered: stillDelivered(delivery),
+          delivered,
           incompleteRanges: options.forWrite ? undefined : delivery?.incompleteRanges,
           stopResultKnown: true,
           holdUnproven: options.holdUnproven,
@@ -586,11 +618,20 @@ export async function reconcileColdClaudeSession(
   )
     return false;
 
+  if (!proof && options.holdUnproven && turnId && record.snapshot.status !== "idle") return true;
   if (proof && turnId && !record.completedRequests.includes(turnId))
     record.completedRequests.push(turnId);
+  const terminalResult = record.snapshot.terminalResult as
+    | { turnId?: unknown; success?: unknown }
+    | undefined;
+  const completed =
+    typeof snapshotTurn === "string" &&
+    record.completedRequests.includes(snapshotTurn) &&
+    terminalResult?.turnId === snapshotTurn &&
+    terminalResult.success === true;
   const settled: Record<string, unknown> = settledClaudeSnapshot(
     record.snapshot,
-    proof ? (turnId ?? null) : null,
+    proof ? (turnId ?? null) : completed ? snapshotTurn : null,
   );
   if (expiredForegroundTurn) {
     delete settled.exitedForegroundTurnId;
@@ -599,7 +640,7 @@ export async function reconcileColdClaudeSession(
   }
   const pendingSteering = steeringIds?.filter(
     (id) =>
-      !delivery?.delivered.has(id) &&
+      !delivered?.has(id) &&
       (options.holdUnproven || (!options.forWrite && delivery?.incompleteRanges.has(id))),
   );
   if (pendingSteering?.length) {
@@ -612,10 +653,7 @@ export async function reconcileColdClaudeSession(
     delete settled.pendingSteeringIds;
     delete settled.steeringRecovery;
   }
-  const previousCompleted =
-    typeof snapshotTurn === "string" && record.completedRequests.includes(snapshotTurn);
-  if (!proof && !previousCompleted && (record.snapshot.status !== "idle" || expiredForegroundTurn))
-    settled.lastOutcome = "cancelled";
+  if (!proof && expiredForegroundTurn) settled.lastOutcome = "cancelled";
   // Historical receipt settlement is not a change to the current write target's revision.
   settled.revision = record.snapshot.revision;
   record.snapshot =
@@ -644,7 +682,9 @@ export async function runClaudeReconcile(
   },
   readLive: () => Promise<Record<string, unknown>>,
   recover: (live: Record<string, unknown>) => Promise<boolean>,
-  hasPending: () => boolean = () => false,
+  hasPending: () => boolean,
+  started: (live: Record<string, unknown>) => void,
+  settled: (live: Record<string, unknown>, reason: string | null) => void,
 ) {
   let live = await readLive();
   const prior = receipt.claim(sessionId, deviceId, {
@@ -656,7 +696,9 @@ export async function runClaudeReconcile(
   });
   if (prior) return prior;
   const identity = { requestId, sessionId, runtimeBootId };
+  let settling = false;
   try {
+    started(live);
     let reason: string | undefined;
     if (live.status === "outcome-unknown" || hasPending()) {
       const recovered = await recover(live).catch((error: unknown) => {
@@ -675,24 +717,36 @@ export async function runClaudeReconcile(
       if (recovered) live = await readLive();
     }
     const reconciled = live.status === "idle" && !hasPending();
+    const failure = reconciled ? null : (reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    settling = true;
+    settled(live, failure);
     const result = {
       ...identity,
       accepted: true,
       completed: true,
       controlOutcome: "accepted",
       reconciled,
-      ...(reconciled ? {} : { reason: reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-      live,
+      ...(failure ? { reason: failure } : {}),
+      live: restrictClaudeLiveControls(live),
     };
     receipt.finish(result);
     return result;
   } catch (error) {
-    receipt.finish({
-      ...identity,
-      accepted: false,
-      completed: false,
-      controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
-    });
+    try {
+      receipt.finish({
+        ...identity,
+        accepted: false,
+        completed: false,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+      });
+    } finally {
+      // An interrupted observation still ends the active check. Keep the original
+      // error and receipt outcome if the failure observation cannot be written.
+      if (!settling)
+        try {
+          settled(live, REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable);
+        } catch {}
+    }
     throw error;
   }
 }

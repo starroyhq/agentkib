@@ -886,6 +886,8 @@ export interface CodexQueue {
   data: SessionQueueItem[];
   paused?: boolean;
   requiresResume?: boolean;
+  /** Retired items with unconfirmed delivery, excluded from the dispatch order. */
+  unconfirmedItemIds?: string[];
 }
 export type SessionQueue = CodexQueue;
 export interface CodexOptions {

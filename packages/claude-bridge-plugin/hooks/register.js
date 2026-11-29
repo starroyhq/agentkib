@@ -42,6 +42,13 @@ import {
   refusedManagedTool,
   reportManagedConnection,
 } from "./connection-status.js";
+import {
+  INPUT_MESSAGE_IDS_FEATURE,
+  inputMessageEvidence,
+  inputResultForHost,
+  observeNativePromptAppend,
+  recordInputMessage,
+} from "./native-input-receipts.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 
 export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
@@ -86,7 +93,6 @@ const AUTO_RETRY_REASONS = [
 // messages. A Runtime that does not name it hears nothing of it.
 const LEAD_FEATURE = "lead-tools";
 const LEAD_REPORT_ACKS_FEATURE = "lead-report-acks";
-const INPUT_MESSAGE_IDS_FEATURE = "input-message-ids";
 // Host releases before native receipts merged reports up to this size.
 const MAX_LEGACY_REPORT_TEXT = 32_000;
 const LEAD_RATE_LIMIT_FEATURE = "lead-rate-limit-pause";
@@ -1879,10 +1885,7 @@ async function steer($, state, command, result) {
       result.status = "accepted";
       delete result.reason;
       result.turnId = item.turnId;
-      if (item.messageId && validNativeMessageId(command.requestId)) {
-        result.inputRequestId = command.requestId;
-        result.messageId = item.messageId;
-      }
+      Object.assign(result, inputMessageEvidence(command.requestId, item.messageId));
     }
   }
 }
@@ -2068,23 +2071,11 @@ async function dispatchOutbox($, state) {
   }
 }
 
-function recordInputMessage(state, commandId, inputRequestId, messageId) {
-  const entry = state.results.get(commandId);
-  if (!entry || !validNativeMessageId(inputRequestId) || !validNativeMessageId(messageId)) return;
-  const evidence = { ...entry.result, inputRequestId, messageId };
-  entry.result = evidence;
-  state.unacknowledgedResults.set(commandId, evidence);
-}
-
 async function reportResult($, state, result) {
   if (!state.connection || state.closed) return;
-  const { inputRequestId, messageId, ...base } = result;
   await request($, state, "/v1/results", {
     ...lease(state),
-    ...base,
-    ...(state.connection.features.includes(INPUT_MESSAGE_IDS_FEATURE) && messageId
-      ? { inputRequestId, messageId }
-      : {}),
+    ...inputResultForHost(result, state.connection.features),
   });
   if (state.unacknowledgedResults.get(result.commandId) === result)
     state.unacknowledgedResults.delete(result.commandId);
@@ -2175,10 +2166,8 @@ async function execute($, state, command) {
         result.reason = "native-submit-result-unknown";
         state.sendDisabled = true;
       } finally {
-        if (pending.messageId && !pending.competing && validNativeMessageId(command.requestId)) {
-          result.inputRequestId = command.requestId;
-          result.messageId = pending.messageId;
-        }
+        if (!pending.competing)
+          Object.assign(result, inputMessageEvidence(command.requestId, pending.messageId));
         if (state.pendingSend === pending) state.pendingSend = null;
       }
     }
@@ -3284,35 +3273,7 @@ export function register(on) {
     return next(e);
   });
   on("session.append", async ($, e, next) => {
-    const pending = state.pendingSend ?? state.unconfirmedReport;
-    if (e.agentId === undefined && (e.door === "prompt" || e.door === "queue")) {
-      const text = Array.isArray(e.message?.content)
-        ? e.message.content
-            .filter((block) => block?.type === "text" && typeof block.text === "string")
-            .map((block) => block.text)
-            .join("\n")
-        : "";
-      const fromPlugin =
-        e.origin?.kind === "plugin" && e.origin.name === "agentkib-bridge" && e.door === "prompt";
-      if (fromPlugin && e.message?.type === "user") {
-        const report = state.outbox.find(
-          (item) => item.nativeReportText === text && item.status !== "pending",
-        );
-        if (report) {
-          report.nativeReportAppended = true;
-          if (validNativeMessageId(e.uuid)) report.reportMessageId = e.uuid;
-        }
-      }
-      if (pending && fromPlugin && text === pending.text) {
-        // Self-raised prompt.submit hooks are skipped by Claude's re-entry
-        // guard. This engine-stamped row proves which prompt actually entered.
-        pending.observed = true;
-        if (e.message?.type === "user" && validNativeMessageId(e.uuid)) pending.messageId = e.uuid;
-        if (pending.report && e.message?.type === "user") pending.reportAppended = true;
-      } else if (pending) {
-        pending.competing = true;
-      }
-    }
+    observeNativePromptAppend(state, e);
     state.dirty = true;
     return next(e);
   }).catch(async ($, e, next) => {

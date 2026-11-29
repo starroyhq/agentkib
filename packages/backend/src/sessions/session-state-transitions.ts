@@ -2,6 +2,7 @@ import type { SessionControlReason } from "@agentkib/runtime-protocol";
 import {
   automaticSessionHandbackBlocker,
   deriveSessionState,
+  explicitQueuePause,
   sessionStateWritersAbsent,
   type SessionPendingCommand,
   type SessionStateFacts,
@@ -193,7 +194,7 @@ function writerRefusal(facts: SessionStateFacts): Refusal {
 }
 
 function resumeStaleQueue(queue: SessionStateFacts["queue"]): SessionStateFacts["queue"] {
-  return queue.state === "paused" && queue.reason !== "user-paused" && queue.cause === "absent"
+  return queue.state === "paused" && !explicitQueuePause(queue.reason) && queue.cause === "absent"
     ? { state: "running" }
     : queue;
 }
@@ -203,7 +204,7 @@ function observeQueueCause(
   observed: QueueCauseObservation | undefined,
 ): SessionStateFacts["queue"] {
   return queue.state === "paused" &&
-    queue.reason !== "user-paused" &&
+    !explicitQueuePause(queue.reason) &&
     observed?.reason === queue.reason &&
     observed.cause !== queue.cause
     ? { ...queue, cause: observed.cause }

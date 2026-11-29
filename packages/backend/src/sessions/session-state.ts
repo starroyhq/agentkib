@@ -257,9 +257,13 @@ function turnFor(facts: SessionStateFacts, execution: SessionStateExecution): Se
   return { phase, turnId, cause: null };
 }
 
+export function explicitQueuePause(reason: SessionState["queue"]["reason"]): boolean {
+  return reason === "user-paused" || reason === "scheduled-input-unconfirmed";
+}
+
 function queueFor(queue: SessionStateFacts["queue"]): SessionState["queue"] {
   if (queue.state !== "paused") return { state: queue.state, reason: null };
-  if (queue.reason === "user-paused" || queue.cause === "present")
+  if (explicitQueuePause(queue.reason) || queue.cause === "present")
     return { state: "paused", reason: queue.reason };
   return { state: queue.cause === "absent" ? "running" : "unknown", reason: null };
 }
@@ -566,7 +570,7 @@ function recoveryFor(
     case "queue-paused":
       if (
         facts.queue.state === "paused" &&
-        facts.queue.reason === "user-paused" &&
+        explicitQueuePause(facts.queue.reason) &&
         allowed("resumeQueue")
       )
         return action("resume-queue");

@@ -186,6 +186,7 @@ const fresh = (bootId: string): ClaudeHostState => ({
 const active = (item: ClaudeHostWork) =>
   ["pending", "claimed", "dispatched", "unknown"].includes(item.status);
 
+// Compatibility: Migrate pauses written by older schedulers.
 const schedulePauseReasons = new Set([
   "authorization-or-prepare-failed",
   "scheduled-dispatch-unconfirmed",

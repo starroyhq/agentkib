@@ -9,6 +9,45 @@ export const MAX_CLAUDE_INPUT_ROW_BYTES = 32 * 1024 * 1024;
 const MAX_SCAN_CURSORS = 128;
 const NEWLINE = 10;
 
+export type ClaudeInputReadBudget = {
+  remainingBytes: number;
+  readonly deadline: number;
+};
+
+export function createClaudeInputReadBudget({
+  maxBytes = MAX_CLAUDE_MARK_SCAN_BYTES,
+  timeoutMs = Infinity,
+}: { maxBytes?: number; timeoutMs?: number } = {}): ClaudeInputReadBudget {
+  return {
+    remainingBytes: Math.max(0, Math.min(Math.floor(maxBytes), MAX_CLAUDE_MARK_SCAN_BYTES)),
+    deadline: performance.now() + timeoutMs,
+  };
+}
+
+export function claudeInputReadBytesAvailable(budget: ClaudeInputReadBudget): number {
+  return performance.now() < budget.deadline ? budget.remainingBytes : 0;
+}
+
+export async function readClaudeInputBytes(
+  log: SessionLogSnapshot,
+  budget: ClaudeInputReadBudget,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+): Promise<{ bytesRead: number }> {
+  const count = Math.min(length, claudeInputReadBytesAvailable(budget));
+  if (count === 0) return { bytesRead: 0 };
+  budget.remainingBytes -= count;
+  let bytesRead = 0;
+  try {
+    ({ bytesRead } = await log.readCurrent(buffer, offset, count, position));
+    return { bytesRead };
+  } finally {
+    budget.remainingBytes += count - bytesRead;
+  }
+}
+
 export type ClaudeTranscriptMark = {
   nativeId: string;
   size: number;
@@ -77,14 +116,30 @@ export type ClaudeMarkedInputRead =
   | { status: "delivered"; coverage: "complete" }
   | { status: "unconfirmed"; coverage: "complete" | "partial" | "unknown" };
 const unavailable: ClaudeMarkedInputRead = { status: "unconfirmed", coverage: "unknown" };
+const incomplete = { status: "unconfirmed", coverage: "partial" } as const;
 const cursors = new Map<string, Cursor>();
 
-async function readBlock(log: SessionLogSnapshot, offset: number, length: number) {
+async function readBlock(
+  log: SessionLogSnapshot,
+  budget: ClaudeInputReadBudget,
+  offset: number,
+  length: number,
+) {
   const bytes = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
-    const { bytesRead } = await log.readCurrent(bytes, filled, length - filled, offset + filled);
-    if (!bytesRead) return undefined;
+    const { bytesRead } = await readClaudeInputBytes(
+      log,
+      budget,
+      bytes,
+      filled,
+      length - filled,
+      offset + filled,
+    );
+    if (!bytesRead)
+      return !claudeInputReadBytesAvailable(budget) && filled
+        ? bytes.subarray(0, filled)
+        : undefined;
     filled += bytesRead;
   }
   return bytes;
@@ -97,6 +152,7 @@ export async function scanClaudeMarkedRange(
   value: unknown,
   scope: readonly (string | undefined)[],
   match: (line: readonly Buffer[]) => boolean,
+  budget: ClaudeInputReadBudget,
 ): Promise<ClaudeMarkedInputRead | "fallback"> {
   const mark = markForNative(value, nativeId);
   if (!mark) return "fallback";
@@ -110,7 +166,9 @@ export async function scanClaudeMarkedRange(
     let lineStart = cursor?.offset ?? mark.size;
     const start = lineStart;
     if (start === size) {
-      const footer = size === 0 ? NEWLINE : (await readBlock(log, size - 1, 1))?.[0];
+      const footer = size === 0 ? NEWLINE : (await readBlock(log, budget, size - 1, 1))?.[0];
+      if (footer === undefined && !claudeInputReadBytesAvailable(budget))
+        return { key, next: cursor, outcome: incomplete };
       return {
         key,
         outcome:
@@ -121,21 +179,30 @@ export async function scanClaudeMarkedRange(
     }
     // The mark may have landed inside a row another writer was appending. That
     // row started before this claim and cannot identify its input.
-    const preceding = cursor || start === 0 ? NEWLINE : (await readBlock(log, start - 1, 1))?.[0];
-    if (preceding === undefined) return undefined;
+    const preceding =
+      cursor || start === 0 ? NEWLINE : (await readBlock(log, budget, start - 1, 1))?.[0];
+    if (preceding === undefined)
+      return !claudeInputReadBytesAvailable(budget) ? { key, outcome: incomplete } : undefined;
     let skipLine = cursor?.skipLine ?? preceding !== NEWLINE;
     let skippedLargeRow = cursor?.skippedLargeRow ?? false;
-    const end = Math.min(size, start + MAX_CLAUDE_MARK_SCAN_BYTES - 2);
+    // Reserve a byte for the footer if this pass cannot reach EOF in full.
+    const available = claudeInputReadBytesAvailable(budget);
+    const end = size - start <= available ? size : start + Math.max(0, available - 1);
     let parts: Buffer[] = [];
-    let seen = false;
-    for (let position = start, blocks = 0; position < end; blocks++) {
+    let position = start;
+    for (let blocks = 0; position < end; blocks++) {
       if (blocks > 0 && blocks % 32 === 0) await yieldToEventLoop();
       const chunk = await readBlock(
         log,
+        budget,
         position,
         Math.min(SESSION_LOG_BLOCK_BYTES, end - position),
       );
-      if (!chunk) return undefined;
+      if (!chunk) {
+        if (claudeInputReadBytesAvailable(budget)) return undefined;
+        break;
+      }
+      let seen: number | undefined;
       for (let index = 0; index < chunk.length;) {
         const newline = chunk.indexOf(NEWLINE, index);
         const boundary = newline === -1 ? chunk.length : newline;
@@ -149,15 +216,23 @@ export async function scanClaudeMarkedRange(
           }
         }
         if (newline === -1) break;
-        if (!skipLine && parts.length && match(parts)) seen = true;
+        if (!skipLine && parts.length && match(parts)) {
+          seen = lineStart;
+          break;
+        }
         parts = [];
         skipLine = false;
         index = boundary + 1;
         lineStart = position + index;
       }
       position += chunk.length;
-      if (seen) {
-        const footer = position === size ? chunk.at(-1) : (await readBlock(log, size - 1, 1))?.[0];
+      if (seen !== undefined) {
+        const footer =
+          position === size ? chunk.at(-1) : (await readBlock(log, budget, size - 1, 1))?.[0];
+        if (footer === undefined && !claudeInputReadBytesAvailable(budget)) {
+          const next = { offset: seen, skipLine: false, skippedLargeRow };
+          return { key, next, outcome: incomplete };
+        }
         return {
           key,
           outcome:
@@ -167,9 +242,9 @@ export async function scanClaudeMarkedRange(
         };
       }
     }
-    if (end < size) {
-      const next = { offset: skipLine ? end : lineStart, skipLine, skippedLargeRow };
-      return { key, next, outcome: { status: "unconfirmed", coverage: "partial" } as const };
+    if (position < size) {
+      const next = { offset: skipLine ? position : lineStart, skipLine, skippedLargeRow };
+      return { key, next, outcome: incomplete };
     }
     return {
       key,

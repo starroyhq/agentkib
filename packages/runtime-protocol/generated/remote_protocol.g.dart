@@ -1215,7 +1215,7 @@ abstract final class AgentKibRemoteContract {
               "enum": [
                 null,
                 "user-paused",
-                "scheduled-outcome-unknown",
+                "scheduled-input-unconfirmed",
                 "scheduled-dispatch-unconfirmed",
                 "authorization-or-prepare-failed",
                 "system-paused",
@@ -8784,7 +8784,7 @@ final class SessionStateQueue {
     final fields = _sessionStateFields(json, const ["state", "reason"]);
     return SessionStateQueue(
       state: _sessionStateString(fields["state"], const ["running", "paused", "unknown"]),
-      reason: fields["reason"] == null ? null : _sessionStateString(fields["reason"], const ["user-paused", "scheduled-outcome-unknown", "scheduled-dispatch-unconfirmed", "authorization-or-prepare-failed", "system-paused"]),
+      reason: fields["reason"] == null ? null : _sessionStateString(fields["reason"], const ["user-paused", "scheduled-input-unconfirmed", "scheduled-dispatch-unconfirmed", "authorization-or-prepare-failed", "system-paused"]),
     );
   }
 }

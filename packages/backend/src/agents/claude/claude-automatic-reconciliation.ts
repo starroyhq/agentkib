@@ -33,12 +33,29 @@ const retryDelays = [5_000, 10_000, 45_000];
 
 /** Only one recovery per maintenance tick. Inaccessible writers remain pending at a lower rate. */
 export class ClaudeAutomaticReconciliation {
-  #pending = new Map<string, { due: number; attempts: number }>();
+  #pending = new Map<string, { due: number; attempts: number; started: boolean }>();
+
+  has(id: string): boolean {
+    return this.#pending.has(id);
+  }
+
+  started(id: string): boolean {
+    return this.#pending.get(id)?.started === true;
+  }
+
+  begin(id: string): void {
+    this.remember(id);
+    this.#pending.get(id)!.started = true;
+  }
+
+  forget(id: string): void {
+    this.#pending.delete(id);
+  }
 
   remember(id: string, now = Date.now()): void {
     if (this.#pending.has(id)) return;
     if (this.#pending.size >= 64) this.#pending.delete(this.#pending.keys().next().value!);
-    this.#pending.set(id, { due: now + retryDelays[0]!, attempts: 0 });
+    this.#pending.set(id, { due: now + retryDelays[0]!, attempts: 0, started: false });
   }
 
   async retry(

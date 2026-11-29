@@ -18,6 +18,10 @@ import path from "node:path";
 import { restrictRemotePath } from "../../remote-tls";
 import type { ManagedAttributionChange } from "../../scope-versions";
 import { uuidPattern } from "./claude-quit-evidence";
+import {
+  validClaudeReconcileFailure,
+  type ClaudeReconcileFailure,
+} from "./claude-reconciliation-state";
 
 export type ClaudeRecord = {
   version: 1;
@@ -39,6 +43,7 @@ export type ClaudeRecord = {
   fresh: boolean;
   fingerprint: string | null;
   snapshot: Record<string, unknown>;
+  reconcileFailure?: ClaudeReconcileFailure;
   completedRequests: string[];
   forkSourceNativeId?: string;
   forkCutoff?: string;
@@ -157,7 +162,8 @@ export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
     row.snapshot === null ||
     typeof row.snapshot !== "object" ||
     Array.isArray(row.snapshot) ||
-    !Array.isArray(row.completedRequests)
+    !Array.isArray(row.completedRequests) ||
+    (row.reconcileFailure !== undefined && !validClaudeReconcileFailure(row.reconcileFailure))
   )
     throw new Error("invalid-Claude-metadata");
   return value as ClaudeRecord;

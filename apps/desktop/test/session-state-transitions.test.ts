@@ -134,7 +134,7 @@ function clearScheduledPause(facts: SessionStateFacts): SessionStateEvent {
   return {
     kind: "queue-cause-observed",
     expectedRevision: facts.revision,
-    reason: "scheduled-outcome-unknown",
+    reason: "scheduled-dispatch-unconfirmed",
     cause: "absent",
   };
 }
@@ -500,7 +500,7 @@ describe("session state transitions", () => {
   });
 
   it("resolves a stale queue pause without resolving an independently unknown turn", () => {
-    const reason = "scheduled-outcome-unknown";
+    const reason = "scheduled-dispatch-unconfirmed";
     const facts = managed({
       turn: { phase: "unknown", turnId: null, cause: null },
       queue: { state: "paused", reason, cause: "unknown" },
@@ -520,12 +520,34 @@ describe("session state transitions", () => {
     assert.equal(state.controls.send.state, "disabled");
   });
 
+  it("only explicitly resumes the queue after retiring an unconfirmed scheduled input", () => {
+    const reason = "scheduled-input-unconfirmed" as const;
+    const facts = managed({ queue: { state: "paused", reason, cause: "present" } });
+    const settled = applied(
+      transitionSessionState(facts, {
+        kind: "queue-cause-observed",
+        expectedRevision: facts.revision,
+        reason,
+        cause: "absent",
+      }),
+    ).facts;
+    assert.deepEqual(deriveSessionState(settled).queue, { state: "paused", reason });
+    assert.deepEqual(deriveSessionState(settled).controls.resumeQueue, { state: "enabled" });
+    const resumed = applied(
+      transitionSessionState(settled, {
+        kind: "resume-queue",
+        expectedRevision: settled.revision,
+      }),
+    ).facts;
+    assert.deepEqual(deriveSessionState(resumed).queue, { state: "running", reason: null });
+  });
+
   it("hands back the contested lead and clears a stale scheduler pause independently", () => {
     const facts = managed({
       role: { kind: "lead" },
       projectAgentToolsReady: true,
       recovery: { ...managed().recovery, queueUpdates: true },
-      queue: { state: "paused", reason: "scheduled-outcome-unknown", cause: "present" },
+      queue: { state: "paused", reason: "scheduled-dispatch-unconfirmed", cause: "present" },
       unknownCommands: pending(
         { kind: "report", requestId: "old-host-report", side: "agentkib", phase: "dispatched" },
         { kind: "settings", requestId: "terminal-settings", side: "terminal", phase: "dispatched" },
@@ -542,7 +564,7 @@ describe("session state transitions", () => {
     });
     assert.equal(resumed.terminalConnection, "none");
     assert.equal(state.projectAgentToolsReady, null);
-    assert.deepEqual(state.queue, { state: "paused", reason: "scheduled-outcome-unknown" });
+    assert.deepEqual(state.queue, { state: "paused", reason: "scheduled-dispatch-unconfirmed" });
     assert.equal(shortestPath(resumed, "report", [automaticHandback]), undefined);
     assert.equal(shortestPath(resumed, "report", [clearScheduledPause]), undefined);
     assert.deepEqual(shortestPath(resumed, "report", [automaticHandback, clearScheduledPause]), [
@@ -787,7 +809,7 @@ describe("session state transitions", () => {
   it("restarts from the same public state when the persisted facts have not changed", () => {
     const facts = managed({
       turn: { phase: "outcome-unknown", turnId: "stopped", cause: "protocol-stop" },
-      queue: { state: "paused", reason: "scheduled-outcome-unknown", cause: "unknown" },
+      queue: { state: "paused", reason: "scheduled-dispatch-unconfirmed", cause: "unknown" },
       unknownCommands: pending({
         kind: "steer",
         requestId: "steer",

@@ -17,6 +17,8 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   captureClaudeTranscriptMark,
   claudeTerminalInputHash,
+  createClaudeInputReadBudget,
+  readClaudeDeliveredInputs,
   readClaudeInputDelivery,
 } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import { MAX_CLAUDE_TAIL_BYTES } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
@@ -57,7 +59,7 @@ function sparseEndingAt(file: string, offset: number) {
   }
 }
 
-function measureReads() {
+function measureReads(onRead?: (position: number) => void) {
   const reads: Array<{ position: number; length: number }> = [];
   const open = sessionLogs.openSessionLog;
   vi.spyOn(sessionLogs, "openSessionLog").mockImplementation(async (...args) => {
@@ -68,6 +70,7 @@ function measureReads() {
       readCurrent: async (buffer, offset, length, position) => {
         const result = await readCurrent(buffer, offset, length, position);
         reads.push({ position, length: result.bytesRead });
+        onRead?.(position);
         return result;
       },
     };
@@ -130,6 +133,54 @@ it("yields during a 256 MiB scan and resumes its cursor to find delivery at 280 
     MAX_CLAUDE_MARK_SCAN_BYTES - 2,
   );
   expect(bytes(reads)).toBeLessThan(25 * MIB);
+});
+
+it("shares the physical-byte limit across marked receipts and the unmarked tail", async () => {
+  const { file, nativeId, request, user } = fixture();
+  const mark = captureClaudeTranscriptMark(file, nativeId);
+  const block = sessionLogs.SESSION_LOG_BLOCK_BYTES;
+  appendFileSync(file, `${JSON.stringify({ type: "future", text: "x".repeat(2 * block) })}\n`);
+  appendFileSync(file, JSON.stringify(user) + "\n");
+  const reads = measureReads();
+  const budget = createClaudeInputReadBudget({ maxBytes: block + 1 });
+  const partial = { status: "unconfirmed", coverage: "partial" };
+
+  expect(await readClaudeInputDelivery(file, nativeId, request, { mark, budget })).toEqual(partial);
+  expect(bytes(reads)).toBe(block);
+  expect(await readClaudeDeliveredInputs(file, nativeId, [request], budget)).toBeUndefined();
+  expect(bytes(reads)).toBe(block + 1);
+  expect(budget.remainingBytes).toBe(0);
+  const other = { ...request, requestId: randomUUID() };
+  expect(await readClaudeInputDelivery(file, nativeId, other, { mark, budget })).toEqual(partial);
+  expect(bytes(reads)).toBe(block + 1);
+  expect(await readClaudeInputDelivery(file, nativeId, request, { mark })).toEqual(delivered);
+});
+
+it("stops at a shared deadline and resumes at the last verified line boundary", async () => {
+  const { file, nativeId, request, user } = fixture();
+  const mark = captureClaudeTranscriptMark(file, nativeId);
+  const block = sessionLogs.SESSION_LOG_BLOCK_BYTES;
+  const row = { type: "future", text: "" };
+  row.text = "x".repeat(block - Buffer.byteLength(JSON.stringify(row)) - 1);
+  appendFileSync(file, `${JSON.stringify(row)}\n${JSON.stringify(user)}\n`);
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const reads = measureReads((position) => {
+    if (position === 0) now = 51;
+  });
+  const budget = createClaudeInputReadBudget({ timeoutMs: 50 });
+  const partial = { status: "unconfirmed", coverage: "partial" };
+
+  expect(await readClaudeInputDelivery(file, nativeId, request, { mark, budget })).toEqual(partial);
+  expect(bytes(reads)).toBe(block);
+  expect(await readClaudeInputDelivery(file, nativeId, request, { mark, budget })).toEqual(partial);
+  expect(bytes(reads)).toBe(block);
+  reads.length = 0;
+  const fresh = createClaudeInputReadBudget({ timeoutMs: 50 });
+  expect(await readClaudeInputDelivery(file, nativeId, request, { mark, budget: fresh })).toEqual(
+    delivered,
+  );
+  expect(Math.min(...reads.map(({ position }) => position))).toBe(block);
 });
 
 it("leaves an oversized 40 MiB candidate row unconfirmed", async () => {
@@ -215,6 +266,38 @@ it("uses a new terminal plugin's exact native message ID, including an in-turn b
     }) + "\n",
   );
   expect(await readClaudeInputDelivery(file, nativeId, input, { mark })).toEqual(delivered);
+});
+
+it("recognizes a legacy metadata user row only as this bridge's steer input", async () => {
+  const { file, nativeId, request, user } = fixture();
+  const mark = captureClaudeTranscriptMark(file, nativeId);
+  const metadata = {
+    ...user,
+    entrypoint: "cli",
+    isMeta: true,
+    origin: { kind: "plugin", name: "other-plugin" },
+  };
+  const exact = { ...request, kind: "steer" as const, terminal: { messageId: user.uuid } };
+  const hashed = {
+    ...exact,
+    terminal: { inputHash: claudeTerminalInputHash(user.message.content) },
+  };
+  appendFileSync(file, JSON.stringify(metadata) + "\n");
+  expect(await readClaudeInputDelivery(file, nativeId, exact, { mark })).toMatchObject({
+    status: "unconfirmed",
+  });
+  expect(await readClaudeInputDelivery(file, nativeId, hashed, { mark })).toMatchObject({
+    status: "unconfirmed",
+  });
+  appendFileSync(
+    file,
+    JSON.stringify({ ...metadata, origin: { kind: "plugin", name: "agentkib-bridge" } }) + "\n",
+  );
+  expect(await readClaudeInputDelivery(file, nativeId, exact, { mark })).toEqual(delivered);
+  expect(await readClaudeInputDelivery(file, nativeId, hashed, { mark })).toEqual(delivered);
+  expect(
+    await readClaudeInputDelivery(file, nativeId, { ...exact, kind: "send" }, { mark }),
+  ).toMatchObject({ status: "unconfirmed" });
 });
 
 it("limits an old unmarked receipt to the 4 MiB verified tail of a 1 GiB transcript", async () => {

@@ -1055,7 +1055,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
             enum: [
               null,
               "user-paused",
-              "scheduled-outcome-unknown",
+              "scheduled-input-unconfirmed",
               "scheduled-dispatch-unconfirmed",
               "authorization-or-prepare-failed",
               "system-paused",
@@ -8296,7 +8296,7 @@ export type SessionStateQueue = {
   reason:
     | null
     | "user-paused"
-    | "scheduled-outcome-unknown"
+    | "scheduled-input-unconfirmed"
     | "scheduled-dispatch-unconfirmed"
     | "authorization-or-prepare-failed"
     | "system-paused";

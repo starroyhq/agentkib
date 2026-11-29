@@ -2,9 +2,23 @@ import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { claudeTurnStart } from "../../session-event-parser";
 import { messageText } from "../../session-events";
+import type { SessionLogSnapshot } from "../../session-log-reader";
 import { completeClaudeTail, readVerifiedClaudeTail } from "./claude-terminal-turn-evidence";
-import { scanClaudeMarkedRange, type ClaudeMarkedInputRead } from "./claude-transcript-mark";
-export { captureClaudeTranscriptMark, type ClaudeTranscriptMark } from "./claude-transcript-mark";
+import {
+  claudeInputReadBytesAvailable,
+  createClaudeInputReadBudget,
+  readClaudeInputBytes,
+  scanClaudeMarkedRange,
+  type ClaudeInputReadBudget,
+  type ClaudeMarkedInputRead,
+} from "./claude-transcript-mark";
+export {
+  captureClaudeTranscriptMark,
+  claudeInputReadBytesAvailable,
+  createClaudeInputReadBudget,
+  type ClaudeInputReadBudget,
+  type ClaudeTranscriptMark,
+} from "./claude-transcript-mark";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type ClaudeInputRequest = { requestId: string; kind: "send" | "steer" };
@@ -82,7 +96,14 @@ function matchingTerminalInput(
   terminal: TerminalInputIdentity,
   markedRange: boolean,
 ): boolean {
-  const user = row.type === "user" && !row.isMeta && nativeUserInput(row.message);
+  const origin = record(row.origin);
+  // Compatibility: Recognize a bridge steer written as a user row with plugin metadata.
+  const bridgeSteer =
+    request.kind === "steer" &&
+    row.isMeta === true &&
+    origin?.kind === "plugin" &&
+    origin.name === "agentkib-bridge";
+  const user = row.type === "user" && (!row.isMeta || bridgeSteer) && nativeUserInput(row.message);
   if (terminal.messageId !== undefined) {
     if (row.uuid !== terminal.messageId) return false;
     if (user) return true;
@@ -97,7 +118,9 @@ function matchingTerminalInput(
       note.content.every((text) => typeof text === "string")
     );
   }
-  if (!markedRange || !terminal.inputHash || !user || !claudeTurnStart(row, 0)) return false;
+  // Compatibility: Check older terminal plugins using the marked input hash.
+  if (!markedRange || !terminal.inputHash || !user || (!bridgeSteer && !claudeTurnStart(row, 0)))
+    return false;
   const text = messageText(record(row.message)?.content);
   return text !== null && claudeTerminalInputHash(text) === terminal.inputHash;
 }
@@ -119,12 +142,22 @@ function containsBytes(parts: readonly Buffer[], needle: Buffer): boolean {
   return false;
 }
 
+function budgetedTail(log: SessionLogSnapshot, size: number, budget: ClaudeInputReadBudget) {
+  return completeClaudeTail(
+    {
+      ...log,
+      readCurrent: (...args) => readClaudeInputBytes(log, budget, ...args),
+    },
+    size,
+  );
+}
+
 /** Positive delivery only. Even a stable, fully scanned range may be missing a dispatched input. */
 export async function readClaudeInputDelivery(
   transcript: string,
   nativeId: string,
   request: ClaudeInputRequest & { terminal?: TerminalInputIdentity },
-  options: { mark?: unknown } = {},
+  options: { mark?: unknown; budget?: ClaudeInputReadBudget } = {},
 ): Promise<ClaudeMarkedInputRead> {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const candidates = new Map([[request.requestId, request.kind]]);
@@ -134,10 +167,12 @@ export async function readClaudeInputDelivery(
   const canMatchHash =
     request.terminal?.messageId === undefined && !!hash && /^[a-f0-9]{64}$/.test(hash);
   if (!needle && !canMatchHash) return { status: "unconfirmed", coverage: "unknown" };
+  const budget = options.budget ?? createClaudeInputReadBudget();
+  if (!claudeInputReadBytesAvailable(budget)) return { status: "unconfirmed", coverage: "partial" };
   const match = (parts: readonly Buffer[], markedRange: boolean) => {
     const byHash = markedRange && canMatchHash;
     if (!(needle && containsBytes(parts, needle)) && !byHash) return false;
-    // The hash fallback needs user rows only. Bound the discriminator read before
+    // The text hash matches user rows only. Bound the discriminator read before
     // allocating or JSON-decoding data while scanning a long range.
     if (byHash && !/"type"\s*:\s*"user"/.test(parts[0]!.toString("utf8", 0, 1024))) return false;
     const row = decodeNativeRow(
@@ -158,17 +193,21 @@ export async function readClaudeInputDelivery(
     options.mark,
     [request.requestId, request.kind, request.terminal?.messageId, request.terminal?.inputHash],
     (line) => match(line, true),
+    budget,
   );
   if (marked !== "fallback") return marked;
-  if (needle) {
+  if (needle && claudeInputReadBytesAvailable(budget)) {
     const found = await readVerifiedClaudeTail(transcript, async (log, stat) => {
-      for await (const line of completeClaudeTail(log, Number(stat.size)))
+      for await (const line of budgetedTail(log, Number(stat.size), budget))
         if (line.length && match([line], false)) return true;
       return false;
     });
     if (found) return { status: "delivered", coverage: "complete" };
   }
-  return { status: "unconfirmed", coverage: "unknown" };
+  return {
+    status: "unconfirmed",
+    coverage: claudeInputReadBytesAvailable(budget) ? "unknown" : "partial",
+  };
 }
 
 /** Positive delivery proof from a stable SDK transcript, before or after a native answer. */
@@ -176,6 +215,7 @@ export async function readClaudeDeliveredInputs(
   transcript: string,
   nativeId: string,
   requests: readonly ClaudeInputRequest[],
+  budget = createClaudeInputReadBudget(),
 ): Promise<ReadonlySet<string> | undefined> {
   const candidates = new Map(
     requests
@@ -183,12 +223,13 @@ export async function readClaudeDeliveredInputs(
       .map(({ requestId, kind }) => [requestId, kind]),
   );
   if (candidates.size === 0) return new Set();
+  if (!claudeInputReadBytesAvailable(budget)) return undefined;
   const needles = [...candidates.keys()].map((id) => Buffer.from(id));
   return readVerifiedClaudeTail(transcript, async (log, version) => {
     const found = new Set<string>();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let hasCompleteTail = false;
-    for await (const line of completeClaudeTail(log, Number(version.size))) {
+    for await (const line of budgetedTail(log, Number(version.size), budget)) {
       hasCompleteTail = true;
       if (line.length === 0) continue;
       // Most records cannot carry a matching UUID. Skip them before decoding.

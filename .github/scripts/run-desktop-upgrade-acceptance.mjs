@@ -19,8 +19,13 @@ import {
   verifyUpgradeData,
 } from "./desktop-upgrade-fixture.mjs";
 
-const previousVersion = "0.35.0";
+const previousVersion = process.env.UPGRADE_PREVIOUS_VERSION || "0.35.0";
+const expectedLatest = process.env.UPGRADE_EXPECTED_LATEST;
+const stableVersion = /^\d+\.\d+\.\d+$/;
 const repository = "starroyhq/agentkib";
+const releaseApi = `https://api.github.com/repos/${repository}/releases/`;
+const githubToken = process.env.GITHUB_TOKEN;
+delete process.env.GITHUB_TOKEN; // Only the acceptance harness needs the download credential.
 const mac = process.platform === "darwin";
 const platform = mac ? "macos-arm64" : "windows-x64";
 const runFile = promisify(execFile);
@@ -40,18 +45,34 @@ async function until(description, timeout, read) {
   throw new Error("Timed out waiting for " + description);
 }
 
-async function request(url, timeout = 45_000) {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(timeout),
-    headers: { "User-Agent": "agentkib-desktop-upgrade-acceptance" },
+async function request(endpoint, accept = "application/vnd.github+json", timeout = 45_000) {
+  const signal = AbortSignal.timeout(timeout);
+  const headers = { "User-Agent": "agentkib-desktop-upgrade-acceptance", Accept: accept };
+  let response = await fetch(releaseApi + endpoint, {
+    signal,
+    redirect: "manual",
+    headers: { ...headers, Authorization: "Bearer " + githubToken },
   });
+  if (response.status === 302 && accept === "application/octet-stream") {
+    const location = new URL(response.headers.get("location"));
+    assert(
+      location.protocol === "https:" &&
+        ["release-assets.githubusercontent.com", "objects.githubusercontent.com"].includes(
+          location.host,
+        ) &&
+        !location.username &&
+        !location.password,
+      "Unexpected GitHub asset redirect",
+    );
+    await response.body?.cancel();
+    response = await fetch(location, { signal, redirect: "error", headers });
+  }
   assert(response.ok, "Official release request returned HTTP " + response.status);
   return response;
 }
 
 async function release(id) {
-  const url = "https://api.github.com/repos/" + repository + "/releases/" + id;
-  const response = await (await request(url)).json();
+  const response = await (await request(id)).json();
   assert(!response.draft && !response.prerelease, "Expected a published stable release");
   assert.match(response.tag_name, /^v\d+\.\d+\.\d+$/);
   return response;
@@ -69,13 +90,17 @@ async function download(release, name, directory) {
     );
     return match;
   };
+  const fetchAsset = ({ id }, timeout) => {
+    assert(Number.isSafeInteger(id) && id > 0, "Invalid GitHub asset ID");
+    return request("assets/" + id, "application/octet-stream", timeout);
+  };
   const file = path.join(directory, name);
   const source = asset(name);
-  const checksum = await (await request(asset(name + ".sha256").browser_download_url)).text();
+  const checksum = await (await fetchAsset(asset(name + ".sha256"))).text();
   const expected = checksum.trim().split(/\s+/, 1)[0];
   assert.match(expected, /^[a-f0-9]{64}$/);
   assert.equal(source.digest, "sha256:" + expected, "Release and checksum file disagree");
-  const response = await request(source.browser_download_url, 230_000);
+  const response = await fetchAsset(source, 230_000);
   await pipeline(Readable.fromWeb(response.body), createWriteStream(file, { flags: "wx" }));
   assert.equal((await stat(file)).size, source.size);
   const hash = createHash("sha256");
@@ -193,7 +218,7 @@ async function debuggingPort() {
 async function livePage(child, port) {
   const { chromium } = require(process.env.UPGRADE_PLAYWRIGHT_MODULE ?? "playwright-core");
   const endpoint = "http://127.0.0.1:" + port;
-  await until("the installed 0.35.0 application's debugging endpoint", 70_000, async () => {
+  await until("the installed application's debugging endpoint", 70_000, async () => {
     assert.equal(child.exitCode, null, "AgentKib exited before its first window");
     try {
       return (await fetch(endpoint + "/json/version", { signal: AbortSignal.timeout(1_500) })).ok;
@@ -305,15 +330,19 @@ async function run() {
     await save();
   };
   try {
+    assert(githubToken, "A read-only GitHub token is required for the release downloads");
+    assert.match(previousVersion, stableVersion);
+    if (expectedLatest) assert.match(expectedLatest, stableVersion);
     const [previous, latest] = await Promise.all([
       release("tags/v" + previousVersion),
       release("latest"),
     ]);
     assert.equal(previous.tag_name, "v" + previousVersion);
     const targetVersion = latest.tag_name.slice(1);
+    if (expectedLatest) assert.equal(targetVersion, expectedLatest, "Latest stable version changed");
     assert(
       targetVersion.localeCompare(previousVersion, "en", { numeric: true }) > 0,
-      "The latest stable release must be newer than 0.35.0",
+      "The latest stable release must be newer than " + previousVersion,
     );
     report.to = targetVersion;
     const oldName = `AgentKib_${previousVersion}_${platform}.${mac ? "dmg" : "exe"}`;
@@ -328,7 +357,7 @@ async function run() {
       target: { name: targetName, sha256: targetAsset.sha256, bytes: targetAsset.bytes },
     };
 
-    await record("install 0.35.0");
+    await record("install " + previousVersion);
     const executable = mac
       ? await installMac(root, oldAsset.file)
       : (await windows("install", root, "-Installer", oldAsset.file)).stdout.trim();

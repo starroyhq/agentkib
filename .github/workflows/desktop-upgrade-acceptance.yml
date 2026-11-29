@@ -2,25 +2,31 @@ name: Desktop upgrade acceptance
 
 on:
   workflow_dispatch:
+    inputs:
+      previous_version:
+        description: Stable desktop version to install first, without the v prefix
+        type: string
+        default: "0.35.0"
+      expected_latest:
+        description: Expected latest stable version, without the v prefix (optional)
+        type: string
+      macos_only:
+        description: Run only the macOS ARM64 upgrade
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   upgrade:
-    name: Upgrade 0.35.0 on ${{ matrix.name }}
+    name: Upgrade on ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS ARM64
-            slug: macos-arm64
-            runner: macos-15
-          - name: Windows x64
-            slug: windows-x64
-            runner: windows-2025
+        runner: ${{ fromJSON(inputs.macos_only && '["macos-15"]' || '["macos-15","windows-2025"]') }}
     steps:
       - name: Checkout selected revision
         uses: actions/checkout@v7
@@ -46,13 +52,16 @@ jobs:
         env:
           UPGRADE_ROOT: ${{ runner.temp }}/desktop-upgrade
           UPGRADE_PLAYWRIGHT_MODULE: ${{ runner.temp }}/upgrade-tools/node_modules/playwright-core
+          UPGRADE_PREVIOUS_VERSION: ${{ inputs.previous_version }}
+          UPGRADE_EXPECTED_LATEST: ${{ inputs.expected_latest }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: node .github/scripts/run-desktop-upgrade-acceptance.mjs
 
       - name: Upload upgrade evidence and logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: desktop-upgrade-${{ matrix.slug }}
+          name: desktop-upgrade-${{ runner.os == 'macOS' && 'macos-arm64' || 'windows-x64' }}
           path: ${{ runner.temp }}/desktop-upgrade/results/
           if-no-files-found: warn
           retention-days: 7

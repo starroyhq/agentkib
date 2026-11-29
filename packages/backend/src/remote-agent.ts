@@ -248,6 +248,7 @@ export class RemoteAgent {
   #closing?: Promise<void>;
   #generation = 0;
   #pairAttempts = new Map<string, symbol>();
+  readonly #outgoingPairing = new Map<symbol, string>();
   #stopped = false;
   #heartbeat = new Map<string, ReturnType<typeof setInterval>>();
   #catalogCheckout?: CatalogCheckoutEvidence;
@@ -286,6 +287,7 @@ export class RemoteAgent {
     clearInterval(this.#listenerMonitor);
     this.#flushLastSeen();
     this.#pairAttempts.clear();
+    this.#outgoingPairing.clear();
     for (const timer of this.#heartbeat.values()) clearInterval(timer);
     this.#heartbeat.clear();
     this.#mdns?.browser.stop();
@@ -432,6 +434,10 @@ export class RemoteAgent {
       this.#pending.delete(id);
     }
     this.#expirePairingCode(now);
+    const outgoing = [...new Set(this.#outgoingPairing.values())].map((address) => ({
+      address,
+      phase: "waiting-for-peer" as const,
+    }));
     return {
       local: {
         id: this.#identity.id,
@@ -442,12 +448,15 @@ export class RemoteAgent {
       },
       interfaces: localInterfaces(),
       discovered: [...this.#discovered.values()],
-      pending: [...this.#pending.values()].filter((item) => item.status === "pending"),
+      pending: [...this.#pending.values()]
+        .filter((item) => item.status === "pending")
+        .map((item) => ({ ...item, phase: "compare-digits" as const })),
       authorized: Object.values(this.#config.authorized),
       connections: Object.values(this.#config.connections),
       pairing_code: this.#code?.value ?? null,
       pairing_expires_at: this.#code?.expires_at ?? null,
       ...(this.#pairingEndReason && { pairing_reason: this.#pairingEndReason }),
+      ...(outgoing.length && { outgoing_pairing: outgoing }),
     };
   }
   #serializeListener<T>(operation: () => Promise<T>): Promise<T> {
@@ -650,6 +659,16 @@ export class RemoteAgent {
   async #pair(address: string, code: string) {
     privateAddress(address);
     if (!/^\d{8}$/.test(code)) throw new Error("8 digit pairing code required");
+    const exchange = Symbol();
+    this.#outgoingPairing.set(exchange, address);
+    try {
+      return await this.#pairWithPeer(address, code);
+    } finally {
+      this.#outgoingPairing.delete(exchange);
+    }
+  }
+
+  async #pairWithPeer(address: string, code: string) {
     const nonce = newPeerPairingNonce();
     const challenge = await exchangeRemotePeer(this.#identity, address, null, {
       op: "pair-begin",
@@ -702,6 +721,8 @@ export class RemoteAgent {
       .catch(() => undefined);
     return {
       id: result.peerId,
+      name: connection.name,
+      phase: "compare-digits" as const,
       verification: peerPairingVerification(this.#identity.id, result.peerId, nonce, hostNonce),
       status: "pending",
       expires_at: expires,
@@ -745,20 +766,26 @@ export class RemoteAgent {
           });
           return;
         }
-        if (error instanceof Error && error.message.includes("PAIRING_INVALID")) {
-          this.#expirePairing(peerId);
+        if (error instanceof Error && error.message === "REMOTE_PAIRING_INVALID") {
+          const reason =
+            this.#now() < expires ? error.message : REMOTE_ERROR_CODES.peerPairingTimedOut;
+          this.#expirePairing(peerId, reason);
           return;
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 1500));
     }
     if (!current()) return;
-    this.#expirePairing(peerId);
+    this.#expirePairing(peerId, REMOTE_ERROR_CODES.peerPairingTimedOut);
   }
 
-  #expirePairing(id: string) {
+  #expirePairing(
+    id: string,
+    reason: "REMOTE_PAIRING_INVALID" | typeof REMOTE_ERROR_CODES.peerPairingTimedOut,
+  ) {
     this.#updateConfig((config) => {
       config.connections[id]!.status = "expired";
+      config.connections[id]!.error = reason;
     });
   }
 

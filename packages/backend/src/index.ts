@@ -189,7 +189,12 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
+import {
+  invalidatesContent,
+  reconcilingSessionSnapshot,
+  SessionStreamHub,
+  sessionStreamNotifier,
+} from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -1338,6 +1343,8 @@ export class TypeScriptBackend {
                 : { sessionId, status: "unsupported" };
             // Optional child summaries must not fail the stream or keep an unverified count.
             delete live.subagents;
+            const checking = reconcilingSessionSnapshot(live);
+            if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
@@ -3674,7 +3681,6 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-
   #currentActivitySubagents(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3683,7 +3689,6 @@ export class TypeScriptBackend {
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
-
   #publishSession(
     sessionId: string,
     type: SessionStreamEvent["type"],
@@ -3692,18 +3697,16 @@ export class TypeScriptBackend {
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
   ) {
-    if (type === "invalidate") {
+    const contentInvalidated = invalidatesContent(type, payload.domains);
+    if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);
       this.#activitySnapshots.invalidate(sessionId || undefined);
       this.#snapshotHistory?.invalidate(sessionId || undefined);
       // Claude's completion already invalidates the catalog via read-state recording.
-      if (
-        !catalogFromBridge &&
-        Array.isArray(payload.domains) &&
-        payload.domains.includes("catalog")
-      )
+      const { domains } = payload;
+      if (!catalogFromBridge && Array.isArray(domains) && domains.includes("catalog"))
         this.#catalogChanged();
-    } else {
+    } else if (type !== "invalidate") {
       const state = live ?? payload;
       this.#childSnapshots.publish(sessionId, state);
       // CLI notifications can have partial child lists. Keep the children
@@ -3727,7 +3730,7 @@ export class TypeScriptBackend {
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
-      type === "invalidate" ||
+      contentInvalidated ||
       (type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )

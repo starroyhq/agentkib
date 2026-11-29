@@ -5,7 +5,15 @@ const dartList = (values) => `const [${values.map(quote).join(", ")}]`;
 const fieldAccess = (key) => `fields[${quote(key)}]`;
 const primitiveType = { string: "String", integer: "int", boolean: "bool" };
 
+function nullableVariant(schema) {
+  const variants = schema.oneOf;
+  if (variants?.length === 2 && variants.some((variant) => variant.const === null))
+    return variants.find((variant) => variant.const !== null);
+}
+
 function dartType(schema) {
+  const nullable = nullableVariant(schema);
+  if (nullable) return `${dartType(nullable)}?`;
   if (schema.$ref) return referenceName(schema);
   if (schema.type === "array") return `List<${dartType(schema.items)}>`;
   if (Array.isArray(schema.type) && schema.type.length === 2 && schema.type.includes("null"))
@@ -17,6 +25,8 @@ function dartType(schema) {
 }
 
 function dartRead(field, value) {
+  const nullable = nullableVariant(field);
+  if (nullable) return `${value} == null ? null : ${dartRead(nullable, value)}`;
   if (field.$ref) return `${referenceName(field)}.fromJson(${value})`;
   if (field.type === "array") {
     const item = dartRead(field.items, "item");
@@ -71,12 +81,15 @@ function objectSource(name, schema, union) {
   const declarations = entries.map(([key, field]) => {
     const override = union?.tag === key ? "  @override\n" : "";
     const constant = Object.hasOwn(field, "const") ? ` = ${quote(field.const)}` : "";
-    return `${override}  final ${dartType(field)}${optional(key) ? "?" : ""} ${key}${constant};`;
+    const type = dartType(field);
+    const marker = optional(key) && !type.endsWith("?") ? "?" : "";
+    return `${override}  final ${type}${marker} ${key}${constant};`;
   });
   const checks = entries.map(([key, field]) => fieldCheck(name, key, field)).join("");
   const argumentsList = fields.map(([key, field]) => {
     const value = fieldAccess(key);
-    const guard = optional(key) ? `${value} == null ? null : ` : "";
+    const guard =
+      optional(key) && !dartType(field).endsWith("?") ? `${value} == null ? null : ` : "";
     return `      ${key}: ${guard}${dartRead(field, value)},`;
   });
   const requiredFields =

@@ -43,7 +43,11 @@ export interface SessionDetailProps {
       | (SessionTurnLive &
           Pick<
             Live,
-            "blockIdentityProjection" | "streamText" | "streamTextTruncated" | "transcriptTurnId"
+            | "blockIdentityProjection"
+            | "executionMode"
+            | "streamText"
+            | "streamTextTruncated"
+            | "transcriptTurnId"
           >)
       | null;
     observesTerminalQuestions?: boolean;

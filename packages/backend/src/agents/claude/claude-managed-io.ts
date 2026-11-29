@@ -22,8 +22,7 @@ export function finalizeClaudeTextBlocks(
   stream: {
     messageId: string | undefined;
     activeIndex: number;
-    partial: boolean;
-    blocks: ReadonlyMap<number, { id: string; text: string }>;
+    blocks: Map<number, { id: string; text: string }>;
   },
 ): FinalizedClaudeTextBlock[] {
   const hasMessageIds = !!stream.messageId && typeof messageId === "string" && !!messageId;
@@ -35,17 +34,14 @@ export function finalizeClaudeTextBlocks(
     if (!object(block) || block.type !== "text") return [];
     if (typeof block.text !== "string") throw new Error("invalid Claude text");
 
-    let temporaryId = "";
-    if (singleton && stream.partial) {
-      const preview = stream.blocks.get(stream.activeIndex);
-      if (preview && block.text.startsWith(preview.text)) temporaryId = preview.id;
-    } else if (!singleton && (!hasMessageIds || sameMessage)) {
-      temporaryId = stream.blocks.get(index)?.id ?? "";
-    }
+    const previewIndex = singleton ? stream.activeIndex : index;
+    const preview = !hasMessageIds || sameMessage ? stream.blocks.get(previewIndex) : undefined;
+    const matches = preview && (!singleton || block.text.startsWith(preview.text));
+    if (matches) stream.blocks.delete(previewIndex);
     return [
       {
         index,
-        temporaryId,
+        temporaryId: matches ? preview.id : "",
         id: index === 0 ? nativeId : `${nativeId}:text:${index}`,
         text: block.text,
       },

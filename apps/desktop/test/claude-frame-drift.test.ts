@@ -49,7 +49,7 @@ const watched = (state: ClaudeRunnerState) =>
     streamText: state.streamText,
     streamItemId: state.streamItemId,
     streamItemText: state.streamItemText,
-    partial: state.partial,
+    pendingTextBlocks: [...state.textBlocks],
     approvals: state.approvals,
     questions: state.questions,
     seenRequests: [...state.seenRequests],
@@ -926,7 +926,6 @@ describe("P11, P13: whose frames are whose", () => {
       streamText: state.streamText,
       streamItemId: state.streamItemId,
       streamItemText: state.streamItemText,
-      partial: state.partial,
       activeTextBlockIndex: state.activeTextBlockIndex,
       textBlocks: [...state.textBlocks],
       textBlockSerial: state.textBlockSerial,
@@ -981,7 +980,7 @@ describe("P11, P13: whose frames are whose", () => {
     state.frame(textStart());
     state.frame(delta("Hello"));
     state.frame(finalMessage("a sub-agent said this", randomUUID(), SPAWN));
-    expect(state.partial).toBe(true);
+    expect(state.textBlocks.size).toBe(1);
     state.frame(finalMessage("Hello", randomUUID()));
     expect(state.streamText).toBe("Hello");
   });
@@ -1081,13 +1080,50 @@ describe("Claude SDK singleton assistant blocks", () => {
     expect(state.streamText).toBe(text.repeat(3));
   });
 
-  it("keeps a preview when an unrelated API response confirms identical text", () => {
+  it("retains a preview across an unrelated response confirming identical text", () => {
     const state = turn();
     startResponse(state);
-    streamBlock(state, 0);
+    const preview = streamBlock(state, 2);
+    const unrelatedId = randomUUID();
+    confirmBlock(state, unrelatedId, "msg_another_synthetic_response");
+    expect(state.finalizedTextBlocks).toEqual([
+      { index: 0, temporaryId: "", id: unrelatedId, text },
+    ]);
+    expect(state.streamItemId).toBe(preview);
+
     const id = randomUUID();
-    confirmBlock(state, id, "msg_another_synthetic_response");
-    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: "", id, text }]);
+    confirmBlock(state, id);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+    expect(state.streamText).toBe(text.repeat(2));
+  });
+
+  it("retires a preview only after the matching text confirmation", () => {
+    const state = turn();
+    startResponse(state);
+    // The real CLI can confirm an overlapping tool block before its preceding text block.
+    const preview = streamBlock(state, 1);
+    const tool = { type: "tool_use", id: "toolu_fixture", name: "Read", input: {} };
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_start", index: 2, content_block: tool },
+    });
+    state.frame({
+      type: "assistant",
+      uuid: randomUUID(),
+      message: { id: messageId, content: [tool] },
+    });
+    state.frame({ type: "stream_event", event: { type: "content_block_stop", index: 2 } });
+    expect(state.finalizedTextBlocks).toEqual([]);
+
+    const id = randomUUID();
+    confirmBlock(state, id);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+    expect(state.streamText).toBe(text);
+
+    const anotherId = randomUUID();
+    confirmBlock(state, anotherId);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: "", id: anotherId, text }]);
+    expect(state.streamText).toBe(text.repeat(2));
   });
 });
 

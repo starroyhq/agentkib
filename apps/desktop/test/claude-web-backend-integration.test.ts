@@ -2292,10 +2292,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       } finally {
         finishTurn.resolve();
         sessionNotifications = undefined;
-        if (subscriptionId) await rpc("sessions.unsubscribe", { subscriptionId });
-        const closed = new Promise<void>((resolve) => gateServer.close(() => resolve()));
-        gateServer.closeAllConnections();
-        await closed;
+        try {
+          if (subscriptionId) await rpc("sessions.unsubscribe", { subscriptionId });
+        } finally {
+          const closed = new Promise<void>((resolve) => gateServer.close(() => resolve()));
+          gateServer.closeAllConnections();
+          await closed;
+        }
       }
     }
 

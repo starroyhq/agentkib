@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { homedir } from "node:os";
 import { WebAccessService, createWebControlState } from "./web/service";
+import { SessionScopeShadow } from "./web/session-scope-shadow";
 import {
   ANTIGRAVITY_ACP_DISABLED,
   antigravityAcpEnabled,
@@ -67,6 +68,7 @@ import {
   QUIT_WORK_RESULTS_CHANGED,
   type QuitWorkDecision,
   type QuitWorkPreview,
+  SCOPE_CHANGED_NOTIFICATION,
 } from "@agentkib/runtime-protocol";
 import type { QuitRequest } from "../api";
 import { readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
@@ -341,6 +343,11 @@ async function startApplication(): Promise<void> {
   });
   const selectedRuntimeHost: RuntimeHost = new RuntimeRouter(typescriptHost, profile.dataDir);
   runtimeHost = selectedRuntimeHost;
+  const scopeShadow = new SessionScopeShadow({
+    runtime: () => runtimeHandshake,
+    request: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
+    record: (event) => webRequestTrace?.record(event),
+  });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
     startupBenchmark.setRuntimePid(handshake.pid);
@@ -382,7 +389,8 @@ async function startApplication(): Promise<void> {
     return requireRuntime().request(method, params);
   });
   selectedRuntimeHost.on("notification", (method: string, params: unknown) => {
-    if (method === LOCAL_RUNTIME_PRESENCE_CHANGED && usesSharedRuntime) {
+    if (method === SCOPE_CHANGED_NOTIFICATION) scopeShadow.observe(params);
+    else if (method === LOCAL_RUNTIME_PRESENCE_CHANGED && usesSharedRuntime) {
       if (isRuntimePresence(params)) {
         runtimePresence = params;
         applyRuntimeClientRole();
@@ -419,6 +427,7 @@ async function startApplication(): Promise<void> {
   };
   const sharedWebOptions = {
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
+    scopeShadow,
     notificationPolicy,
     onNotificationRead: (sessionId, resultId) =>
       sessionNotifications?.desktop.acknowledge(sessionId, resultId),

@@ -73,6 +73,53 @@ describe("local runtime diagnostics report", () => {
     expect(JSON.stringify(result)).not.toContain("private");
   });
 
+  it("exports shadow scope counts across rotations with operation and outcome only", async () => {
+    const [current, previous] = localRuntimeTracePaths(directory);
+    const privateFields = {
+      workspaceId: "private workspace",
+      sessionId: "private session",
+      pairingId: "private pairing",
+      request: "private request",
+      result: "private result",
+    };
+    const shadow = (operation: string, outcome: string) =>
+      row("session-scope-shadow", { operation, outcome, ...privateFields });
+    await mkdir(path.dirname(current!), { recursive: true });
+    await writeFile(
+      current!,
+      ndjson(
+        shadow("read-state", "match"),
+        shadow("live", "shadow-wider"),
+        shadow("capabilities", "current-wider"),
+        shadow("private operation", "match"),
+        shadow("read-state", "private outcome"),
+      ),
+    );
+    await writeFile(
+      previous!,
+      ndjson(
+        shadow("read-state", "match"),
+        shadow("session-image", "inconclusive"),
+        shadow("events", "match"),
+      ),
+    );
+
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["session-scope-shadow"]).toBe(6);
+    expect(report.trace.ignoredLines).toBe(2);
+    expect(report.trace.sessionScopeShadow).toHaveLength(5);
+    expect(report.trace.sessionScopeShadow).toEqual(
+      expect.arrayContaining([
+        { operation: "read-state", outcome: "match", count: 2 },
+        { operation: "live", outcome: "shadow-wider", count: 1 },
+        { operation: "capabilities", outcome: "current-wider", count: 1 },
+        { operation: "session-image", outcome: "inconclusive", count: 1 },
+        { operation: "events", outcome: "match", count: 1 },
+      ]),
+    );
+    expect(JSON.stringify(report)).not.toContain("private");
+  });
+
   it("reads rotated traces, strips extraneous fields and omits incomplete lines", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     const privatePath = "/private/project";

@@ -1,0 +1,364 @@
+// @vitest-environment node
+import { REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { afterEach, expect, it, vi } from "vitest";
+import { RuntimeRequestError } from "../runtime-host";
+import { HttpError } from "./http-error";
+import {
+  SessionScopeShadow,
+  type ShadowScopeClaim,
+  type ShadowScopeEnvelope,
+  type ShadowScopeOperation,
+} from "./session-scope-shadow";
+
+const boot = "fixture-boot";
+const sessionId = "fixture-session-id";
+const workspaceId = "fixture-workspace-id";
+const agent = "codex";
+const binding = {
+  requested: sessionId,
+  canonical: sessionId,
+  agent,
+  workspaceId,
+  registered: true,
+};
+const metadata = {
+  handled: true,
+  session: { id: sessionId, agent, workspace_id: workspaceId, workspaceRegistered: true },
+};
+
+afterEach(() => vi.useRealTimers());
+
+function reply(result: unknown = metadata, session = binding, registry = 1, attribution = 1) {
+  return { scope: { boot, registry, attribution, session }, result };
+}
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Value>((complete, fail) => {
+    resolve = complete;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function fixture(initialClaim: ShadowScopeClaim = { workspaces: [workspaceId], agents: [agent] }) {
+  const entered = deferred<ShadowScopeEnvelope>();
+  const runtimeReply = deferred<unknown>();
+  const completed = deferred<unknown>();
+  let runtime: { boot?: string; capabilities: readonly string[] } | undefined = {
+    boot,
+    capabilities: ["session-scope-proof"],
+  };
+  let stamp = "device:one/epoch:initial";
+  let claim = initialClaim;
+  let revoked = false;
+  const authorize = vi.fn(() => {
+    if (revoked) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    return { stamp, claim };
+  });
+  const request = vi.fn((envelope: ShadowScopeEnvelope) => {
+    entered.resolve(envelope);
+    return runtimeReply.promise;
+  });
+  const record = vi.fn((event: unknown) => completed.resolve(event));
+  const shadow = new SessionScopeShadow({ runtime: () => runtime, request, record });
+  const key = {};
+  const start = (operation: ShadowScopeOperation = "read-state", target = sessionId) =>
+    shadow.begin(key, operation, target, authorize);
+  return {
+    authorize,
+    completed: completed.promise,
+    entered: entered.promise,
+    key,
+    record,
+    request,
+    shadow,
+    start,
+    settle: runtimeReply.resolve,
+    reject: runtimeReply.reject,
+    scope: (newClaim: ShadowScopeClaim) => {
+      claim = newClaim;
+    },
+    bumpGrant: () => {
+      stamp = "device:one/epoch:changed";
+    },
+    revoke: () => {
+      revoked = true;
+    },
+    runtime: (value: typeof runtime) => {
+      runtime = value;
+    },
+  };
+}
+
+it.each([undefined, { boot, capabilities: [] }, { capabilities: ["session-scope-proof"] }])(
+  "skips the shadow for an unavailable or incompatible runtime (%j)",
+  (runtime) => {
+    const f = fixture();
+    f.runtime(runtime);
+    f.shadow.observe(null);
+    f.start();
+    f.shadow.complete(f.key, true);
+    expect(f.authorize).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.record).not.toHaveBeenCalled();
+  },
+);
+
+it.each<ShadowScopeOperation>(["read-state", "live", "capabilities", "events", "session-image"])(
+  "compares the %s scope proof and records only operation and outcome",
+  async (op) => {
+    const f = fixture({ workspaces: "registered", expect: { workspaceId } });
+    f.start(op);
+    expect(await f.entered).toEqual({
+      host: {
+        request: { operation: "catalog-scope", sessionId },
+        scope: { workspaces: "registered", expect: { workspaceId } },
+      },
+    });
+    f.shadow.complete(f.key, true);
+    expect(f.record).not.toHaveBeenCalled();
+    f.settle(reply({ ...metadata, privateField: "ignore this field" }));
+    expect(await f.completed).toEqual({
+      kind: "session-scope-shadow",
+      operation: op,
+      outcome: "match",
+    });
+    expect(f.authorize).toHaveBeenCalledTimes(4);
+  },
+);
+
+it("diagnoses allowed shadow reads when the existing route denies", async () => {
+  const f = fixture();
+  f.start();
+  await f.entered;
+  f.shadow.complete(f.key, false);
+  f.settle(reply());
+  expect(await f.completed).toMatchObject({ outcome: "shadow-wider" });
+});
+
+it.each([
+  { workspaces: ["other"] },
+  { workspaces: "registered", agents: ["claude-code"] },
+  { workspaces: "registered", expect: { workspaceId: "previous-workspace" } },
+] as const)("detects disallowed workspace, Agent and expected binding under %j", async (claim) => {
+  const f = fixture(claim);
+  f.start();
+  await f.entered;
+  f.shadow.complete(f.key, true);
+  f.settle(reply());
+  expect(await f.completed).toMatchObject({ outcome: "current-wider" });
+});
+
+it("checks both the old and current scope even if the host stamp stays the same", async () => {
+  const f = fixture();
+  f.start();
+  await f.entered;
+  f.scope({ workspaces: [] });
+  f.shadow.complete(f.key, false);
+  f.settle(reply());
+  expect(await f.completed).toMatchObject({ outcome: "match" });
+});
+
+it.each([
+  ["revoked", (f: ReturnType<typeof fixture>) => f.revoke()],
+  ["epoch changed", (f: ReturnType<typeof fixture>) => f.bumpGrant()],
+] as const)("rechecks the device at comparison time when %s", async (_, change) => {
+  const f = fixture();
+  f.start();
+  await f.entered;
+  f.settle(reply());
+  // Flush the ready shadow reply while the existing route is still pending.
+  await new Promise<void>(setImmediate);
+  expect(f.record).not.toHaveBeenCalled();
+  change(f);
+  f.shadow.complete(f.key, true);
+  expect(await f.completed).toMatchObject({ outcome: "current-wider" });
+});
+
+it.each([
+  ["revocation", (f: ReturnType<typeof fixture>) => f.revoke()],
+  ["epoch change", (f: ReturnType<typeof fixture>) => f.bumpGrant()],
+  [
+    "registry advance",
+    (f: ReturnType<typeof fixture>) => f.shadow.observe({ boot, registry: 2, attribution: 1 }),
+  ],
+] as const)("does not compare across %s after foreground egress", async (_, change) => {
+  const f = fixture();
+  f.start();
+  await f.entered;
+  f.shadow.complete(f.key, true);
+  change(f);
+  f.settle(reply());
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+});
+
+it("does not read for an already revoked device", async () => {
+  const f = fixture();
+  f.revoke();
+  f.start();
+  f.shadow.complete(f.key, false);
+  expect(await f.completed).toMatchObject({ outcome: "match" });
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("does not dispatch after a revocation between observation and a queued probe", async () => {
+  const f = fixture();
+  f.start();
+  f.revoke();
+  f.shadow.complete(f.key, false);
+  expect(await f.completed).toMatchObject({ outcome: "match" });
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("does not dispatch with an older scope when the host claim changes before the probe", async () => {
+  const f = fixture();
+  f.start();
+  f.scope({ workspaces: [] });
+  f.shadow.complete(f.key, false);
+  expect(await f.completed).toMatchObject({ outcome: "match" });
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["workspace_not_authorized", "not-dispatched", "current-wider"],
+  ["access-changed", undefined, "current-wider"],
+  ["workspace_not_authorized", undefined, "inconclusive"],
+  ["queue-full", "not-dispatched", "inconclusive"],
+  ["session-image-unavailable", undefined, "inconclusive"],
+] as const)(
+  "distinguishes the IPC fault %s (%s) from an ordinary failure",
+  async (detail, stage, outcome) => {
+    const f = fixture();
+    f.start();
+    await f.entered;
+    f.shadow.complete(f.key, true);
+    f.reject(
+      new RuntimeRequestError({
+        code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        message: "AgentKib command failed",
+        data: { detail, stage },
+      }),
+    );
+    expect(await f.completed).toEqual({
+      kind: "session-scope-shadow",
+      operation: "read-state",
+      outcome,
+    });
+  },
+);
+
+it.each([
+  undefined,
+  metadata,
+  reply(metadata, { ...binding, canonical: "another-session-id" }),
+  reply(metadata, { ...binding, requested: "another-request-id" }),
+  reply(metadata, { ...binding, registered: false }),
+  reply(metadata, binding, Number.NaN),
+  { scope: reply().scope },
+  { scope: reply().scope, result: undefined },
+  reply({ handled: true, session: null }),
+  reply({ ...metadata, session: { ...metadata.session, workspace_id: "another-workspace" } }),
+])(
+  "does not treat an absent or unverifiable proof as an authorization decision (%j)",
+  async (value) => {
+    const f = fixture();
+    f.start();
+    await f.entered;
+    f.shadow.complete(f.key, true);
+    f.settle(value);
+    expect(await f.completed).toEqual({
+      kind: "session-scope-shadow",
+      operation: "read-state",
+      outcome: "inconclusive",
+    });
+  },
+);
+
+it("keeps unrelated RPC errors out of authorization comparisons", async () => {
+  const transport = fixture();
+  transport.start();
+  await transport.entered;
+  transport.shadow.complete(transport.key, true);
+  transport.reject(new Error("private transport error"));
+  expect(await transport.completed).toEqual({
+    kind: "session-scope-shadow",
+    operation: "read-state",
+    outcome: "inconclusive",
+  });
+});
+
+it("does not compare a proof from a runtime that has restarted", async () => {
+  const f = fixture();
+  f.start();
+  await f.entered;
+  f.settle(reply());
+  await new Promise<void>(setImmediate);
+  f.runtime({ boot: "fixture-other-boot", capabilities: ["session-scope-proof"] });
+  f.shadow.complete(f.key, true);
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+});
+
+it.each([
+  [3, 2, "match"],
+  [2, 2, "inconclusive"],
+  [3, 1, "inconclusive"],
+] as const)(
+  "ignores older notifications and checks both watermark counters (%s, %s)",
+  async (registry, attribution, outcome) => {
+    const f = fixture();
+    f.start();
+    await f.entered;
+    f.settle(reply(metadata, binding, registry, attribution));
+    await new Promise<void>(setImmediate);
+    f.shadow.observe({ boot, registry: 3, attribution: 2 });
+    f.shadow.observe({ boot, registry: 2, attribution: 1 });
+    f.shadow.observe({ boot, registry: 10, attribution: "malformed" });
+    f.shadow.observe({ boot: "different-boot", registry: 10, attribution: 10 });
+    f.shadow.complete(f.key, true);
+    expect(await f.completed).toMatchObject({ outcome });
+  },
+);
+
+it("does not dispatch a probe for an invalid session ID", async () => {
+  const f = fixture();
+  f.start("read-state", "");
+  f.shadow.complete(f.key, true);
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(f.authorize).not.toHaveBeenCalled();
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("bounds outstanding probes even if comparisons expire before their RPCs", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const f = fixture();
+  const run = () => {
+    const key = {};
+    f.shadow.begin(key, "read-state", sessionId, f.authorize);
+    f.shadow.complete(key, true);
+  };
+  for (let i = 0; i < 5; i++) run();
+  await f.entered;
+  expect(f.request).toHaveBeenCalledTimes(4);
+  expect(f.record).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(f.record).toHaveBeenCalledTimes(5);
+  run();
+  expect(f.record).toHaveBeenCalledTimes(6);
+  expect(f.request).toHaveBeenCalledTimes(4);
+  f.settle(reply());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.record).toHaveBeenCalledTimes(6);
+  run();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.request).toHaveBeenCalledTimes(5);
+  expect(f.record.mock.calls.flat()).toEqual([
+    ...Array.from({ length: 6 }, () => ({
+      kind: "session-scope-shadow",
+      operation: "read-state",
+      outcome: "inconclusive",
+    })),
+    { kind: "session-scope-shadow", operation: "read-state", outcome: "match" },
+  ]);
+});

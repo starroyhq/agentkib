@@ -167,6 +167,30 @@ export interface RuntimeReadDeadlineTrace {
   durationMs: number;
 }
 
+const sessionScopeShadowOperations = [
+  "read-state",
+  "live",
+  "capabilities",
+  "events",
+  "session-image",
+] as const;
+const sessionScopeShadowOutcomes = [
+  "match",
+  "shadow-wider",
+  "current-wider",
+  "inconclusive",
+] as const;
+
+export interface SessionScopeShadowTrace {
+  kind: "session-scope-shadow";
+  operation: (typeof sessionScopeShadowOperations)[number];
+  outcome: (typeof sessionScopeShadowOutcomes)[number];
+}
+
+function scopeShadowMismatch(outcome: SessionScopeShadowTrace["outcome"]): boolean {
+  return outcome === "shadow-wider" || outcome === "current-wider";
+}
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -191,6 +215,7 @@ export type LocalRuntimeTraceEvent =
     }
   | { kind: "runtime"; state: "started" }
   | RuntimeReadDeadlineTrace
+  | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
 export type LocalRuntimeTraceRow = { v: 1; at: number } & (
@@ -348,6 +373,12 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "session-scope-shadow": {
+      const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
+      const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
+      if (operation && outcome) return { kind: "session-scope-shadow", operation, outcome };
+      break;
+    }
     case "read-deadline": {
       const { method, phase, durationMs } = value;
       if (
@@ -529,7 +560,8 @@ export class LocalRuntimeTrace {
     if (
       this.#queue.length >= QUEUE_LIMIT &&
       event.kind !== "stall" &&
-      event.kind !== "delegation-pause"
+      event.kind !== "delegation-pause" &&
+      !(event.kind === "session-scope-shadow" && scopeShadowMismatch(event.outcome))
     ) {
       this.#addDropped(1);
       return;
@@ -538,7 +570,11 @@ export class LocalRuntimeTrace {
     if (!safe) return;
     if (this.#queue.length >= QUEUE_LIMIT) {
       const routine = this.#queue.findIndex(
-        (row) => row.kind === "request" || row.kind === "sqlite" || row.kind === "push",
+        (row) =>
+          row.kind === "request" ||
+          row.kind === "sqlite" ||
+          row.kind === "push" ||
+          (row.kind === "session-scope-shadow" && !scopeShadowMismatch(row.outcome)),
       );
       this.#queue.splice(Math.max(0, routine), 1);
       this.#addDropped(1);

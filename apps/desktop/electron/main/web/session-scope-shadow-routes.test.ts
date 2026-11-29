@@ -1,0 +1,475 @@
+// @vitest-environment node
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { afterEach, expect, it, vi } from "vitest";
+import { RuntimeRequestError } from "../runtime-host";
+import { WebAccessService, type HostSessionRequest } from "./service";
+import {
+  SessionScopeShadow,
+  type ShadowScopeEnvelope,
+  type ShadowScopeOperation,
+  type ShadowScopeOutcome,
+} from "./session-scope-shadow";
+
+const sessionId = "shadow-route-session";
+const workspaceId = "allowed-workspace";
+const outside = "outside-workspace";
+const boot = "synthetic-runtime";
+const readState = { readState: { status: "unread", version: "native:one" } };
+const currentResults = {
+  "read-state": readState,
+  live: { sessionId, workspaceId, status: "idle", executionMode: "managed" },
+  capabilities: { status: "idle", executionMode: "managed", features: {} },
+  events: { events: [], next_cursor: "older", warnings: [] },
+  "session-image": { mimeType: "image/png", base64: "YWJj" },
+};
+const routes = [
+  ["read-state", `/read-state?sessionId=${sessionId}`],
+  ["live", `/live?sessionId=${sessionId}`],
+  ["capabilities", `/managed/capabilities?sessionId=${sessionId}`],
+  ["events", `/events?sessionId=${sessionId}&limit=12`],
+  ["session-image", `/session-images?sessionId=${sessionId}&imageId=opaque-image`],
+] as const;
+const transports = ["paired", "local"] as const;
+const routeCases = transports.flatMap((transport) =>
+  routes.map(([operation, path]) => [transport, operation, path] as const),
+);
+
+function metadataReply(
+  id: string,
+  agent: string,
+  owner: string,
+  stamp: { boot: string; registry: number; attribution: number },
+) {
+  return {
+    scope: {
+      ...stamp,
+      session: { requested: id, canonical: id, agent, workspaceId: owner, registered: true },
+    },
+    result: {
+      handled: true,
+      session: { id, agent, workspace_id: owner, workspaceRegistered: true },
+    },
+  };
+}
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((complete, fail) => {
+    resolve = complete;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+async function pairedHost(
+  options: (dataDir: string) => ConstructorParameters<typeof WebAccessService>[0],
+) {
+  const dataDir = await mkdtemp(join(tmpdir(), "agentkib-shadow-routes-"));
+  cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+  const reservation = createServer().listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const address = reservation.address();
+  if (!address || typeof address === "string") throw new Error("Fixture port unavailable");
+  const { port } = address;
+  await new Promise<void>((resolve) => reservation.close(() => resolve()));
+
+  const service = new WebAccessService(options(dataDir));
+  cleanups.push(() => service.shutdown());
+  await service.initialize();
+  await service.request({
+    operation: "configure",
+    enabled: true,
+    port,
+    externalOrigin: "",
+    allowedWorkspaceIds: [workspaceId],
+    experimentalEnabled: false,
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  const host = `${origin}/api/web/v1`;
+  const access = await fetch(`${host}/access`, { headers: { Origin: origin } });
+  const cookie = access.headers.get("set-cookie")!.split(";")[0]!;
+  const { csrfToken } = (await access.json()) as { csrfToken: string };
+  const http = async (path: string, body?: unknown) => {
+    const response = await fetch(`${host}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        Origin: origin,
+        Cookie: cookie,
+        ...(body !== undefined && {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        }),
+      },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+    return {
+      status: response.status,
+      contentType: response.headers.get("content-type"),
+      cache: response.headers.get("cache-control"),
+      body: await response.text(),
+    };
+  };
+  const pairing = await service.request({ operation: "generate-code", access: "read" });
+  const paired = await http("/pair", { code: pairing.code?.value, name: "Synthetic device" });
+  expect(paired.status).toBe(200);
+  const { device } = JSON.parse(paired.body) as {
+    device: { id: string; accessMode: string; send: boolean; approve: boolean };
+  };
+  expect(device).toMatchObject({ accessMode: "full", send: false, approve: false });
+  const owner = service as unknown as {
+    credentials: Array<{ device: { id: string; accessMode?: string }; expiresAt: number }>;
+  };
+  const credential = owner.credentials.find((item) => item.device.id === device.id)!;
+  return {
+    http,
+    local: (path: string) => service.localRequest(path),
+    expires: () => (credential.expiresAt = Date.now() - 1),
+    restrict: () => delete credential.device.accessMode,
+    revoke: () => service.request({ operation: "revoke", id: device.id }),
+  };
+}
+
+async function fixture(withShadow = true) {
+  let supported = false;
+  let binding = workspaceId;
+  const shadowResult = deferred<unknown>();
+  const recorded = deferred<unknown>();
+  const record = vi.fn((event: unknown) => recorded.resolve(event));
+  const shadow = vi.fn(() => shadowResult.promise);
+  const scopeShadow = new SessionScopeShadow({
+    runtime: () => ({ boot, capabilities: supported ? ["session-scope-proof"] : [] }),
+    request: shadow,
+    record,
+  });
+  const read = vi.fn(async (operation: string): Promise<unknown> => {
+    if (operation === "read-state-update") return readState;
+    if (Object.hasOwn(currentResults, operation))
+      return currentResults[operation as ShadowScopeOperation];
+    throw new Error(`Unexpected current operation: ${operation}`);
+  });
+  const current = vi.fn(async ({ host: { request } }: HostSessionRequest) => {
+    if (request.operation === "catalog-scope")
+      return {
+        handled: true,
+        session: {
+          id: sessionId,
+          workspace_id: binding,
+          agent: "codex",
+          workspaceRegistered: true,
+        },
+      };
+    if (request.operation === "desktop-events")
+      return { handled: true, page: await read("events") };
+    return read(String(request.operation));
+  });
+  const web = await pairedHost((dataDir) => ({
+    dataDir,
+    staticDir: dataDir,
+    sessionRequest: current,
+    supportsCatalogScope: true,
+    workspaceRequest: async () =>
+      [workspaceId, outside].map((id) => ({ id, name: id, path: join(dataDir, id) })),
+    ...(withShadow && { scopeShadow }),
+  }));
+  cleanups.push(() => shadowResult.resolve(undefined));
+  return {
+    ...web,
+    current,
+    read,
+    shadow,
+    record,
+    recorded: recorded.promise,
+    enable: () => (supported = true),
+    move: () => (binding = outside),
+    denyShadow: (detail = "access-changed") =>
+      shadowResult.reject(
+        new RuntimeRequestError({
+          code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+          message: "AgentKib command failed",
+          data: { detail, stage: "not-dispatched" },
+        }),
+      ),
+    settleShadow: (bootId = boot) =>
+      shadowResult.resolve(
+        metadataReply(sessionId, "codex", workspaceId, {
+          boot: bootId,
+          registry: 1,
+          attribution: 1,
+        }),
+      ),
+  };
+}
+
+it.each(routeCases)(
+  "keeps the %s %s GET on the current response while the metadata proof waits",
+  async (transport, operation, path) => {
+    const f = await fixture();
+    const get = transport === "local" ? f.local : f.http;
+    f.current.mockClear();
+    const before = await get(path);
+    expect(before.status).toBe(200);
+    expect(f.shadow).not.toHaveBeenCalled();
+    const currentCalls = f.current.mock.calls.slice();
+
+    f.enable();
+    f.current.mockClear();
+    f.read.mockClear();
+    expect(await get(path)).toEqual(before);
+    expect(f.current.mock.calls).toEqual(currentCalls);
+    expect(f.read).toHaveBeenCalledExactlyOnceWith(operation);
+    expect(f.shadow).toHaveBeenCalledExactlyOnceWith({
+      host: {
+        request: { operation: "catalog-scope", sessionId },
+        scope: expect.objectContaining({ workspaces: "registered" }),
+      },
+    });
+    expect(f.record).not.toHaveBeenCalled();
+
+    f.settleShadow();
+    expect(await f.recorded).toEqual({
+      kind: "session-scope-shadow",
+      operation,
+      outcome: "match",
+    });
+  },
+);
+
+it("keeps the read-state POST on its existing single-write path", async () => {
+  const f = await fixture();
+  f.enable();
+  const response = await f.http("/read-state", {
+    sessionId,
+    expectedVersion: "native:one",
+    seenResultId: "seen-turn",
+  });
+  expect(response.status).toBe(200);
+  expect(response.body).toBe(JSON.stringify(readState));
+  expect(f.read).toHaveBeenCalledExactlyOnceWith("read-state-update");
+  expect(f.shadow).not.toHaveBeenCalled();
+  expect(f.record).not.toHaveBeenCalled();
+});
+
+it("keeps the original response if no shadow observer is injected", async () => {
+  const f = await fixture(false);
+  f.enable();
+  const response = await f.http(routes[0][1]);
+  expect(response.status).toBe(200);
+  expect(response.body).toBe(JSON.stringify(readState));
+  expect(f.shadow).not.toHaveBeenCalled();
+});
+
+function holdCurrentRead(f: Awaited<ReturnType<typeof fixture>>) {
+  const started = deferred<void>();
+  const reply = deferred<unknown>();
+  cleanups.push(() => reply.resolve(readState));
+  f.read.mockImplementationOnce(async (operation) => {
+    expect(operation).toBe("read-state");
+    started.resolve();
+    return reply.promise;
+  });
+  const pending = f.http(routes[0][1]);
+  return {
+    pending,
+    started: Promise.race([
+      started.promise,
+      pending.then(() => {
+        throw new Error("Current request settled before the read began");
+      }),
+    ]),
+    release: () => reply.resolve(readState),
+  };
+}
+
+it("agrees with the current denial when a session changes workspaces during the read", async () => {
+  const f = await fixture();
+  f.enable();
+  const read = holdCurrentRead(f);
+  await read.started;
+  expect(f.shadow).toHaveBeenCalledOnce();
+  f.move();
+  f.denyShadow();
+  read.release();
+
+  const response = await read.pending;
+  expect(response.status).toBe(403);
+  expect(JSON.parse(response.body)).toMatchObject({ error: "workspace_not_authorized" });
+  expect(response.body).not.toContain("native:one");
+  expect(await f.recorded).toEqual({
+    kind: "session-scope-shadow",
+    operation: "read-state",
+    outcome: "match",
+  });
+});
+
+it.each(["revoked", "expired"] as const)(
+  "rechecks the %s device even with a successful earlier shadow read",
+  async (ending) => {
+    const f = await fixture();
+    f.enable();
+    const read = holdCurrentRead(f);
+    await read.started;
+    expect(f.shadow).toHaveBeenCalledOnce();
+    f.settleShadow();
+    if (ending === "expired") f.expires();
+    else await f.revoke();
+    read.release();
+
+    const response = await read.pending;
+    expect(response.status).toBe(401);
+    expect(JSON.parse(response.body)).toMatchObject({ error: "access_ended" });
+    expect(response.body).not.toContain("native:one");
+    expect(await f.recorded).toEqual({
+      kind: "session-scope-shadow",
+      operation: "read-state",
+      outcome: "match",
+    });
+  },
+);
+
+it("records an older runtime proof as inconclusive without changing the current response", async () => {
+  const f = await fixture();
+  const before = await f.http(routes[0][1]);
+  f.enable();
+  expect(await f.http(routes[0][1])).toEqual(before);
+  f.settleShadow("previous-runtime");
+  expect(await f.recorded).toEqual({
+    kind: "session-scope-shadow",
+    operation: "read-state",
+    outcome: "inconclusive",
+  });
+});
+
+it("reports current-wider when the restricted Codex capabilities route still returns metadata", async () => {
+  const f = await fixture();
+  // Reproduce the stored shape of a paired per-workspace device.
+  f.restrict();
+  f.move();
+  const path = routes[2][1];
+  const before = await f.http(path);
+  expect(before.status).toBe(200);
+  expect(JSON.parse(before.body)).toMatchObject({ status: "idle", features: {} });
+  f.enable();
+  expect(await f.http(path)).toEqual(before);
+  expect(f.shadow).toHaveBeenCalledExactlyOnceWith({
+    host: {
+      request: { operation: "catalog-scope", sessionId },
+      scope: { workspaces: [workspaceId] },
+    },
+  });
+  f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+  expect(await f.recorded).toEqual({
+    kind: "session-scope-shadow",
+    operation: "capabilities",
+    outcome: "current-wider",
+  });
+});
+
+it("compares the five GETs over a modeled 59-workspace, 3086-session catalog", async () => {
+  // The current handler returns a directory for the host to authorize. The
+  // proof handler independently looks up one session against its registration set.
+  const workspaces = Array.from({ length: 59 }, (_, index) => "model-workspace-" + index);
+  const sessions = Array.from({ length: 3086 }, (_, index) => ({
+    id: "model-session-" + index,
+    agent: "codex",
+    workspace_id: workspaces[index % workspaces.length]!,
+  }));
+  const removedWorkspace = workspaces.at(-1)!;
+  const registry = new Set(workspaces);
+  const owners = new Map(sessions.map((row) => [row.id, row]));
+  const current = vi.fn(async ({ host: { request } }: HostSessionRequest) => {
+    if (request.operation === "catalog") return { sessions };
+    const operation = request.operation as ShadowScopeOperation;
+    if (!Object.hasOwn(currentResults, operation)) throw new Error("Unexpected modeled read");
+    const row = owners.get(String(request.sessionId));
+    return operation === "live"
+      ? { ...currentResults.live, sessionId: row?.id, workspaceId: row?.workspace_id }
+      : currentResults[operation];
+  });
+  let olderRuntime = true;
+  let responseBoot = boot;
+  const shadow = vi.fn(async ({ host: { scope, request } }: ShadowScopeEnvelope) => {
+    expect(request).toEqual({ operation: "catalog-scope", sessionId: expect.any(String) });
+    const row = owners.get(String(request.sessionId));
+    if (
+      !row ||
+      !registry.has(row.workspace_id) ||
+      (scope.workspaces !== "registered" && !scope.workspaces.includes(row.workspace_id))
+    )
+      throw new RuntimeRequestError({
+        code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        message: "AgentKib command failed",
+        data: { detail: REMOTE_ERROR_CODES.workspaceNotAuthorized, stage: "not-dispatched" },
+      });
+    return metadataReply(row.id, row.agent, row.workspace_id, {
+      boot: responseBoot,
+      registry: 2,
+      attribution: 2,
+    });
+  });
+  let finished = deferred<ShadowScopeOutcome>();
+  const counts: Record<ShadowScopeOutcome, number> = {
+    match: 0,
+    "shadow-wider": 0,
+    "current-wider": 0,
+    inconclusive: 0,
+  };
+  const scopeShadow = new SessionScopeShadow({
+    runtime: () => ({ boot, capabilities: olderRuntime ? [] : ["session-scope-proof"] }),
+    request: shadow,
+    record: ({ outcome }) => {
+      counts[outcome]++;
+      finished.resolve(outcome);
+    },
+  });
+  const { http } = await pairedHost((dataDir) => ({
+    dataDir,
+    staticDir: dataDir,
+    sessionRequest: current,
+    workspaceRequest: async () =>
+      [...registry].map((id) => ({ id, name: id, path: join(dataDir, id) })),
+    scopeShadow,
+  }));
+  registry.delete(removedWorkspace);
+  const samples = [
+    { id: sessions[0]!.id, status: 200 },
+    { id: sessions.at(-1)!.id, status: 200 },
+    { id: sessions.find((item) => item.workspace_id === removedWorkspace)!.id, status: 403 },
+    { id: "missing-model-session", status: 403 },
+  ];
+  for (const [, route] of routes) {
+    for (const { id, status } of samples) {
+      const url = route.replace(sessionId, id);
+      olderRuntime = true;
+      const before = await http(url);
+      expect(before.status, url).toBe(status);
+      olderRuntime = false;
+      finished = deferred<ShadowScopeOutcome>();
+      expect(await http(url)).toEqual(before);
+      expect(await finished.promise, url).toBe("match");
+    }
+  }
+  responseBoot = "earlier-runtime";
+  finished = deferred<ShadowScopeOutcome>();
+  const stale = await http(routes[0][1].replace(sessionId, sessions[0]!.id));
+  expect(stale.status).toBe(200);
+  expect(stale.body).toBe(JSON.stringify(readState));
+  expect(await finished.promise).toBe("inconclusive");
+  expect(shadow).toHaveBeenCalledTimes(21);
+  expect(counts).toEqual({
+    match: 20,
+    "shadow-wider": 0,
+    "current-wider": 0,
+    inconclusive: 1,
+  });
+});

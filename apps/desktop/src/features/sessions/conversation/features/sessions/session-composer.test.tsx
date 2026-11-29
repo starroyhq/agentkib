@@ -175,8 +175,8 @@ describe("composer sending shortcuts", () => {
   );
 
   it.each([undefined, SESSION_MESSAGE_LIMITS.bytes])(
-    "disables sending an oversized draft while Claude is running (host limit %s)",
-    (hostLimit) => {
+    "keeps stop available and preserves an oversized draft (host limit %s)",
+    async (hostLimit) => {
       doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
       doubles.session.access = {
         ...doubles.session.access!,
@@ -198,14 +198,17 @@ describe("composer sending shortcuts", () => {
       const { input } = renderComposer(report);
 
       expect(input).toHaveValue(report);
-      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+      const stop = screen.getByRole("button", { name: "Stop" });
+      expect(stop).toBeEnabled();
       fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
       expect(doubles.runSessionAction).not.toHaveBeenCalled();
       expect(doubles.control).not.toHaveBeenCalled();
 
-      fireEvent.change(input, { target: { value: "" } });
-      expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+      await act(async () => fireEvent.click(stop));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(input).toHaveValue(report);
     },
   );
 

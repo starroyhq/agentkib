@@ -830,28 +830,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
     }, 10_000);
 
-    it.each(["desktop", "web"] as const)(
+    it.for(["desktop", "web"] as const)(
       "sends a full 200,000-character message to the managed Claude process from %s",
-      async (channel) => {
+      async (channel, { signal }) => {
         const sessionId = await create();
         const text = "长报告正文".repeat(40_000);
         const bytes = Buffer.byteLength(text);
         const digest = (input: string) => createHash("sha256").update(input).digest("hex");
         expect(bytes).toBe(600_000);
+        const requestId = randomUUID();
         const body = {
           bootId,
           sessionId,
-          requestId: randomUUID(),
+          requestId,
           expectedRevision: (await live(sessionId)).revision,
           text,
         };
-        const sent =
-          channel === "desktop"
-            ? await service.localRequest("/send", body)
-            : await http("/send", body);
-        expect(sent).toMatchObject({ status: 200, body: { accepted: true } });
-        const inputs = frames().filter((row) => row.type === "user");
-        expect(inputs.map((row) => digest(row.message.content))).toEqual([digest(text)]);
+        const { promise: completed, resolve: complete } = Promise.withResolvers<boolean>();
+        const cancel = () => complete(false);
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", cancel, { once: true });
+        const publish = SessionStreamHub.prototype.publish;
+        const published = vi
+          .spyOn(SessionStreamHub.prototype, "publish")
+          .mockImplementation(function (id, type, payload, live, textItem) {
+            publish.call(this, id, type, payload, live, textItem);
+            if (
+              id === sessionId &&
+              type === "item-upsert" &&
+              payload.turn_id === requestId &&
+              (payload.turn_meta as { outcome?: string } | undefined)?.outcome === "completed"
+            )
+              complete(true);
+          });
+        try {
+          const sent =
+            channel === "desktop"
+              ? await service.localRequest("/send", body)
+              : await http("/send", body);
+          expect(sent).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+          expect(await completed).toBe(true);
+          const inputs = frames().filter((row) => row.type === "user");
+          expect(inputs.map((row) => [row.uuid, digest(row.message.content)])).toEqual([
+            [requestId, digest(text)],
+          ]);
+        } finally {
+          published.mockRestore();
+          signal?.removeEventListener("abort", cancel);
+        }
       },
     );
 

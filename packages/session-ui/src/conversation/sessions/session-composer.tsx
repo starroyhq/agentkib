@@ -1,5 +1,4 @@
 import {
-  sessionMessageFits,
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
@@ -56,7 +55,7 @@ import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
-import { historyMessageText, validHistoryMessage } from "../history/history-reference-model";
+import { validHistoryMessage } from "../history/history-reference-model";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -793,7 +792,6 @@ export function SessionComposer({
   const stopping =
     !runningReady &&
     canStop &&
-    (valid || sessionMessageFits(historyMessageText(draft, historyReferences), limit)) &&
     sessionStopCapabilityAllows(
       live,
       capabilities,

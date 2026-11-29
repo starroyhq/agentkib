@@ -46,6 +46,7 @@ import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
+  MAX_ACP_PROMPT_BYTES,
   initializeAcpProbe,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
@@ -104,7 +105,7 @@ const antigravityCreateSchema = z
     prompt: z
       .string()
       .min(1)
-      .refine((value) => Buffer.byteLength(value, "utf8") <= 65_536),
+      .refine((value) => Buffer.byteLength(value, "utf8") <= MAX_ACP_PROMPT_BYTES),
     model: z
       .string()
       .regex(/^[A-Za-z0-9._:@/+-]{1,128}$/)
@@ -387,7 +388,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       });
     }
     try {
-      return { available: true, ...(await this.#options.choices) };
+      return {
+        available: true,
+        messageTextLimitBytes: MAX_ACP_PROMPT_BYTES,
+        ...(await this.#options.choices),
+      };
     } catch (error) {
       return {
         available: false,

@@ -1,9 +1,14 @@
 import { isIPv4 } from "node:net";
-import { isConversationReadStateMark } from "@agentkib/runtime-protocol";
+import {
+  isConversationReadStateMark,
+  PEER_RESPONSE_CAPABILITIES,
+} from "@agentkib/runtime-protocol";
 import type { RemoteRequest } from "../../../src/core/remote-types";
 import { requireObject } from "./validation";
 
-export function requireRemoteRequest(value: unknown): RemoteRequest {
+export function requireRemoteRequest(
+  value: unknown,
+): RemoteRequest & { accepts?: typeof PEER_RESPONSE_CAPABILITIES } {
   const input = requireObject(value, "remote request");
   const text = (key: string, max: number): string => {
     const value = input[key];
@@ -62,9 +67,13 @@ export function requireRemoteRequest(value: unknown): RemoteRequest {
     case "disconnect":
     case "remove":
     case "revoke":
-    case "catalog":
       only("id");
       return { operation: input.operation, id: text("id", 256) };
+    case "catalog":
+      only("id");
+      // The renderer and its IPC handler ship together. A shared runtime may
+      // also serve an older control desktop whose request omits the declaration.
+      return { operation: "catalog", id: text("id", 256), accepts: PEER_RESPONSE_CAPABILITIES };
     case "read-state":
       only("id", "sessionId");
       return { operation: "read-state", id: text("id", 256), sessionId: text("sessionId", 256) };
@@ -99,6 +108,7 @@ export function requireRemoteRequest(value: unknown): RemoteRequest {
         sessionId: text("sessionId", 256),
         cursor,
         limit: input.limit as number | undefined,
+        accepts: PEER_RESPONSE_CAPABILITIES,
       };
     }
     default:

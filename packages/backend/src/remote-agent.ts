@@ -1,5 +1,7 @@
 import {
   isConversationReadStateMark,
+  isPeerResponseDeclaration,
+  peerResponseCapabilities,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
   REMOTE_ERROR_CODES,
@@ -682,6 +684,8 @@ export class RemoteAgent {
         throw new Error("invalid cursor");
       body = { op: "events", session_id: sessionId, cursor: value.cursor ?? null, limit };
     }
+    if ((body.op === "catalog" || body.op === "events") && isPeerResponseDeclaration(value.accepts))
+      body.accepts = value.accepts;
     const generation = this.#generation;
     let result;
     try {
@@ -800,6 +804,7 @@ export class RemoteAgent {
     };
     guardWrite?.(authorize);
     if (op === "catalog") {
+      const { agents } = peerResponseCapabilities(request.accepts);
       // A directory assembled across ownership changes may carry an old workspace ID.
       for (let attempt = 0; attempt < 2; attempt++) {
         const stamp = this.scopeStamp();
@@ -810,7 +815,7 @@ export class RemoteAgent {
         guardWrite?.(() => {
           if (!current()) throw new RemotePeerScopeError("request-failed");
         });
-        let catalog: unknown;
+        let catalog;
         try {
           catalog = await this.#catalog();
         } catch (error) {
@@ -819,7 +824,18 @@ export class RemoteAgent {
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
-        return catalog;
+        const incompleteSources = catalog.incompleteSources.filter(({ agent }) =>
+          agents.has(agent),
+        );
+        return {
+          ...catalog,
+          complete: incompleteSources.length === 0,
+          incompleteSources,
+          ...(catalog.sourceIssues && {
+            sourceIssues: catalog.sourceIssues.filter(({ agent }) => agents.has(agent)),
+          }),
+          sessions: catalog.sessions.filter(({ agent }) => agents.has(agent)),
+        };
       }
       throw new RemotePeerScopeError("request-failed");
     }
@@ -998,7 +1014,12 @@ export class RemoteAgent {
     )
       throw new Error("limit");
     const params = { sessionId, cursor: request.cursor ?? null, limit: request.limit };
-    return () => this.readers.events(params);
+    const { eventKinds } = peerResponseCapabilities(request.accepts);
+    return async () => {
+      const page = await this.readers.events(params);
+      // Keep the underlying page cursor and warnings even when no rows survive.
+      return { ...page, events: page.events.filter(({ kind }) => eventKinds.has(kind)) };
+    };
   }
   #touchDevice(id: string) {
     const next = structuredClone(this.#config);

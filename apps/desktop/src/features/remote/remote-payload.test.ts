@@ -10,6 +10,12 @@ const session = {
   sidechain: false,
   availability: "readable",
 };
+const event = {
+  id: "event",
+  kind: "user-message",
+  attachment_count: 0,
+  truncated: false,
+};
 describe("remote payload validation", () => {
   it("keeps valid git worktree facts and drops malformed ones without rejecting the catalog", () => {
     const checkout = {
@@ -70,31 +76,27 @@ describe("remote payload validation", () => {
     "999999-01-01T00:00:00Z",
     123,
     {},
-  ])("rejects malformed timestamps on every remote date field: %s", (value) => {
+  ])("discards rows with malformed timestamps on any date field: %s", (value) => {
     for (const field of ["created_at", "updated_at"]) {
-      expect(() =>
-        parseRemoteCatalog({ workspaces: [workspace], sessions: [{ ...session, [field]: value }] }),
-      ).toThrow("REMOTE_INVALID_RESPONSE");
+      const parsed = parseRemoteCatalog({
+        workspaces: [workspace],
+        sessions: [{ ...session, id: "malformed", [field]: value }, session],
+      });
+      expect(parsed.sessions.map((item) => item.id)).toEqual([session.id]);
     }
     for (const field of ["last_active_at", "last_scanned_at"]) {
-      expect(() =>
-        parseRemoteCatalog({ workspaces: [{ ...workspace, [field]: value }], sessions: [] }),
-      ).toThrow("REMOTE_INVALID_RESPONSE");
+      const parsed = parseRemoteCatalog({
+        workspaces: [{ ...workspace, id: "malformed", [field]: value }, workspace],
+        sessions: [session, { ...session, id: "orphan", workspace_id: "malformed" }],
+      });
+      expect(parsed.workspaces.map((item) => item.id)).toEqual([workspace.id]);
+      expect(parsed.sessions.map((item) => item.id)).toEqual([session.id]);
     }
-    expect(() =>
-      parseRemoteEvents({
-        events: [
-          {
-            id: "e",
-            kind: "user-message",
-            timestamp: value,
-            attachment_count: 0,
-            truncated: false,
-          },
-        ],
-        warnings: [],
-      }),
-    ).toThrow("REMOTE_INVALID_RESPONSE");
+    const parsed = parseRemoteEvents({
+      events: [{ ...event, id: "malformed", timestamp: value }, event],
+      warnings: [],
+    });
+    expect(parsed.events.map((item) => item.id)).toEqual([event.id]);
   });
   it.each([
     undefined,
@@ -123,7 +125,7 @@ describe("remote payload validation", () => {
         new Intl.DateTimeFormat("en-US").format(new Date(event.timestamp!)),
       ).not.toThrow();
   });
-  it("accepts a mixed catalog of all supported history providers", () => {
+  it("accepts all ten current history providers and omits a future Agent", () => {
     const agents = [
       "codex",
       "claude-code",
@@ -132,11 +134,18 @@ describe("remote payload validation", () => {
       "open-claw",
       "hermes",
       "grok-build",
+      "cursor",
+      "deepseek-harness",
+      "devin",
     ];
     const result = parseRemoteCatalog({
       workspaces: [workspace],
-      sessions: agents.map((agent) => ({ ...session, id: agent, agent })),
+      sessions: [
+        ...agents.map((agent) => ({ ...session, id: agent, agent })),
+        { ...session, id: "future", agent: "future-agent" },
+      ],
     });
+    expect(result.sessions).toHaveLength(10);
     expect(result.sessions.map((item) => item.agent)).toEqual(agents);
   });
   it("preserves whitelisted turn metadata and degrades old or unknown phases", () => {
@@ -162,9 +171,9 @@ describe("remote payload validation", () => {
       expect(parsed).not.toHaveProperty("remote");
     }
     expect(parseRemoteEvents({ events: [event], warnings: [] }).events[0].turn_id).toBeUndefined();
-    expect(() =>
-      parseRemoteEvents({ events: [{ ...event, turn_id: "t".repeat(257) }], warnings: [] }),
-    ).toThrow("REMOTE_INVALID_RESPONSE");
+    expect(
+      parseRemoteEvents({ events: [{ ...event, turn_id: "t".repeat(257) }], warnings: [] }).events,
+    ).toEqual([]);
   });
   it("accepts OpenCode and removes self-referential source relationships", () => {
     const result = parseRemoteCatalog({
@@ -273,34 +282,85 @@ describe("remote payload validation", () => {
   });
   it.each([
     { workspaces: null, sessions: [] },
-    { workspaces: [workspace], sessions: [{ ...session, agent: "unknown-agent" }] },
-    { workspaces: [workspace], sessions: [{ ...session, id: {} }] },
+    { workspaces: [workspace], sessions: null },
     { workspaces: [workspace, workspace], sessions: [] },
     { workspaces: [workspace], sessions: [session, session] },
-    { workspaces: [], sessions: [session] },
-    { workspaces: [workspace], sessions: [{ ...session, origin: {} }] },
-    { workspaces: [workspace], sessions: [{ ...session, spawned_by_session_id: "" }] },
-    { workspaces: [workspace], sessions: [{ ...session, forked_from_session_id: {} }] },
-  ])("rejects invalid and ambiguous directory records", (input) => {
+  ])("rejects invalid directory envelopes and ambiguous IDs", (input) => {
     expect(() => parseRemoteCatalog(input)).toThrow("REMOTE_INVALID_RESPONSE");
   });
-  it("rejects invalid event content and excessive page sizes", () => {
-    const event = {
-      id: "e",
-      kind: "user-message",
-      content: {},
-      attachment_count: 0,
-      truncated: false,
-    };
-    expect(() => parseRemoteEvents({ events: [event], warnings: [] })).toThrow(
+
+  it("drops invalid session rows and orphans while preserving unrelated rows", () => {
+    const result = parseRemoteCatalog({
+      workspaces: [null, workspace, { ...workspace, id: "bad-workspace", path: false }],
+      sessions: [
+        { ...session, id: {} },
+        { ...session, id: "orphan", workspace_id: "bad-workspace" },
+        { ...session, id: "unknown-workspace", workspace_id: "unknown" },
+        { ...session, id: "origin", origin: {} },
+        { ...session, id: "spawn", spawned_by_session_id: "" },
+        { ...session, id: "fork", forked_from_session_id: {} },
+        session,
+      ],
+    });
+    expect(result.workspaces.map((item) => item.id)).toEqual([workspace.id]);
+    expect(result.sessions.map((item) => item.id)).toEqual([session.id]);
+  });
+
+  it("keeps compaction boundaries and skips unknown or malformed event rows", () => {
+    const parsed = parseRemoteEvents({
+      events: [
+        event,
+        { ...event, id: "future", kind: "future-event" },
+        { ...event, id: "bad-content", content: {} },
+        {
+          ...event,
+          id: "boundary",
+          kind: "compaction-boundary",
+          compaction_trigger: "manual",
+          timestamp: "2026-09-08T09:52:47Z",
+        },
+        {
+          ...event,
+          id: "unknown-trigger",
+          kind: "compaction-boundary",
+          compaction_trigger: "future-trigger",
+        },
+      ],
+      next_cursor: "older",
+      warnings: ["fixture-warning"],
+    });
+    expect(parsed.events.map(({ id }) => id)).toEqual([event.id, "boundary", "unknown-trigger"]);
+    expect(parsed.events[1]).toMatchObject({
+      kind: "compaction-boundary",
+      compaction_trigger: "manual",
+      timestamp: "2026-09-08T09:52:47Z",
+    });
+    expect(parsed.events[2].compaction_trigger).toBeUndefined();
+    expect(parsed.next_cursor).toBe("older");
+    expect(parsed.warnings).toEqual(["fixture-warning"]);
+  });
+
+  it("checks limits on the input before discarding malformed rows", () => {
+    const excessive = Array.from({ length: 20_001 }, () => null);
+    expect(() => parseRemoteCatalog({ workspaces: excessive, sessions: [] })).toThrow(
+      "REMOTE_INVALID_RESPONSE",
+    );
+    expect(() => parseRemoteCatalog({ workspaces: [workspace], sessions: excessive })).toThrow(
       "REMOTE_INVALID_RESPONSE",
     );
     expect(() =>
-      parseRemoteEvents({
-        events: Array.from({ length: 101 }, (_, i) => ({ ...event, id: String(i), content: "ok" })),
-        warnings: [],
-      }),
+      parseRemoteEvents({ events: Array.from({ length: 101 }, () => null), warnings: [] }),
     ).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
+  it("rejects bad history envelopes and duplicate events", () => {
+    for (const input of [
+      { events: null, warnings: [] },
+      { events: [], warnings: [null] },
+      { events: [], warnings: [], next_cursor: false },
+      { events: [event, event], warnings: [] },
+    ])
+      expect(() => parseRemoteEvents(input)).toThrow("REMOTE_INVALID_RESPONSE");
     expect(
       parseRemoteEvents({ events: [], warnings: [], next_cursor: null }).next_cursor,
     ).toBeUndefined();

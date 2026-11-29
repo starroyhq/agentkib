@@ -38,7 +38,9 @@ describe("local runtime diagnostics report", () => {
       ndjson(
         row("catalog-read-stage", { stage: "git", durationMs: 10, ...meta }),
         row("catalog-read-stage", { stage: meta.sessionId, durationMs: 1 }),
-        row("catalog-invalidation", { reason: "orchestration", count: 3, ...meta }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "full", count: 3, ...meta }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "reconcile", count: 2 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: meta.deviceId, count: 1 }),
         row("catalog-read", { caller: "remote", count: 4, ...meta }),
         row("catalog-read", { caller: meta.deviceId, count: 1 }),
         row("request", {
@@ -57,7 +59,8 @@ describe("local runtime diagnostics report", () => {
       previous!,
       ndjson(
         row("catalog-read-stage", { stage: "git", durationMs: 2 }),
-        row("catalog-invalidation", { reason: "orchestration", count: 7 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "full", count: 7 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "reconcile", count: 11 }),
         row("catalog-read", { caller: "remote", count: 1 }),
       ),
     );
@@ -65,12 +68,12 @@ describe("local runtime diagnostics report", () => {
     const result = await readRuntimeDiagnostics(directory);
     expect(result.trace.catalog).toEqual({
       stages: [{ stage: "git", count: 2, totalDurationMs: 12, maxDurationMs: 10 }],
-      invalidations: { orchestration: 10 },
+      invalidations: { full: { "session-publish": 10 }, reconcile: { "session-publish": 13 } },
       reads: { remote: 5 },
     });
     expect(result.trace.requests).toMatchObject([{ operation: "schedule-list", count: 1 }]);
     expect(result.recentEventLoopDelays).toEqual([delay]);
-    expect(result.trace.ignoredLines).toBe(3);
+    expect(result.trace.ignoredLines).toBe(4);
     expect(JSON.stringify(result)).not.toContain("private");
   });
 

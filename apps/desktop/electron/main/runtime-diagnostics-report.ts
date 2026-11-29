@@ -144,7 +144,10 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const sqlite = new Map<string, SqliteSummary>();
   const push = new Map<string, PushSummary>();
   const catalogStages = new Map<CatalogStage, CatalogStageSummary>();
-  const catalogInvalidations = new Map<CatalogInvalidation["reason"], number>();
+  const catalogInvalidations: Record<
+    CatalogInvalidation["mode"],
+    Map<CatalogInvalidation["reason"], number>
+  > = { full: new Map(), reconcile: new Map() };
   const catalogReads = new Map<CatalogRead["caller"], number>();
   const seenFiles = new Set<string>();
   const counts = {
@@ -244,7 +247,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           summary.maxDurationMs = Math.max(summary.maxDurationMs, row.durationMs);
           catalogStages.set(row.stage, summary);
         } else if (row.kind === "catalog-invalidation") {
-          addCount(catalogInvalidations, row.reason, row.count);
+          addCount(catalogInvalidations[row.mode], row.reason, row.count);
         } else if (row.kind === "catalog-read") {
           addCount(catalogReads, row.caller, row.count);
         } else if (row.kind === "push") {
@@ -313,7 +316,10 @@ export async function readRuntimeDiagnostics(dataDir: string) {
       partialRequests,
       catalog: {
         stages: [...catalogStages.values()],
-        invalidations: Object.fromEntries(catalogInvalidations),
+        invalidations: {
+          full: Object.fromEntries(catalogInvalidations.full),
+          reconcile: Object.fromEntries(catalogInvalidations.reconcile),
+        },
         reads: Object.fromEntries(catalogReads),
       },
       sqlite: [...sqlite.values()],

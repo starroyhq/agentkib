@@ -108,6 +108,7 @@ export const REMOTE_CAPABILITIES = {
     "context-doctor",
     "changesets",
     "catalog",
+    "catalog-read-caller",
     "session-scope-proof",
     "memory",
     "native-memory",

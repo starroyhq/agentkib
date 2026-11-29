@@ -18,6 +18,8 @@ export const catalogInvalidationReasons = [
   "patch-limit",
 ] as const;
 
+export const catalogInvalidationModes = ["full", "reconcile"] as const;
+
 const catalogReadCallers = [
   "ui-refresh",
   "stream-reconcile",
@@ -29,16 +31,22 @@ const catalogReadCallers = [
 
 export type CatalogReadStage = (typeof catalogReadStages)[number];
 export type CatalogInvalidationReason = (typeof catalogInvalidationReasons)[number];
+export type CatalogInvalidationMode = (typeof catalogInvalidationModes)[number];
 export type CatalogReadCaller = (typeof catalogReadCallers)[number];
 
 export type CatalogReadTraceEvent =
   | { kind: "catalog-read-stage"; stage: CatalogReadStage; durationMs: number }
-  | { kind: "catalog-invalidation"; reason: CatalogInvalidationReason; count: number }
+  | {
+      kind: "catalog-invalidation";
+      reason: CatalogInvalidationReason;
+      mode: CatalogInvalidationMode;
+      count: number;
+    }
   | { kind: "catalog-read"; caller: CatalogReadCaller; count: number };
 
 interface CatalogReadTrace {
   readonly reads: Map<CatalogReadCaller, number>;
-  readonly invalidations: Map<CatalogInvalidationReason, number>;
+  readonly invalidations: Record<CatalogInvalidationMode, Map<CatalogInvalidationReason, number>>;
   readonly record: (event: CatalogReadTraceEvent) => void;
 }
 
@@ -49,14 +57,21 @@ export function catalogReadCaller(value: unknown): CatalogReadCaller | undefined
 }
 
 export function observeCatalogReadTrace(record: (event: CatalogReadTraceEvent) => void) {
-  const trace: CatalogReadTrace = { reads: new Map(), invalidations: new Map(), record };
+  const trace: CatalogReadTrace = {
+    reads: new Map(),
+    invalidations: { full: new Map(), reconcile: new Map() },
+    record,
+  };
   active = trace;
   const flush = () => {
     for (const [caller, count] of trace.reads) emit(trace, { kind: "catalog-read", caller, count });
     trace.reads.clear();
-    for (const [reason, count] of trace.invalidations)
-      emit(trace, { kind: "catalog-invalidation", reason, count });
-    trace.invalidations.clear();
+    for (const mode of catalogInvalidationModes) {
+      const counts = trace.invalidations[mode];
+      for (const [reason, count] of counts)
+        emit(trace, { kind: "catalog-invalidation", reason, mode, count });
+      counts.clear();
+    }
   };
   return {
     flush,
@@ -84,9 +99,16 @@ export function recordCatalogRead(caller: CatalogReadCaller): void {
   if (active && catalogReadCallers.includes(caller)) increment(active.reads, caller);
 }
 
-export function recordCatalogInvalidation(reason: CatalogInvalidationReason): void {
-  if (active && catalogInvalidationReasons.includes(reason))
-    increment(active.invalidations, reason);
+export function recordCatalogInvalidation(
+  reason: CatalogInvalidationReason,
+  mode: CatalogInvalidationMode,
+): void {
+  if (
+    active &&
+    catalogInvalidationReasons.includes(reason) &&
+    catalogInvalidationModes.includes(mode)
+  )
+    increment(active.invalidations[mode], reason);
 }
 
 export function catalogReadTraceEnabled(): boolean {

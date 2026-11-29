@@ -294,7 +294,7 @@ export class TypeScriptBackend {
   #catalogRead = new SessionCatalogRead();
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged(reason: CatalogInvalidationReason, full = true) {
-    recordCatalogInvalidation(reason);
+    recordCatalogInvalidation(reason, full ? "full" : "reconcile");
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
   }

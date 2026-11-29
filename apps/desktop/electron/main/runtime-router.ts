@@ -45,6 +45,24 @@ import {
   type RuntimeStop,
 } from "./runtime-host";
 
+/** Legacy shared backends reject catalog caller metadata. */
+function withoutCatalogCaller(params: unknown): unknown {
+  if (!params || typeof params !== "object" || !("host" in params)) return params;
+  const { host } = params;
+  if (!host || typeof host !== "object" || !("request" in host)) return params;
+  const { request } = host;
+  if (
+    !request ||
+    typeof request !== "object" ||
+    !("operation" in request) ||
+    request.operation !== "catalog" ||
+    !("catalogCaller" in request)
+  )
+    return params;
+  const { catalogCaller: _caller, ...catalog } = request;
+  return { ...params, host: { ...host, request: catalog } };
+}
+
 /** Own each method explicitly; failures are returned to the caller without replay. */
 export class RuntimeRouter extends EventEmitter implements RuntimeHost {
   #state: RuntimeHostState = "stopping";
@@ -198,8 +216,12 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       return this.typescript.request<TResult>(method, params);
     if (method === RUNTIME_METHODS.controlReceipt)
       return this.typescript.request<TResult>(method, params);
-    if (method === RUNTIME_METHODS.sessionRequest)
-      return this.typescript.request<TResult>(method, params);
+    if (method === RUNTIME_METHODS.sessionRequest) {
+      const backendParams = this.#typescriptHandshake?.capabilities.includes("catalog-read-caller")
+        ? params
+        : withoutCatalogCaller(params);
+      return this.typescript.request<TResult>(method, backendParams);
+    }
 
     // Keep the old entry points' admission rules when accepting older callers.
     // The canonical channel lets the backend own operation validation.

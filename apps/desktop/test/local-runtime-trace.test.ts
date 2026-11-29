@@ -23,6 +23,7 @@ import {
   recordCatalogInvalidation,
   recordCatalogRead,
   startCatalogReadStage,
+  type CatalogInvalidationMode,
   type CatalogInvalidationReason,
   type CatalogReadCaller,
   type CatalogReadTraceEvent,
@@ -66,7 +67,7 @@ it("does not read the clock for catalog observation when diagnostics are inactiv
   try {
     expect(catalogReadTraceEnabled()).toBe(false);
     recordCatalogRead("ui-refresh");
-    recordCatalogInvalidation("registration");
+    recordCatalogInvalidation("registration", "full");
     finishCatalogReadStage("ledger", startCatalogReadStage());
     expect(now).not.toHaveBeenCalled();
   } finally {
@@ -83,8 +84,11 @@ it("flushes fixed catalog counters and records stage delays without identifiers"
     recordCatalogRead("remote");
     recordCatalogRead("remote");
     recordCatalogRead("private-device" as CatalogReadCaller);
-    recordCatalogInvalidation("read-state");
-    recordCatalogInvalidation("private-workspace" as CatalogInvalidationReason);
+    recordCatalogInvalidation("session-publish", "full");
+    recordCatalogInvalidation("session-publish", "reconcile");
+    recordCatalogInvalidation("session-publish", "reconcile");
+    recordCatalogInvalidation("private-workspace" as CatalogInvalidationReason, "full");
+    recordCatalogInvalidation("session-publish", "private-mode" as CatalogInvalidationMode);
     const ledger = startCatalogReadStage();
     now.mockReturnValue(3);
     finishCatalogReadStage("ledger", ledger);
@@ -114,7 +118,22 @@ it("flushes fixed catalog counters and records stage delays without identifiers"
     { v: 1, at: 0, kind: "catalog-read-stage", stage: "ledger", durationMs: 2 },
     { v: 1, at: 0, kind: "catalog-read-stage", stage: "git", durationMs: 4 },
     { v: 1, at: 0, kind: "catalog-read", caller: "remote", count: 2 },
-    { v: 1, at: 0, kind: "catalog-invalidation", reason: "read-state", count: 1 },
+    {
+      v: 1,
+      at: 0,
+      kind: "catalog-invalidation",
+      reason: "session-publish",
+      mode: "full",
+      count: 1,
+    },
+    {
+      v: 1,
+      at: 0,
+      kind: "catalog-invalidation",
+      reason: "session-publish",
+      mode: "reconcile",
+      count: 2,
+    },
     { v: 1, at: 0, kind: "catalog-read", caller: "pin", count: 2 },
     { v: 1, at: 0, kind: "catalog-read", caller: "ui-refresh", count: 1 },
   ]);

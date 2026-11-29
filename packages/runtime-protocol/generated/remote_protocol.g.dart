@@ -113,6 +113,7 @@ abstract final class AgentKibRemoteContract {
       "context-doctor",
       "changesets",
       "catalog",
+      "catalog-read-caller",
       "session-scope-proof",
       "memory",
       "native-memory",

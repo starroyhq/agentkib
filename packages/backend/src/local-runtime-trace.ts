@@ -12,6 +12,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   catalogInvalidationReasons,
+  catalogInvalidationModes,
   catalogReadCaller,
   catalogReadStages,
   type CatalogReadTraceEvent,
@@ -376,8 +377,9 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     }
     case "catalog-invalidation": {
       const reason = catalogInvalidationReasons.find((entry) => entry === value.reason);
-      if (reason && counter(value.count) && value.count > 0)
-        return { kind: "catalog-invalidation", reason, count: value.count };
+      const mode = catalogInvalidationModes.find((entry) => entry === value.mode);
+      if (reason && mode && counter(value.count) && value.count > 0)
+        return { kind: "catalog-invalidation", reason, mode, count: value.count };
       break;
     }
     case "catalog-read": {

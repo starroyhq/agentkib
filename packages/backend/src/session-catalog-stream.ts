@@ -267,7 +267,7 @@ function patch(updates: CatalogUpdate[]): CatalogPayload {
 }
 
 function patchLimit(): typeof CATALOG_DOMAIN {
-  recordCatalogInvalidation("patch-limit");
+  recordCatalogInvalidation("patch-limit", "full");
   return CATALOG_DOMAIN;
 }
 
@@ -309,12 +309,12 @@ export class SessionCatalogStream {
     // External activity also carries a verified native turn identity. Reconcile
     // before replacing it with a different owner or dropping the external turn.
     if (row.externalTurn) {
-      recordCatalogInvalidation("session-publish");
+      recordCatalogInvalidation("session-publish", "reconcile");
       this.invalidate(undefined, false);
       return;
     }
     if (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES) {
-      recordCatalogInvalidation("patch-limit");
+      recordCatalogInvalidation("patch-limit", "full");
       this.invalidate();
       return;
     }

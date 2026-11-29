@@ -35,6 +35,7 @@ import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
@@ -483,6 +484,41 @@ describe.skipIf(process.platform !== "darwin")(
       } finally {
         if (fixture.directory) rmSync(fixture.directory, { recursive: true, force: true });
       }
+    });
+
+    it("shares a completed directory projection with paired display reads while keeping scope reads fresh", async () => {
+      const request = vi.spyOn(WebReadRequests.prototype, "request");
+      const projections = () =>
+        request.mock.calls.filter(([params]) => params.operation === "catalog").length;
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId: "",
+      });
+      expect(subscription.events[0]?.payload.live).toMatchObject({
+        sessions: [expect.objectContaining({ id: sessionId })],
+      });
+      expect(projections()).toBe(1);
+      await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+        subscriptionId: subscription.subscriptionId,
+      });
+
+      const display = await http<{ sessions: ConversationSessionSummary[] }>("/catalog");
+      expect(display.status).toBe(200);
+      expect(display.body.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(1);
+
+      const scoped = await rpc<{ sessions: ConversationSessionSummary[] }>(
+        RUNTIME_METHODS.sessionRequest,
+        { host: { request: { operation: "catalog", readerScope: "local" } } },
+      );
+      expect(scoped.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(2);
+
+      const assignment = await rpc<{ sessions: ConversationSessionSummary[] }>(
+        RUNTIME_METHODS.sessionRequest,
+        { host: { request: { operation: "catalog", assignmentScopeCheck: true } } },
+      );
+      expect(assignment.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(3);
     });
 
     it("distinguishes an unregistered workspace from an unindexed session during automatic pairing", async () => {

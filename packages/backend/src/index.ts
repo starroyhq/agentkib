@@ -294,7 +294,9 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
-  #catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
+  #catalogScope = () => this.#scope.stamp();
+  #catalogIndex = () => this.#sessionIndex?.generation();
+  #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
@@ -381,7 +383,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
-    this.#catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
+    this.#catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
@@ -1419,7 +1421,7 @@ export class TypeScriptBackend {
             this.#webRead?.observeSession(sessionId);
             this.#claudeManaged?.observeSession(sessionId);
           },
-          () => this.#scope.stamp(),
+          this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
         this.#remoteAgent = new RemoteAgent(
@@ -2949,7 +2951,7 @@ export class TypeScriptBackend {
     );
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
-    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
+    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay, catalogDisplay } = options;
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);
@@ -2998,7 +3000,7 @@ export class TypeScriptBackend {
       const handled = this.#dshSessionProvider.legacy(params.operation, params);
       if (handled !== undefined) return handled;
     }
-    return this.#requestWebSession(params, restrictCodexNativePolicy);
+    return this.#requestWebSession(params, restrictCodexNativePolicy, catalogDisplay);
   }
 
   #approvalAuditTarget(sessionId: string): ApprovalAuditTarget | undefined {
@@ -3221,7 +3223,7 @@ export class TypeScriptBackend {
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
   }
 
-  #requestWebSession(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
+  #requestWebSession(params: Record<string, unknown>, restrictPolicy = false, display = false) {
     if (params.operation === "session-pin") {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
@@ -3305,7 +3307,7 @@ export class TypeScriptBackend {
     if (["capabilities", "inspect"].includes(String(params.operation)))
       return this.#withWebRead((owner) => owner.managedQuery(params));
     if (params.operation === "resume")
-      return this.#withWebRead((owner) => owner.managedResume(params, restrictCodexNativePolicy));
+      return this.#withWebRead((owner) => owner.managedResume(params, restrictPolicy));
     if (params.operation === "unarchive")
       return this.#withWebRead((owner) => owner.managedUnarchive(params));
     if (params.operation === "delete")
@@ -3338,11 +3340,11 @@ export class TypeScriptBackend {
         "terminals-clean",
       ].includes(String(params.operation))
     )
-      return this.#codexControl(params, restrictCodexNativePolicy);
+      return this.#codexControl(params, restrictPolicy);
     if (params.operation !== "catalog" || Object.keys(params).length !== 1)
       return this.#withWebRead((owner) => owner.request(params));
     return this.#catalogRead
-      .read(() => this.#readCatalog(params), assignmentScopeCheck)
+      .read(() => this.#readCatalog(params), { fresh: assignmentScopeCheck, display })
       .then((value) => {
         if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
         return { ...value, sessions: this.#readStates!.project(value.sessions, readerScope) };
@@ -3727,12 +3729,10 @@ export class TypeScriptBackend {
     if (contentInvalidated || endedSessionState(type, live ?? payload, observationOnly))
       this.#historySearch?.refresh(sessionId);
   }
-
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
 }
-
 function localCostProvider(value: unknown): "codex" | "claude" {
   if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
   return value;

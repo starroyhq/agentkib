@@ -15,6 +15,7 @@ import {
 import { nativeApprovalRules } from "@agentkib/backend/approval-rule-providers";
 import { LocalRuntimeTrace } from "@agentkib/backend/local-runtime-trace";
 import { webAdminReply } from "./web/admin-errors";
+import { attachHostScopeReplica } from "./web/scope-runtime";
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
@@ -70,7 +71,6 @@ import {
   QUIT_WORK_RESULTS_CHANGED,
   type QuitWorkDecision,
   type QuitWorkPreview,
-  SCOPE_CHANGED_NOTIFICATION,
 } from "@agentkib/runtime-protocol";
 import type { QuitRequest } from "../api";
 import { readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
@@ -349,8 +349,15 @@ async function startApplication(): Promise<void> {
   });
   const selectedRuntimeHost: RuntimeHost = new RuntimeRouter(typescriptHost, profile.dataDir);
   runtimeHost = selectedRuntimeHost;
+  // 本机与 LAN 两个 Web 服务共用同一个 runtime 与控制栅栏，只有传输和数据目录不同。
+  const sharedControl = createWebControlState();
+  const scopeReplica = attachHostScopeReplica(selectedRuntimeHost, requestWhenRuntimeReady, () => {
+    sharedControl.claudeScheduler?.authorizationChanged();
+    conversationHub?.scopesChanged();
+  });
   const scopeShadow = new SessionScopeShadow({
     runtime: () => runtimeHandshake,
+    watermark: () => scopeReplica()?.watermark(),
     request: (params) => typescriptHost.requestScopeShadow(params),
     record: (event) => webRequestTrace?.record(event),
   });
@@ -388,15 +395,12 @@ async function startApplication(): Promise<void> {
     process.stderr.write(`AgentKib runtime entered a crash loop: ${error.message}\n`);
   });
 
-  // 本机与 LAN 两个 Web 服务共用同一个 runtime 与控制栅栏，只有传输和数据目录不同。
-  const sharedControl = createWebControlState();
   conversationHub = new ConversationHub((method, params) => {
     if (!runtimeHandshake) return Promise.reject(new Error("runtime_unavailable"));
     return requireRuntime().request(method, params);
   });
   selectedRuntimeHost.on("notification", (method: string, params: unknown) => {
-    if (method === SCOPE_CHANGED_NOTIFICATION) scopeShadow.observe(params);
-    else if (method === LOCAL_RUNTIME_PRESENCE_CHANGED && usesSharedRuntime) {
+    if (method === LOCAL_RUNTIME_PRESENCE_CHANGED && usesSharedRuntime) {
       if (isRuntimePresence(params)) {
         runtimePresence = params;
         applyRuntimeClientRole();
@@ -443,6 +447,7 @@ async function startApplication(): Promise<void> {
     conversationHub,
     desktopOrigin: devServerUrl ? new URL(devServerUrl).origin : "app://bundle",
     sharedControl,
+    scopeReplica,
     receiptRequest: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.controlReceipt, params),
     workspaceRequest: () =>
       requestWhenRuntimeReady<{ id: string; name: string; path: string }[]>(

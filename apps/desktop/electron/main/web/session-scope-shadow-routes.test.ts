@@ -151,6 +151,7 @@ async function fixture(withShadow = true) {
   const shadow = vi.fn(() => shadowResult.promise);
   const scopeShadow = new SessionScopeShadow({
     runtime: () => ({ boot, capabilities: supported ? ["session-scope-proof"] : [] }),
+    watermark,
     request: shadow,
     record,
   });
@@ -194,12 +195,10 @@ async function fixture(withShadow = true) {
     recorded: recorded.promise,
     enable: () => {
       supported = true;
-      scopeShadow.observe(watermark());
     },
     move: () => {
       binding = outside;
       attribution++;
-      scopeShadow.observe(watermark());
     },
     denyShadow: (detail = "access-changed") =>
       shadowResult.reject(
@@ -244,6 +243,7 @@ it.each(routeCases)(
     f.settleShadow();
     expect(await f.recorded).toEqual({
       kind: "session-scope-shadow",
+      tier: "full",
       operation,
       outcome: "match",
     });
@@ -311,8 +311,9 @@ it("keeps the foreground denial and skips the probe after an in-flight workspace
   expect(response.body).not.toContain("native:one");
   expect(await f.recorded).toEqual({
     kind: "session-scope-shadow",
+    tier: "full",
     operation: "read-state",
-    outcome: "inconclusive",
+    outcome: "window",
   });
   expect(f.shadow).not.toHaveBeenCalled();
 });
@@ -326,7 +327,7 @@ it("discards a newer workspace proof after the foreground response was sent", as
   expect(f.shadow).toHaveBeenCalledOnce();
   f.move();
   f.settleShadow();
-  expect(await f.recorded).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.recorded).toMatchObject({ outcome: "window" });
 });
 
 it.each(["revoked", "expired"] as const)(
@@ -347,14 +348,15 @@ it.each(["revoked", "expired"] as const)(
     expect(response.body).not.toContain("native:one");
     expect(await f.recorded).toEqual({
       kind: "session-scope-shadow",
+      tier: "full",
       operation: "read-state",
-      outcome: "inconclusive",
+      outcome: "window",
     });
     expect(f.shadow).not.toHaveBeenCalled();
   },
 );
 
-it("records an older runtime proof as inconclusive without changing the current response", async () => {
+it("records an older runtime proof as outside the comparison window without changing the current response", async () => {
   const f = await fixture();
   const before = await f.http(routes[0][1]);
   f.enable();
@@ -362,8 +364,9 @@ it("records an older runtime proof as inconclusive without changing the current 
   f.settleShadow("previous-runtime");
   expect(await f.recorded).toEqual({
     kind: "session-scope-shadow",
+    tier: "full",
     operation: "read-state",
-    outcome: "inconclusive",
+    outcome: "window",
   });
 });
 
@@ -387,8 +390,9 @@ it("preserves restricted Codex capabilities without comparing an unstamped denia
   f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized);
   expect(await f.recorded).toEqual({
     kind: "session-scope-shadow",
+    tier: "allowlist",
     operation: "capabilities",
-    outcome: "inconclusive",
+    outcome: "skipped",
   });
 });
 
@@ -439,10 +443,12 @@ it("compares the five GETs over a modeled 59-workspace, 3086-session catalog", a
     match: 0,
     "shadow-wider": 0,
     "current-wider": 0,
-    inconclusive: 0,
+    window: 0,
+    skipped: 0,
   };
   const scopeShadow = new SessionScopeShadow({
     runtime: () => ({ boot, capabilities: olderRuntime ? [] : ["session-scope-proof"] }),
+    watermark: () => ({ boot, registry: 2, attribution: 2 }),
     request: shadow,
     record: ({ outcome }) => {
       counts[outcome]++;
@@ -471,10 +477,9 @@ it("compares the five GETs over a modeled 59-workspace, 3086-session catalog", a
       const before = await http(url);
       expect(before.status, url).toBe(status);
       olderRuntime = false;
-      scopeShadow.observe({ boot, registry: 2, attribution: 2 });
       finished = deferred<ShadowScopeOutcome>();
       expect(await http(url)).toEqual(before);
-      expect(await finished.promise, url).toBe(status === 200 ? "match" : "inconclusive");
+      expect(await finished.promise, url).toBe(status === 200 ? "match" : "skipped");
     }
   }
   responseBoot = "earlier-runtime";
@@ -482,12 +487,13 @@ it("compares the five GETs over a modeled 59-workspace, 3086-session catalog", a
   const stale = await http(routes[0][1].replace(sessionId, sessions[0]!.id));
   expect(stale.status).toBe(200);
   expect(stale.body).toBe(JSON.stringify(readState));
-  expect(await finished.promise).toBe("inconclusive");
+  expect(await finished.promise).toBe("window");
   expect(shadow).toHaveBeenCalledTimes(21);
   expect(counts).toEqual({
     match: 10,
     "shadow-wider": 0,
     "current-wider": 0,
-    inconclusive: 11,
+    skipped: 10,
+    window: 1,
   });
 });

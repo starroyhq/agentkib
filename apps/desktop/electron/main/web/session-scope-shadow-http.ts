@@ -78,14 +78,16 @@ export function beginShadowRead(
     workspaces: readonly string[] | undefined;
     allRegistered: boolean;
     codexOnly: boolean;
+    lan: boolean;
   },
 ): void {
   const candidate = shadow && shadowReadInput(path, url);
   if (!shadow || !candidate) return;
   shadow.begin(key, candidate.operation, candidate.sessionId, () => {
-    const { stamp, workspaces, allRegistered, codexOnly } = authorize();
+    const { stamp, workspaces, allRegistered, codexOnly, lan } = authorize();
     return {
       stamp,
+      tier: lan ? "lan" : allRegistered ? "full" : "allowlist",
       claim: {
         workspaces: allRegistered ? "registered" : (workspaces ?? []),
         ...(codexOnly ? { agents: ["codex"] } : {}),

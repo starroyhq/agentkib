@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CONTRACT, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeRequestError } from "../runtime-host";
 import { HttpError } from "./http-error";
@@ -50,6 +50,7 @@ function deferred<Value>() {
 function fixture(
   initialClaim: ShadowScopeClaim = { workspaces: [workspaceId], agents: [agent] },
   seedWatermark = true,
+  tier: "full" | "allowlist" | "lan" = "allowlist",
 ) {
   const entered = deferred<ShadowScopeEnvelope>();
   const runtimeReply = deferred<unknown>();
@@ -58,20 +59,27 @@ function fixture(
     boot,
     capabilities: ["session-scope-proof"],
   };
+  let watermark: ScopeStamp | undefined = seedWatermark
+    ? { boot, registry: 1, attribution: 1 }
+    : undefined;
   let stamp = "device:one/epoch:initial";
   let claim = initialClaim;
   let revoked = false;
   const authorize = vi.fn(() => {
     if (revoked) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    return { stamp, claim };
+    return { stamp, claim, tier };
   });
   const request = vi.fn((envelope: ShadowScopeEnvelope) => {
     entered.resolve(envelope);
     return runtimeReply.promise;
   });
   const record = vi.fn((event: unknown) => completed.resolve(event));
-  const shadow = new SessionScopeShadow({ runtime: () => runtime, request, record });
-  if (seedWatermark) shadow.observe({ boot, registry: 1, attribution: 1 });
+  const shadow = new SessionScopeShadow({
+    runtime: () => runtime,
+    watermark: () => watermark,
+    request,
+    record,
+  });
   const key = {};
   const start = (operation: ShadowScopeOperation = "read-state", target = sessionId) =>
     shadow.begin(key, operation, target, authorize);
@@ -83,6 +91,9 @@ function fixture(
     record,
     request,
     shadow,
+    observe: (stamp: ScopeStamp) => {
+      watermark = stamp;
+    },
     start,
     settle: runtimeReply.resolve,
     reject: runtimeReply.reject,
@@ -106,7 +117,6 @@ it.each([undefined, { boot, capabilities: [] }, { capabilities: ["session-scope-
   (runtime) => {
     const f = fixture();
     f.runtime(runtime);
-    f.shadow.observe(null);
     f.start();
     f.shadow.complete(f.key, true);
     expect(f.authorize).not.toHaveBeenCalled();
@@ -132,6 +142,7 @@ it.each<ShadowScopeOperation>(["read-state", "live", "capabilities", "events", "
     f.settle(reply({ ...metadata, privateField: "ignore this field" }));
     expect(await f.completed).toEqual({
       kind: "session-scope-shadow",
+      tier: "allowlist",
       operation: op,
       outcome: "match",
     });
@@ -153,7 +164,7 @@ it.each(["in foreground", "during probe"] as const)(
   async (when) => {
     const f = fixture();
     f.start();
-    const move = () => f.shadow.observe({ boot, registry: 1, attribution: 2 });
+    const move = () => f.observe({ boot, registry: 1, attribution: 2 });
     if (when === "in foreground") move();
     f.shadow.complete(f.key, false);
     if (when === "during probe") {
@@ -161,7 +172,7 @@ it.each(["in foreground", "during probe"] as const)(
       move();
       f.settle(reply(metadata, binding, 1, 2));
     } else expect(f.request).not.toHaveBeenCalled();
-    expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+    expect(await f.completed).toMatchObject({ outcome: "window" });
   },
 );
 
@@ -183,7 +194,7 @@ it("skips comparison when the claim changes even if the host stamp stays the sam
   f.start();
   f.scope({ workspaces: [] });
   f.shadow.complete(f.key, false);
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
@@ -195,7 +206,7 @@ it.each([
   f.start();
   change(f);
   f.shadow.complete(f.key, true);
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
@@ -204,7 +215,7 @@ it.each([
   ["epoch change", (f: ReturnType<typeof fixture>) => f.bumpGrant()],
   [
     "registry advance",
-    (f: ReturnType<typeof fixture>) => f.shadow.observe({ boot, registry: 2, attribution: 1 }),
+    (f: ReturnType<typeof fixture>) => f.observe({ boot, registry: 2, attribution: 1 }),
   ],
 ] as const)("does not compare across %s after foreground egress", async (_, change) => {
   const f = fixture();
@@ -213,15 +224,15 @@ it.each([
   await f.entered;
   change(f);
   f.settle(reply());
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
 });
 
-it("does not read for an already revoked device", async () => {
+it("does not sample an already revoked device", () => {
   const f = fixture();
   f.revoke();
   f.start();
   f.shadow.complete(f.key, false);
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(f.record).not.toHaveBeenCalled();
   expect(f.request).not.toHaveBeenCalled();
 });
 
@@ -230,7 +241,7 @@ it("does not dispatch after a revocation between observation and a queued probe"
   f.start();
   f.shadow.complete(f.key, false);
   f.revoke();
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
@@ -239,16 +250,16 @@ it("does not dispatch with an older scope when the host claim changes before the
   f.start();
   f.shadow.complete(f.key, false);
   f.scope({ workspaces: [] });
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
 it.each([
-  ["workspace_not_authorized", "not-dispatched", "inconclusive"],
-  ["access-changed", undefined, "inconclusive"],
-  ["workspace_not_authorized", undefined, "inconclusive"],
-  ["queue-full", "not-dispatched", "inconclusive"],
-  ["session-image-unavailable", undefined, "inconclusive"],
+  ["workspace_not_authorized", "not-dispatched", "skipped"],
+  ["access-changed", undefined, "skipped"],
+  ["workspace_not_authorized", undefined, "skipped"],
+  ["queue-full", "not-dispatched", "skipped"],
+  ["session-image-unavailable", undefined, "skipped"],
 ] as const)(
   "does not infer a stamped decision from IPC fault %s (%s)",
   async (detail, stage, outcome) => {
@@ -265,7 +276,71 @@ it.each([
     );
     expect(await f.completed).toEqual({
       kind: "session-scope-shadow",
+      tier: "allowlist",
       operation: "read-state",
+      outcome,
+    });
+  },
+);
+
+it.each(["alias", "binding-conflict", "ambiguous-registration", "outside-claim"] as const)(
+  "counts stable %s refusals whether the old path allowed or denied",
+  async (reason) => {
+    for (const allowed of [true, false]) {
+      const f = fixture(undefined, true, "lan");
+      f.start("events");
+      f.shadow.complete(f.key, allowed);
+      await f.entered;
+      f.reject(
+        new RuntimeRequestError({
+          code: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.rpcCode,
+          message: "AgentKib command failed",
+          data: {
+            detail: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.detail,
+            stage: "not-dispatched",
+            scope: { boot, registry: 1, attribution: 1 },
+            scopeReason: reason,
+          },
+        }),
+      );
+      expect(await f.completed).toEqual({
+        kind: "session-scope-shadow",
+        tier: "lan",
+        operation: "events",
+        outcome: allowed ? "current-wider" : "match",
+        refusal: reason,
+      });
+    }
+  },
+);
+
+it.each([
+  [1, "alias: private session", "skipped"],
+  [2, "binding-conflict", "window"],
+  [2, undefined, "window"],
+] as const)(
+  "checks the stamp and fixed code on refusals (%s, %s)",
+  async (registry, reason, outcome) => {
+    const f = fixture(undefined, true, "full");
+    f.start("live");
+    f.shadow.complete(f.key, true);
+    await f.entered;
+    f.reject(
+      new RuntimeRequestError({
+        code: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.rpcCode,
+        message: "AgentKib command failed",
+        data: {
+          detail: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.detail,
+          stage: "not-dispatched",
+          scope: { boot, registry, attribution: 1 },
+          scopeReason: reason,
+        },
+      }),
+    );
+    expect(await f.completed).toEqual({
+      kind: "session-scope-shadow",
+      operation: "live",
+      tier: "full",
       outcome,
     });
   },
@@ -277,7 +352,6 @@ it.each([
   reply(metadata, { ...binding, canonical: "another-session-id" }),
   reply(metadata, { ...binding, requested: "another-request-id" }),
   reply(metadata, { ...binding, registered: false }),
-  reply(metadata, { ...binding, changed: true }),
   reply(metadata, binding, Number.NaN),
   { scope: reply().scope },
   { scope: reply().scope, result: undefined },
@@ -293,19 +367,21 @@ it.each([
     f.settle(value);
     expect(await f.completed).toEqual({
       kind: "session-scope-shadow",
+      tier: "allowlist",
       operation: "read-state",
-      outcome: "inconclusive",
+      outcome: "skipped",
     });
   },
 );
 
-it("uses the first proof only to establish a watermark for subsequent reads", async () => {
+it("waits for the replica to have a watermark before sampling", async () => {
   const f = fixture(undefined, false);
   f.start();
   f.shadow.complete(f.key, true);
-  await f.entered;
+  expect(await f.completed).toMatchObject({ outcome: "skipped" });
+  expect(f.request).not.toHaveBeenCalled();
+  f.observe({ boot, registry: 1, attribution: 1 });
   f.settle(reply());
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
 
   const next = deferred<unknown>();
   f.record.mockImplementationOnce((event) => next.resolve(event));
@@ -322,8 +398,9 @@ it("keeps unrelated RPC errors out of authorization comparisons", async () => {
   transport.reject(new Error("private transport error"));
   expect(await transport.completed).toEqual({
     kind: "session-scope-shadow",
+    tier: "allowlist",
     operation: "read-state",
-    outcome: "inconclusive",
+    outcome: "skipped",
   });
 });
 
@@ -334,35 +411,31 @@ it("does not compare a proof from a runtime that has restarted", async () => {
   await f.entered;
   f.runtime({ boot: "fixture-other-boot", capabilities: ["session-scope-proof"] });
   f.settle(reply());
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(await f.completed).toMatchObject({ outcome: "window" });
 });
 
 it.each([
   [3, 2, "match"],
-  [2, 2, "inconclusive"],
-  [3, 1, "inconclusive"],
+  [2, 2, "window"],
+  [3, 1, "window"],
 ] as const)(
-  "ignores older notifications and checks both watermark counters (%s, %s)",
+  "compares both replica version counters (%s, %s)",
   async (registry, attribution, outcome) => {
     const f = fixture();
-    f.shadow.observe({ boot, registry: 3, attribution: 2 });
+    f.observe({ boot, registry: 3, attribution: 2 });
     f.start();
     f.shadow.complete(f.key, true);
     await f.entered;
-    f.shadow.observe({ boot, registry: 3, attribution: 2 });
-    f.shadow.observe({ boot, registry: 2, attribution: 1 });
-    f.shadow.observe({ boot, registry: 10, attribution: "malformed" });
-    f.shadow.observe({ boot: "different-boot", registry: 10, attribution: 10 });
     f.settle(reply(metadata, binding, registry, attribution));
     expect(await f.completed).toMatchObject({ outcome });
   },
 );
 
-it("does not dispatch a probe for an invalid session ID", async () => {
+it("does not dispatch a probe for an invalid session ID", () => {
   const f = fixture();
   f.start("read-state", "");
   f.shadow.complete(f.key, true);
-  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(f.record).not.toHaveBeenCalled();
   expect(f.authorize).not.toHaveBeenCalled();
   expect(f.request).not.toHaveBeenCalled();
 });
@@ -393,9 +466,10 @@ it("bounds outstanding probes even if comparisons expire before their RPCs", asy
   expect(f.record.mock.calls.flat()).toEqual([
     ...Array.from({ length: 6 }, () => ({
       kind: "session-scope-shadow",
+      tier: "allowlist",
       operation: "read-state",
-      outcome: "inconclusive",
+      outcome: "skipped",
     })),
-    { kind: "session-scope-shadow", operation: "read-state", outcome: "match" },
+    { kind: "session-scope-shadow", tier: "allowlist", operation: "read-state", outcome: "match" },
   ]);
 });

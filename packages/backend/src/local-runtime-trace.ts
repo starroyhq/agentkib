@@ -182,13 +182,28 @@ const sessionScopeShadowOutcomes = [
   "match",
   "shadow-wider",
   "current-wider",
+  "skipped",
+  "window",
   "inconclusive",
 ] as const;
+const sessionScopeShadowTiers = ["full", "allowlist", "lan"] as const;
+const sessionScopeRefusals = [
+  "alias",
+  "binding-conflict",
+  "ambiguous-registration",
+  "outside-claim",
+] as const;
+
+export function sessionScopeRefusal(value: unknown) {
+  return sessionScopeRefusals.find((entry) => entry === value);
+}
 
 export interface SessionScopeShadowTrace {
   kind: "session-scope-shadow";
   operation: (typeof sessionScopeShadowOperations)[number];
   outcome: (typeof sessionScopeShadowOutcomes)[number];
+  tier?: (typeof sessionScopeShadowTiers)[number];
+  refusal?: (typeof sessionScopeRefusals)[number];
 }
 
 function scopeShadowMismatch(outcome: SessionScopeShadowTrace["outcome"]): boolean {
@@ -391,7 +406,18 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "session-scope-shadow": {
       const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
       const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
-      if (operation && outcome) return { kind: "session-scope-shadow", operation, outcome };
+      const tier = sessionScopeShadowTiers.find((entry) => entry === value.tier);
+      const refusal = sessionScopeRefusal(value.refusal);
+      if (operation && outcome)
+        return {
+          kind: "session-scope-shadow",
+          operation,
+          outcome,
+          ...(tier && { tier }),
+          ...(tier &&
+            refusal &&
+            (outcome === "match" || outcome === "current-wider") && { refusal }),
+        };
       break;
     }
     case "read-deadline": {

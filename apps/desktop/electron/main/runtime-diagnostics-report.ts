@@ -212,11 +212,18 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           if (isFailureOutcome(outcome))
             keepRecent(recentFailures, { at: row.at, ...dimensions, outcome }, RECENT_FAILURES);
         } else if (row.kind === "session-scope-shadow") {
-          const { operation, outcome } = row;
-          const key = `${operation}\0${outcome}`;
+          const { operation, outcome, tier, refusal } = row;
+          const key = `${operation}\0${outcome}\0${tier ?? ""}\0${refusal ?? ""}`;
           const summary = sessionScopeShadow.get(key);
           if (summary) summary.count++;
-          else sessionScopeShadow.set(key, { operation, outcome, count: 1 });
+          else
+            sessionScopeShadow.set(key, {
+              operation,
+              outcome,
+              ...(tier && { tier }),
+              ...(refusal && { refusal }),
+              count: 1,
+            });
         } else if (row.kind === "push") {
           const reason = row.outcome === "delivered" ? undefined : row.reason;
           const retryAt = row.outcome === "delivered" ? undefined : row.retryAt;

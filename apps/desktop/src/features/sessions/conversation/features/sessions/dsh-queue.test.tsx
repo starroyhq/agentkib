@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageLimit,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   WebClient,
@@ -15,6 +17,7 @@ import {
   resolveSessionProvider,
   sessionQueuePanel,
   SessionSendQueue,
+  useBasicSendQueue,
 } from "@agentkib/session-ui";
 import { render } from "../../desktop-reader-test-utils";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -206,6 +209,82 @@ it("routes a reorder from the basic composer to the managed queue", async () => 
     operation: "queue-reorder",
   });
 });
+
+it.each([false, true])(
+  "keeps an oversized basic queue message unsent and its edit intact (host limit advertised: %s)",
+  async (advertised) => {
+    state.capabilities!.features["queue-add"] = available;
+    state.capabilities!.provider = {
+      composer: { surface: "basic" },
+      history: { readState: false },
+      operations: { execution: false },
+      controls: ["send"],
+      contextUsage: "unsupported",
+      queue: { actions: ["list", "add", "update", "pause", "resume"] },
+    } as unknown as NonNullable<Session["capabilities"]>["provider"];
+    if (advertised) {
+      state.access!.messageTextLimitBytes = SESSION_MESSAGE_LIMITS.bytes;
+      state.live!.messageTextLimitBytes = sessionMessageLimit(undefined);
+    }
+    const limit = sessionMessageLimit(
+      state.access!.messageTextLimitBytes,
+      state.live!.messageTextLimitBytes,
+    );
+    const oversized = "中".repeat(Math.floor(limit / 3) + 1);
+    const setMessage = vi.fn();
+    function BasicQueue({ message }: { message: string }) {
+      const { action, list } = useBasicSendQueue({
+        ...state,
+        current: {
+          id: state.selected,
+          workspace_id: "workspace",
+          agent: "devin",
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+        },
+        message,
+        setMessage,
+      });
+      return (
+        <>
+          {action}
+          {list}
+        </>
+      );
+    }
+    const view = render(<BasicQueue message={oversized} />);
+    const add = screen.getByRole("button", { name: "Queue for automatic execution" });
+    expect(add).toBeDisabled();
+    fireEvent.click(add);
+    expect(setMessage).not.toHaveBeenCalled();
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit message" }));
+    const input = screen.getByRole("textbox", { name: "Message text" });
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.change(input, { target: { value: oversized } });
+    expect(input).toHaveValue(oversized);
+    expect(save).toBeDisabled();
+    fireEvent.submit(input.closest("form")!);
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+    expect(input).toHaveValue(oversized);
+
+    const queued = "中".repeat(Math.floor(limit / 3));
+    fireEvent.change(input, { target: { value: queued } });
+    expect(save).toBeEnabled();
+    await userEvent.click(save);
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-update", {
+      queuedSubmissionId: "item-1",
+      text: queued,
+    });
+    view.rerender(<BasicQueue message={queued} />);
+    expect(add).toBeEnabled();
+    await userEvent.click(add);
+    expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-add", { text: queued });
+    expect(setMessage).toHaveBeenCalledExactlyOnceWith("");
+  },
+);
 
 describe("DSH queued messages above the composer", () => {
   it("lists what waits for the next turn, steers one in or withdraws it", async () => {

@@ -1428,6 +1428,7 @@
       "approve": "approve"
     },
     "access": {
+      "messageTextLimitBytes": "messageTextLimitBytes",
       "readStateVersion": "readStateVersion",
       "readStateMarkVersion": "readStateMarkVersion",
       "sessionStateVersion": "sessionStateVersion",
@@ -1470,6 +1471,8 @@
       "context-doctor",
       "changesets",
       "catalog",
+      "catalog-display-cache",
+      "catalog-scope-proof",
       "session-scope-proof",
       "memory",
       "native-memory",

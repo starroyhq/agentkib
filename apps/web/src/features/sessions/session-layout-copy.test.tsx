@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import { catalogIncompletePhrase, presentCatalogNotUpdated } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
 import { useSession } from "@/features/conversation/web-session-context";
 import { SessionLayout } from "./session-layout";
@@ -77,6 +78,21 @@ describe("LAN error instructions", () => {
       fireEvent.click(screen.getByRole("button", { name: state.t.retry }));
       expect(state.setIncompatible).toHaveBeenCalledWith(false);
       expect(state.refresh).toHaveBeenCalledWith(true);
+    },
+  );
+});
+
+describe("shared catalog status copy", () => {
+  it.each([
+    ["zh-CN", "目录未更新", "重试"],
+    ["zh-Hant", "目錄未更新", "重試"],
+    ["en-US", "Catalog not updated", "Retry"],
+    ["ja-JP", "一覧未更新", "再試行"],
+  ] as const)(
+    "uses a short retained-directory status and retry label in %s",
+    (locale, phrase, actionLabel) => {
+      expect(presentCatalogNotUpdated(locale)).toEqual({ phrase, action: "retry", actionLabel });
+      expect(catalogIncompletePhrase(locale)).not.toBe(phrase);
     },
   );
 });

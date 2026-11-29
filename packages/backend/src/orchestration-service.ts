@@ -127,6 +127,7 @@ import {
   workerCommands,
   workerIsRunning,
   workerLimit,
+  workerMessageOperation,
   workerReason,
   workerStatus,
   type WorkerLimit,
@@ -2480,7 +2481,7 @@ export class OrchestrationService {
       const { availability } = await this.#workerEligibility(lane.sessionId, lane.agent, live);
       if (!availability.available)
         return availability.reason === REMOTE_ERROR_CODES.workerNotControllable
-          ? workerControlUnavailable(stateReason)
+          ? workerControlUnavailable(stateReason ?? workerToolReason(workerReason(live)))
           : refuse(availability.reason);
     }
     if (!live) return workerControlUnavailable(stateReason);
@@ -2549,7 +2550,7 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    const operation = running && !canWait ? (mode === "steer" ? "steer" : "queue-add") : "send";
+    const operation = workerMessageOperation(live, mode, running, canWait);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);
@@ -2607,7 +2608,6 @@ export class OrchestrationService {
       ...(waiting && { status: "waiting-for-owner", reason: CODEX_OWNER_WAIT_REASON }),
     });
   }
-
   #deferredCodexOwner(lead: Lead, lane: Lane, deviceId = lead.deviceId): DeferredCodexSendOwner {
     return {
       leadId: lead.sessionId,

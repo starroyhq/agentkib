@@ -14,6 +14,25 @@ export function workerIsRunning(status: unknown): boolean {
   );
 }
 
+export function workerMessageOperation(
+  live: Record<string, unknown>,
+  mode: "queue" | "steer",
+  running: boolean,
+  canWaitForOwner: boolean,
+): "send" | "queue-add" | "steer" {
+  if (canWaitForOwner) return "send";
+  if (running) return mode === "steer" ? "steer" : "queue-add";
+  // A terminal can accept a queue entry while its outbox prevents a direct send.
+  if (
+    mode === "queue" &&
+    live.executionMode === "claude-follower" &&
+    live.sendEnabled !== true &&
+    live.queueEnabled === true
+  )
+    return "queue-add";
+  return "send";
+}
+
 export function reasonCode(value: unknown): string | null {
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,79}$/.test(value) ? value : null;
 }

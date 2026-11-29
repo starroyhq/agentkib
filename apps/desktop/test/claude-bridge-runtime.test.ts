@@ -88,6 +88,7 @@ it("waits for an already opened Claude Worker before checking where to send", as
     () => undefined,
   );
   const live = { status: "running", executionMode: "claude-managed" };
+  vi.spyOn(provider, "executionSource").mockReturnValue(null);
   const native = vi.spyOn(provider, "native").mockResolvedValue(live);
   const first = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
   const duplicate = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
@@ -115,6 +116,7 @@ it("rechecks a late terminal exit on send only while the Worker view remains ope
     (_value, result) => result,
     () => undefined,
   );
+  vi.spyOn(provider, "executionSource").mockReturnValue(null);
   vi.spyOn(provider, "native").mockResolvedValue({ status: "running" });
   expect(await provider.adoptOpenedWorker("fixture-worker", "workspace", () => true)).toBe(false);
   await provider.workerLive("fixture-worker");
@@ -1260,7 +1262,12 @@ describe.skipIf(process.platform !== "darwin")(
       return cli;
     }
 
-    it.each(["opened after terminal exit", "still open after a backend restart"] as const)(
+    it.each([
+      "opened after terminal exit",
+      "still open after a backend restart",
+      "opened after terminal exit and later resumed in the terminal",
+      "opened after terminal exit and resumed during a Worker live read",
+    ] as const)(
       "takes over a disconnected assigned Claude Worker when %s",
       async (scenario) => {
         const cli = installScriptedCli("ak-claude-worker-adoption-");
@@ -1357,7 +1364,7 @@ describe.skipIf(process.platform !== "darwin")(
           expect(await call("worker_list")).toMatchObject({ workers: [disconnected] });
           expect(await call("worker_read", target)).toMatchObject(disconnected);
           const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
-          if (scenario === "opened after terminal exit") {
+          if (scenario !== "still open after a backend restart") {
             expect(await call("worker_send", { ...target, text: "Before opening" })).toMatchObject(
               refused,
             );
@@ -1407,6 +1414,191 @@ describe.skipIf(process.platform !== "darwin")(
               .filter(({ type }) => type === "user")
               .map(({ message }) => message.content),
           ).toEqual(["Start the scoped Worker tools", "One managed delegation"]);
+          const switchDuringRead =
+            scenario === "opened after terminal exit and resumed during a Worker live read";
+          if (
+            !switchDuringRead &&
+            scenario !== "opened after terminal exit and later resumed in the terminal"
+          )
+            return;
+
+          const text = "One terminal delegation after resuming";
+          const send = (text: string) => call("worker_send", { ...target, text });
+          const sampledManaged = Promise.withResolvers<LiveState>();
+          const resumeRead = Promise.withResolvers<void>();
+          const native = ClaudeSessionProvider.prototype.native;
+          const holdLive = switchDuringRead
+            ? vi
+                .spyOn(ClaudeSessionProvider.prototype, "native")
+                .mockImplementation(async function (this: ClaudeSessionProvider, input) {
+                  const result = await native.call(this, input);
+                  if (input.sessionId === sessionId && input.operation === "live") {
+                    sampledManaged.resolve(result as LiveState);
+                    await resumeRead.promise;
+                  }
+                  return result;
+                })
+            : undefined;
+          const duringRead = switchDuringRead ? send(text) : undefined;
+          try {
+            if (duringRead) {
+              const stale = await Promise.race([
+                sampledManaged.promise,
+                duringRead.then((result) => {
+                  throw new Error(`Worker returned before handback: ${JSON.stringify(result)}`);
+                }),
+              ]);
+              expect(stale.executionMode).toBe("claude-managed");
+            }
+            const terminalOwner = mockResumedTerminal(managedRecord);
+            const originalBinding = binding;
+            instanceId = randomUUID();
+            const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+              protocol: snapshot.protocol,
+              nativeId,
+              cwd: workspace,
+              cliVersion: snapshot.cliVersion,
+              pluginVersion: snapshot.pluginVersion,
+              nativeCapabilities: snapshot.nativeCapabilities,
+              clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+              instanceId,
+              bindingId: originalBinding.bindingId,
+            });
+            terminalOwner.mockRestore();
+            expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
+            expect(resumed.body.bindingId).toBe(originalBinding.bindingId);
+            expect(resumed.body.leaseId).not.toBe(originalBinding.leaseId);
+            expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({
+              released: true,
+            });
+            binding = resumed.body;
+            seq = 0;
+            await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+            holdLive?.mockRestore();
+            expect(await live()).toMatchObject({
+              executionMode: "claude-follower",
+              executionLocation: "terminal",
+              sendEnabled: true,
+            });
+            expect(await call("worker_list")).toMatchObject({
+              workers: [{ worker: target.worker, status: "idle" }],
+            });
+          } finally {
+            holdLive?.mockRestore();
+            resumeRead.resolve();
+          }
+          const waitForCommand = async (sent: ReturnType<typeof send>) => {
+            const offered = commands(2_000);
+            const result = await Promise.race([
+              offered,
+              sent.then((result) => {
+                expect(result, JSON.stringify(result)).toMatchObject({ accepted: true });
+                return offered;
+              }),
+            ]);
+            expect(result).toHaveLength(1);
+            return result[0]!;
+          };
+          const terminal = duringRead ?? send(text);
+          const command = await waitForCommand(terminal);
+          expect(command).toMatchObject({ kind: "send", text });
+          const turnId = randomUUID();
+          await events({ type: "turn-start", turnId, revision: 2 });
+          await accept(command, turnId, 2);
+          const dispatched = await terminal;
+          expect(dispatched).toMatchObject({
+            accepted: true,
+            operation: "send",
+            requestId: command.requestId,
+          });
+          expect(
+            await rpc(RUNTIME_METHODS.controlReceipt, {
+              requestId: dispatched.requestId,
+              deviceId: local,
+            }),
+          ).toMatchObject({ status: "accepted", executionMode: "claude-follower" });
+          expect(await call("worker_list")).toMatchObject({
+            workers: [{ worker: target.worker, status: "running" }],
+          });
+          expect(await commands()).toEqual([]);
+          expect(received).toEqual([expect.objectContaining({ kind: "send", text })]);
+          expect(cli.frames().some(({ message }) => message?.content === text)).toBe(false);
+          if (switchDuringRead) return;
+
+          await events({
+            type: "turn-complete",
+            turnId,
+            text: "Terminal reply",
+            aborted: false,
+            revision: 3,
+          });
+          await events({
+            type: "snapshot",
+            snapshot: {
+              ...snapshot,
+              instanceId,
+              revision: 4,
+              capabilities: { ...snapshot.capabilities, send: false },
+              outbox: [
+                {
+                  id: randomUUID(),
+                  kind: "queue",
+                  status: "pending",
+                  text: "Already in the terminal's queue",
+                  createdAt: Date.now(),
+                },
+              ],
+            },
+          });
+          expect(await live()).toMatchObject({
+            status: "idle",
+            sendEnabled: false,
+            queueEnabled: true,
+          });
+          const queuedText = "Queue a delegation behind waiting terminal work";
+          const queued = send(queuedText);
+          const queuedCommand = await waitForCommand(queued);
+          expect(queuedCommand).toMatchObject({ kind: "queue", text: queuedText });
+          expect(
+            await plugin(CLAUDE_BRIDGE_PATHS.results, {
+              ...lease(),
+              commandId: queuedCommand.commandId,
+              status: "accepted",
+              revision: 4,
+            }),
+          ).toMatchObject({ status: 200 });
+          expect(await queued).toMatchObject({ accepted: true, operation: "queue-add" });
+          expect(await commands()).toEqual([]);
+          expect(received).toEqual([
+            expect.objectContaining({ kind: "send", text }),
+            expect.objectContaining({ kind: "queue", text: queuedText }),
+          ]);
+          expect(cli.frames().some(({ message }) => message?.content === queuedText)).toBe(false);
+
+          await events({
+            type: "snapshot",
+            snapshot: {
+              ...snapshot,
+              instanceId,
+              revision: 5,
+              capabilities: { ...snapshot.capabilities, send: false, steer: false, queue: false },
+            },
+          });
+          const reason = REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
+          expect(await call("worker_list")).toMatchObject({
+            workers: [{ worker: target.worker, status: "unavailable", reason }],
+          });
+          expect(await call("worker_read", target)).toMatchObject({
+            status: "unavailable",
+            reason,
+          });
+          expect(await send("Cannot dispatch without a writable lease")).toMatchObject({
+            accepted: false,
+            reason: REMOTE_ERROR_CODES.workerNotControllable,
+            reasonDetail: reason,
+            controlOutcome: "not-dispatched",
+          });
+          expect(await commands()).toEqual([]);
         } finally {
           await client.close();
         }

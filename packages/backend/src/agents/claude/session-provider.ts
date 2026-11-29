@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, projectAgentRoleReason } from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
   type SessionProvider,
@@ -134,21 +134,25 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {
+    let source = this.executionSource(sessionId);
     // The terminal's exit can arrive after the desktop opens the view. Retry
     // the verified handover only from a send targeting the currently open Worker.
     const opened = this.#openedWorker;
-    if (intent === "send" && opened?.sessionId === sessionId)
+    if (!source && intent === "send" && opened?.sessionId === sessionId) {
       await this.#adoptOpenedWorker(opened).catch(() => false);
+      source = this.executionSource(sessionId);
+    }
+    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
     const live = (await this.native({
       operation: "live",
       sessionId,
       experimentalEnabled: true,
     })) as Record<string, unknown>;
-    if (
-      live.status === "idle" &&
-      this.bridge.handles(sessionId) &&
-      !this.executionSource(sessionId)
-    )
+    // Terminal resume can take ownership while the managed live read is in flight.
+    // Its revision and operation flags must come from the new bridge lease.
+    source = this.executionSource(sessionId);
+    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
       return {
         ...live,
         workerTerminalDisconnected: true,
@@ -156,6 +160,17 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         sendEnabled: false,
       };
     return live;
+  }
+
+  #terminalWorkerLive(sessionId: string) {
+    const live = this.bridge.live(sessionId, true);
+    if (live.status !== "idle" || live.terminalSend === true) return live;
+    return {
+      ...live,
+      status: "unavailable",
+      reason:
+        projectAgentRoleReason(live.reason) ?? REMOTE_ERROR_CODES.workerStaleOrDisabledControl,
+    };
   }
 
   executionSource(sessionId: string) {

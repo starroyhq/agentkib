@@ -4217,18 +4217,14 @@ export class WebAccessService {
       : this.projectClaudeCapabilities(result, latest, sessionId, verified);
     const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
     const mode = snapshotField(result, "executionMode");
-    return this.json(res, 200, {
+    const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);
+    const live =
+      session.agent !== "antigravity" || !this.options.disabledSessionProviders?.antigravity;
+    const response = {
       ...projected,
-      ...(stillAllowed && typeof mode === "string" && planModes?.includes(mode)
-        ? {
-            planProgress: {
-              live:
-                session.agent !== "antigravity" ||
-                !this.options.disabledSessionProviders?.antigravity,
-            },
-          }
-        : {}),
-    });
+      ...(planProgress && { planProgress: { live } }),
+    };
+    return this.json(res, 200, response, { capabilitiesOutsideScope: !stillAllowed });
   }
 
   private codexPermission(
@@ -6476,11 +6472,13 @@ export class WebAccessService {
     res: ConversationResponse,
     status: number,
     data: unknown,
-    compress = false,
-    maxBytes = 4 * 1024 * 1024,
+    options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
-    writeConversationJson(res, status, data, compress, maxBytes);
-    this.options.scopeShadow?.complete(res, shadowCurrentDecision(status, data));
+    writeConversationJson(res, status, data, options?.compress, options?.maxBytes);
+    this.options.scopeShadow?.complete(
+      res,
+      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
+    );
     this.requestTraces.get(res)?.respond(status, data);
   }
   private grant(
@@ -6879,8 +6877,7 @@ export class WebAccessService {
       res,
       200,
       { mimeType: image.mimeType, base64: image.base64 },
-      false,
-      12 * 1024 * 1024,
+      { maxBytes: 12 * 1024 * 1024 },
     );
   }
   private async handle(
@@ -9386,7 +9383,10 @@ export class WebAccessService {
     const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
     const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
     // Large task snapshots remain readable independently of the legacy directory size.
-    if (wantsTaskSummary) return this.json(res, 200, { taskSummary }, gzip, TASK_CATALOG_MAX_BYTES);
+    if (wantsTaskSummary) {
+      const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
+      return this.json(res, 200, { taskSummary }, options);
+    }
     if (remoteCatalog) result = projectRemoteCatalog(result);
     if (
       path === REMOTE_ROUTE.catalog &&
@@ -9400,7 +9400,7 @@ export class WebAccessService {
       if (remoteCatalog) delete catalog.orchestrationUnavailable;
       result = catalog;
     }
-    return this.json(res, 200, result, gzip);
+    return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {
     if (req.method !== "GET" && req.method !== "HEAD")

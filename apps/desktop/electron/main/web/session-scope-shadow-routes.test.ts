@@ -374,40 +374,52 @@ it("records an older runtime proof as outside the comparison window without chan
   });
 });
 
-it("preserves restricted Codex capabilities without comparing an unstamped denial", async () => {
-  const f = await fixture();
-  // Reproduce the stored shape of a paired per-workspace device.
-  f.restrict();
-  f.move();
-  const path = routes[2][1];
-  const before = await f.http(path);
-  expect(before.status).toBe(200);
-  expect(JSON.parse(before.body)).toMatchObject({ status: "idle", features: {} });
-  f.enable();
-  expect(await f.http(path)).toEqual(before);
-  expect(f.shadow).toHaveBeenCalledExactlyOnceWith({
-    host: {
-      request: { operation: "catalog-scope", sessionId },
-      scope: { workspaces: [workspaceId] },
-    },
-  });
-  f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized);
-  expect(await f.recorded).toEqual({
-    kind: "session-scope-shadow",
-    tier: "allowlist",
-    operation: "capabilities",
-    outcome: "skipped",
-  });
-});
+it.each(["managed", "codex"])(
+  "preserves restricted %s capabilities and matches a stamped scope denial",
+  async (route) => {
+    const f = await fixture();
+    f.restrict();
+    f.move();
+    f.read.mockResolvedValue({
+      status: "running",
+      executionMode: "codex-managed",
+      features: { send: { available: true }, resources: { available: true } },
+    });
+    const path = `/${route}/capabilities?sessionId=${sessionId}`;
+    const response = await f.http(path);
+    expect(response.status).toBe(200);
+    const denied = { available: false, reason: "permission_denied" };
+    expect(JSON.parse(response.body)).toEqual({
+      status: "running",
+      executionMode: "codex-managed",
+      features: { send: denied, resources: denied, context: denied },
+    });
+    f.enable();
+    expect(await f.http(path)).toEqual(response);
+    expect(f.shadow).toHaveBeenCalledExactlyOnceWith({
+      host: {
+        request: { operation: "catalog-scope", sessionId },
+        scope: { workspaces: [workspaceId], ...(route === "codex" && { agents: ["codex"] }) },
+      },
+    });
+    f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized, true);
+    expect(await f.recorded).toEqual({
+      kind: "session-scope-shadow",
+      tier: "allowlist",
+      operation: "capabilities",
+      outcome: "match",
+      refusal: "outside-claim",
+    });
+  },
+);
 
-it("counts limited legacy Codex metadata as an allowed read when the scope probe refuses it", async () => {
+it("counts in-scope read-only capabilities as allowed even if every control is denied", async () => {
   const f = await fixture();
   f.restrict();
-  f.move();
   f.enable();
   f.read.mockResolvedValueOnce({
     status: "running",
-    executionMode: "managed",
+    executionMode: "codex-managed",
     features: { send: { available: true } },
   });
   const response = await f.http(routes[2][1]);
@@ -416,13 +428,12 @@ it("counts limited legacy Codex metadata as an allowed read when the scope probe
     status: "running",
     features: { send: { available: false, reason: "permission_denied" } },
   });
-  f.denyShadow(REMOTE_ERROR_CODES.workspaceNotAuthorized, true);
+  f.settleShadow();
   expect(await f.recorded).toEqual({
     kind: "session-scope-shadow",
     tier: "allowlist",
     operation: "capabilities",
-    outcome: "current-wider",
-    refusal: "outside-claim",
+    outcome: "match",
   });
 });
 

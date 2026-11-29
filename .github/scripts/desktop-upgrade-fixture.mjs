@@ -110,7 +110,16 @@ async function webRequest(origin, route, { cookie, csrf, body } = {}) {
     redirect: "error",
     signal: AbortSignal.timeout(8_000),
   });
-  if (!response.ok) throw new Error(`Local Web ${route} returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const body = await response.json().catch(() => undefined);
+    const code = typeof body?.error === "string" && /^[a-z0-9_-]{1,80}$/.test(body.error)
+      ? body.error
+      : undefined;
+    throw Object.assign(
+      new Error(`Local Web ${route} returned HTTP ${response.status}${code ? ` (${code})` : ""}`),
+      { status: response.status, code },
+    );
+  }
   return { json: await response.json(), cookies: response.headers.getSetCookie() };
 }
 
@@ -304,7 +313,7 @@ export async function prepareUpgradeData({ page, fixture, dataDir }) {
   fixture.delegation = writeLegacyDelegation(dataDir, fixture);
 }
 
-export async function verifyUpgradeData({ fixture, dataDir }) {
+export async function verifyUpgradeData({ fixture, dataDir, startup }) {
   const access = await waitFor(
     "the new app's local Web endpoint",
     async () => {
@@ -313,6 +322,13 @@ export async function verifyUpgradeData({ fixture, dataDir }) {
         return json.bootId && json.bootId !== fixture.oldBootId ? json : null;
       } catch (error) {
         if (error instanceof TypeError || error?.name === "TimeoutError") return null;
+        // The listener can accept requests before the new runtime is ready. Keep
+        // the failures in the report and require a successful read with a new boot ID.
+        if (error?.status >= 500 && error.status < 600) {
+          startup.failures++;
+          startup.last = { status: error.status, code: error.code };
+          return null;
+        }
         throw error;
       }
     },

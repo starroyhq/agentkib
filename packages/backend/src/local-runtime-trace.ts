@@ -8,9 +8,15 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_ROUTE,
   RUNTIME_METHODS,
+  SESSION_SCOPE_REFUSAL_REASONS,
   type RemoteErrorCode,
+  type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
-import { LOCAL_RUNTIME_IDENTITY, LOCAL_RUNTIME_PRESENCE } from "./local-runtime-ipc";
+import {
+  LOCAL_RUNTIME_IDENTITY,
+  LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
+} from "./local-runtime-ipc";
 import { acquirePortableFileLease } from "./managed-session-lock";
 import {
   BACKEND_DEFAULT_MANIFEST,
@@ -167,6 +173,35 @@ export interface RuntimeReadDeadlineTrace {
   durationMs: number;
 }
 
+const sessionScopeShadowOperations = [
+  "read-state",
+  "live",
+  "capabilities",
+  "events",
+  "session-image",
+] as const;
+const sessionScopeShadowOutcomes = [
+  "match",
+  "shadow-wider",
+  "current-wider",
+  "skipped",
+  "window",
+  "inconclusive",
+] as const;
+const sessionScopeShadowTiers = ["full", "allowlist", "lan"] as const;
+
+export interface SessionScopeShadowTrace {
+  kind: "session-scope-shadow";
+  operation: (typeof sessionScopeShadowOperations)[number];
+  outcome: (typeof sessionScopeShadowOutcomes)[number];
+  tier?: (typeof sessionScopeShadowTiers)[number];
+  refusal?: SessionScopeRefusalReason;
+}
+
+function scopeShadowMismatch(outcome: SessionScopeShadowTrace["outcome"]): boolean {
+  return outcome === "shadow-wider" || outcome === "current-wider";
+}
+
 const shellEnvironmentFailures = [
   "timeout",
   "spawn-failed",
@@ -200,6 +235,7 @@ export type LocalRuntimeTraceEvent =
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | RuntimeReadDeadlineTrace
+  | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
 export type LocalRuntimeTraceRow = { v: 1; at: number } & (
@@ -212,6 +248,7 @@ const traceMethods = new Set<string>([
   ...Object.values(HISTORY_SEARCH_METHODS),
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -318,6 +355,7 @@ function duration(value: unknown): value is number {
 function context(value: Record<string, unknown> | undefined): LocalRuntimeTraceContext | undefined {
   if (!value || !isTraceMethod(value.method)) return;
   const { method, operation, session, lane } = value;
+  if (method === LOCAL_RUNTIME_SCOPE_SHADOW) return { method };
   const isOperation =
     method === LOCAL_RUNTIME_TRACE_HOST_METHOD
       ? isTraceHostOperation
@@ -357,6 +395,23 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "session-scope-shadow": {
+      const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
+      const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
+      const tier = sessionScopeShadowTiers.find((entry) => entry === value.tier);
+      const refusal = SESSION_SCOPE_REFUSAL_REASONS.find((entry) => entry === value.refusal);
+      if (operation && outcome)
+        return {
+          kind: "session-scope-shadow",
+          operation,
+          outcome,
+          ...(tier && { tier }),
+          ...(tier &&
+            refusal &&
+            (outcome === "match" || outcome === "current-wider") && { refusal }),
+        };
+      break;
+    }
     case "read-deadline": {
       const { method, phase, durationMs } = value;
       if (
@@ -543,7 +598,8 @@ export class LocalRuntimeTrace {
     if (
       this.#queue.length >= QUEUE_LIMIT &&
       event.kind !== "stall" &&
-      event.kind !== "delegation-pause"
+      event.kind !== "delegation-pause" &&
+      !(event.kind === "session-scope-shadow" && scopeShadowMismatch(event.outcome))
     ) {
       this.#addDropped(1);
       return;
@@ -552,7 +608,11 @@ export class LocalRuntimeTrace {
     if (!safe) return;
     if (this.#queue.length >= QUEUE_LIMIT) {
       const routine = this.#queue.findIndex(
-        (row) => row.kind === "request" || row.kind === "sqlite" || row.kind === "push",
+        (row) =>
+          row.kind === "request" ||
+          row.kind === "sqlite" ||
+          row.kind === "push" ||
+          (row.kind === "session-scope-shadow" && !scopeShadowMismatch(row.outcome)),
       );
       this.#queue.splice(Math.max(0, routine), 1);
       this.#addDropped(1);

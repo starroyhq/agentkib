@@ -131,6 +131,13 @@ abstract final class AgentKibRemoteContract {
     ],
   };
 
+  static const sessionMessageLimits = {
+    "legacyCharacters": 16000,
+    "legacyBytes": 16384,
+    "bytes": 655360,
+    "requestBodyBytes": 4194304,
+  };
+
   static const remoteConversationEvents = {
     "userMessage": {
       "kind": "user-message",
@@ -1740,6 +1747,10 @@ abstract final class AgentKibRemoteContract {
       "end-process": "endProcess",
       "fork": "fork",
     },
+  };
+
+  static const sessionHistoryLimits = {
+    "pageBytes": 2097152,
   };
 
   static const remoteRouteBase = "/api/web/v1";

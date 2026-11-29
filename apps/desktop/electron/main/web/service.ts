@@ -53,8 +53,7 @@ import {
   type HostControlValidationResult,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
-import { createServer, ServerResponse, type Server } from "node:http";
-import { gzipSync } from "node:zlib";
+import { createServer, type Server } from "node:http";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
@@ -143,9 +142,13 @@ import {
   responseControlOutcome,
   isConversationPath,
   isHistoryReadConversationPath,
+  readConversationJson,
+  writeConversationJson,
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
+import { beginShadowRead, shadowCurrentDecision } from "./session-scope-shadow-http";
+import type { SessionScopeShadow } from "./session-scope-shadow";
 import type { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
 import {
@@ -611,8 +614,6 @@ const WORKSPACE_SCOPED_MODES: readonly string[] = [
   "devin-print",
   "dsh-follower",
 ];
-/** 小于这个大小的回复不压缩，省下的字节抵不过压缩本身。 */
-const COMPRESSED_REPLY_MIN_BYTES = 16 * 1024;
 const TASK_CATALOG_MAX_BYTES = 32 * 1024 * 1024;
 const isAccessLevel = (value: unknown): value is WebAccessLevel =>
   value === "read" || value === "full";
@@ -729,6 +730,7 @@ export class WebAccessService {
       dataDir: string;
       staticDir: string;
       traceRequest?: (event: LocalRuntimeTraceEvent) => void;
+      scopeShadow?: SessionScopeShadow;
       sessionRequest?: (input: HostSessionRequest) => Promise<unknown>;
       historyRequest?: (method: string, params: unknown) => Promise<unknown>;
       /** In-process request fakes can supply only the session targets they implement. */
@@ -1408,6 +1410,10 @@ export class WebAccessService {
           ...responseControlOutcome(control),
         },
       };
+      this.options.scopeShadow?.complete(
+        res,
+        shadowCurrentDecision(response.status, response.body),
+      );
       this.requestTraces.error(res, error, response.status, response.body);
       return response;
     } finally {
@@ -4233,18 +4239,14 @@ export class WebAccessService {
       : this.projectClaudeCapabilities(result, latest, sessionId, verified);
     const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
     const mode = snapshotField(result, "executionMode");
-    return this.json(res, 200, {
+    const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);
+    const live =
+      session.agent !== "antigravity" || !this.options.disabledSessionProviders?.antigravity;
+    const response = {
       ...projected,
-      ...(stillAllowed && typeof mode === "string" && planModes?.includes(mode)
-        ? {
-            planProgress: {
-              live:
-                session.agent !== "antigravity" ||
-                !this.options.disabledSessionProviders?.antigravity,
-            },
-          }
-        : {}),
-    });
+      ...(planProgress && { planProgress: { live } }),
+    };
+    return this.json(res, 200, response, { capabilitiesOutsideScope: !stillAllowed });
   }
 
   private codexPermission(
@@ -6478,52 +6480,18 @@ export class WebAccessService {
         this.streams.delete(res);
       }
   }
-  /**
-   * `compress` 只由确认回复里没有凭据的调用方传入（目录）：同一回复里混有秘密和
-   * 可控内容时，压缩后的长度会泄露秘密（BREACH），所以不对所有回复开压缩。
-   * 只压缩真正的 HTTP 回复；桌面桥和 WebSocket 授权用的内存回复按 JSON 文本读取。
-   */
   private json(
     res: ConversationResponse,
     status: number,
     data: unknown,
-    compress = false,
-    maxBytes = 4 * 1024 * 1024,
+    options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
-    const body = JSON.stringify(data);
-    if (Buffer.byteLength(body) > maxBytes)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    };
-    if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
-      res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-      res.end(gzipSync(body));
-      this.requestTraces.get(res)?.respond(status, data);
-      return;
-    }
-    res.writeHead(status, headers);
-    res.end(body);
+    writeConversationJson(res, status, data, options?.compress, options?.maxBytes);
+    this.options.scopeShadow?.complete(
+      res,
+      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
+    );
     this.requestTraces.get(res)?.respond(status, data);
-  }
-  private async body(req: ConversationRequest): Promise<Record<string, unknown>> {
-    if (req.headers["content-type"]?.split(";")[0] !== "application/json")
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.jsonRequired);
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 64 * 1024) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.bodyTooLarge);
-      chunks.push(Buffer.from(chunk));
-    }
-    try {
-      const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (!value || Array.isArray(value) || typeof value !== "object") throw 0;
-      return value;
-    } catch {
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidJson);
-    }
   }
   private grant(
     hash: string,
@@ -6537,19 +6505,20 @@ export class WebAccessService {
       | "organize"
       | "settings"
       | "extendedApproval",
+    observeOnly = false,
   ) {
     if (hash === "desktop-local" && this.options.mode !== "lan") return this.localDevice;
     const credential = this.credentials.find((c) => c.hash === hash);
     const expired = credential && this.credentialExpired(credential);
-    if (expired) this.checkCredentialExpiry();
+    if (expired && !observeOnly) this.checkCredentialExpiry();
     if (!this.server || !credential || expired || this.browsers.get(hash)?.ended) {
-      this.endStreams(hash);
+      if (!observeOnly) this.endStreams(hash);
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     }
     if (this.accountLoginRequired()) {
       this.requireCloudLoginContext();
       if (!this.validCloudBinding(credential.account)) {
-        this.endStreams(hash);
+        if (!observeOnly) this.endStreams(hash);
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accountLoginRequired);
       }
     }
@@ -6560,6 +6529,26 @@ export class WebAccessService {
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
     return credential.device;
+  }
+  private shadowSessionRead(
+    res: ConversationResponse,
+    path: string,
+    url: URL,
+    hash: string,
+    codexOnly: boolean,
+  ) {
+    if (this.options.acceptanceSessionId) return;
+    const lan = this.options.mode === "lan";
+    beginShadowRead(this.options.scopeShadow, res, path, url, () => {
+      const device = this.grant(hash, undefined, true);
+      return {
+        stamp: this.grantStamp(hash),
+        workspaces: this.config.allowedWorkspaceIds,
+        allRegistered: this.isFullAccess(device),
+        codexOnly,
+        lan,
+      };
+    });
   }
   private field(value: unknown, max = 256): string {
     if (
@@ -6899,8 +6888,7 @@ export class WebAccessService {
       res,
       200,
       { mimeType: image.mimeType, base64: image.base64 },
-      false,
-      12 * 1024 * 1024,
+      { maxBytes: 12 * 1024 * 1024 },
     );
   }
   private async handle(
@@ -7291,7 +7279,7 @@ export class WebAccessService {
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         return this.json(res, 201, result);
       }
-      const body = await this.body(req);
+      const body = await readConversationJson(req);
       if (path === REMOTE_ROUTE.abandonRequest)
         return this.json(res, 200, await this.abandonOutcome(hash, body));
       if (path === REMOTE_ROUTE.approvalRulesRevoke) {
@@ -8262,6 +8250,7 @@ export class WebAccessService {
     }
     if (req.method !== "GET") throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.methodNotAllowed);
     this.grant(hash);
+    this.shadowSessionRead(res, path, url, hash, legacyCodex);
     if (path === REMOTE_ROUTE.pushPolicy || path === REMOTE_ROUTE.pushActivity) {
       if (url.search) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidNotificationQuery);
       if (!this.options.notificationPolicy)
@@ -9391,7 +9380,10 @@ export class WebAccessService {
     const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
     const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
     // Large task snapshots remain readable independently of the legacy directory size.
-    if (wantsTaskSummary) return this.json(res, 200, { taskSummary }, gzip, TASK_CATALOG_MAX_BYTES);
+    if (wantsTaskSummary) {
+      const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
+      return this.json(res, 200, { taskSummary }, options);
+    }
     if (remoteCatalog) result = projectRemoteCatalog(result);
     if (
       path === REMOTE_ROUTE.catalog &&
@@ -9405,7 +9397,7 @@ export class WebAccessService {
       if (remoteCatalog) delete catalog.orchestrationUnavailable;
       result = catalog;
     }
-    return this.json(res, 200, result, gzip);
+    return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {
     if (req.method !== "GET" && req.method !== "HEAD")

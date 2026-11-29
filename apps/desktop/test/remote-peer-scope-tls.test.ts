@@ -1,197 +1,11 @@
 // @vitest-environment node
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES, SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
-import { afterEach, expect, it, vi } from "vitest";
-import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
-import { Commands } from "../../../packages/backend/src/commands";
-import { canonicalize } from "../../../packages/backend/src/paths";
-import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
-import {
-  exchangeRemotePeer,
-  loadRemoteTlsIdentity,
-  type RemoteTlsIdentity,
-  type RemoteTlsRequestHandler,
-} from "../../../packages/backend/src/remote-tls";
-import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
-import { SessionIndex } from "../../../packages/backend/src/session-index";
-import { SessionReaders } from "../../../packages/backend/src/session-readers";
-import { BackendStore } from "../../../packages/backend/src/store";
-
-type HandlerOutcome = { result: unknown } | { error: unknown };
-const boundary = vi.hoisted(() => ({
-  wait: undefined as ((operation: unknown, outcome: HandlerOutcome) => Promise<void>) | undefined,
-}));
-vi.mock("node:os", async (original) => ({
-  ...(await original<typeof import("node:os")>()),
-  networkInterfaces: () => ({
-    fixture: [{ family: "IPv4", internal: false, address: "192.168.20.10" }],
-  }),
-}));
-vi.mock("../../../packages/backend/src/remote-tls", async (original) => {
-  const tls = await original<typeof import("../../../packages/backend/src/remote-tls")>();
-  return {
-    ...tls,
-    // Keep the TLS protocol and request handler intact while binding an isolated listener.
-    // The optional gate lets scope change after the handler settles and before TLS makes a frame.
-    listenRemoteAgent: (
-      identity: RemoteTlsIdentity,
-      _address: string,
-      handler: RemoteTlsRequestHandler,
-    ) =>
-      tls.listenRemoteAgent(
-        identity,
-        "127.0.0.1:0",
-        async (peerId, verification, request, signal, guardWrite) => {
-          let result: unknown;
-          try {
-            result = await handler(peerId, verification, request, signal, guardWrite);
-          } catch (error) {
-            await boundary.wait?.(request.op, { error });
-            throw error;
-          }
-          await boundary.wait?.(request.op, { result });
-          return result;
-        },
-        { allowLoopback: true },
-      ),
-  };
-});
-
-const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => {
-  boundary.wait = undefined;
-  vi.restoreAllMocks();
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-
-const message = "Synthetic peer history";
-const workspaceId = "fixture-workspace";
-const nativeId = "thread-0";
-
-function holdReply(operation: string) {
-  const settled = Promise.withResolvers<HandlerOutcome>();
-  const send = Promise.withResolvers<void>();
-  boundary.wait = async (requestOperation, outcome) => {
-    if (requestOperation !== operation) return;
-    settled.resolve(outcome);
-    await send.promise;
-  };
-  return { settled: settled.promise, send: send.resolve };
-}
-
-async function fixture(readStates?: ConstructorParameters<typeof RemoteAgent>[4]) {
-  const root = canonicalize(mkdtempSync(path.join(tmpdir(), "agentkib-peer-scope-tls-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  const home = path.join(root, "codex");
-  const workspace = path.join(root, "project");
-  mkdirSync(home);
-  mkdirSync(workspace);
-  const versions = new ScopeVersions(() => {});
-  const store = new BackendStore(path.join(root, "agentkib.db"), {
-    onWorkspaceRegistryChanged: versions.registryChanged,
-    onSessionAttributionChanged: versions.attributionChanged,
-  });
-  cleanups.push(() => store.close());
-  store.sql.run(
-    "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,'healthy',0)",
-    workspaceId,
-    workspace,
-    "Fixture workspace",
-  );
-  const transcript = path.join(home, `${nativeId}.jsonl`);
-  writeFileSync(
-    transcript,
-    [
-      {
-        type: "session_meta",
-        payload: { id: nativeId, cwd: workspace, source: "cli" },
-      },
-      {
-        type: "response_item",
-        payload: {
-          type: "message",
-          role: "user",
-          content: [{ type: "input_text", text: message }],
-        },
-      },
-    ]
-      .map((row) => JSON.stringify(row))
-      .join("\n") + "\n",
-  );
-  const nativeDb = new DatabaseSync(path.join(home, "state_1.sqlite"));
-  try {
-    nativeDb.exec(
-      "CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,cwd TEXT,title TEXT,source TEXT,thread_source TEXT)",
-    );
-    nativeDb
-      .prepare("INSERT INTO threads VALUES(?,?,?,?,NULL,'user')")
-      .run(nativeId, transcript, workspace, "Fixture conversation");
-  } finally {
-    nativeDb.close();
-  }
-  const environment = { CODEX_HOME: home, HOME: root, USERPROFILE: root, PATH: "" };
-  const native = new CodexSessions(environment);
-  cleanups.push(() => native.close());
-  store.sessions.sync(
-    workspaceId,
-    "codex",
-    native.list(workspace).sessions.map((item) => item.session),
-  );
-  const sessionId = store.sessions.id("codex", nativeId);
-  const commands = new Commands();
-  cleanups.push(() => commands.close());
-  const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
-  cleanups.push(() => readers.close());
-  // Use real index reads and explicit committed fixture updates, with no background file watcher.
-  const index = new SessionIndex(store.sessions, { list: readers.list.bind(readers) }, () => true);
-  cleanups.push(() => index.close());
-  const host = new RemoteAgent(root, store, readers, index, readStates, () => versions.stamp());
-  cleanups.push(() => host.close());
-  const { local } = (await host.request({
-    operation: "configure",
-    enabled: true,
-    address: "192.168.20.10:39091",
-    name: "Fixture host",
-  })) as { local: { address: string; id: string } };
-  const viewer = loadRemoteTlsIdentity(path.join(root, "viewer"));
-  const exchange = async (request: Record<string, unknown>) =>
-    (await exchangeRemotePeer(viewer, local.address, local.id, request, { allowLoopback: true }))
-      .result;
-  const { pairing_code: code } = (await host.request({ operation: "generate-code" })) as {
-    pairing_code: string;
-  };
-  const { id } = (await exchange({ op: "pair", name: "Fixture viewer", code })) as { id: string };
-  await host.request({ operation: "approve", id });
-
-  return {
-    store,
-    readers,
-    index,
-    versions,
-    sessionId,
-    exchange,
-    catalog: () => exchange({ op: "catalog" }),
-    history: (limit = 50) => exchange({ op: "events", session_id: sessionId, limit }),
-    moveToProjectless: () => {
-      writeFileSync(
-        path.join(home, ".codex-global-state.json"),
-        JSON.stringify({ "projectless-thread-ids": [nativeId] }),
-      );
-      store.sessions.sync(
-        SESSION_COLLECTIONS.projectless,
-        "codex",
-        native.list(null, { collection: "projectless" }).sessions.map((item) => item.session),
-      );
-    },
-  };
-}
+import { expect, it, vi } from "vitest";
+import { holdReply, message, peerFixture, workspaceId } from "./fixtures/remote-peer-tls";
 
 it("shares registered history through the paired TLS connection and denies it after a collection move", async () => {
-  const f = await fixture();
+  const f = await peerFixture();
   await expect(f.catalog()).resolves.toMatchObject({
     sessions: [{ id: f.sessionId, workspace_id: workspaceId }],
   });
@@ -211,7 +25,7 @@ it("shares registered history through the paired TLS connection and denies it af
 });
 
 it("withholds a provider's history page when its workspace is removed before the service rechecks scope", async () => {
-  const f = await fixture();
+  const f = await peerFixture();
   const pageRead = Promise.withResolvers<void>();
   const sendPage = Promise.withResolvers<void>();
   const read = f.readers.events.bind(f.readers);
@@ -239,7 +53,7 @@ it("withholds a provider's history page when its workspace is removed before the
 it.each(["history page", "history error"])(
   "rechecks scope at the TLS boundary after the service produced a %s",
   async (outcome) => {
-    const f = await fixture();
+    const f = await peerFixture();
     if (outcome === "history error") {
       vi.spyOn(f.readers, "events").mockRejectedValueOnce(
         new Error(REMOTE_ERROR_CODES.historyReadMissing),
@@ -263,7 +77,7 @@ it.each(["history page", "history error"])(
 );
 
 it("rechecks catalog scope at the TLS boundary after the service has returned the directory", async () => {
-  const f = await fixture();
+  const f = await peerFixture();
   const gate = holdReply("catalog");
   const response = f.catalog().catch((error: unknown) => error);
   try {
@@ -287,10 +101,8 @@ it("returns a read-state conflict if scope changes after an applied update and b
     latestResult: null,
   };
   const update = vi.fn(async () => state);
-  const f = await fixture({
-    get: async () => state,
-    update,
-    project: (rows) => rows,
+  const f = await peerFixture({
+    readStates: { get: async () => state, update, project: (rows) => rows },
   });
   const gate = holdReply("read-state-update");
   const response = f

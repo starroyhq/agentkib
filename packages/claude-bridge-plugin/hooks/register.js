@@ -1,5 +1,8 @@
 import {
+  backOffReconnect,
   discoverAgentKib,
+  fetchInitialSnapshot,
+  RECONNECT_BACKOFF_TICKS,
   runtimeReachable,
   safeAbsolute,
   safeSocket,
@@ -56,10 +59,6 @@ const MAX_STREAM = 96 * 1024;
 const MAX_OUTBOX = 20;
 const OUTBOX_PREVIEW = 2 * 1024;
 const MAX_EVENTS = 256;
-// The existing 250ms pump skips these ticks before retrying: about 1/2/4/8s.
-const RECONNECT_BACKOFF_TICKS = [3, 7, 15, 31];
-const INITIAL_SNAPSHOT_TIMEOUT_MS = 2_000;
-const MAX_PENDING_SNAPSHOT_REQUESTS = 2;
 // First discovery also needs to recover when the terminal predates AgentKib.
 // Keep looking while idle, at most once every 30s after the initial backoff.
 const AUTO_BACKOFF_TICKS = [3, 7, 15, 31, 63, 119];
@@ -1206,17 +1205,6 @@ async function request($, state, path, body, authenticated = true) {
       state.identity?.cliVersion,
     );
   return decoded;
-}
-
-async function fetchInitialSnapshot($, connection, fetch) {
-  // A native fetch can outlive the waiting deadline. Allow one overlapping retry.
-  if (connection.pendingSnapshotRequests >= MAX_PENDING_SNAPSHOT_REQUESTS)
-    throw new Error("bridge-unavailable");
-  connection.pendingSnapshotRequests++;
-  const pending = fetch().finally(() => {
-    connection.pendingSnapshotRequests--;
-  });
-  return Promise.race([pending, $.clock.sleep(INITIAL_SNAPSHOT_TIMEOUT_MS)]);
 }
 
 function connectionFrom(value) {
@@ -2451,11 +2439,6 @@ async function reportReconnectFailure($, state, generation, failure) {
       ...(failure.missingCapabilities ? { missingCapabilities: failure.missingCapabilities } : {}),
     }),
   });
-}
-
-function backOffReconnect(state) {
-  state.reconnectFailures = Math.min(state.reconnectFailures + 1, RECONNECT_BACKOFF_TICKS.length);
-  state.reconnectDelayTicks = RECONNECT_BACKOFF_TICKS[state.reconnectFailures - 1];
 }
 
 async function reconnect($, state) {

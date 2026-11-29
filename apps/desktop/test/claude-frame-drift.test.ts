@@ -49,7 +49,7 @@ const watched = (state: ClaudeRunnerState) =>
     streamText: state.streamText,
     streamItemId: state.streamItemId,
     streamItemText: state.streamItemText,
-    partial: state.partial,
+    pendingTextBlocks: [...state.textBlocks],
     approvals: state.approvals,
     questions: state.questions,
     seenRequests: [...state.seenRequests],
@@ -926,7 +926,6 @@ describe("P11, P13: whose frames are whose", () => {
       streamText: state.streamText,
       streamItemId: state.streamItemId,
       streamItemText: state.streamItemText,
-      partial: state.partial,
       activeTextBlockIndex: state.activeTextBlockIndex,
       textBlocks: [...state.textBlocks],
       textBlockSerial: state.textBlockSerial,
@@ -981,7 +980,7 @@ describe("P11, P13: whose frames are whose", () => {
     state.frame(textStart());
     state.frame(delta("Hello"));
     state.frame(finalMessage("a sub-agent said this", randomUUID(), SPAWN));
-    expect(state.partial).toBe(true);
+    expect(state.textBlocks.size).toBe(1);
     state.frame(finalMessage("Hello", randomUUID()));
     expect(state.streamText).toBe("Hello");
   });
@@ -1034,6 +1033,97 @@ describe("P11, P13: whose frames are whose", () => {
     ])
       expect(() => state.frame(frame)).not.toThrow();
     expect(state.status).toBe("idle");
+  });
+});
+
+describe("Claude SDK singleton assistant blocks", () => {
+  const messageId = "msg_synthetic_response";
+  const text = "I will check the fixture before continuing.";
+
+  function streamBlock(state: ClaudeRunnerState, index: number) {
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_start", index, content_block: { type: "text", text: "" } },
+    });
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_delta", index, delta: { type: "text_delta", text } },
+    });
+    return state.streamItemId;
+  }
+
+  function confirmBlock(state: ClaudeRunnerState, id: string, apiId = messageId) {
+    state.frame({
+      type: "assistant",
+      uuid: id,
+      message: { id: apiId, content: [{ type: "text", text }] },
+    });
+  }
+
+  function startResponse(state: ClaudeRunnerState) {
+    state.frame({
+      type: "stream_event",
+      event: { type: "message_start", message: { id: messageId } },
+    });
+  }
+
+  it("uses the original API index to retire each singleton preview even when its text repeats", () => {
+    const state = turn();
+    startResponse(state);
+    for (const index of [0, 2, 3]) {
+      const preview = streamBlock(state, index);
+      const id = randomUUID();
+      confirmBlock(state, id);
+      expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+      state.frame({ type: "stream_event", event: { type: "content_block_stop", index } });
+    }
+    expect(state.streamText).toBe(text.repeat(3));
+  });
+
+  it("retains a preview across an unrelated response confirming identical text", () => {
+    const state = turn();
+    startResponse(state);
+    const preview = streamBlock(state, 2);
+    const unrelatedId = randomUUID();
+    confirmBlock(state, unrelatedId, "msg_another_synthetic_response");
+    expect(state.finalizedTextBlocks).toEqual([
+      { index: 0, temporaryId: "", id: unrelatedId, text },
+    ]);
+    expect(state.streamItemId).toBe(preview);
+
+    const id = randomUUID();
+    confirmBlock(state, id);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+    expect(state.streamText).toBe(text.repeat(2));
+  });
+
+  it("retires a preview only after the matching text confirmation", () => {
+    const state = turn();
+    startResponse(state);
+    // The real CLI can confirm an overlapping tool block before its preceding text block.
+    const preview = streamBlock(state, 1);
+    const tool = { type: "tool_use", id: "toolu_fixture", name: "Read", input: {} };
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_start", index: 2, content_block: tool },
+    });
+    state.frame({
+      type: "assistant",
+      uuid: randomUUID(),
+      message: { id: messageId, content: [tool] },
+    });
+    state.frame({ type: "stream_event", event: { type: "content_block_stop", index: 2 } });
+    expect(state.finalizedTextBlocks).toEqual([]);
+
+    const id = randomUUID();
+    confirmBlock(state, id);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+    expect(state.streamText).toBe(text);
+
+    const anotherId = randomUUID();
+    confirmBlock(state, anotherId);
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: "", id: anotherId, text }]);
+    expect(state.streamText).toBe(text.repeat(2));
   });
 });
 

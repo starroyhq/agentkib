@@ -57,6 +57,18 @@ export function objectParams(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+export function stringField(params: Record<string, unknown>, key: string): string {
+  const value = params[key];
+  if (typeof value !== "string") invalidParams(`${key} must be a string`);
+  return value;
+}
+
+export function unsignedField(value: unknown, key: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    invalidParams(`${key} must be a nonnegative integer`);
+  return value;
+}
+
 export function parameters<T extends z.ZodType>(schema: T, value: unknown): z.infer<T> {
   const parsed = schema.safeParse(value);
   if (!parsed.success) invalidParams(parsed.error.message);

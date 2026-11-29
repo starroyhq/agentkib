@@ -12,6 +12,7 @@ import {
 } from "../session-provider";
 import { parameters, RpcFault } from "../rpc";
 import { approvalAuditContextSchema } from "./approval-audit-decisions";
+import { sessionScopeClaimSchema } from "./session-scope";
 
 export function isScopedSessionRead(operation: unknown): boolean {
   return ["desktop-events", "catalog-scope", "assignment-reply-scope"].includes(String(operation));
@@ -60,6 +61,7 @@ const hostSessionEnvelope = z.strictObject({
     // Host-derived device authorization stays outside the user's request and receipt fingerprint.
     restrictCodexNativePolicy: z.literal(true).optional(),
     approvalAudit: approvalAuditContextSchema.optional(),
+    scope: sessionScopeClaimSchema.optional(),
   }),
 });
 

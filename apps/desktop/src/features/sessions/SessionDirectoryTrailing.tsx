@@ -16,6 +16,7 @@ export function SessionDirectoryTrailing({
   sessions,
   workerSessions,
   local,
+  remoteReadStateMarkSupported,
   onChanged,
   onDeleted,
   onConnectTerminal,
@@ -29,6 +30,7 @@ export function SessionDirectoryTrailing({
   sessions: ConversationSessionSummary[];
   workerSessions: ConversationSessionSummary[];
   local: boolean;
+  remoteReadStateMarkSupported?: boolean;
   onChanged: () => void;
   onDeleted: () => void;
   onConnectTerminal: () => void;
@@ -108,6 +110,7 @@ export function SessionDirectoryTrailing({
         sessions={workerSessions}
         canPin={local && !session.remote}
         pinOnly={!local}
+        remoteReadStateMarkSupported={remoteReadStateMarkSupported}
         sidebar={{
           local,
           isMacOS: document.documentElement.dataset.platform === "macos",

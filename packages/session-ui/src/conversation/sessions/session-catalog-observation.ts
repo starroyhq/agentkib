@@ -32,6 +32,17 @@ type Observation = {
   setFailed(failed: boolean): void;
 };
 
+export type ForkNavigation = {
+  sourceId: string;
+  generation: number;
+  accessBinding: string;
+  runtimeBootId?: string;
+  requestId?: string;
+  childId?: string;
+  resolve: (id: string | undefined) => void;
+  completion?: Promise<string | undefined>;
+};
+
 export function applyScopedCatalogPatch(
   records: ConversationSessionSummary[],
   patch: ConversationCatalogPatch,
@@ -40,6 +51,20 @@ export function applyScopedCatalogPatch(
   return applyConversationCatalogPatch(records, patch, (row, previous) =>
     workspaceIds.has(row.workspace_id) ? { ...row, readState: previous?.readState } : undefined,
   );
+}
+
+export function applyCatalogReadState(
+  recordsRef: { current: ConversationSessionSummary[] | undefined },
+  sessionsRef: { current: ConversationSessionSummary[] },
+  setSessions: (value: ConversationSessionSummary[]) => void,
+  sessionId: string,
+  readState: ConversationSessionSummary["readState"],
+) {
+  const replace = (list: ConversationSessionSummary[]) =>
+    list.map((item) => (item.id === sessionId ? { ...item, readState } : item));
+  if (recordsRef.current) recordsRef.current = replace(recordsRef.current);
+  sessionsRef.current = replace(sessionsRef.current);
+  setSessions(sessionsRef.current);
 }
 
 export function changesCatalogMembership(patch: ConversationCatalogPatch) {

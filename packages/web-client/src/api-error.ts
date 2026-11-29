@@ -11,6 +11,7 @@ import {
 
 export class ApiError extends Error {
   retryAfterMs?: number;
+  unregisteredReason?: true;
 
   constructor(
     public status: number,
@@ -59,41 +60,66 @@ export function decodeApiError(
     defaultCode = REMOTE_ERROR_CODES.requestFailed,
   } = typeof options === "string" ? { path: options } : options;
   const record = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  const rawCode =
+    typeof record.code === "string" && record.code.trim()
+      ? record.code.trim()
+      : typeof record.error === "string" && record.error.trim()
+        ? record.error.trim()
+        : undefined;
+  const rawReason =
+    typeof record.reason === "string" && record.reason.trim() ? record.reason.trim() : undefined;
   const code = parseRemoteErrorCode(record.code ?? record.error);
   const outcome = record.controlOutcome;
+  const parsedReason =
+    path?.replace(/^\//, "").split("?")[0] === REMOTE_REQUEST_PATH.events
+      ? historyEventReason(status, code, record.reason)
+      : parseRemoteErrorCode(record.reason);
   const error = new ApiError(
     status,
     code ?? defaultCode,
     outcome === REMOTE_CONTROL_OUTCOMES.notDispatched || outcome === REMOTE_CONTROL_OUTCOMES.unknown
       ? outcome
       : undefined,
-    path?.replace(/^\//, "").split("?")[0] === REMOTE_REQUEST_PATH.events
-      ? historyEventReason(status, code, record.reason)
-      : parseRemoteErrorCode(record.reason),
+    parsedReason,
   );
+  if (
+    (rawCode !== undefined && code === undefined) ||
+    (rawReason !== undefined && parsedReason === undefined)
+  ) {
+    error.unregisteredReason = true;
+  }
   if (retryAfter != null) error.retryAfterMs = parseRetryAfter(retryAfter);
   return error;
 }
 
-export type ConversationHistoryFailure = { reason: RemoteErrorCode; retry: RemoteErrorRetry };
+export type ConversationHistoryFailure = {
+  reason: RemoteErrorCode;
+  retry: RemoteErrorRetry;
+  unregistered?: true;
+};
 
 const historyFailures = new Map<string, ConversationHistoryFailure>(
   Object.values(REMOTE_ERROR_CONTRACT).map(({ code, retry }) => [code, { reason: code, retry }]),
 );
-const historyReadFailed = {
+const historyReadFailed: ConversationHistoryFailure = {
   reason: REMOTE_ERROR_CONTRACT.historyReadFailed.code,
   retry: REMOTE_ERROR_CONTRACT.historyReadFailed.retry,
 };
+const unregisteredHistoryFailure: ConversationHistoryFailure = {
+  reason: REMOTE_ERROR_CONTRACT.requestFailed.code,
+  retry: "unclassified",
+  unregistered: true,
+};
 
 export function conversationHistoryFailure(error: unknown): ConversationHistoryFailure {
-  const code =
-    error instanceof ApiError
-      ? (historyEventReason(error.status, parseRemoteErrorCode(error.code), error.reason) ??
-        error.code)
-      : error instanceof Error
-        ? sessionHistoryReadReason(error.message)
-        : undefined;
-  return !code || code === REMOTE_ERROR_CODES.requestFailed
-    ? historyReadFailed
-    : (historyFailures.get(code) ?? historyReadFailed);
+  if (error instanceof ApiError) {
+    if (error.unregisteredReason) return unregisteredHistoryFailure;
+    const code =
+      historyEventReason(error.status, parseRemoteErrorCode(error.code), error.reason) ??
+      error.code;
+    if (!code || code === REMOTE_ERROR_CODES.requestFailed) return historyReadFailed;
+    return historyFailures.get(code) ?? unregisteredHistoryFailure;
+  }
+  const code = error instanceof Error ? sessionHistoryReadReason(error.message) : undefined;
+  return !code ? historyReadFailed : (historyFailures.get(code) ?? historyReadFailed);
 }

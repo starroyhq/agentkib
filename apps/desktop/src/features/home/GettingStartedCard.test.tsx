@@ -127,9 +127,11 @@ describe("GettingStartedCard", () => {
       onOpenProjectAgent: vi.fn(),
     });
 
-    expect(
-      screen.getByRole("heading", { name: tr("onboarding.foundSessions", { count: 4 }) }),
-    ).toBeVisible();
+    const foundHeading = screen.getByRole("heading", {
+      name: tr("onboarding.foundSessions", { count: 4 }),
+    });
+    expect(foundHeading).toBeVisible();
+    expect(document.querySelector("img:not(.ak-agent-image)")).toBeNull();
     expect(screen.getByText(tr("onboarding.workspaceCount", { count: 2 }))).toBeVisible();
     expect(screen.getByText("Refactor auth queue")).toBeVisible();
     expect(screen.getByText("Fix sidebar borders")).toBeVisible();
@@ -151,6 +153,8 @@ describe("GettingStartedCard", () => {
 
   it("shows workspace creation CTA when zero sessions and zero workspaces exist", () => {
     renderCard({ workspaces: [], sessions: [] });
+    expect(screen.getByRole("heading", { name: tr("onboarding.title") })).toBeVisible();
+    expect(document.querySelector("img")).toBeNull();
     expect(screen.getByRole("button", { name: tr("onboarding.addWorkspace") })).toBeVisible();
     expect(screen.getByRole("button", { name: tr("home.addScanRoot") })).toBeVisible();
     expect(screen.queryByText(tr("onboarding.readScope"))).not.toBeInTheDocument();

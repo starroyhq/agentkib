@@ -187,9 +187,13 @@ function unauthorized(scope?: ScopeStamp, scopeReason?: SessionScopeRefusalReaso
   });
 }
 
-function accessChanged(scope: ScopeStamp) {
+function accessChanged(scope: ScopeStamp, scopeReadUnavailable = false) {
   const denial = REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc;
-  return new RpcFault(denial.rpcCode, "AgentKib command failed", { detail: denial.detail, scope });
+  return new RpcFault(denial.rpcCode, "AgentKib command failed", {
+    detail: denial.detail,
+    scope,
+    ...(scopeReadUnavailable && { scopeReadUnavailable: true }),
+  });
 }
 
 export function sessionScopeTarget(
@@ -383,15 +387,7 @@ export async function runScopedSession(
       ownsWatch = false;
       return { scope: proof(owner, before, result.events[0]?.payload.terminal === true), result };
     }
-    return await runScopedOperation(
-      owner,
-      request.operation,
-      target,
-      before,
-      watch,
-      unchanged,
-      run,
-    );
+    return await runScopedOperation(owner, host, target, before, watch, unchanged, run);
   } finally {
     if (ownsWatch) watch.release();
   }
@@ -399,13 +395,17 @@ export async function runScopedSession(
 
 async function runScopedOperation(
   owner: ScopeRequestOwner,
-  operation: unknown,
+  host: HostSessionRequest & { scope: SessionScopeClaim },
   target: Target,
   before: Evidence,
   watch: ScopeWatch,
   unchanged: () => Promise<boolean>,
   run: (beforeDispatch?: ScopeDispatchCheck) => unknown,
 ): Promise<ScopedSessionReply> {
+  const {
+    scope: claim,
+    request: { operation },
+  } = host;
   let blocked: RpcFault | undefined;
   const assertCurrent = () => {
     if (!watch.current()) throw (blocked ??= unauthorized(owner.stamp()));
@@ -428,7 +428,23 @@ async function runScopedOperation(
     outcome = { ok: false, error };
   }
   if (!(await unchanged()) || !watch.current()) {
-    if (target.mode === "read" || !outcome.ok) throw accessChanged(owner.stamp());
+    if (target.mode === "read") {
+      // The sticky proof has failed, so the result always stays discarded.
+      // For these allowlisted routes, classify the denial from current target evidence
+      // without re-reading the session data or reporting the newly observed binding.
+      if (
+        claim.workspaces !== "registered" &&
+        (operation === "live" || operation === "events" || operation === "session-image")
+      ) {
+        const current = await prove(owner, claim, target).catch(() => undefined);
+        throw accessChanged(
+          owner.stamp(),
+          !current || "reason" in current || !evidenceCurrent(owner, current),
+        );
+      }
+      throw accessChanged(owner.stamp());
+    }
+    if (!outcome.ok) throw accessChanged(owner.stamp());
     return { scope: proof(owner, before, true), result: outcome.result };
   }
   if (!outcome.ok) throw outcome.error;

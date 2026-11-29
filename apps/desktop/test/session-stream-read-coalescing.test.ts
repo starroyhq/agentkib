@@ -351,36 +351,47 @@ describe("session stream snapshot reads", () => {
     },
   );
 
-  it("refreshes capabilities when a cold stream missed the end of reconciliation", async () => {
-    const history = deferred<Snapshot>();
-    const checking = { ...snapshot().live, reconciliation: { phase: "reconciling" } };
-    const failed = {
-      ...snapshot(),
-      live: {
-        ...checking,
-        reconciliation: { phase: "reconcile-failed", reason: "writer-unconfirmed" },
-      },
-    };
-    const read = vi.fn(() => history.promise).mockImplementationOnce(() => history.promise);
-    read.mockResolvedValue(failed);
-    const { hub, notify } = createHub(read);
-    const opened = hub.subscribe("session");
-    hub.publish("session", "state", checking, checking);
-    hub.publish("session", "state", failed.live, failed.live);
-    const first = await opened;
-    expect(first.events[0]?.payload).toMatchObject({ live: checking });
+  it.each([{ phase: "reconcile-failed", reason: "writer-unconfirmed" }, null])(
+    "delivers the end of reconciliation to concurrent cold subscribers with broken history (%j)",
+    async (reconciliation) => {
+      vi.useFakeTimers();
+      const history = deferred<Snapshot>();
+      const checking = { ...snapshot().live, reconciliation: { phase: "reconciling" } };
+      const settled = { ...snapshot().live, reconciliation };
+      const broken = new Error("transcript unavailable");
+      const read = vi.fn().mockRejectedValue(broken).mockReturnValueOnce(history.promise);
+      const { hub, notify } = createHub(read);
+      const first = hub.subscribe("session");
+      const second = hub.subscribe("session");
+      hub.publish("session", "state", checking, checking);
+      hub.publish("session", "invalidate", { domains: ["capabilities"] });
+      hub.publish("session", "state", settled, settled);
+      hub.publish("session", "invalidate", { domains: ["capabilities"] });
 
-    await hub.subscribe("session");
-    expect(notify.mock.calls.map(([event]) => event)).toMatchObject([
-      { subscriptionId: first.subscriptionId, type: "snapshot", payload: { live: failed.live } },
-      {
-        subscriptionId: first.subscriptionId,
-        type: "invalidate",
-        payload: { domains: ["capabilities"] },
-      },
-    ]);
-    history.resolve(failed);
-  });
+      for (const opened of await Promise.all([first, second])) {
+        expect(opened.events).toMatchObject([
+          {
+            type: "snapshot",
+            seq: 0,
+            subscriptionId: opened.subscriptionId,
+            payload: { live: settled, items: [], replaceItems: false },
+          },
+          {
+            type: "invalidate",
+            seq: 1,
+            cursor: opened.cursor,
+            subscriptionId: opened.subscriptionId,
+            payload: { domains: ["capabilities"] },
+          },
+        ]);
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+      history.reject(broken);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(notify).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not share reads across different sessions", async () => {
     const a = deferred<Snapshot>();

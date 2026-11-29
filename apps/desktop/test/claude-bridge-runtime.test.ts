@@ -25,8 +25,10 @@ import {
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
@@ -1230,6 +1232,17 @@ describe.skipIf(process.platform !== "darwin")(
       };
       writeFileSync(recordPath, JSON.stringify(record));
 
+      await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+        workspaceId: "workspace",
+        force: true,
+      });
+      const readHistory = vi.spyOn(ClaudeManagedReadOwner.prototype, "events");
+      const warm = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, { sessionId });
+      expect(JSON.stringify(warm.events[0]?.payload.items)).toContain("Synthetic original history");
+      await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId: warm.subscriptionId });
+      expect(readHistory).toHaveBeenCalledTimes(1);
+      const refreshSearch = vi.spyOn(HistorySearch.prototype, "refresh");
+
       let entered!: () => void;
       const probeEntered = new Promise<void>((resolve) => (entered = resolve));
       let release!: () => void;
@@ -1327,6 +1340,10 @@ describe.skipIf(process.platform !== "darwin")(
           status: 200,
           body: { features: { reconcile: { available: true } } },
         });
+        expect(await live()).toMatchObject({
+          reconciliation: failed,
+          settings: { available: false, applicationStatus: "unknown" },
+        });
         const history = await nextEvent(
           (event) =>
             event.type === "snapshot" &&
@@ -1334,6 +1351,8 @@ describe.skipIf(process.platform !== "darwin")(
             event.payload.items.length > 0,
         );
         expect(JSON.stringify(history.payload.items)).toContain("Synthetic original history");
+        expect(readHistory).toHaveBeenCalledTimes(1);
+        expect(refreshSearch).not.toHaveBeenCalledWith(sessionId);
       } finally {
         release();
         await attempt.catch(() => undefined);

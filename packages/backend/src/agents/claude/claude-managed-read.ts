@@ -17,7 +17,11 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
-import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state-projection";
+import {
+  projectClaudeQueue,
+  projectManagedClaudeSettings,
+  readClaudeSettingsInput,
+} from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
   claudeManagedSessionIdPattern as sessionIdPattern,
@@ -5127,34 +5131,18 @@ export class ClaudeManagedReadOwner {
     live.schedule = claudeScheduleView(host);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     if (record.released) this.#lastPermission.delete(id);
-    if (
+    const settingsUnknown =
       record.terminalHandover &&
       (record.released ||
         ownershipReason ||
-        (!runner?.hasWorker && (live.status === "outcome-unknown" || fenced("settings"))))
-    ) {
-      // The saved managed choices do not describe the current native writer.
-      live.settings = { available: false, current: {}, applicationStatus: "unknown" };
-      live.permission = { mode: null };
-      live.execution = projectSessionExecution(live, !record.released);
-      return live;
-    }
-    const options = runner?.optionsSnapshot.settingsAcknowledged
-      ? runner.optionsSnapshot
-      : host.lastConfirmedOptions?.options;
-    const confirmed =
-      live.status !== "outcome-unknown" &&
-      (!runner?.hasWorker || runner.optionsSnapshot.settingsAcknowledged) &&
-      options !== undefined &&
-      stableJson(host.lastConfirmedOptions?.selection) === stableJson(host.settings);
-    live.settings = {
-      current: options?.settings ?? { model: null, effort: null, permissionMode: null },
-      selected: host.settings,
-      applicationStatus: confirmed ? "confirmed" : "pending",
-    };
-    const permission = record.released
-      ? { mode: null }
-      : this.#permissionView(id, version, () => host.settings.permissionMode);
+        (!runner?.hasWorker && (live.status === "outcome-unknown" || fenced("settings"))));
+    live.settings = settingsUnknown
+      ? { available: false, current: {}, applicationStatus: "unknown" }
+      : projectManagedClaudeSettings(host, live.status, runner);
+    const permission =
+      settingsUnknown || record.released
+        ? { mode: null }
+        : this.#permissionView(id, version, () => host.settings.permissionMode);
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
     // Compatibility: Project Claude reconciliation on the legacy live snapshot.

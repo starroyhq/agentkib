@@ -1403,7 +1403,8 @@ export class TypeScriptBackend {
           },
           (event) => {
             this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (event.type === "invalidate") this.#historySearch?.refresh(event.sessionId);
+            if (event.type === "invalidate" && !onlyInvalidatesCapabilities(event.payload.domains))
+              this.#historySearch?.refresh(event.sessionId);
           },
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
@@ -3694,16 +3695,17 @@ export class TypeScriptBackend {
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
   ) {
+    const invalidatesContent =
+      type === "invalidate" && !onlyInvalidatesCapabilities(payload.domains);
     if (type === "invalidate") {
-      this.#childSnapshots.invalidate(sessionId || undefined);
-      this.#activitySnapshots.invalidate(sessionId || undefined);
-      this.#snapshotHistory?.invalidate(sessionId || undefined);
+      if (invalidatesContent) {
+        this.#childSnapshots.invalidate(sessionId || undefined);
+        this.#activitySnapshots.invalidate(sessionId || undefined);
+        this.#snapshotHistory?.invalidate(sessionId || undefined);
+      }
       // Claude's completion already invalidates the catalog via read-state recording.
-      if (
-        !catalogFromBridge &&
-        Array.isArray(payload.domains) &&
-        payload.domains.includes("catalog")
-      )
+      const { domains } = payload;
+      if (!catalogFromBridge && Array.isArray(domains) && domains.includes("catalog"))
         this.#catalogChanged();
     } else {
       const state = live ?? payload;
@@ -3729,7 +3731,7 @@ export class TypeScriptBackend {
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
-      type === "invalidate" ||
+      invalidatesContent ||
       (type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )
@@ -3739,6 +3741,10 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
+}
+
+function onlyInvalidatesCapabilities(domains: unknown): boolean {
+  return Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities";
 }
 
 function localCostProvider(value: unknown): "codex" | "claude" {

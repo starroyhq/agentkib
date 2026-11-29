@@ -50,7 +50,50 @@ function writeJson(file, data) {
   writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
 }
 
-function transcript(nativeId, workspace, turnId, replyId) {
+function appendTerminalTurn(save, terminal, parentUuid, turnId) {
+  // Push the entire preceding SDK turn beyond the four-MiB proof window with
+  // synthetic metadata, while keeping its original parent chain intact.
+  const padding = "x".repeat(64 * 1024);
+  for (let index = 0; index < 80; index++) {
+    save({ type: "api-request-blob", hash: `fixture-terminal-${index}`, fixturePadding: padding });
+  }
+  const current = { ...terminal, timestamp: "2025-08-14T17:30:00.000Z" };
+  const prompt = "Review the fixture checklist from the terminal.";
+  const replyId = randomUUID();
+  save({
+    ...current,
+    type: "user",
+    uuid: turnId,
+    parentUuid,
+    message: { role: "user", content: prompt },
+  });
+  save({
+    ...current,
+    type: "assistant",
+    uuid: replyId,
+    parentUuid: turnId,
+    message: {
+      id: "msg_" + replyId.replaceAll("-", ""),
+      role: "assistant",
+      model: "claude-fable-5-2",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "The fixture checklist has been reviewed." }],
+    },
+  });
+  save({
+    ...current,
+    type: "system",
+    subtype: "turn_duration",
+    uuid: randomUUID(),
+    parentUuid: replyId,
+    durationMs: 1200,
+  });
+  save({ type: "api-request-blob", hash: "fixture-terminal-request" });
+  save({ type: "session-owner" });
+  return prompt;
+}
+
+function transcript(nativeId, workspace, turnId, replyId, terminalTurnId) {
   const base = { sessionId: nativeId };
   const latest = {
     ...base,
@@ -132,14 +175,17 @@ function transcript(nativeId, workspace, turnId, replyId) {
     parentUuid: replyId,
     isMeta: false,
   });
-  save({ type: "last-prompt", lastPrompt: prompt });
+  const lastPrompt = terminalTurnId
+    ? appendTerminalTurn(save, terminal, replyId, terminalTurnId)
+    : prompt;
+  save({ type: "last-prompt", lastPrompt });
   save({ type: "custom-title", customTitle: title });
   save({ type: "ai-title", aiTitle: "Fixture checklist" });
   save({ type: "agent-name", agentName: "Fixture assistant" });
   save({ type: "mode", mode: "default" });
   save({ type: "permission-mode", permissionMode: "auto" });
   save({ type: "fixture-footer", bookkeeping: true });
-  save({ type: "fixture-close", turnCount: 2 });
+  save({ type: "fixture-close", turnCount: terminalTurnId ? 3 : 2 });
   return lines.join("");
 }
 
@@ -153,6 +199,7 @@ function stageLedger({
   previousBootId,
   turnId,
   settingsRequestId,
+  settingsRowId = null,
 }) {
   const file = path.join(privateDirectory(dataDir, "codex-managed"), "executions.sqlite");
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -177,11 +224,11 @@ function stageLedger({
       throw new Error("Shape fixture must have its own session receipts");
     }
     const insert = db.prepare(`
-      INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
-      VALUES(?,?,?,?,?,?,?,1)
+      INSERT INTO managed_commands(rowid,request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
+      VALUES(?,?,?,?,?,?,?,?,1)
     `);
     const before = { workspaceId, executionMode: mode, runtimeBootId: previousBootId };
-    const put = (requestId, operation, resolved) => {
+    const put = (requestId, operation, resolved, rowId = null) => {
       const phase = resolved ? "resolved" : "dispatched";
       const result = resolved
         ? JSON.stringify({
@@ -199,6 +246,7 @@ function stageLedger({
         ...(operation === "send" && { turnId: null }),
       });
       insert.run(
+        rowId,
         requestId,
         sessionId,
         createHash("sha256").update(requestId).digest("hex"),
@@ -210,7 +258,7 @@ function stageLedger({
     };
     for (let index = 0; index < 3; index++) put(randomUUID(), "settings", true);
     put(turnId, "send", true);
-    put(settingsRequestId, "settings", false);
+    put(settingsRequestId, "settings", false, settingsRowId);
     db.prepare("INSERT INTO claude_host_states(session_id,record) VALUES(?,?)").run(
       sessionId,
       JSON.stringify({
@@ -268,6 +316,7 @@ export function seedClaudeHandoverSettings({
   nativeId = randomUUID(),
   deviceId,
   previousBootId,
+  terminalTail = false,
 }) {
   assertFixturePaths(dataDir, home, workspace);
   if (
@@ -281,17 +330,29 @@ export function seedClaudeHandoverSettings({
   const turnId = randomUUID();
   const replyId = randomUUID();
   const settingsRequestId = randomUUID();
+  const tail = terminalTail ? { terminalTurnId: randomUUID(), settingsRowId: 715 } : undefined;
   const session = { dataDir, home, workspace, sessionId, nativeId, workspaceId };
   const project = privateDirectory(
     privateDirectory(home, "projects"),
     workspace.replace(/[^a-zA-Z0-9]/g, "-"),
   );
   const transcriptPath = path.join(project, nativeId + ".jsonl");
-  writeFileSync(transcriptPath, transcript(nativeId, workspace, turnId, replyId), {
-    flag: "wx",
-    mode: 0o600,
+  writeFileSync(
+    transcriptPath,
+    transcript(nativeId, workspace, turnId, replyId, tail?.terminalTurnId),
+    {
+      flag: "wx",
+      mode: 0o600,
+    },
+  );
+  stageLedger({
+    ...session,
+    deviceId,
+    previousBootId,
+    turnId,
+    settingsRequestId,
+    settingsRowId: tail?.settingsRowId,
   });
-  stageLedger({ ...session, deviceId, previousBootId, turnId, settingsRequestId });
   stageBinding(session);
   writeJson(path.join(privateDirectory(dataDir, "claude-managed"), sessionId + ".json"), {
     version: 1,
@@ -322,5 +383,5 @@ export function seedClaudeHandoverSettings({
     },
     completedRequests: [turnId],
   });
-  return { sessionId, nativeId, turnId, settingsRequestId, transcriptPath };
+  return { sessionId, nativeId, turnId, settingsRequestId, transcriptPath, ...tail };
 }

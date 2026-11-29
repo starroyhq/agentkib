@@ -139,6 +139,26 @@ function facts(overrides: Partial<SessionStateFacts> = {}): SessionStateFacts {
   };
 }
 
+function stateWithRecovery(input: SessionStateFacts) {
+  const { state, missingRecovery } = deriveSessionStateWithDiagnostics(input);
+  if (missingRecovery.length)
+    assert.fail(
+      JSON.stringify({ input, missingRecovery }, (_key, value) =>
+        value instanceof Set ? [...value] : value,
+      ),
+    );
+  for (const entry of Object.values(state.controls)) {
+    if (entry.state !== "disabled") continue;
+    assert.equal(
+      entry.recoveries.some(({ kind }) => kind === "terminal"),
+      terminalReasons.has(entry.reason),
+    );
+    if (entry.recoveries.some((exit) => exit.kind === "action" && exit.action === "retry"))
+      assert.equal(entry.reason, "state-unknown");
+  }
+  return state;
+}
+
 function enabledFacts(control: SessionControl): SessionStateFacts {
   if (control === "takeover") {
     return facts({
@@ -186,7 +206,7 @@ const expectedFences: Record<
 
 describe("session state v1", () => {
   it("does not allow an unrelated turn update to recover unknown ownership", () => {
-    const state = deriveSessionState(
+    const state = stateWithRecovery(
       facts({
         execution: { owner: "agentkib", evidence: "unknown" },
         recovery: hints({ turnUpdates: true }),
@@ -201,14 +221,13 @@ describe("session state v1", () => {
   });
 
   it("falls back to a read retry and surfaces a diagnostic instead of turning missing proof into terminal", () => {
-    const outcome = deriveSessionStateWithDiagnostics(
-      facts({
-        turn: rawTurn("outcome-unknown"),
-        unknownCommands: commands(["steer", "send"]),
-        recovery: hints({ receiptUpdates: new Set(["settings"]), turnUpdates: true }),
-        supported: new Set(["send"]),
-      }),
-    );
+    const input = facts({
+      turn: rawTurn("outcome-unknown"),
+      unknownCommands: commands(["steer", "send"]),
+      recovery: hints({ receiptUpdates: new Set(["settings"]), turnUpdates: true }),
+      supported: new Set(["send"]),
+    });
+    const outcome = deriveSessionStateWithDiagnostics(input);
     expect(outcome.state.controls.send).toEqual({
       state: "disabled",
       reason: "state-unknown",
@@ -218,6 +237,7 @@ describe("session state v1", () => {
       { control: "send", reason: "command-outcome-unknown" },
     ]);
     expect(outcome.state.controls.reconcile).toEqual({ state: "hidden" });
+    assert.throws(() => stateWithRecovery(input), /command-outcome-unknown/);
   });
 
   it("fences each command type in both directions and only blocks the same report", () => {
@@ -602,23 +622,94 @@ describe("session state v1", () => {
     expect(deriveSessionState(facts({ terminalModelPicker: true })).modelEntry).toBe("agentkib");
   });
 
-  it("requires a send-readiness signal even if the terminal turn already fell idle", () => {
-    const base = { ...enabledFacts("takeover"), sendPath: "awaiting-ack" as const };
-    const state = deriveSessionState({
-      ...base,
-      recovery: hints({ inputPathUpdates: new Set(["send"]) }),
-    });
-    expect(state.turn.phase).toBe("idle");
-    expect(state.controls.send).toMatchObject({
-      reason: "awaiting-send-ack",
-      recoveries: [{ kind: "automatic", signal: "control-readiness" }],
-    });
-    expect(
-      deriveSessionState({ ...base, recovery: hints({ turnUpdates: true }) }).controls.send,
-    ).toMatchObject({
-      recoveries: [{ kind: "action", action: "retry" }],
-    });
-  });
+  it.each(["desktop", "remote"] as const)(
+    "uses the actual send-readiness signal after the terminal turn falls idle on %s",
+    (surface) => {
+      const base = {
+        ...enabledFacts("takeover"),
+        surface,
+        terminalBinding: "retained",
+        sendPath: "awaiting-ack",
+      } as const;
+      const state = stateWithRecovery({
+        ...base,
+        recovery: hints({ inputPathUpdates: new Set(["send"]) }),
+      });
+      expect(state.turn.phase).toBe("idle");
+      expect(state.controls.send).toMatchObject({
+        reason: "awaiting-send-ack",
+        recoveries: [{ kind: "automatic", signal: "control-readiness" }],
+      });
+      const withoutSignal = { ...base, recovery: hints({ turnUpdates: true }) };
+      expect(deriveSessionStateWithDiagnostics(withoutSignal).missingRecovery).toContainEqual({
+        control: "send",
+        reason: "awaiting-send-ack",
+      });
+      assert.throws(() => stateWithRecovery(withoutSignal), /awaiting-send-ack/);
+    },
+  );
+
+  it.each(["desktop", "remote"] as const)(
+    "waits for an external process without guessing that it resumed a managed session on %s",
+    (surface) => {
+      const input = facts({
+        surface,
+        execution: { owner: "external", evidence: "live" },
+        managedRecord: "none",
+        managedWriter: "absent",
+        terminalBinding: "none",
+        recovery: hints({ ownershipUpdates: true }),
+      });
+      const state = stateWithRecovery(input);
+      expect(state.lease).toEqual({ state: "none", reason: null });
+      expect(state.controls.send).toMatchObject({
+        reason: "external-owner",
+        recoveries: [{ kind: "automatic", signal: "ownership-change" }],
+      });
+      const contested = stateWithRecovery({ ...input, managedRecord: "held" });
+      expect(contested.controls.send).toMatchObject({
+        reason: "lease-contested",
+        recoveries:
+          surface === "desktop"
+            ? [{ kind: "action", action: "handback" }]
+            : [{ kind: "automatic", signal: "ownership-change" }],
+      });
+      expect(contested.controls.handback.state).toBe(surface === "desktop" ? "enabled" : "hidden");
+    },
+  );
+
+  it.each(["desktop", "remote"] as const)(
+    "requires a safe, authorized recovery when process exit is unconfirmed on %s",
+    (surface) => {
+      const input = facts({
+        surface,
+        managedWriter: "cleanup-unconfirmed",
+        turn: rawTurn("outcome-unknown"),
+        recovery: hints({ canEndProcess: true, canFork: true }),
+      });
+      expect(stateWithRecovery(input).controls.send).toMatchObject({
+        reason: "writer-unconfirmed",
+        recoveries: [
+          { kind: "action", action: "end-process" },
+          { kind: "action", action: "fork" },
+        ],
+      });
+      const forkOnly = stateWithRecovery({
+        ...input,
+        permitted: new Set(controls.filter((control) => control !== "endProcess")),
+      });
+      expect(forkOnly.controls.endProcess).toMatchObject({ reason: "permission-denied" });
+      expect(forkOnly.controls.send).toMatchObject({
+        recoveries: [{ kind: "action", action: "fork" }],
+      });
+      const withoutSafeActions = { ...input, recovery: hints() };
+      expect(deriveSessionStateWithDiagnostics(withoutSafeActions).missingRecovery).toContainEqual({
+        control: "send",
+        reason: "writer-unconfirmed",
+      });
+      assert.throws(() => stateWithRecovery(withoutSafeActions), /writer-unconfirmed/);
+    },
+  );
 
   it("classifies only known operations and determines lease direction from the operation", () => {
     const scope = { requestId: "request", side: "agentkib", phase: "dispatched" } as const;
@@ -660,7 +751,7 @@ describe("session state v1", () => {
           for (const owner of owners)
             for (const level of evidence)
               for (const managedRecord of records) {
-                const { state, missingRecovery } = deriveSessionStateWithDiagnostics(
+                const state = stateWithRecovery(
                   facts({
                     surface,
                     execution: { owner, evidence: level },
@@ -670,12 +761,12 @@ describe("session state v1", () => {
                         ? "live"
                         : "absent",
                     terminalConnection: owner === "terminal" ? "live" : "none",
+                    terminalBinding: owner === "terminal" ? "retained" : "none",
                     turn: rawTurn(phase),
                     unknownCommands,
                     handover: "available",
                     terminalResumeVerified:
-                      (owner === "external" || owner === "terminal" || owner === "native-app") &&
-                      level === "live",
+                      managedRecord === "held" && owner === "terminal" && level === "live",
                     recovery: hints({
                       // These are the events the owner, lease and ledger observers deliver.
                       ownershipUpdates:
@@ -692,30 +783,6 @@ describe("session state v1", () => {
                     }),
                   }),
                 );
-                if (missingRecovery.length)
-                  assert.fail(
-                    JSON.stringify({
-                      phase,
-                      owner,
-                      level,
-                      managedRecord,
-                      unknownCommands,
-                      missingRecovery,
-                    }),
-                  );
-                for (const entry of Object.values(state.controls)) {
-                  if (entry.state !== "disabled") continue;
-                  assert.equal(
-                    entry.recoveries.some(({ kind }) => kind === "terminal"),
-                    terminalReasons.has(entry.reason),
-                  );
-                  if (
-                    entry.recoveries.some(
-                      (exit) => exit.kind === "action" && exit.action === "retry",
-                    )
-                  )
-                    assert.equal(entry.reason, "state-unknown");
-                }
                 if (state.execution.owner === "unknown" || unknownCommands.knowledge === "unknown")
                   assert.notEqual(state.controls.send.state, "enabled");
                 if (count++ % 4096 === 0) assert(parseSessionState(state));

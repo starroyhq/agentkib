@@ -4165,7 +4165,6 @@ export class WebAccessService {
     const permission = operation === "inspect" ? "manage" : undefined;
     const reserved = operation === "capabilities";
     const device = this.grant(hash, permission);
-    const stamp = this.grantStamp(hash);
     const session = await this.catalogSession(sessionId, reserved);
     const codex = session?.agent === "codex";
     if (!session || (codexOnly && !codex))
@@ -4188,6 +4187,7 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
     const result = await this.runtime(request, claudeRequest?.(request), reserved);
     const latest = this.grant(hash, permission);
+    const stamp = this.grantStamp(hash);
     const stillAllowed = await allowed(latest);
     if (this.grant(hash, permission).id !== device.id)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);

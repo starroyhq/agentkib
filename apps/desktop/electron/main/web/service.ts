@@ -72,6 +72,7 @@ import { isReadStateUpdateBody } from "./read-state-request";
 import {
   dispatchClaude,
   requestSessionWithTerminalDisplay,
+  settingsWriteStateRequest,
   terminalHandoverRefusal,
 } from "./claude-dispatch";
 import {
@@ -4971,10 +4972,7 @@ export class WebAccessService {
         body.restoreDefaults !== undefined ||
         body.resourceIds !== undefined;
       if (usesFullAccessFields) this.fullAccess(hash);
-      const read = { operation: "settings-state", sessionId };
-      const refreshModelCatalog = body.model !== undefined || typeof body.effort === "string";
-      if (capabilities.executionMode === "claude-managed")
-        Object.assign(read, { refreshModelCatalog });
+      const read = settingsWriteStateRequest(sessionId, capabilities.executionMode, body);
       const state = await this.runtime(read, undefined, true);
       const settingFields = [
         "expectedRevision",

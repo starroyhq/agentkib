@@ -17,10 +17,6 @@ import { requireUniqueContinuationWorkspace } from "./workspace-identity";
 const MAX_RECORD_BYTES = 256 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function workspaceIdentity(store: BackendStore, workspaceId: string): string {
-  return requireUniqueContinuationWorkspace(store, workspaceId).archiveWorkspaceId;
-}
-
 function safeDirectory(directory: string): void {
   let current = path.resolve(directory);
   const components: string[] = [];
@@ -93,7 +89,12 @@ export function listNativeImports(
   store: BackendStore,
   requestedWorkspaceId: string,
 ) {
-  const workspaceId = workspaceIdentity(store, requestedWorkspaceId);
+  const { archiveWorkspaceId } = requireUniqueContinuationWorkspace(store, requestedWorkspaceId);
+  return listNativeImportsAt(dataDir, archiveWorkspaceId);
+}
+
+/** The caller owns the registered workspace check; this scan needs only its archive namespace. */
+export function listNativeImportsAt(dataDir: string, workspaceId: string) {
   const workspaceHash = createHash("sha256").update(workspaceId).digest("hex").slice(0, 32);
   const root = path.join(dataDir, "continuations", workspaceHash);
   try {

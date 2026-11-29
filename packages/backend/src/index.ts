@@ -20,14 +20,12 @@ import { dshLocalReaders } from "./agents/dsh/dsh-local-readers";
 import { DshManagedRuntime, dshHome } from "./agents/dsh/dsh-managed-runtime";
 import { probeDshWriter } from "./agents/dsh/dsh-writer";
 import { DshLaneWatch, DshLeadWatch } from "./agents/dsh/dsh-lanes";
-import { listNativeImports } from "./session-native-imports";
 import {
   continueNativeImport,
   reconcileNativeImport,
   NativeImportOutcomeUnknownError,
   validateNativeImportApplicationData,
 } from "./session-native-import-owner";
-import { handoffFormat, sanitizeHandoffExport } from "./session-handoff";
 import { prepareSessionHandoff } from "./session-continuation";
 import { planSessionHandoff } from "./session-handoff-plan";
 import { applySessionHandoff } from "./session-handoff-apply";
@@ -150,9 +148,11 @@ import {
   parameters,
   RpcFault,
   rpcFailure,
+  stringField as string,
   type RpcResponse,
 } from "./rpc";
 import { mcpReadMethods } from "./runtime-mcp-methods";
+import { sessionTransferReadMethods } from "./runtime-session-transfer-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
@@ -551,6 +551,11 @@ export class TypeScriptBackend {
           worker: () => this.#nativeHistory?.mcpReads,
           hub: () => this.#mcpHub!.connectionStatus(),
           environment: () => this.environment,
+        }),
+        ...sessionTransferReadMethods({
+          store: () => this.#store!,
+          dataDir: () => this.#dataDir!,
+          work: () => this.#nativeHistory?.sessionTransferReads,
         }),
         [rpc.listActivity]: readMethod(({ limit = 200 }) => {
           if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
@@ -1593,23 +1598,12 @@ export class TypeScriptBackend {
           }),
         );
     }
-    if (method === RUNTIME_METHODS.listNativeImports) {
-      const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), params);
-      return listNativeImports(this.#dataDir!, this.#store!, workspaceId);
-    }
     if (method === RUNTIME_METHODS.planSessionMcpConnection)
       return planSessionMcpConnection(params, this.#store, { ...process.env, ...this.environment });
     if (HANDOFF_TASK_METHODS.has(method))
       return this.#handoffQueue.run((task) =>
         this.#handoffWork.run(task, () => this.#requestHandoff(method, params)),
       );
-    if (method === RUNTIME_METHODS.sanitizeSessionHandoff) {
-      const request = parameters(
-        z.object({ format: handoffFormat, editedContent: z.string() }),
-        params,
-      );
-      return sanitizeHandoffExport(request.editedContent, request.format);
-    }
     if (TYPESCRIPT_INSIGHT_METHODS.has(method)) return this.#store.insights.request(method, params);
     if (TYPESCRIPT_CATALOG_METHODS.has(method)) return this.#store.catalog.request(method, params);
     switch (method) {
@@ -3752,11 +3746,6 @@ function localCostProvider(value: unknown): "codex" | "claude" {
   return value;
 }
 
-function string(params: Record<string, unknown>, key: string): string {
-  const value = params[key];
-  if (typeof value !== "string") invalid(`${key} must be a string`);
-  return value;
-}
 function unsigned(value: unknown, key: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
     invalid(`${key} must be a nonnegative integer`);

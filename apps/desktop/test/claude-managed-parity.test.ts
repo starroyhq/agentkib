@@ -30,6 +30,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -236,6 +237,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
+    maintenanceIntervalMs?: number,
   ) => {
     const owner = new ClaudeManagedReadOwner(
       store,
@@ -257,7 +259,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         alias: () => {},
         attributionChanged,
       },
-      { backgroundTasks: () => backgroundTasks, retainedTerminalUsage, terminalHandover },
+      {
+        backgroundTasks: () => backgroundTasks,
+        retainedTerminalUsage,
+        terminalHandover,
+        maintenanceIntervalMs,
+      },
     );
     cleanups.push(() => owner.shutdown());
     return owner;
@@ -3582,6 +3589,55 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       await finished;
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+    });
+
+    it("settles a cold receipt without an open window, a schedule read, or a running worker", async () => {
+      const f = fixture();
+      const pending = await create(f.owner);
+      const untouched = await create(f.owner);
+      const deviceId = "browser-device-a";
+      const requestId = randomUUID();
+      claimManagedCommand(f.root, requestId, pending.sessionId, "original-input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: f.owner.bootId,
+      });
+      dispatchManagedCommand(f.root, requestId);
+      writeFileSync(
+        f.transcript(pending.sourceSessionId),
+        JSON.stringify({
+          type: "user",
+          uuid: requestId,
+          entrypoint: "sdk-cli",
+          sessionId: pending.sourceSessionId,
+          message: { role: "user", content: "A synthetic input that reached Claude" },
+        }) + "\n",
+      );
+      await f.owner.shutdown();
+      const probe = vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check");
+      const retired = deferred<void>();
+      const unsubscribe = observeManagedCommandResolutions(f.root, (resolved) => {
+        if (resolved === requestId) retired.resolve();
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const restarted = f.makeOwner(undefined, undefined, 60_000);
+      try {
+        await vi.advanceTimersByTimeAsync(6_000);
+        await retired.promise;
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "accepted",
+          completionObserved: false,
+        });
+        const probed = probe.mock.calls.map(([id]) => id);
+        expect(probed).toContain(pending.sourceSessionId);
+        expect(probed).not.toContain(untouched.sourceSessionId);
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+      } finally {
+        unsubscribe();
+        vi.useRealTimers();
+        await restarted.shutdown();
+      }
     });
 
     it.each(["prepared", "dispatched"] as const)(

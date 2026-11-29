@@ -24,6 +24,10 @@ import {
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  claudePendingReceiptSessions,
+  hasUnconfirmedClaudeSnapshot,
+} from "./claude-pending-receipt-sessions";
+import {
   CLAUDE_LOCKED_READS,
   CLAUDE_RECONCILIATION_TRIGGERS,
   CLAUDE_WRITE_BEFORE_RECONCILIATION,
@@ -179,7 +183,6 @@ import {
   beginManagedLedgerWrite,
   finishManagedCommand,
   readUnknownManagedCommands,
-  readUnknownManagedCommandsBySession,
   readPendingManagedCommands,
   openManagedLedger,
 } from "../../managed-ledger";
@@ -452,8 +455,20 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("invalid-Claude-continuation-timeout");
     this.#idleTimeoutMs = configuredIdle;
-    for (const id of readUnknownManagedCommandsBySession(dataDir, true)?.keys() ?? [])
-      if (this.#load(id)) this.#automaticReconciliation.remember(id);
+    this.#automaticReconciliation.start(
+      (id, finalize) =>
+        this.#sessionQueues.has(id) || this.#runners.get(id)?.hasWorker
+          ? Promise.resolve(false)
+          : this.#serializeSession(id, async () => {
+              await this.#requestLocked("live", () => undefined, id, finalize);
+              return !this.automaticReconciliationNeeded(id);
+            }),
+      () =>
+        claudePendingReceiptSessions(
+          dataDir,
+          (id) => !this.#automaticReconciliation.has(id) && this.#load(id) !== null,
+        ),
+    );
     this.#maintenanceTimer = setInterval(() => {
       if (this.#maintenance || this.#shuttingDown) return;
       this.#maintenance = this.#maintain().finally(() => {
@@ -559,7 +574,7 @@ export class ClaudeManagedReadOwner {
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
     clearInterval(this.#maintenanceTimer);
-    await this.#maintenance;
+    await Promise.all([this.#maintenance, this.#automaticReconciliation.stop()]);
     // Pending guards must finish before their metadata lease is released.
     await Promise.allSettled([...this.#sessionQueues.values()]);
     this.invalidateSchedulePermits();
@@ -2610,8 +2625,6 @@ export class ClaudeManagedReadOwner {
           this.#ownerLocks.set(record.id, release);
         }
         const before = await this.#live(record.id, true);
-        if (this.automaticReconciliationNeeded(record.id))
-          this.#automaticReconciliation.remember(record.id);
         const next =
           before.status === "idle" && before.activity !== "compacting" && !before.ownershipReason
             ? this.#hostState.next(record.id)
@@ -4183,12 +4196,6 @@ export class ClaudeManagedReadOwner {
     const workers = new Map(runners.map(([id, runner]) => [id, runner.processId] as const));
     await Promise.allSettled([
       external,
-      this.#automaticReconciliation.retry((id, finalize) =>
-        this.#serializeSession(id, async () => {
-          await this.#requestLocked("live", () => undefined, id, finalize);
-          return !this.automaticReconciliationNeeded(id);
-        }),
-      ),
       ...[...this.#ownershipReasons]
         .filter(([id, { reason }]) => reason === "claude-owner-busy" && !this.#runners.has(id))
         .map(([id]) =>
@@ -4527,7 +4534,7 @@ export class ClaudeManagedReadOwner {
         const host = this.#hostState.peek(record.id);
         const commands = facts?.commands.get(record.id) ?? [];
         const unconfirmed = claudeOwnershipPending(commands);
-        if (commands.length || record.snapshot.status === "outcome-unknown")
+        if (!record.released && (commands.length || record.snapshot.status === "outcome-unknown"))
           this.#automaticReconciliation.remember(record.id);
         if (!record.released) facts?.owners.add(record.id);
         return [
@@ -4781,6 +4788,7 @@ export class ClaudeManagedReadOwner {
       record,
       attributionChanged ? this.#attributionChanged : undefined,
     );
+    if (hasUnconfirmedClaudeSnapshot(record)) this.#automaticReconciliation.remember(record.id);
   }
 
   #listRecords(): ClaudeRecord[] {

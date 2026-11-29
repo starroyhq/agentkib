@@ -737,6 +737,123 @@ it("checks one unresolved session at a time and allows retirement on the third c
   ]);
 });
 
+it("keeps the first due receipt when many sessions are discovered together", async () => {
+  const pending = new ClaudeAutomaticReconciliation();
+  for (let index = 0; index < 80; index++) pending.remember(`session-${index}`, 0);
+  const check = vi.fn(async () => true);
+  await pending.retry(check, 5_000);
+  expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
+  expect(pending.has("session-1")).toBe(true);
+  expect(pending.has("session-79")).toBe(true);
+});
+
+it("discovers unopened durable receipts, then keeps only the discovery timer", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  const durable = new Set(["unopened"]);
+  const discover = vi.fn(() => durable);
+  const check = vi.fn(async (id: string) => durable.delete(id));
+  try {
+    pending.start(check, discover);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(discover).toHaveBeenCalledOnce();
+    expect(pending.has("unopened")).toBe(true);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledExactlyOnceWith("unopened", false);
+    expect(pending.has("unopened")).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(discover).toHaveBeenCalledTimes(2);
+    expect(check).toHaveBeenCalledOnce();
+    await pending.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(discover).toHaveBeenCalledTimes(2);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("does not overlap proofs or start two at once even with several due receipts", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const check = vi.fn(async (id: string) => {
+    if (id === "first") await barrier;
+    return true;
+  });
+  try {
+    pending.start(check);
+    expect(vi.getTimerCount()).toBe(0);
+    pending.remember("first");
+    pending.remember("second");
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("first", false);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(check).toHaveBeenCalledOnce();
+    release();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(check).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check.mock.calls).toEqual([
+      ["first", false],
+      ["second", false],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("drains an active proof on stop and leaves other due work untouched", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const check = vi.fn(async () => {
+    await barrier;
+    return true;
+  });
+  try {
+    pending.start(check, () => []);
+    pending.remember("first");
+    pending.remember("waiting");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("first", false);
+    const stopped = vi.fn();
+    const stopping = pending.stop().then(stopped);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopped).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    release();
+    await stopping;
+    pending.remember("after-stop");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
 it.each(["released-result", "owned-process-exit"] as const)(
   "automatically recovers a foreground interruption without replay (%s)",
   async (evidence) => {

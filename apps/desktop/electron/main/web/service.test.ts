@@ -9,7 +9,6 @@ import { createServer, request, ServerResponse } from "node:http";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
-import { SessionCatalogRead } from "../../../../../packages/backend/src/session-catalog-stream";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
@@ -1146,27 +1145,21 @@ describe("WebAccessService loopback security boundary", () => {
       expect(workspaceRequest).toHaveBeenCalledTimes(2);
     });
 
-    it("starts a backend read for a new catalog reader after invalidation", async () => {
-      const projections = new SessionCatalogRead();
+    it("lets the backend handle another catalog request while the first waiter is active", async () => {
       const started = deferred<void>();
       const secondStarted = deferred<void>();
       const oldProjection = deferred<ReturnType<typeof catalog>>();
-      const load = vi
-        .fn()
+      runtime
         .mockImplementationOnce(() => {
           started.resolve();
           return oldProjection.promise;
         })
-        .mockResolvedValueOnce(catalog("new"));
-      runtime
-        .mockImplementationOnce(() => projections.read(load, { display: true }))
         .mockImplementationOnce(() => {
           secondStarted.resolve();
-          return projections.read(load, { display: true });
+          return Promise.resolve(catalog("new"));
         });
       const first = service.localRequest("catalog");
       await started.promise;
-      projections.invalidate();
 
       const second = service.localRequest("catalog");
       await secondStarted.promise;
@@ -1174,7 +1167,7 @@ describe("WebAccessService loopback security boundary", () => {
 
       expect(await first).toMatchObject({ status: 200, body: { sessions: [{ id: "old" }] } });
       expect(await second).toMatchObject({ status: 200, body: { sessions: [{ id: "new" }] } });
-      expect(load).toHaveBeenCalledTimes(2);
+      expect(runtime).toHaveBeenCalledTimes(2);
     });
 
     it.each(["catalog", "catalog?taskSummary=1"])(

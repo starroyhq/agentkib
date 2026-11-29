@@ -1,11 +1,13 @@
 import { EventEmitter } from "node:events";
 import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
+  REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SCOPE_CHANGED_NOTIFICATION,
   type ScopeRegistry,
 } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
-import { attachHostScopeReplica } from "./scope-runtime";
+import { attachHostScopeReplica, catalogScopeReader } from "./scope-runtime";
 
 function fixture() {
   const runtime = new EventEmitter();
@@ -43,6 +45,31 @@ function fixture() {
 }
 
 describe("desktop scope registry connection", () => {
+  it("confirms remote catalog proofs from the shared replica and its latest attribution", async () => {
+    const { runtime, reply, scopeReplica, setSnapshot } = fixture();
+    const handshake = { boot: "backend-a", capabilities: [CATALOG_SCOPE_PROOF_CAPABILITY] };
+    expect(catalogScopeReader(handshake, scopeReplica())).toBeUndefined();
+    runtime.emit("ready", handshake);
+    const replica = scopeReplica()!;
+    const previous = await replica.current();
+    expect(catalogScopeReader({ capabilities: [] }, replica)).toBeUndefined();
+    const readCatalogScope = catalogScopeReader(handshake, replica)!;
+    await expect(readCatalogScope()).resolves.toEqual(previous);
+
+    // A missed attribution notice must not require reloading the registered workspaces.
+    setSnapshot({ attribution: 2 });
+    await expect(readCatalogScope()).resolves.toEqual({ ...previous, attribution: 2 });
+    expect(replica.current()).toBe(previous);
+    expect(reply.mock.calls).toEqual([
+      [RUNTIME_METHODS.scopeRegistry, {}],
+      [RUNTIME_METHODS.scopeVersion, {}],
+      [RUNTIME_METHODS.scopeVersion, {}],
+    ]);
+
+    runtime.emit("exit");
+    await expect(readCatalogScope()).rejects.toThrow(REMOTE_ERROR_CODES.runtimeUnavailable);
+  });
+
   it("uses the legacy path until the registry handshake and discards the replica on disconnect", async () => {
     const { runtime, reply, scopeReplica, setSnapshot } = fixture();
     runtime.emit("ready", { capabilities: [] });

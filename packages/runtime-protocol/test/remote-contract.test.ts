@@ -50,9 +50,10 @@ const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
 
-test("peer history uses a 2 MiB page and the 640 KiB shared message budget", () => {
-  assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
+test("peer history uses shared message, page and controller cache budgets", () => {
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
+  assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
+  assert.equal(SESSION_HISTORY_LIMITS.cacheBytes, 32 * 1024 * 1024);
 });
 
 type SessionStateSample = {

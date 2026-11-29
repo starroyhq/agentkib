@@ -1771,6 +1771,7 @@ abstract final class AgentKibRemoteContract {
 
   static const sessionHistoryLimits = {
     "pageBytes": 2097152,
+    "cacheBytes": 33554432,
   };
 
   static const remoteRouteBase = "/api/web/v1";

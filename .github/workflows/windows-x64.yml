@@ -41,22 +41,21 @@ jobs:
         run: pnpm --filter @agentkib/desktop backend:build
       - name: Test backend workers, native bindings and MCP ownership
         # Each fixture starts real backend Workers; cap parallelism without serializing the suite.
-        # Allow Windows integration startup time; explicit deadlines and latency assertions remain.
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
-        run: pnpm test:backend:stability --maxWorkers=2 --testTimeout=15000
+        run: pnpm test:backend:stability --maxWorkers=2
       - name: Test Claude owned process exit proof
-        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1
       - name: Test Claude external process check
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1
       - name: Test Claude steering reconciliation through the host
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 --testTimeout=15000 -t "Windows reconciles proven steering"
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 -t "Windows reconciles proven steering"
       - name: Test Claude steering UUID binding
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 -t "binds the next native response"
       - name: Test local runtime version handoff
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
-        run: pnpm --filter @agentkib/desktop exec vitest run test/shared-desktop-runtime.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/shared-desktop-runtime.test.ts --maxWorkers=1
 
   typecheck:
     name: Typecheck on Windows x64
@@ -83,19 +82,18 @@ jobs:
         run: pnpm --filter @agentkib/desktop backend:build
       - name: Test backend workers, native bindings and MCP ownership
         # Cap parallelism while allowing independent test files to run together.
-        # Allow Windows integration startup time; explicit deadlines and latency assertions remain.
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
-        run: pnpm test:backend:stability --maxWorkers=2 --testTimeout=15000
+        run: pnpm test:backend:stability --maxWorkers=2
       - name: Test Claude owned process exit proof
-        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1
       - name: Test Claude external process check
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1
       - name: Test Claude steering reconciliation through the host
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 --testTimeout=15000 -t "Windows reconciles proven steering"
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 -t "Windows reconciles proven steering"
       - name: Test Claude steering UUID binding
-        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 -t "binds the next native response"
       - name: Test local runtime version handoff
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
-        run: pnpm --filter @agentkib/desktop exec vitest run test/shared-desktop-runtime.test.ts --maxWorkers=1 --testTimeout=15000
+        run: pnpm --filter @agentkib/desktop exec vitest run test/shared-desktop-runtime.test.ts --maxWorkers=1

@@ -43,6 +43,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/claude-bridge-plugin/hooks/register.js` | `Legacy host poll shape` | 旧主机未声明 `lead-tools-registration` 时保持原轮询字段。 | 仍支持连接且未声明工具注册回执的主机 | 核对最低受支持主机会协商并处理注册回执后移除降级。 |
 | `packages/backend/src/agents/claude/claude-question-history.ts` | `nativeAnswerFallback` | 结构化答案缺失时，用完整的 Claude 原生结果文本和同 ID 的原始题目恢复问答。 | AgentKib 支持读取的 Claude Code 会话记录 | 确认所有受支持的原生记录及导入来源都保存结构化答案后移除。 |
 | `packages/backend/src/control-receipt.ts` | `legacyPrepared` | 旧控制日志的 prepared 记录缺少设备或操作元数据时，仍提供未派发的凭据，供客户端核对请求。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认升级后的日志已处理旧记录，并核对远端消费者再移除回执形状。 |
+| `packages/session-ui/src/session-control-receipts.ts` | `isLegacyPreparedReceipt` | 旧宿主的 prepared 回执可在缺少运行代或修订值时结算设置请求，已接受的设置回执仍须与原请求和会话匹配。 | 仍支持会返回上述旧控制回执的宿主 | 宿主移除旧回执形状并核对远端消费者后，删除设置核对中的例外。 |
 | `packages/backend/src/local-runtime-trace.ts` | `legacy timing-only request rows` | 旧诊断行只有耗时，仍可读取并计为 `unclassified`。 | 尚可从 0.36.2 及以前版本升级的桌面 | 确认支持的升级起点均已写入结果字段，且旧诊断文件不再需要导出。 |
 | `packages/backend/src/local-runtime-request-result.ts` | `rpcIncompatibleProtocol` | 将版本不匹配的既有握手错误记录为固定原因。其他方法报告同一 RPC 数值时不推断版本不匹配。 | 仍使用此握手错误的本机后台 | 停止用此 RPC 数值报告握手版本不匹配后移除对应诊断分支。 |
 | `packages/backend/src/runtime-methods.ts` | `rpcIncompatibleProtocol` | 握手在版本不匹配时返回现有的 RPC 错误及预期版本。 | 本机 IPC 握手 | 握手协议换代且两端均停止使用这一错误后移除。 |

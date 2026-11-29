@@ -1,9 +1,24 @@
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  REMOTE_ROUTE,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import { HttpError } from "./http-error";
 import { readStateFailure } from "./read-request-errors";
 import { ScopedSessionReadError } from "./session-read-exit";
+
+// Scoped capability compatibility for paired devices with a workspace allowlist.
+export function preservesCapabilityResponse(
+  route: string,
+  tier: "allowlist" | "full" | "lan",
+): boolean {
+  return (
+    tier === "allowlist" &&
+    (route === REMOTE_ROUTE.managedCapabilities || route === REMOTE_ROUTE.codexCapabilities)
+  );
+}
 
 interface SessionReadAccess<Device extends { id: string }> {
   grant(): Device;

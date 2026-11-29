@@ -141,8 +141,19 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   ).flatMap((item) => {
     if (removedItems.has(item.id) || (item.turn_id && removed.has(item.turn_id))) return [];
     const existing = loaded(item);
+    const block = conversationBlockKey(item);
+    const historyScope = conversationBlockIdentity(existing?.block_identity)?.scope;
+    if (
+      block === undefined &&
+      existing?.turn_id &&
+      !existing.ephemeral &&
+      historyScope !== undefined &&
+      scope?.get(existing.turn_id) === historyScope
+    ) {
+      visibleIds ??= new Set(visible.map(({ id }) => id));
+      if (visibleIds.has(existing.id)) return [];
+    }
     if (item.ephemeral && existing && !existing.ephemeral) {
-      const block = conversationBlockKey(item);
       if (block !== undefined && conversationBlockKey(existing) === block) {
         // An authoritative turn can hide the earlier history window. Keep
         // its confirmed item in place if the replacement is only a preview.

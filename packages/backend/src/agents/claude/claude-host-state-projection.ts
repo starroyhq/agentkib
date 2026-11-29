@@ -1,4 +1,9 @@
-import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CAPABILITIES,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
+  claudeModelOption,
+  isClaudePermissionMode,
+} from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import type {
   ClaudeManagedRunnerProcess,
@@ -24,7 +29,10 @@ export function projectClaudeManagedLiveSource(
     executionMode: "claude-managed",
     ...(record &&
       !record.released &&
-      typeof blockScope === "function" && { blockIdentityProjection: true }),
+      typeof blockScope === "function" && {
+        [REMOTE_CAPABILITIES.live.blockIdentityProjection]:
+          REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.projection.value,
+      }),
   };
 }
 

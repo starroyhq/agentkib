@@ -2,12 +2,42 @@ import { describe, expect, it } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
 
 import {
+  createHistoryPagination,
   isValidMessage,
   mergeLatestPage,
   mergePersistedHistory,
   mergeOrderedPersistedHistory,
   mergeNativeCoverage,
+  recordLatestHistoryPage,
 } from "@agentkib/conversation-state";
+
+it("does not replace a proved HTTP row with an unproved overlay at the same wire ID", () => {
+  const current = {
+    id: "native-reply",
+    kind: "agent-message" as const,
+    turn_id: "turn",
+    content: "Verified current history",
+    attachment_count: 0,
+    truncated: false,
+    block_identity: {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text" as const,
+    },
+  };
+  const historyPagination = createHistoryPagination();
+  recordLatestHistoryPage(historyPagination, { events: [current], warnings: [] });
+  const unproved = { ...current, block_identity: undefined, content: "Earlier stream overlay" };
+  expect(
+    mergeNativeCoverage([current], {
+      items: [unproved],
+      authoritativeTurnIds: ["turn"],
+      removedTurnIds: [],
+      historyPagination,
+    }),
+  ).toEqual([current]);
+});
 
 describe("ordered persisted history", () => {
   const row = (id: string): ConversationEvent => ({

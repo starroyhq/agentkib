@@ -19,7 +19,7 @@ import {
   type DesktopConversationBridge,
 } from "@/core/conversation-bridge";
 import type { ConversationSessionSummary } from "@/core/types";
-import { isCatalogReadTimeout } from "./catalog-read-error";
+import { canRetryCatalogRead } from "./catalog-read-error";
 import { applySessionTitlePreview, subscribeSessionTitlePreviews } from "./session-preview-titles";
 import {
   isStaleCatalogRead,
@@ -60,6 +60,12 @@ let backgroundDirty = false;
 let lastBackgroundRead = 0;
 let pendingPatches: Map<string, ConversationCatalogPatch["updates"][number]> | undefined;
 const BACKGROUND_READ_INTERVAL_MS = 3_000;
+const READ_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000] as const;
+const READ_FAILURE_GRACE_MS = 60_000;
+let readFailure:
+  | { error: unknown; firstAt: number; nextAt: number; delayIndex: number }
+  | undefined;
+let scheduledFailureNotice: ReturnType<typeof setTimeout> | undefined;
 let observationError: unknown;
 let retryObservation: (() => void) | undefined;
 let catalogObservers = 0;
@@ -70,11 +76,47 @@ let scheduledRefresh: ReturnType<typeof setTimeout> | undefined;
 let cacheBootId: string | undefined;
 const emptySessions: ConversationSessionSummary[] = [];
 
+function clearReadFailure() {
+  clearTimeout(scheduledFailureNotice);
+  scheduledFailureNotice = undefined;
+  readFailure = undefined;
+}
+
+function visibleReadFailure() {
+  if (
+    readFailure &&
+    (!useConversationCatalogStore.getState().usable ||
+      Date.now() >= readFailure.firstAt + READ_FAILURE_GRACE_MS)
+  )
+    return readFailure.error;
+}
+
+function recordReadFailure(error: unknown) {
+  const now = Date.now();
+  const firstAt = readFailure?.firstAt ?? now;
+  const delayIndex = Math.min((readFailure?.delayIndex ?? -1) + 1, READ_RETRY_DELAYS_MS.length - 1);
+  readFailure = { error, firstAt, delayIndex, nextAt: now + READ_RETRY_DELAYS_MS[delayIndex]! };
+  const visible = visibleReadFailure();
+  if (visible !== undefined) {
+    useConversationCatalogStore.setState({ error: visible });
+  } else if (catalogObservers && scheduledFailureNotice === undefined) {
+    scheduledFailureNotice = setTimeout(
+      () => {
+        scheduledFailureNotice = undefined;
+        const failure = visibleReadFailure();
+        if (failure !== undefined) useConversationCatalogStore.setState({ error: failure });
+      },
+      firstAt + READ_FAILURE_GRACE_MS - now,
+    );
+  }
+}
+
 function resetBackgroundRefresh() {
   if (scheduledRefresh) clearTimeout(scheduledRefresh);
   scheduledRefresh = undefined;
   backgroundDirty = false;
   lastBackgroundRead = 0;
+  clearReadFailure();
 }
 
 function resetConversationCatalog() {
@@ -129,7 +171,8 @@ function keepCatalogScope() {
 }
 
 function armBackgroundRefresh() {
-  if (!backgroundDirty || pending || scheduledRefresh || !catalogObservers) return;
+  if (pending || scheduledRefresh || !catalogObservers) return;
+  if (!backgroundDirty && (!readFailure || waitingForSettlement)) return;
   scheduledRefresh = setTimeout(
     () => {
       scheduledRefresh = undefined;
@@ -137,7 +180,9 @@ function armBackgroundRefresh() {
       lastBackgroundRead = Date.now();
       void refreshConversationCatalog({ background: true }).catch(() => {});
     },
-    Math.max(40, lastBackgroundRead + BACKGROUND_READ_INTERVAL_MS - Date.now()),
+    readFailure
+      ? Math.max(0, readFailure.nextAt - Date.now())
+      : Math.max(40, lastBackgroundRead + BACKGROUND_READ_INTERVAL_MS - Date.now()),
   );
 }
 
@@ -213,7 +258,12 @@ export function applyDesktopReadState(
 export function refreshConversationCatalog({
   joinPending = false,
   background = false,
-}: { joinPending?: boolean; background?: boolean } = {}): Promise<ConversationSessionSummary[]> {
+  respectBackoff = false,
+}: {
+  joinPending?: boolean;
+  background?: boolean;
+  respectBackoff?: boolean;
+} = {}): Promise<ConversationSessionSummary[]> {
   if (!hasDesktopConversation()) return Promise.resolve([]);
   const bridge = window.desktopConversation;
   if (bridge !== cacheBridge) {
@@ -221,6 +271,11 @@ export function refreshConversationCatalog({
     stopReadScope?.();
     stopReadScope = undefined;
     cacheBridge = bridge;
+  }
+  // The workspace scan's automatic completion is another background wakeup.
+  if (respectBackoff && readFailure && Date.now() < readFailure.nextAt) {
+    armBackgroundRefresh();
+    return pending ?? Promise.resolve(useConversationCatalogStore.getState().sessions);
   }
   if (joinPending && pending) return pending;
   if (!background) {
@@ -235,7 +290,6 @@ export function refreshConversationCatalog({
   const request = generation;
   let blockedVersion: number | undefined;
   const task = (async () => {
-    let retriedTimeout = false;
     let retriedNotification = false;
     while (true) {
       const version = invalidation;
@@ -248,12 +302,6 @@ export function refreshConversationCatalog({
           retryBusyRead(() => desktopConversationRequest<ConversationCatalog>("catalog")),
         );
       } catch (error) {
-        // A timed-out catalog read can be repeated without reissuing any command.
-        if (generation === request && !retriedTimeout && isCatalogReadTimeout(error)) {
-          retriedTimeout = true;
-          await new Promise<void>((resolve) => setTimeout(resolve, 250));
-          if (generation === request) continue;
-        }
         if (generation === request && (isBusyRead(error) || isStaleCatalogRead(error))) {
           waitingForSettlement = true;
           blockedVersion = settlementVersion;
@@ -295,6 +343,7 @@ export function refreshConversationCatalog({
         catalog.complete === false && !catalog.incompleteSources?.length,
       );
       const usable = catalog.complete !== false || current.usable || next.length > 0;
+      clearReadFailure();
       useConversationCatalogStore.setState({
         sessions: next,
         workspaces: catalog.workspaces,
@@ -326,7 +375,12 @@ export function refreshConversationCatalog({
       }
       if (generation === request && !isBusyRead(error) && !isStaleCatalogRead(error)) {
         waitingForSettlement = false;
-        useConversationCatalogStore.setState({ ready: false, error });
+        if (canRetryCatalogRead(error)) recordReadFailure(error);
+        else {
+          clearReadFailure();
+          backgroundDirty = false;
+          useConversationCatalogStore.setState({ error });
+        }
       }
       throw error;
     })
@@ -401,6 +455,7 @@ function releaseCatalogObserver() {
   stopCatalogObservation = undefined;
   if (scheduledRefresh) clearTimeout(scheduledRefresh);
   scheduledRefresh = undefined;
+  clearReadFailure();
 }
 
 /** Includes managed tasks before they have appeared in the native history index. */
@@ -428,6 +483,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     }
     catalogObservers += 1;
     if (catalogObservers > 1) return releaseCatalogObserver;
+    clearReadFailure();
     observationError = undefined;
     useConversationCatalogStore.setState({ ready: false, error: undefined });
     void refreshConversationCatalog().catch(() => {});
@@ -479,7 +535,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
               if (state.cursor && state.cursor === ready.cursor && !state.resyncRequired) {
                 resets = 0;
                 if (useConversationCatalogStore.getState().error === observationError)
-                  useConversationCatalogStore.setState({ error: undefined });
+                  useConversationCatalogStore.setState({ error: visibleReadFailure() });
                 observationError = undefined;
               }
             } catch {

@@ -1,10 +1,22 @@
 import {
+  conversationBlockIdentity,
   conversationBlockKey,
   duplicateConversationBlocks,
   mergeConversationBlocks,
 } from "@agentkib/runtime-protocol";
 
 type Item = Record<string, unknown>;
+
+export function authoritativeBlockScope(items: readonly Item[]): string | undefined {
+  let scope: string | undefined;
+  for (const item of items) {
+    if (item.ephemeral === true || !conversationBlockKey(item)) continue;
+    const current = conversationBlockIdentity(item.block_identity)?.scope;
+    if (scope !== undefined && scope !== current) return;
+    scope = current;
+  }
+  return scope;
+}
 
 export class SessionBlockProjection {
   readonly #confirmed = new Set<string>();

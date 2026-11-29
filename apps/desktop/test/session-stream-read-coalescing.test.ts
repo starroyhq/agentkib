@@ -47,6 +47,45 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
+    vi.useFakeTimers();
+    const live = {
+      sessionId: "session",
+      status: "running",
+      turnId: "fixture-turn",
+      blockIdentityProjection: true,
+    };
+    const provisional = {
+      id: "old-preview",
+      kind: "agent-message",
+      content: "Synthetic old preview",
+      ephemeral: true,
+      turn_id: live.turnId,
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text",
+      },
+    };
+    const authoritative = {
+      ...provisional,
+      id: "new-native",
+      content: "Synthetic replacement",
+      ephemeral: false,
+      block_identity: { ...provisional.block_identity, scope: "c".repeat(22) },
+    };
+    const read = vi.fn().mockResolvedValue({ live, items: [provisional], completeItems: false });
+    const { hub, notify } = createHub(read);
+    await hub.subscribe(live.sessionId);
+    read.mockResolvedValue({ live, items: [authoritative], completeItems: false });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.calls[0]?.[0].payload).toMatchObject({
+      items: [authoritative],
+      removedItemIds: [provisional.id],
+    });
+  });
+
   it("shares one catalog baseline and coalesces known sessions without reading the catalog again", async () => {
     vi.useFakeTimers();
     const workers = Array.from({ length: 5 }, (_, index) => ({

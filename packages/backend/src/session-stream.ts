@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   CLAUDE_FOLLOWER_TOOL_PREFIX,
   CONVERSATION_PROTOCOL_VERSION,
+  conversationBlockIdentity,
   conversationBlockKey,
   nativeIdOfClaudeFollowerTool,
   orderConversationBlocks,
@@ -11,7 +12,7 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { SessionBlockProjection } from "./session-block-projection";
+import { authoritativeBlockScope, SessionBlockProjection } from "./session-block-projection";
 import { CATALOG_RECONCILE_MS, SessionCatalogStream } from "./session-catalog-stream";
 
 const MAX_SUBSCRIPTIONS = 128;
@@ -1005,7 +1006,17 @@ export class SessionStreamHub {
       next.live.status !== "idle" && typeof next.live.transcriptTurnId === "string"
         ? next.live.transcriptTurnId
         : null;
+    const blockScope =
+      next.live.blockIdentityProjection === true ? authoritativeBlockScope(next.items) : undefined;
     for (const item of source.snapshot.items) {
+      const previewScope =
+        item.ephemeral === true && blockScope !== undefined
+          ? conversationBlockIdentity(item.block_identity)?.scope
+          : undefined;
+      if (previewScope && previewScope !== blockScope && isString(item.id)) {
+        source.removedItemIds.add(item.id);
+        continue;
+      }
       const nativeId = nativeToolIdOfPreview(item);
       if (nativeId && isString(item.id)) {
         nativeToolIds ??= new Set(next.items.filter(isNativeTool).map((item) => item.id));

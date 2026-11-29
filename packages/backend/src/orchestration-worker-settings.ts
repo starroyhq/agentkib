@@ -1,4 +1,5 @@
 import {
+  sessionModelCatalogPolicy,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
@@ -114,11 +115,21 @@ export function projectWorkerSettings(
   const providerDefault = records(state.models).find((row) => row.isDefault === true);
   const modelId =
     modelOf(effective) ?? modelOf(current) ?? modelOf(defaults) ?? string(providerDefault?.id);
-  const matchingModel = modelId
-    ? models.find(({ id, resolvedModel }) => id === modelId || resolvedModel === modelId)
-    : undefined;
-  const currentMatches = modelOf(current) === modelId;
-  const defaultsMatch = modelOf(defaults) === modelId;
+  const policy = sessionModelCatalogPolicy(agent);
+  const catalog = policy ? models.map((model) => ({ ...model, value: model.id })) : [];
+  const findModel = (id: string | undefined, explicit = false) =>
+    !id
+      ? undefined
+      : policy
+        ? policy.option(catalog, id)
+        : models.find((model) => model.id === id || (!explicit && model.resolvedModel === id));
+  const modelIdentity = (id: string | undefined) =>
+    policy && id ? policy.identity(catalog, id) : id;
+  const sameModel = (left: string | undefined, right: string | undefined) =>
+    modelIdentity(left) === modelIdentity(right);
+  const matchingModel = findModel(modelId);
+  const currentMatches = sameModel(modelOf(current), modelId);
+  const defaultsMatch = sameModel(modelOf(defaults), modelId);
   const pending =
     !running &&
     (state.applicationStatus ?? settings.applicationStatus ?? snapshot.applicationStatus) ===
@@ -182,6 +193,8 @@ export function projectWorkerSettings(
       })),
       serviceTiers: tiers.size ? [{ id: null, label: "Standard" }, ...tiers.values()] : [],
     },
+    findModel,
+    sameModel,
     expected: {
       revision: typeof state.revision === "number" ? state.revision : undefined,
       runtimeBootId: string(state.runtimeBootId) ?? string(live?.runtimeBootId),
@@ -221,10 +234,7 @@ export function workerSettingsPatch(
   const { modelId } = input;
   let { effort, serviceTier } = input;
   const selected = modelId ?? view.settings.model?.id;
-  const model = view.options.models.find(
-    ({ id, resolvedModel }) =>
-      id === selected || (modelId === undefined && resolvedModel === selected),
-  );
+  const model = view.findModel(selected, modelId !== undefined);
   if (modelId !== undefined && !model) throw new Error("unsupported-model");
   if (
     effort === null ? !view.clearEffort : effort !== undefined && !model?.efforts.includes(effort)
@@ -242,7 +252,12 @@ export function workerSettingsPatch(
     (serviceTier !== undefined && !view.canEdit.serviceTier)
   )
     throw new Error("worker-settings-unavailable");
-  if (modelId !== undefined && model && modelId !== view.settings.model?.id && view.independent) {
+  if (
+    modelId !== undefined &&
+    model &&
+    !view.sameModel(modelId, view.settings.model?.id) &&
+    view.independent
+  ) {
     const priorEffort = view.settings.reasoningEffort;
     if (
       effort === undefined &&
@@ -264,7 +279,7 @@ export function workerSettingsPatch(
       serviceTier = null;
   }
   return {
-    ...(modelId !== undefined ? { model: modelId } : {}),
+    ...(modelId !== undefined && model ? { model: model.id } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
   };
@@ -286,7 +301,14 @@ export class WorkerSettingsReads {
     const model = Object.hasOwn(settings, "selected")
       ? [settings.current, settings.selected, settings.applicationStatus]
       : live?.revision;
-    const version = JSON.stringify([live?.runtimeBootId, live?.status, live?.executionMode, model]);
+    const version = JSON.stringify([
+      live?.runtimeBootId,
+      live?.status,
+      live?.executionMode,
+      record(live?.execution).owner,
+      live?.connectionGeneration,
+      model,
+    ]);
     const prior = this.#cache.get(key);
     if (prior?.version === version && Date.now() < prior.expiresAt) return prior.result;
     if (this.#cache.size >= 128) this.#cache.delete(this.#cache.keys().next().value!);

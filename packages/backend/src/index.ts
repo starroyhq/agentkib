@@ -906,8 +906,7 @@ export class TypeScriptBackend {
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
-            isSessionObserved: (sessionId) =>
-              this.#sessionStream?.hasSubscribers(sessionId) ?? false,
+            isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();

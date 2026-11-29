@@ -20,6 +20,18 @@ export function requestSessionWithTerminalDisplay(
   });
 }
 
+export function settingsWriteStateRequest(
+  sessionId: string,
+  executionMode: unknown,
+  body: Record<string, unknown>,
+) {
+  const request = { operation: "settings-state", sessionId };
+  const changesModelSettings = body.model !== undefined || typeof body.effort === "string";
+  return executionMode === "claude-managed" && changesModelSettings
+    ? { ...request, refreshModelCatalog: true }
+    : request;
+}
+
 // These runtime errors can be raised before any native command is claimed.
 const PRE_DISPATCH_ERRORS = new Set([
   "web-busy",

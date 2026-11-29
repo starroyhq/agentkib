@@ -59,6 +59,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-bridge.test.ts` | `CLAUDE_BRIDGE_COMPATIBILITY` | 验证主机只对当前连接中声明支持的终端插件公开 Worker 设置工具。 | 声明该功能的主机及支持连接的插件 | 终端桥不再需要逐连接协商 Worker 设置工具后移除对应夹具。 |
 | `packages/claude-bridge-plugin/tests/bridge.test.ts` | `CLAUDE_BRIDGE_COMPATIBILITY` | 验证新插件连接未声明 Worker 设置工具的主机时保留原工具集合。 | 0.5.10 插件与仍支持连接的主机 | 最低受支持的主机均提供 Worker 设置工具后移除对应夹具。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `Legacy lead readiness` | 旧终端插件只声明能注册工具，未确认当前工具清单已注册。保留角色资格和派工能力，就绪状态返回未知。 | 仍支持连接且不发送工具注册回执的 Claude 插件 | 核对最低受支持的插件会在每次桥接租约上发送注册回执后移除未知分支。 |
+| `packages/backend/src/agents/claude/claude-bridge-worker-starts.ts` | `#legacyQueueStart` | 终端未发送任务请求号时，仅将 AgentKib 发起的新一轮与同一轮的快照里唯一正在派发、且可对应原命令的排队任务关联。证据不足时保留标题。 | 私有协议 1，能发送来源字段但未携带任务请求号的 0.5.0 至 0.5.18 桥接插件 | 最低受支持插件都能为队列轮次发送原任务请求号后删除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Legacy host poll shape` | 旧主机未声明 `lead-tools-registration` 时保持原轮询字段。 | 仍支持连接且未声明工具注册回执的主机 | 核对最低受支持主机会协商并处理注册回执后移除降级。 |
 | `packages/backend/src/agents/claude/claude-question-history.ts` | `nativeAnswerFallback` | 结构化答案缺失时，用完整的 Claude 原生结果文本和同 ID 的原始题目恢复问答。 | AgentKib 支持读取的 Claude Code 会话记录 | 确认所有受支持的原生记录及导入来源都保存结构化答案后移除。 |
 | `packages/backend/src/control-receipt.ts` | `legacyPrepared` | 旧控制日志的 prepared 记录缺少设备或操作元数据时，仍提供未派发的凭据，供客户端核对请求。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认升级后的日志已处理旧记录，并核对远端消费者再移除回执形状。 |

@@ -106,11 +106,13 @@ describe.runIf(posix)("Devin managed runner", () => {
       host(devin.file, () => [], []),
     );
     const observed: string[] = [];
+    let started = 0;
     const options = {
       onNativeUserMessage: (id: string) => {
         observed.push(id);
         return true;
       },
+      onTaskStarted: () => started++,
     };
     const update = (text: string, id: string) => ({
       sessionUpdate: "user_message_chunk",
@@ -122,6 +124,7 @@ describe.runIf(posix)("Devin managed runner", () => {
       await runner.send("Report body", 0, () => {}, {}, undefined, options);
       await settled(runner);
       expect(observed).toEqual(["report-id"]);
+      expect(started).toBe(1);
 
       devin.turn({ updates: [update("Report ", "first-id"), update("body", "second-id")] });
       await runner.send(
@@ -134,6 +137,20 @@ describe.runIf(posix)("Devin managed runner", () => {
       );
       await settled(runner);
       expect(observed).toEqual(["report-id"]);
+      // The exact prompt's success proves the second task ran despite its ambiguous echo.
+      expect(started).toBe(2);
+
+      devin.turn({ error: "Prompt refused" });
+      await runner.send(
+        "Refused prompt",
+        Number(runner.snapshot().revision),
+        () => {},
+        {},
+        undefined,
+        options,
+      );
+      await settled(runner);
+      expect(started).toBe(2);
     } finally {
       runner.close();
     }

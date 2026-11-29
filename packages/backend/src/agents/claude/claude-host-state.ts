@@ -30,6 +30,7 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
+import { observeScheduledStart, type TaskStartObserver } from "./claude-schedule-recovery";
 import { z } from "zod";
 
 const localTitleRequest = z.strictObject({
@@ -693,6 +694,10 @@ export class ClaudeHostStateStore {
       retireLegacyArchive(state);
       return state;
     });
+  }
+
+  observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
+    observeScheduledStart(this, sessionId, requestId, notify);
   }
 
   /** A read-only shortlist. The session owner still validates the row and its live state. */

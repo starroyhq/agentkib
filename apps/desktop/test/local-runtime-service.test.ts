@@ -16,11 +16,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { TLSSocket } from "node:tls";
+import { TypeScriptBackend } from "@agentkib/backend";
 import {
   connectLocalRuntime,
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   localRuntimePaths,
   type LocalRuntimePresence,
 } from "@agentkib/backend/local-runtime-ipc";
@@ -38,6 +41,7 @@ import {
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { Git } from "../../../packages/backend/src/git";
 import { LocalCosts } from "../../../packages/backend/src/local-costs";
@@ -580,6 +584,142 @@ describe("shared local runtime service", () => {
     ]);
     await second.request(RUNTIME_METHODS.workspaceSessions, params);
     expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps an in-flight shadow outside the foreground IPC limit and stall aliases", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const startedShadow = Promise.withResolvers<unknown>();
+    const releaseShadow = Promise.withResolvers<void>();
+    const startedForeground = Promise.withResolvers<void>();
+    const releaseForeground = Promise.withResolvers<void>();
+    const original = TypeScriptBackend.prototype.handleAsync;
+    const sessionId = "fixture-private-shadow-session";
+    const input = {
+      host: {
+        request: { operation: "catalog-scope", sessionId },
+        scope: { workspaces: "registered" },
+      },
+    };
+    let waiting = 0;
+    let shadows = 0;
+    vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+      function (this: TypeScriptBackend, frame, onAbort) {
+        const rpc = frame as { id: unknown; method: string };
+        if (rpc.method === RUNTIME_METHODS.sessionRequest) {
+          shadows++;
+          startedShadow.resolve(frame);
+          return releaseShadow.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: true }));
+        }
+        if (rpc.method === RUNTIME_METHODS.workspaceSessions) {
+          if (++waiting === 127) startedForeground.resolve();
+          return releaseForeground.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: [] }));
+        }
+        return original.call(this, frame, onAbort);
+      },
+    );
+
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    await expect(
+      desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, {
+        host: { ...input.host, request: { ...input.host.request, operation: "events" } },
+      }),
+    ).rejects.toThrow("Invalid parameters");
+    expect(shadows).toBe(0);
+
+    const disconnected = desktop.closed().then(() => {
+      throw new Error("The desktop IPC socket was closed by a shadow probe");
+    });
+    const shadow = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input);
+    const foreground: Promise<unknown>[] = [];
+    try {
+      expect(await Promise.race([startedShadow.promise, shadow, disconnected])).toMatchObject({
+        method: RUNTIME_METHODS.sessionRequest,
+        params: input,
+      });
+
+      // The next foreground request records a stall while the shadow probe is active.
+      now += 2_201;
+      for (let index = 0; index < 127; index++)
+        foreground.push(desktop.request(RUNTIME_METHODS.workspaceSessions));
+      await Promise.race([startedForeground.promise, disconnected]);
+
+      const skipped = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input);
+      const foregroundAtLimit = desktop.request(RUNTIME_METHODS.runtimeInfo);
+      await expect(Promise.race([skipped, disconnected])).resolves.toBeNull();
+      await expect(Promise.race([foregroundAtLimit, disconnected])).resolves.toMatchObject({
+        boot: desktop.handshake.boot,
+      });
+      releaseShadow.resolve();
+      await expect(Promise.race([shadow, disconnected])).resolves.toBe(true);
+      // Once the probe settles, existing foreground work still prevents a second probe.
+      await expect(
+        Promise.race([desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input), disconnected]),
+      ).resolves.toBeNull();
+      expect(shadows).toBe(1);
+    } finally {
+      releaseShadow.resolve();
+      releaseForeground.resolve();
+    }
+    await Promise.all(foreground);
+    await runtime.daemon.close();
+    const diagnostics = await readRuntimeDiagnostics(runtime.dataDir);
+    expect(diagnostics.recentStalls.flatMap(({ active }) => active)).toContainEqual({
+      method: LOCAL_RUNTIME_SCOPE_SHADOW,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain(sessionId);
+    expect(
+      diagnostics.recentStalls.flatMap(({ active }) => active).every(({ session }) => !session),
+    ).toBe(true);
+  });
+
+  it("drops a shadow reply behind foreground TLS write backlog", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const accepted = Promise.withResolvers<unknown>();
+    const release = Promise.withResolvers<void>();
+    const checkedOutput = Promise.withResolvers<void>();
+    const original = TypeScriptBackend.prototype.handleAsync;
+    vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+      function (this: TypeScriptBackend, frame, onAbort) {
+        const rpc = frame as { id: unknown; method: string };
+        if (rpc.method !== RUNTIME_METHODS.sessionRequest)
+          return original.call(this, frame, onAbort);
+        accepted.resolve(rpc.id);
+        return release.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: true }));
+      },
+    );
+    const replies = vi.fn();
+    desktop.frames.on("frame", replies);
+    const shadow = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, {
+      host: {
+        request: { operation: "catalog-scope", sessionId: "outbound-backlog-fixture" },
+        scope: { workspaces: "registered" },
+      },
+    });
+    try {
+      const id = await Promise.race([accepted.promise, shadow]);
+      expect(id).toEqual(expect.any(Number));
+      const backlog = vi
+        .spyOn(TLSSocket.prototype, "writableLength", "get")
+        .mockImplementation(() => {
+          checkedOutput.resolve();
+          return 64;
+        });
+      try {
+        release.resolve();
+        await checkedOutput.promise;
+      } finally {
+        backlog.mockRestore();
+      }
+      await expect(desktop.request(RUNTIME_METHODS.runtimeInfo)).resolves.toMatchObject({
+        boot: desktop.handshake.boot,
+      });
+      expect(replies).not.toHaveBeenCalledWith(expect.objectContaining({ id }));
+    } finally {
+      release.resolve();
+    }
   });
 
   it("serves the host workspace lookup when the read lane is full", async () => {

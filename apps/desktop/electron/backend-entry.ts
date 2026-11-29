@@ -3,7 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TypeScriptBackend, quitWorkDecisionSchema } from "@agentkib/backend";
 import { initializeLocalRuntimeDiagnostics } from "@agentkib/backend/local-runtime-activity";
-import { serveLocalRuntime } from "@agentkib/backend/local-runtime-service";
+import {
+  isLocalRuntimeScopeShadow,
+  LocalRuntimeScopeShadow,
+  serveLocalRuntime,
+} from "@agentkib/backend/local-runtime-service";
 import { BACKEND_INITIALIZE } from "@agentkib/backend/migration";
 import { NativeHistoryWork } from "@agentkib/backend/native-history-work";
 import { RUNTIME_METHODS } from "./generated/runtime-protocol";
@@ -65,6 +69,7 @@ function startAttachedBackend() {
   );
   let diagnostics: ReturnType<typeof initializeLocalRuntimeDiagnostics>;
   const pending = new Set<Promise<void>>();
+  const scopeShadow = new LocalRuntimeScopeShadow();
   /** "Backend is closing" replies still being written. */
   const closingReplies = new Set<Promise<unknown>>();
   let closing = false;
@@ -106,6 +111,22 @@ function startAttachedBackend() {
     );
   }
   function dispatch(request: unknown, send: (response: unknown) => Promise<void>): void {
+    if (isLocalRuntimeScopeShadow(request)) {
+      const finish = diagnostics?.activity.beginRequest(request);
+      // Utility-process messages have no writableLength. Use active foreground
+      // work, including its response send, as the conservative output check.
+      const canWrite = () =>
+        !closing && (process.parentPort ? pending.size === 0 : process.stdout.writableLength === 0);
+      const idle = () => !!diagnostics && pending.size === 0 && canWrite();
+      void scopeShadow
+        .request(request, idle, (probe) => backend.handleAsync(probe))
+        .then((reply) => {
+          finish?.(reply);
+          if (canWrite()) return send(reply);
+        })
+        .catch(() => undefined);
+      return;
+    }
     if (closing) {
       const id = request && typeof request === "object" && "id" in request ? request.id : null;
       const response = {
@@ -124,7 +145,7 @@ function startAttachedBackend() {
       return;
     }
     const stopping = shutdown(request);
-    const drain = stopping ? [...pending] : [];
+    const drain = stopping ? [...pending, scopeShadow.drain()] : [];
     if (stopping) closing = true;
     diagnostics ??= initializeLocalRuntimeDiagnostics(request, (method) =>
       backend.runtimeMethodPolicy(method),
@@ -216,7 +237,7 @@ function startAttachedBackend() {
     input.on("close", () => {
       closing = true;
       backend.cancelPendingOperations();
-      void Promise.allSettled([...pending]).then(async () => {
+      void Promise.allSettled([...pending, scopeShadow.drain()]).then(async () => {
         try {
           await backend.closeAsync();
         } catch {

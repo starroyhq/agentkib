@@ -10,7 +10,11 @@ import {
   RUNTIME_METHODS,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
-import { LOCAL_RUNTIME_IDENTITY, LOCAL_RUNTIME_PRESENCE } from "./local-runtime-ipc";
+import {
+  LOCAL_RUNTIME_IDENTITY,
+  LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
+} from "./local-runtime-ipc";
 import { acquirePortableFileLease } from "./managed-session-lock";
 import {
   BACKEND_DEFAULT_MANIFEST,
@@ -237,6 +241,7 @@ const traceMethods = new Set<string>([
   ...Object.values(HISTORY_SEARCH_METHODS),
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -343,6 +348,7 @@ function duration(value: unknown): value is number {
 function context(value: Record<string, unknown> | undefined): LocalRuntimeTraceContext | undefined {
   if (!value || !isTraceMethod(value.method)) return;
   const { method, operation, session, lane } = value;
+  if (method === LOCAL_RUNTIME_SCOPE_SHADOW) return { method };
   const isOperation =
     method === LOCAL_RUNTIME_TRACE_HOST_METHOD
       ? isTraceHostOperation

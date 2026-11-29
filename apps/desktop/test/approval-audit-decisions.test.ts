@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RUNTIME_METHODS, SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CONTRACT,
+  RUNTIME_METHODS,
+  SESSION_COLLECTIONS,
+} from "@agentkib/runtime-protocol";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
@@ -17,6 +21,7 @@ import {
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { RpcFault } from "../../../packages/backend/src/rpc";
 import { startBackend } from "./session-baseline/harness";
 
 let root: string;
@@ -153,13 +158,15 @@ it.each(["approve", "answer"] as const)(
         runtime.rpc(RUNTIME_METHODS.sessionRequest, {
           host: { request: { operation: "approval-audit-list" } },
         });
-      await expect(listAudit()).resolves.toMatchObject({ entries: [{ result: "unknown" }] });
+      await expect(listAudit()).resolves.toMatchObject({ entries: [{ result: "denied" }] });
 
-      expect(JSON.stringify(await host(request, false))).toBe(
-        JSON.stringify({ accepted: true, sessionId, requestId: request.requestId }),
+      const ordinary = { ...request, requestId: randomUUID() };
+      expect(JSON.stringify(await host(ordinary, false))).toBe(
+        JSON.stringify({ accepted: true, sessionId, requestId: ordinary.requestId }),
       );
       expect(control).toHaveBeenCalledOnce();
-      await expect(listAudit()).resolves.toMatchObject({ entries: [{ result: "executed" }] });
+      const page = (await listAudit()) as { entries: Array<{ result: string }> };
+      expect(page.entries.map((entry) => entry.result).sort()).toEqual(["denied", "executed"]);
     } finally {
       release.resolve();
       await runtime.close();
@@ -238,6 +245,16 @@ describe("audited decision dispatch", () => {
       controlOutcome: "not-dispatched",
       reason: "request-id-conflict",
     }));
+    const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
+    const error = new RpcFault(denial.rpcCode, "AgentKib command failed", {
+      detail: denial.detail,
+      stage: "not-dispatched",
+    });
+    await expect(
+      recordApprovalDecision(audit, "approve", request, target, { source }, () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
     expect((await audit.list()).entries).toMatchObject([{ result: "unknown" }]);
     await audit.finishReceipt({ ...request, agent: target.agent, result: "accepted" });
     expect((await audit.list()).entries).toMatchObject([{ result: "executed" }]);

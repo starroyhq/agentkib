@@ -97,7 +97,7 @@ describe("session RPC host envelope", () => {
     expect(queue).not.toHaveBeenCalled();
   });
 
-  it("negotiates catalog scope proof without changing unmarked or assignment responses", async () => {
+  it("negotiates the catalog stamp without changing claimed, unmarked or assignment reads", async () => {
     const rpc = await fixture();
     const handshake = await rpc(RUNTIME_METHODS.handshake, {
       protocolVersion: PROTOCOL_VERSION,
@@ -134,6 +134,16 @@ describe("session RPC host envelope", () => {
       }),
     ).resolves.toEqual(result);
     expect(read).toHaveBeenCalledTimes(2);
+
+    await expect(
+      rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request, catalogDisplay: true, catalogProof: true, scope: { workspaces: [] } },
+      }),
+    ).resolves.toMatchObject({
+      scope: { boot, registry, attribution, workspaces: [] },
+      result: { sessions: [] },
+    });
+    expect(read).toHaveBeenCalledTimes(3);
     await expect(
       rpc(RUNTIME_METHODS.sessionRequest, { host: { request, catalogProof: false } }),
     ).rejects.toMatchObject({ code: -32602 });

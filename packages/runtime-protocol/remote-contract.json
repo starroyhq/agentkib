@@ -1429,6 +1429,7 @@
       "catalog",
       "catalog-display-cache",
       "catalog-scope-proof",
+      "session-scope-proof",
       "memory",
       "native-memory",
       "git",
@@ -2277,6 +2278,15 @@
         "kind": "none"
       }
     },
+    "sessionScopeChanged": {
+      "code": "access-changed",
+      "retry": "after-refresh",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "access-changed"
+      }
+    },
     "accessEnded": {
       "code": "access_ended",
       "retry": "unclassified",
@@ -3121,7 +3131,7 @@
     },
     "catalogStaleDetail": {
       "code": "catalog-stale",
-      "retry": "unclassified",
+      "retry": "after-refresh",
       "ipc": {
         "kind": "rpc",
         "rpcCode": -32000,

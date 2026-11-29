@@ -10,11 +10,24 @@ import { z } from "zod";
 import type { Doctor } from "./doctor";
 import type { Git } from "./git";
 import { userHome } from "./mcp-config-read";
-import { parseQuotaPreferences, preferenceSnapshot, readPreferences } from "./preferences";
+import {
+  parseQuotaPreferences,
+  preferenceSnapshot,
+  readOnboarding,
+  readPreferences,
+  writePreference,
+} from "./preferences";
 import type { QuotaOwner } from "./quota";
-import { objectParams, RpcFault } from "./rpc";
+import { invalidParams, objectParams, RpcFault, stringField, unsignedField } from "./rpc";
 import type { RuntimeMethodRegistration } from "./runtime-method-scheduler";
 import type { BackendStore } from "./store";
+
+export const HANDOFF_TASK_METHODS = new Set<string>([
+  RUNTIME_METHODS.prepareSessionHandoff,
+  RUNTIME_METHODS.planSessionHandoff,
+  RUNTIME_METHODS.continueSessionHandoff,
+  RUNTIME_METHODS.launchSessionHandoff,
+]);
 
 export type RuntimeMethodTracePolicy = Pick<
   RuntimeMethodRegistration,
@@ -106,6 +119,40 @@ export function runtimePreferences(dataDir: string, environment: NodeJS.ProcessE
       lan_risk_accepted: false,
     },
   };
+}
+
+export function updateRuntimeOnboarding(dataDir: string, value: unknown): void {
+  const event = objectParams(value);
+  const preferences = readOnboarding(readPreferences(dataDir).onboarding);
+  switch (event.event) {
+    case "doctor-completed": {
+      const id = stringField(event, "workspace_id");
+      const count = unsignedField(event.repairable_count, "repairable_count");
+      if (preferences.workspace_id !== id) preferences.repair_applied = false;
+      preferences.workspace_id = id;
+      preferences.doctor_completed = true;
+      preferences.repairable_count = count;
+      if (count === 0) preferences.acknowledged_version = 1;
+      break;
+    }
+    case "repair-applied":
+      preferences.workspace_id = stringField(event, "workspace_id");
+      preferences.repair_applied = true;
+      break;
+    case "dismissed":
+      preferences.acknowledged_version = 1;
+      break;
+    case "restarted":
+      Object.assign(preferences, readOnboarding(null));
+      break;
+    default:
+      invalidParams("Invalid onboarding event");
+  }
+  const { workspace_id, ...rest } = preferences;
+  writePreference(dataDir, "onboarding", {
+    ...rest,
+    ...(workspace_id === null ? {} : { workspace_id }),
+  });
 }
 
 export function runtimeHandshake(

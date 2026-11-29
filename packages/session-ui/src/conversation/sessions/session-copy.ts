@@ -1,6 +1,7 @@
 import { surfaceCopy, surfaceText, type SessionSurface } from "../../session-surface-copy";
 import { sessionContinuationCopy } from "../../session-continuation";
 import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
+import { lookupRegisteredReasonPhrase } from "../../reason-code-presentation";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 const zh = {
   queueTooLarge: "待发队列超过 100 条，此处暂不允许编辑或排序。",
@@ -425,6 +426,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Codex 返回的可写范围与会话目录不一致，已停止本次操作。请检查会话状态后重试。",
     "codex-waiting-for-owner": "等待 ChatGPT 放开会话",
     "codex-owner-wait-paused": "等待发送已暂停",
+    "codex-desktop-ipc-unavailable": "跟随不可用",
     "native-policy-unconfirmed": "无法确认这条会话的原生执行策略。",
     "native-policy-full-access-required": "续跑使用的原生执行策略要求此设备具有完全访问权限。",
     "native-policy-approval-policy-mismatch": "原生审批方式与支持的策略不符。",
@@ -597,6 +599,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Codex 傳回的可寫範圍與對話目錄不一致，已停止本次操作。請檢查對話狀態後重試。",
     "codex-waiting-for-owner": "等待 ChatGPT 釋放對話",
     "codex-owner-wait-paused": "等待傳送已暫停",
+    "codex-desktop-ipc-unavailable": "跟隨不可用",
     "native-policy-unconfirmed": "無法確認這筆對話的原生執行策略。",
     "native-policy-full-access-required": "續跑使用的原生執行策略要求此裝置具備完全存取權限。",
     "native-policy-approval-policy-mismatch": "原生核准方式與支援的策略不符。",
@@ -770,6 +773,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Codex returned a writable scope that differs from the session directory. The operation was stopped. Check the session state, then retry.",
     "codex-waiting-for-owner": "Waiting for ChatGPT to release the conversation",
     "codex-owner-wait-paused": "Queued send paused",
+    "codex-desktop-ipc-unavailable": "Follow unavailable",
     "native-policy-unconfirmed": "This session’s native execution policy is unconfirmed.",
     "native-policy-full-access-required":
       "This device needs full access to continue with the native execution policy.",
@@ -974,6 +978,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Codex が返した書き込み可能範囲が会話のディレクトリと一致しないため、操作を停止しました。会話の状態を確認してから再試行してください。",
     "codex-waiting-for-owner": "ChatGPT が会話を解放するまで待機中",
     "codex-owner-wait-paused": "送信待ちを一時停止中",
+    "codex-desktop-ipc-unavailable": "フォロー利用不可",
     "native-policy-unconfirmed": "この会話のネイティブ実行ポリシーを確認できません。",
     "native-policy-full-access-required":
       "ネイティブ実行ポリシーで続行するには、このデバイスにフルアクセス権が必要です。",
@@ -1257,12 +1262,13 @@ export function sessionReason(
       ...(reason.length > separator + 2 ? { technical: reason.slice(separator + 2) } : {}),
     };
   const text = reason ? lookupReason(reason) : undefined;
-  return text
-    ? { text: surfaceText(text, surface, locale) }
-    : {
-        text: sessionCopyForSurface(locale, surface).unavailable,
-        ...(reason ? { technical: reason } : {}),
-      };
+  if (text) return { text: surfaceText(text, surface, locale) };
+  const registeredPhrase = lookupRegisteredReasonPhrase(reason, locale);
+  if (registeredPhrase) return { text: registeredPhrase };
+  return {
+    text: sessionCopyForSurface(locale, surface).unavailable,
+    ...(reason ? { technical: reason } : {}),
+  };
 }
 
 export function sessionCopyForSurface(locale: Locale, surface: SessionSurface = "desktop") {

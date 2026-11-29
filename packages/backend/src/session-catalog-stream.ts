@@ -89,7 +89,7 @@ interface CatalogReadOptions {
   display?: boolean;
 }
 
-export interface CatalogProjectionOptions {
+interface CatalogProjectionOptions {
   catalogDisplay?: true;
   catalogProof?: true;
 }

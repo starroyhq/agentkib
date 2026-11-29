@@ -348,11 +348,21 @@ function useHub(active: boolean) {
       !localAccessDenied &&
       (catalog.loading || (controlled && !controlledCatalog.ready)),
     catalogError,
+    ...(failedControlledCatalog ? { catalogErrorRaw: controlledCatalog.error } : {}),
+    ...(controlled && controlledCatalog.sourceIssues !== undefined
+      ? { sourceIssues: controlledCatalog.sourceIssues }
+      : {}),
+    ...((controlled ? controlledCatalog.complete : catalog.complete) !== undefined
+      ? { catalogComplete: controlled ? controlledCatalog.complete : catalog.complete }
+      : {}),
     hiddenSessionNotice,
     sessions,
     /** The directory's visibility rules; `sessions` and `filtered` already apply them. */
     visibility,
     remoteHosts: remote.hosts,
+    ...(remote.readStateMarkHosts && Object.keys(remote.readStateMarkHosts).length
+      ? { remoteReadStateMarkHosts: remote.readStateMarkHosts }
+      : {}),
     remoteErrors: remote.errors,
     localEnabled,
     historyRevision,

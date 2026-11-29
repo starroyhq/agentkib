@@ -824,6 +824,61 @@ describe("remote connections UI", () => {
     expect(screen.queryByRole("button", { name: remotePhoneCopy["en-US"].regenerate })).toBeNull();
     expect(screen.getByRole("button", { name: "Generate new code" })).toBeTruthy();
   });
+  it("keeps sharing enabled and restores pairing when the listener returns", () => {
+    const active: RemoteStatus = {
+      ...sharing,
+      pairing_code: "87654321",
+      pairing_expires_at: Date.now() / 1000 + 60,
+      authorized: [
+        { id: "viewer", name: "Viewer", approved_at: Date.now() / 1000, last_seen: null },
+      ],
+    };
+    useRemoteStore.setState({ snapshot: active });
+    render(<RemoteConnectionSettings />);
+    // An older backend only supplies the enabled field.
+    const address = tr("remote.listening", { address: sharing.local.address! });
+    expect(screen.getByText(address)).toBeTruthy();
+    expect(screen.getByText("8765 4321")).toBeTruthy();
+
+    act(() =>
+      useRemoteStore.setState({
+        snapshot: { ...active, local: { ...active.local, listening: false } },
+      }),
+    );
+    expect(screen.getByText(page.shareUnavailable)).toBeTruthy();
+    expect(screen.queryByText(address)).toBeNull();
+    expect(screen.queryByText("8765 4321")).toBeNull();
+    const generate = screen.getByRole<HTMLButtonElement>("button", { name: tr("remote.generate") });
+    expect(generate.disabled).toBe(true);
+    fireEvent.click(generate);
+    expect(run).not.toHaveBeenCalled();
+    expect(screen.getByRole("switch", { name: page.share }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: page.editName }).disabled).toBe(
+      false,
+    );
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: tr("remote.revoke") }).disabled,
+    ).toBe(false);
+
+    act(() =>
+      useRemoteStore.setState({
+        snapshot: {
+          ...active,
+          local: { ...active.local, listening: true },
+          pairing_code: null,
+          pairing_expires_at: null,
+        },
+      }),
+    );
+    expect(screen.getByText(address)).toBeTruthy();
+    expect(screen.queryByText(page.shareUnavailable)).toBeNull();
+    expect(screen.queryByText("8765 4321")).toBeNull();
+    expect(generate.disabled).toBe(false);
+    fireEvent.click(generate);
+    expect(run).toHaveBeenCalledExactlyOnceWith({ operation: "generate-code" });
+  });
   it("shows sharing-disabled remote state without any message or execution controls", () => {
     useRemoteStore.setState({
       snapshot: {
@@ -848,10 +903,7 @@ describe("remote connections UI", () => {
   it("can stop sharing when the saved interface is unavailable or conflicts", () => {
     networkAddress = "";
     useRemoteStore.setState({
-      snapshot: {
-        ...status,
-        local: { ...status.local, enabled: true, address: "192.168.1.3:42987" },
-      },
+      snapshot: { ...sharing, local: { ...sharing.local, listening: false } },
     });
     render(<RemoteConnectionSettings />);
     fireEvent.click(screen.getByRole("switch", { name: page.share }));

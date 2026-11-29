@@ -180,6 +180,7 @@ export type ClaudeRunnerOptions = {
     result: ClaudeRunnerTerminalResult,
     observation: { durationMs: number | null; itemId?: string; replyText?: string },
   ) => void;
+  onTaskStarted?: (requestId: string) => void;
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
@@ -2869,8 +2870,7 @@ export class ClaudeManagedRunnerProcess {
           inbound(() => this.#controlResponse(frame));
           return;
         }
-        // Claude replays the model-change confirmation before acknowledging set_model.
-        // It carries no turn progress and cannot replace the control acknowledgement.
+        // The replay before set_model acknowledges neither turn progress nor the control.
         if (
           this.state.status === "idle" &&
           frame.type === "user" &&
@@ -2923,6 +2923,13 @@ export class ClaudeManagedRunnerProcess {
             this.#emitTurnEnd(frame, result);
           }
         }
+        if (
+          origin.kind === "main" &&
+          frame.type === "command_lifecycle" &&
+          frame.state === "started" &&
+          typeof frame.command_uuid === "string"
+        )
+          this.options.onTaskStarted?.(frame.command_uuid);
         if (
           this.state.turnOrigin === "self" &&
           this.state.status !== "idle" &&

@@ -805,6 +805,71 @@ describe("session stream snapshot reads", () => {
     expect(reader).toHaveBeenCalledTimes(4);
   });
 
+  it("proves a reused projection and computes read state separately for each reader", async () => {
+    const scope = { boot: "boot", registry: 2, attribution: 3 };
+    const catalog = new SessionCatalogRead(() => scope);
+    const result = { sessions: [{ id: "session" }] };
+    const load = vi.fn().mockResolvedValue(result);
+    const project = (rows: unknown[], readerScope: string) =>
+      rows.map((row) => ({ row, readerScope }));
+    await catalog.read(load);
+    for (const readerScope of ["local", "account:fixture"]) {
+      await expect(
+        catalog.readProjection(
+          load,
+          { catalogDisplay: true, catalogProof: true, assignmentScopeCheck: false, readerScope },
+          project,
+        ),
+      ).resolves.toEqual({
+        result: { sessions: [{ row: result.sessions[0], readerScope }] },
+        scope,
+      });
+    }
+    expect(load).toHaveBeenCalledOnce();
+    await expect(catalog.read(load, { display: true })).resolves.toBe(result);
+  });
+
+  it.each(["registry", "attribution"] as const)(
+    "rejects a marked projection whose %s changes before it completes",
+    async (key) => {
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const catalog = new SessionCatalogRead(() => scope);
+      const started = deferred<void>();
+      const pending = deferred<{ sessions: unknown[] }>();
+      const result = catalog.readProjection(
+        () => {
+          started.resolve();
+          return pending.promise;
+        },
+        { catalogProof: true, assignmentScopeCheck: false },
+        (rows) => rows,
+      );
+      await started.promise;
+      scope = { ...scope, [key]: scope[key] + 1 };
+      pending.resolve({ sessions: [] });
+      await expect(result).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+    },
+  );
+
+  it("proves a catalog projection even when its directory revision changed during the read", async () => {
+    const scope = { boot: "boot", registry: 1, attribution: 1 };
+    const catalog = new SessionCatalogRead(() => scope);
+    const started = deferred<void>();
+    const pending = deferred<{ sessions: unknown[] }>();
+    const result = catalog.readProjection(
+      () => {
+        started.resolve();
+        return pending.promise;
+      },
+      { catalogProof: true, assignmentScopeCheck: false },
+      (rows) => rows,
+    );
+    await started.promise;
+    catalog.invalidate();
+    pending.resolve({ sessions: [] });
+    await expect(result).resolves.toEqual({ result: { sessions: [] }, scope });
+  });
+
   it.each(["registry", "attribution", "index", "mutation"] as const)(
     "drops the completed projection and retires older reads when %s advances",
     async (change) => {

@@ -118,6 +118,7 @@ abstract final class AgentKibRemoteContract {
       "changesets",
       "catalog",
       "catalog-display-cache",
+      "catalog-scope-proof",
       "session-scope-proof",
       "memory",
       "native-memory",

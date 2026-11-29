@@ -8,6 +8,7 @@ import type { ConversationCatalogSourceIssue } from "@agentkib/web-client";
 import {
   catalogIncompletePhrase,
   lookupRegisteredReasonPhrase,
+  presentCatalogNotUpdated,
   presentCatalogSourceReason,
   reasonCodeActionLabel,
   type ReasonCodeActionKind,
@@ -227,8 +228,10 @@ export function SessionDirectoryNotices() {
   });
   const showLocal = host === "all" || host === "local";
   const catalogError = showLocal ? hub.catalogError : "";
-  const catalogFailure = showLocal
-    ? hub.catalogErrorRaw !== undefined
+  const staleCatalog = showLocal && hub.catalogRefreshStale;
+  const catalogFailure = staleCatalog
+    ? presentCatalogNotUpdated(locale)
+    : showLocal && hub.catalogErrorRaw !== undefined
       ? catalogReadErrorPresentation(hub.catalogErrorRaw, locale, tr)
       : catalogError
         ? {
@@ -237,8 +240,7 @@ export function SessionDirectoryNotices() {
               ? "none"
               : "retry") as ReasonCodeActionKind,
           }
-        : undefined
-    : undefined;
+        : undefined;
   const workspaceError = showLocal ? hub.workspacesError : "";
   const scanErrors = showLocal ? Object.entries(hub.errors).filter(([, error]) => !!error) : [];
   const visibleSourceIssues: ConversationCatalogSourceIssue[] = showLocal
@@ -280,8 +282,9 @@ export function SessionDirectoryNotices() {
     !remoteNotices.length
       ? catalogFailure
       : undefined;
+  const catalogSummary = staleCatalog ? catalogFailure : soleCatalogFailure;
   const errors = new Map<string, Set<string>>();
-  for (const error of [soleCatalogFailure ? "" : (catalogFailure?.phrase ?? ""), workspaceError]) {
+  for (const error of [catalogSummary ? "" : (catalogFailure?.phrase ?? ""), workspaceError]) {
     if (error) errors.set(error, new Set());
   }
   for (const [id, error] of scanErrors) {
@@ -332,10 +335,10 @@ export function SessionDirectoryNotices() {
           : "none";
   const singleIssuePhrase =
     !hasOtherErrors && groupedIssues.size === 1 ? [...groupedIssues.values()][0].phrase : undefined;
-  const directorySummary = scanErrors.length
-    ? tr("sessions.partialFailure", { count: scanErrors.length })
-    : soleCatalogFailure
-      ? soleCatalogFailure.phrase
+  const directorySummary = catalogSummary
+    ? catalogSummary.phrase
+    : scanErrors.length
+      ? tr("sessions.partialFailure", { count: scanErrors.length })
       : incompleteWithoutDetails
         ? catalogIncompletePhrase(locale)
         : singleIssuePhrase

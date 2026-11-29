@@ -53,6 +53,7 @@ export const LEAD_DEFAULTS = Object.freeze({
 const MAX_RECORDS = 200;
 const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
+const MAX_PENDING_TASK_TITLES = 256;
 const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
 const MAX_WORKER_RESTARTS = 3;
 
@@ -100,8 +101,9 @@ export type Lane = {
    * preset whatever the lead's Codex presets are.
    */
   policyId: LanePolicy | null;
-  /** What the lead last asked it to do, as the lead titled it. */
+  /** The last task whose native start was confirmed, as the lead titled it. */
   title: string | null;
+  pendingTaskTitles?: Array<{ requestId: string; title: string }>;
   role?: WorkerRole;
   createdAt: string;
   /** Bounded recent event keys for supervision. Durable report identity is stored separately. */
@@ -371,6 +373,29 @@ export class LeadRegistry {
     });
   }
 
+  rememberTaskTitle(leadId: string, laneId: string, requestId: string, title: string): void {
+    this.update(leadId, (lead) => {
+      const lane = lead.lanes.find(({ id }) => id === laneId);
+      if (!lane) return;
+      lane.pendingTaskTitles = [...(lane.pendingTaskTitles ?? []), { requestId, title }].slice(
+        -MAX_PENDING_TASK_TITLES,
+      );
+    });
+  }
+
+  taskStarted(sessionId: string, requestId: string): boolean {
+    const owner = this.leadOfLane(sessionId);
+    if (!owner?.lane.pendingTaskTitles?.some((task) => task.requestId === requestId)) return false;
+    return this.update(owner.lead.sessionId, (lead) => {
+      const lane = lead.lanes.find(({ id }) => id === owner.lane.id);
+      const task = lane?.pendingTaskTitles?.find((entry) => entry.requestId === requestId);
+      if (!lane || !task) return false;
+      lane.title = task.title;
+      discardWorkerTaskTitle(lead, lane.id, requestId);
+      return true;
+    });
+  }
+
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
@@ -588,6 +613,13 @@ export class LeadRegistry {
   remove(sessionId: string): boolean {
     return this.#transaction(sessionId, (lead) => ({ lead: null, value: lead !== null }));
   }
+}
+
+export function discardWorkerTaskTitle(lead: Lead, laneId: string, requestId: string): void {
+  const lane = lead.lanes.find(({ id }) => id === laneId);
+  if (!lane?.pendingTaskTitles) return;
+  lane.pendingTaskTitles = lane.pendingTaskTitles.filter((task) => task.requestId !== requestId);
+  if (!lane.pendingTaskTitles.length) delete lane.pendingTaskTitles;
 }
 
 export function addLeadRecord(

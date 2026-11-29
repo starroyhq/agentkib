@@ -63,7 +63,7 @@ import {
   devinItemInTurn,
   devinModelCatalog,
   devinModelVariant,
-  devinWorkerReportAnchor,
+  devinWorkerPromptObserver,
   emptyDevinModelCatalog,
   resolveDevinModel,
   type DevinModelCatalog,
@@ -290,7 +290,7 @@ type DevinSessionHost = {
     historyTurnId: string | undefined,
     replyText: string | null,
   ): void;
-  /** A turn now waits for the person to answer one of Devin's permission requests. */
+  taskStarted?(sessionId: string, requestId: string): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
@@ -1114,7 +1114,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                   this.host.environment,
                 )
             : undefined,
-          { onNativeUserMessage: devinWorkerReportAnchor(this.host.dataDir, request) },
+          devinWorkerPromptObserver(this.host, request),
         );
       } else if (request.operation === "settings") {
         const { runner } = record;

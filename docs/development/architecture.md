@@ -27,7 +27,7 @@
 
 五条单会话读取（已读、实时状态、能力、历史和图片）的范围证明默认关闭。主机管理员可以在 Electron 数据目录的 `web/session-scope-rollout.json` 内设置 `{"reads":"scoped"}`。局域网和中继共用这份文件，只能在主机本地修改。后台声明支持范围证明时，主机在相关请求开始时各读一次设置。文件缺失、无效或 `reads` 为 `"legacy"` 时保留现有读取路径。
 
-例如，可在 macOS 的正式版主机终端中运行以下命令。回退时把 `scoped` 改成 `legacy` 后再执行，下一条请求即生效。
+隔离验收时，可在 macOS 测试主机的终端中使用以下命令。所用路径指向该测试主机的数据目录。把 `scoped` 改成 `legacy` 后再执行，下一条请求即生效。
 
 ```sh
 rollout_dir="$HOME/Library/Application Support/ai.agentkib/electron/web"

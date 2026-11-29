@@ -69,6 +69,7 @@ async function fixture(tier: Tier, withShadow = false) {
     attribution: 1,
     desktopDirect: true,
     defer: undefined as (() => Promise<void>) | undefined,
+    checkRollout: undefined as (() => Promise<void>) | undefined,
     denied: false,
     alias: false,
   };
@@ -171,7 +172,10 @@ async function fixture(tier: Tier, withShadow = false) {
     scopeReplica: () => replica,
     scopeRuntime,
     scopeShadow,
-    scopedSessionReads: async () => state.enabled,
+    scopedSessionReads: async () => {
+      await state.checkRollout?.();
+      return state.enabled;
+    },
     sessionRequest: calls,
     conversationHub: {} as ConstructorParameters<typeof WebAccessService>[0]["conversationHub"],
   });
@@ -517,6 +521,24 @@ it.each(["read-state", "events", "session-image"] as const)(
     expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
   },
 );
+
+it("rejects a revoked capability request while the rollout setting is being read", async () => {
+  const host = await fixture("full");
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  host.state.enabled = true;
+  host.state.checkRollout = () => {
+    entered.resolve();
+    return finish.promise;
+  };
+  host.calls.mockClear();
+  const reading = host.get("capabilities");
+  await entered.promise;
+  await host.revoke();
+  finish.resolve();
+  expect(await reading).toMatchObject({ status: 401, body: '{"error":"access_ended"}' });
+  expect(host.calls).not.toHaveBeenCalled();
+});
 
 it.each(operations)(
   "discards an in-flight %s response after device revocation",

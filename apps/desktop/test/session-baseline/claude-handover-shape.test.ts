@@ -2,8 +2,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  MAX_CLAUDE_TAIL_BYTES,
+  readClaudeManagedCompletion,
+  readClaudeTerminalTurnEvidence,
+} from "../../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { Commands } from "../../../../packages/backend/src/commands";
 import { PROJECT_AGENT_LOCAL_OWNER } from "../../../../packages/backend/src/orchestration-request";
 import { seedClaudeHandoverSettings } from "../../../../qa/fixtures/session-shapes/claude-handover-settings.mjs";
@@ -13,8 +19,26 @@ import { startBackend, startHost } from "./harness";
 const workspaceId = "workspace";
 const agent = "claude-code";
 const executionMode = "claude-managed";
+const recoveryScenarios = [
+  {
+    scenario: "recovers the original SDK tail on open without replay",
+    terminalTail: false,
+    assignmentFirst: false,
+  },
+  {
+    scenario: "recovers a newer terminal tail on open without replay",
+    terminalTail: true,
+    assignmentFirst: false,
+  },
+  {
+    scenario: "recovers a newer terminal tail on assignment without replay",
+    terminalTail: true,
+    assignmentFirst: true,
+  },
+];
+
 describe.skipIf(process.platform === "win32")("Claude handover recovery invariants", () => {
-  it("recovers an adopted session with an orphaned settings dispatch on the first read without replay", async () => {
+  it.each(recoveryScenarios)("$scenario", async ({ terminalTail, assignmentFirst }) => {
     const cli = createFakeClaude("agentkib-claude-handover-shape-");
     cli.setPlan({
       noResult: true,
@@ -94,14 +118,54 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
 
     await backend.close();
     backend = undefined;
-    const { sessionId, settingsRequestId, turnId, transcriptPath } = seedClaudeHandoverSettings({
-      dataDir,
-      workspaceId,
-      workspace: cli.workspace,
-      home: cli.config,
-      deviceId: paired.deviceId,
-      previousBootId: String(leadLive.body.runtimeBootId),
-    });
+    const { sessionId, nativeId, settingsRequestId, turnId, transcriptPath, terminalTurnId } =
+      seedClaudeHandoverSettings({
+        dataDir,
+        workspaceId,
+        workspace: cli.workspace,
+        home: cli.config,
+        deviceId: paired.deviceId,
+        previousBootId: String(leadLive.body.runtimeBootId),
+        terminalTail,
+      });
+    const ledgerRows = () => {
+      const database = new DatabaseSync(join(dataDir, "codex-managed", "executions.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return database
+          .prepare(
+            "SELECT rowid, request_id, phase, evidence, result FROM managed_commands WHERE session_id=? ORDER BY rowid",
+          )
+          .all(sessionId);
+      } finally {
+        database.close();
+      }
+    };
+    const before = ledgerRows();
+    const originalSettingsReceipt = before.find((row) => row.request_id === settingsRequestId);
+    expect(originalSettingsReceipt).toMatchObject({ phase: "dispatched", result: null });
+    if (terminalTail) {
+      expect(originalSettingsReceipt?.rowid).toBe(715);
+      expect(JSON.parse(String(originalSettingsReceipt?.evidence))).toMatchObject({
+        operation: "settings",
+        executionMode,
+        workspaceId,
+        runtimeBootId: leadLive.body.runtimeBootId,
+      });
+      const native = readFileSync(transcriptPath);
+      const sdkStart = native.indexOf(`"uuid":"${turnId}"`);
+      expect(sdkStart).toBeGreaterThanOrEqual(0);
+      expect(sdkStart).toBeLessThan(native.length - MAX_CLAUDE_TAIL_BYTES);
+      expect(await readClaudeManagedCompletion(transcriptPath, nativeId, turnId)).toBeUndefined();
+      expect(await readClaudeTerminalTurnEvidence(transcriptPath, nativeId)).toMatchObject({
+        promptId: terminalTurnId,
+        completed: true,
+      });
+    }
+    const transcriptHash = () =>
+      createHash("sha256").update(readFileSync(transcriptPath)).digest("hex");
+    const originalHash = transcriptHash();
     backend = await openRuntime(true);
 
     const live = () => paired.http(`/live?sessionId=${sessionId}`);
@@ -123,15 +187,29 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
         ...fields,
       });
     const assignment = () => project("lead-assignment-options", { candidateIds: [sessionId] });
-    const transcriptHash = () =>
-      createHash("sha256").update(readFileSync(transcriptPath)).digest("hex");
-    const originalHash = transcriptHash();
+    const assignable = {
+      capable: true,
+      candidates: [
+        {
+          sessionId,
+          reason: null,
+          eligibility: { executionSide: "agentkib", availability: { available: true } },
+        },
+      ],
+    };
+    const idle = {
+      executionMode,
+      status: "idle",
+      sendEnabled: true,
+      turnId: terminalTail ? null : turnId,
+      lastOutcome: terminalTail ? null : "succeeded",
+    };
+
     expect(cli.frames()).toEqual([]);
+    expect(ledgerRows()).toEqual(before);
+    if (assignmentFirst) expect(await assignment()).toMatchObject(assignable);
     const firstRead = await live();
-    expect(firstRead).toMatchObject({
-      status: 200,
-      body: { executionMode, status: "idle", sendEnabled: true, turnId },
-    });
+    expect(firstRead).toMatchObject({ status: 200, body: idle });
     expect(firstRead.body.runtimeBootId).not.toBe(leadLive.body.runtimeBootId);
     const oldResult = {
       status: 200,
@@ -143,6 +221,15 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
       },
     };
     expect(await settingsReceipt()).toMatchObject(oldResult);
+    const after = ledgerRows();
+    const otherReceipts = (rows: ReturnType<typeof ledgerRows>) =>
+      rows.filter((row) => row.request_id !== settingsRequestId);
+    expect(otherReceipts(after)).toEqual(otherReceipts(before));
+    expect(after.find((row) => row.request_id === settingsRequestId)).toMatchObject({
+      rowid: originalSettingsReceipt?.rowid,
+      phase: "resolved",
+      evidence: originalSettingsReceipt?.evidence,
+    });
     expect(await receipt(turnId)).toMatchObject({
       status: 200,
       body: { status: "accepted", operation: "send", completionObserved: true },
@@ -153,10 +240,7 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
     await restart();
     expect(await settingsReceipt()).toMatchObject(oldResult);
     const ready = await live();
-    expect(ready).toMatchObject({
-      status: 200,
-      body: { executionMode, status: "idle", turnId, sendEnabled: true },
-    });
+    expect(ready).toMatchObject({ status: 200, body: idle });
     expect(ready.body.runtimeBootId).not.toBe(firstRead.body.runtimeBootId);
     expect(await catalogRow()).toMatchObject({
       executionMode,
@@ -173,19 +257,14 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
       status: 200,
       body: { executionMode, selected: { permissionMode: "auto" } },
     });
-    expect(await assignment()).toMatchObject({
-      capable: true,
-      candidates: [
-        {
-          sessionId,
-          reason: null,
-          eligibility: { executionSide: "agentkib", availability: { available: true } },
-        },
-      ],
-    });
+    expect(await assignment()).toMatchObject(assignable);
     expect(await project("lead-assign-workers", { workers: [sessionId] })).toMatchObject({
       lead: { workers: [expect.objectContaining({ sessionId })] },
     });
+
+    expect(ledgerRows()).toEqual(after);
+    expect(cli.frames()).toEqual([]);
+    expect(transcriptHash()).toBe(originalHash);
 
     const requestId = randomUUID();
     const text = "New synthetic input after recovery.";

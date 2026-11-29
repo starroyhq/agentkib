@@ -554,6 +554,59 @@ it("rechecks a negotiated page before returning it when the paired grant is with
 
 const page: ConversationEventPage = { events: [], next_cursor: "synthetic-cursor", warnings: [] };
 
+it("projects checkout paths and session links against the visible peer directory", async () => {
+  const f = await fixture({ agent: "claude-code" });
+  const workspace = f.store.workspaces.registrations().find(({ id }) => id === "w")!;
+  const visible = f.store.workspaces.registrations().find(({ id }) => id === "next")!;
+  const privateRoot = path.join(path.dirname(workspace.path), "unregistered");
+  const checkout = path.join(privateRoot, ".git", "worktrees", "fixture");
+  mkdirSync(checkout, { recursive: true });
+  writeFileSync(path.join(workspace.path, ".git"), `gitdir: ${checkout}\n`);
+  writeFileSync(path.join(checkout, "commondir"), "../..\n");
+  writeFileSync(path.join(checkout, "HEAD"), "ref: refs/heads/fixture\n");
+  mkdirSync(path.join(visible.path, ".git"));
+  writeFileSync(path.join(visible.path, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+  f.store.sessions.sync("next", f.native.agent, [
+    { ...f.native, native_ref: "visible-parent", cwd: visible.path },
+  ]);
+  f.store.sessions.sync("w", f.native.agent, [
+    {
+      ...f.native,
+      cwd: workspace.path,
+      forked_from_session_id: "visible-parent",
+      spawned_by_session_id: "absent-parent",
+    },
+  ]);
+  const reply = await f.request({ op: "catalog" });
+  const catalog = parseRemoteCatalog(reply);
+  expect(catalog.workspaces).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "w",
+        checkout: expect.objectContaining({ kind: "worktree", primary_path: null }),
+      }),
+      expect.objectContaining({
+        id: "next",
+        checkout: expect.objectContaining({ kind: "primary", primary_path: visible.path }),
+      }),
+    ]),
+  );
+  expect(reply).toMatchObject({
+    sessions: expect.arrayContaining([
+      expect.objectContaining({
+        id: f.sessionId,
+        workspace_id: "w",
+        spawned_by_session_id: null,
+        forked_from_session_id: f.store.sessions.id(f.native.agent, "visible-parent"),
+      }),
+    ]),
+  });
+  expect(
+    catalog.sessions.find(({ id }) => id === f.sessionId)?.spawned_by_session_id,
+  ).toBeUndefined();
+});
+
 it("serves targeted reads even when their workspace exceeds the catalog limit", async () => {
   const f = await fixture();
   f.store.sql.run(

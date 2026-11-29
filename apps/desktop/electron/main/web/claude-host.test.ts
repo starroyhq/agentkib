@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebAccessService, type WebDevice } from "./service";
+import { projectClaudeCapabilities } from "./session-capability-projection";
 import { AttachmentStore } from "./attachments";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { ArtifactListing } from "./artifacts";
@@ -1716,21 +1717,7 @@ describe("Claude host control boundary", () => {
         ]),
       ),
     );
-    const lan = new WebAccessService({
-      mode: "lan",
-      dataDir: join(directory, "lan"),
-      staticDir: directory,
-      runtimeRequest: runtime,
-      verifiedClaudeManaged: true,
-    });
-    const view = lan as unknown as {
-      projectClaudeCapabilities(
-        value: unknown,
-        device: WebDevice,
-        sessionId: string,
-      ): { features: Record<string, { available: boolean; reason?: string }> };
-    };
-    const caps = view.projectClaudeCapabilities(
+    const caps = projectClaudeCapabilities(
       { features },
       {
         id: "lan-phone",
@@ -1742,7 +1729,8 @@ describe("Claude host control boundary", () => {
         files: true,
         attachments: true,
       },
-      "claude-session",
+      { lan: true, controlsEnabled: true, fullAccess: false },
+      true,
     );
     expect(caps.features.attachments).toEqual({ available: false, reason: "same_origin_required" });
     expect(caps.features.files).toEqual({ available: false, reason: "same_origin_required" });

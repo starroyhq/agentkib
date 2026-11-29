@@ -44,7 +44,7 @@ export {
   SseParser,
   type SessionStreamHandlers,
 } from "./session-stream";
-import { accessRequestPath, type AccessOptions } from "./access";
+import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
@@ -84,6 +84,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
   type REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_HEADERS,
@@ -1205,15 +1206,22 @@ export class WebClient {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
-      let body: unknown;
+      let errorBody: unknown;
       try {
-        body = await response.json();
+        errorBody = await response.json();
       } catch {
         /* Never expose raw HTML/proxy bodies. */
       }
-      throw decodeApiError(response.status, body, {
+      throw decodeApiError(response.status, errorBody, {
         path: operation,
-        retryAfter: response.status === 429 ? response.headers.get("Retry-After") : undefined,
+        retryAfter:
+          response.status === 429 ||
+          (response.status ===
+            REMOTE_ERROR_CONTRACT.runtimeUnavailable.http.overrides.accessRuntimeStarting &&
+            operation === REMOTE_REQUEST_PATH.access &&
+            body === undefined)
+            ? response.headers.get("Retry-After")
+            : undefined,
       });
     }
     return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
@@ -1232,7 +1240,11 @@ export class WebClient {
   }
   private async loadAccess(signal?: AbortSignal, options?: AccessOptions) {
     if (this.connection.type === "lan-http" && !this.compatible) await this.info(signal);
-    const result = await this.request<Access>(accessRequestPath(options), undefined, signal);
+    const path = accessRequestPath(options);
+    const result = await readAccessWithStartupRetry(
+      () => this.request<Access>(path, undefined, signal),
+      signal,
+    );
     if (result.accountLogin !== undefined) {
       const login = result.accountLogin;
       if (

@@ -1037,6 +1037,60 @@ describe("P11, P13: whose frames are whose", () => {
   });
 });
 
+describe("Claude SDK singleton assistant blocks", () => {
+  const messageId = "msg_synthetic_response";
+  const text = "I will check the fixture before continuing.";
+
+  function streamBlock(state: ClaudeRunnerState, index: number) {
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_start", index, content_block: { type: "text", text: "" } },
+    });
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_delta", index, delta: { type: "text_delta", text } },
+    });
+    return state.streamItemId;
+  }
+
+  function confirmBlock(state: ClaudeRunnerState, id: string, apiId = messageId) {
+    state.frame({
+      type: "assistant",
+      uuid: id,
+      message: { id: apiId, content: [{ type: "text", text }] },
+    });
+  }
+
+  function startResponse(state: ClaudeRunnerState) {
+    state.frame({
+      type: "stream_event",
+      event: { type: "message_start", message: { id: messageId } },
+    });
+  }
+
+  it("uses the original API index to retire each singleton preview even when its text repeats", () => {
+    const state = turn();
+    startResponse(state);
+    for (const index of [0, 2, 3]) {
+      const preview = streamBlock(state, index);
+      const id = randomUUID();
+      confirmBlock(state, id);
+      expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: preview, id, text }]);
+      state.frame({ type: "stream_event", event: { type: "content_block_stop", index } });
+    }
+    expect(state.streamText).toBe(text.repeat(3));
+  });
+
+  it("keeps a preview when an unrelated API response confirms identical text", () => {
+    const state = turn();
+    startResponse(state);
+    streamBlock(state, 0);
+    const id = randomUUID();
+    confirmBlock(state, id, "msg_another_synthetic_response");
+    expect(state.finalizedTextBlocks).toEqual([{ index: 0, temporaryId: "", id, text }]);
+  });
+});
+
 describe("P17: the CLI working on its own", () => {
   const frames: Array<[string, unknown]> = [
     ["assistant", assistantWith([{ type: "text", text: "hi" }])],

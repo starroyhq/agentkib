@@ -61,9 +61,11 @@ import {
 import {
   MAX_LINE,
   MAX_TEXT,
+  finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
   validateClaudeContent,
+  type FinalizedClaudeTextBlock,
   type JsonObject,
 } from "./claude-managed-io";
 import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
@@ -290,15 +292,11 @@ export class ClaudeRunnerState {
   // Whether the CLI wrote the item `streamItemId` names itself (a local command's output, an API
   // error) rather than the model. Set wherever that id is set to an item.
   streamItemCliOutput = false;
+  streamMessageId: string | undefined;
   textBlockSerial = 0;
   activeTextBlockIndex = -1;
   textBlocks = new Map<number, { id: string; text: string }>();
-  finalizedTextBlocks: Array<{
-    index: number;
-    temporaryId: string;
-    id: string;
-    text: string;
-  }> = [];
+  finalizedTextBlocks: FinalizedClaudeTextBlock[] = [];
   reason: string | null = null;
   initialized = false;
   initId = "";
@@ -394,6 +392,7 @@ export class ClaudeRunnerState {
       streamItemId: this.streamItemId,
       streamItemText: this.streamItemText,
       streamItemCliOutput: this.streamItemCliOutput,
+      streamMessageId: this.streamMessageId,
       textBlockSerial: this.textBlockSerial,
       activeTextBlockIndex: this.activeTextBlockIndex,
       textBlocks: structuredClone(this.textBlocks),
@@ -539,6 +538,7 @@ export class ClaudeRunnerState {
     this.streamText = "";
     this.streamItemId = "";
     this.streamItemText = "";
+    this.streamMessageId = undefined;
     this.textBlockSerial = 0;
     this.activeTextBlockIndex = -1;
     this.textBlocks.clear();
@@ -938,6 +938,8 @@ export class ClaudeRunnerState {
           this.#observeUsage(event.message);
           this.streamItemId = "";
           this.streamItemText = "";
+          this.streamMessageId =
+            typeof event.message?.id === "string" ? event.message.id : undefined;
           this.activeTextBlockIndex = -1;
           this.textBlocks.clear();
           this.partial = false;
@@ -1006,18 +1008,11 @@ export class ClaudeRunnerState {
             this.#observeWorkerBlock(block);
           }
         if (hasText && nativeId && Array.isArray(blocks)) {
-          const textBlocks = blocks.flatMap((block: JsonObject, index: number) => {
-            if (block?.type !== "text") return [];
-            if (typeof block.text !== "string") throw new Error("invalid Claude text");
-            const streamed = this.textBlocks.get(index);
-            return [
-              {
-                index,
-                temporaryId: streamed?.id ?? "",
-                id: index === 0 ? nativeId : `${nativeId}:text:${index}`,
-                text: block.text,
-              },
-            ];
+          const textBlocks = finalizeClaudeTextBlocks(blocks, nativeId, frame.message?.id, {
+            messageId: this.streamMessageId,
+            activeIndex: this.activeTextBlockIndex,
+            partial: this.partial,
+            blocks: this.textBlocks,
           });
           this.finalizedTextBlocks = textBlocks;
           // A frame that was not streamed (a local command's output) adds its text here. Do it

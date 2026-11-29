@@ -195,7 +195,7 @@ describe("host scope replica", () => {
   it("treats a registration notice without a current digest as a scope change", async () => {
     const { replica, version, onChange } = setup();
     await replica.current();
-    const compared = Promise.withResolvers<void>();
+    const compared = deferred<void>();
     onChange.mockImplementation(compared.resolve);
     version.mockRejectedValueOnce(new Error("unavailable during registration"));
     expect(replica.observe({ ...initial, registry: 2 })).toBe(true);
@@ -210,7 +210,7 @@ describe("host scope replica", () => {
     const { replica, version, onChange } = setup();
     await replica.current();
     const earlier = deferred<ScopeVersion>();
-    const later = Promise.withResolvers<void>();
+    const later = deferred<void>();
     version.mockReturnValueOnce(earlier.promise).mockImplementationOnce(async () => {
       later.resolve();
       return { ...initial, registry: 3 };

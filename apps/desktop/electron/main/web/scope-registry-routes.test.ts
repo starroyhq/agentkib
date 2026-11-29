@@ -19,6 +19,14 @@ import { RelayManager, type RemoteAccountBinding } from "./relay/manager";
 import { attachHostScopeReplica } from "./scope-runtime";
 import { WebAccessService } from "./service";
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 describe("host workspace registry routes", () => {
   const workspaceId = "workspace";
   const sessionId = "session";
@@ -375,7 +383,7 @@ describe("host workspace registry routes", () => {
       const stream = await openStream(host);
       try {
         const generation = host.hub.scopeGeneration;
-        const checked = Promise.withResolvers<void>();
+        const checked = deferred();
         if (field === "registry")
           beforeVersionRead.mockImplementationOnce(async () => checked.resolve());
         host.methods.length = 0;
@@ -416,9 +424,9 @@ describe("host workspace registry routes", () => {
     expect(target).toBeDefined();
     await host.scopeReplica()!.current();
     const generation = host.hub.scopeGeneration;
-    const authorizing = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const noticeChecked = Promise.withResolvers<void>();
+    const authorizing = deferred();
+    const release = deferred();
+    const noticeChecked = deferred();
     beforeVersionRead
       .mockImplementationOnce(async () => {
         authorizing.resolve();
@@ -475,8 +483,8 @@ describe("host workspace registry routes", () => {
         if (next.done) throw new Error(`Stream ended before readiness: ${frames}`);
         frames += next.value;
       }
-      const verifying = Promise.withResolvers<void>();
-      const releaseVersion = Promise.withResolvers<void>();
+      const verifying = deferred();
+      const releaseVersion = deferred();
       beforeVersionRead.mockImplementationOnce(async () => {
         verifying.resolve();
         await releaseVersion.promise;

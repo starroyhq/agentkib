@@ -3,6 +3,7 @@ import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { setImmediate as nextIoTurn } from "node:timers/promises";
 import type { Server } from "node:tls";
 import {
   RUNTIME_METHODS,
@@ -24,6 +25,7 @@ import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   localRuntimePaths,
   type LocalRuntimeIdentity,
   type LocalRuntimePresence,
@@ -60,6 +62,60 @@ function request(method: string, params: unknown, id: unknown = 0) {
 
 function failure(id: unknown, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+export function isLocalRuntimeScopeShadow(value: unknown): boolean {
+  const frame = record(value);
+  return frame?.jsonrpc === "2.0" && frame.method === LOCAL_RUNTIME_SCOPE_SHADOW;
+}
+
+/** One best-effort probe per backend, outside the ordinary RPC capacity. */
+export class LocalRuntimeScopeShadow {
+  #flight?: Promise<unknown>;
+
+  async request(
+    value: unknown,
+    idle: () => boolean,
+    dispatch: (value: unknown) => Promise<unknown>,
+  ): Promise<unknown> {
+    const frame = record(value);
+    const id = frame?.id ?? null;
+    const skipped = { jsonrpc: "2.0", id, result: null };
+    if (this.#flight || !idle()) return skipped;
+    const params = record(frame?.params);
+    const host = record(params?.host);
+    const input = record(host?.request);
+    if (
+      !params ||
+      Object.keys(params).length !== 1 ||
+      !host ||
+      Object.keys(host).length !== 2 ||
+      !record(host.scope) ||
+      !input ||
+      Object.keys(input).length !== 2 ||
+      input.operation !== "catalog-scope" ||
+      typeof input.sessionId !== "string" ||
+      input.sessionId.length < 1 ||
+      input.sessionId.length > 256
+    )
+      return failure(id, -32602, "Invalid parameters");
+
+    const flight = nextIoTurn()
+      .then(() =>
+        idle() ? dispatch(request(RUNTIME_METHODS.sessionRequest, params, id)) : skipped,
+      )
+      .catch(() => skipped);
+    this.#flight = flight;
+    try {
+      return await flight;
+    } finally {
+      this.#flight = undefined;
+    }
+  }
+
+  drain() {
+    return this.#flight;
+  }
 }
 
 function unlinkPrivatePath(file: string, kind: "file" | "socket") {
@@ -127,16 +183,22 @@ async function assertNoLegacyRuntime(dataDir: string, environment: NodeJS.Proces
   });
 }
 
-function writeFrame(client: Client, message: unknown, catalog = false) {
-  if (client.socket.destroyed || client.socket.writableEnded) return;
+function writeFrame(
+  client: Client,
+  message: unknown,
+  { bestEffort = false, catalog = false }: { bestEffort?: boolean; catalog?: boolean } = {},
+) {
+  const { socket } = client;
+  if (socket.destroyed || socket.writableEnded || (bestEffort && socket.writableLength !== 0))
+    return;
   const startedAt = catalog ? startCatalogReadStage() : undefined;
   const frame = `${JSON.stringify(message)}\n`;
   if (catalog) finishCatalogReadStage("serialization", startedAt);
-  if (client.socket.writableLength + Buffer.byteLength(frame) > MAX_FRAME_BYTES) {
-    client.socket.destroy();
+  if (socket.writableLength + Buffer.byteLength(frame) > MAX_FRAME_BYTES) {
+    if (!bestEffort) socket.destroy();
     return;
   }
-  client.socket.write(frame);
+  socket.write(frame);
 }
 
 function readFrames(socket: Socket, onFrame: (value: string) => void) {
@@ -184,6 +246,7 @@ export async function serveLocalRuntime(
   const subscriptions = new Map<string, Client>();
   const costObservers = new Map<Client, LocalCostProvider>();
   const pending = new Set<Promise<void>>();
+  const scopeShadow = new LocalRuntimeScopeShadow();
   let finishClose!: () => void;
   const closed = new Promise<void>((resolve) => {
     finishClose = resolve;
@@ -265,6 +328,8 @@ export async function serveLocalRuntime(
     }
   }
 
+  const admitted = (client: Client) => !closing && compatibleClients.has(client);
+
   async function dispatch(
     client: Client,
     value: unknown,
@@ -272,7 +337,7 @@ export async function serveLocalRuntime(
   ) {
     const onAbort = () => observe("cancelled");
     const respond = (reply: unknown, catalog = false) => {
-      writeFrame(client, reply, catalog);
+      writeFrame(client, reply, { catalog });
       return reply;
     };
     const incoming = record(value);
@@ -313,7 +378,7 @@ export async function serveLocalRuntime(
       if (joined) publishPresence();
       return reply;
     }
-    if (!compatibleClients.has(client) || closing) {
+    if (!admitted(client)) {
       observe("not-dispatched");
       return respond(failure(id, -32001, "Local runtime is unavailable for this client"));
     }
@@ -414,16 +479,34 @@ export async function serveLocalRuntime(
     socket.on("error", () => socket.destroy());
     socket.once("close", () => onClientClose(client));
     readFrames(socket, (line) => {
-      if (client.requests >= MAX_PENDING_RPC) return socket.destroy();
       let value: unknown;
       try {
         value = JSON.parse(line);
       } catch {
+        if (client.requests >= MAX_PENDING_RPC) return socket.destroy();
         const reply = failure(null, -32700, "Parse error");
         diagnostics.activity.begin("other")?.(reply, "not-dispatched");
         writeFrame(client, reply);
         return;
       }
+      if (isLocalRuntimeScopeShadow(value)) {
+        const finish = diagnostics.activity.beginRequest(value);
+        const idle = () =>
+          admitted(client) &&
+          !client.ending &&
+          !socket.destroyed &&
+          !socket.writableEnded &&
+          socket.writableLength === 0 &&
+          pending.size === 0;
+        void scopeShadow
+          .request(value, idle, (probe) => backend.handleAsync(probe))
+          .then((reply) => {
+            writeFrame(client, reply, { bestEffort: true });
+            finish?.(reply);
+          });
+        return;
+      }
+      if (client.requests >= MAX_PENDING_RPC) return socket.destroy();
       const finish = diagnostics.activity.beginRequest(value);
       let observation: LocalRuntimeRequestObservation | undefined;
       client.requests++;
@@ -459,7 +542,7 @@ export async function serveLocalRuntime(
       // Read the live providers while they can still verify their exact active turns.
       const decision = upgrade ? await backend.prepareUpgradeQuitWork() : quitWork;
       backend.cancelPendingOperations();
-      await Promise.allSettled([...pending]);
+      await Promise.allSettled([...pending, scopeShadow.drain()]);
       await backend.closeAsync(decision, upgrade);
       await stopped;
     } finally {

@@ -28,6 +28,8 @@ import {
   REMOTE_VERSIONS,
   REMOTE_WORKER_REPORT_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
+  SESSION_HISTORY_LIMITS,
+  SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type SessionReconciliation,
   type RemoteErrorRetry,
@@ -47,6 +49,11 @@ import type { ConversationEventPage } from "../../web-client/src/conversation-ev
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("peer history uses a 2 MiB page and the 640 KiB shared message budget", () => {
+  assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
+  assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
+});
 
 type SessionStateSample = {
   access: { status: string; sessionStateVersion?: 1; sessionStateProviders?: string[] };
@@ -360,6 +367,15 @@ test("the shared info and access responses negotiate current and legacy hosts", 
   );
   assert.equal(fixture.access.approved[notesCapability], undefined);
   assert.equal(fixture.access.unpaired[notesCapability], undefined);
+});
+
+test("approved hosts may advertise the shared UTF-8 message budget", () => {
+  const key = REMOTE_CAPABILITIES.access.messageTextLimitBytes;
+  assert.equal(fixture.access.approvedWithMessageTextLimit[key], SESSION_MESSAGE_LIMITS.bytes);
+  assert.equal(fixture.access.unpaired[key], undefined);
+  assert.equal(fixture.access.approved[key], undefined);
+  assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
+  assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
 });
 
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {

@@ -10,6 +10,27 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/runtime-protocol/src/session-message.ts` | `legacyBytes` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/runtime-protocol/src/session-message.ts` | `legacyCharacters` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyCharacters` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-limits.generated.js` | `legacyBytes` | 为独立安装的 Claude 插件生成较小消息预算。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-limits.generated.js` | `legacyCharacters` | 为独立安装的 Claude 插件生成较小消息预算。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-input.js` | `legacyBytes` | 旧主机或租约未协商长消息时明确拒绝超限命令。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-input.js` | `legacyCharacters` | 旧主机或租约未协商长消息时明确拒绝超限命令。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `apps/desktop/test/claude-bridge-runtime.test.ts` | `legacyBytes` | 验证未协商的桥接租约仍限制输入。 | 旧 Claude 桥接插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyBytes` | 旧桥接租约只接受原来的字符和字节预算。 | 未协商长消息的 Claude 插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/codex/session-provider.ts` | `legacyBytes` | 跟随 Codex App 的原生 IPC 保留原有文本和帧预算。 | 使用 Codex App IPC 的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `legacyBytes` | 验证宿主尊重会话声明的旧字节预算。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
+| `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
+| `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyCharacters` | 核对桌面原生会话在派发前遵守旧字符预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyBytes` | 验证纯文本和带附件的正文共用原生字节预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyCharacters` | 验证纯文本和带附件的正文共用原生字符预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
 | `packages/runtime-protocol/remote-contract.json` | `Legacy live fields remain available` | `live.state` 是协商后的新增字段。旧宿主、客户端及未接线的 Provider 继续使用既有实时状态和能力字段。 | 未声明或未识别 v1 的受支持桌面、配对 Web 和手机，以及未迁移的 Provider | 所有受支持的宿主、Provider 和客户端均已迁移，并核对已载入的 Web、手机及冷启动后，再移除旧字段的读取适配。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Hosts outside the negotiated version still use the legacy session fields.` | 未协商版本或未在覆盖表内的 Provider 保留既有字段。已覆盖 Provider 的状态校验失败时，写入保持停用。 | 仍受支持的旧宿主、未接线 Provider，以及使用不同状态版本的客户端 | 确认全部受支持的版本组合均能在同一 Provider 上协商完整状态，且已核对混合 Provider 和快照丢失的路径后，再移除旧字段的读取分支。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Claude managed reconciliation on the legacy live snapshot and state patches.` | 在旧实时消息的共享类型中声明可选的 `reconciliation`。旧宿主没有此字段时，客户端仍可读取其他实时字段。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 下列旧快照和增量的投影均已移除，受支持客户端仅从协商后的状态读取核对结论后，删除可选声明。 |

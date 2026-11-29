@@ -388,6 +388,51 @@ it("writes only allowlisted push metadata to the trace", async () => {
   ]);
 });
 
+it("records only fixed shadow scope operations and outcomes", async () => {
+  const { trace, files } = await fixture();
+  const event = {
+    kind: "session-scope-shadow",
+    operation: "session-image",
+    outcome: "shadow-wider",
+  } as const;
+  const privateFields = {
+    workspaceId: "private workspace",
+    sessionId: "private session",
+    deviceId: "private device",
+    input: "private input",
+    result: "private result",
+  };
+  trace.record({ ...event, ...privateFields } as LocalRuntimeTraceEvent);
+  for (const invalid of [{ operation: "private operation" }, { outcome: "private outcome" }])
+    trace.record({ ...event, ...invalid } as LocalRuntimeTraceEvent);
+  await trace.close();
+
+  const stored = await readFile(files[0]!, "utf8");
+  expect(stored).not.toContain("private");
+  expect(rows(stored)).toEqual([{ v: 1, at: expect.any(Number), ...event }]);
+  const asRow = { v: 1, at: 1, ...event };
+  expect(parseLocalRuntimeTraceRow({ ...asRow, ...privateFields })).toEqual(asRow);
+  expect(parseLocalRuntimeTraceRow({ ...asRow, operation: "unknown" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...asRow, outcome: "unknown" })).toBeUndefined();
+});
+
+it("keeps shadow mismatches ahead of routine comparisons when the trace queue is full", async () => {
+  const { trace, files } = await fixture();
+  for (let index = 0; index < 256; index++)
+    trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "match" });
+  trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "shadow-wider" });
+  trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "current-wider" });
+  await trace.close();
+
+  const stored = rows(await readFile(files[0]!, "utf8"));
+  expect(stored).toHaveLength(257);
+  expect(stored).toContainEqual(expect.objectContaining({ kind: "dropped", count: 2 }));
+  expect(stored.slice(-2)).toMatchObject([
+    { kind: "session-scope-shadow", outcome: "shadow-wider" },
+    { kind: "session-scope-shadow", outcome: "current-wider" },
+  ]);
+});
+
 it("serializes the host and runtime writers across a shared rotation", async () => {
   const { root, files, trace: runtime } = await fixture();
   const [active, rotated] = files;

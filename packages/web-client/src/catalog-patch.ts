@@ -7,6 +7,7 @@ type CatalogPatchRow = Omit<ConversationSessionSummary, "readState" | "pendingIn
 interface CatalogUpdate {
   sessionId: string;
   workspaceId: string;
+  activityVersion?: number;
   continuation?: Continuation | null;
   updatedAt?: string | null;
   externalTurn?: ExternalTurn | null;
@@ -67,6 +68,14 @@ function nullableString(value: unknown): value is string | null {
   return typeof value === "string" || value === null;
 }
 
+function isActivityVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOlderActivity(candidate: unknown, observed: unknown): boolean {
+  return isActivityVersion(candidate) && isActivityVersion(observed) && candidate < observed;
+}
+
 function patchRowOf(
   value: unknown,
   sessionId: string,
@@ -81,6 +90,7 @@ function patchRowOf(
     !value.agent ||
     typeof value.archived !== "boolean" ||
     typeof value.sidechain !== "boolean" ||
+    ("activityVersion" in value && !isActivityVersion(value.activityVersion)) ||
     (value.availability !== "readable" && value.availability !== "metadata-only") ||
     (value.origin === "auxiliary") !== auxiliary
   )
@@ -105,6 +115,7 @@ function patchRowOf(
     projectAgent,
     orchestration,
     worktree,
+    activityVersion,
   } = value;
   const continuation = continuationOf(value.continuation);
   const externalTurn = externalTurnOf(value.externalTurn);
@@ -116,6 +127,7 @@ function patchRowOf(
     archived,
     availability,
     sidechain,
+    ...(isActivityVersion(activityVersion) ? { activityVersion } : {}),
     ...(typeof title === "string" ? { title } : {}),
     ...(nullableString(created_at) ? { created_at } : {}),
     ...(typeof updated_at === "string" ? { updated_at } : {}),
@@ -219,10 +231,15 @@ export function conversationCatalogPatch(payload: unknown): ConversationCatalogP
     const updatedAt = nullableString(update.updatedAt) ? update.updatedAt : undefined;
     const title = nullableString(update.title) ? update.title : undefined;
     const archived = typeof update.archived === "boolean" ? update.archived : undefined;
+    const activityVersion = isActivityVersion(update.activityVersion)
+      ? update.activityVersion
+      : undefined;
     const row = patchRowOf(update.row, sessionId, workspaceId, auxiliary);
-    const fields = { continuation, externalTurn, updatedAt, title, archived };
+    const fields = { activityVersion, continuation, externalTurn, updatedAt, title, archived };
     if (
       Object.entries(fields).some(([key, value]) => key in update && value === undefined) ||
+      (activityVersion !== undefined &&
+        (continuation === undefined || externalTurn === undefined)) ||
       ("row" in update && row === undefined) ||
       ("removed" in update && removed !== true) ||
       (removed === true &&
@@ -244,18 +261,87 @@ export function conversationCatalogPatch(payload: unknown): ConversationCatalogP
   return { updates: verified };
 }
 
-type CatalogRow = {
+export interface CatalogActivityRow {
   id: string;
   workspace_id: string;
+  agent?: string;
+  origin?: string | null;
+  activityVersion?: number;
+  continuation?: Omit<Continuation, "executionLocation"> & { executionLocation?: string | null };
+  externalTurn?: { status: string; startedAt?: string | null; turnId?: string | null } | null;
+}
+
+type CatalogRow = CatalogActivityRow & {
   updated_at?: string | null;
   title?: string | null;
   archived?: boolean;
-  continuation?: Omit<Continuation, "executionLocation"> & { executionLocation?: string | null };
-  externalTurn?: { status: string; startedAt?: string | null; turnId?: string | null } | null;
 };
+
+export function preserveNewerCatalogActivity<T extends CatalogActivityRow>(
+  observed: T | undefined,
+  row: T,
+): T {
+  if (
+    !observed ||
+    observed.id !== row.id ||
+    observed.workspace_id !== row.workspace_id ||
+    observed.agent !== row.agent ||
+    (observed.origin === "auxiliary") !== (row.origin === "auxiliary") ||
+    !isOlderActivity(row.activityVersion, observed.activityVersion)
+  )
+    return row;
+  return {
+    ...row,
+    activityVersion: observed.activityVersion,
+    continuation: observed.continuation,
+    externalTurn: observed.externalTurn,
+  };
+}
 
 function key(workspaceId: string, sessionId: string): string {
   return JSON.stringify([workspaceId, sessionId]);
+}
+
+function hasActivity(update: CatalogUpdate): boolean {
+  return (
+    update.activityVersion !== undefined ||
+    update.continuation !== undefined ||
+    update.externalTurn !== undefined
+  );
+}
+
+function updateActivityVersion(update: CatalogUpdate): number | undefined {
+  return hasActivity(update) ? update.activityVersion : update.row?.activityVersion;
+}
+
+function coalesceCatalogUpdate(previous: CatalogUpdate | undefined, update: CatalogUpdate) {
+  if (!previous || update.removed || previous.removed) return update;
+  const combined = update.row ? update : { ...previous, ...update };
+  if (
+    (previous.row && update.row && previous.row.agent !== update.row.agent) ||
+    (previous.auxiliary !== undefined &&
+      update.auxiliary !== undefined &&
+      previous.auxiliary !== update.auxiliary)
+  )
+    return update;
+
+  const previousVersion = updateActivityVersion(previous);
+  if (isOlderActivity(updateActivityVersion(update), previousVersion)) {
+    const { continuation: _continuation, externalTurn: _externalTurn, ...metadata } = combined;
+    const activity = hasActivity(previous) ? previous : previous.row;
+    return {
+      ...metadata,
+      activityVersion: previousVersion,
+      continuation: activity?.continuation ?? null,
+      externalTurn: activity?.externalTurn ?? null,
+    };
+  }
+  if (!update.row && hasActivity(update) && update.activityVersion === undefined) {
+    // Older hosts keep arrival ordering. Do not attach a previous stamp to this state.
+    const { activityVersion: _activityVersion, ...unstamped } = combined;
+    return unstamped;
+  }
+  return combined;
 }
 
 export function rememberConversationCatalogPatch(
@@ -265,11 +351,9 @@ export function rememberConversationCatalogPatch(
   for (const update of patch.updates) {
     const id = key(update.workspaceId, update.sessionId);
     const previous = updates.get(id);
-    if (update.row || update.removed) {
-      if (previous || updates.size < 20_000) updates.set(id, update);
-    } else if (!previous?.removed && (previous || updates.size < 20_000)) {
-      updates.set(id, { ...previous, ...update });
-    }
+    if (!previous && updates.size >= 20_000) continue;
+    if (previous?.removed && !update.row && !update.removed) continue;
+    updates.set(id, coalesceCatalogUpdate(previous, update));
   }
 }
 
@@ -299,15 +383,23 @@ export function needsCatalogPatchV2(patch: ConversationCatalogPatch): boolean {
 }
 
 function applyFields<T extends CatalogRow>(session: T, update: CatalogUpdate): T {
+  const appliesActivity =
+    hasActivity(update) && !isOlderActivity(update.activityVersion, session.activityVersion);
+  const activityVersion = appliesActivity ? update.activityVersion : session.activityVersion;
   const continuation =
-    update.continuation !== undefined ? (update.continuation ?? undefined) : session.continuation;
+    appliesActivity && update.continuation !== undefined
+      ? (update.continuation ?? undefined)
+      : session.continuation;
   const externalTurn =
-    update.externalTurn !== undefined ? update.externalTurn : session.externalTurn;
+    appliesActivity && update.externalTurn !== undefined
+      ? update.externalTurn
+      : session.externalTurn;
   const updated_at =
     update.updatedAt !== undefined ? (update.updatedAt ?? undefined) : session.updated_at;
   const title = update.title !== undefined ? (update.title ?? undefined) : session.title;
   const archived = update.archived ?? session.archived;
   if (
+    session.activityVersion === activityVersion &&
     sameContinuation(session.continuation, continuation) &&
     sameExternalTurn(session.externalTurn, externalTurn) &&
     session.updated_at === updated_at &&
@@ -317,6 +409,9 @@ function applyFields<T extends CatalogRow>(session: T, update: CatalogUpdate): T
     return session;
   return {
     ...session,
+    ...(activityVersion !== undefined || session.activityVersion !== undefined
+      ? { activityVersion }
+      : {}),
     continuation,
     externalTurn,
     updated_at,
@@ -349,7 +444,10 @@ export function applyConversationCatalogPatch<T extends CatalogRow>(
       continue;
     }
     const replacement = update.row ? projectRow?.(update.row, session) : undefined;
-    const patched = applyFields(replacement ?? session, update);
+    const patched = applyFields(
+      replacement ? preserveNewerCatalogActivity(session, replacement) : session,
+      update,
+    );
     changed ||= patched !== session;
     next.push(patched);
   }

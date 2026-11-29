@@ -71,7 +71,7 @@ import { sessionCopy, sessionReason } from "../conversation/session-copy";
 import { composerLayoutCopy, DelayedSpinner } from "@agentkib/session-ui";
 import { Dialog } from "../conversation/components/dialog";
 import { readDesktopClipboardFiles } from "../conversation/session-platform";
-import { MAX_MESSAGE_LENGTH } from "@agentkib/conversation-state";
+import { sessionMessageFits, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { failureOf, useNewSession } from "./use-new-session";
 
 const MAX_FILES = 10;
@@ -286,6 +286,10 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const sendLabel = goal && !hasMessage ? sessionCopy[locale].goalCreate : copy.send;
   const canSend =
     !agentNotInstalled &&
+    sessionMessageFits(
+      text.trim(),
+      sessionMessageLimit(session.messageTextLimitBytes, options?.messageTextLimitBytes),
+    ) &&
     session.ready &&
     !!options?.available &&
     !!workspace &&
@@ -515,7 +519,6 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         editor={{
           "aria-label": copy.message,
           value: text,
-          maxLength: MAX_MESSAGE_LENGTH,
           placeholder: planning ? sessionCopy[locale].planPlaceholder : copy.placeholder,
           disabled: locked || session.providerDisabled,
           onChange: (event) => setText(event.target.value),

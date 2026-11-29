@@ -1,11 +1,11 @@
+import { preserveNewerCatalogActivity, type CatalogActivityRow } from "./catalog-patch";
+
 export interface IncompleteSessionSource {
   workspaceId: string;
   agent: string;
 }
 
-interface CatalogIdentity {
-  id: string;
-  workspace_id: string;
+interface CatalogIdentity extends CatalogActivityRow {
   agent: string;
   indexedSessionId?: string | null;
   indexedSessionIds?: readonly string[] | null;
@@ -48,7 +48,8 @@ export function mergeCatalogSessions<T extends CatalogIdentity>(
     const id = key(session);
     if (seen.has(id)) return [];
     seen.add(id);
-    return [reconcile(old.get(id), session)];
+    const previous = old.get(id);
+    return [reconcile(previous, preserveNewerCatalogActivity(previous, session))];
   });
   const incomplete = new Set(
     incompleteSources.map((source) => JSON.stringify([source.workspaceId, source.agent])),

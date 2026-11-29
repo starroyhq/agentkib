@@ -1,6 +1,9 @@
 /** Private local transport. These credentials never cross Renderer or Web RPC. */
 export const CLAUDE_BRIDGE_PROTOCOL = 1 as const;
-import { CLAUDE_BRIDGE_COMPATIBILITY } from "../../claude-bridge-plugin/hooks/compatibility.js";
+import {
+  CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+} from "../../claude-bridge-plugin/hooks/compatibility.js";
 import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
@@ -15,6 +18,7 @@ export {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_LEASE_REFUSALS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -72,6 +76,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  *   an opaque activity counter in snapshots.
  * - `terminal-approval-observation`: a plugin may describe a pending native approval for display.
  * - `terminal-attachments`: a plugin may accept text containing links to attachments in its workspace.
+ * - `terminal-long-messages`: Runtime and plugin both confirm the expanded prompt byte limit.
  * - `terminal-handover`: a foreground plugin may invoke the native exit command when requested.
  * - `terminal-transcript-history`: the host gets durable history from the transcript and live tools
  *   from events, so the plugin may leave the snapshot's message and tool previews empty.
@@ -86,6 +91,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "terminal-worker-activity",
   "terminal-approval-observation",
   "terminal-attachments",
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   "terminal-handover",
   "terminal-transcript-history",
   "lead-rate-limit-pause",

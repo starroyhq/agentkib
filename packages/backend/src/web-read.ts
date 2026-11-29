@@ -42,6 +42,7 @@ import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { BackendTaskError, currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
@@ -1000,7 +1001,12 @@ export class WebReadRequests {
           )
             return session;
           const reader = getSessionProviderReader(session.agent);
-          return reader?.catalog?.(session, catalogProviders) ?? session;
+          return reader?.catalog
+            ? {
+                ...reader.catalog(session, catalogProviders),
+                activityVersion: nextCatalogActivityVersion(),
+              }
+            : session;
         }),
         indexEnabled: enabled || managed.length > 0,
       };
@@ -1103,7 +1109,14 @@ export class WebReadRequests {
     sessionId: string,
     claude: Pick<ClaudeManagedReadOwner, "catalogScopes">,
     captureNative = false,
+    includeRefusal = false,
   ) {
+    // Detailed refusals belong only to the runtime's scoped authorization path.
+    const denied = (refusal: "alias" | "binding-conflict") => ({
+      handled: true,
+      session: null,
+      ...(includeRefusal && { refusal }),
+    });
     const indexed = this.store.sessions.get(sessionId);
     const managed = claude.catalogScopes(sessionId, indexed?.agent === this.claudeProvider.agent);
     const projected = managed.find((session) => session.id === sessionId);
@@ -1119,7 +1132,7 @@ export class WebReadRequests {
       };
     }
     // An alias suppressed by a managed row is not a second independently scoped session.
-    if (managed.length) return { handled: true, session: null };
+    if (managed.length) return denied("alias");
     const indexedCodex = indexed?.agent === this.#codex.agent;
     const row =
       !indexed || indexedCodex ? readManagedRecord(this.dataDir, sessionId, "catalog") : null;
@@ -1138,23 +1151,18 @@ export class WebReadRequests {
         const differentWorkspace =
           indexed.workspace_id !== workspaceId &&
           !(visible && sessionCollection(indexed.workspace_id));
-        if (
-          differentWorkspace ||
-          !nativeId ||
-          typeof salt !== "string" ||
-          sessionIdentity(salt, agent, nativeId) !== sessionId
-        )
-          return { handled: true, session: null };
+        if (differentWorkspace) return denied("binding-conflict");
+        if (!nativeId || typeof salt !== "string") return { handled: true, session: null };
+        if (sessionIdentity(salt, agent, nativeId) !== sessionId) return denied("binding-conflict");
       }
       if (visible) {
         const registered = this.store.sessions.sql.one(
           "SELECT 1 FROM workspaces WHERE id=?",
           workspaceId,
         );
-        const available =
-          registered &&
-          hasManagedCatalogWorkspace(this.store, record) &&
-          (!nativeId || !hasOtherManagedNativeOwner(this.dataDir, sessionId, nativeId));
+        const available = registered && hasManagedCatalogWorkspace(this.store, record);
+        if (available && nativeId && hasOtherManagedNativeOwner(this.dataDir, sessionId, nativeId))
+          return denied("binding-conflict");
         return {
           handled: true,
           session: available
@@ -1165,15 +1173,18 @@ export class WebReadRequests {
     }
     if (indexed) {
       if (indexedCodex)
-        return this.#codex.indexedCodexCatalogScope(sessionId).then(async (session) => {
-          const row = catalogScopeRow(session);
-          if (!row || !captureNative) return { handled: true, session: row };
-          const source = await this.sessions.resolve(sessionId).catch(() => undefined);
-          return {
-            handled: true,
-            session: { ...row, ...(source && { nativeId: source.native.native_ref }) },
-          };
-        });
+        return this.#codex
+          .indexedCodexCatalogScope(sessionId, includeRefusal)
+          .then(async ({ session, refusal }) => {
+            if (refusal) return denied(refusal);
+            const row = catalogScopeRow(session);
+            if (!row || !captureNative) return { handled: true, session: row };
+            const source = await this.sessions.resolve(sessionId).catch(() => undefined);
+            return {
+              handled: true,
+              session: { ...row, ...(source && { nativeId: source.native.native_ref }) },
+            };
+          });
       const registered = this.store.sessions.sql.one(
         "SELECT 1 FROM workspaces WHERE id=?",
         indexed.workspace_id,

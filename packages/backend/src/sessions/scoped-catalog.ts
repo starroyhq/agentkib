@@ -82,7 +82,7 @@ export async function readScopedCatalog(
   throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
 }
 
-function projectCatalog(
+export function projectCatalog(
   result: unknown,
   { workspaces, agents }: CatalogSelection,
   registrations: ScopeRegistry["workspaces"],

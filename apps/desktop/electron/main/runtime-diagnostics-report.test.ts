@@ -126,6 +126,65 @@ describe("local runtime diagnostics report", () => {
     expect(JSON.stringify(result)).not.toContain("private");
   });
 
+  it("exports shadow scope counts by operation, outcome, tier and fixed refusal", async () => {
+    const [current, previous] = localRuntimeTracePaths(directory);
+    const privateFields = {
+      workspaceId: "private workspace",
+      sessionId: "private session",
+      pairingId: "private pairing",
+      request: "private request",
+      result: "private result",
+    };
+    const shadow = (operation: string, outcome: string, tier?: string, refusal?: string) =>
+      row("session-scope-shadow", { operation, outcome, tier, refusal, ...privateFields });
+    await mkdir(path.dirname(current!), { recursive: true });
+    await writeFile(
+      current!,
+      ndjson(
+        shadow("read-state", "match", "full"),
+        shadow("read-state", "match", "lan"),
+        shadow("live", "shadow-wider", "full"),
+        shadow("capabilities", "current-wider", "allowlist", "alias"),
+        shadow("events", "window", "allowlist"),
+        shadow("events", "skipped", "lan"),
+        shadow("private operation", "match"),
+        shadow("read-state", "private outcome"),
+      ),
+    );
+    await writeFile(
+      previous!,
+      ndjson(
+        shadow("read-state", "match", "full"),
+        shadow("session-image", "inconclusive"),
+        shadow("events", "match", "private device", "private reason"),
+      ),
+    );
+
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["session-scope-shadow"]).toBe(9);
+    expect(report.trace.ignoredLines).toBe(2);
+    expect(report.trace.sessionScopeShadow).toHaveLength(8);
+    expect(report.trace.sessionScopeShadow).toEqual(
+      expect.arrayContaining([
+        { operation: "read-state", outcome: "match", tier: "full", count: 2 },
+        { operation: "read-state", outcome: "match", tier: "lan", count: 1 },
+        { operation: "live", outcome: "shadow-wider", tier: "full", count: 1 },
+        {
+          operation: "capabilities",
+          outcome: "current-wider",
+          tier: "allowlist",
+          refusal: "alias",
+          count: 1,
+        },
+        { operation: "events", outcome: "window", tier: "allowlist", count: 1 },
+        { operation: "events", outcome: "skipped", tier: "lan", count: 1 },
+        { operation: "session-image", outcome: "inconclusive", count: 1 },
+        { operation: "events", outcome: "match", count: 1 },
+      ]),
+    );
+    expect(JSON.stringify(report)).not.toContain("private");
+  });
+
   it("reads rotated traces, strips extraneous fields and omits incomplete lines", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     const privatePath = "/private/project";

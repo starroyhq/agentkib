@@ -96,6 +96,7 @@ vi.mock("../../../packages/backend/src/remote-tls", async (original) => ({
 }));
 
 type Catalog = {
+  catalogVersion?: string;
   complete?: boolean;
   incompleteSources?: Array<{ workspaceId: string; agent: string }>;
   codexRuntimeReason?: "codex-cli-version-too-old" | null;
@@ -284,11 +285,11 @@ function fixture(
       address: "192.168.50.10:42987",
       name: "Synthetic host",
     });
-    return async () =>
+    return async (ifCatalogVersion?: string | null) =>
       (await remote.serve!(
         "synthetic-peer",
         "verification",
-        { op: "catalog" },
+        { op: "catalog", ...(ifCatalogVersion !== undefined && { ifCatalogVersion }) },
         new AbortController().signal,
       )) as Catalog;
   }
@@ -1862,6 +1863,52 @@ describe("managed directory ownership", () => {
 });
 
 describe("paired optional ownership failures", () => {
+  it.each(["exception", "incomplete SQLite listing"] as const)(
+    "refreshes a directory after a transient Codex candidate %s without an index revision",
+    async (failure) => {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+      const scope = new ScopeVersions(() => {});
+      const f = fixture(false, undefined, scope);
+      f.addNative(f.owner.native_id!);
+      f.sync();
+      f.saveOwners([f.owner]);
+      const read = await f.startRemote();
+      const stamp = scope.stamp();
+      const generation = f.index.generation();
+      const indexed = f.store.sessions.list("workspace")[0];
+      expect(indexed.origin).toBe("execution");
+
+      if (failure === "exception") {
+        vi.spyOn(f.readers, "managedCodexCandidates").mockImplementationOnce(() => {
+          throw new Error("Synthetic native candidate read failure");
+        });
+      } else {
+        f.nativeDatabase.exec("ALTER TABLE threads RENAME TO unavailable_threads");
+      }
+      const degraded = await read(null);
+      expect(degraded.sessions).toMatchObject([{ id: indexed.id, origin: "execution" }]);
+
+      if (failure === "incomplete SQLite listing") {
+        f.nativeDatabase.exec("ALTER TABLE unavailable_threads RENAME TO threads");
+      }
+      now.mockReturnValue(32_000);
+      // A client reuses the advertised version, or requests a full catalog if none was served.
+      const recovered = await read(degraded.catalogVersion ?? null);
+      expect(recovered).not.toHaveProperty("notModified");
+      expect(degraded).not.toHaveProperty("catalogVersion");
+      expect(recovered).toMatchObject({
+        catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+        sessions: [{ id: indexed.id, origin: "interactive" }],
+      });
+      expect(scope.stamp()).toEqual(stamp);
+      expect(f.index.generation()).toBe(generation);
+      await expect(read(recovered.catalogVersion)).resolves.toEqual({
+        notModified: true,
+        catalogVersion: recovered.catalogVersion,
+      });
+    },
+  );
+
   it.each(["missing-table", "corrupt-database", "corrupt-json", "locked"])(
     "retains ordinary native catalog after %s and keeps strict control errors",
     async (kind) => {

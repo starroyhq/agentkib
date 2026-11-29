@@ -25,16 +25,21 @@ import {
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { ConversationHub } from "../electron/main/conversation-hub";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CONVERSATION_PROTOCOL_VERSION,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
@@ -377,6 +382,7 @@ describe.skipIf(process.platform !== "darwin")(
       store.close();
       vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
       vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+      const hub = new ConversationHub(rpc);
       backend = new TypeScriptBackend(
         {
           HOME: home,
@@ -387,6 +393,7 @@ describe.skipIf(process.platform !== "darwin")(
           AGENTKIB_CLAUDE_PLUGIN_DIR: join(directory, "plugin"),
         },
         (method, params) => {
+          hub.notification(method, params);
           if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
           if (method === SESSION_NOTIFICATION_INTERACTIONS_CHANGED)
             interactionNotices.push(params as SessionNotificationInteractions);
@@ -402,6 +409,7 @@ describe.skipIf(process.platform !== "darwin")(
         dataDir: join(directory, "host"),
         staticDir: directory,
         desktopOrigin: "app://bundle",
+        conversationHub: hub,
         sessionRequest: (params) => {
           if (params.host.request.operation === "handover-terminal") beforeExplicitHandover?.();
           return rpc(RUNTIME_METHODS.sessionRequest, params);
@@ -1265,6 +1273,161 @@ describe.skipIf(process.platform !== "darwin")(
         start: started.slice(0, 19).replace("T", " "),
       });
     }
+
+    it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      const recordPath = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      const record = JSON.parse(readFileSync(recordPath, "utf8"));
+      record.snapshot = {
+        ...record.snapshot,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+        turnId: randomUUID(),
+        turnOrigin: "host",
+        sendEnabled: false,
+      };
+      writeFileSync(recordPath, JSON.stringify(record));
+
+      await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+        workspaceId: "workspace",
+        force: true,
+      });
+      const readHistory = vi.spyOn(ClaudeManagedReadOwner.prototype, "events");
+      const warm = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, { sessionId });
+      expect(JSON.stringify(warm.events[0]?.payload.items)).toContain("Synthetic original history");
+      await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId: warm.subscriptionId });
+      expect(readHistory).toHaveBeenCalledTimes(1);
+      const refreshSearch = vi.spyOn(HistorySearch.prototype, "refresh");
+
+      let entered!: () => void;
+      const probeEntered = new Promise<void>((resolve) => (entered = resolve));
+      let release!: () => void;
+      const resumeProbe = new Promise<void>((resolve) => (release = resolve));
+      let checking = false;
+      const publish = SessionStreamHub.prototype.publish;
+      vi.spyOn(SessionStreamHub.prototype, "publish").mockImplementation(function (
+        this: SessionStreamHub,
+        ...args
+      ) {
+        if (args[0] === sessionId && args[1] === "state")
+          checking = (args[2].reconciliation as { phase?: string } | null)?.phase === "reconciling";
+        return publish.apply(this, args);
+      });
+      const probe = ClaudeSessionOwnerProbe.prototype.check;
+      vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(async function (
+        this: ClaudeSessionOwnerProbe,
+        ...args
+      ) {
+        if (!checking || args[0] !== nativeId) return probe.apply(this, args);
+        entered();
+        await resumeProbe;
+        return { kind: "interactive", pid: process.pid, source: "ps" };
+      });
+
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      const capabilities = () => http(`/managed/capabilities?sessionId=${sessionId}`);
+      const attempt = http("/managed/reconcile", {
+        agent: "claude-code",
+        sessionId,
+        bootId,
+        requestId: randomUUID(),
+      });
+      try {
+        await Promise.race([
+          probeEntered,
+          attempt.then((reply) => {
+            throw new Error(
+              `Reconcile settled before the ownership probe (${reply.status}): ${JSON.stringify(reply.body)}`,
+            );
+          }),
+        ]);
+        expect(await capabilities()).toMatchObject({
+          status: 200,
+          body: { features: { reconcile: { available: false, reason: "reconciling" } } },
+        });
+        const response = await fetch(
+          `http://127.0.0.1:${port}/api/web/v1/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`,
+          { headers: { Cookie: cookie }, signal: abort.signal },
+        );
+        expect(response.status).toBe(200);
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
+        async function nextEvent(match: (event: SessionStreamEvent) => boolean) {
+          for (;;) {
+            const boundary = buffer.indexOf("\n\n");
+            if (boundary < 0) {
+              const chunk = await reader.read();
+              if (chunk.done) throw new Error("Paired stream ended before the expected update");
+              buffer += chunk.value;
+              continue;
+            }
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            if (!frame.includes("event: session-event\n")) continue;
+            const data = frame.split("\n").find((line) => line.startsWith("data: "));
+            const event = JSON.parse(data!.slice(6)) as SessionStreamEvent;
+            if (match(event)) return event;
+          }
+        }
+        const initial = await nextEvent((event) => event.type === "snapshot");
+        expect(initial.payload).toMatchObject({
+          live: { reconciliation: { phase: "reconciling" }, sendEnabled: false },
+          items: [],
+          replaceItems: false,
+        });
+
+        release();
+        const failed = { phase: "reconcile-failed", reason: "writer-unconfirmed" };
+        expect(await attempt).toMatchObject({
+          status: 200,
+          body: { reconciled: false, live: { reconciliation: failed } },
+        });
+        expect(await nextEvent((event) => event.type === "state")).toMatchObject({
+          payload: { reconciliation: failed },
+        });
+        await nextEvent(
+          (event) =>
+            event.type === "invalidate" &&
+            Array.isArray(event.payload.domains) &&
+            event.payload.domains.includes("capabilities"),
+        );
+        expect(await capabilities()).toMatchObject({
+          status: 200,
+          body: { features: { reconcile: { available: true } } },
+        });
+        expect(await live()).toMatchObject({
+          reconciliation: failed,
+          settings: { available: false, applicationStatus: "unknown" },
+        });
+        const history = await nextEvent(
+          (event) =>
+            event.type === "snapshot" &&
+            Array.isArray(event.payload.items) &&
+            event.payload.items.length > 0,
+        );
+        expect(JSON.stringify(history.payload.items)).toContain("Synthetic original history");
+        expect(readHistory).toHaveBeenCalledTimes(1);
+        expect(refreshSearch).not.toHaveBeenCalledWith(sessionId);
+      } finally {
+        release();
+        await attempt.catch(() => undefined);
+        abort.abort();
+      }
+    });
 
     it("keeps a transferred session managed despite its old binding and restores its terminal eligibility on reconnect", async () => {
       const local = "agentkib-local-owner";

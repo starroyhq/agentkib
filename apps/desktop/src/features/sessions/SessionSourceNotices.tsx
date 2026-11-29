@@ -343,18 +343,25 @@ export function SessionDirectoryNotices() {
           : directoryDetails.length
             ? tr("sessions.catalogReadIncomplete")
             : undefined;
+  const retryCatalog = catalogFailure?.action === "retry";
   return (
     <SessionSourceNotices
       statuses={statuses}
       sessions={hub.sessions}
       workspaces={hub.workspaces}
       installedAgents={installedAgents}
-      refreshing={hub.refreshing || hub.workspacesLoading}
+      refreshing={retryCatalog ? hub.catalogRefreshing : hub.refreshing || hub.workspacesLoading}
       directorySummary={directorySummary}
       directoryDetails={directoryDetails}
       actionKind={actionKind}
       onRetry={() => {
         if (workspaceError) hub.retryWorkspaces();
+        if (retryCatalog) {
+          const read = hub.retryCatalogRead();
+          if (statuses.length || scanErrors.length || groupedIssues.size || remoteNotices.length)
+            return Promise.all([read, hub.refresh({ skipCatalogRead: true })]);
+          return read;
+        }
         if (
           !workspaceError ||
           statuses.length ||

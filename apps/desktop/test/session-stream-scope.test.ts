@@ -86,6 +86,48 @@ it("keeps a checked seed when an unrelated version changes during its read", asy
   expect(check).toHaveBeenCalledOnce();
 });
 
+it.each([false, true])(
+  "keeps reconciliation bound to a cold subscription during its scope check (moved: %s)",
+  async (moved) => {
+    const history = Promise.withResolvers<ReturnType<typeof snapshot>>();
+    const checkingScope = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<boolean>();
+    const { stream } = fixture(() => history.promise);
+    const pending = stream.subscribe(SESSION, undefined, {
+      workspaceId: WORKSPACE,
+      check: () => {
+        checkingScope.resolve();
+        return checked.promise;
+      },
+      current,
+    });
+    const live = snapshot("").live;
+    stream.publish(SESSION, "state", { ...live, reconciliation: { phase: "reconciling" } });
+    await checkingScope.promise;
+    if (moved) stream.publish(SESSION, "state", { ...live, workspaceId: "another" });
+    const reconciliation = { phase: "reconcile-failed", reason: "writer-unconfirmed" };
+    stream.publish(SESSION, "state", { ...live, reconciliation });
+    stream.publish(SESSION, "invalidate", { domains: ["capabilities"] });
+    checked.resolve(true);
+
+    const result = await pending;
+    if (moved) {
+      expect(result.events).toEqual([
+        expect.objectContaining({ type: "invalidate", payload: terminalPayload }),
+      ]);
+    } else {
+      expect(result.events).toMatchObject([
+        {
+          type: "snapshot",
+          payload: { live: { workspaceId: WORKSPACE, reconciliation }, replaceItems: false },
+        },
+        { type: "invalidate", payload: { domains: ["capabilities"] } },
+      ]);
+    }
+    history.resolve(snapshot("delayed history"));
+  },
+);
+
 it("discards a seed if the provider moves away and back before it settles", async () => {
   const seed = Promise.withResolvers<ReturnType<typeof snapshot>>();
   const { stream, events } = fixture(() => seed.promise);

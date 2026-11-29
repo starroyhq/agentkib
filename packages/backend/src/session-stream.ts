@@ -36,6 +36,13 @@ export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snaps
   if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
 }
 
+export function invalidatesContent(type: SessionStreamEvent["type"], domains: unknown): boolean {
+  return (
+    type === "invalidate" &&
+    !(Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities")
+  );
+}
+
 interface HistoryPrefix {
   length: number;
   fingerprint: string;

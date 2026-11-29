@@ -187,7 +187,7 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
+import { invalidatesContent, reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -1408,7 +1408,7 @@ export class TypeScriptBackend {
           },
           (event) => {
             this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (event.type === "invalidate" && !onlyInvalidatesCapabilities(event.payload.domains))
+            if (invalidatesContent(event.type, event.payload.domains))
               this.#historySearch?.refresh(event.sessionId);
           },
           (sessionId) => {
@@ -3689,10 +3689,9 @@ export class TypeScriptBackend {
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
   ) {
-    const invalidatesContent =
-      type === "invalidate" && !onlyInvalidatesCapabilities(payload.domains);
+    const contentInvalidated = invalidatesContent(type, payload.domains);
     if (type === "invalidate") {
-      if (invalidatesContent) {
+      if (contentInvalidated) {
         this.#childSnapshots.invalidate(sessionId || undefined);
         this.#activitySnapshots.invalidate(sessionId || undefined);
         this.#snapshotHistory?.invalidate(sessionId || undefined);
@@ -3725,7 +3724,7 @@ export class TypeScriptBackend {
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
-      invalidatesContent ||
+      contentInvalidated ||
       (type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )
@@ -3735,10 +3734,6 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
-}
-
-function onlyInvalidatesCapabilities(domains: unknown): boolean {
-  return Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities";
 }
 
 function localCostProvider(value: unknown): "codex" | "claude" {

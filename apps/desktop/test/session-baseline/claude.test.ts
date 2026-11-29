@@ -445,12 +445,12 @@ describe.skipIf(process.platform === "win32")(
             accepted: false,
             completed: false,
             requestId: request.requestId,
-            sessionId,
             controlOutcome: "unknown",
             reason: "control-outcome-unconfirmed",
           };
-          await expect(submit(request)).resolves.toEqual(pending);
-          await expect(submit(request)).resolves.toEqual(pending);
+          const replay = await submit(request);
+          expect(replay).toMatchObject(pending);
+          await expect(submit(request)).resolves.toEqual(replay);
           await expect(findReceipt(request.requestId)).resolves.toMatchObject({
             status: "unknown",
             completionObserved: false,

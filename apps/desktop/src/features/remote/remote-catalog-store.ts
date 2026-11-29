@@ -2,6 +2,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { api } from "@/core/api";
 import { DEFAULT_SESSION_PAGE_SIZE } from "@/core/session-history";
+import type { ConversationReadState } from "@agentkib/web-client";
 import type { RemoteCatalog, RemoteConnection } from "@/core/remote-types";
 import type { ConversationEventPage, ConversationSessionSummary } from "@/core/types";
 import { subscribeRemoteStatus, useRemoteStore } from "./remote-store";
@@ -171,6 +172,40 @@ export async function readRemoteHistory(session: ConversationSessionSummary, cur
   }
 }
 
+export function applyRemoteReadState(
+  hostId: string,
+  originalSessionId: string,
+  readState: ConversationReadState,
+  catalogVersionAtDispatch?: string | null,
+  catalogManualVersionAtDispatch?: string | null,
+) {
+  useRemoteCatalogStore.setState((state) => {
+    const cached = state.catalogs[hostId];
+    if (!cached) return state;
+    const index = cached.sessions.findIndex((session) => session.id === originalSessionId);
+    if (index < 0) return state;
+    const existing = cached.sessions[index]!;
+    if (
+      catalogVersionAtDispatch !== undefined &&
+      existing.readState?.version !== catalogVersionAtDispatch
+    ) {
+      return state;
+    }
+    if (
+      (catalogManualVersionAtDispatch !== undefined ||
+        (catalogVersionAtDispatch === null && existing.readState?.manualVersion != null)) &&
+      (existing.readState?.manualVersion ?? null) !== (catalogManualVersionAtDispatch ?? null)
+    ) {
+      return state;
+    }
+    const sessions = [...cached.sessions];
+    sessions[index] = { ...existing, readState };
+    return {
+      catalogs: { ...state.catalogs, [hostId]: { ...cached, sessions } },
+    };
+  });
+}
+
 export function useRemoteCatalogEntries() {
   const state = useRemoteCatalogStore();
   const snapshot = useRemoteStore((store) => store.snapshot);
@@ -218,7 +253,17 @@ export function useRemoteCatalogEntries() {
         },
       }));
     });
-    return { workspaces, sessions, hosts, errors: state.errors, revision: state.revision };
+    const readStateMarkHosts: Record<string, boolean> = Object.fromEntries(
+      hosts.map((host) => [host.id, state.catalogs[host.id]?.readStateMarkVersion === 1]),
+    );
+    return {
+      workspaces,
+      sessions,
+      hosts,
+      readStateMarkHosts,
+      errors: state.errors,
+      revision: state.revision,
+    };
   }, [state, snapshot]);
 }
 

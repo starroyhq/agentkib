@@ -1,4 +1,9 @@
-import type { Live, SessionCapabilities, SessionProviderDeclaration } from "@agentkib/web-client";
+import {
+  REMOTE_ERROR_CODES,
+  type Live,
+  type SessionCapabilities,
+  type SessionProviderDeclaration,
+} from "@agentkib/web-client";
 import { claudeTurnControls, isLegacyClaudeFollower } from "./claude-code/turn-controls";
 import { dshTurnControls } from "./deepseek-harness/turn-controls";
 
@@ -19,11 +24,33 @@ function registeredTurnControls(provider: SessionProviderDeclaration | undefined
   return connection ? turnControls[connection] : undefined;
 }
 
+/** Codex App follower IPC is unavailable: both sending and stopping must remain disabled. */
+export function isCodexFollowerUnavailable(
+  live: Live | undefined,
+  capabilities: SessionCapabilities | undefined,
+  selected?: string,
+): boolean {
+  const code = REMOTE_ERROR_CODES.codexDesktopIpcUnavailable;
+  const liveMatches = !selected || live?.sessionId === selected;
+  if (liveMatches && live?.reason === code) return true;
+  const capMatches = !selected || capabilities?.sessionId === selected;
+  return !!(
+    capMatches &&
+    capabilities &&
+    (capabilities.reason === code ||
+      capabilities.features.send?.reason === code ||
+      capabilities.features.stop?.reason === code)
+  );
+}
+
 /** Checks only whether the status permits sending. Device and live grants remain required. */
 export function sessionSendStatusAllows(
   provider: SessionProviderDeclaration | undefined,
   live: Live,
+  capabilities?: SessionCapabilities,
+  selected?: string,
 ): boolean {
+  if (isCodexFollowerUnavailable(live, capabilities, selected ?? live.sessionId)) return false;
   return (
     live.status === "idle" || registeredTurnControls(provider)?.allowsSendStatus(live) === true
   );
@@ -37,6 +64,7 @@ export function sessionStopCapabilityAllows(
   provider?: SessionProviderDeclaration,
 ): boolean {
   if (!live) return false;
+  if (isCodexFollowerUnavailable(live, capabilities, selected)) return false;
   const requiresCapability =
     isLegacyClaudeFollower(live) ||
     registeredTurnControls(provider)?.stopRequiresCapability?.(live) === true;

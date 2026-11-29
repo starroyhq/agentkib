@@ -20,14 +20,12 @@ import { dshLocalReaders } from "./agents/dsh/dsh-local-readers";
 import { DshManagedRuntime, dshHome } from "./agents/dsh/dsh-managed-runtime";
 import { probeDshWriter } from "./agents/dsh/dsh-writer";
 import { DshLaneWatch, DshLeadWatch } from "./agents/dsh/dsh-lanes";
-import { listNativeImports } from "./session-native-imports";
 import {
   continueNativeImport,
   reconcileNativeImport,
   NativeImportOutcomeUnknownError,
   validateNativeImportApplicationData,
 } from "./session-native-import-owner";
-import { handoffFormat, sanitizeHandoffExport } from "./session-handoff";
 import { prepareSessionHandoff } from "./session-continuation";
 import { planSessionHandoff } from "./session-handoff-plan";
 import { applySessionHandoff } from "./session-handoff-apply";
@@ -139,7 +137,6 @@ import { InstructionImports } from "./instruction-adoption";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
-import type { DevinSessionProvider } from "./agents/devin/session-provider";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -150,9 +147,12 @@ import {
   parameters,
   RpcFault,
   rpcFailure,
+  stringField as string,
+  unsignedField as unsigned,
   type RpcResponse,
 } from "./rpc";
 import { mcpReadMethods } from "./runtime-mcp-methods";
+import { sessionTransferReadMethods } from "./runtime-session-transfer-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
@@ -161,6 +161,8 @@ import {
   runtimeHandshake,
   runtimeInfo,
   runtimePreferences,
+  updateRuntimeOnboarding,
+  HANDOFF_TASK_METHODS,
   workspaceSessionsReadKey,
   workspaceSessionsRequest,
   type RuntimeMethodTracePolicy,
@@ -184,6 +186,7 @@ import {
   sessionProviderDeclaration,
   type QuitWorkDecision,
   type SessionStreamEvent,
+  type SessionSubscription,
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
@@ -198,7 +201,7 @@ import {
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
-import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
@@ -206,12 +209,19 @@ import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
 import { observeCodexAttribution, ScopeVersions } from "./scope-versions";
+import {
+  checkedCatalogScope,
+  runScopedSession,
+  withScopeDispatch,
+  type ScopeDispatchCheck,
+} from "./sessions/session-scope";
+import { watchScopeTarget } from "./sessions/scope-target-watch";
+import { requestScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
 import { canonicalize } from "./paths";
 import {
   writePreference,
   writePreferences,
   readPreferences,
-  readOnboarding,
   parseQuotaPreferences,
   normalizeQuotaPreferences,
 } from "./preferences";
@@ -238,13 +248,6 @@ import {
 } from "./migration";
 import { haltOwnTurns } from "./lead-turn-origin";
 
-const HANDOFF_TASK_METHODS = new Set<string>([
-  RUNTIME_METHODS.prepareSessionHandoff,
-  RUNTIME_METHODS.planSessionHandoff,
-  RUNTIME_METHODS.continueSessionHandoff,
-  RUNTIME_METHODS.launchSessionHandoff,
-]);
-
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
 
@@ -255,7 +258,10 @@ export { quitWorkDecisionSchema };
 export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
-  #scope = new ScopeVersions((method, params) => this.notify(method, params));
+  #scope = new ScopeVersions((method, params) => {
+    this.#sessionStream?.scopeChanged();
+    this.notify(method, params);
+  });
   #stopObservingCodexAttribution?: () => void;
   #nativeMemory?: NativeMemoryOwner;
   #quitWork?: QuitWork;
@@ -552,6 +558,11 @@ export class TypeScriptBackend {
           hub: () => this.#mcpHub!.connectionStatus(),
           environment: () => this.environment,
         }),
+        ...sessionTransferReadMethods({
+          store: () => this.#store!,
+          dataDir: () => this.#dataDir!,
+          work: () => this.#nativeHistory?.sessionTransferReads,
+        }),
         [rpc.listActivity]: readMethod(({ limit = 200 }) => {
           if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0)
             invalid("Activity limit must be a nonnegative integer");
@@ -614,6 +625,11 @@ export class TypeScriptBackend {
     return this.#registeredMethods.get(method);
   }
 
+  finalizeScopedSubscription(seed: SessionSubscription) {
+    const result = this.#sessionStream!.finalizeScopedSubscription(seed);
+    return { result, stamp: this.#scope.stamp() };
+  }
+
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
     if (method === RUNTIME_METHODS.handshake)
       return runtimeHandshake(params, this.environment, this.#scope.boot);
@@ -640,9 +656,8 @@ export class TypeScriptBackend {
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
-        this.#stopObservingCodexAttribution = observeCodexAttribution(
-          dataDir,
-          this.#scope.attributionChanged,
+        this.#stopObservingCodexAttribution = observeCodexAttribution(dataDir, (change) =>
+          this.#scope.attributionChanged({ ...change, agent: "codex" }),
         );
         this.#commands = new Commands();
         this.#handoffQueue = new BoundedTaskQueue({ name: "Session handoff" });
@@ -888,7 +903,8 @@ export class TypeScriptBackend {
                 withSessionActivities(live, this.#childSnapshots.current(sessionId, live)),
               ),
             catalogChanged: () => this.#catalogChanged(false),
-            attributionChanged: this.#scope.attributionChanged,
+            attributionChanged: (change) =>
+              this.#scope.attributionChanged({ ...change, agent: "claude-code" }),
             forgetIndexed: (ids) =>
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
@@ -1414,6 +1430,7 @@ export class TypeScriptBackend {
           this.#sessions,
           this.#sessionIndex,
           this.#readStates,
+          () => this.#scope.stamp(),
         );
         this.#historySearch.refresh();
         return Promise.all([
@@ -1589,23 +1606,12 @@ export class TypeScriptBackend {
           }),
         );
     }
-    if (method === RUNTIME_METHODS.listNativeImports) {
-      const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), params);
-      return listNativeImports(this.#dataDir!, this.#store!, workspaceId);
-    }
     if (method === RUNTIME_METHODS.planSessionMcpConnection)
       return planSessionMcpConnection(params, this.#store, { ...process.env, ...this.environment });
     if (HANDOFF_TASK_METHODS.has(method))
       return this.#handoffQueue.run((task) =>
         this.#handoffWork.run(task, () => this.#requestHandoff(method, params)),
       );
-    if (method === RUNTIME_METHODS.sanitizeSessionHandoff) {
-      const request = parameters(
-        z.object({ format: handoffFormat, editedContent: z.string() }),
-        params,
-      );
-      return sanitizeHandoffExport(request.editedContent, request.format);
-    }
     if (TYPESCRIPT_INSIGHT_METHODS.has(method)) return this.#store.insights.request(method, params);
     if (TYPESCRIPT_CATALOG_METHODS.has(method)) return this.#store.catalog.request(method, params);
     switch (method) {
@@ -1811,7 +1817,7 @@ export class TypeScriptBackend {
               : {}),
           },
           method === RUNTIME_METHODS.setSessionIndexEnabled
-            ? this.#scope.registryChanged
+            ? this.#scope.indexedPolicyChanged
             : undefined,
         );
         if (method === RUNTIME_METHODS.setQuotaAutoRefresh)
@@ -1823,40 +1829,9 @@ export class TypeScriptBackend {
         if (method === RUNTIME_METHODS.setSessionIndexEnabled) this.#historySearch?.refresh();
         return this.#preferences();
       }
-      case RUNTIME_METHODS.updateOnboarding: {
-        const event = object(params.event);
-        const preferences = readOnboarding(readPreferences(this.#dataDir).onboarding);
-        switch (event.event) {
-          case "doctor-completed": {
-            const id = string(event, "workspace_id");
-            const count = unsigned(event.repairable_count, "repairable_count");
-            if (preferences.workspace_id !== id) preferences.repair_applied = false;
-            preferences.workspace_id = id;
-            preferences.doctor_completed = true;
-            preferences.repairable_count = count;
-            if (count === 0) preferences.acknowledged_version = 1;
-            break;
-          }
-          case "repair-applied":
-            preferences.workspace_id = string(event, "workspace_id");
-            preferences.repair_applied = true;
-            break;
-          case "dismissed":
-            preferences.acknowledged_version = 1;
-            break;
-          case "restarted":
-            Object.assign(preferences, readOnboarding(null));
-            break;
-          default:
-            invalid("Invalid onboarding event");
-        }
-        const { workspace_id, ...rest } = preferences;
-        writePreference(this.#dataDir, "onboarding", {
-          ...rest,
-          ...(workspace_id === null ? {} : { workspace_id }),
-        });
+      case RUNTIME_METHODS.updateOnboarding:
+        updateRuntimeOnboarding(this.#dataDir, params.event);
         return this.#preferences();
-      }
       case RUNTIME_METHODS.listWorkspaces:
         return catalogCheckouts(this.#store, { ...process.env, ...this.environment }).workspaces(
           this.#store.listWorkspaces() as Array<{ id: unknown }>,
@@ -2843,10 +2818,7 @@ export class TypeScriptBackend {
             );
           case "devin":
             return this.#withWebRead((owner) =>
-              (owner.devinSessionProvider() as DevinSessionProvider).restartWorker(
-                request,
-                beforeDispatch,
-              ),
+              owner.devinSessionProvider().restartWorker(request, beforeDispatch),
             );
         }
         return {
@@ -2921,20 +2893,63 @@ export class TypeScriptBackend {
         hostOperation === "notification-worker-status")
     )
       throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
-    const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, () => {
+    const invoke = () => {
       if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
         return readSessionHistory(() => this.#requestHostSession(host));
       return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
-    });
-    return (
-      this.#sentAttachments?.response(host?.request, result) ??
-      afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
-        this.#catalogChanged(false),
-      )
+    };
+    const dispatch = (check?: ScopeDispatchCheck) => {
+      const run = withScopeDispatch(invoke, check);
+      const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, run);
+      return (
+        this.#sentAttachments?.response(host?.request, result) ??
+        afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
+          this.#catalogChanged(false),
+        )
+      );
+    };
+    if (!host?.scope) return dispatch();
+    const store = this.#store!;
+    const registeredPath = (id: string) =>
+      this.#store === store ? store.workspaces.registrationPath(id) : undefined;
+    return runScopedSession(
+      {
+        stamp: () => this.#scope.stamp(),
+        registeredPath,
+        watch: ({ workspaceId, session, nativeId }) =>
+          watchScopeTarget(
+            this.#scope,
+            store,
+            this.#dataDir!,
+            () => registeredPath(workspaceId),
+            session,
+            nativeId,
+            (id) => this.#claudeManaged?.savedScope(id),
+          ),
+        session: (id, captureNative) =>
+          this.#withWebRead(async (owner) =>
+            checkedCatalogScope(
+              await owner.catalogScope(id, this.#claudeManaged!, captureNative),
+              store.sessions.get(id),
+              this.#claudeManaged!.savedScope(id),
+              this.#dshBridge?.boundScope(id),
+              owner.devinSessionProvider().boundScope(id),
+            ),
+          ),
+        subscribe: (id, cursor, scope) => this.#sessionStream!.subscribe(id, cursor, scope),
+        catalog: (claim) =>
+          requestScopedCatalog(
+            host.request,
+            claim,
+            () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
+            (params, selection) => this.#readCatalog(params, selection),
+            (rows, readerScope) => this.#readStates!.project(rows, readerScope),
+          ),
+      },
+      { ...host, scope: host.scope },
+      dispatch,
     );
   }
-
-  /** These reads are limited to the host's authorized workspace snapshot. */
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
     const params =
@@ -3336,35 +3351,24 @@ export class TypeScriptBackend {
       });
   }
 
-  #readCatalog(params: Record<string, unknown>) {
+  #readCatalog(params: Record<string, unknown>, selection?: CatalogSelection) {
     return this.#withWebRead(async (owner) => {
       const checkoutDeadline = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
-      const catalog = await owner.request(params, checkoutDeadline);
+      const catalog = await owner.request(params, checkoutDeadline, selection);
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
-      void claude.refreshExternalTurns().catch(() => undefined);
-      const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
-      const aliases = new Set(
-        records.flatMap((record) =>
-          typeof record.indexedSessionId === "string" ? [record.indexedSessionId] : [],
-        ),
+      if (!selection) void claude.refreshExternalTurns().catch(() => undefined);
+      const merged = await mergeClaudeCatalogRows(
+        catalog.sessions,
+        readClaudeCatalog(claude, this.#claudeBridge, selection),
+        (records) =>
+          owner.annotateCatalogWorktrees(records, checkoutDeadline, selection?.workspaces),
+        (row, id) =>
+          row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
-      const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const merged = [
-        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
-        ...(records.length
-          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
-          : records),
-      ].map((row) => {
-        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
-        if (row.agent === "deepseek-harness")
-          return projectDshCatalogRow(this.#dshBridge, row.id, row);
-        return row.agent === "claude-code" ? project(row, row.id) : row;
-      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
-      const organized = claude.projectLocalTitles(
-        this.#sessionPins?.project(withRoles) ?? withRoles,
-      );
+      const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
+      const organized = claude.projectLocalTitles(pinned);
       return {
         ...catalog,
         ...(orchestrationUnavailable && { orchestrationUnavailable }),
@@ -3740,16 +3744,5 @@ export class TypeScriptBackend {
 
 function localCostProvider(value: unknown): "codex" | "claude" {
   if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
-  return value;
-}
-
-function string(params: Record<string, unknown>, key: string): string {
-  const value = params[key];
-  if (typeof value !== "string") invalid(`${key} must be a string`);
-  return value;
-}
-function unsigned(value: unknown, key: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    invalid(`${key} must be a nonnegative integer`);
   return value;
 }

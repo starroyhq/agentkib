@@ -504,16 +504,23 @@ describe("SessionHubPage", () => {
 
   it("retries failed history reads and displays recovered content", async () => {
     hub = { ...hub, selected: readable, selectedWorkspace: workspace };
-    vi.mocked(api.sessionEvents).mockRejectedValueOnce(new Error("History could not be read"));
+    vi.mocked(api.sessionEvents).mockRejectedValueOnce(new Error("history-read-failed"));
     render(sessionSurface());
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Unable to read this session's history",
-    );
-    expect(screen.queryByText("History could not be read")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent("History temporarily unavailable");
+    expect(screen.queryByText("history-read-failed")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Saved theme review")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(api.sessionEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the generic phrase without retry for an unregistered history read error", async () => {
+    hub = { ...hub, selected: readable, selectedWorkspace: workspace };
+    vi.mocked(api.sessionEvents).mockRejectedValueOnce(new Error("History could not be read"));
+    render(sessionSurface());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Action incomplete");
+    expect(screen.queryByText("History could not be read")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
   it("keeps cached records usable during a workspace scan failure", () => {

@@ -2,12 +2,12 @@ import path from "node:path";
 import { z } from "zod";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
 import type { NativeSessionSource } from "./codex-sessions";
-import { readManagedCatalogSnapshot } from "../../managed-ledger";
+import { readManagedCatalogSnapshot, withManagedLedgerReader } from "../../managed-ledger";
 import { canonicalize, pathIdentity } from "../../paths";
 import { within, withinIdentity } from "../../files";
 import type { SessionReaders } from "../../session-readers";
 import type { BackendStore } from "../../store";
-import type { NativeSession } from "../../session-store";
+import { sessionIdentity, type NativeSession } from "../../session-store";
 
 export const managedRecordSchema = z.object({
   id: z.string(),
@@ -89,15 +89,28 @@ export function managedCatalogProjection(
   store: BackendStore,
   readers: SessionReaders,
   catalog: ManagedCatalog,
+  selection?: { workspaces: ReadonlySet<string>; hiddenAliases: Set<string> },
 ) {
   const aliases = new Map<string, Set<string>>();
   const nativeByOwner = new Map<string, NativeSession>();
   const projection = { aliases, nativeByOwner };
   if (!catalog.complete || catalog.records.length === 0) return projection;
   const owners = new Map<string, ManagedCatalogRecord | null>();
+  const salt = selection
+    ? store.sessions.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")?.value
+    : undefined;
+  const hidden = new Set<string>();
+  const rememberHiddenAlias = (nativeRef: string) => {
+    if (typeof salt === "string")
+      selection?.hiddenAliases.add(sessionIdentity(salt, "codex", nativeRef));
+  };
   // Check the complete active ledger before ignoring inaccessible workspaces.
   // Otherwise an unregistered conflicting owner could grant an exception.
   for (const record of catalog.records) {
+    if (selection && !selection.workspaces.has(record.workspace_id)) {
+      selection.hiddenAliases.add(record.id);
+      if (record.native_id) rememberHiddenAlias(record.native_id);
+    }
     const native = uuid(record.native_id);
     if (!native) continue;
     owners.set(native, owners.has(native) ? null : record);
@@ -114,6 +127,10 @@ export function managedCatalogProjection(
   const workspaces = new Map<string, WorkspaceScope>();
   const eligible = new Map<string, { record: ManagedCatalogRecord; workspace: WorkspaceScope }>();
   for (const [native, record] of owners) {
+    if (selection && (!record || !selection.workspaces.has(record.workspace_id))) {
+      hidden.add(native);
+      continue;
+    }
     if (!record || !hasManagedCatalogWorkspace(store, record)) continue;
     try {
       if (!path.isAbsolute(record.home) || pathIdentity(canonicalize(record.home)) !== homeIdentity)
@@ -128,17 +145,27 @@ export function managedCatalogProjection(
     }
     eligible.set(native, { record, workspace });
   }
-  if (eligible.size === 0) return projection;
+  if (eligible.size === 0 && hidden.size === 0) return projection;
+  const matchesScope = (ref: string, cwd: string, collection: SessionCollection | null) => {
+    const native = uuid(ref);
+    const owner = native ? eligible.get(native) : undefined;
+    return (
+      owner !== undefined &&
+      (collection !== null || withinIdentity(pathIdentity(cwd), owner.workspace.identity))
+    );
+  };
   let sources: NativeSessionSource[];
   try {
-    sources = readers.managedCodexCandidates(eligible.keys(), (ref, cwd, collection) => {
-      const native = uuid(ref);
-      const owner = native ? eligible.get(native) : undefined;
-      return (
-        owner !== undefined &&
-        (collection !== null || withinIdentity(pathIdentity(cwd), owner.workspace.identity))
-      );
-    });
+    sources = selection
+      ? readers.managedCodexCandidates([...eligible.keys(), ...hidden], matchesScope, (ref) => {
+          const native = uuid(ref);
+          if (!native || !hidden.has(native)) return true;
+          // Resolve case variants from the native database without opening a hidden rollout, or
+          // treating an ambiguous/hidden owner as a separate ordinary indexed session.
+          rememberHiddenAlias(ref);
+          return false;
+        })
+      : readers.managedCodexCandidates(eligible.keys(), matchesScope);
   } catch {
     // An unavailable native source cannot prove a directory ownership alias.
     return projection;
@@ -238,6 +265,48 @@ export async function projectPairedManagedSessions(
     seen.add(owner);
     return [session.origin === "execution" ? { ...session, origin: "interactive" } : session];
   });
+}
+
+/** Peer admission verifies only the requested index identity and any owners of that identity. */
+export function pairedManagedCatalogContains(
+  store: BackendStore,
+  readers: SessionReaders,
+  dataDir: string,
+  id: string,
+  workspace: string,
+) {
+  const active = `(json_extract(record, '$.released') IS NOT 1
+    OR json_extract(record, '$.adopted') IS NOT 1)`;
+  const nativeIdentity = "json_extract(record, '$.native_id')";
+  const owners = withManagedLedgerReader(dataDir, (database) => {
+    // Opaque IDs preserve UUID spelling. If the lookup is cold, read only the
+    // native keys of active claims, without opening any unrelated transcripts.
+    const native = readers.indexedCodexNativeRef(id, () =>
+      database
+        .prepare(`SELECT DISTINCT ${nativeIdentity} AS id FROM managed_sessions
+          WHERE ${active} AND length(${nativeIdentity})=36`)
+        .all()
+        .flatMap(({ id }) => (typeof id === "string" && uuid(id) ? [id] : [])),
+    );
+    return database
+      .prepare(`SELECT id, record FROM managed_sessions WHERE ${active}
+        AND (id=? OR lower(${nativeIdentity})=?) LIMIT 2`)
+      .all(id, uuid(native))
+      .map(({ id: rowId, record }) => {
+        const owner = managedRecordSchema.parse(JSON.parse(String(record)));
+        if (owner.id !== rowId) throw new Error("invalid-managed-record");
+        return owner;
+      });
+  });
+  if (!owners?.length) return true;
+  if (owners.length !== 1 || owners[0].workspace_id !== workspace) return false;
+  const owner = owners[0];
+  const aliases = managedCatalogProjection(store, readers, {
+    records: [owner],
+    complete: true,
+  }).aliases.get(owner.id);
+  if (!aliases?.has(id)) return false;
+  return store.sessions.preferredCatalogAlias(workspace, aliases) === id;
 }
 
 function uuid(value: unknown): string | null {

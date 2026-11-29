@@ -287,7 +287,12 @@ export function SessionComposerControls({
     execution: string;
     value: SessionSettings;
   }>();
-  const settingsExecutionScope = JSON.stringify([live?.executionMode, live?.connectionGeneration]);
+  const nativeModels = sessionModelSettings(registeredSettings);
+  const settingsExecutionScope = JSON.stringify([
+    live?.executionMode,
+    live?.connectionGeneration,
+    nativeModels && [live?.execution?.owner, nativeModels.unobserved(live?.settings)],
+  ]);
   const { follower, writeScope, rememberRead, followerAuthority } = useComposerFollowerSettings(
     client,
     access,
@@ -300,6 +305,8 @@ export function SessionComposerControls({
       ? settingsSource.value
       : undefined
     : settingsSource?.value;
+  const settingsUnavailable =
+    settingsAccessDenied || nativeModels?.currentUnavailable(settings, live) === true;
   const settingsScopeMatches =
     settings?.sessionId === selected &&
     resourceScope.current.client === client &&
@@ -316,7 +323,6 @@ export function SessionComposerControls({
     registeredSettings;
   const usesVariants = provider?.models.selection === "variants";
   const preparesSettings = provider?.models.prepare === true;
-  const nativeModels = sessionModelSettings(registeredSettings);
   const currentLive = live?.sessionId === selected ? live : undefined;
   const canPrepareSettings =
     preparesSettings &&
@@ -1069,7 +1075,7 @@ export function SessionComposerControls({
     access,
     sessionId: selected,
     agent: displayAgent,
-    denied: settingsAccessDenied,
+    denied: settingsUnavailable,
     settingsReadable,
     reservesSlot: reservesModelSlot,
     provider,
@@ -1247,9 +1253,9 @@ export function SessionComposerControls({
   } = projectComposerSettingsControls({
     agent: settingsAgent,
     provider: registeredSettings,
-    settings: settingsAccessDenied ? undefined : scopedSettings,
-    selection: settingsAccessDenied ? undefined : displayedSettings,
-    live: settingsAccessDenied ? undefined : live,
+    settings: settingsUnavailable ? undefined : scopedSettings,
+    selection: settingsUnavailable ? undefined : displayedSettings,
+    live: settingsUnavailable ? undefined : live,
     sessionId: selected,
     locale,
     locked: settingsWriteLocked,
@@ -1257,7 +1263,7 @@ export function SessionComposerControls({
     write: (fields, control) => mutate("settings", fields, control),
   });
   const nativePolicy =
-    !settingsAccessDenied &&
+    !settingsUnavailable &&
     registeredSettings?.permissionField === "policyId" &&
     scopedSettings?.sessionId === selected
       ? scopedSettings.writable.policy
@@ -1285,13 +1291,13 @@ export function SessionComposerControls({
     permissionCatalogEmpty ||
     !!nativePolicyReadOnlyReason ||
     !online ||
-    settingsAccessDenied ||
+    settingsUnavailable ||
     (!settingsReadable && !reservesPermissionSlot && !permissionTerminalObserved) ||
     permissionReadOnlyWithoutMenu;
   const modelTriggerLocked =
     providerDisabled ||
     turnActive ||
-    settingsAccessDenied ||
+    settingsUnavailable ||
     (!canBrowseModelSettings && !canOpenTerminalModel);
   useEffect(() => {
     onPlan?.({ on: planOn, available: planAvailable });
@@ -1533,20 +1539,13 @@ export function SessionComposerControls({
         model={
           modelRegistered
             ? {
-                scope: desktop
-                  ? `${selected}\0${access?.bootId ?? ""}\0${access?.device?.id ?? ""}\0${access?.device?.advancedControl ?? ""}`
-                  : JSON.stringify([
-                      selected,
-                      access?.bootId,
-                      access?.device?.id,
-                      access?.device?.advancedControl,
-                    ]),
-                settings: settingsAccessDenied ? undefined : scopedSettings,
+                scope: historyScope,
+                settings: settingsUnavailable ? undefined : scopedSettings,
                 provider,
                 modelNameFallback: nativeModels?.displayName,
-                selection: settingsAccessDenied ? undefined : displayedSettings,
-                reportedSettings: settingsAccessDenied ? undefined : reportedSettings,
-                displayFallback: settingsAccessDenied ? undefined : displayModelFallback,
+                selection: settingsUnavailable ? undefined : displayedSettings,
+                reportedSettings: settingsUnavailable ? undefined : reportedSettings,
+                displayFallback: settingsUnavailable ? undefined : displayModelFallback,
                 retainedEffortOptions,
                 disabled: settingsWriteLocked,
                 triggerDisabled: modelTriggerLocked,

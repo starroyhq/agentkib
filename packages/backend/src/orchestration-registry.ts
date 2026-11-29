@@ -6,7 +6,17 @@ import {
   type WorkerRole,
   type WorkerRoleChange,
 } from "@agentkib/runtime-protocol";
-import { beginManagedLedgerWrite, openManagedLedger } from "./managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "./managed-ledger";
+import {
+  importReportKeys,
+  readReportKeys,
+  REPORT_KEYS_TABLE,
+  reportKeyWriter,
+} from "./orchestration-report-keys";
 import {
   reportRetryDelay,
   takeHeldReports,
@@ -94,7 +104,7 @@ export type Lane = {
   title: string | null;
   role?: WorkerRole;
   createdAt: string;
-  /** Turns already reported, newest last, so that a turn is reported once. */
+  /** Bounded recent event keys for supervision. Durable report identity is stored separately. */
   reportedTurns: string[];
   lastReport: { at: string; preview: string } | null;
 };
@@ -147,6 +157,7 @@ export type Lead = {
   autoTurns: number;
   lanes: Lane[];
   records: LeadRecord[];
+  reportKeysImported?: true;
   /** Reports held while delegation is paused, sent together when it resumes. */
   pendingReports: string[];
   pendingReportParts?: Array<ReportPart[] | null>;
@@ -207,7 +218,7 @@ export class LeadRegistry {
 
   #open() {
     const database = openManagedLedger(this.dataDir, true)!;
-    database.exec(TABLE);
+    database.exec(`${TABLE};${REPORT_KEYS_TABLE}`);
     return database;
   }
 
@@ -229,6 +240,8 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
+      const laneIds = stored?.lead.lanes.map(({ id }) => id) ?? [];
+      if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
         if (row)
@@ -246,6 +259,13 @@ export class LeadRegistry {
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
+        const removedLanes = laneIds.filter((id) => !lead.lanes.some((lane) => lane.id === id));
+        if (removedLanes.length)
+          database
+            .prepare(
+              "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
+            )
+            .run(sessionId, JSON.stringify(removedLanes));
         database
           .prepare(
             "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
@@ -349,6 +369,28 @@ export class LeadRegistry {
       lead.revision++;
       return { lead, value };
     });
+  }
+
+  /** Reserve the event keys in the same write as holding or enqueuing their reports. */
+  updateReports<T>(
+    sessionId: string,
+    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>) => T,
+  ): T {
+    return this.#transaction(sessionId, (lead, database) => {
+      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      const value = fn(lead, reportKeyWriter(database, sessionId));
+      lead.revision++;
+      return { lead, value };
+    });
+  }
+
+  reportedKeys(lead: Lead, lane: Lane, candidates: readonly string[]): Set<string> {
+    if (!candidates.length) return new Set();
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        readReportKeys(database, lead, lane, candidates),
+      ) ?? new Set()
+    );
   }
 
   delayReportDelivery(sessionId: string, reportId: string, now: number, failure: ReportFailure) {
@@ -474,6 +516,7 @@ export class LeadRegistry {
       autoTurns: 0,
       lanes: [],
       records: [],
+      reportKeysImported: true,
       pendingReports: [],
     };
   }

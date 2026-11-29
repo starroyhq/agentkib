@@ -331,7 +331,7 @@ describe("explicit history session opening", () => {
     await renderSource(f);
     vi.mocked(f.client.historyLocate).mockResolvedValueOnce({ ...record, contentHash: "changed" });
     await requestOpen();
-    expect(screen.getByRole("alert")).toHaveTextContent(c.stale);
+    expect(screen.getByRole("alert")).toHaveTextContent("History source changed");
     expect(f.props.onOpenSession).not.toHaveBeenCalled();
   });
 
@@ -346,7 +346,7 @@ describe("explicit history session opening", () => {
       else if (change === "workspace") f.catalog.sessions[0].workspace_id = "other";
       else f.catalog.sessions[0].agent = "codex";
       await requestOpen();
-      expect(screen.getByRole("alert")).toHaveTextContent(c.error);
+      expect(screen.getByRole("alert")).toHaveTextContent("History source unavailable");
       expect(f.props.onOpenSession).not.toHaveBeenCalled();
     },
   );

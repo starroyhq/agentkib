@@ -11,7 +11,9 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readClaudeCatalog } from "../../../packages/backend/src/agents/claude/claude-catalog";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
@@ -167,6 +169,64 @@ async function fixture(titleKind: "prompt" | "ai" | "custom" = "prompt") {
 }
 
 describe.skipIf(process.platform === "win32")("Claude verified managed catalog metadata", () => {
+  it("reads only selected managed metadata while suppressing native aliases of hidden records", async () => {
+    const f = await fixture();
+    const hidden = path.join(f.root, "hidden");
+    mkdirSync(hidden);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "hidden",
+      hidden,
+      "Hidden",
+      "healthy",
+      f.originalAt,
+    );
+    const nativeId = randomUUID();
+    const alias = f.store.sessions.id("claude-code", nativeId);
+    const directory = path.join(f.root, "claude-managed");
+    mkdirSync(directory, { mode: 0o700 });
+    const visible: ClaudeRecord = {
+      version: 1,
+      id: f.id,
+      workspaceId: "workspace",
+      workspace: f.workspace,
+      registeredWorkspace: f.workspace,
+      home: f.environment.CLAUDE_CONFIG_DIR!,
+      nativeId: f.nativeId,
+      title: "Visible managed session",
+      createdAt: f.originalAt,
+      adopted: true,
+      released: false,
+      fresh: false,
+      fingerprint: null,
+      snapshot: {},
+      completedRequests: [],
+    };
+    const invisible = {
+      ...visible,
+      id: randomUUID(),
+      workspaceId: "hidden",
+      workspace: hidden,
+      registeredWorkspace: hidden,
+      nativeId,
+    };
+    for (const record of [visible, invisible])
+      writeFileSync(path.join(directory, `${record.id}.json`), JSON.stringify(record), {
+        mode: 0o600,
+      });
+
+    const metadata = vi.spyOn(f.sessions, "verifiedClaudeControlMetadata");
+    const workspaces = new Set(["workspace"]);
+    const catalog = readClaudeCatalog(f.owner, undefined, { workspaces });
+    expect(catalog.records).toMatchObject([{ id: f.id, workspace_id: "workspace" }]);
+    expect(catalog.aliases).toEqual(new Set([f.id, alias]));
+    expect(metadata.mock.calls.map(([id]) => id)).toEqual([f.nativeId]);
+    expect(
+      readClaudeCatalog(f.owner, undefined, { workspaces, agents: new Set(["codex"]) }),
+    ).toMatchObject({ records: [], aliases: new Set() });
+    expect(metadata).toHaveBeenCalledTimes(1);
+  });
+
   it("lists managed sessions before the default Claude config exists and rejects a redirected location", async () => {
     const { root, workspace, environment, frames } = createFakeClaude("agentkib-claude-catalog-");
     const { makeOwner } = managedRuntime(root, workspace, {

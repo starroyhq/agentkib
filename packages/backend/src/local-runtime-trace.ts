@@ -8,7 +8,9 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_ROUTE,
   RUNTIME_METHODS,
+  SESSION_SCOPE_REFUSAL_REASONS,
   type RemoteErrorCode,
+  type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
 import {
   LOCAL_RUNTIME_IDENTITY,
@@ -187,23 +189,13 @@ const sessionScopeShadowOutcomes = [
   "inconclusive",
 ] as const;
 const sessionScopeShadowTiers = ["full", "allowlist", "lan"] as const;
-const sessionScopeRefusals = [
-  "alias",
-  "binding-conflict",
-  "ambiguous-registration",
-  "outside-claim",
-] as const;
-
-export function sessionScopeRefusal(value: unknown) {
-  return sessionScopeRefusals.find((entry) => entry === value);
-}
 
 export interface SessionScopeShadowTrace {
   kind: "session-scope-shadow";
   operation: (typeof sessionScopeShadowOperations)[number];
   outcome: (typeof sessionScopeShadowOutcomes)[number];
   tier?: (typeof sessionScopeShadowTiers)[number];
-  refusal?: (typeof sessionScopeRefusals)[number];
+  refusal?: SessionScopeRefusalReason;
 }
 
 function scopeShadowMismatch(outcome: SessionScopeShadowTrace["outcome"]): boolean {
@@ -407,7 +399,7 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
       const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
       const tier = sessionScopeShadowTiers.find((entry) => entry === value.tier);
-      const refusal = sessionScopeRefusal(value.refusal);
+      const refusal = SESSION_SCOPE_REFUSAL_REASONS.find((entry) => entry === value.refusal);
       if (operation && outcome)
         return {
           kind: "session-scope-shadow",

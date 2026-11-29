@@ -6,6 +6,7 @@ import {
   type SessionScopeBinding,
   type SessionScopeClaim,
   type SessionScopeProof,
+  type SessionScopeRefusalReason,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
@@ -116,7 +117,6 @@ type ScopeRow = {
 };
 
 type BindingRefusal = "alias" | "binding-conflict";
-type ScopeRefusalReason = BindingRefusal | "ambiguous-registration" | "outside-claim";
 type ScopeLookup = { session: ScopeRow | null; refusal?: BindingRefusal };
 
 export function checkedCatalogScope(
@@ -151,7 +151,7 @@ type Evidence = {
   nativeId?: string;
 };
 
-type Refusal = { stamp: ScopeStamp; reason: ScopeRefusalReason };
+type Refusal = { stamp: ScopeStamp; reason: SessionScopeRefusalReason };
 
 interface ScopeRequestOwner {
   stamp(): ScopeStamp;
@@ -177,7 +177,7 @@ export function withScopeDispatch<T>(invoke: () => T, check?: ScopeDispatchCheck
     : invoke;
 }
 
-function unauthorized(scope?: ScopeStamp, scopeReason?: ScopeRefusalReason) {
+function unauthorized(scope?: ScopeStamp, scopeReason?: SessionScopeRefusalReason) {
   const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
   return new RpcFault(denial.rpcCode, "AgentKib command failed", {
     detail: denial.detail,

@@ -62,7 +62,6 @@ import {
 } from "../../../packages/backend/src/session-stream";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { BackendStore } from "../../../packages/backend/src/store";
-import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import type {
   DiscoveryPlan,
   DiscoverySnapshot,

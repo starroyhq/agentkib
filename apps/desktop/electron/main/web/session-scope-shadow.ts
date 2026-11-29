@@ -1,8 +1,10 @@
+import type { SessionScopeShadowTrace } from "@agentkib/backend/local-runtime-trace";
 import {
-  sessionScopeRefusal,
-  type SessionScopeShadowTrace,
-} from "@agentkib/backend/local-runtime-trace";
-import { REMOTE_ERROR_CONTRACT, type ScopeStamp } from "@agentkib/runtime-protocol";
+  REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_PROOF_CAPABILITY,
+  SESSION_SCOPE_REFUSAL_REASONS,
+  type ScopeStamp,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 
 const operations = ["read-state", "live", "capabilities", "events", "session-image"] as const;
@@ -10,9 +12,12 @@ export type ShadowScopeOperation = (typeof operations)[number];
 export type ShadowScopeOutcome = Exclude<SessionScopeShadowTrace["outcome"], "inconclusive">;
 type Tier = NonNullable<SessionScopeShadowTrace["tier"]>;
 type Refusal = NonNullable<SessionScopeShadowTrace["refusal"]>;
+type ShadowTrace = Omit<SessionScopeShadowTrace, "tier" | "outcome"> & {
+  tier: Tier;
+  outcome: ShadowScopeOutcome;
+};
 
 // The shadow is dormant against runtimes that do not yet advertise the scoped wire format.
-const capability = "session-scope-proof";
 const maxPending = 4;
 const deadlineMs = 5_000;
 
@@ -134,7 +139,7 @@ function parseFault(error: unknown): ScopeReply {
     return stamp ? { kind: "unknown", stamp } : { kind: "skipped" };
   if (error.code !== denied.rpcCode || detail !== denied.detail || stage !== "not-dispatched")
     return { kind: "skipped" };
-  const reason = sessionScopeRefusal(scopeReason);
+  const reason = SESSION_SCOPE_REFUSAL_REASONS.find((entry) => entry === scopeReason);
   if (!stamp) return { kind: "skipped" };
   return reason ? { kind: "refused", stamp, reason } : { kind: "unknown", stamp };
 }
@@ -198,7 +203,7 @@ export class SessionScopeShadow {
       runtime(): { boot?: string; capabilities: readonly string[] } | undefined;
       watermark(): ScopeStamp | undefined;
       request(input: ShadowScopeEnvelope): Promise<unknown>;
-      record(event: SessionScopeShadowTrace): void;
+      record(event: ShadowTrace): void;
     },
   ) {}
 
@@ -270,7 +275,10 @@ export class SessionScopeShadow {
   #runtimeBoot(): string | undefined {
     try {
       const runtime = this.options.runtime();
-      if (identifier(runtime?.boot) && runtime.capabilities.includes(capability))
+      if (
+        identifier(runtime?.boot) &&
+        runtime.capabilities.includes(SESSION_SCOPE_PROOF_CAPABILITY)
+      )
         return runtime.boot;
     } catch {
       // Diagnostics must not affect the existing request, even if the runtime is closing.

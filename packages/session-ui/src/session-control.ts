@@ -33,7 +33,8 @@ type CodexSettingsRecoveryReason =
   | "unsupported-model"
   | "unsupported-effort"
   | "native-model-unconfirmed"
-  | "native-effort-unconfirmed";
+  | "native-effort-unconfirmed"
+  | "codex-desktop-ipc-unavailable";
 /** A model or effort Claude Code does not offer; worded apart from Codex's unsent message. */
 type ClaudeSettingsReason = "claude-model-unsupported" | "claude-effort-unsupported";
 /** An image the agent refused, explained the same way for every agent that takes images. */
@@ -107,13 +108,27 @@ export function sessionControlRefusalReason(
       reason === "unsupported-model" ||
       reason === "unsupported-effort" ||
       reason === "native-model-unconfirmed" ||
-      reason === "native-effort-unconfirmed",
+      reason === "native-effort-unconfirmed" ||
+      reason === "codex-desktop-ipc-unavailable",
   );
 }
 export function isWaitingForOwnerAcknowledgement(
   value: { status?: string; reason?: string } | null | undefined,
 ): boolean {
   return value?.status === "waiting-for-owner" || value?.reason === "codex-waiting-for-owner";
+}
+
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: ControlKind },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
 }
 
 export interface SessionControlPending {
@@ -491,6 +506,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               "notDispatched",
               sessionControlRefusalReason(
                 catalogSessions.current.find((session) => session.id === id)?.agent,
+                e.reason,
                 e.code,
               ),
               kind,

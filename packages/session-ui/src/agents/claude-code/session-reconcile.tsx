@@ -6,15 +6,20 @@ import {
 } from "@agentkib/web-client";
 import { useEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "../../interaction-model";
-import { useSessionPlatform } from "../../session-platform";
+import { useDelayedBusy } from "../../delayed-busy";
+import {
+  SessionStatusSlot,
+  type SessionStatusSlotAction,
+  type SessionStatusSlotTone,
+} from "../../session-status-slot";
 import { claudeConnectionCopy } from "./connection-copy";
 
 const recoveryCopy = {
   "zh-CN": {
     refresh: "刷新状态",
+    checking: "核对中",
     notVerified: "暂未核对",
     owner: "Claude Code 仍在运行",
-    exitOwner: "退出 Claude Code 后再核对",
     ownerUnconfirmed: "无法核实 Claude Code 进程状态",
     pending: "仍有操作待核对",
     busy: "会话正忙",
@@ -25,9 +30,9 @@ const recoveryCopy = {
   },
   "zh-Hant": {
     refresh: "重新整理狀態",
+    checking: "核對中",
     notVerified: "暫未核對",
     owner: "Claude Code 仍在執行",
-    exitOwner: "結束 Claude Code 後再核對",
     ownerUnconfirmed: "無法確認 Claude Code 程序狀態",
     pending: "仍有操作待核對",
     busy: "對話忙碌中",
@@ -38,9 +43,9 @@ const recoveryCopy = {
   },
   "en-US": {
     refresh: "Refresh status",
+    checking: "Verifying",
     notVerified: "Unable to verify yet",
     owner: "Claude Code is still running",
-    exitOwner: "Quit Claude Code, then verify again",
     ownerUnconfirmed: "Claude Code process state could not be verified",
     pending: "An operation still needs verification",
     busy: "Session is busy",
@@ -51,9 +56,9 @@ const recoveryCopy = {
   },
   "ja-JP": {
     refresh: "状態を更新",
+    checking: "確認中",
     notVerified: "まだ確認できません",
     owner: "Claude Code は実行中です",
-    exitOwner: "Claude Code を終了してから再確認",
     ownerUnconfirmed: "Claude Code のプロセス状態を確認できません",
     pending: "未確認の操作があります",
     busy: "セッションは処理中です",
@@ -88,6 +93,8 @@ export function ClaudeSessionReconcile({
   client,
   busy,
   locale,
+  scope,
+  extraActions,
   revision,
   fork,
   refresh,
@@ -99,18 +106,17 @@ export function ClaudeSessionReconcile({
   client: WebClient;
   busy: boolean;
   locale: InteractionLocale;
+  scope?: string;
+  extraActions?: readonly SessionStatusSlotAction[];
   revision?: number;
   fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
 }) {
-  const {
-    kind,
-    components: { Button },
-  } = useSessionPlatform();
   const [checking, setChecking] = useState(false);
   const [failure, setFailure] = useState<string>();
   const pending = useRef(false);
   const mounted = useRef(false);
+  const showChecking = useDelayedBusy(checking);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -120,7 +126,8 @@ export function ClaudeSessionReconcile({
   if (!visible) return null;
   const canRefresh = access.status === "approved";
   const feature =
-    capabilities?.sessionId === sessionId && capabilities.executionMode === "claude-managed"
+    capabilities?.sessionId === sessionId &&
+    (scope !== undefined || capabilities.executionMode === "claude-managed")
       ? capabilities.features.reconcile
       : undefined;
   const canReconcile =
@@ -129,6 +136,7 @@ export function ClaudeSessionReconcile({
     access.experimentalEnabled &&
     access.device?.manage &&
     feature?.available === true;
+  const showDisabledReconcile = feature !== undefined && !canReconcile;
   const canEnd =
     canRefresh &&
     access.protocolVersion === 2 &&
@@ -147,7 +155,14 @@ export function ClaudeSessionReconcile({
   const recovery = recoveryCopy[locale];
   const disabledReason =
     feature?.available === false ? unavailableStatus(feature.reason, recovery) : undefined;
-  const status = disabledReason ?? refusalStatus(failure) ?? copy.managedUnconfirmed;
+  const status = showChecking
+    ? recovery.checking
+    : (disabledReason ?? refusalStatus(failure) ?? copy.managedUnconfirmed);
+  const tone: SessionStatusSlotTone = showChecking
+    ? "blue"
+    : disabledReason || failure
+      ? "red"
+      : "amber";
 
   function refusalStatus(reason: string | undefined) {
     switch (reason) {
@@ -155,7 +170,7 @@ export function ClaudeSessionReconcile({
         return undefined;
       case "claude-owner-busy":
       case "claude-background-session-running":
-        return kind === "desktop" ? recovery.exitOwner : recovery.owner;
+        return recovery.owner;
       case "session-busy":
         return recovery.busy;
       case "control-outcome-unconfirmed":
@@ -168,7 +183,13 @@ export function ClaudeSessionReconcile({
   }
 
   async function recover(end = false) {
-    if (!canRefresh || pending.current || ((canReconcile || end) && busy) || (end && !canEnd))
+    if (
+      !canRefresh ||
+      pending.current ||
+      (!end && showDisabledReconcile) ||
+      ((canReconcile || end) && busy) ||
+      (end && !canEnd)
+    )
       return;
     pending.current = true;
     setChecking(true);
@@ -201,44 +222,54 @@ export function ClaudeSessionReconcile({
     }
   }
 
+  const actions: SessionStatusSlotAction[] = [...(extraActions ?? [])];
+  if (canReconcile || showDisabledReconcile) {
+    actions.push({
+      id: "reconcile",
+      label: showChecking ? recovery.checking : copy.reconcileOutcome,
+      variant: "outline",
+      disabled: showDisabledReconcile || checking || busy,
+      busy: checking,
+      onClick: () => void recover(),
+    });
+  } else if (canRefresh) {
+    actions.push({
+      id: "refresh",
+      label: recovery.refresh,
+      variant: "outline",
+      disabled: checking,
+      busy: checking,
+      onClick: () => void recover(),
+    });
+  }
+  if (canEnd) {
+    actions.push({
+      id: "end-process",
+      label: recovery.endProcess,
+      variant: "outline",
+      disabled: busy || checking,
+      busy: checking,
+      onClick: () => void recover(true),
+    });
+  }
+  if (canFork) {
+    actions.push({
+      id: "recovery-fork",
+      label: recovery.fork,
+      variant: "outline",
+      disabled: busy || checking,
+      onClick: () => void fork(),
+    });
+  }
+
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 px-3 text-xs text-muted-foreground">
-      <span role="status">{status}</span>
-      <div className="flex flex-wrap gap-2">
-        {canRefresh && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={checking || (canReconcile && busy)}
-            onClick={() => void recover()}
-          >
-            {canReconcile ? copy.reconcileOutcome : recovery.refresh}
-          </Button>
-        )}
-        {canEnd && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy || checking}
-            onClick={() => void recover(true)}
-          >
-            {recovery.endProcess}
-          </Button>
-        )}
-        {canFork && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy || checking}
-            onClick={() => void fork()}
-          >
-            {recovery.fork}
-          </Button>
-        )}
-      </div>
-    </div>
+    <SessionStatusSlot
+      slot="B"
+      tone={tone}
+      label={status}
+      scope={scope}
+      busy={checking}
+      actions={actions}
+    />
   );
 }

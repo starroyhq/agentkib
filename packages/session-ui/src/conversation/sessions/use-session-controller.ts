@@ -1,4 +1,5 @@
 import {
+  clearNoticeOnHealthyRefresh,
   createSessionControl,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
@@ -1442,9 +1443,7 @@ export function useSessionController<Words extends ControllerWords>(
           refreshRequired.current = false;
           if (!durablePending.current.some((entry) => entry.sessionId === selection.current))
             setConnectionNotice((previous) =>
-              previous.notice === "uncertain"
-                ? { ...previous, notice: undefined, source: undefined }
-                : previous,
+              clearNoticeOnHealthyRefresh(previous, liveValue.current, selection.current),
             );
         }
       } catch (e) {
@@ -2793,7 +2792,7 @@ export function useSessionController<Words extends ControllerWords>(
     !!access.device?.send &&
     !!live?.sendEnabled &&
     live.sessionId === selected &&
-    sessionSendStatusAllows(turnProvider, live) &&
+    sessionSendStatusAllows(turnProvider, live, capabilities, selected) &&
     live.activity !== "compacting";
   const canStop =
     controlReady &&

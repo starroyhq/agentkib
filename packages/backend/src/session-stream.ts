@@ -5,11 +5,17 @@ import {
   nativeIdOfClaudeFollowerTool,
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
+  SESSION_EVENT_NOTIFICATION,
   type ScopeStamp,
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { CATALOG_RECONCILE_MS, SessionCatalogStream } from "./session-catalog-stream";
+import {
+  CATALOG_RECONCILE_MS,
+  type CatalogContinuationUpdate,
+  SessionCatalogStream,
+  type SessionCatalogChange,
+} from "./session-catalog-stream";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -38,13 +44,6 @@ function isReconciling(live: Record<string, unknown>): boolean {
 
 export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
   if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
-}
-
-export function invalidatesContent(type: SessionStreamEvent["type"], domains: unknown): boolean {
-  return (
-    type === "invalidate" &&
-    !(Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities")
-  );
 }
 
 interface HistoryPrefix {
@@ -94,6 +93,7 @@ interface Source {
   replayBytes: number;
   nextPollAt: number;
   catalog?: SessionCatalogStream;
+  catalogActivityTimer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
   pollFailures?: number;
   removedItemIds: Set<string>;
@@ -191,8 +191,13 @@ export class SessionStreamHub {
   constructor(
     private readonly bootId: string,
     private readonly readSnapshot: (sessionId: string) => Promise<Snapshot>,
-    private readonly notify: (event: SessionStreamEvent) => void,
+    private readonly notify: (event: SessionStreamEvent, continuationOnly?: true) => void,
     private readonly onSubscribed?: (sessionId: string) => void,
+    private readonly catalogScope?: () => ScopeStamp,
+    private readonly patchCatalog?: (
+      updates: readonly CatalogContinuationUpdate[],
+      scope?: ScopeStamp,
+    ) => void,
   ) {
     this.#timer = setInterval(() => this.#poll(), SNAPSHOT_INTERVAL_MS);
     this.#timer.unref();
@@ -244,6 +249,7 @@ export class SessionStreamHub {
     const key = pending?.key ?? sessionId;
     const previousSource = this.#sources.get(key);
     const previousHistoryRevision = previousSource?.historyRevision;
+    const scope = sessionId ? undefined : this.catalogScope?.();
     const opening = sessionId && !previousSource ? this.#beginOpening(key) : undefined;
     let snapshot: Snapshot | undefined;
     let seedError: unknown;
@@ -305,7 +311,7 @@ export class SessionStreamHub {
         replay: [],
         replayBytes: 0,
         nextPollAt: Date.now() + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS),
-        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live) }),
+        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live, scope) }),
         removedItemIds: new Set(),
         removedTurnIds: new Set(),
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
@@ -385,6 +391,7 @@ export class SessionStreamHub {
     source.subscribers.delete(subscriptionId);
     if (!source.subscribers.size) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      if (source.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
       this.#sources.delete(source.key);
       source.scope?.guard.release?.();
     }
@@ -517,9 +524,40 @@ export class SessionStreamHub {
     this.#sources.get("")?.catalog?.invalidate(undefined, full);
   }
 
-  catalogContinuation(sessionId: string, live: Record<string, unknown>): void {
-    const catalog = this.#sources.get("");
-    catalog?.catalog?.update(catalog.snapshot.live, sessionId, live);
+  catalogContinuation(sessionId: string, live: Record<string, unknown>): boolean {
+    const source = this.#sources.get("");
+    if (!source) return false;
+    const transition = source.catalog?.update(
+      source.snapshot.live,
+      sessionId,
+      live,
+      this.catalogScope?.(),
+    );
+    if (transition) this.#publishCatalogChange(source, transition, true);
+    const pending = this.#scheduleCatalogActivity(source);
+    return !!transition || pending;
+  }
+
+  #scheduleCatalogActivity(source: Source): boolean {
+    const dueAt = source.catalog?.fastDueAt;
+    if (dueAt === undefined) return false;
+    if (source.catalogActivityTimer) return true;
+    source.catalogActivityTimer = setTimeout(
+      () => {
+        source.catalogActivityTimer = undefined;
+        if (this.#sources.get("") !== source) return;
+        const ready = source.catalog?.takeFast(
+          source.snapshot.live,
+          Math.max(Date.now(), dueAt),
+          this.catalogScope?.(),
+        );
+        if (ready) this.#publishCatalogChange(source, ready, true);
+        this.#scheduleCatalogActivity(source);
+      },
+      Math.max(0, dueAt - Date.now()),
+    );
+    source.catalogActivityTimer.unref();
+    return true;
   }
 
   publish(
@@ -717,6 +755,7 @@ export class SessionStreamHub {
     clearInterval(this.#timer);
     for (const source of this.#sources.values()) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      if (source.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
       source.scope?.guard.release?.();
     }
     this.#subscriptions.clear();
@@ -773,13 +812,8 @@ export class SessionStreamHub {
       const { sessionId, scope } = source;
       if (scope && scope.nextCheck <= now) this.#recheckScope(source);
       if (source.polling || !this.#available(source)) continue;
-      const pending = source.catalog?.take(source.snapshot.live, now);
-      if (pending && typeof pending === "object") {
-        source.snapshot = { ...source.snapshot, live: pending.live };
-        source.historyRevision += 1;
-        this.#append(sessionId, source, "invalidate", pending.payload);
-        this.#broadcastLatest(source);
-      }
+      const pending = source.catalog?.take(source.snapshot.live, now, this.catalogScope?.());
+      if (pending && typeof pending === "object") this.#publishCatalogChange(source, pending);
       if (typeof pending !== "string" && source.nextPollAt > now) continue;
       source.nextPollAt = now + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS);
       // A slow provider read occupies only its own session's poll slot.
@@ -787,21 +821,39 @@ export class SessionStreamHub {
     }
   }
 
+  #publishCatalogChange(
+    source: Source,
+    change: SessionCatalogChange,
+    continuationOnly?: true,
+  ): void {
+    source.snapshot = { ...source.snapshot, live: change.live };
+    if (continuationOnly) this.patchCatalog?.(change.continuations, this.catalogScope?.());
+    if (!change.payload) return;
+    source.historyRevision += 1;
+    this.#append("", source, "invalidate", change.payload);
+    this.#broadcastLatest(source, continuationOnly);
+  }
+
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
     source.polling = true;
+    source.catalog?.beginRead(this.catalogScope?.());
     try {
       const historyRevision = source.historyRevision;
       const read = await this.#readSnapshot(sessionId, source);
       if (this.#sources.get(source.key) !== source || !this.#available(source)) return;
       source.pollFailures = 0;
-      if (source.historyRevision !== historyRevision) {
-        source.nextPollAt = Date.now();
-        return;
-      }
-      if (!this.#acceptPublication(source, read.live)) return;
       if (source.catalog) {
-        const payload = source.catalog.reconcile(source.snapshot.live, read.live, forceCatalog);
-        source.snapshot = read;
+        const live = source.catalog.finishRead(
+          read.live,
+          source.snapshot.live,
+          this.catalogScope?.(),
+        );
+        if (!live) {
+          source.catalog.invalidate(undefined, forceCatalog);
+          return;
+        }
+        const payload = source.catalog.reconcile(source.snapshot.live, live, forceCatalog);
+        source.snapshot = { ...read, live };
         source.historyRevision += 1;
         if (payload) {
           this.#append(sessionId, source, "invalidate", payload);
@@ -809,6 +861,11 @@ export class SessionStreamHub {
         }
         return;
       }
+      if (source.historyRevision !== historyRevision) {
+        source.nextPollAt = Date.now();
+        return;
+      }
+      if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
       if (
@@ -833,6 +890,7 @@ export class SessionStreamHub {
         );
       if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
     } finally {
+      source.catalog?.cancelRead();
       source.polling = false;
     }
   }
@@ -1032,13 +1090,15 @@ export class SessionStreamHub {
     }
   }
 
-  #broadcastLatest(source: Source): void {
+  #broadcastLatest(source: Source, continuationOnly?: true): void {
     const event = source.replay.at(-1);
     if (!event || !this.#available(source)) return;
     for (const subscriptionId of source.subscribers) {
       const subscription = this.#subscriptions.get(subscriptionId);
       if (!subscription || event.seq <= subscription.delivered) continue;
-      this.notify({ ...event, subscriptionId });
+      const update = { ...event, subscriptionId };
+      if (continuationOnly) this.notify(update, true);
+      else this.notify(update);
       subscription.delivered = event.seq;
     }
   }
@@ -1275,6 +1335,17 @@ export class SessionStreamHub {
     const sequence = Number(cursor.slice(prefix.length));
     return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : undefined;
   }
+}
+
+export function sessionStreamNotifier(
+  notify: (method: string, event: SessionStreamEvent) => void,
+  refreshHistory: (sessionId: string) => void,
+) {
+  return (event: SessionStreamEvent, continuationOnly?: true) => {
+    notify(SESSION_EVENT_NOTIFICATION, event);
+    if (!continuationOnly && invalidatesContent(event.type, event.payload.domains))
+      refreshHistory(event.sessionId);
+  };
 }
 
 function outsideWorkspace(

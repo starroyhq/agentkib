@@ -42,6 +42,7 @@ import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { BackendTaskError, currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
@@ -988,7 +989,12 @@ export class WebReadRequests {
           )
             return session;
           const reader = getSessionProviderReader(session.agent);
-          return reader?.catalog?.(session, catalogProviders) ?? session;
+          return reader?.catalog
+            ? {
+                ...reader.catalog(session, catalogProviders),
+                activityVersion: nextCatalogActivityVersion(),
+              }
+            : session;
         }),
         indexEnabled: enabled || managed.length > 0,
       };

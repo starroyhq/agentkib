@@ -239,6 +239,8 @@ export function isHistoryReadPath(path: string): boolean {
 }
 
 export interface ConversationSessionSummary {
+  /** When the host sampled the activity fields. Absent on older hosts. */
+  activityVersion?: number;
   /** Host-wide directory organization. Absent on older hosts. */
   pinned?: boolean;
   pinningAvailable?: boolean;

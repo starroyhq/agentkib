@@ -1083,6 +1083,11 @@ describe.skipIf(process.platform !== "darwin")(
         expect.anything(),
         sessionId,
         expect.objectContaining({ status: "running", turnId }),
+        expect.objectContaining({
+          boot: expect.any(String),
+          registry: expect.any(Number),
+          attribution: expect.any(Number),
+        }),
       );
 
       const updated = next((event) => catalogFrame(event) && row()?.title === "Reconciled title");
@@ -1093,7 +1098,15 @@ describe.skipIf(process.platform !== "darwin")(
 
       const catalogRefresh = vi.spyOn(SessionCatalogStream.prototype, "invalidate");
       const completed = next(catalogFrame);
-      const invalidated = next((event) => detailFrame(event) && event.type === "invalidate");
+      const directoryInvalidated = next(
+        (event) => catalogFrame(event) && !conversationCatalogPatch(event.payload),
+      );
+      let refreshesAtCompletion = 0;
+      const invalidated = next((event) => {
+        if (!detailFrame(event) || event.type !== "invalidate") return false;
+        refreshesAtCompletion = catalogRefresh.mock.calls.length;
+        return true;
+      });
       await events({
         type: "turn-complete",
         turnId,
@@ -1102,10 +1115,30 @@ describe.skipIf(process.platform !== "darwin")(
         revision: 4,
       });
       expect((await invalidated).payload.domains).toEqual(["history", "catalog", "receipts"]);
+      expect((await completed).payload).toEqual({
+        domains: ["catalog"],
+        catalogPatch: {
+          updates: [
+            {
+              sessionId,
+              workspaceId: "workspace",
+              auxiliary: false,
+              activityVersion: expect.any(Number),
+              externalTurn: null,
+              continuation: {
+                status: "idle",
+                executionLocation: "terminal",
+                ownershipReason: null,
+              },
+            },
+          ],
+        },
+      });
       // Reader-scoped receipts still need the full catalog. The detail invalidation
-      // must not separately queue another global refresh.
-      expect((await completed).payload).toEqual({ domains: ["catalog"] });
-      expect(catalogRefresh).toHaveBeenCalledTimes(1);
+      // must not separately queue another global refresh. Later read-state polling
+      // may independently invalidate the catalog during the settle window.
+      expect(refreshesAtCompletion).toBe(1);
+      expect((await directoryInvalidated).payload).toEqual({ domains: ["catalog"] });
       const refreshed = await rpc<{ sessions: ConversationSessionSummary[] }>(
         RUNTIME_METHODS.sessionRequest,
         { host: { request: { operation: "catalog" } } },

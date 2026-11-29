@@ -148,6 +148,7 @@ import {
   parameters,
   RpcFault,
   rpcFailure,
+  stringField as string,
   type RpcResponse,
 } from "./rpc";
 import { mcpReadMethods } from "./runtime-mcp-methods";
@@ -3737,11 +3738,6 @@ function localCostProvider(value: unknown): "codex" | "claude" {
   return value;
 }
 
-function string(params: Record<string, unknown>, key: string): string {
-  const value = params[key];
-  if (typeof value !== "string") invalid(`${key} must be a string`);
-  return value;
-}
 function unsigned(value: unknown, key: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
     invalid(`${key} must be a nonnegative integer`);

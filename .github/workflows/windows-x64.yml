@@ -45,10 +45,14 @@ jobs:
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
         run: pnpm test:backend:stability --maxWorkers=2 --testTimeout=15000
-      - name: Test Claude process exit proof and interrupted steering
-        run: |
-          pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
-          pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
+      - name: Test Claude owned process exit proof
+        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
+      - name: Test Claude external process check
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1 --testTimeout=15000
+      - name: Test Claude steering reconciliation through the host
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 --testTimeout=15000 -t "Windows reconciles proven steering"
+      - name: Test Claude steering UUID binding
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
       - name: Test local runtime version handoff
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
@@ -83,10 +87,14 @@ jobs:
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning
         run: pnpm test:backend:stability --maxWorkers=2 --testTimeout=15000
-      - name: Test Claude process exit proof and interrupted steering
-        run: |
-          pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
-          pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
+      - name: Test Claude owned process exit proof
+        run: pnpm --filter @agentkib/desktop exec vitest run test/windows-owned-process-tree.test.ts --maxWorkers=1 --testTimeout=15000
+      - name: Test Claude external process check
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-windows-recovery-owner.test.ts --maxWorkers=1 --testTimeout=15000
+      - name: Test Claude steering reconciliation through the host
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-reconcile.test.ts --maxWorkers=1 --testTimeout=15000 -t "Windows reconciles proven steering"
+      - name: Test Claude steering UUID binding
+        run: pnpm --filter @agentkib/desktop exec vitest run test/claude-runner-parity.test.ts --maxWorkers=1 --testTimeout=15000 -t "binds the next native response"
       - name: Test local runtime version handoff
         env:
           NODE_OPTIONS: --disable-warning=ExperimentalWarning

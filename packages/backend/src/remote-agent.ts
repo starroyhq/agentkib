@@ -1,6 +1,7 @@
 import {
   isConversationReadStateMark,
   isPeerResponseDeclaration,
+  isPeerCatalogVersion,
   peerResponseCapabilities,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
@@ -8,7 +9,7 @@ import {
   REMOTE_FEATURE_VERSIONS,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -42,7 +43,17 @@ import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
-import { catalogCheckouts } from "./git-checkouts";
+import {
+  CATALOG_CHECKOUT_TIMEOUT_MS,
+  catalogCheckoutInput,
+  readCatalogCheckoutWithinBudget,
+  type CatalogCheckoutWork,
+} from "./catalog-checkout-work";
+import {
+  readCatalogCheckoutFacts,
+  type CatalogCheckoutInput,
+  type CheckoutWorkspace,
+} from "./git-checkouts";
 import { projectCatalog } from "./sessions/scoped-catalog";
 import type { ConversationReadStates } from "./conversation-read-state";
 
@@ -77,8 +88,22 @@ type Config = {
   connections: Record<string, Connection>;
 };
 type PairingCode = { value: string; expires_at: number; attempts: number };
+type CatalogCheckoutEvidence = {
+  revision: string;
+  input: CatalogCheckoutInput;
+  fingerprint: string;
+  checkedAt: number;
+  refresh?: { done: Promise<void>; deadlineAt: number };
+};
 
 const codeTtl = 300;
+const catalogRowLimit = 20_000;
+const catalogCheckoutRecheckMs = 15_000;
+function catalogCheckoutFingerprint(facts: ReturnType<typeof readCatalogCheckoutFacts>): string {
+  return createHash("sha256")
+    .update(JSON.stringify([[...facts.workspaces], facts.sessions]))
+    .digest("hex");
+}
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -202,14 +227,20 @@ export class RemoteAgent {
   #pairAttempts = new Map<string, symbol>();
   #stopped = false;
   #heartbeat = new Map<string, ReturnType<typeof setInterval>>();
+  #catalogCheckout?: CatalogCheckoutEvidence;
 
   constructor(
     directory: string,
     readonly store: BackendStore,
     readonly readers: SessionReaders,
     readonly index: SessionIndex,
-    readonly readStates: Pick<ConversationReadStates, "get" | "update" | "project"> | undefined,
+    readonly readStates:
+      | (Pick<ConversationReadStates, "get" | "update" | "project"> &
+          Partial<Pick<ConversationReadStates, "touchCatalogObservation">>)
+      | undefined,
     readonly scopeStamp: () => ScopeStamp,
+    readonly catalogRevision: () => number = () => 0,
+    readonly checkoutWork?: Pick<CatalogCheckoutWork, "read">,
   ) {
     const remoteDirectory = path.join(directory, "remote");
     mkdirSync(remoteDirectory, { recursive: true, mode: 0o700 });
@@ -687,6 +718,11 @@ export class RemoteAgent {
     }
     if ((body.op === "catalog" || body.op === "events") && isPeerResponseDeclaration(value.accepts))
       body.accepts = value.accepts;
+    if (
+      body.op === "catalog" &&
+      (value.ifCatalogVersion === null || isPeerCatalogVersion(value.ifCatalogVersion))
+    )
+      body.ifCatalogVersion = value.ifCatalogVersion;
     const generation = this.#generation;
     let result;
     try {
@@ -696,7 +732,10 @@ export class RemoteAgent {
       if (
         error instanceof Error &&
         (/^REMOTE_READ_STATE_(CONFLICT|UNAVAILABLE|UNSUPPORTED)$/.test(error.message) ||
-          (value.operation === "events" && sessionHistoryReadReason(error.message)))
+          (value.operation === "events" && sessionHistoryReadReason(error.message)) ||
+          (value.operation === "catalog" &&
+            (error.message === "REMOTE_CATALOG_TOO_LARGE" ||
+              error.message === REMOTE_ERROR_CODES.catalogStaleDetail)))
       )
         throw error;
       const status = this.#errorStatus(error);
@@ -806,9 +845,32 @@ export class RemoteAgent {
     guardWrite?.(authorize);
     if (op === "catalog") {
       const { agents } = peerResponseCapabilities(request.accepts);
+      const previous = request.ifCatalogVersion;
+      const legacyCatalogResponse = previous !== null && !isPeerCatalogVersion(previous);
+      const catalogVersion = () => this.#catalogVersion(peerId, device.grant_id, agents);
+      let checkoutDeadline: number | undefined;
+      if (isPeerCatalogVersion(previous) && previous === catalogVersion()) {
+        const refresh = this.#refreshCatalogCheckout();
+        if (refresh) {
+          checkoutDeadline = refresh.deadlineAt;
+          await refresh.done;
+          authorize();
+        }
+        if (previous === catalogVersion()) {
+          guardWrite?.(() => {
+            authorize();
+            if (previous !== catalogVersion())
+              throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
+          });
+          this.readStates?.touchCatalogObservation?.();
+          this.#touchDevice(peerId);
+          return { notModified: true, catalogVersion: previous };
+        }
+      }
       // A directory assembled across ownership changes may carry an old workspace ID.
       for (let attempt = 0; attempt < 2; attempt++) {
         const stamp = this.scopeStamp();
+        const revision = this.#catalogRevisionKey();
         const current = () => {
           authorize();
           return this.#sameScope(stamp);
@@ -816,22 +878,36 @@ export class RemoteAgent {
         guardWrite?.(() => {
           if (!current()) throw new RemotePeerScopeError("request-failed");
         });
-        let catalog;
+        let assembled;
         try {
-          catalog = await this.#catalog();
+          assembled = await this.#catalog(checkoutDeadline);
         } catch (error) {
           if (current()) throw error;
           continue;
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
+        const { catalog, input, facts, checkedAt, ownershipComplete } = assembled;
         const registrations = this.store.workspaces.registrations();
         const workspaces = new Set(registrations.map(({ id }) => id));
         const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
+        const version =
+          !legacyCatalogResponse &&
+          ownershipComplete &&
+          input &&
+          facts &&
+          input.workspaces.length <= catalogRowLimit &&
+          input.directories.length <= catalogRowLimit &&
+          revision === this.#catalogRevisionKey() &&
+          this.#recordCatalogCheckout(revision, input, facts, checkedAt)
+            ? catalogVersion()
+            : undefined;
+        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
           ...(catalog.sourceIssues && { sourceIssues: projected.sourceIssues ?? [] }),
+          ...(version && { catalogVersion: version }),
         };
       }
       throw new RemotePeerScopeError("request-failed");
@@ -888,6 +964,69 @@ export class RemoteAgent {
     this.#touchDevice(peerId);
     return output;
   }
+  #catalogVersion(peerId: string, grant: string, agents: ReadonlySet<string>) {
+    const checkout = this.#catalogCheckout;
+    if (!checkout || checkout.revision !== this.#catalogRevisionKey()) return;
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          checkout.revision,
+          checkout.fingerprint,
+          peerId,
+          grant,
+          [...agents].sort(),
+        ]),
+      )
+      .digest("hex");
+  }
+  #catalogRevisionKey(): string {
+    return JSON.stringify([
+      this.scopeStamp(),
+      this.index.generation().toString(),
+      this.catalogRevision(),
+    ]);
+  }
+  #readCatalogCheckout(input: CatalogCheckoutInput, deadlineAt: number) {
+    return readCatalogCheckoutWithinBudget(
+      input,
+      this.checkoutWork?.read.bind(this.checkoutWork) ?? readCatalogCheckoutFacts,
+      deadlineAt,
+    );
+  }
+  #recordCatalogCheckout(
+    revision: string,
+    input: CatalogCheckoutInput,
+    facts: ReturnType<typeof readCatalogCheckoutFacts>,
+    checkedAt: number,
+  ): boolean {
+    const fingerprint = catalogCheckoutFingerprint(facts);
+    const current = this.#catalogCheckout;
+    if (current?.revision === revision && current.checkedAt > checkedAt)
+      return current.fingerprint === fingerprint;
+    this.#catalogCheckout = { revision, input, fingerprint, checkedAt };
+    return true;
+  }
+  #refreshCatalogCheckout() {
+    const evidence = this.#catalogCheckout;
+    const checkedAt = performance.now();
+    if (!evidence || checkedAt - evidence.checkedAt < catalogCheckoutRecheckMs) return;
+    // The time limit controls only when to check Git. It never changes the token by itself.
+    if (!evidence.refresh) {
+      const deadlineAt = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const done = this.#readCatalogCheckout({ ...evidence.input, fresh: true }, deadlineAt)
+        .then((facts) => {
+          if (this.#catalogCheckout !== evidence) return;
+          if (facts)
+            this.#recordCatalogCheckout(evidence.revision, evidence.input, facts, checkedAt);
+          else this.#catalogCheckout = undefined;
+        })
+        .finally(() => {
+          evidence.refresh = undefined;
+        });
+      evidence.refresh = { done, deadlineAt };
+    }
+    return evidence.refresh;
+  }
   #sameScope(stamp: ScopeStamp): boolean {
     const current = this.scopeStamp();
     return (
@@ -919,13 +1058,13 @@ export class RemoteAgent {
     return history && scope?.availability !== "readable" ? undefined : scope;
   }
   async #indexedSessions(workspaceIds: string[]) {
-    let sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
+    const sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
     for (const id of workspaceIds) {
       sessions.push(...(await this.index.read(id)));
-      if (sessions.length > 20_000) throw new Error("response-too-large");
+      if (sessions.length > catalogRowLimit) throw new Error("response-too-large");
     }
     try {
-      sessions = await projectPairedManagedSessions(
+      return await projectPairedManagedSessions(
         this.store,
         this.readers,
         path.dirname(path.dirname(this.#file)),
@@ -935,47 +1074,67 @@ export class RemoteAgent {
       // Ownership enrichment is optional. Never log native/ledger paths or IDs,
       // and retain the untouched native catalog when ownership cannot be proved.
       console.warn("Managed session catalog projection unavailable");
+      return { sessions, complete: false };
     }
-    return sessions;
   }
-  async #catalog() {
-    const workspaces = this.store.listWorkspaces() as Array<Record<string, unknown>>;
-    const indexed = await this.#indexedSessions(
-      workspaces.map((workspace) => String(workspace.id)),
+  async #catalog(checkoutDeadline?: number) {
+    const pendingWorkspaces = this.store.listWorkspaces() as Array<
+      CheckoutWorkspace & Record<string, unknown>
+    >;
+    const { sessions: indexed, complete: ownershipComplete } = await this.#indexedSessions(
+      pendingWorkspaces.map(({ id }) => id),
     );
     const registered = new Set(this.store.workspaces.registrations().map(({ id }) => id));
+    const workspaces = pendingWorkspaces.filter(({ id }) => registered.has(id));
     const sessions = indexed.filter((session) => registered.has(session.workspace_id));
-    const checkouts = catalogCheckouts(this.store, this.readers.env);
-    const sources = this.index.catalogSources(
-      workspaces.map((workspace) => String(workspace.id)).filter((id) => registered.has(id)),
-    );
+    const deadlineAt = checkoutDeadline ?? Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+    const checkedAt = performance.now();
+    const input =
+      Date.now() < deadlineAt
+        ? catalogCheckoutInput(
+            this.store,
+            this.readers.env,
+            workspaces.map(({ id, path, repository_group_id }) => ({
+              id,
+              path,
+              repository_group_id,
+            })),
+            sessions,
+          )
+        : undefined;
+    const facts = input && (await this.#readCatalogCheckout(input, deadlineAt));
+    const sources = this.index.catalogSources(workspaces.map(({ id }) => id));
     const incompleteSources = sources.flatMap(({ reasons, workspaceId, agent }) =>
       reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
     );
     const sourceIssues = projectCatalogSourceIssues(sources, registered);
-    return {
+    const catalog = {
       complete: incompleteSources.length === 0,
       incompleteSources,
       ...(this.readStates
         ? { readStateMarkVersion: REMOTE_FEATURE_VERSIONS.readStateMarkVersion }
         : {}),
       ...(sourceIssues.length ? { sourceIssues } : {}),
-      workspaces: checkouts.workspaces(
-        workspaces
-          .filter((workspace) => registered.has(String(workspace.id)))
-          .map((workspace) => ({
-            id: workspace.id,
-            path: workspace.path,
-            name: workspace.name,
-            status: workspace.status,
-            asset_count: workspace.asset_count,
-            warning_count: workspace.warning_count,
-            last_active_at: workspace.last_active_at,
-            last_scanned_at: workspace.last_scanned_at,
-          })),
-      ),
-      sessions: checkouts.sessions(this.readStates?.project(sessions, "local") ?? sessions),
+      workspaces: workspaces.map((workspace) => {
+        const checkout = facts?.workspaces.get(workspace.id);
+        return {
+          id: workspace.id,
+          path: workspace.path,
+          name: workspace.name,
+          status: workspace.status,
+          asset_count: workspace.asset_count,
+          warning_count: workspace.warning_count,
+          last_active_at: workspace.last_active_at,
+          last_scanned_at: workspace.last_scanned_at,
+          ...(checkout && { checkout }),
+        };
+      }),
+      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
+        const worktree = facts?.sessions[index];
+        return worktree ? { ...row, worktree } : row;
+      }),
     };
+    return { catalog, input, facts, checkedAt, ownershipComplete };
   }
   #prepareReadState(request: Record<string, unknown>, sessionId: string, update: boolean) {
     const states = this.readStates;

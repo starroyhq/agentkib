@@ -41,6 +41,11 @@ const HOSTNAME = "agentkib.local";
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME = 4 * 1024 * 1024;
 const MAX_REQUEST = 16 * 1024;
+const CATALOG_LIMIT_FRAME = {
+  version: PROTOCOL_VERSION,
+  error: "limit",
+  reason: REMOTE_ERROR_CODES.responseTooLarge,
+} as const;
 const PAIRING_EXPORTER_LABEL = "agentkib-pairing-v1";
 const TRANSCRIPT_WIRE_CODES: readonly string[] = [
   REMOTE_ERROR_CODES.transcriptCursorInvalid,
@@ -83,6 +88,7 @@ type RemotePeerScopeFailure =
   | "request-failed"
   | "index-disabled"
   | "revoked"
+  | typeof REMOTE_ERROR_CODES.catalogStaleDetail
   | typeof REMOTE_ERROR_CODES.historyReadFailed
   | typeof REMOTE_ERROR_CODES.readStateUnsupportedDetail
   | typeof REMOTE_ERROR_CODES.readStateUnavailableDetail
@@ -190,17 +196,25 @@ export async function exchangeRemotePeer(
     const response = await readFrame(socket, MAX_FRAME);
     if (!isObject(response) || response.version !== PROTOCOL_VERSION)
       throw new Error("REMOTE_PROTOCOL_MISMATCH");
-    if (typeof response.error === "string")
+    if (typeof response.error === "string") {
+      if (body.op === "catalog") {
+        if (response.error === "limit" && response.reason === REMOTE_ERROR_CODES.responseTooLarge)
+          throw new Error("REMOTE_CATALOG_TOO_LARGE");
+        if (response.error === REMOTE_ERROR_CODES.catalogStaleDetail)
+          throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      }
       throw new Error(
         safeRemoteError(response.error, body.op === "events" ? response.reason : undefined),
       );
+    }
     if (!("result" in response)) throw new Error("REMOTE_REQUEST_FAILED");
     return { result: response.result, peerId, verification };
   } catch (error) {
     if (
       error instanceof Error &&
       (/^(REMOTE_|TRANSCRIPT_)/.test(error.message) ||
-        (body.op === "events" && sessionHistoryReadReason(error.message)))
+        (body.op === "events" && sessionHistoryReadReason(error.message)) ||
+        (body.op === "catalog" && error.message === REMOTE_ERROR_CODES.catalogStaleDetail))
     )
       throw error;
     throw new Error("REMOTE_OFFLINE");
@@ -246,12 +260,12 @@ export async function listenRemoteAgent(
       let result: unknown;
       let failure: { error: unknown } | undefined;
       let validateBeforeWrite: (() => void) | undefined;
-      let historyRequest = false;
+      let operation: unknown;
       try {
         const frame = await readFrame(socket, MAX_REQUEST);
         if (!isObject(frame) || frame.version !== PROTOCOL_VERSION || !isObject(frame.request))
           throw new Error("unsupported protocol");
-        historyRequest = frame.request.op === "events";
+        operation = frame.request.op;
         result = await handle(peerId, verification, frame.request, abort.signal, (validate) => {
           validateBeforeWrite = validate;
         });
@@ -266,15 +280,22 @@ export async function listenRemoteAgent(
         } catch (error) {
           failure = { error };
         }
-        const response = failure
-          ? {
-              version: PROTOCOL_VERSION,
-              ...(historyRequest
-                ? historyErrorFrame(failure.error)
-                : { error: wireError(failure.error) }),
-            }
-          : { version: PROTOCOL_VERSION, result };
-        await writeFrame(socket, response, MAX_FRAME);
+        const catalog = operation === "catalog";
+        const oversized =
+          catalog &&
+          failure?.error instanceof Error &&
+          failure.error.message === "response-too-large";
+        const response = oversized
+          ? CATALOG_LIMIT_FRAME
+          : failure
+            ? {
+                version: PROTOCOL_VERSION,
+                ...(operation === "events"
+                  ? historyErrorFrame(failure.error)
+                  : { error: wireError(failure.error) }),
+              }
+            : { version: PROTOCOL_VERSION, result };
+        await writeFrame(socket, response, MAX_FRAME, catalog ? CATALOG_LIMIT_FRAME : undefined);
         socket.end();
       } catch {
         socket.destroy();
@@ -629,8 +650,15 @@ function waitForSecureConnection(socket: TLSSocket): Promise<void> {
   });
 }
 
-async function writeFrame(socket: TLSSocket, value: unknown, limit: number): Promise<void> {
-  const body = Buffer.from(JSON.stringify(value));
+async function writeFrame(
+  socket: TLSSocket,
+  value: unknown,
+  limit: number,
+  oversized?: typeof CATALOG_LIMIT_FRAME,
+): Promise<void> {
+  let json = JSON.stringify(value);
+  if (Buffer.byteLength(json) > limit && oversized) json = JSON.stringify(oversized);
+  const body = Buffer.from(json);
   if (body.length === 0 || body.length > limit) throw new Error("limit");
   const header = Buffer.alloc(4);
   header.writeUInt32BE(body.length);

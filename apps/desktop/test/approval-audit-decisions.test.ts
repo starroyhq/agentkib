@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RUNTIME_METHODS, SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CONTRACT,
+  RUNTIME_METHODS,
+  SESSION_COLLECTIONS,
+} from "@agentkib/runtime-protocol";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
 import {
   approvalAuditDecision,
@@ -13,7 +18,10 @@ import {
   recordApprovalDecision,
   recordExpiredApproval,
 } from "../../../packages/backend/src/sessions/approval-audit-decisions";
+import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { RpcFault } from "../../../packages/backend/src/rpc";
 import { startBackend } from "./session-baseline/harness";
 
 let root: string;
@@ -26,6 +34,145 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await rm(root, { recursive: true, force: true });
 });
+
+it.each(["approve", "answer"] as const)(
+  "blocks a scoped %s when its audited session moves before the provider runs",
+  async (operation) => {
+    const directory = await realpath(root);
+    const data = join(directory, "application");
+    const home = join(directory, "home");
+    const workspace = join(directory, "workspace");
+    const destination = join(directory, "destination");
+    await Promise.all([data, home, workspace, destination].map((path) => mkdir(path)));
+    await writeFile(
+      join(data, "preferences.json"),
+      JSON.stringify({ session_index_enabled: true, session_content_search_enabled: false }),
+    );
+    const native: NativeSession = {
+      agent: "devin",
+      native_ref: "fixture-native",
+      title: "Fixture session",
+      origin: "interactive",
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      message_count: 1,
+      created_at: null,
+      updated_at: null,
+      git_branch: null,
+    };
+    const seed = new BackendStore(join(data, "agentkib.db"));
+    let sessionId: string;
+    try {
+      for (const [id, path] of [
+        ["origin", workspace],
+        ["destination", destination],
+      ] as const)
+        seed.sql.run(
+          "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,'healthy',0)",
+          id,
+          path,
+          id,
+        );
+      seed.sessions.sync("origin", native.agent, [native]);
+      sessionId = seed.sessions.id(native.agent, native.native_ref);
+    } finally {
+      seed.close();
+    }
+
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const originalBegin = SessionApprovalAuditStore.prototype.begin;
+    vi.spyOn(SessionApprovalAuditStore.prototype, "begin").mockImplementation(async function (
+      this: SessionApprovalAuditStore,
+      ...args
+    ) {
+      const entry = await originalBegin.apply(this, args);
+      entered.resolve();
+      await release.promise;
+      return entry;
+    });
+    let store: BackendStore | undefined;
+    const originalScope = WebReadRequests.prototype.catalogScope;
+    vi.spyOn(WebReadRequests.prototype, "catalogScope").mockImplementation(function (
+      this: WebReadRequests,
+      ...args
+    ) {
+      if (args[0] === sessionId) store = this.store;
+      return originalScope.apply(this, args);
+    });
+    const control = vi
+      .spyOn(DevinSessionProvider.prototype, "control")
+      .mockImplementation(async ({ sessionId, requestId }) => ({
+        accepted: true,
+        sessionId,
+        requestId,
+      }));
+    const runtime = await startBackend({
+      data,
+      workspace,
+      environment: { HOME: home, PATH: home },
+      reuseData: true,
+    });
+    try {
+      const request = {
+        operation,
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "paired-phone",
+        turnId: "turn",
+        expectedRevision: 1,
+        ...(operation === "approve"
+          ? { approvalId: "approval", decision: "allow" }
+          : { questionId: "question", answers: { selected: ["fixture answer"] } }),
+      };
+      const host = (value: Record<string, unknown>, scoped: boolean) =>
+        runtime.rpc(RUNTIME_METHODS.sessionRequest, {
+          host: {
+            request: value,
+            approvalAudit: { source: { kind: "phone" } },
+            ...(scoped && { scope: { workspaces: ["origin"] } }),
+          },
+        });
+      const pending = host(request, true).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      await Promise.race([
+        entered.promise,
+        pending.then((outcome) => {
+          throw new Error("Decision returned before entering the audit", { cause: outcome });
+        }),
+      ]);
+      expect(control).not.toHaveBeenCalled();
+      if (!store) throw new Error("Scope resolution did not open the backend store");
+      expect(store.sessions.get(sessionId)?.workspace_id).toBe("origin");
+      store.sessions.sync("destination", native.agent, [native], false);
+      expect(store.sessions.get(sessionId)?.workspace_id).toBe("destination");
+      release.resolve();
+      expect(await pending).toMatchObject({
+        error: { data: { detail: "workspace_not_authorized", stage: "not-dispatched" } },
+      });
+      expect(control).not.toHaveBeenCalled();
+      const listAudit = () =>
+        runtime.rpc(RUNTIME_METHODS.sessionRequest, {
+          host: { request: { operation: "approval-audit-list" } },
+        });
+      await expect(listAudit()).resolves.toMatchObject({ entries: [{ result: "denied" }] });
+
+      const ordinary = { ...request, requestId: randomUUID() };
+      expect(JSON.stringify(await host(ordinary, false))).toBe(
+        JSON.stringify({ accepted: true, sessionId, requestId: ordinary.requestId }),
+      );
+      expect(control).toHaveBeenCalledOnce();
+      const page = (await listAudit()) as { entries: Array<{ result: string }> };
+      expect(page.entries.map((entry) => entry.result).sort()).toEqual(["denied", "executed"]);
+    } finally {
+      release.resolve();
+      await runtime.close();
+    }
+  },
+);
 
 describe("audited decision dispatch", () => {
   const target = { agent: "codex" as const, workspaceId: "workspace" };
@@ -98,6 +245,16 @@ describe("audited decision dispatch", () => {
       controlOutcome: "not-dispatched",
       reason: "request-id-conflict",
     }));
+    const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
+    const error = new RpcFault(denial.rpcCode, "AgentKib command failed", {
+      detail: denial.detail,
+      stage: "not-dispatched",
+    });
+    await expect(
+      recordApprovalDecision(audit, "approve", request, target, { source }, () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
     expect((await audit.list()).entries).toMatchObject([{ result: "unknown" }]);
     await audit.finishReceipt({ ...request, agent: target.agent, result: "accepted" });
     expect((await audit.list()).entries).toMatchObject([{ result: "executed" }]);

@@ -3,12 +3,9 @@ import {
   closeSync,
   constants,
   fstatSync,
-  existsSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   unlinkSync,
   writeSync,
@@ -67,6 +64,7 @@ import {
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import {
   currentClaudeHandoverSource,
+  proveClaudeHandoverSettings,
   readClaudeHandoverSettings,
 } from "./claude-terminal-handover-settings";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
@@ -98,7 +96,6 @@ import type { ClaudeControlMetadataShare, SessionReaders } from "../../session-r
 import type { BackendStore } from "../../store";
 import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { within } from "../../files";
-import { restrictRemotePath } from "../../remote-tls";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   LEAD_ALLOWED_TOOLS,
@@ -144,7 +141,6 @@ import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
 } from "./claude-worker-turns";
-import type { ConversationEventPage } from "../../session-events";
 import {
   assertClaudeConfigWritable,
   isClaudeConfigDirSet,
@@ -3119,18 +3115,12 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  async #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, liveModel?: string) {
+  #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, liveModel?: string) {
     const { nativeId, workspace } = source.target;
-    const before = this.#transcriptProofs.resume(nativeId, workspace);
-    const settings = await this.#terminalHandoverSettings(source, liveModel);
-    return {
-      settings,
-      confirm: () => {
-        const after = this.#transcriptProofs.resume(nativeId, workspace);
-        if (after.version !== before.version) throw new Error("claude-session-fingerprint-changed");
-        return after.fingerprint;
-      },
-    };
+    return proveClaudeHandoverSettings(
+      () => this.#transcriptProofs.resume(nativeId, workspace),
+      () => this.#terminalHandoverSettings(source, liveModel),
+    );
   }
 
   async autoAdoptTerminalLead(

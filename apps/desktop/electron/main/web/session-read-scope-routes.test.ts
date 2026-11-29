@@ -2,8 +2,10 @@
 import {
   CONVERSATION_PROTOCOL_VERSION,
   REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
   SESSION_SCOPE_PROOF_CAPABILITY,
   type ScopeStamp,
+  type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -20,6 +22,7 @@ import { SessionScopeShadow } from "./session-scope-shadow";
 const boot = "scope-fixture-runtime";
 const sessionId = "s";
 const allowed = "allowed";
+const alsoAllowed = "also-allowed";
 const outside = "outside";
 const lanAddress = "192.168.20.10";
 const tiers = ["full", "restricted", "lan"] as const;
@@ -48,35 +51,45 @@ function deferred<Value>() {
   return { promise, resolve };
 }
 
-function scopeFault(denial: { rpcCode: number; detail: string }) {
+function scopeFault(
+  denial: { rpcCode: number; detail: string },
+  data: Record<string, unknown> = {},
+) {
   return new RuntimeRequestError({
     code: denial.rpcCode,
     message: "AgentKib command failed",
-    data: { detail: denial.detail },
+    data: { ...data, detail: denial.detail },
   });
 }
 
-async function fixture(tier: Tier, withShadow = false) {
+async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [allowed]) {
   const dir = await mkdtemp(join(tmpdir(), "agentkib-scoped-read-route-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const lan = tier === "lan";
   const state = {
     enabled: false,
     capability: true,
+    refusalCapability: true,
     agent: "codex",
     workspaceId: allowed,
     registered: true,
     attribution: 1,
     desktopDirect: true,
     defer: undefined as (() => Promise<void>) | undefined,
+    deferOperation: undefined as Operation | undefined,
     checkRollout: undefined as (() => Promise<void>) | undefined,
     denied: false,
     alias: false,
+    scopeReason: undefined as SessionScopeRefusalReason | undefined,
+    nativeUnavailable: false,
   };
   const scopeStamp = (): ScopeStamp => ({ boot, registry: 1, attribution: state.attribution });
   const scopeRuntime = () => ({
     boot,
-    capabilities: state.capability ? [SESSION_SCOPE_PROOF_CAPABILITY] : [],
+    capabilities: [
+      ...(state.capability ? [SESSION_SCOPE_PROOF_CAPABILITY] : []),
+      ...(state.refusalCapability ? [SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY] : []),
+    ],
   });
   const probe = vi.fn(async () => null);
   const sampled = deferred<void>();
@@ -93,7 +106,7 @@ async function fixture(tier: Tier, withShadow = false) {
     version: readVersion,
     registry: async () => ({
       ...(await readVersion()),
-      workspaces: [allowed, outside]
+      workspaces: [allowed, alsoAllowed, outside]
         .filter((id) => state.registered || id !== state.workspaceId)
         .map((id) => ({ id, name: id, path: join(dir, id) })),
       indexEnabled: true,
@@ -114,24 +127,39 @@ async function fixture(tier: Tier, withShadow = false) {
       return { handled: true, session: row?.workspaceRegistered && !state.alias ? row : null };
     if (
       scope &&
-      (!row ||
+      (state.scopeReason ||
+        !row ||
         row.id !== sessionId ||
         !row.workspaceRegistered ||
         (scope.workspaces !== "registered" && !scope.workspaces.includes(row.workspace_id)) ||
         (scope.agents && !scope.agents.includes(row.agent)) ||
         (scope.expect && scope.expect.workspaceId !== row.workspace_id))
     )
-      throw scopeFault(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc);
+      throw scopeFault(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc, {
+        scope: scopeStamp(),
+        ...(state.scopeReason && { scopeReason: state.scopeReason }),
+      });
+    if (!scope && (!row || state.nativeUnavailable)) {
+      if (operation === "live") throw new Error("session-not-adoptable");
+      if (operation === "events") throw new Error("session-unavailable");
+    }
     const before = state.attribution;
-    if (scope || operation === "capabilities") await state.defer?.();
+    if (scope || operation === "capabilities" || operation === state.deferOperation)
+      await state.defer?.();
     if (scope && before !== state.attribution)
-      throw scopeFault(REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc);
+      throw scopeFault(REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc, {
+        scope: scopeStamp(),
+        ...(scope.workspaces !== "registered" &&
+          !scope.workspaces.includes(state.workspaceId) && {
+            scopeReadUnavailable: true,
+          }),
+      });
     const page = { events: [], next_cursor: "older", warnings: [] };
     const results: Record<string, unknown> = {
       "read-state": { readState: { status: "unread", version: "native:one" } },
       live: {
         sessionId,
-        workspaceId: state.workspaceId,
+        workspaceId: row?.workspace_id,
         status: "idle",
         executionMode: "codex-managed",
       },
@@ -204,7 +232,7 @@ async function fixture(tier: Tier, withShadow = false) {
     port,
     externalOrigin: lan ? HOSTED_ORIGIN : "",
     experimentalEnabled: true,
-    ...(lan ? { lanAddress, allowPlaintext: true } : { allowedWorkspaceIds: [allowed] }),
+    ...(lan ? { lanAddress, allowPlaintext: true } : { allowedWorkspaceIds }),
   });
   let cookie: string | undefined;
   let csrf: string | undefined;
@@ -331,6 +359,12 @@ it.each(tiers)(
       expect(host.calls.mock.calls).toEqual(oldCalls);
 
       host.state.capability = true;
+      host.state.refusalCapability = false;
+      host.calls.mockClear();
+      expect(await host.get(operation)).toEqual(baseline);
+      expect(host.calls.mock.calls).toEqual(oldCalls);
+
+      host.state.refusalCapability = true;
       host.calls.mockClear();
       host.readVersion.mockClear();
       expect(await host.get(operation)).toEqual(baseline);
@@ -522,6 +556,160 @@ it.each(["read-state", "events", "session-image"] as const)(
   },
 );
 
+it.each([
+  { name: "missing session", denied: true, scopeReason: undefined },
+  { name: "native alias", denied: false, scopeReason: "alias" },
+  { name: "binding conflict", denied: false, scopeReason: "binding-conflict" },
+  { name: "ambiguous registration", denied: false, scopeReason: "ambiguous-registration" },
+] as const)("keeps stable LAN live and history refusal envelopes for $name", async (scenario) => {
+  const host = await fixture("lan");
+  Object.assign(host.state, { denied: scenario.denied, scopeReason: scenario.scopeReason });
+  for (const operation of ["live", "events"] as const) {
+    const expected = {
+      status: 500,
+      body: JSON.stringify({
+        error: "request_failed",
+        ...(operation === "events" && { reason: "history-read-failed" }),
+      }),
+    };
+
+    host.state.enabled = false;
+    host.state.nativeUnavailable = true;
+    const baseline = await host.get(operation);
+    expect(baseline).toMatchObject(expected);
+
+    host.state.enabled = true;
+    host.calls.mockClear();
+    expect(await host.get(operation)).toEqual(baseline);
+    expect(host.calls).toHaveBeenCalledExactlyOnceWith({
+      host: {
+        request: expect.objectContaining({ operation }),
+        scope: { workspaces: "registered" },
+      },
+    });
+
+    if (scenario.denied) continue;
+    // Old LAN asks the Provider directly. An indexed row can remain readable
+    // there even though the current scope proof refuses its binding.
+    host.state.enabled = false;
+    host.state.nativeUnavailable = false;
+    expect((await host.get(operation)).status).toBe(200);
+    host.state.enabled = true;
+    host.calls.mockClear();
+    expect(await host.get(operation)).toEqual(baseline);
+    expect(host.calls).toHaveBeenCalledExactlyOnceWith({
+      host: {
+        request: expect.objectContaining({ operation }),
+        scope: { workspaces: "registered" },
+      },
+    });
+  }
+});
+
+async function readAfterWorkspaceMove(
+  host: Awaited<ReturnType<typeof fixture>>,
+  operation: Operation,
+  workspaceId: string,
+  enabled: boolean,
+) {
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  host.state.enabled = enabled;
+  host.state.workspaceId = allowed;
+  host.state.deferOperation = operation;
+  host.state.defer = () => {
+    entered.resolve();
+    return finish.promise;
+  };
+  host.calls.mockClear();
+  const reading = host.get(operation);
+  await entered.promise;
+  host.state.workspaceId = workspaceId;
+  host.state.attribution++;
+  finish.resolve();
+  const response = await reading;
+  return { response, calls: host.calls.mock.calls.slice() };
+}
+
+it.each([
+  { operation: "read-state", inside: outsideScope },
+  { operation: "live", inside: { status: 409, body: '{"error":"access_changed"}' } },
+  { operation: "events", inside: { status: 409, body: '{"error":"access_changed"}' } },
+  { operation: "session-image", inside: { status: 403, body: '{"error":"access_changed"}' } },
+] as const)(
+  "preserves the in-flight restricted $operation denial for both destinations",
+  async ({ operation, inside }) => {
+    const host = await fixture("restricted", false, [allowed, alsoAllowed]);
+    for (const workspaceId of [alsoAllowed, outside]) {
+      const baseline = await readAfterWorkspaceMove(host, operation, workspaceId, false);
+      if (workspaceId === alsoAllowed) expect(baseline.response).toMatchObject(inside);
+      else if (operation === "live") {
+        expect(baseline.response.status).toBe(200);
+        expect(JSON.parse(baseline.response.body)).toMatchObject({
+          status: "unavailable",
+          revision: 0,
+        });
+      } else expect(baseline.response).toMatchObject(outsideScope);
+      expect(baseline.calls.every(([{ host: call }]) => call.scope === undefined)).toBe(true);
+
+      const scoped = await readAfterWorkspaceMove(host, operation, workspaceId, true);
+      expect(scoped.response).toEqual(baseline.response);
+      expect(scoped.calls).toEqual([
+        [
+          {
+            host: {
+              request: expect.objectContaining({ operation }),
+              scope: { workspaces: [allowed, alsoAllowed] },
+            },
+          },
+        ],
+      ]);
+    }
+  },
+);
+
+it("keeps the LAN live in-flight refusal distinct from the stable 500", async () => {
+  const host = await fixture("lan");
+  const baseline = await readAfterWorkspaceMove(host, "live", alsoAllowed, false);
+  expect(baseline.response.status).toBe(200);
+  const scoped = await readAfterWorkspaceMove(host, "live", alsoAllowed, true);
+  expect(scoped.response).toMatchObject({ status: 409, body: '{"error":"access_changed"}' });
+  expect(scoped.calls).toEqual([
+    [
+      {
+        host: {
+          request: expect.objectContaining({ operation: "live" }),
+          scope: { workspaces: "registered" },
+        },
+      },
+    ],
+  ]);
+});
+
+it("discards a restricted live proof superseded by the host watermark", async () => {
+  const host = await fixture("restricted");
+  host.state.enabled = true;
+  const stale = { boot, registry: 1, attribution: host.state.attribution };
+  const entered = deferred<void>();
+  const finish = deferred<void>();
+  host.state.defer = () => {
+    entered.resolve();
+    return finish.promise;
+  };
+  host.calls.mockClear();
+  const reading = host.get("live");
+  await entered.promise;
+  host.replica.observeProof({ ...stale, attribution: stale.attribution + 1 });
+  finish.resolve();
+  expect(await reading).toMatchObject({ status: 409, body: '{"error":"access_changed"}' });
+  expect(host.calls).toHaveBeenCalledExactlyOnceWith({
+    host: {
+      request: expect.objectContaining({ operation: "live" }),
+      scope: { workspaces: [allowed] },
+    },
+  });
+});
+
 it("rejects a revoked capability request while the rollout setting is being read", async () => {
   const host = await fixture("full");
   const entered = deferred<void>();
@@ -588,7 +776,7 @@ it("keeps the optimized desktop events selection and claims the ordinary reader 
 
 it.each([
   ["read-state", 403, "workspace_not_authorized"],
-  ["live", 403, "workspace_not_authorized"],
+  ["live", 409, "access_changed"],
   ["capabilities", 409, "access_changed"],
   ["events", 409, "access_changed"],
   ["session-image", 403, "access_changed"],

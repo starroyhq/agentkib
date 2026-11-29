@@ -2440,6 +2440,71 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("appends to the same managed queue when a turn has advanced the live revision", async () => {
+      const f = fixture("2.1.286", 0, "steer");
+      const { sessionId } = await create(f.owner);
+      const idle = await f.owner.live(sessionId, true);
+      await control(f.owner, sessionId, "send", { text: "First turn" });
+      const running = await f.owner.live(sessionId, true);
+      expect(running.status).toBe("running");
+      expect(Number(running.revision)).toBeGreaterThan(Number(idle.revision));
+
+      const baseRequest = {
+        operation: "queue-add",
+        sessionId,
+        deviceId: "browser-device-a",
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: idle.revision,
+        experimentalEnabled: true,
+        text: "Follow-up input",
+      };
+      const request = {
+        ...baseRequest,
+        requestId: randomUUID(),
+        expectedQueueWorkspaceId: "workspace",
+      };
+      await expect(f.owner.request({ ...baseRequest, requestId: randomUUID() })).rejects.toThrow(
+        "stale-Claude-revision",
+      );
+      await expect(
+        f.owner.request({
+          ...request,
+          requestId: randomUUID(),
+          expectedQueueWorkspaceId: "another-workspace",
+          expectedRevision: running.revision,
+        }),
+      ).rejects.toThrow("workspace-unavailable");
+      const result = await f.owner.request(request);
+      expect(result).toMatchObject({
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId: request.requestId,
+        runtimeBootId: f.owner.bootId,
+        sessionId,
+      });
+      expect(await f.owner.request(request)).toEqual(result);
+      await expect(f.owner.request({ ...request, text: "Different input" })).rejects.toThrow(
+        "request-id-reused-with-different-input",
+      );
+      await expect(
+        f.owner.request({ ...request, requestId: randomUUID(), runtimeBootId: randomUUID() }),
+      ).rejects.toThrow("invalid-managed-control");
+      const state = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
+      expect(state.work).toMatchObject([
+        { input: "Follow-up input", originRequestId: request.requestId, status: "pending" },
+      ]);
+      await expect(
+        f.owner.request({
+          ...baseRequest,
+          operation: "queue-delete",
+          requestId: randomUUID(),
+          queuedSubmissionId: state.work[0].id,
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      await expect.poll(() => f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+    });
+
     it("prepares queued input without a user frame and dispatches exactly once with original receipt settlement", async () => {
       const f = fixture();
       const created = await create(f.owner);
@@ -3403,6 +3468,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         accepted: false,
         controlOutcome: "not-dispatched",
         error: "control-preflight-rejected",
+        reason: "stale-Claude-revision",
         publicInputHash: "d".repeat(64),
       });
       expect(

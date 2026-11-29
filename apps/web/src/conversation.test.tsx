@@ -16,6 +16,7 @@ import {
   type ConversationClientBridge,
   type ConversationEvent,
   type ConversationSessionSummary,
+  type Live,
   type SessionStreamHandlers,
   type HistorySearchStatus,
   type ResolvedHistoryReference,
@@ -43,8 +44,8 @@ beforeEach(() => {
   sessionStorage.clear();
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
 });
-function fixture(lan = false) {
-  const host = { bootId: "boot" };
+function fixture(lan = false, initialLive: Partial<Live> = {}) {
+  const host = { bootId: "boot", deviceId: "local" };
   const sessions: ConversationSessionSummary[] = ["first", "second"].map((id) => ({
     id,
     workspace_id: "workspace",
@@ -61,6 +62,7 @@ function fixture(lan = false) {
     sendEnabled: true,
     approvals: [],
     questions: [],
+    ...initialLive,
   });
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string) {
@@ -82,7 +84,13 @@ function fixture(lan = false) {
               ...(lan ? { bearerToken: "isolated-test-token" } : {}),
               bootId: host.bootId,
               experimentalEnabled: true,
-              device: { id: "local", name: "Desktop", send: true, approve: true, manage: true },
+              device: {
+                id: host.deviceId,
+                name: "Desktop",
+                send: true,
+                approve: true,
+                manage: true,
+              },
             }
           : operation === "catalog"
             ? { indexEnabled: true, sessions: sessions.map((session) => ({ ...session })) }
@@ -489,6 +497,136 @@ describe("active control receipt ownership", () => {
     expect(view.result.current.message).toBe("Keep this startup draft");
     expect(view.result.current.canSend).toBe(true);
     expect(sending.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
+  });
+});
+
+describe("stale queue append", () => {
+  async function openRunningSession() {
+    const { client, host } = fixture(false, {
+      status: "running",
+      executionMode: "claude-managed",
+      runtimeBootId: "runtime",
+    });
+    vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+      sessionId,
+      executionMode: "claude-managed",
+      status: "running",
+      features: { "queue-add": { available: true } },
+    }));
+    const nativeLive = client.live.bind(client);
+    const live = vi.spyOn(client, "live");
+    const write = vi.spyOn(client, "sessionAction");
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    await waitFor(() => {
+      expect(view.result.current.controlReady).toBe(true);
+      expect(view.result.current.capabilities?.features["queue-add"]?.available).toBe(true);
+    });
+    return { client, host, live, nativeLive, view, write };
+  }
+
+  it.each([
+    new ApiError(409, "stale_state", "not-dispatched"),
+    new ApiError(500, "request_failed", "not-dispatched", "stale-Claude-revision"),
+  ])("refreshes and retries a proven refusal with the same queue input (%s)", async (error) => {
+    const { client, live, nativeLive, view, write } = await openRunningSession();
+    const receipt = vi.spyOn(client, "receipt");
+    const scope = pendingScope("", "local");
+    const fields = { text: "Keep this message", attachmentIds: ["attachment"] };
+    write.mockRejectedValueOnce(error).mockImplementationOnce(async (action, body) => {
+      expect(action).toBe("queue-add");
+      expect(readPending(scope).map((entry) => entry.requestId)).toEqual([body.requestId]);
+      return { accepted: true, requestId: body.requestId };
+    });
+    // The turn may finish in the interim. Its retry still appends and never sends directly.
+    live.mockImplementation(async (id) => ({
+      ...(await nativeLive(id)),
+      status: "idle",
+      revision: 2,
+    }));
+    act(() => view.result.current.setMessage(fields.text));
+    await act(async () =>
+      expect(await view.result.current.runSessionAction("queue-add", fields)).toMatchObject({
+        accepted: true,
+      }),
+    );
+    expect(write.mock.calls).toHaveLength(2);
+    const [first, second] = write.mock.calls.map(([, body]) => body);
+    expect(first).toMatchObject({ ...fields, sessionId: "first", expectedRevision: 1 });
+    expect(second).toEqual({ ...first, requestId: expect.any(String), expectedRevision: 2 });
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(receipt).not.toHaveBeenCalled();
+    expect(readPending(scope)).toEqual([]);
+  });
+
+  it("keeps a stale request with an unknown outcome fenced for receipt lookup", async () => {
+    const { client, view, write } = await openRunningSession();
+    const receipt = vi.spyOn(client, "receipt").mockResolvedValue({ found: false });
+    write.mockRejectedValue(new ApiError(409, "stale_state", "unknown"));
+    await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
+    expect(write).toHaveBeenCalledTimes(1);
+    const { requestId } = write.mock.calls[0][1];
+    expect(receipt).toHaveBeenCalledWith(requestId);
+    expect(readPending(pendingScope("", "local"))).toMatchObject([
+      { requestId, kind: "queue-add" },
+    ]);
+    expect(view.result.current.notice).toBe("uncertain");
+  });
+
+  it.each(["host", "device", "runtime", "unconfirmed"] as const)(
+    "does not retry after observing a changed %s binding",
+    async (change) => {
+      const { host, live, nativeLive, view, write } = await openRunningSession();
+      write.mockImplementationOnce(async () => {
+        if (change === "host") host.bootId = "new-host";
+        if (change === "device") host.deviceId = "new-device";
+        if (change === "runtime" || change === "unconfirmed")
+          live.mockImplementation(async (id) => ({
+            ...(await nativeLive(id)),
+            ...(change === "runtime"
+              ? { runtimeBootId: "new-runtime" }
+              : { status: "outcome-unknown" }),
+            revision: 2,
+          }));
+        throw new ApiError(409, "stale_state", "not-dispatched");
+      });
+      await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(readPending(pendingScope("", "local"))).toEqual([]);
+    },
+  );
+
+  it("does not send the retry while the user is visiting another conversation", async () => {
+    const { live, nativeLive, view, write } = await openRunningSession();
+    const read = deferred<Live>();
+    live.mockImplementation((id) => (id === "first" ? read.promise : nativeLive(id)));
+    write.mockRejectedValueOnce(new ApiError(409, "stale_state", "not-dispatched"));
+    const previous = await nativeLive("first");
+    let sending: ReturnType<typeof view.result.current.runSessionAction>;
+    live.mockClear();
+    act(() => {
+      sending = view.result.current.runSessionAction("queue-add", { text: "Queued" });
+    });
+    await waitFor(() => expect(live).toHaveBeenCalledWith("first"));
+    await act(async () => view.result.current.choose("second"));
+    await act(async () => {
+      read.resolve({ ...previous, revision: 2 });
+      await sending;
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(view.result.current.selected).toBe("second");
+    expect(view.result.current.notice).toBeUndefined();
+  });
+
+  it("does not make a third request if the refreshed append is also stale", async () => {
+    const { view, write } = await openRunningSession();
+    const scope = pendingScope("", "local");
+    write.mockRejectedValue(new ApiError(409, "stale_state", "not-dispatched"));
+    await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(view.result.current.notice).toBe("notDispatched");
+    expect(readPending(scope)).toEqual([]);
   });
 });
 

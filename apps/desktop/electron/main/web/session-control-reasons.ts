@@ -1,12 +1,66 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
   parseRemoteErrorCode,
   type SessionPendingInteraction,
 } from "@agentkib/runtime-protocol";
-import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
+import {
+  isSerialQueueMode,
+  type ProviderValidation,
+} from "@agentkib/backend/session-control-validation";
 import { correlatedControlOutcome } from "./conversation-transport";
 import { snapshotField } from "./catalog-stream";
+import { HttpError } from "./http-error";
+
+export interface SessionActionSnapshot {
+  revision: number;
+  runtimeBootId: string;
+  workspaceId?: string;
+  status?: string;
+  executionMode?: string;
+}
+
+export function validateSessionActionSnapshot(
+  action: {
+    operation: string;
+    body: Record<string, unknown>;
+    workspaceId: string;
+    legacyCodex: boolean;
+  },
+  snapshot: SessionActionSnapshot,
+  policy: ProviderValidation,
+  executionMode?: string,
+): string | undefined {
+  const { operation, body, workspaceId, legacyCodex } = action;
+  const append = policy.appendToCurrentQueue === true;
+  if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  const queueWorkspaceId =
+    append &&
+    executionMode !== undefined &&
+    snapshot.workspaceId === workspaceId &&
+    snapshot.executionMode === executionMode
+      ? workspaceId
+      : undefined;
+  const earlierQueueRevision =
+    queueWorkspaceId &&
+    Number.isSafeInteger(snapshot.revision) &&
+    Number(body.expectedRevision) < snapshot.revision;
+  if (
+    !snapshot.runtimeBootId ||
+    (operation !== "resume" &&
+      snapshot.revision !== body.expectedRevision &&
+      !earlierQueueRevision) ||
+    (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
+    (policy.idleExecutionMode &&
+      (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))
+  )
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  if (operation === "queue-add" && legacyCodex && snapshot.status !== "running")
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
+  return queueWorkspaceId;
+}
 
 export function stopRefusal(snapshot: { turnId?: string; status?: string }, turnId: unknown) {
   if (snapshot.status === "idle") return REMOTE_ERROR_CODES.turnEnded;
@@ -120,11 +174,7 @@ export function refusedReceiptReason(
 }
 
 /** Only validations inside the AgentKib-owned serial queue transaction can issue these receipts. */
-export function serialQueueTransactionReason(
-  operation: string,
-  executionMode: unknown,
-  reason: unknown,
-) {
+function serialQueueTransactionReason(operation: string, executionMode: unknown, reason: unknown) {
   if (!isSerialQueueMode(executionMode)) return undefined;
   if (operation === "queue-add" && reason === REMOTE_ERROR_CODES.queueLimit) return reason;
   if (operation === "queue-reorder" && reason === REMOTE_ERROR_CODES.staleQueueOrder) return reason;
@@ -133,4 +183,15 @@ export function serialQueueTransactionReason(
     reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
   )
     return reason;
+}
+
+export function queueActionRefusal(operation: string, executionMode: unknown, reason: unknown) {
+  if (
+    operation === "queue-add" &&
+    executionMode === "claude-managed" &&
+    reason === REMOTE_ERROR_CODES.staleClaudeRevision
+  )
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
+  const serial = serialQueueTransactionReason(operation, executionMode, reason);
+  if (serial) return HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed, serial);
 }

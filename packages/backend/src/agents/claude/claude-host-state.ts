@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
   type ClaudePermissionMode,
   type SessionSchedule,
 } from "@agentkib/runtime-protocol";
@@ -484,6 +485,34 @@ export function claudeCommandFingerprintInput(value: Record<string, unknown>): s
   const copy = { ...value };
   delete copy.runtimeBootId;
   return stable(copy);
+}
+
+export function assertClaudeHostRevision(
+  request: Record<string, unknown>,
+  workspaceId: string,
+  live: Record<string, unknown>,
+): void {
+  const scope = request.expectedQueueWorkspaceId;
+  const scopedAppend =
+    request.operation === "queue-add" &&
+    scope === workspaceId &&
+    scope === live.workspaceId &&
+    live.executionMode === "claude-managed";
+  if (scope !== undefined && !scopedAppend)
+    throw new Error(REMOTE_ERROR_CODES.workspaceUnavailable);
+  const expected = request.expectedRevision;
+  const current = live.revision;
+  if (expected === current) return;
+  // A scoped append targets the current session's queue independently of its live turn.
+  if (
+    scopedAppend &&
+    typeof expected === "number" &&
+    typeof current === "number" &&
+    expected >= 0 &&
+    expected < current
+  )
+    return;
+  throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
 }
 
 /** Claude orchestration never enters managed_sessions: that catalog belongs to Codex. */

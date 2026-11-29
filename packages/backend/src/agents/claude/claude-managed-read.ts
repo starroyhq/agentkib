@@ -123,6 +123,7 @@ import {
   resolveClaudeConfig,
 } from "./claude-config";
 import {
+  assertClaudeHostRevision,
   ClaudeHostStateStore,
   claudeSessionTitle,
   validClaudeDeviceId,
@@ -1964,6 +1965,8 @@ export class ClaudeManagedReadOwner {
             isClaudeCommandRefusal(reason) || EXPLAINED_SETTINGS_REASONS.has(reason)
               ? reason
               : "control-preflight-rejected",
+          ...(value.operation === "queue-add" &&
+            reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
         }));
         if (result.controlOutcome !== "not-dispatched") throw error;
         throw new ClaudeHostControlPreflightError(
@@ -2014,6 +2017,7 @@ export class ClaudeManagedReadOwner {
       "historyInputHash",
       "queuedSubmissionId",
       "queuedSubmissionIds",
+      "expectedQueueWorkspaceId",
       "turnId",
       "publicInputHash",
     ]);
@@ -2093,7 +2097,7 @@ export class ClaudeManagedReadOwner {
         claudeCommandUnconfirmed(this.dataDir, id, claudeControlFence(operation)))
     )
       throw new Error("control-outcome-unconfirmed");
-    if (live.revision !== value.expectedRevision) throw new Error("stale-Claude-revision");
+    assertClaudeHostRevision(value, record.workspaceId, live);
     if (
       ["goal-set", "goal-resume", "queue-resume", "usage-limit-continue"].includes(operation) &&
       live.ownershipReason

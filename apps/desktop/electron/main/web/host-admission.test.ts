@@ -11,7 +11,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
-import { HOSTED_ORIGIN, WebAccessService, type HostSessionRequest } from "./service";
+import {
+  createWebControlState,
+  HOSTED_ORIGIN,
+  WebAccessService,
+  type HostSessionRequest,
+} from "./service";
 
 const providers = [
   { agent: "codex", executionMode: "codex-managed", needsSend: false },
@@ -44,6 +49,15 @@ async function fixture({
   elevatedCodexPolicy = false,
   codexFollowerMode = false,
   verifiedClaudeManaged = true,
+  claudeLive,
+  claudeQueueRefusal,
+}: {
+  lan?: boolean;
+  elevatedCodexPolicy?: boolean;
+  codexFollowerMode?: boolean;
+  verifiedClaudeManaged?: boolean;
+  claudeLive?: { workspaceId?: string; status?: string };
+  claudeQueueRefusal?: "correlated" | "wrong-runtime";
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
   fixtures.push(() => rm(root, { recursive: true, force: true }));
@@ -69,10 +83,13 @@ async function fixture({
     string,
     { deviceId: string; sessionId: string; workspaceId: string; ownerWaitOnly?: true }
   >();
+  const sharedControl = createWebControlState();
   const service = new WebAccessService({
     ...(lan ? { mode: "lan", addresses: () => [{ name: "fixture", address: lanAddress }] } : {}),
     dataDir: root,
     staticDir: root,
+    sharedControl,
+    supportsCatalogScope: true,
     workspaceRequest: async () => workspaces,
     verifiedCodex: true,
     verifiedClaudeManaged,
@@ -97,6 +114,8 @@ async function fixture({
     sessionRequest: async ({ host }) => {
       const input = host.request;
       if (input.operation === "catalog") return { sessions, workspaces };
+      if (input.operation === "catalog-scope")
+        return { handled: true, session: sessions.find(({ id }) => id === input.sessionId) };
       if (input.operation === "provider-validate-control")
         return validateEmbeddedControl(input.call as HostControlValidationCall);
       const session = sessions.find(({ id }) => id === input.sessionId);
@@ -127,10 +146,22 @@ async function fixture({
           revision: 4,
           status: "idle",
           sendEnabled: true,
+          ...(session.agent === "claude-code" ? claudeLive : undefined),
         };
       if (!["queue-add", "queue-delete", "send", "compact"].includes(String(input.operation)))
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
+      if (session.agent === "claude-code" && input.operation === "queue-add" && claudeQueueRefusal)
+        return {
+          accepted: false,
+          completed: false,
+          requestId: input.requestId,
+          sessionId: session.id,
+          runtimeBootId:
+            claudeQueueRefusal === "correlated" ? input.runtimeBootId : "other-runtime",
+          controlOutcome: "not-dispatched",
+          reason: "stale-Claude-revision",
+        };
       if (
         elevatedCodexPolicy &&
         session.agent === "codex" &&
@@ -289,6 +320,7 @@ async function fixture({
   return {
     device,
     service,
+    sharedControl,
     hostDispatches,
     queues,
     queueReads,
@@ -300,6 +332,94 @@ async function fixture({
 }
 
 describe("host session-control admission by provider and device", () => {
+  it("admits a scoped Claude queue append across live revisions without relaxing other controls", async () => {
+    const host = await fixture({ claudeLive: { status: "running" } });
+    const device = await host.device("restricted");
+    const [codex, claude] = providers;
+    const stale = { status: 409, body: { error: "stale_state", controlOutcome: "not-dispatched" } };
+
+    expect(
+      await device.control(claude, "allowed", "queue-add", undefined, {
+        expectedRevision: 3,
+        expectedQueueWorkspaceId: "other",
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(
+      await device.control(claude, "allowed", "queue-add", undefined, { expectedRevision: 5 }),
+    ).toMatchObject(stale);
+    expect(
+      await device.control(claude, "allowed", "compact", undefined, { expectedRevision: 3 }),
+    ).toMatchObject(stale);
+    expect(
+      await device.control(codex, "allowed", "queue-add", undefined, { expectedRevision: 3 }),
+    ).toMatchObject(stale);
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        operation: "queue-add",
+        sessionId: "claude-code:allowed",
+        expectedRevision: 3,
+        expectedQueueWorkspaceId: "allowed",
+        text: "A queued fixture message",
+      }),
+    ]);
+  });
+
+  it("provides no queue append when the current Claude workspace differs from admission", async () => {
+    const host = await fixture({ claudeLive: { workspaceId: "other", status: "running" } });
+    const device = await host.device("restricted");
+    expect(await device.control(providers[1], "allowed")).toMatchObject({
+      status: 403,
+      body: { error: "workspace_not_authorized", controlOutcome: "not-dispatched" },
+    });
+    expect(host.dispatched).toHaveLength(0);
+  });
+
+  it.each(["correlated", "wrong-runtime"] as const)(
+    "projects a stale Claude append only with a bound refusal (%s)",
+    async (claudeQueueRefusal) => {
+      const host = await fixture({ claudeQueueRefusal });
+      const device = await host.device("restricted");
+      const result = await device.control(providers[1], "allowed");
+      if (claudeQueueRefusal === "correlated")
+        expect(result).toMatchObject({
+          status: 409,
+          body: {
+            error: "stale_state",
+            reason: "stale-Claude-revision",
+            controlOutcome: "not-dispatched",
+          },
+        });
+      else {
+        expect(result.body).toMatchObject({ error: "outcome_unknown", controlOutcome: "unknown" });
+        expect(result.body).not.toHaveProperty("reason");
+      }
+    },
+  );
+
+  it("keeps authorized capability reads available during control admission", async () => {
+    const host = await fixture();
+    const device = await host.device("restricted");
+    host.sharedControl.admission = true;
+    try {
+      expect(
+        await device.http("/managed/capabilities?sessionId=claude-code:allowed"),
+      ).toMatchObject({
+        status: 200,
+        body: { executionMode: "claude-managed", features: { "queue-add": { available: true } } },
+      });
+      expect(await device.http("/managed/capabilities?sessionId=claude-code:other")).toMatchObject({
+        status: 403,
+        body: { error: "workspace_not_authorized" },
+      });
+      expect(await device.http("/catalog")).toMatchObject({
+        status: 409,
+        body: { error: "operation_busy" },
+      });
+    } finally {
+      host.sharedControl.admission = false;
+    }
+  });
+
   it.each([true, false])(
     "negotiates answer notes for paired clients when managed Claude is verified (%s)",
     async (verifiedClaudeManaged) => {

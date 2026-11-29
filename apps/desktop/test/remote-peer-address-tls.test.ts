@@ -39,13 +39,15 @@ function useHeartbeatClock() {
 }
 
 it.each([
-  ["IPv4", "192.168.20.12:39091"],
-  ["port", movedAddress],
+  ["IPv4", "192.168.20.12:39091", false],
+  ["IPv4 without an A record", "192.168.20.12:39091", true],
+  ["port", movedAddress, false],
 ])(
   "uses the published %s change only after the new TLS endpoint responds",
-  async (_, destination) => {
+  async (_, destination, omitAddressRecord) => {
     useHeartbeatClock();
     peerWire.interfaceAddresses = ["192.168.20.10", "192.168.20.12"];
+    if (omitAddressRecord) peerWire.interfacesWithoutMac.add("192.168.20.12");
     const f = await peerFixture();
     const controller = await connectController(f);
     await f.host.request({ operation: "discover" });

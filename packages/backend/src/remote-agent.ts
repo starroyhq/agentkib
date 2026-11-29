@@ -10,6 +10,7 @@ import {
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -547,11 +548,11 @@ export class RemoteAgent {
     const id = properties && typeof properties.id === "string" ? properties.id : "";
     if (!/^[a-fA-F0-9]{64}$/.test(id) || id === this.#identity.id) return;
     const listenIp: unknown = properties.listenIp;
+    // Bonjour omits some interfaces from A records. The address is only a hint;
+    // the paired device certificate is still verified before saving it.
     // Legacy announcements omitted the listener IP.
     const address =
-      typeof listenIp === "string" &&
-      isPrivateHost(listenIp) &&
-      service.addresses?.includes(listenIp)
+      typeof listenIp === "string" && isIPv4(listenIp) && isPrivateHost(listenIp)
         ? listenIp
         : service.addresses?.find(isPrivateHost);
     if (!address || !Number.isInteger(service.port) || service.port < 1 || service.port > 65535)

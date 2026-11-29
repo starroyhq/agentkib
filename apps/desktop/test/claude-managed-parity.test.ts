@@ -27,6 +27,8 @@ import {
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
+import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -3793,6 +3795,119 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         vi.useRealTimers();
         await restarted.shutdown();
       }
+    });
+
+    it("holds a current-boot lease while another writer exists and restores sending after the automatic probe", async () => {
+      const f = handoverFixture();
+      const deviceId = "agentkib-local-owner";
+      const { revision } = await f.owner.live(f.id, true);
+      await expect(
+        f.take({
+          operation: "adopt-terminal",
+          requestId: randomUUID(),
+          deviceId,
+          expectedRevision: revision,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const leaseId = randomUUID();
+      claimManagedCommand(f.root, leaseId, f.id, "interrupted release", deviceId, {
+        operation: "release",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: f.owner.bootId,
+      });
+      dispatchManagedCommand(f.root, leaseId);
+      f.setExternalOwner(f.id);
+      const settled = deferred<void>();
+      const unsubscribe = observeManagedCommandResolutions(f.root, (id) => {
+        if (id === leaseId) settled.resolve();
+      });
+      try {
+        const read = () =>
+          f.owner.request({ operation: "live", sessionId: f.id, experimentalEnabled: true });
+        expect(await read()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+        const receipt = () => readControlReceipt(f.root, { requestId: leaseId, deviceId });
+        expect(receipt()).toMatchObject({ status: "unknown", ack: null });
+        f.setExternalOwner(null);
+        await settled.promise;
+        expect(receipt()).toMatchObject({ status: "unknown", ack: { accepted: false } });
+        expect(await read()).toMatchObject({ status: "idle", sendEnabled: true });
+        expect(f.frames()).toEqual([]);
+      } finally {
+        unsubscribe();
+      }
+    }, 20_000);
+
+    it("dispatches a new native turn once even when the previous receipt read reaches its deadline", async () => {
+      const f = fixture();
+      const { sessionId, sourceSessionId } = await create(f.owner);
+      const deviceId = "browser-device-a";
+      const oldId = randomUUID();
+      const newId = randomUUID();
+      const transcript = f.transcript(sourceSessionId);
+      writeFileSync(transcript, "");
+      const mark = captureClaudeTranscriptMark(transcript, sourceSessionId);
+      expect(mark).toBeDefined();
+      claimManagedCommand(f.root, oldId, sessionId, "previous input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: f.owner.bootId,
+        transcriptMark: mark,
+      });
+      dispatchManagedCommand(f.root, oldId);
+      appendFileSync(
+        transcript,
+        `${JSON.stringify({ type: "future", text: "x".repeat(2 * sessionLogs.SESSION_LOG_BLOCK_BYTES) })}\n`,
+      );
+      await f.owner.shutdown();
+      const restarted = f.makeOwner();
+      const { revision } = await restarted.live(sessionId, true);
+      let now = 0;
+      let reachedDeadline = false;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      const original = sessionLogs.openSessionLog;
+      const reads = vi.spyOn(sessionLogs, "openSessionLog").mockImplementation(async (...args) => {
+        const log = await original(...args);
+        if (args[0] !== transcript) return log;
+        return {
+          ...log,
+          readCurrent: async (...read) => {
+            const result = await log.readCurrent(...read);
+            reachedDeadline = true;
+            now = 2_001;
+            return result;
+          },
+        };
+      });
+      try {
+        await expect(
+          restarted.request({
+            operation: "send",
+            sessionId,
+            requestId: newId,
+            deviceId,
+            runtimeBootId: restarted.bootId,
+            expectedRevision: revision,
+            experimentalEnabled: true,
+            text: "Independent input after the bounded receipt check",
+          }),
+        ).resolves.toMatchObject({ accepted: true, requestId: newId });
+      } finally {
+        reads.mockRestore();
+        clock.mockRestore();
+      }
+      expect(reachedDeadline).toBe(true);
+      expect(readControlReceipt(f.root, { requestId: oldId, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: { recovery: "orphaned-claude-command" },
+      });
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([newId]);
     });
 
     it.each(["prepared", "dispatched"] as const)(

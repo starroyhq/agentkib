@@ -69,11 +69,17 @@ import {
   verifiedTerminalInputIdle,
 } from "./claude-bridge-input-readiness";
 import {
+  lateTerminalClaim,
+  oldTerminalInflight,
   persistTerminalInputIdentity,
   projectTerminalBridgeReceipt,
+  projectTerminalHandoverSource,
+  readRemoteTerminalExitSource,
   readTerminalBridgeReceipt,
+  settleExitedClaudeTerminalInputs,
   stableTerminalValue as stable,
   terminalControlResult,
+  terminalExitCommand,
   terminalInputClaim,
 } from "./claude-bridge-input-receipts";
 import {
@@ -220,6 +226,7 @@ type Connection = {
 };
 export type ClaudeTerminalHandoverSource = {
   bindingId: string;
+  leaseActive?: true;
   lastLeaseId?: string;
   lastInstanceId?: string;
   target: ClaudeBridgeTarget;
@@ -552,12 +559,10 @@ export class ClaudeBridge {
     )
       return true;
     const connection = this.#connections.get(id);
-    // A fresh lease also protects the interval between pairing and its first snapshot.
-    // Expired, settled bindings retain their credentials without blocking a native resume.
+    // The lease claims execution before its first snapshot and until timeout.
     return !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS;
   }
 
-  /** An expired lease removes the bridge claim, but does not prove native process exit. */
   terminalHandoverSource(
     id: string,
     handoverRequestId?: string,
@@ -566,70 +571,69 @@ export class ClaudeBridge {
     if (!row) return;
     this.assertRegistryValid();
     this.#assertLegacySettled(id);
-    const reports = this.#reportQueue(id);
     const connection = this.#connections.get(id);
-    const reason =
-      row.inflight ||
-      readUnknownManagedCommands(this.options.dataDir, id).some(
-        ({ requestId, evidence }) =>
-          requestId !== handoverRequestId ||
-          evidence?.operation !== "handover-terminal" ||
-          evidence.bindingId !== row.bindingId,
-      )
-        ? "control-outcome-unconfirmed"
-        : connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS
-          ? "claude-owner-busy"
-          : reports.some((report) => report.offered)
-            ? "claude-terminal-report-unconfirmed"
-            : null;
-    const model =
+    return projectTerminalHandoverSource(
+      this.options.dataDir,
+      row,
+      handoverRequestId,
+      !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
+      this.#reportQueue(id),
+      this.#revision,
+      this.#lastConnectionLease.get(row),
       connection && !connection.gap && this.#online(id)
         ? connection.snapshot?.model
-        : this.#terminalExitModels.get(row.bindingId);
-    const last = this.#lastConnectionLease.get(row);
-    return {
-      bindingId: row.bindingId,
-      ...(last ? { lastLeaseId: last.leaseId, lastInstanceId: last.instanceId } : {}),
-      target: row.target,
-      reports,
-      reason,
-      revision: this.#revision,
-      ...(model ? { model } : {}),
-    };
+        : this.#terminalExitModels.get(row.bindingId),
+    );
   }
 
   remoteTerminalExitSource(id: string): ClaudeTerminalExitSource | undefined {
-    const source = this.terminalHandoverSource(id);
-    if (source?.reason !== "claude-owner-busy" || source.reports.some((report) => report.offered))
-      return;
-    const connection = this.#connections.get(id);
-    const snapshot = connection?.snapshot;
-    if (
-      !connection ||
-      !snapshot ||
-      !this.#online(id) ||
-      connection.gap ||
-      connection.pending ||
-      snapshot.capabilities.handover !== true ||
-      snapshot.compacting ||
-      snapshot.modelPickerOpen ||
-      snapshot.outbox.length ||
-      (!snapshot.currentTurnId && (snapshot.status !== "idle" || snapshot.waiting))
-    )
-      return;
-    const row = this.#bindings.get(id)!;
-    try {
-      this.options.validate(row.target, true, row.bindingId);
-    } catch {
-      return;
-    }
-    return {
-      target: row.target,
-      bindingId: row.bindingId,
-      leaseId: connection.leaseId,
-      revision: connection.revision,
-      turnId: snapshot.currentTurnId,
-    };
+    return readRemoteTerminalExitSource(
+      this.terminalHandoverSource(id),
+      this.#connections.get(id),
+      () => this.#online(id),
+      ({ target, bindingId }) => this.options.validate(target, true, bindingId),
+    );
+  }
+
+  hasTerminalInputInflight(id: string): boolean {
+    return !!this.#bindings.get(id)?.inflight;
+  }
+  *terminalInputReceiptSessions() {
+    for (const [id, row] of this.#bindings) if (row.inflight) yield id;
+  }
+  reconcileExitedTerminalInputs(
+    id: string,
+    verifyNoOwner: (nativeId: string) => Promise<void>,
+    finalize: boolean,
+  ): Promise<boolean> {
+    const row = this.#bindings.get(id);
+    if (!row) return Promise.resolve(false);
+    const { target, inflight, revoked } = row;
+    const lease = this.#lastConnectionLease.get(row);
+    return settleExitedClaudeTerminalInputs({
+      dataDir: this.options.dataDir,
+      row,
+      finalize,
+      verifyNoOwner,
+      current: () => {
+        const active = this.#connections.get(id);
+        return (
+          !this.#closed &&
+          !this.#registryInvalid &&
+          !this.#legacyUnresolved.has(id) &&
+          this.#bindings.get(id) === row &&
+          row.target === target &&
+          row.inflight === inflight &&
+          row.revoked === revoked &&
+          this.#lastConnectionLease.get(row) === lease &&
+          !active?.pending &&
+          !(active && !revoked && Date.now() - active.lastSeen <= HEARTBEAT_MS)
+        );
+      },
+      transcript: () => this.options.validate(target, false, row.bindingId, true),
+      publish: (clearInflight) =>
+        this.#publishTerminalInput(row, clearInflight ? inflight?.requestId : undefined),
+    });
   }
 
   requestTerminalExit(
@@ -642,24 +646,10 @@ export class ClaudeBridge {
     const { sessionId } = source.target;
     const connection = this.#connections.get(sessionId);
     const row = this.#bindings.get(sessionId);
-    if (
-      !row ||
-      row.bindingId !== source.bindingId ||
-      !connection?.snapshot ||
-      connection.leaseId !== source.leaseId ||
-      connection.revision !== source.revision ||
-      connection.pending
-    )
-      throw new Error("stale-Claude-revision");
-    const command: ClaudeBridgeCommand = {
-      kind: "handover-exit",
-      commandId,
-      expectedRevision: connection.snapshot.revision,
-      ...(source.turnId ? { turnId: source.turnId } : {}),
-    };
+    const command = terminalExitCommand(source, row, connection, commandId);
     // The bridge only acknowledges command delivery here. The caller settles this
     // receipt once the native process exit and managed transfer are verified.
-    return this.#queueCommand(row, connection, command, requestId, deviceId, {
+    return this.#queueCommand(row!, connection!, command, requestId, deviceId, {
       dispatch,
       finish: () => {},
     });
@@ -1731,14 +1721,21 @@ export class ClaudeBridge {
           ? undefined
           : this.#bindings.get(id),
       transcript: (row) => this.options.validate(row.target, false, row.bindingId),
-      delivered: (row, requestId) => {
-        if (row.inflight?.requestId === requestId) {
-          row.inflight = null;
-          this.#save();
-        }
-        this.#publish(row.target.sessionId);
-      },
+      delivered: (row, requestId) => this.#publishTerminalInput(row, requestId),
     });
+  }
+  #publishTerminalInput(row: Binding, requestId?: string): void {
+    const inflight = row.inflight;
+    if (inflight && inflight.requestId === requestId) {
+      row.inflight = null;
+      try {
+        this.#save();
+      } catch (error) {
+        row.inflight = inflight;
+        throw error;
+      }
+    }
+    this.#publish(row.target.sessionId);
   }
 
   /** Existing host authorization invalidation also fences native commands not yet delivered. */
@@ -2777,16 +2774,14 @@ export class ClaudeBridge {
         const pending = connection.pending;
         // A chooser receipt can arrive while an unrelated request is in flight: it fences
         // reopening the chooser, but never changes that other request's delivery or turn.
-        const lateClaim =
-          pending?.command.commandId !== input.commandId
-            ? readUnknownManagedCommands(this.options.dataDir, row.target.sessionId).find(
-                (command) =>
-                  (!pending || command.evidence?.operation === "open-model-picker") &&
-                  command.evidence?.commandId === input.commandId &&
-                  command.evidence.bindingId === row.bindingId &&
-                  command.evidence.nativeId === row.target.nativeId,
-              )
-            : undefined;
+        const lateClaim = lateTerminalClaim(
+          this.options.dataDir,
+          row,
+          input.commandId,
+          pending?.command,
+          this.options.bootId,
+          connection.idleSnapshotRevision,
+        );
         const recovering =
           lateClaim !== undefined || (!pending && row.inflight?.commandId === input.commandId);
         if (
@@ -3066,15 +3061,22 @@ export class ClaudeBridge {
     }
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
+    let inflight: string | undefined;
     if (connection.gap) delete connection.idleSnapshotRevision;
     else if (
       event.type === "snapshot" &&
-      !row.inflight &&
       !connection.pending &&
       verifiedTerminalInputIdle(event.snapshot)
-    )
+    ) {
       connection.idleSnapshotRevision = connection.revision;
-    this.#publish(id);
+      inflight = oldTerminalInflight(
+        this.options.dataDir,
+        row,
+        this.options.bootId,
+        connection.revision,
+      );
+    }
+    this.#publishTerminalInput(row, inflight);
     if (terminalQuestionSettled(event, connection.turnTools, previousWaiting))
       this.options.publish(id, "invalidate", { domains: ["history"] }, this.live(id, true));
     if (event.type === "snapshot") {

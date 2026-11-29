@@ -10,6 +10,8 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
+import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
+import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
 import { readClaudeTranscriptObservation } from "./agents/claude/claude-context-usage";
 import { ClaudeSessionProvider } from "./agents/claude/session-provider";
@@ -926,11 +928,10 @@ export class TypeScriptBackend {
                 this.#claudeBridge?.blocksManagedResume(sessionId, ignoreManagedReceipts) ?? false
               );
             },
-            terminalHandover: {
-              source: (sessionId) => this.#claudeBridge?.terminalHandoverSource(sessionId),
-              finish: (source) => this.#claudeBridge?.finishTerminalHandover(source),
-              reportOwner: (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
-            },
+            terminalHandover: claudeTerminalHandoverCallbacks(
+              () => this.#claudeBridge,
+              (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
+            ),
             retainedTerminalUsage: (sessionId, source, observation, readEarlier) =>
               this.#claudeBridge?.retainedUsage(sessionId, source, observation, readEarlier),
             // On unless the person turned it off; a worker reads it when it starts.
@@ -1181,21 +1182,7 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: (target, forControl, bindingId, acquiring) => {
-            if (readPreferences(dataDir).session_index_enabled === false)
-              throw new Error("session-index-disabled");
-            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId, acquiring);
-            if (forControl) return;
-            const readers = this.#sessions!;
-            const source = readers.claudeControlWorkspace(
-              target.nativeId,
-              target.registeredWorkspace,
-            );
-            const transcript = readers.verifiedClaudeControlTarget(target.nativeId, source);
-            if (target.workspace !== source)
-              readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
-            return transcript;
-          },
+          validate: claudeBridgeTranscriptValidator(dataDir, claudeOwner, this.#sessions!),
           observation: (target) => readTerminalObservation(target, true),
           permission: (target) => {
             const recent = readTerminalObservation(target, false).permissionMode;
@@ -2797,6 +2784,10 @@ export class TypeScriptBackend {
           interaction,
         );
       },
+      reconcileWorkerRestart: async (lease) =>
+        lease.executionMode === "claude-managed"
+          ? this.#claudeManaged!.reconcileWorkerRestart(lease)
+          : this.#withWebRead((owner) => owner.reconcileWorkerRestart(lease)),
       restart: async (request, beforeDispatch) => {
         const target = session(request.sessionId);
         if (!target || target.workspaceId !== request.workspaceId)

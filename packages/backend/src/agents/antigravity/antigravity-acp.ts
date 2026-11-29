@@ -278,6 +278,9 @@ export class AntigravityAcp {
   get compatibility(): AcpCompatibility | null {
     return this.#compatibility;
   }
+  get childPid(): number | undefined {
+    return this.#child?.pid;
+  }
   initialize(): Promise<AcpId> {
     return this.#serialize(async () => {
       if (this.#initialized) throw new Error("ACP initialize already sent");

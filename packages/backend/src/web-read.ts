@@ -36,6 +36,7 @@ import {
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
+import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue } from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
@@ -165,6 +166,11 @@ export class WebReadRequests {
 
   devinSessionProvider(): DevinSessionProvider {
     return this.#devin;
+  }
+
+  async reconcileWorkerRestart(lease: WorkerRestartLease): Promise<boolean> {
+    const provider = lease.executionMode === "codex-managed" ? this.#codex : this.#devin;
+    return provider.reconcileWorkerRestart(lease);
   }
 
   antigravitySessionProvider(): SessionProviders["antigravity"] {

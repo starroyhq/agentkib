@@ -347,7 +347,11 @@ function retireOrphanedCommands(
         kind !== "lease"
       )
         continue;
-      if (result !== null || kind === "lease") return false;
+      if (kind === "lease") {
+        if (handback) return false;
+        continue;
+      }
+      if (result !== null) return false;
       const previousUnclassified =
         kind === "unclassified" &&
         (!scope || !scope.runtimeBootId || scope.runtimeBootId !== runtimeBootId) &&

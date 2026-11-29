@@ -4444,6 +4444,83 @@ describe("WebAccessService loopback security boundary", () => {
     return snapshot;
   }
 
+  it("does not forward the same or opposite decision after a lost approval response", async () => {
+    const snapshot = await pendingInteractionSnapshot({
+      executionMode: "claude-managed",
+      approvals: [
+        {
+          requestId: "one-native-approval",
+          turnId: "turn",
+          supported: true,
+          availableDecisions: ["allow", "deny"],
+        },
+      ],
+    });
+    await pair(true, true);
+    const otherOperations = runtime.getMockImplementation()!;
+    const decisions: unknown[] = [];
+    runtime.mockImplementation(async (input) => {
+      const params = input as { operation: string; decision?: string };
+      if (params.operation !== "approve") return otherOperations(input);
+      decisions.push(params.decision);
+      snapshot.approvals = [];
+      snapshot.status = "running";
+      throw new Error("approval response lost");
+    });
+    const approve = (decision: string, requestId: string) =>
+      http("/api/web/v1/approve", {
+        method: "POST",
+        body: {
+          sessionId: "s",
+          requestId,
+          bootId,
+          expectedRevision: snapshot.revision,
+          turnId: "turn",
+          approvalId: "one-native-approval",
+          decision,
+        },
+      });
+    const original = randomUUID();
+    expect((await approve("allow", original)).json()).toMatchObject({ controlOutcome: "unknown" });
+    for (const decision of ["allow", "deny"])
+      expect((await approve(decision, randomUUID())).json()).toMatchObject({
+        reason: REMOTE_ERROR_CODES.interactionNoLongerPending,
+        controlOutcome: "not-dispatched",
+      });
+    expect(decisions).toEqual(["allow"]);
+  });
+
+  it("admits a distinct stop for the same active turn with an older stop pending", async () => {
+    await bootstrap();
+    await pair(true);
+    const first = randomUUID();
+    const second = randomUUID();
+    const stops: string[] = [];
+    runtime.mockImplementation(async (input) => {
+      const { operation, requestId } = input as { operation: string; requestId: string };
+      if (operation !== "stop")
+        return {
+          runtimeBootId: "runtime-one",
+          revision: 4,
+          status: "running",
+          turnId: "turn",
+          stopEnabled: true,
+        };
+      stops.push(requestId);
+      if (requestId === first) throw new Error("stop response lost");
+      return { accepted: true, requestId };
+    });
+    const stop = (requestId: string) =>
+      http("/api/web/v1/stop", {
+        method: "POST",
+        body: { sessionId: "s", requestId, bootId, expectedRevision: 4, turnId: "turn" },
+      });
+    expect((await stop(first)).json()).toMatchObject({ controlOutcome: "unknown" });
+    expect((await stop(second)).status).toBe(200);
+    expect(control.receiptObservation.get(first)).toBeDefined();
+    expect(stops).toEqual([first, second]);
+  });
+
   const pendingCommand = (command: string) => ({
     requestId: 7,
     turnId: "turn",

@@ -68,6 +68,7 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { projectAgentFixture } from "./fixtures/project-agent";
+import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const forkId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
@@ -691,6 +692,55 @@ describe("restarting an AgentKib Codex worker", () => {
     expect(
       readControlReceipt(f.root, { requestId: request.requestId, deviceId: request.deviceId }),
     ).toMatchObject({ operation: "worker-restart", status: "unknown" });
+  });
+
+  it("retires only the abandoned restart after the exact Codex writer releases its lock", async () => {
+    const f = fixture();
+    const sessionId = f.summary.id;
+    const transcript = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+    mkdirSync(path.dirname(transcript), { recursive: true });
+    writeFileSync(transcript, f.history);
+    f.readers.verifiedCodexReadTranscript = () => transcript;
+    saveManagedRecord(f.root, {
+      id: sessionId,
+      native_id: nativeId,
+      workspace_id: "workspace",
+      workspace: f.workspace,
+      home: f.home,
+      cwd: f.workspace,
+      created_at: "2026-10-19T00:00:00Z",
+      released: false,
+      adopted: true,
+      archived: false,
+      title: "Fixture restart",
+      snapshot: { status: "idle", revision: 1 },
+    });
+    const { lease, registry } = reserveColdWorkerRestart(f.root, sessionId, "codex");
+    const provider = f.web.codexSessionProvider();
+    const locks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(locks, { recursive: true });
+    const release = acquirePortableFileLease(path.join(locks, `${nativeId}.lock`));
+    try {
+      expect(await provider.reconcileWorkerRestart(lease)).toBe(false);
+      expect(registry.workerRestartWindow(sessionId).pending?.requestId).toBe(lease.requestId);
+    } finally {
+      release();
+    }
+    expect(await provider.reconcileWorkerRestart({ ...lease, deviceId: "another-device" })).toBe(
+      false,
+    );
+    expect(await provider.reconcileWorkerRestart(lease)).toBe(true);
+    expect(registry.workerRestartWindow(sessionId).pending).toBeNull();
+    expect(readUnknownManagedCommands(f.root, sessionId)).toEqual([]);
+    expect(
+      readControlReceipt(f.root, { requestId: lease.requestId, deviceId: lease.deviceId }),
+    ).toMatchObject({
+      status: "unknown",
+      operation: "worker-restart",
+      ack: { recovery: "worker-restart-writer-released" },
+    });
+    expect(f.start).not.toHaveBeenCalled();
+    expect(f.methods).not.toContain("turn/interrupt");
   });
 
   it("leaves the idle process running when it cannot prove a safe retirement", async () => {

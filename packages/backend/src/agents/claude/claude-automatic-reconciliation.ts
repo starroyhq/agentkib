@@ -21,6 +21,11 @@ export const CLAUDE_WRITE_BEFORE_RECONCILIATION = new Set([
   "stop",
   "approve",
   "answer",
+  "adopt-terminal",
+  "handover-terminal",
+  "release",
+  "settings",
+  "settings-prepare",
   "queue-steer",
   "schedule-prepare",
   "schedule-dispatch",
@@ -29,6 +34,7 @@ export const CLAUDE_WRITE_BEFORE_RECONCILIATION = new Set([
 const retryDelays = [5_000, 10_000, 45_000];
 const DISCOVERY_INTERVAL_MS = 30_000;
 const MIN_RETRY_INTERVAL_MS = 1_000;
+const MAX_PENDING_SESSIONS = 64;
 type Pending = { due: number; attempts: number; started: boolean };
 type Reconcile = (id: string, finalize: boolean) => Promise<boolean>;
 
@@ -85,7 +91,8 @@ export class ClaudeAutomaticReconciliation {
   }
 
   #remember(id: string, now: number): boolean {
-    if (this.#stopped || this.#pending.has(id)) return false;
+    if (this.#stopped || this.#pending.has(id) || this.#pending.size >= MAX_PENDING_SESSIONS)
+      return false;
     this.#pending.set(id, { due: now + retryDelays[0]!, attempts: 0, started: false });
     return true;
   }
@@ -127,7 +134,11 @@ export class ClaudeAutomaticReconciliation {
     if (this.#discover && this.#discoveryAt <= now) {
       this.#discoveryAt = now + DISCOVERY_INTERVAL_MS;
       try {
-        for (const id of this.#discover()) this.#remember(id, now);
+        if (this.#pending.size < MAX_PENDING_SESSIONS)
+          for (const id of this.#discover()) {
+            this.#remember(id, now);
+            if (this.#pending.size >= MAX_PENDING_SESSIONS) break;
+          }
       } catch {
         // Retry the read-only discovery after a transient ledger failure.
       }

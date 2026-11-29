@@ -23,6 +23,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -667,19 +668,26 @@ describe.skipIf(process.platform !== "darwin")(
       await connect();
       const initial = await live();
       const earlier = randomUUID();
-      const earlierCommand = randomUUID();
-      const data = join(directory, "data");
-      claimManagedCommand(data, earlier, sessionId, "a".repeat(64), deviceId, {
-        operation: "send",
-        commandId: earlierCommand,
-        bindingId: binding.bindingId,
-        nativeId,
-        workspaceId: "workspace",
-        runtimeBootId: initial.runtimeBootId,
+      const pollEarlier = commands(2_000);
+      const earlierSend = http("/send", {
+        sessionId,
+        bootId,
+        requestId: earlier,
         expectedRevision: initial.revision,
-        executionMode: "claude-follower",
+        text: "Previous message with an unknown acknowledgement",
       });
-      dispatchManagedCommand(data, earlier);
+      const [oldCommand] = await pollEarlier;
+      expect(oldCommand).toMatchObject({ kind: "send", requestId: earlier });
+      const earlierCommand = oldCommand!.commandId;
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.results, {
+          ...lease(),
+          commandId: earlierCommand,
+          status: "unknown",
+          revision: 1,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect((await earlierSend).body).toMatchObject({ controlOutcome: "unknown" });
       expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
       const turnId = randomUUID();
       await events({ type: "turn-start", turnId, revision: 2 });
@@ -751,7 +759,10 @@ describe.skipIf(process.platform !== "darwin")(
         completionObserved: true,
       });
       expect(await commands()).toEqual([]);
-      expect(received.map((row) => row.kind)).toEqual(["send"]);
+      expect(received).toMatchObject([
+        { kind: "send", requestId: earlier },
+        { kind: "send", requestId: body.requestId },
+      ]);
     });
 
     it("dispatches one original-terminal send, replays its receipt, and cancels that exact turn", async () => {
@@ -1295,6 +1306,98 @@ describe.skipIf(process.platform !== "darwin")(
         start: started.slice(0, 19).replace("T", " "),
       });
     }
+
+    it("settles an abandoned remote takeover after startup without a subscriber", async () => {
+      const deviceId = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const dataDir = join(directory, "data");
+      const { runtimeBootId } = await live();
+      const requestId = randomUUID();
+      claimManagedCommand(dataDir, requestId, sessionId, requestId, deviceId, {
+        operation: "handover-terminal",
+        executionMode: "claude-follower",
+        workspaceId: "workspace",
+        bindingId: binding.bindingId,
+        nativeId,
+        runtimeBootId,
+      });
+      dispatchManagedCommand(dataDir, requestId);
+      const resolved = Promise.withResolvers<void>();
+      const unsubscribe = observeManagedCommandResolutions(dataDir, (id) => {
+        if (id === requestId) resolved.resolve();
+      });
+      try {
+        const environment = backend.environment;
+        await backend.close();
+        backend = new TypeScriptBackend(environment);
+        await rpc("backend.initialize", { dataDir });
+        await resolved.promise;
+      } finally {
+        unsubscribe();
+      }
+      expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: { accepted: false, completed: false, reason: "control-outcome-unconfirmed" },
+      });
+      expect(await live()).toMatchObject({ sendEnabled: true });
+      expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+    }, 20_000);
+
+    it("checks the exact terminal input after the writer exits and restores takeover", async () => {
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      const previous = await live();
+      const requestId = randomUUID();
+      const dataDir = join(directory, "data");
+      const text = "Message recorded by the terminal before exit";
+      const pendingCommands = commands(2_000);
+      const sent = http("/send", {
+        sessionId,
+        bootId,
+        requestId,
+        expectedRevision: previous.revision,
+        text,
+      });
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", requestId, text });
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.results, {
+          ...lease(),
+          commandId: command!.commandId,
+          status: "unknown",
+          revision: 1,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect((await sent).body).toMatchObject({ controlOutcome: "unknown" });
+      const resolved = Promise.withResolvers<void>();
+      const unsubscribe = observeManagedCommandResolutions(dataDir, (id) => {
+        if (id === requestId) resolved.resolve();
+      });
+      try {
+        await disconnectTerminalForAdoption();
+        sourceBytes +=
+          JSON.stringify({
+            type: "user",
+            uuid: randomUUID(),
+            sessionId: nativeId,
+            entrypoint: "cli",
+            cwd: workspace,
+            message: { role: "user", content: text },
+          }) + "\n";
+        writeFileSync(source, sourceBytes);
+        await live();
+        await resolved.promise;
+        expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+          status: "accepted",
+          completionObserved: false,
+        });
+        expect(await live()).toMatchObject({ sendEnabled: true });
+        expect(received).toHaveLength(1);
+        expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+      } finally {
+        unsubscribe();
+      }
+    }, 20_000);
 
     it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
       await connect({ pluginVersion: "0.5.17", handover: true });

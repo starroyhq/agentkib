@@ -1,5 +1,30 @@
-import { claudeModelDisplayName, type ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
-import type { ClaudeTranscriptObservation } from "./claude-context-usage";
+import {
+  claudeModelDisplayName,
+  isClaudePermissionMode,
+  type ClaudeBridgeSnapshot,
+} from "@agentkib/runtime-protocol";
+import {
+  readClaudeTranscriptModel,
+  readClaudeTranscriptObservation,
+  type ClaudeTranscriptObservation,
+} from "./claude-context-usage";
+
+export function readClaudeTerminalHandoverSettings(
+  transcript: string,
+  nativeId: string,
+  modelAtExit?: string,
+) {
+  const { permissionMode } = readClaudeTranscriptObservation(
+    transcript,
+    nativeId,
+    "terminal-usage",
+  );
+  const model = modelAtExit ?? readClaudeTranscriptModel(transcript, nativeId);
+  if (!model) throw new Error("claude-terminal-handover-model-unconfirmed");
+  if (!isClaudePermissionMode(permissionMode))
+    throw new Error("claude-terminal-handover-permission-unconfirmed");
+  return { model, permissionMode };
+}
 
 export const unobservedClaudeTerminalSettings = {
   available: false,

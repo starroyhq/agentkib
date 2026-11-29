@@ -1,5 +1,5 @@
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { acquireManagedSessionLease } from "../../managed-session-lock";
+import { acquireManagedSessionLease, existingFileLeaseBusy } from "../../managed-session-lock";
 import {
   beginManagedLedgerWrite,
   notifyManagedCommandResolution,
@@ -8,6 +8,13 @@ import {
   readUnknownManagedCommands,
 } from "../../managed-ledger";
 import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
+import { canonicalize, pathIdentity } from "../../paths";
+import type { SessionReaders } from "../../session-readers";
+import { codexWriterLockPath } from "./owner-wait";
+import {
+  retireWorkerRestartLease,
+  type WorkerRestartLease,
+} from "../../orchestration-worker-restart-recovery";
 import { managedRecordSchema } from "./managed-session-catalog";
 import type { ManagedRecord } from "./managed-records";
 
@@ -15,11 +22,31 @@ type Context = {
   dataDir: string;
   runtimeBootId: string;
   transcript: (record: ManagedRecord) => string | undefined;
+  restart?: WorkerRestartLease;
 };
+
+export function verifiedCodexRecoveryTranscript(
+  record: ManagedRecord,
+  sessions: SessionReaders,
+  active: boolean,
+  cwd: () => string,
+  home: () => string,
+): string | undefined {
+  const nativeId = record.native_id;
+  if (!nativeId || active) return;
+  const native = sessions.verifiedCodexControlDirectory(nativeId);
+  if (
+    native?.id !== nativeId.toLowerCase() ||
+    pathIdentity(canonicalize(native.cwd)) !== pathIdentity(cwd())
+  )
+    return;
+  const file = sessions.verifiedCodexReadTranscript(nativeId, record.workspace);
+  if (file && !existingFileLeaseBusy(codexWriterLockPath(home(), nativeId, file))) return file;
+}
 
 /** Retire previous-runtime execution fences only after verifying the native writer has gone. */
 export function retireClosedCodexReceipts(record: ManagedRecord, context: Context): boolean {
-  const { dataDir, runtimeBootId, transcript } = context;
+  const { dataDir, runtimeBootId, transcript, restart } = context;
   const nativeId = record.native_id;
   if (!nativeId || record.released || record.archived) return false;
   const eligible = () =>
@@ -35,7 +62,14 @@ export function retireClosedCodexReceipts(record: ManagedRecord, context: Contex
             typeof evidence.turnId === "string" &&
             evidence.turnId.length > 0)),
     );
-  if (eligible().length === 0) return false;
+  if (restart) {
+    const evidence = JSON.parse(restart.evidence) as Record<string, unknown>;
+    if (
+      restart.workspaceId !== record.workspace_id ||
+      (evidence.nativeId !== undefined && evidence.nativeId !== nativeId)
+    )
+      return false;
+  } else if (eligible().length === 0) return false;
   let release: (() => void) | undefined;
   try {
     release = acquireManagedSessionLease(dataDir, record.id);
@@ -54,6 +88,7 @@ export function retireClosedCodexReceipts(record: ManagedRecord, context: Contex
 
     const file = transcript(latest);
     if (!file?.endsWith(".jsonl")) return false;
+    if (restart) return retireWorkerRestartLease(dataDir, restart);
     const outcomes = eligible().map(({ requestId, evidence }) => {
       const stop = evidence?.operation === "stop";
       const turnId = typeof evidence?.turnId === "string" ? evidence.turnId : undefined;

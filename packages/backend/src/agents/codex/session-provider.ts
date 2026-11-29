@@ -41,7 +41,9 @@ import {
   managedCommandReconciles,
   managedSettingsEvidenceMatches,
   retireClosedCodexReceipts,
+  verifiedCodexRecoveryTranscript,
 } from "./managed-receipt-recovery";
+import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
@@ -4043,7 +4045,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         request.deviceId ?? null,
         {
           ...codexCommandEvidence(request, workspaceId),
-          ...(workerRestart ? { operation: "worker-restart" } : {}),
+          ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
         },
       );
     const reject = (reason: string, workspaceId: string) => {
@@ -7093,30 +7095,30 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return live;
   }
 
-  #retireClosedReceipts(record: ManagedRecord): boolean {
+  async reconcileWorkerRestart(lease: WorkerRestartLease): Promise<boolean> {
+    const id = lease.sessionId;
+    const runner = this.#managedRunners.get(id);
+    if (runner?.session.closed && !this.host.controlSessions.has(id))
+      await this.#closeManagedRunner(id, runner);
+    const row = readManagedRecord(this.host.dataDir, id);
+    return !!row && this.#retireClosedReceipts(managedRecordSchema.parse(row), lease);
+  }
+  #retireClosedReceipts(record: ManagedRecord, restart?: WorkerRestartLease): boolean {
     return retireClosedCodexReceipts(record, {
       dataDir: this.host.dataDir,
       runtimeBootId: this.host.runtimeBootId,
-      transcript: (current) => {
-        const { id, native_id: nativeId } = current;
-        if (
-          !nativeId ||
-          this.host.controlSessions.has(id) ||
-          this.#managedRunners.has(id) ||
-          this.#startingRunners.has(id) ||
-          this.#ownerWait.read(id)
-        )
-          return;
-        const native = this.host.sessions.verifiedCodexControlDirectory(nativeId);
-        if (
-          native?.id !== nativeId.toLowerCase() ||
-          pathIdentity(canonicalize(native.cwd)) !== pathIdentity(this.#managedCwd(current))
-        )
-          return;
-        const file = this.host.sessions.verifiedCodexReadTranscript(nativeId, current.workspace);
-        const home = this.#assertManagedHome(current);
-        if (file && !existingFileLeaseBusy(codexWriterLockPath(home, nativeId, file))) return file;
-      },
+      restart,
+      transcript: (current) =>
+        verifiedCodexRecoveryTranscript(
+          current,
+          this.host.sessions,
+          this.host.controlSessions.has(current.id) ||
+            this.#managedRunners.has(current.id) ||
+            this.#startingRunners.has(current.id) ||
+            Boolean(this.#ownerWait.read(current.id)),
+          () => this.#managedCwd(current),
+          () => this.#assertManagedHome(current),
+        ),
     });
   }
 

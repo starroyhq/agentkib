@@ -15,6 +15,7 @@ import {
 } from "../../managed-ledger";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
+import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
@@ -53,6 +54,7 @@ import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
 import { devinLimitReset, readDevinUsage, type DevinUsageWindow } from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
+import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
 import {
   DEVIN_EXECUTION_MODE,
   DEVIN_MODEL_EFFORTS,
@@ -457,11 +459,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           };
           if (!sameTarget()) return reject("workspace-not-allowed");
           if (this.host.isShuttingDown()) return reject("control-unavailable");
-          return this.#executeControl(stop, fingerprint, () => {
+          const verify = () => {
             if (!sameTarget()) throw new Error("workspace-not-allowed");
             if (this.host.isShuttingDown()) throw new Error("control-unavailable");
             beforeDispatch();
-          });
+          };
+          return this.#executeControl(stop, fingerprint, verify, true);
         },
       );
       if (isObject(result)) {
@@ -479,6 +482,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         return { accepted: false, controlOutcome: "unknown", reason };
       return reject(reason);
     }
+  }
+
+  reconcileWorkerRestart(lease: WorkerRestartLease) {
+    return reconcileDevinWorkerRestart(
+      this.host,
+      lease,
+      () => this.host.isShuttingDown() || this.#runners.get(lease.sessionId)?.runner.hasWriter,
+    );
   }
 
   request<Request extends SessionProviderRequest>(
@@ -1015,6 +1026,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     request: z.infer<typeof managedControlSchema>,
     fingerprint: string,
     beforeNativeDispatch?: () => void,
+    workerRestart = false,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     if (!request.experimentalEnabled || request.runtimeBootId !== runtimeBootId)
@@ -1071,12 +1083,13 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       fingerprint,
       request.deviceId ?? null,
       {
-        operation: request.operation,
+        operation: workerRestart ? "worker-restart" : request.operation,
         workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
         runtimeBootId,
         expectedRevision: request.expectedRevision,
         turnId: request.turnId ?? null,
         executionMode: DEVIN_EXECUTION_MODE,
+        ...(workerRestart && devinWorkerRestartEvidence(this.host.environment, record.runner)),
         ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
       },
     );

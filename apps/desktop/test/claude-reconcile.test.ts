@@ -467,6 +467,46 @@ it("automatically retires old settings after verified owner exit without changin
   }
 });
 
+it("retires an orphaned settings receipt without treating a pending lease as settled", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-lease-sibling-"));
+  try {
+    const { record, owner, fingerprint } = interruptedSteering(dataDir, []);
+    record.snapshot = { status: "idle", turnId: null };
+    const lease = randomUUID(),
+      settings = randomUUID();
+    for (const [requestId, operation] of [
+      [lease, "release"],
+      [settings, "settings"],
+    ]) {
+      claimManagedCommand(dataDir, requestId!, record.id, fingerprint, owner, {
+        operation,
+        executionMode: "claude-managed",
+        workspaceId: record.workspaceId,
+        runtimeBootId: "previous-boot",
+      });
+      dispatchManagedCommand(dataDir, requestId!);
+    }
+    const verifyNoOwner = vi.fn(async () => {});
+    await reconcileColdClaudeSession(record, {
+      dataDir,
+      runtimeBootId: "current-boot",
+      current: () => true,
+      transcript: () => join(dataDir, "unused.jsonl"),
+      verifyNoOwner,
+    });
+    expect(verifyNoOwner).toHaveBeenCalledOnce();
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([lease]);
+    expect(readControlReceipt(dataDir, { requestId: settings, deviceId: owner })).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command" },
+    });
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform !== "win32")(
   "Windows reconciles proven steering through desktop and paired Web without enabling sends",
   async () => {
@@ -737,14 +777,29 @@ it("checks one unresolved session at a time and allows retirement on the third c
   ]);
 });
 
-it("keeps the first due receipt when many sessions are discovered together", async () => {
+it("keeps the first 64 sessions and discovers the overflow when slots free up", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
   const pending = new ClaudeAutomaticReconciliation();
-  for (let index = 0; index < 80; index++) pending.remember(`session-${index}`, 0);
-  const check = vi.fn(async () => true);
-  await pending.retry(check, 5_000);
-  expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
-  expect(pending.has("session-1")).toBe(true);
-  expect(pending.has("session-79")).toBe(true);
+  const durable = new Set(Array.from({ length: 80 }, (_, index) => `session-${index}`));
+  const check = vi.fn(async (id: string) => durable.delete(id));
+  try {
+    pending.start(check, () => durable);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
+    expect(pending.has("session-1")).toBe(true);
+    expect(pending.has("session-63")).toBe(true);
+    expect(pending.has("session-64")).toBe(false);
+    expect(pending.has("session-79")).toBe(false);
+    await vi.advanceTimersByTimeAsync(79_000);
+    expect(check.mock.calls.map(([id]) => id)).toEqual(
+      Array.from({ length: 80 }, (_, index) => `session-${index}`),
+    );
+    expect(durable.size).toBe(0);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
 });
 
 it("discovers unopened durable receipts, then keeps only the discovery timer", async () => {
@@ -984,24 +1039,21 @@ it("retires old settings without claiming completion when terminal history has s
   }
 });
 
-it.each([{ workspaceId: "another-workspace" }, { operation: "release" }])(
-  "leaves the entire cold batch fenced if it contains an unresolved receipt with %j",
-  async (scope) => {
-    const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
-    try {
-      const { record, add, options } = createOrphanFixture(dataDir);
-      const first = add("settings", {}, true);
-      const second = add("settings", scope, true);
-      await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(false);
-      expect(record.snapshot.status).toBe("outcome-unknown");
-      expect(
-        readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
-      ).toEqual([first, second]);
-    } finally {
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  },
-);
+it("leaves the entire cold batch fenced if a receipt names another workspace", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
+  try {
+    const { record, add, options } = createOrphanFixture(dataDir);
+    const first = add("settings", {}, true);
+    const second = add("settings", { workspaceId: "another-workspace" }, true);
+    await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(false);
+    expect(record.snapshot.status).toBe("outcome-unknown");
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([first, second]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("handback confirms delivered input, withholds uncertain old input and preserves the other writer", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "claude-handback-commands-"));

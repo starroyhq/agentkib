@@ -5,24 +5,6 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { WebAccessService, type HostSessionRequest } from "./service";
 
-const afterLegacyRead = vi.hoisted(() => vi.fn<() => void>());
-vi.mock("./session-read-routes", async (importActual) => {
-  const routes = await importActual<typeof import("./session-read-routes")>();
-  return {
-    ...routes,
-    async legacyReadState(...args: Parameters<typeof routes.legacyReadState>) {
-      const reply = await routes.legacyReadState(...args);
-      afterLegacyRead();
-      return reply;
-    },
-    async legacySessionImage(...args: Parameters<typeof routes.legacySessionImage>) {
-      const reply = await routes.legacySessionImage(...args);
-      afterLegacyRead();
-      return reply;
-    },
-  };
-});
-
 it.each([
   {
     path: "/session-images?sessionId=s&imageId=opaque",
@@ -39,13 +21,18 @@ it.each([
   async ({ path, operation, result }) => {
     const dir = await mkdtemp(join(tmpdir(), "agentkib-session-read-exit-"));
     let account = "first";
+    let changeAfterWorkspaceCheck = false;
+    let workspaceChecks = 0;
+    let lastWorkspaceChecked = false;
     const sessionRequest = vi.fn(async ({ host: { request, scope } }: HostSessionRequest) => {
       expect(scope).toBeUndefined();
-      if (request.operation === "catalog-scope")
+      if (request.operation === "catalog-scope") {
+        if (changeAfterWorkspaceCheck && ++workspaceChecks === 2) lastWorkspaceChecked = true;
         return {
           handled: true,
           session: { id: "s", agent: "codex", workspace_id: "w", workspaceRegistered: true },
         };
+      }
       expect(request.operation).toBe(operation);
       return result;
     });
@@ -55,7 +42,15 @@ it.each([
       supportsCatalogScope: true,
       account: {
         signedIn: () => true,
-        accountId: () => account,
+        accountId: () => {
+          if (lastWorkspaceChecked) {
+            lastWorkspaceChecked = false;
+            // This check still sees the original reader. The enclosing async response
+            // must check again after the account change runs.
+            queueMicrotask(() => (account = "second"));
+          }
+          return account;
+        },
         ensureDeviceOwner: vi.fn(async () => undefined),
         registerDevice: vi.fn(async () => ({})),
       },
@@ -65,10 +60,7 @@ it.each([
     try {
       await service.initialize();
       expect(await service.localRequest(path)).toEqual({ status: 200, body: result });
-      // Move the grant after the helper's async check, before the route receives its result.
-      afterLegacyRead.mockImplementationOnce(() => {
-        account = "second";
-      });
+      changeAfterWorkspaceCheck = true;
       sessionRequest.mockClear();
       expect(await service.localRequest(path)).toEqual({
         status: 409,
@@ -82,7 +74,6 @@ it.each([
     } finally {
       await service.shutdown();
       await rm(dir, { recursive: true, force: true });
-      afterLegacyRead.mockReset();
     }
   },
 );

@@ -10,8 +10,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeTerminalDisplay } from "../../../packages/backend/src/agents/claude/claude-terminal-display";
+import * as transcriptProof from "../../../packages/backend/src/agents/claude/claude-transcript-proof";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import {
   MAX_CLAUDE_TAIL_BYTES,
@@ -21,6 +22,7 @@ import {
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -137,17 +139,28 @@ it("uses a linked end-turn reply without a duration and forgets it for a newer u
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
 });
 
-it("withholds the model of a newer prompt with no native ancestor", async () => {
+it("rechecks the main-thread model after equal-length writes within one filesystem timestamp", async () => {
+  // Model a filesystem reporting the same timestamps for successive writes to this inode.
+  vi.spyOn(transcriptProof, "sameClaudeTranscript").mockImplementation(
+    (left, right) =>
+      right.isFile() && left.dev === right.dev && left.ino === right.ino && left.size === right.size,
+  );
   const { transcript, sessionId, prompt, answer, write } = fixture();
   const main = prompt();
   const fable = answer(main.uuid, { model: "claude-fable-5-2" });
   const orphan = prompt(randomUUID());
-  write(main, fable, orphan, answer(orphan.uuid, { model: "claude-haiku-5-5" }));
+  const haiku = answer(orphan.uuid, { model: "claude-haiku-5-5" });
+  write(main, fable, orphan, haiku);
+  const size = statSync(transcript).size;
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
 
   const next = prompt(fable.uuid);
   write(main, fable, next, answer(next.uuid, { model: "claude-fable-5-2" }));
+  expect(statSync(transcript).size).toBe(size);
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+
+  write(main, fable, orphan, haiku);
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
 });
 
 it.each([

@@ -27,7 +27,6 @@ type Link = { parentId: string; order: number };
 type Node = Link & { kind: "attachment" | "message" | "answer" };
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
-const mainModelCache = new Map<string, { version: BigIntStats; model: string | undefined }>();
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -294,28 +293,12 @@ async function latestMainModel(
 }
 
 /** The actual model of the last complete main-thread response in a stable native tail. */
-export async function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
-  const observation = await readVerifiedClaudeTail(transcript, async (log, version) => {
-    const key = `${nativeId}\0${sessionLogIdentity(version)}:${version.birthtimeNs}`;
-    const saved = mainModelCache.get(key);
+export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
+  return readVerifiedClaudeTail(transcript, (log, version) => {
+    // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
     const size = Number(version.size);
-    const model =
-      saved && sameClaudeTranscript(saved.version, version)
-        ? saved.model
-        : await latestMainModel(
-            completeClaudeTail(log, size),
-            nativeId,
-            size <= MAX_CLAUDE_TAIL_BYTES,
-          );
-    return { key, version, model };
+    return latestMainModel(completeClaudeTail(log, size), nativeId, size <= MAX_CLAUDE_TAIL_BYTES);
   });
-  if (!observation) return undefined;
-  const { key, version, model } = observation;
-  mainModelCache.delete(key);
-  if (mainModelCache.size >= MAX_CACHED_TURNS)
-    mainModelCache.delete(mainModelCache.keys().next().value!);
-  mainModelCache.set(key, { version, model });
-  return model;
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */

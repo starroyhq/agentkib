@@ -1070,10 +1070,11 @@ export class ClaudeRunnerState {
           this.#interruptEnded(frame);
           break;
         }
-        const foregroundEnded = this.foregroundTasks.size > 0;
-        const unsteeredHostTurn =
-          this.turnOrigin === "host" && !this.#steering.started.size ? this.turnId : undefined;
-        if (foregroundEnded && !unsuccessfulClaudeResult(frame, unsteeredHostTurn))
+        const failed = unsuccessfulClaudeResult(
+          frame,
+          this.turnOrigin === "host" && !this.#steering.started.size ? this.turnId : undefined,
+        );
+        if (this.foregroundTasks.size && !failed)
           throw new Error("Claude result with unresolved foreground tasks");
         // result usage is a per-turn aggregate; only the latest main-loop API input
         // report measures context occupancy. modelUsage supplies the native limit.
@@ -1106,7 +1107,7 @@ export class ClaudeRunnerState {
           ...this.#steering.result(frame, this.turnOrigin === "host" ? this.turnId : undefined),
           ...claudeResultDetails(frame),
         };
-        if (foregroundEnded) this.#clearForegroundAtEnd();
+        this.#clearForegroundAtEnd();
         if (frame.is_error === true || frame.subtype !== "success") {
           const { detail, status } = claudeResultError(frame);
           if (this.authFailed || status === 401) {
@@ -1151,7 +1152,7 @@ export class ClaudeRunnerState {
             break;
           }
           const reason = `Claude turn failed: ${detail || frame.result || "unknown execution error"}`;
-          if (!foregroundEnded) throw new ClaudeTurnFailure(reason);
+          if (!failed) throw new ClaudeTurnFailure(reason);
           this.reason = truncateUtf8(reason, 4096).content;
           this.#turnEnded(interruptedClaudeResult(frame) ? "cancelled" : "failed");
           break;

@@ -3579,7 +3579,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.each(["prepared", "dispatched"] as const)(
-      "reconciles an interrupted scheduled %s receipt without replay",
+      "automatically reconciles an interrupted scheduled %s receipt without replay",
       async (phase) => {
         const f = fixture();
         const { sessionId } = await create(f.owner);
@@ -3600,20 +3600,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
         const restarted = f.makeOwner();
         expect(await next(restarted, sessionId)).toMatchObject({ paused: true, next: null });
-        expect(await restarted.live(sessionId, true)).toMatchObject({
-          schedule: { paused: true, requiresReconcile: true },
-        });
-        expect(await restarted.capabilities(sessionId, true)).toMatchObject({
-          features: { reconcile: { available: true }, "queue-resume": { available: false } },
-        });
         await expect(
           restarted.request({
-            operation: "reconcile",
+            operation: "live",
             sessionId,
-            requestId: randomUUID(),
-            deviceId: work.deviceId,
+            experimentalEnabled: true,
           }),
-        ).resolves.toMatchObject({ reconciled: true });
+        ).resolves.toMatchObject({ schedule: { paused: false } });
         const schedule = await next(restarted, sessionId);
         expect(schedule.paused).toBe(false);
         expect(

@@ -655,6 +655,97 @@ describe.skipIf(process.platform !== "darwin")(
       }
     });
 
+    it("admits fresh input after verified terminal idle without rewriting an older receipt", async () => {
+      await connect();
+      const initial = await live();
+      const earlier = randomUUID();
+      const earlierCommand = randomUUID();
+      const data = join(directory, "data");
+      claimManagedCommand(data, earlier, sessionId, "a".repeat(64), deviceId, {
+        operation: "send",
+        commandId: earlierCommand,
+        bindingId: binding.bindingId,
+        nativeId,
+        workspaceId: "workspace",
+        runtimeBootId: initial.runtimeBootId,
+        expectedRevision: initial.revision,
+        executionMode: "claude-follower",
+      });
+      dispatchManagedCommand(data, earlier);
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      const turnId = randomUUID();
+      await events({ type: "turn-start", turnId, revision: 2 });
+      await events({
+        type: "turn-complete",
+        turnId,
+        text: "Synthetic reply",
+        aborted: false,
+        revision: 3,
+      });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      await events({ type: "snapshot", snapshot: { ...snapshot, revision: 4 } });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
+      await events({ type: "gap", revision: 5 });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      await events({
+        type: "snapshot",
+        snapshot: { ...snapshot, revision: 6, status: "running", currentTurnId: randomUUID() },
+      });
+      expect(await live()).toMatchObject({ status: "outcome-unknown", stopEnabled: false });
+      await events({ type: "snapshot", snapshot: { ...snapshot, revision: 7 } });
+      const current = await live();
+      const body = {
+        sessionId,
+        bootId,
+        expectedRevision: current.revision,
+        requestId: randomUUID(),
+        text: "A different user message",
+      };
+      const pendingCommands = commands(2_000);
+      const sent = http("/send", body);
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", text: body.text, requestId: body.requestId });
+      const nextTurn = randomUUID();
+      await events({ type: "turn-start", turnId: nextTurn, revision: 8 });
+      await accept(command!, nextTurn, 8);
+      expect((await sent).status).toBe(200);
+      expect((await http(`/requests/${earlier}`)).body).toMatchObject({
+        status: "unknown",
+        ack: null,
+      });
+      expect(await live()).toMatchObject({
+        status: "running",
+        turnId: nextTurn,
+        stopEnabled: true,
+      });
+      const late = await plugin(CLAUDE_BRIDGE_PATHS.results, {
+        ...lease(),
+        commandId: earlierCommand,
+        status: "accepted",
+        turnId,
+        revision: 3,
+      });
+      expect(late.status).toBe(200);
+      expect((await http(`/requests/${earlier}`)).body).toMatchObject({ status: "accepted" });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        turnId: nextTurn,
+      });
+      await events({
+        type: "turn-complete",
+        turnId: nextTurn,
+        text: "Reply",
+        aborted: false,
+        revision: 9,
+      });
+      expect((await http(`/requests/${body.requestId}`)).body).toMatchObject({
+        completionObserved: true,
+      });
+      expect(await commands()).toEqual([]);
+      expect(received.map((row) => row.kind)).toEqual(["send"]);
+    });
+
     it("dispatches one original-terminal send, replays its receipt, and cancels that exact turn", async () => {
       await connect();
       const initial = await live();

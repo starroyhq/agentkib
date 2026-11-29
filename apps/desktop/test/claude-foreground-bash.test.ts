@@ -217,6 +217,17 @@ describe("foreground Bash contract on the main thread (behavior that must not ch
     expect(state.begin("next turn", randomUUID()).type).toBe("user");
   });
 
+  it("ends a native failure with no outstanding task and keeps the next turn available", () => {
+    const state = turn();
+    state.frame({ type: "result", subtype: "error_during_execution", is_error: true });
+    expect(state.snapshot()).toMatchObject({
+      status: "idle",
+      lastOutcome: "failed",
+      sendEnabled: true,
+    });
+    expect(state.begin("next turn", randomUUID()).type).toBe("user");
+  });
+
   it.each([
     { subtype: "unknown-result", is_error: true },
     { subtype: "error_during_execution", is_error: true, user_message_uuid: randomUUID() },

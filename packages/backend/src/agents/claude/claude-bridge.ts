@@ -64,6 +64,11 @@ import {
 import type { ClaudeLocalTitleScope } from "./claude-host-state";
 import type { ClaudeBridgePluginUpdater } from "./claude-bridge-plugin-update";
 import {
+  observeLateTerminalSend,
+  precedesTerminalIdleSnapshot,
+  verifiedTerminalInputIdle,
+} from "./claude-bridge-input-readiness";
+import {
   acknowledgeDispatchedManagedCommand,
   finishManagedCommand,
   observeManagedCommandCompletion,
@@ -187,6 +192,7 @@ type Connection = {
   seq: number;
   revision: number;
   snapshot: ClaudeBridgeSnapshot | null;
+  idleSnapshotRevision?: number;
   terminalSubagentsObserved: boolean;
   gap: boolean;
   pending: Pending | null;
@@ -1308,11 +1314,17 @@ export class ClaudeBridge {
     const unknownCommands = (
       commands ?? readUnknownManagedCommands(this.options.dataDir, id)
     ).filter((command) => command.requestId !== connection?.pending?.requestId);
+    const gap = connection?.gap === true;
+    // A known old receipt does not determine what the current terminal is doing.
+    const idleRevision = online && !gap ? connection?.idleSnapshotRevision : undefined;
     const uncertain =
-      unknownCommands.some((command) => command.evidence?.operation !== "open-model-picker") ||
+      unknownCommands.some(
+        ({ evidence }) =>
+          evidence?.operation !== "open-model-picker" &&
+          !precedesTerminalIdleSnapshot(evidence, row, this.options.bootId, idleRevision),
+      ) ||
       (row.inflight !== null &&
         (!online || !row.inflight.turnId || snapshot?.currentTurnId !== row.inflight.turnId));
-    const gap = connection?.gap === true;
     const pickerOpen =
       snapshot?.modelPickerOpen === true &&
       !snapshot.currentTurnId &&
@@ -2585,6 +2597,7 @@ export class ClaudeBridge {
           if (entry.seq <= connection.seq) continue;
           if (entry.seq !== connection.seq + 1 && !["snapshot", "gap"].includes(entry.event.type)) {
             connection.gap = true;
+            delete connection.idleSnapshotRevision;
             this.#publish(row.target.sessionId);
             throw new Error("bridge-event-gap");
           }
@@ -2829,28 +2842,18 @@ export class ClaudeBridge {
             reply(200, { ok: true });
             return;
           }
-          if (input.status === "accepted" && input.turnId) {
-            row.inflight!.turnId = input.turnId;
-            const requestId = row.inflight!.requestId;
-            const completedTurns = lateClaim?.evidence?.completedTurns;
-            const completed =
-              connection.completed.has(input.turnId) ||
-              (Array.isArray(completedTurns) && completedTurns.includes(input.turnId));
-            if (completed) row.inflight = null;
-            this.#save();
+          const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
+          if (send) {
+            if (send.saveBinding) this.#save();
             finishManagedCommand(
               this.options.dataDir,
-              requestId,
-              this.#result(row, requestId, "accepted", completed),
-            );
-          } else if (input.status === "rejected") {
-            const requestId = row.inflight!.requestId;
-            row.inflight = null;
-            this.#save();
-            finishManagedCommand(
-              this.options.dataDir,
-              requestId,
-              this.#result(row, requestId, "not-dispatched"),
+              send.requestId,
+              this.#result(
+                row,
+                send.requestId,
+                send.accepted ? "accepted" : "not-dispatched",
+                send.done,
+              ),
             );
           }
           this.#publish(row.target.sessionId);
@@ -2949,6 +2952,7 @@ export class ClaudeBridge {
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "gap") {
       connection.gap = true;
+      delete connection.idleSnapshotRevision;
       connection.revision = ++this.#revision;
       this.invalidate(undefined, id);
       this.#publish(id);
@@ -2999,6 +3003,7 @@ export class ClaudeBridge {
       const snapshot = connection.snapshot;
       if (!snapshot) {
         connection.gap = true;
+        delete connection.idleSnapshotRevision;
         return;
       }
       if (event.revision < snapshot.revision && event.type !== "turn-complete")
@@ -3061,6 +3066,14 @@ export class ClaudeBridge {
     }
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
+    if (connection.gap) delete connection.idleSnapshotRevision;
+    else if (
+      event.type === "snapshot" &&
+      !row.inflight &&
+      !connection.pending &&
+      verifiedTerminalInputIdle(event.snapshot)
+    )
+      connection.idleSnapshotRevision = connection.revision;
     this.#publish(id);
     if (terminalQuestionSettled(event, connection.turnTools, previousWaiting))
       this.options.publish(id, "invalidate", { domains: ["history"] }, this.live(id, true));

@@ -4564,12 +4564,7 @@ export class ClaudeManagedReadOwner {
     const preparedScheduleIds = steeringOnly
       ? undefined
       : this.#hostState.unknownScheduleRequestIds(id);
-    // The queue reconciles its work item and receipt together on an explicit request.
-    if (
-      busy() ||
-      (!reconcileId &&
-        (preparedScheduleIds?.size || !claudeHasColdRecovery(this.dataDir, record, this.bootId)))
-    )
+    if (busy() || (!reconcileId && !claudeHasColdRecovery(this.dataDir, record, this.bootId)))
       return false;
     this.#validate(record);
     const settled = await reconcileColdClaudeSession(record, {
@@ -4591,7 +4586,7 @@ export class ClaudeManagedReadOwner {
     });
     if (!settled) return false;
     this.#save(record);
-    if (reconcileId && !steeringOnly)
+    if (!steeringOnly && (reconcileId || preparedScheduleIds?.size))
       this.#hostState.retireScheduleDispatchAfterReconcile(id, record.completedRequests);
     if (runner) {
       this.#runners.delete(id);

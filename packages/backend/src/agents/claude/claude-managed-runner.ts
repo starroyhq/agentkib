@@ -38,6 +38,7 @@ import {
   type ContextUsage,
 } from "../../context-usage";
 import {
+  claudeModelIdentity,
   claudeModelOption,
   isClaudePermissionMode,
   parseClaudeSlashCommand,
@@ -2135,6 +2136,7 @@ export class ClaudeManagedRunnerProcess {
   async configure(
     settings: Partial<ClaudeRunnerSettings>,
     revision: number,
+    beforeDispatch?: () => void,
   ): Promise<ClaudeRunnerOptionsSnapshot> {
     if (this.state.revision !== revision) throw new Error("stale Claude revision");
     if (
@@ -2152,22 +2154,20 @@ export class ClaudeManagedRunnerProcess {
       throw new Error("unsupported Claude permission mode");
     const next = { ...this.#settings, ...settings };
     validateRunnerSettings(next);
-    if (
-      next.model !== null &&
-      settings.model !== undefined &&
-      !this.#models.some((entry) => entry.value === next.model)
-    )
-      throw new Error("unsupported Claude model");
     const modelId = next.model ?? this.#effectiveSettings.model;
-    const model = this.#models.find(
-      (entry) => entry.value === modelId || entry.resolvedModel === modelId,
-    );
+    const model = modelId ? claudeModelOption(this.#models, modelId) : undefined;
+    if (next.model !== null && settings.model !== undefined) {
+      if (!model) throw new Error("unsupported Claude model");
+      next.model = model.value;
+      settings = { ...settings, model: model.value };
+    }
     if (
       settings.effort !== undefined &&
       next.effort !== null &&
       !model?.supportedEffortLevels?.includes(next.effort)
     )
       throw new Error("unsupported Claude effort");
+    beforeDispatch?.();
     this.#configuring = true;
     this.#settingsAcknowledged = false;
     try {
@@ -2212,7 +2212,7 @@ export class ClaudeManagedRunnerProcess {
     return (
       !expected ||
       expected === actual ||
-      claudeModelOption(this.#models, expected)?.resolvedModel === actual
+      claudeModelIdentity(this.#models, expected) === actual.trim().toLowerCase()
     );
   }
 

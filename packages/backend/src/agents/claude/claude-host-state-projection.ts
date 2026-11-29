@@ -1,8 +1,12 @@
-import { isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
-import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
+import type {
+  ClaudeManagedRunnerProcess,
+  ClaudeRunnerOptionsSnapshot,
+} from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
+  validClaudeDeviceId,
   type ClaudeHostState,
   type ClaudeSettings,
 } from "./claude-host-state";
@@ -63,6 +67,50 @@ export function readClaudeSettingsInput(
     result.permissionMode = value.permissionMode;
   }
   return result;
+}
+
+export function prepareClaudeSettingsRevision(value: Record<string, unknown>, bootId: string) {
+  const allowed = new Set([
+    "operation",
+    "sessionId",
+    "deviceId",
+    "runtimeBootId",
+    "expectedRevision",
+    "experimentalEnabled",
+  ]);
+  if (
+    !validClaudeDeviceId(value.deviceId) ||
+    value.runtimeBootId !== bootId ||
+    value.experimentalEnabled !== true ||
+    typeof value.expectedRevision !== "number" ||
+    !Number.isSafeInteger(value.expectedRevision) ||
+    value.expectedRevision < 0 ||
+    Object.keys(value).some((key) => !allowed.has(key))
+  )
+    throw new Error("invalid-managed-settings-prepare");
+  return value.expectedRevision;
+}
+
+/** Validate writes against the same native catalog the user saw. */
+export function verifyClaudeCatalogSelection(
+  settings: ClaudeSettings,
+  catalog: Pick<ClaudeRunnerOptionsSnapshot, "models" | "settings">,
+): ClaudeSettings {
+  const name = settings.model ?? catalog.settings.model;
+  const option = name ? claudeModelOption(catalog.models, name) : undefined;
+  if (settings.model && !option) throw new Error("unsupported-model");
+  if (settings.effort && !option?.supportedEffortLevels?.includes(settings.effort))
+    throw new Error("unsupported-effort");
+  return settings.model && option ? { ...settings, model: option.value } : settings;
+}
+
+export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["models"]) {
+  return models.map(({ value, displayName, resolvedModel, supportedEffortLevels }) => ({
+    id: value,
+    name: displayName,
+    ...(resolvedModel !== undefined ? { resolvedModel } : {}),
+    efforts: supportedEffortLevels ?? [],
+  }));
 }
 
 export function projectManagedClaudeSettings(

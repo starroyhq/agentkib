@@ -4615,7 +4615,9 @@ export class ClaudeManagedReadOwner {
     if (!settled) return false;
     delete record.reconcileFailure;
     this.#save(record);
-    if (!steeringOnly && (reconcileId || preparedScheduleIds?.size))
+    // Preflight may resolve receipt evidence. Queue settlement changes the live revision and
+    // belongs to the independent read or the caller's own release transaction.
+    if (!forWrite && !steeringOnly && (reconcileId || preparedScheduleIds?.size))
       this.#hostState.retireScheduleDispatchAfterReconcile(
         id,
         record.completedRequests,

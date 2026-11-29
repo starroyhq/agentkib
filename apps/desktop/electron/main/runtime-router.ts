@@ -63,6 +63,21 @@ function withoutCatalogCaller(params: unknown): unknown {
   return { ...params, host: { ...host, request: catalog } };
 }
 
+/** Legacy shared backends reject new keys in the host envelope. */
+function withoutCatalogDisplay(params: unknown): unknown {
+  if (!params || typeof params !== "object" || !("host" in params)) return params;
+  const { host } = params;
+  if (
+    !host ||
+    typeof host !== "object" ||
+    !("catalogDisplay" in host) ||
+    host.catalogDisplay !== true
+  )
+    return params;
+  const { catalogDisplay: _display, ...request } = host;
+  return { ...params, host: request };
+}
+
 /** Own each method explicitly; failures are returned to the caller without replay. */
 export class RuntimeRouter extends EventEmitter implements RuntimeHost {
   #state: RuntimeHostState = "stopping";
@@ -217,9 +232,13 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
     if (method === RUNTIME_METHODS.controlReceipt)
       return this.typescript.request<TResult>(method, params);
     if (method === RUNTIME_METHODS.sessionRequest) {
-      const backendParams = this.#typescriptHandshake?.capabilities.includes("catalog-read-caller")
+      const capabilities = this.#typescriptHandshake?.capabilities;
+      const displayParams = capabilities?.includes("catalog-display-cache")
         ? params
-        : withoutCatalogCaller(params);
+        : withoutCatalogDisplay(params);
+      const backendParams = capabilities?.includes("catalog-read-caller")
+        ? displayParams
+        : withoutCatalogCaller(displayParams);
       return this.typescript.request<TResult>(method, backendParams);
     }
 

@@ -388,6 +388,42 @@ describe("RuntimeRouter session controls", () => {
     }
   });
 
+  it("negotiates catalog display and caller metadata independently", async () => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    await router.start();
+    const request = { operation: "catalog", readerScope: "local" };
+    const tagged = { ...request, catalogCaller: "ui-refresh" };
+    const params = { host: { request: tagged, catalogDisplay: true } };
+    const result = { sessions: [] };
+    const received = vi.fn((_params: unknown) => result);
+    const handle = host.handler;
+    host.handler = (method, values) =>
+      method === RUNTIME_METHODS.sessionRequest ? received(values) : handle(method, values);
+
+    expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(result);
+    expect(received).toHaveBeenNthCalledWith(1, { host: { request } });
+
+    const handshakes = [
+      {
+        capabilities: ["catalog-display-cache"],
+        expected: { host: { request, catalogDisplay: true } },
+      },
+      { capabilities: ["catalog-read-caller"], expected: { host: { request: tagged } } },
+      { capabilities: ["catalog-display-cache", "catalog-read-caller"], expected: params },
+    ];
+    for (const { capabilities, expected } of handshakes) {
+      host.crash();
+      const waiting = router.request(RUNTIME_METHODS.sessionRequest, params);
+      host.ready({ ...handshake, capabilities });
+      expect(await waiting).toBe(result);
+      expect(received).toHaveBeenLastCalledWith(expected);
+    }
+    expect(received.mock.lastCall?.[0]).toBe(params);
+    expect(received).toHaveBeenCalledTimes(4);
+    await router.stop();
+  });
+
   it("returns a session control failure without retrying through an older channel", async () => {
     const host = new Host();
     const router = new RuntimeRouter(host);

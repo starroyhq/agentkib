@@ -1,26 +1,27 @@
-/** Display identity within a verified conversation and transcript generation. */
-export interface ConversationBlockIdentity {
-  scope: string;
-  message: string;
-  index: number;
-  kind: "text" | "tool-use";
-}
+import {
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
+  type ConversationBlockIdentity,
+} from "./generated/remote-contract";
 
-const opaqueToken = /^[A-Za-z0-9_-]{22}$/;
+const properties = REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.schema.properties;
+const scopeToken = new RegExp(properties.scope.pattern);
+const messageToken = new RegExp(properties.message.pattern);
 
-/** An absent field uses the old reconciliation. Null marks a new, unverified preview. */
+/** Legacy block reconciliation applies to an absent field. Null marks an unverified preview. */
 export function conversationBlockIdentity(value: unknown): ConversationBlockIdentity | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return;
   const { scope, message, index, kind } = value as Partial<ConversationBlockIdentity>;
   if (
     typeof scope !== "string" ||
-    !opaqueToken.test(scope) ||
+    !scopeToken.test(scope) ||
     typeof message !== "string" ||
-    !opaqueToken.test(message) ||
+    !messageToken.test(message) ||
     typeof index !== "number" ||
     !Number.isSafeInteger(index) ||
-    index < 0 ||
-    (kind !== "text" && kind !== "tool-use")
+    index < properties.index.minimum ||
+    index > properties.index.maximum ||
+    kind === undefined ||
+    !properties.kind.enum.includes(kind)
   )
     return;
   return { scope, message, index, kind };

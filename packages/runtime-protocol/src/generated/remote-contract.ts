@@ -85,6 +85,9 @@ export const REMOTE_CAPABILITIES = {
     disabledSessionProviders: "disabledSessionProviders",
     directConnection: "directConnection",
   },
+  live: {
+    blockIdentityProjection: "blockIdentityProjection",
+  },
   device: {
     send: "send",
     approve: "approve",
@@ -149,6 +152,46 @@ export const REMOTE_CONVERSATION_EVENTS = {
     timestampField: "timestamp",
     triggerField: "compaction_trigger",
     triggers: ["auto", "manual", "unknown"],
+  },
+} as const;
+
+export const REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT = {
+  field: "block_identity",
+  optional: true,
+  locations: ["history.events", "snapshot.items", "item-upsert", "text-delta"],
+  nullMeaning: "Unverified preview. Identity-aware readers withdraw the matching preview.",
+  absentMeaning: "Use legacy reconciliation for this item or delta.",
+  projection: {
+    value: true,
+    executionMode: "claude-managed",
+    description: "Render the individual blocks. Older readers can still display streamText.",
+  },
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["scope", "message", "index", "kind"],
+    properties: {
+      scope: {
+        type: "string",
+        pattern: "^[A-Za-z0-9_-]{22}$",
+        description: "Opaque transcript generation within this runtime.",
+      },
+      message: {
+        type: "string",
+        pattern: "^[A-Za-z0-9_-]{22}$",
+        description: "Opaque API message identity scoped to the transcript generation.",
+      },
+      index: {
+        type: "integer",
+        minimum: 0,
+        maximum: 9007199254740991,
+        description: "Zero-based position in the API message's content.",
+      },
+      kind: {
+        type: "string",
+        enum: ["text", "tool-use"],
+      },
+    },
   },
 } as const;
 
@@ -8138,6 +8181,16 @@ export type SessionQuestionReplyFields = {
 };
 
 export type ConversationReadStateMark = "read" | "unread";
+
+export type ConversationBlockIdentity = {
+  /** Opaque transcript generation within this runtime. */
+  scope: string;
+  /** Opaque API message identity scoped to the transcript generation. */
+  message: string;
+  /** Zero-based position in the API message's content. */
+  index: number;
+  kind: "text" | "tool-use";
+};
 
 export type SessionExecutionOwner = "agentkib" | "terminal" | "external" | "none" | "unknown";
 

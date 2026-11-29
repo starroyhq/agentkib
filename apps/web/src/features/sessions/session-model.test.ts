@@ -11,7 +11,7 @@ import {
   recordLatestHistoryPage,
 } from "@agentkib/conversation-state";
 
-it("does not replace a proved HTTP row with an unproved overlay at the same wire ID", () => {
+it("protects a proved HTTP row while allowing a matching confirmed update", () => {
   const current = {
     id: "native-reply",
     kind: "agent-message" as const,
@@ -29,14 +29,10 @@ it("does not replace a proved HTTP row with an unproved overlay at the same wire
   const historyPagination = createHistoryPagination();
   recordLatestHistoryPage(historyPagination, { events: [current], warnings: [] });
   const unproved = { ...current, block_identity: undefined, content: "Earlier stream overlay" };
-  expect(
-    mergeNativeCoverage([current], {
-      items: [unproved],
-      authoritativeTurnIds: ["turn"],
-      removedTurnIds: [],
-      historyPagination,
-    }),
-  ).toEqual([current]);
+  const coverage = { authoritativeTurnIds: ["turn"], removedTurnIds: [], historyPagination };
+  expect(mergeNativeCoverage([current], { ...coverage, items: [unproved] })).toEqual([current]);
+  const update = { ...current, content: "Confirmed amendment in the same generation" };
+  expect(mergeNativeCoverage([current], { ...coverage, items: [update] })).toEqual([update]);
 });
 
 describe("ordered persisted history", () => {

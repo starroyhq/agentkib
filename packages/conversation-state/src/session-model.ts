@@ -35,13 +35,16 @@ function historyLookup(rows: readonly ConversationEvent[]) {
     const block = conversationBlockKey(item);
     if (block !== undefined) (byBlock ??= new Map()).set(block, item);
   }
-  return (item: ConversationEvent) => {
-    const block = conversationBlockKey(item);
-    const match = block === undefined ? undefined : byBlock?.get(block);
-    if (match) return match;
-    const atWireId = byId.get(item.id);
-    if (atWireId && (block === undefined || conversationBlockKey(atWireId) === undefined))
-      return atWireId;
+  return {
+    byId,
+    match(item: ConversationEvent) {
+      const block = conversationBlockKey(item);
+      const match = block === undefined ? undefined : byBlock?.get(block);
+      if (match) return match;
+      const atWireId = byId.get(item.id);
+      if (atWireId && (block === undefined || conversationBlockKey(atWireId) === undefined))
+        return atWireId;
+    },
   };
 }
 
@@ -72,6 +75,20 @@ export function removeSupersededHistoryRows(
     const existing = current && conversationBlockIdentity(item.block_identity);
     return !existing || existing.scope === current;
   });
+}
+
+export function verifiedHistoryPrecedesOverlay(
+  history: ConversationEvent,
+  overlay: ConversationEvent,
+  scopes: NativeBlockScopes | undefined,
+): boolean {
+  if (history.ephemeral || !history.turn_id) return false;
+  const scope = scopes?.get(history.turn_id);
+  return (
+    scope !== undefined &&
+    conversationBlockIdentity(history.block_identity)?.scope === scope &&
+    conversationBlockIdentity(overlay.block_identity)?.scope !== scope
+  );
 }
 
 export interface NativeCoverage {
@@ -140,19 +157,14 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
     coverage.preserveItemsOutsideCoverage,
   ).flatMap((item) => {
     if (removedItems.has(item.id) || (item.turn_id && removed.has(item.turn_id))) return [];
-    const existing = loaded(item);
-    const block = conversationBlockKey(item);
-    const historyScope = conversationBlockIdentity(existing?.block_identity)?.scope;
-    if (
-      block === undefined &&
-      existing?.turn_id &&
-      !existing.ephemeral &&
-      historyScope !== undefined &&
-      scope?.get(existing.turn_id) === historyScope
-    ) {
+    // A replacement transcript can reuse a row ID while assigning it a different turn.
+    const atWireId = scope?.size ? loaded.byId.get(item.id) : undefined;
+    if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, scope)) {
       visibleIds ??= new Set(visible.map(({ id }) => id));
-      if (visibleIds.has(existing.id)) return [];
+      if (visibleIds.has(item.id)) return [];
     }
+    const existing = loaded.match(item);
+    const block = conversationBlockKey(item);
     if (item.ephemeral && existing && !existing.ephemeral) {
       if (block !== undefined && conversationBlockKey(existing) === block) {
         // An authoritative turn can hide the earlier history window. Keep
@@ -223,7 +235,7 @@ export function removePersistedOverlays(
           .map((item) => item.id)
       : [],
   );
-  const persistedItem = historyLookup(incoming.filter((item) => !item.ephemeral));
+  const { match: persistedItem } = historyLookup(incoming.filter((item) => !item.ephemeral));
   return previous.filter((item) => {
     if (!visibleConversationBlock(item)) return false;
     if (!item.ephemeral) return true;
@@ -281,7 +293,7 @@ export function mergeOrderedPersistedHistory(
   afterItemIds: readonly string[] = [],
 ): ConversationEvent[] {
   const page = mergeConversationItems([], incoming);
-  const pageItem = historyLookup(page);
+  const { match: pageItem } = historyLookup(page);
   const loaded = mergeConversationItems([], previous);
   const retainedIds = new Set(
     removePersistedOverlays(loaded, page, preserveOutsideCoverage).map((item) => item.id),
@@ -378,7 +390,7 @@ export function mergeLatestPage(
   const rows = events.map((item) => {
     const key = item.ephemeral ? conversationBlockKey(item) : undefined;
     if (key === undefined) return item;
-    const existing = (loaded ??= historyLookup(previous.events))(item);
+    const existing = (loaded ??= historyLookup(previous.events)).match(item);
     return existing && !existing.ephemeral && conversationBlockKey(existing) === key
       ? existing
       : item;

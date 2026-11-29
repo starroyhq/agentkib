@@ -25,6 +25,7 @@ import {
   recordLatestHistoryPage,
   rememberNativeBlockScopes,
   removeSupersededHistoryRows,
+  verifiedHistoryPrecedesOverlay,
 } from "@agentkib/conversation-state";
 import { checkLiveSession, retryBusyRead } from "../../session-read-retry";
 import type { useSessionHistoryRead } from "../../session-controller-history";
@@ -676,8 +677,23 @@ export function useSessionLive({
               const removedTurns = new Set(
                 event.type === "snapshot" ? (event.payload.removedTurnIds ?? []) : [],
               );
-              // Match wire IDs here so the HTTP tool remains available for reconciliation.
-              const replacedIds = new Set(replace ? sourceItems.map(sessionStreamItemWireId) : []);
+              const replacedItems =
+                replace && !preserveOutsideCoverage
+                  ? new Map(sourceItems.map((item) => [sessionStreamItemWireId(item), item]))
+                  : undefined;
+              const replacedBySnapshot = (item: ConversationEvent) => {
+                if (!replacedItems) return false;
+                if (item.ephemeral) return true;
+                const overlay = replacedItems.get(item.id);
+                return (
+                  overlay !== undefined &&
+                  !verifiedHistoryPrecedesOverlay(
+                    item,
+                    overlay,
+                    nativeCoverage.current.historyPagination?.nativeBlockScopes,
+                  )
+                );
+              };
               const removedIds =
                 event.type === "snapshot" ? (event.payload.removedItemIds ?? []) : [];
               const retiredPreviews = new Set(removedIds.map(nativeIdOfClaudeFollowerTool));
@@ -725,9 +741,7 @@ export function useSessionLive({
                         (!item.ephemeral ||
                           item.kind !== "tool-summary" ||
                           !retiredPreviews.has(item.id)) &&
-                        (!replace ||
-                          preserveOutsideCoverage ||
-                          (!item.ephemeral && !replacedIds.has(item.id))),
+                        !replacedBySnapshot(item),
                     ),
                     nativeCoverage.current,
                   ),

@@ -1576,6 +1576,185 @@
           "cursor": "older-part-of-turn"
         }
       ]
+    },
+    {
+      "name": "reused wire ID keeps new history after the native turn changes",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [
+                {
+                  "id": "native-result",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Earlier synthetic answer",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "ephemeral": false,
+                  "block_identity": {
+                    "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                    "index": 0,
+                    "kind": "text"
+                  }
+                }
+              ],
+              "preserveItemsOutsideCoverage": true
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "native-result",
+                "kind": "agent-message",
+                "turn_id": "fixture-rebound-turn",
+                "content": "A synthetic answer",
+                "attachment_count": 0,
+                "truncated": false,
+                "message_phase": "final_answer",
+                "block_identity": {
+                  "scope": "CCCCCCCCCCCCCCCCCCCCCC",
+                  "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                  "index": 0,
+                  "kind": "text"
+                }
+              }
+            ],
+            "warnings": []
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "native-result",
+              "content": "A synthetic answer",
+              "turn_id": "fixture-rebound-turn",
+              "block_identity": {
+                "scope": "CCCCCCCCCCCCCCCCCCCCCC",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "native-result",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Late earlier-generation answer",
+              "attachment_count": 0,
+              "truncated": false,
+              "ephemeral": false,
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "native-result",
+              "content": "A synthetic answer",
+              "turn_id": "fixture-rebound-turn",
+              "block_identity": {
+                "scope": "CCCCCCCCCCCCCCCCCCCCCC",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 2,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [
+                {
+                  "id": "native-result",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Earlier-generation full snapshot",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "ephemeral": false,
+                  "block_identity": {
+                    "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                    "index": 0,
+                    "kind": "text"
+                  }
+                }
+              ],
+              "preserveItemsOutsideCoverage": false,
+              "replaceItems": true,
+              "completeItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "native-result",
+              "content": "A synthetic answer",
+              "turn_id": "fixture-rebound-turn",
+              "block_identity": {
+                "scope": "CCCCCCCCCCCCCCCCCCCCCC",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -39,6 +39,7 @@ interface ConversationCatalogState {
   accessDenied: boolean;
   complete?: boolean;
   incompleteSources?: IncompleteSessionSource[];
+  sourceIssues?: ConversationCatalog["sourceIssues"];
   error?: unknown;
   codexRuntimeReason?: ConversationCatalog["codexRuntimeReason"];
 }
@@ -94,6 +95,7 @@ function resetConversationCatalog() {
     accessDenied: false,
     complete: undefined,
     incompleteSources: undefined,
+    sourceIssues: undefined,
     error: undefined,
     codexRuntimeReason: undefined,
   });
@@ -302,6 +304,7 @@ export function refreshConversationCatalog({
         accessDenied: false,
         complete: catalog.complete !== false,
         incompleteSources,
+        sourceIssues: catalog.sourceIssues,
         error: observationError,
         codexRuntimeReason: catalog.codexRuntimeReason,
       });
@@ -342,11 +345,19 @@ export function refreshConversationCatalog({
 
 function catalogSnapshot(state: ConversationCatalogState): ConversationCatalog | undefined {
   const bridge = globalThis.window?.desktopConversation;
-  const { sessions, workspaces, indexEnabled, usable, accessDenied, complete, incompleteSources } =
-    state;
+  const {
+    sessions,
+    workspaces,
+    indexEnabled,
+    usable,
+    accessDenied,
+    complete,
+    incompleteSources,
+    sourceIssues,
+  } = state;
   if (!bridge || bridge !== cacheBridge || !usable || accessDenied || indexEnabled === undefined)
     return undefined;
-  return { sessions, workspaces, indexEnabled, complete, incompleteSources };
+  return { sessions, workspaces, indexEnabled, complete, incompleteSources, sourceIssues };
 }
 
 /** Reuse the local directory already displayed when opening a known readable session. */
@@ -371,6 +382,7 @@ export function observeConversationCatalog(receive: (catalog: ConversationCatalo
       current.indexEnabled === previous.indexEnabled &&
       current.complete === previous.complete &&
       current.incompleteSources === previous.incompleteSources &&
+      current.sourceIssues === previous.sourceIssues &&
       current.usable === previous.usable
     )
       return;
@@ -553,5 +565,6 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     ready:
       !enabled || !indexEnabled || !bridge || (currentHost && catalogObservers > 0 && state.ready),
     complete: !enabled || !indexEnabled || !bridge || (currentHost && state.complete),
+    sourceIssues: enabled && indexEnabled && currentHost ? state.sourceIssues : undefined,
   };
 }

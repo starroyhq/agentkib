@@ -15,6 +15,10 @@ import {
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import type { InteractionLocale as Locale } from "../../interaction-model";
+import {
+  presentHistorySearchError,
+  type ReasonCodePresentation,
+} from "../../reason-code-presentation";
 import { useSessionPlatform } from "../../session-platform";
 import { historyCopy, historySearchCopy } from "./history-copy";
 import { HistorySearchFilters } from "./history-search-filters";
@@ -206,7 +210,7 @@ export function HistorySearchPanel({
   const quoteDisabledReason =
     referenceDisabledReason ??
     (busy ? c.loading : selection[0] === selection[1] ? c.selection : undefined);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReasonCodePresentation | null>(null);
   const [added, setAdded] = useState(false);
   useEffect(() => {
     if (!added) return;
@@ -279,7 +283,7 @@ export function HistorySearchPanel({
       } catch (e) {
         if (!abort.signal.aborted) {
           clearPrivate();
-          setError(c.error);
+          setError(presentHistorySearchError(e, locale));
           if (e instanceof ApiError && [401, 403].includes(e.status)) {
             scopeInvalid.current = true;
             request.current++;
@@ -306,17 +310,11 @@ export function HistorySearchPanel({
       inFlight.current?.abort();
       clearInterval(timer);
     };
-  }, [client, scope, clearPrivate, c.error]);
+  }, [client, scope, clearPrivate, locale]);
   const fail = useCallback(
     (e: unknown) => {
       if (e instanceof DOMException && e.name === "AbortError") return;
-      setError(
-        e instanceof ApiError && /stale|changed/.test(e.code)
-          ? c.stale
-          : e instanceof Error && /reference.*(limit|large)|too_many.*reference/.test(e.message)
-            ? c.limit
-            : c.error,
-      );
+      setError(presentHistorySearchError(e, locale));
       if (e instanceof ApiError && [401, 403].includes(e.status)) {
         scopeInvalid.current = true;
         request.current++;
@@ -325,7 +323,7 @@ export function HistorySearchPanel({
         ended.current?.();
       }
     },
-    [c.error, c.stale, c.limit, clearPrivate],
+    [locale, clearPrivate],
   );
   const current = useCallback(
     async (generation: number, signal: AbortSignal) => {
@@ -350,7 +348,7 @@ export function HistorySearchPanel({
     inFlight.current = abort;
     const generation = ++request.current;
     setBusy(true);
-    setError("");
+    setError(null);
     setAdded(false);
     setOpenConfirmation(undefined);
     return { abort, generation };
@@ -407,7 +405,7 @@ export function HistorySearchPanel({
     inFlight.current?.abort();
     setResult(undefined);
     setLocated(undefined);
-    setError("");
+    setError(null);
     setBusy(false);
     const timer = setTimeout(() => void search(), 300);
     return () => clearTimeout(timer);
@@ -464,7 +462,7 @@ export function HistorySearchPanel({
       (confirmed && source !== openConfirmation?.source)
     ) {
       setOpenConfirmation(undefined);
-      setError(c.openChanged);
+      setError({ phrase: c.openChanged, action: "none" });
       return;
     }
     const { abort, generation } = begin();
@@ -492,7 +490,7 @@ export function HistorySearchPanel({
         navigation.current.navigationContext !== expectedContext ||
         navigation.current.openDisabled
       ) {
-        setError(c.openChanged);
+        setError({ phrase: c.openChanged, action: "none" });
         return;
       }
       // The confirmation covers text, references and composer-local attachments.
@@ -659,9 +657,46 @@ export function HistorySearchPanel({
         </p>
       )}
       {error && (
-        <p role="alert" className="text-sm text-destructive-text">
-          {error}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 text-sm text-destructive-text"
+        >
+          <span>{error.phrase}</span>
+          {error.action === "search-again" && error.actionLabel && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!query.trim() || !queryValid || busy || !status?.enabled}
+              onClick={() => {
+                setLocated(undefined);
+                void search();
+              }}
+            >
+              {error.actionLabel}
+            </Button>
+          )}
+          {error.action === "open-settings" && error.actionLabel && openIndexSettings && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (openIndexSettings()) onSettingsOpened?.();
+              }}
+            >
+              {error.actionLabel}
+            </Button>
+          )}
+          {(error.action === "retry" || error.action === "refresh") && error.actionLabel && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => (located ? void locate(located.location) : void search())}
+            >
+              {error.actionLabel}
+            </Button>
+          )}
+        </div>
       )}
       {busy && !located && <LoadingSkeleton label={c.loading} />}
       {located ? (
@@ -969,13 +1004,7 @@ export function HistorySearchLauncher({
               : "h-10 w-full justify-start gap-2 rounded-xl bg-background px-3 text-sm font-normal shadow-sm"
         }
         aria-label={windowEntry ? historyCopy[locale].title : undefined}
-        title={
-          windowEntry && iconOnly
-            ? error
-              ? historyCopy[locale].error
-              : historyCopy[locale].title
-            : undefined
-        }
+        title={windowEntry && iconOnly ? historyCopy[locale].title : undefined}
         aria-busy={windowEntry && pending ? true : undefined}
         disabled={pending}
         onClick={() => void openSearch()}

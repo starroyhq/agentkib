@@ -15,7 +15,7 @@ import {
 import { nativeApprovalRules } from "@agentkib/backend/approval-rule-providers";
 import { LocalRuntimeTrace } from "@agentkib/backend/local-runtime-trace";
 import { webAdminReply } from "./web/admin-errors";
-import { attachHostScopeReplica } from "./web/scope-runtime";
+import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime";
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
@@ -456,6 +456,7 @@ async function startApplication(): Promise<void> {
       ),
     sessionRequest: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
     supportsCatalogScope: true,
+    catalogRegistry: () => catalogScopeReader(runtimeHandshake, scopeReplica()),
     verifiedCodex: process.platform === "darwin",
     verifiedClaudeManaged: process.platform === "darwin",
     enableClaudeScheduler: process.platform === "darwin",

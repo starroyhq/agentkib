@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
   HISTORY_SEARCH_METHODS,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -329,12 +330,12 @@ describe("RuntimeRouter session controls", () => {
     await router.stop();
   });
 
-  it("sends the catalog display flag only to a backend that advertises it", async () => {
+  it("sends each catalog flag only to a backend that advertises it", async () => {
     const host = new Host();
     const router = new RuntimeRouter(host);
     await router.start();
     const request = { operation: "catalog", readerScope: "local" };
-    const params = { host: { request, catalogDisplay: true } };
+    const params = { host: { request, catalogDisplay: true, catalogProof: true } };
     const result = { sessions: [] };
     const received = vi.fn((_params: unknown) => result);
     const handle = host.handler;
@@ -348,9 +349,18 @@ describe("RuntimeRouter session controls", () => {
     const waiting = router.request(RUNTIME_METHODS.sessionRequest, params);
     host.ready({ ...handshake, capabilities: ["catalog-display-cache"] });
     expect(await waiting).toBe(result);
-    expect(received).toHaveBeenNthCalledWith(2, params);
-    expect(received.mock.calls[1]?.[0]).toBe(params);
-    expect(received).toHaveBeenCalledTimes(2);
+    expect(received).toHaveBeenNthCalledWith(2, { host: { request, catalogDisplay: true } });
+
+    host.crash();
+    const withProof = router.request(RUNTIME_METHODS.sessionRequest, params);
+    host.ready({
+      ...handshake,
+      capabilities: ["catalog-display-cache", CATALOG_SCOPE_PROOF_CAPABILITY],
+    });
+    expect(await withProof).toBe(result);
+    expect(received).toHaveBeenNthCalledWith(3, params);
+    expect(received.mock.calls[2]?.[0]).toBe(params);
+    expect(received).toHaveBeenCalledTimes(3);
     await router.stop();
   });
 

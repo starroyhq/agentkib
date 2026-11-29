@@ -12,6 +12,7 @@ import {
   beginHistoryPagination,
   beginHistoryRead,
   completeHistoryRead,
+  createHistoryPagination,
   failHistoryRead,
   hasAppliedNewerHistory,
   historyPaginationCursor,
@@ -22,6 +23,7 @@ import {
   mergeOrderedPersistedHistory,
   oldestIncompleteHistoryTurn,
   rebaseHistoryPagination,
+  recordLatestHistoryPage,
   removePersistedOverlays,
   type NativeCoverage,
   type HistoryReadAttempt,
@@ -33,6 +35,29 @@ export type EarlierHistoryFlight = {
   pagination: NonNullable<NativeCoverage["historyPagination"]>;
   cacheEpoch: string | undefined;
 };
+
+export function recordRefreshedHistory(
+  coverage: NativeCoverage,
+  previous: ConversationEventPage | undefined,
+  projected: ConversationEventPage,
+  raw: ConversationEventPage,
+  readOrder: number,
+  observeScope: boolean,
+): string | undefined {
+  const retainedIds = new Set(projected.events.map((item) => item.id));
+  // Keep a continuation only while its displayed raw rows survive the refresh.
+  if (
+    previous?.events.some(
+      (item) => coverage.historyPagination?.persisted.has(item.id) && !retainedIds.has(item.id),
+    )
+  )
+    coverage.historyPagination = {
+      ...createHistoryPagination(),
+      nativeBlockScopes: coverage.historyPagination?.nativeBlockScopes,
+    };
+  const pagination = (coverage.historyPagination ??= createHistoryPagination());
+  return recordLatestHistoryPage(pagination, raw, readOrder, observeScope);
+}
 
 type SessionHistoryBinding = {
   generation: RefObject<number>;

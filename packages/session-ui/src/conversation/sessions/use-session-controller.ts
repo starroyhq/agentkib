@@ -10,6 +10,7 @@ import {
 import { warmSessionAuthority } from "../../warm-session-stream";
 import {
   createEarlierSessionHistory,
+  recordRefreshedHistory,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -1359,23 +1360,10 @@ export function useSessionController<Words extends ControllerWords>(
                         ),
                       ),
                     };
-              const retainedIds = new Set(result.events.map((item) => item.id));
-              // Keep the old continuation when its displayed raw rows survive.
-              // A disjoint/empty refresh can still replace static history, but
-              // it must discard coverage for rows it removed at the same time.
-              if (
-                previous?.events.some(
-                  (item) =>
-                    coverage.historyPagination?.persisted.has(item.id) && !retainedIds.has(item.id),
-                )
-              )
-                coverage.historyPagination = {
-                  ...createHistoryPagination(),
-                  nativeBlockScopes: coverage.historyPagination?.nativeBlockScopes,
-                };
-              const pagination = (coverage.historyPagination ??= createHistoryPagination());
-              const nextCursor = recordLatestHistoryPage(
-                pagination,
+              const nextCursor = recordRefreshedHistory(
+                coverage,
+                previous,
+                result,
                 history,
                 attempt.id,
                 delivered === liveDelivery.current,

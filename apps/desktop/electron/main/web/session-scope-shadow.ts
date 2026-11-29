@@ -1,10 +1,4 @@
-import {
-  REMOTE_ERROR_CODES,
-  REMOTE_ERROR_CONTRACT,
-  type ScopeStamp,
-} from "@agentkib/runtime-protocol";
-import { RuntimeRequestError } from "../runtime-host";
-import { HttpError } from "./http-error";
+import type { ScopeStamp } from "@agentkib/runtime-protocol";
 
 const operations = ["read-state", "live", "capabilities", "events", "session-image"] as const;
 export type ShadowScopeOperation = (typeof operations)[number];
@@ -14,14 +8,6 @@ export type ShadowScopeOutcome = "match" | "shadow-wider" | "current-wider" | "i
 const capability = "session-scope-proof";
 const maxPending = 4;
 const deadlineMs = 5_000;
-const denyCodes: ReadonlySet<string> = new Set([
-  REMOTE_ERROR_CODES.accessEnded,
-  REMOTE_ERROR_CODES.accessChanged,
-  REMOTE_ERROR_CODES.accountLoginRequired,
-  REMOTE_ERROR_CODES.accountLoginUnavailable,
-  REMOTE_ERROR_CODES.permissionDenied,
-  REMOTE_ERROR_CODES.workspaceNotAuthorized,
-]);
 
 export interface ShadowScopeClaim {
   workspaces: "registered" | readonly string[];
@@ -37,19 +23,18 @@ export interface ShadowScopeEnvelope {
 }
 
 type Authority = { stamp: string; claim: ShadowScopeClaim };
-type AuthoritySample = Authority | false | undefined;
 type ScopeReply =
   | { kind: "inconclusive" }
-  | { kind: "denied" }
   | { kind: "proof"; stamp: ScopeStamp; agent: string; workspaceId: string; changed: boolean };
 
 interface Pending {
   operation: ShadowScopeOperation;
+  sessionId: string;
   boot: string;
-  authority?: Authority;
+  authority: Authority;
   authorize: () => Authority;
-  current?: { allowed: boolean; authority: AuthoritySample; watermark?: ScopeStamp };
-  shadow?: ScopeReply;
+  watermark?: ScopeStamp;
+  current?: { allowed: boolean; authority?: Authority; watermark?: ScopeStamp };
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -130,22 +115,6 @@ function parseReply(value: unknown, sessionId: string): ScopeReply {
   };
 }
 
-function denial(error: unknown): boolean {
-  if (error instanceof HttpError) return denyCodes.has(error.code);
-  if (
-    !(error instanceof RuntimeRequestError) ||
-    error.code !== REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode ||
-    !record(error.data)
-  )
-    return false;
-  // The hyphenated detail is emitted only by runtimes with scope proof support.
-  return (
-    error.data.detail === "access-changed" ||
-    (error.data.detail === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
-      error.data.stage === "not-dispatched")
-  );
-}
-
 function permits(claim: ShadowScopeClaim, workspaceId: string, agent: string): boolean {
   return (
     (claim.workspaces === "registered" || claim.workspaces.includes(workspaceId)) &&
@@ -171,18 +140,16 @@ function sameClaim(left: ShadowScopeClaim, right: ShadowScopeClaim): boolean {
   );
 }
 
-function sampleAuthority(authorize: () => Authority): AuthoritySample {
+function sampleAuthority(authorize: () => Authority): Authority | undefined {
   try {
     return authorityOf(authorize);
-  } catch (error) {
-    return denial(error) ? false : undefined;
+  } catch {
+    // An unavailable grant cannot bind the comparison to an authorization epoch.
   }
 }
 
-function sameAuthority(left: AuthoritySample, right: AuthoritySample): boolean {
-  return left && right
-    ? left.stamp === right.stamp && sameClaim(left.claim, right.claim)
-    : left === right;
+function sameAuthority(before: Authority, after?: Authority): boolean {
+  return !!after && before.stamp === after.stamp && sameClaim(before.claim, after.claim);
 }
 
 function sameWatermark(left?: ScopeStamp, right?: ScopeStamp): boolean {
@@ -231,16 +198,27 @@ export class SessionScopeShadow {
     timer.unref?.();
     const pending: Pending = {
       operation,
+      sessionId,
       boot,
       authorize,
-      authority: authority || undefined,
+      authority,
+      watermark: this.#watermark?.boot === boot ? this.#watermark : undefined,
       timer,
-      shadow: authority === false ? { kind: "denied" } : undefined,
     };
     this.#pending.set(key, pending);
-    if (!authority) return;
-    // Use the backend's scoped entrance and exit without re-running the user
-    // read. Some providers reconcile receipts and update caches during GETs.
+  }
+
+  complete(key: object, decision: boolean | undefined): void {
+    const pending = this.#pending.get(key);
+    if (!pending || pending.current) return;
+    if (decision === undefined || this.#active >= maxPending || !this.#sameWindow(pending)) {
+      this.#finish(key, "inconclusive");
+      return;
+    }
+    pending.current = { allowed: decision, watermark: this.#watermark };
+    // The route has already written its response. Use the scoped metadata path
+    // without re-running the foreground operation or reserving its IPC slot.
+    const { authority, sessionId } = pending;
     const envelope: ShadowScopeEnvelope = {
       host: { request: { operation: "catalog-scope", sessionId }, scope: authority.claim },
     };
@@ -248,31 +226,14 @@ export class SessionScopeShadow {
     // Keep the slot until the actual RPC settles, even when the comparison times out.
     void Promise.resolve()
       .then(async (): Promise<ScopeReply> => {
-        if (this.#pending.get(key) !== pending || this.#runtimeBoot() !== boot)
+        if (this.#pending.get(key) !== pending || !this.#sameWindow(pending))
           return { kind: "inconclusive" };
-        const latest = authorityOf(authorize);
-        if (!latest) return { kind: "inconclusive" };
-        if (latest.stamp !== authority.stamp || !sameClaim(latest.claim, authority.claim))
-          return { kind: "denied" };
         return parseReply(await this.options.request(envelope), sessionId);
       })
-      .catch((error: unknown): ScopeReply => ({ kind: denial(error) ? "denied" : "inconclusive" }))
+      // Ordinary RPC faults carry no proof. Access changes invalidate the observation,
+      // and an unstamped scope refusal cannot distinguish a different observation window.
+      .catch((): ScopeReply => ({ kind: "inconclusive" }))
       .then((reply) => this.#reply(key, pending, reply));
-  }
-
-  complete(key: object, decision: boolean | undefined): void {
-    const pending = this.#pending.get(key);
-    if (!pending || pending.current) return;
-    if (decision === undefined) {
-      this.#finish(key, "inconclusive");
-      return;
-    }
-    pending.current = {
-      allowed: decision,
-      authority: sampleAuthority(pending.authorize),
-      watermark: this.#watermark,
-    };
-    this.#compare(key, pending);
   }
 
   observe(value: unknown): void {
@@ -305,32 +266,15 @@ export class SessionScopeShadow {
   #reply(key: object, pending: Pending, reply: ScopeReply): void {
     this.#active--;
     if (this.#pending.get(key) !== pending) return;
-    const { current } = pending;
-    // The endpoints can finish in either order. A different grant or known
-    // scope version after the foreground reply is a different observation.
-    if (
-      current &&
-      (!sameAuthority(current.authority, sampleAuthority(pending.authorize)) ||
-        !sameWatermark(current.watermark, this.#watermark))
-    ) {
-      this.#finish(key, "inconclusive");
-      return;
-    }
     if (reply.kind === "proof" && reply.stamp.boot === this.#runtimeBoot())
       this.#remember(reply.stamp);
-    pending.shadow = reply;
-    this.#compare(key, pending);
-  }
-
-  #compare(key: object, pending: Pending): void {
-    if (!pending.current || !pending.shadow) return;
-    const current = pending.current.allowed;
-    const shadow = this.#decision(pending, pending.shadow, pending.current.authority);
+    const current = pending.current!;
+    const shadow = this.#decision(pending, reply, current.watermark);
     this.#finish(
       key,
       shadow === undefined
         ? "inconclusive"
-        : current === shadow
+        : current.allowed === shadow
           ? "match"
           : shadow
             ? "shadow-wider"
@@ -338,23 +282,27 @@ export class SessionScopeShadow {
     );
   }
 
-  #decision(pending: Pending, reply: ScopeReply, latest: AuthoritySample): boolean | undefined {
-    if (this.#runtimeBoot() !== pending.boot || reply.kind === "inconclusive") return;
-    if (!pending.authority || latest === false) return false;
-    if (!latest) return;
-    if (latest.stamp !== pending.authority.stamp || reply.kind === "denied") return false;
-    const known = this.#watermark;
+  #sameWindow(pending: Pending): boolean {
+    const current = this.#watermark?.boot === pending.boot ? this.#watermark : undefined;
+    return (
+      this.#runtimeBoot() === pending.boot &&
+      sameWatermark(pending.watermark, current) &&
+      sameAuthority(pending.authority, sampleAuthority(pending.authorize))
+    );
+  }
+
+  #decision(pending: Pending, reply: ScopeReply, egressWatermark?: ScopeStamp) {
+    const { authority, watermark } = pending;
     if (
-      reply.stamp.boot !== pending.boot ||
-      (known?.boot === pending.boot &&
-        (reply.stamp.registry < known.registry || reply.stamp.attribution < known.attribution))
+      reply.kind !== "proof" ||
+      reply.changed ||
+      !watermark ||
+      !sameWatermark(watermark, reply.stamp) ||
+      !sameWatermark(watermark, egressWatermark) ||
+      !this.#sameWindow(pending)
     )
       return;
-    return (
-      !reply.changed &&
-      permits(pending.authority.claim, reply.workspaceId, reply.agent) &&
-      permits(latest.claim, reply.workspaceId, reply.agent)
-    );
+    return permits(authority.claim, reply.workspaceId, reply.agent);
   }
 
   #finish(key: object, outcome: ShadowScopeOutcome): void {

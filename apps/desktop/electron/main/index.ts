@@ -350,7 +350,7 @@ async function startApplication(): Promise<void> {
   runtimeHost = selectedRuntimeHost;
   const scopeShadow = new SessionScopeShadow({
     runtime: () => runtimeHandshake,
-    request: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
+    request: (params) => typescriptHost.requestScopeShadow(params),
     record: (event) => webRequestTrace?.record(event),
   });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {

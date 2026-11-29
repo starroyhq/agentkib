@@ -28,7 +28,12 @@ const metadata = {
 
 afterEach(() => vi.useRealTimers());
 
-function reply(result: unknown = metadata, session = binding, registry = 1, attribution = 1) {
+function reply(
+  result: unknown = metadata,
+  session: typeof binding & { changed?: true } = binding,
+  registry = 1,
+  attribution = 1,
+) {
   return { scope: { boot, registry, attribution, session }, result };
 }
 
@@ -42,7 +47,10 @@ function deferred<Value>() {
   return { promise, resolve, reject };
 }
 
-function fixture(initialClaim: ShadowScopeClaim = { workspaces: [workspaceId], agents: [agent] }) {
+function fixture(
+  initialClaim: ShadowScopeClaim = { workspaces: [workspaceId], agents: [agent] },
+  seedWatermark = true,
+) {
   const entered = deferred<ShadowScopeEnvelope>();
   const runtimeReply = deferred<unknown>();
   const completed = deferred<unknown>();
@@ -63,6 +71,7 @@ function fixture(initialClaim: ShadowScopeClaim = { workspaces: [workspaceId], a
   });
   const record = vi.fn((event: unknown) => completed.resolve(event));
   const shadow = new SessionScopeShadow({ runtime: () => runtime, request, record });
+  if (seedWatermark) shadow.observe({ boot, registry: 1, attribution: 1 });
   const key = {};
   const start = (operation: ShadowScopeOperation = "read-state", target = sessionId) =>
     shadow.begin(key, operation, target, authorize);
@@ -111,13 +120,14 @@ it.each<ShadowScopeOperation>(["read-state", "live", "capabilities", "events", "
   async (op) => {
     const f = fixture({ workspaces: "registered", expect: { workspaceId } });
     f.start(op);
+    expect(f.request).not.toHaveBeenCalled();
+    f.shadow.complete(f.key, true);
     expect(await f.entered).toEqual({
       host: {
         request: { operation: "catalog-scope", sessionId },
         scope: { workspaces: "registered", expect: { workspaceId } },
       },
     });
-    f.shadow.complete(f.key, true);
     expect(f.record).not.toHaveBeenCalled();
     f.settle(reply({ ...metadata, privateField: "ignore this field" }));
     expect(await f.completed).toEqual({
@@ -132,11 +142,28 @@ it.each<ShadowScopeOperation>(["read-state", "live", "capabilities", "events", "
 it("diagnoses allowed shadow reads when the existing route denies", async () => {
   const f = fixture();
   f.start();
-  await f.entered;
   f.shadow.complete(f.key, false);
+  await f.entered;
   f.settle(reply());
   expect(await f.completed).toMatchObject({ outcome: "shadow-wider" });
 });
+
+it.each(["in foreground", "during probe"] as const)(
+  "does not compare a different attribution version (%s)",
+  async (when) => {
+    const f = fixture();
+    f.start();
+    const move = () => f.shadow.observe({ boot, registry: 1, attribution: 2 });
+    if (when === "in foreground") move();
+    f.shadow.complete(f.key, false);
+    if (when === "during probe") {
+      await f.entered;
+      move();
+      f.settle(reply(metadata, binding, 1, 2));
+    } else expect(f.request).not.toHaveBeenCalled();
+    expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  },
+);
 
 it.each([
   { workspaces: ["other"] },
@@ -145,36 +172,31 @@ it.each([
 ] as const)("detects disallowed workspace, Agent and expected binding under %j", async (claim) => {
   const f = fixture(claim);
   f.start();
-  await f.entered;
   f.shadow.complete(f.key, true);
+  await f.entered;
   f.settle(reply());
   expect(await f.completed).toMatchObject({ outcome: "current-wider" });
 });
 
-it("checks both the old and current scope even if the host stamp stays the same", async () => {
+it("skips comparison when the claim changes even if the host stamp stays the same", async () => {
   const f = fixture();
   f.start();
-  await f.entered;
   f.scope({ workspaces: [] });
   f.shadow.complete(f.key, false);
-  f.settle(reply());
-  expect(await f.completed).toMatchObject({ outcome: "match" });
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(f.request).not.toHaveBeenCalled();
 });
 
 it.each([
   ["revoked", (f: ReturnType<typeof fixture>) => f.revoke()],
   ["epoch changed", (f: ReturnType<typeof fixture>) => f.bumpGrant()],
-] as const)("rechecks the device at comparison time when %s", async (_, change) => {
+] as const)("skips a probe when the device was %s before foreground egress", async (_, change) => {
   const f = fixture();
   f.start();
-  await f.entered;
-  f.settle(reply());
-  // Flush the ready shadow reply while the existing route is still pending.
-  await new Promise<void>(setImmediate);
-  expect(f.record).not.toHaveBeenCalled();
   change(f);
   f.shadow.complete(f.key, true);
-  expect(await f.completed).toMatchObject({ outcome: "current-wider" });
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+  expect(f.request).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -187,8 +209,8 @@ it.each([
 ] as const)("does not compare across %s after foreground egress", async (_, change) => {
   const f = fixture();
   f.start();
-  await f.entered;
   f.shadow.complete(f.key, true);
+  await f.entered;
   change(f);
   f.settle(reply());
   expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
@@ -199,41 +221,41 @@ it("does not read for an already revoked device", async () => {
   f.revoke();
   f.start();
   f.shadow.complete(f.key, false);
-  expect(await f.completed).toMatchObject({ outcome: "match" });
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
 it("does not dispatch after a revocation between observation and a queued probe", async () => {
   const f = fixture();
   f.start();
-  f.revoke();
   f.shadow.complete(f.key, false);
-  expect(await f.completed).toMatchObject({ outcome: "match" });
+  f.revoke();
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
 it("does not dispatch with an older scope when the host claim changes before the probe", async () => {
   const f = fixture();
   f.start();
-  f.scope({ workspaces: [] });
   f.shadow.complete(f.key, false);
-  expect(await f.completed).toMatchObject({ outcome: "match" });
+  f.scope({ workspaces: [] });
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
   expect(f.request).not.toHaveBeenCalled();
 });
 
 it.each([
-  ["workspace_not_authorized", "not-dispatched", "current-wider"],
-  ["access-changed", undefined, "current-wider"],
+  ["workspace_not_authorized", "not-dispatched", "inconclusive"],
+  ["access-changed", undefined, "inconclusive"],
   ["workspace_not_authorized", undefined, "inconclusive"],
   ["queue-full", "not-dispatched", "inconclusive"],
   ["session-image-unavailable", undefined, "inconclusive"],
 ] as const)(
-  "distinguishes the IPC fault %s (%s) from an ordinary failure",
+  "does not infer a stamped decision from IPC fault %s (%s)",
   async (detail, stage, outcome) => {
     const f = fixture();
     f.start();
-    await f.entered;
     f.shadow.complete(f.key, true);
+    await f.entered;
     f.reject(
       new RuntimeRequestError({
         code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
@@ -255,6 +277,7 @@ it.each([
   reply(metadata, { ...binding, canonical: "another-session-id" }),
   reply(metadata, { ...binding, requested: "another-request-id" }),
   reply(metadata, { ...binding, registered: false }),
+  reply(metadata, { ...binding, changed: true }),
   reply(metadata, binding, Number.NaN),
   { scope: reply().scope },
   { scope: reply().scope, result: undefined },
@@ -265,8 +288,8 @@ it.each([
   async (value) => {
     const f = fixture();
     f.start();
-    await f.entered;
     f.shadow.complete(f.key, true);
+    await f.entered;
     f.settle(value);
     expect(await f.completed).toEqual({
       kind: "session-scope-shadow",
@@ -276,11 +299,26 @@ it.each([
   },
 );
 
+it("uses the first proof only to establish a watermark for subsequent reads", async () => {
+  const f = fixture(undefined, false);
+  f.start();
+  f.shadow.complete(f.key, true);
+  await f.entered;
+  f.settle(reply());
+  expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
+
+  const next = deferred<unknown>();
+  f.record.mockImplementationOnce((event) => next.resolve(event));
+  f.start();
+  f.shadow.complete(f.key, true);
+  expect(await next.promise).toMatchObject({ outcome: "match" });
+});
+
 it("keeps unrelated RPC errors out of authorization comparisons", async () => {
   const transport = fixture();
   transport.start();
-  await transport.entered;
   transport.shadow.complete(transport.key, true);
+  await transport.entered;
   transport.reject(new Error("private transport error"));
   expect(await transport.completed).toEqual({
     kind: "session-scope-shadow",
@@ -292,11 +330,10 @@ it("keeps unrelated RPC errors out of authorization comparisons", async () => {
 it("does not compare a proof from a runtime that has restarted", async () => {
   const f = fixture();
   f.start();
-  await f.entered;
-  f.settle(reply());
-  await new Promise<void>(setImmediate);
-  f.runtime({ boot: "fixture-other-boot", capabilities: ["session-scope-proof"] });
   f.shadow.complete(f.key, true);
+  await f.entered;
+  f.runtime({ boot: "fixture-other-boot", capabilities: ["session-scope-proof"] });
+  f.settle(reply());
   expect(await f.completed).toMatchObject({ outcome: "inconclusive" });
 });
 
@@ -308,15 +345,15 @@ it.each([
   "ignores older notifications and checks both watermark counters (%s, %s)",
   async (registry, attribution, outcome) => {
     const f = fixture();
+    f.shadow.observe({ boot, registry: 3, attribution: 2 });
     f.start();
+    f.shadow.complete(f.key, true);
     await f.entered;
-    f.settle(reply(metadata, binding, registry, attribution));
-    await new Promise<void>(setImmediate);
     f.shadow.observe({ boot, registry: 3, attribution: 2 });
     f.shadow.observe({ boot, registry: 2, attribution: 1 });
     f.shadow.observe({ boot, registry: 10, attribution: "malformed" });
     f.shadow.observe({ boot: "different-boot", registry: 10, attribution: 10 });
-    f.shadow.complete(f.key, true);
+    f.settle(reply(metadata, binding, registry, attribution));
     expect(await f.completed).toMatchObject({ outcome });
   },
 );

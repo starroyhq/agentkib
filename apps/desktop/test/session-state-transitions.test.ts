@@ -392,7 +392,7 @@ describe("session state transitions", () => {
       reason: "stale-instance",
     });
     assert.deepEqual(
-      transitionSessionState(facts, { ...resume(facts), identity: { kind: "unreadable" } }),
+      transitionSessionState(facts, { ...resume(facts, null), identity: { kind: "unreadable" } }),
       { state: "refused", facts, reason: "state-unknown" },
     );
     assert.deepEqual(transitionSessionState(facts, automaticHandback(facts)), {
@@ -498,20 +498,32 @@ describe("session state transitions", () => {
     assert.equal(returned.facts.execution.owner, "terminal");
   });
 
-  it.each(["desktop", "remote"] as const)(
-    "lets %s users wait for handback while old input receipts remain unknown",
-    (surface) => {
+  it.each([
+    { surface: "desktop", capturedId: "previous-lease" },
+    { surface: "remote", capturedId: "previous-lease" },
+    { surface: "desktop", capturedId: null },
+    { surface: "remote", capturedId: null },
+  ] as const)(
+    "automatically returns an idle $surface session with old input receipts and lease $capturedId",
+    ({ surface, capturedId }) => {
       const pendingInputs = pending(
         { kind: "send", requestId: "old-send", side: "agentkib", phase: "dispatched" },
         { kind: "steer", requestId: "old-steer", side: "agentkib", phase: "dispatched" },
       );
-      const cold = managed({ surface, unknownCommands: pendingInputs });
-      const contested = applied(transitionSessionState(cold, resume(cold))).facts;
-      assert.deepEqual(deriveSessionState(contested).controls.send, {
+      const cold = managed({
+        surface,
+        unknownCommands: pendingInputs,
+        permitted: new Set(controls.filter((control) => control !== "handback")),
+      });
+      const contested = applied(transitionSessionState(cold, resume(cold, capturedId))).facts;
+      const state = deriveSessionState(contested);
+      assert.equal(state.controls.handback.state, surface === "remote" ? "hidden" : "disabled");
+      assert.deepEqual(state.controls.send, {
         state: "disabled",
         reason: "lease-contested",
         recoveries: [{ kind: "automatic", signal: "lease-change" }],
       });
+      assert.deepEqual(shortestPath(contested, "send", [automaticHandback]), ["handback"]);
       const uncertain = transitionSessionState(
         contested,
         automaticHandback(contested, { writer: "cleanup-unconfirmed" }),
@@ -526,6 +538,7 @@ describe("session state transitions", () => {
         { requestId: "old-steer", outcome: "unknown" },
       ]);
       assert.deepEqual(returned.facts.unknownCommands, pending());
+      assert.equal(returned.cancelledManagedTurnId, undefined);
       assert.equal(deriveSessionState(returned.facts).controls.send.state, "enabled");
     },
   );

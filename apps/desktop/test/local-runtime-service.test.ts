@@ -27,7 +27,10 @@ import {
   localRuntimePaths,
   type LocalRuntimePresence,
 } from "@agentkib/backend/local-runtime-ipc";
-import { serveLocalRuntime } from "@agentkib/backend/local-runtime-service";
+import {
+  LocalRuntimeScopeShadow,
+  serveLocalRuntime,
+} from "@agentkib/backend/local-runtime-service";
 import {
   BACKEND_INITIALIZE,
   BACKEND_PLAN_DISCOVERY,
@@ -589,6 +592,9 @@ describe("shared local runtime service", () => {
   it("keeps an in-flight shadow outside the foreground IPC limit and stall aliases", async () => {
     const runtime = await fixture();
     const desktop = await runtime.attach("desktop");
+    const disconnected = desktop.closed().then(() => {
+      throw new Error("The desktop IPC socket was closed by a shadow probe");
+    });
     const startedShadow = Promise.withResolvers<unknown>();
     const releaseShadow = Promise.withResolvers<void>();
     const startedForeground = Promise.withResolvers<void>();
@@ -619,19 +625,65 @@ describe("shared local runtime service", () => {
       },
     );
 
-    let now = performance.now();
-    vi.spyOn(performance, "now").mockImplementation(() => now);
+    // Observe the real admission result even when the daemon drops the optional
+    // reply to keep it out of the foreground output buffer.
+    const decisions = new EventEmitter();
+    const decide = LocalRuntimeScopeShadow.prototype.request;
+    vi.spyOn(LocalRuntimeScopeShadow.prototype, "request").mockImplementation(function (
+      this: LocalRuntimeScopeShadow,
+      ...args
+    ) {
+      const decision = decide.apply(this, args);
+      decisions.emit("decision", decision);
+      return decision;
+    });
+    const probe = (params: unknown) => {
+      const decision = once(decisions, "decision").then(([result]) => result);
+      const received = desktop
+        .request(LOCAL_RUNTIME_SCOPE_SHADOW, params)
+        .then((result) => ({ result }));
+      return Promise.race([decision, received, disconnected]);
+    };
+
+    // Receiving a required reply does not guarantee the server's write has
+    // completed, in particular when using a Windows named pipe.
+    const flushForeground = async () => {
+      const sent = Promise.withResolvers<void>();
+      const write = TLSSocket.prototype.write;
+      const observer = vi.spyOn(TLSSocket.prototype, "write").mockImplementation(function (
+        this: TLSSocket,
+        ...args
+      ) {
+        const [frame] = args;
+        if (
+          this !== desktop.socket &&
+          typeof frame === "string" &&
+          frame.includes('"app_version":')
+        )
+          return write.call(this, frame, (error) => (error ? sent.reject(error) : sent.resolve()));
+        return Reflect.apply(write, this, args);
+      });
+      try {
+        await Promise.race([
+          Promise.all([desktop.request(RUNTIME_METHODS.runtimeInfo), sent.promise]),
+          disconnected,
+        ]);
+      } finally {
+        observer.mockRestore();
+      }
+    };
+    await flushForeground();
     await expect(
-      desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, {
+      probe({
         host: { ...input.host, request: { ...input.host.request, operation: "events" } },
       }),
-    ).rejects.toThrow("Invalid parameters");
+    ).resolves.toMatchObject({ error: { code: -32602, message: "Invalid parameters" } });
     expect(shadows).toBe(0);
+    await flushForeground();
 
-    const disconnected = desktop.closed().then(() => {
-      throw new Error("The desktop IPC socket was closed by a shadow probe");
-    });
-    const shadow = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input);
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const shadow = probe(input);
     const foreground: Promise<unknown>[] = [];
     try {
       expect(await Promise.race([startedShadow.promise, shadow, disconnected])).toMatchObject({
@@ -641,28 +693,31 @@ describe("shared local runtime service", () => {
 
       // The next foreground request records a stall while the shadow probe is active.
       now += 2_201;
-      for (let index = 0; index < 127; index++)
-        foreground.push(desktop.request(RUNTIME_METHODS.workspaceSessions));
+      const batch: string[] = [];
+      for (let index = 0; index < 127; index++) {
+        foreground.push(
+          desktop.request(RUNTIME_METHODS.workspaceSessions, {}, (line) => batch.push(line)),
+        );
+      }
+      desktop.socket.write(batch.join(""));
       await Promise.race([startedForeground.promise, disconnected]);
 
-      const skipped = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input);
+      const skipped = probe(input);
       const foregroundAtLimit = desktop.request(RUNTIME_METHODS.runtimeInfo);
-      await expect(Promise.race([skipped, disconnected])).resolves.toBeNull();
+      await expect(skipped).resolves.toMatchObject({ result: null });
       await expect(Promise.race([foregroundAtLimit, disconnected])).resolves.toMatchObject({
         boot: desktop.handshake.boot,
       });
       releaseShadow.resolve();
-      await expect(Promise.race([shadow, disconnected])).resolves.toBe(true);
+      await expect(shadow).resolves.toMatchObject({ result: true });
       // Once the probe settles, existing foreground work still prevents a second probe.
-      await expect(
-        Promise.race([desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, input), disconnected]),
-      ).resolves.toBeNull();
+      await expect(probe(input)).resolves.toMatchObject({ result: null });
       expect(shadows).toBe(1);
     } finally {
       releaseShadow.resolve();
       releaseForeground.resolve();
     }
-    await Promise.all(foreground);
+    await Promise.race([Promise.all(foreground), disconnected]);
     await runtime.daemon.close();
     const diagnostics = await readRuntimeDiagnostics(runtime.dataDir);
     expect(diagnostics.recentStalls.flatMap(({ active }) => active)).toContainEqual({

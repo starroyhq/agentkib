@@ -1,6 +1,6 @@
 import { REMOTE_ERROR_CODES, REMOTE_ROUTE } from "@agentkib/runtime-protocol";
 import { snapshotField } from "./catalog-stream";
-import type { ShadowScopeOperation } from "./session-scope-shadow";
+import type { SessionScopeShadow, ShadowScopeOperation } from "./session-scope-shadow";
 
 const operations = new Map<string, ShadowScopeOperation>([
   [REMOTE_ROUTE.readState, "read-state"],
@@ -36,7 +36,7 @@ function validField(value: string | null, max = 256): value is string {
 }
 
 /** Only well-formed requests for the five enrolled GET routes generate a shadow request. */
-export function shadowReadInput(
+function shadowReadInput(
   path: string,
   url: URL,
 ): { operation: ShadowScopeOperation; sessionId: string } | undefined {
@@ -66,4 +66,30 @@ export function shadowCurrentDecision(status: number, data: unknown): boolean | 
     snapshotField(data, "status") === "unavailable" &&
     snapshotField(data, "reason") === REMOTE_ERROR_CODES.workspaceNotAuthorized
   );
+}
+
+export function beginShadowRead(
+  shadow: SessionScopeShadow | undefined,
+  key: object,
+  path: string,
+  url: URL,
+  authorize: () => {
+    stamp: string;
+    workspaces: readonly string[] | undefined;
+    allRegistered: boolean;
+    codexOnly: boolean;
+  },
+): void {
+  const candidate = shadow && shadowReadInput(path, url);
+  if (!shadow || !candidate) return;
+  shadow.begin(key, candidate.operation, candidate.sessionId, () => {
+    const { stamp, workspaces, allRegistered, codexOnly } = authorize();
+    return {
+      stamp,
+      claim: {
+        workspaces: allRegistered ? "registered" : (workspaces ?? []),
+        ...(codexOnly ? { agents: ["codex"] } : {}),
+      },
+    };
+  });
 }

@@ -133,7 +133,7 @@ import {
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
-import { shadowCurrentDecision, shadowReadInput } from "./session-scope-shadow-http";
+import { beginShadowRead, shadowCurrentDecision } from "./session-scope-shadow-http";
 import type { SessionScopeShadow } from "./session-scope-shadow";
 import type { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
@@ -6537,22 +6537,15 @@ export class WebAccessService {
     hash: string,
     codexOnly: boolean,
   ) {
-    const shadow = this.options.scopeShadow;
-    if (!shadow || this.options.acceptanceSessionId) return;
-    const candidate = shadowReadInput(path, url);
-    if (!candidate) return;
+    if (this.options.acceptanceSessionId) return;
     const lan = this.options.mode === "lan";
-    shadow.begin(res, candidate.operation, candidate.sessionId, () => {
+    beginShadowRead(this.options.scopeShadow, res, path, url, () => {
       const device = this.grant(hash, undefined, true);
       return {
         stamp: this.grantStamp(hash),
-        claim: {
-          workspaces:
-            lan || this.isFullAccess(device)
-              ? "registered"
-              : (this.config.allowedWorkspaceIds ?? []),
-          ...(lan || codexOnly ? { agents: ["codex"] } : {}),
-        },
+        workspaces: this.config.allowedWorkspaceIds,
+        allRegistered: lan || this.isFullAccess(device),
+        codexOnly: lan || codexOnly,
       };
     });
   }

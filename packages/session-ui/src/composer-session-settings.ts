@@ -98,13 +98,15 @@ export function confirmsComposerSettings(
         permissionMode: defaults.permissionMode,
       }
     : pending;
+  const resolvedModel = (id: string) =>
+    settings.options.models.find((item) => item.id === id)?.resolvedModel ?? id;
   return (
     (expected.model === undefined ||
       current.modelId === expected.model ||
       (prepared &&
         !!current.modelId &&
-        settings.options.models.find((item) => item.id === expected.model)?.resolvedModel ===
-          current.modelId)) &&
+        current.modelId !== "default" &&
+        resolvedModel(expected.model) === resolvedModel(current.modelId))) &&
     (expected.effort === undefined ||
       (prepared && expected.effort === null
         ? selected !== undefined && selected.effort === undefined

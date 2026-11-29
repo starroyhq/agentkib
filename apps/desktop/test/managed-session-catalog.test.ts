@@ -251,7 +251,10 @@ function fixture(
     return (await web.request({ operation: "catalog" })) as Catalog;
   }
   async function pairedCatalog() {
-    return projectPairedManagedSessions(store, readers, root, store.sessions.list("workspace"));
+    const result = await projectPairedManagedSessions(
+      store, readers, root, store.sessions.list("workspace"),
+    );
+    return result.sessions;
   }
   async function startRemote() {
     mkdirSync(path.join(root, "remote"));
@@ -1392,6 +1395,27 @@ describe("managed directory ownership", () => {
         .every((record) => record.origin === "execution"),
     ).toBe(true);
     expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("classifies a verified native alias without treating conflicting ledger candidates as proof", async () => {
+    const f = fixture();
+    f.addNative(f.owner.native_id!, "vscode");
+    f.sync();
+    f.saveOwners([f.owner]);
+    const indexed = f.store.sessions.id("codex", f.owner.native_id!);
+    const claude = { catalogScopes: () => [] };
+    expect(await f.web.catalogScope(indexed, claude)).toEqual({ handled: true, session: null });
+    expect(await f.web.catalogScope(indexed, claude, false, true)).toEqual({
+      handled: true,
+      session: null,
+      refusal: "alias",
+    });
+
+    f.saveOwners([{ ...f.owner, id: "other-managed-owner" }]);
+    expect(await f.web.catalogScope(indexed, claude, false, true)).toEqual({
+      handled: true,
+      session: null,
+    });
   });
 
   it("checks only the requested Codex identity for peer history and rejects ambiguous aliases", async () => {

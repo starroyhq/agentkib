@@ -4,7 +4,7 @@ import { createServer, request, Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HISTORY_SEARCH_METHODS } from "@agentkib/runtime-protocol";
 import { HOSTED_ORIGIN, WebAccessService } from "./service";
 
@@ -200,6 +200,22 @@ it("keeps LAN reads under existing workspaces and sends under the separate send 
   expect((await http("/history/search", undefined, "OPTIONS")).status).toBe(204);
   expect((await http("/history/configure", undefined, "OPTIONS")).status).toBe(403);
   expect((await service.localRequest("/history/configure", { enabled: true })).status).toBe(404);
+});
+
+it("preserves the public history scope digest for an authorized device", async () => {
+  await pair(false);
+  const { status, body } = await http("/access");
+  expect(status).toBe(200);
+  expect(body).toMatchObject({
+    status: "approved",
+    historySearch: true,
+    device: { send: false },
+  });
+  expect(body.historySearchScope).toBe(
+    createHash("sha256")
+      .update(JSON.stringify([bootId, body.device, ["w"]]))
+      .digest("hex"),
+  );
 });
 const sendInput = () => ({
   sessionId: "target",

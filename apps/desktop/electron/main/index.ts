@@ -45,6 +45,7 @@ import {
   type RuntimeStopReason,
 } from "./runtime-host";
 import { RuntimeRouter } from "./runtime-router";
+import { resolveRuntimeLoginShell } from "./runtime-login-shell";
 import { resolveDesktopRuntimeProfile } from "./application-data-dir";
 import { createLocalRuntimeTransport } from "./local-runtime-transport";
 import { createUtilityTransport } from "./utility-runtime-transport";
@@ -308,6 +309,7 @@ async function startStoreRuntime(): Promise<void> {
 
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
+  const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
   await registerRendererProtocol();
   allowLocalPreviewFraming(
     session.defaultSession,
@@ -326,6 +328,9 @@ async function startApplication(): Promise<void> {
   notificationLocale = normalizeSystemLocale(app.getLocale());
   const notificationPolicy = new NotificationPolicyStore(webDataDir);
   await notificationPolicy.initialize();
+  const loginShell = await runtimeLoginShell;
+  if (loginShell.failure)
+    webRequestTrace.record({ kind: "runtime-shell-environment", reason: loginShell.failure });
   const typescriptHost = new DesktopRuntimeHost({
     executablePath: path.join(__dirname, "backend.cjs"),
     clientVersion: app.getVersion(),
@@ -337,7 +342,7 @@ async function startApplication(): Promise<void> {
             electronPath: process.execPath,
           })
       : createUtilityTransport,
-    environment: runtimeEnvironment(shared, webDataDir),
+    environment: { ...loginShell.environment, ...runtimeEnvironment(shared, webDataDir) },
   });
   const selectedRuntimeHost: RuntimeHost = new RuntimeRouter(typescriptHost, profile.dataDir);
   runtimeHost = selectedRuntimeHost;

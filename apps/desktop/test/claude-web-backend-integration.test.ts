@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import {
   appendFileSync,
@@ -63,6 +63,7 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
+import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import conversationBlockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
@@ -889,6 +890,57 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
     }, 10_000);
 
+    it.for(["desktop", "web"] as const)(
+      "sends a full 200,000-character message to the managed Claude process from %s",
+      async (channel, { signal }) => {
+        const sessionId = await create();
+        const text = "长报告正文".repeat(40_000);
+        const bytes = Buffer.byteLength(text);
+        const digest = (input: string) => createHash("sha256").update(input).digest("hex");
+        expect(bytes).toBe(600_000);
+        const requestId = randomUUID();
+        const body = {
+          bootId,
+          sessionId,
+          requestId,
+          expectedRevision: (await live(sessionId)).revision,
+          text,
+        };
+        const { promise: completed, resolve: complete } = Promise.withResolvers<boolean>();
+        const cancel = () => complete(false);
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", cancel, { once: true });
+        const publish = SessionStreamHub.prototype.publish;
+        const published = vi
+          .spyOn(SessionStreamHub.prototype, "publish")
+          .mockImplementation(function (id, type, payload, live, textItem) {
+            publish.call(this, id, type, payload, live, textItem);
+            if (
+              id === sessionId &&
+              type === "item-upsert" &&
+              payload.turn_id === requestId &&
+              (payload.turn_meta as { outcome?: string } | undefined)?.outcome === "completed"
+            )
+              complete(true);
+          });
+        try {
+          const sent =
+            channel === "desktop"
+              ? await service.localRequest("/send", body)
+              : await http("/send", body);
+          expect(sent).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+          expect(await completed).toBe(true);
+          const inputs = frames().filter((row) => row.type === "user");
+          expect(inputs.map((row) => [row.uuid, digest(row.message.content)])).toEqual([
+            [requestId, digest(text)],
+          ]);
+        } finally {
+          published.mockRestore();
+          signal?.removeEventListener("abort", cancel);
+        }
+      },
+    );
+
     it("acknowledges a dispatched first message before Claude creates its config directory", async () => {
       const config = environment.CLAUDE_CONFIG_DIR!;
       rmSync(config, { recursive: true });
@@ -1527,6 +1579,67 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await idle(sessionId);
     });
 
+    it.each([false, true])(
+      "refreshes a missing or expired native catalog before changing the model (prepared: %s)",
+      async (prepared) => {
+        const sessionId = await create();
+        if (prepared) {
+          const response = await prepareSettings(sessionId);
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+          expect(response.body.options.models).toContainEqual(
+            expect.objectContaining({ id: "low-model" }),
+          );
+        }
+        const now = Date.now.bind(Date);
+        const expiry = prepared
+          ? vi.spyOn(Date, "now").mockImplementation(() => now() + 30_001)
+          : undefined;
+        try {
+          const passive = await http(`/managed/settings?sessionId=${sessionId}`);
+          expect(passive.body.options.models).toEqual([]);
+          const changed = await action(sessionId, "settings", { model: "low-model" });
+          expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+          expect(
+            (await http(`/managed/settings?sessionId=${sessionId}`)).body.selected,
+          ).toMatchObject({
+            modelId: "low-model",
+          });
+          expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(
+            prepared ? 2 : 1,
+          );
+          expect(frames().filter((row) => row.type === "user")).toEqual([]);
+        } finally {
+          expiry?.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "can change the model after an acknowledged catalog probe's cleanup is unconfirmed",
+      async () => {
+        const sessionId = await create();
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockRejectedValue(new Error("fixture: catalog probe cleanup unconfirmed"));
+        try {
+          const response = await prepareSettings(sessionId);
+          expect(response.status).toBeGreaterThanOrEqual(400);
+          expect(cleanup).toHaveBeenCalled();
+          const changed = await action(sessionId, "settings", { model: "low-model" });
+          expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+          expect(
+            (await http(`/managed/settings?sessionId=${sessionId}`)).body.selected,
+          ).toMatchObject({
+            modelId: "low-model",
+          });
+          expect(frames().filter((row) => row.request?.subtype === "initialize")).toHaveLength(1);
+          expect(frames().filter((row) => row.type === "user")).toEqual([]);
+        } finally {
+          cleanup.mockRestore();
+        }
+      },
+    );
+
     it("keeps isolated settings catalogue preparation out of target session events", async () => {
       const sessionId = await create();
       const subscription = await rpc("sessions.subscribe", { sessionId });
@@ -1838,7 +1951,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "clears an incompatible effort when selecting %s without resetting permissions",
       async (model) => {
         const sessionId = await create();
-        await prepareSettings(sessionId);
+        const prepared = await prepareSettings(sessionId);
+        expect(prepared.status, JSON.stringify(prepared.body)).toBe(200);
+        expect(prepared.body.options.models).toContainEqual(expect.objectContaining({ id: model }));
         const configured = await action(sessionId, "settings", {
           model: "fixture-model",
           effort: "high",
@@ -2142,28 +2257,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         workspace.replace(/[^a-zA-Z0-9]/g, "-"),
       );
       mkdirSync(project, { recursive: true });
-      const initialMessage = randomUUID();
       const transcript = join(project, `${nativeId}.jsonl`);
-      const terminalTurn =
-        [
-          {
-            type: "user",
-            uuid: initialMessage,
-            message: { role: "user", content: "Existing offline terminal turn" },
-          },
-          {
-            type: "assistant",
-            uuid: randomUUID(),
-            parentUuid: initialMessage,
-            message: {
-              role: "assistant",
-              model: "fixture-model",
-              stop_reason: "end_turn",
-              content: [{ type: "text", text: "Existing offline terminal reply" }],
-            },
-          },
-          { type: "permission-mode", permissionMode: "plan" },
-        ]
+      const transcriptRows = (rows: readonly Record<string, unknown>[]) =>
+        rows
           .map((row) =>
             JSON.stringify({
               sessionId: nativeId,
@@ -2173,10 +2269,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }),
           )
           .join("\n") + "\n";
+      const turn = (parentUuid: string | null, answerId: string) => {
+        const userId = randomUUID();
+        return transcriptRows([
+          {
+            type: "user",
+            uuid: userId,
+            parentUuid,
+            message: { role: "user", content: "Existing offline terminal turn" },
+          },
+          {
+            type: "assistant",
+            uuid: answerId,
+            parentUuid: userId,
+            message: {
+              role: "assistant",
+              model: "fixture-model",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: "Existing offline terminal reply" }],
+            },
+          },
+          { type: "permission-mode", permissionMode: "plan" },
+        ]);
+      };
+      const firstAnswer = randomUUID();
+      const terminalTurn = turn(null, firstAnswer);
       writeFileSync(transcript, terminalTurn);
       if (largeHistory) {
+        // Claude compaction starts the current physical chain after the large prefix.
+        const boundaryId = randomUUID();
+        const summaryId = randomUUID();
+        const compacted = transcriptRows([
+          {
+            type: "system",
+            subtype: "compact_boundary",
+            uuid: boundaryId,
+            parentUuid: null,
+            logicalParentUuid: firstAnswer,
+          },
+          {
+            type: "user",
+            uuid: summaryId,
+            parentUuid: boundaryId,
+            isCompactSummary: true,
+            message: { role: "user", content: "Existing context summary" },
+          },
+        ]);
         truncateSync(transcript, typeof largeHistory === "number" ? largeHistory : 300 * 1024 ** 2);
-        appendFileSync(transcript, "\n" + terminalTurn);
+        appendFileSync(transcript, "\n" + compacted + turn(summaryId, randomUUID()));
       }
       writeFileSync(
         join(data, "preferences.json"),

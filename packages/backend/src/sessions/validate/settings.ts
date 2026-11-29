@@ -94,10 +94,9 @@ export function validateProviderSettings(
     if (!available(writable?.[key]))
       throw new ControlValidationError(409, REMOTE_ERROR_CODES.settingUnavailable);
   };
+  const matchModel = (name: string) => policy.matchModel?.(name, state.models ?? []) ?? name;
   const typedModel = settingField(body.model);
-  const model = typedModel
-    ? (policy.matchModel?.(typedModel, state.models ?? []) ?? typedModel)
-    : typedModel;
+  const model = typedModel ? matchModel(typedModel) : typedModel;
   const effort = settingField(body.effort, policy.clearEffort);
   const mode = settingField(body.mode, policy.clearMode);
   const serviceTier = settingField(body.serviceTierId, policy.clearServiceTier);
@@ -110,7 +109,8 @@ export function validateProviderSettings(
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedModel);
     params.model = model;
   }
-  const effectiveModel = model ?? currentModel;
+  const effectiveModel =
+    model ?? (typeof currentModel === "string" ? matchModel(currentModel) : undefined);
   const selectedModel =
     state.models?.find((item) => item.id === effectiveModel) ??
     (policy.resolvedModel && effectiveModel

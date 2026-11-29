@@ -1,5 +1,8 @@
 import { expect, test } from "claude-code/testing";
-import { CLAUDE_BRIDGE_COMPATIBILITY } from "../hooks/compatibility.js";
+import {
+  CLAUDE_BRIDGE_COMPATIBILITY,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+} from "../hooks/compatibility.js";
 import {
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
@@ -100,10 +103,12 @@ async function connectedBridgeFixture(
   const receipts = previous?.receipts ?? new Map<string, unknown>();
   const messages = previous?.messages ?? [];
   const polls: Value[] = [];
+  const results: Value[] = [];
   const lostLeadCalls: Value[] = [];
   let failPoll = false;
   let reconnects = 0;
   let reports: Array<{ id: string; text: string }> = [];
+  let commands: Value[] = [];
   let toolsRegistrationId: string | undefined;
   let tools = [
     { name: "worker_list", description: "List workers.", inputSchema: { type: "object" } },
@@ -169,7 +174,7 @@ async function connectedBridgeFixture(
             ok: true,
             status: 200,
             text: JSON.stringify({
-              commands: [],
+              commands: commands.splice(0),
               lead: {
                 tools,
                 toolsRegistrationId,
@@ -178,6 +183,7 @@ async function connectedBridgeFixture(
             }),
           };
         }
+        if (url.endsWith("/results")) results.push(body);
         if (url.endsWith("/events"))
           snapshots.push(
             ...body.events
@@ -226,6 +232,7 @@ async function connectedBridgeFixture(
     poll: timers[1],
     dispatch: timers[2],
     polls,
+    results,
     lostLeadCalls,
     receipts,
     messages,
@@ -237,6 +244,9 @@ async function connectedBridgeFixture(
     },
     offer(values: typeof reports) {
       reports = values;
+    },
+    offerCommand(command: Value) {
+      commands = [command];
     },
     offerTools(id: string, names: string[]) {
       toolsRegistrationId = id;
@@ -250,6 +260,42 @@ async function connectedBridgeFixture(
     },
   };
 }
+
+test("submits a negotiated 600,000-byte prompt exactly once and refuses it on an older Runtime", async () => {
+  const text = "长报告正文".repeat(40_000);
+  for (const supportsLongMessages of [true, false]) {
+    const fixture = await connectedBridgeFixture(
+      supportsLongMessages ? [CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE] : [],
+    );
+    const inputs: string[] = [];
+    fixture.submit(async (nativeText) => {
+      inputs.push(nativeText);
+      await fixture.run("prompt.submit", {
+        origin: { kind: "plugin", name: "agentkib-bridge" },
+        text: nativeText,
+      });
+      await fixture.run("turn.start", { turnId: crypto.randomUUID(), text: nativeText });
+      return { text: nativeText };
+    });
+    const command = {
+      commandId: crypto.randomUUID(),
+      requestId: crypto.randomUUID(),
+      kind: "send",
+      expectedRevision: fixture.snapshots.at(-1)?.revision,
+      text,
+    };
+    fixture.offerCommand(command);
+    await fixture.poll();
+    fixture.offerCommand(command);
+    await fixture.poll();
+    expect(inputs.length).toBe(supportsLongMessages ? 1 : 0);
+    expect(fixture.results.map(({ status }) => status)).toEqual(
+      supportsLongMessages ? ["accepted", "accepted"] : ["rejected", "rejected"],
+    );
+    if (supportsLongMessages) expect(inputs[0] === text).toBe(true);
+    else expect(fixture.results[0]?.reason).toBe("invalid-text");
+  }
+});
 
 const RECEIPT_FEATURES = ["lead-tools", "lead-report-acks"];
 

@@ -410,6 +410,46 @@ describe("host workspace registry routes", () => {
     },
   );
 
+  it("bounds queued detail frames while the stream writer waits for scope.version", async () => {
+    const host = await createHost("host");
+    const stream = await openStream(host);
+    const verifying = deferred();
+    const release = deferred();
+    beforeVersionRead.mockImplementationOnce(async () => {
+      verifying.resolve();
+      await release.promise;
+    });
+    try {
+      notifyAdvance(host.runtime, "registry");
+      await verifying.promise;
+      const pendingNotice = host.scopeReplica()!.pendingRegistrationNotice;
+      expect(pendingNotice).toBeDefined();
+
+      for (let seq = 1; seq <= 514; seq++) {
+        host.hub.notification(SESSION_EVENT_NOTIFICATION, {
+          protocolVersion: CONVERSATION_PROTOCOL_VERSION,
+          subscriptionId: "host-1",
+          sessionId,
+          runtimeBootId: registry.boot,
+          epoch: "epoch",
+          seq,
+          cursor: `epoch:${seq}`,
+          type: "text-delta",
+          payload: { text: "Fixture frame behind registration", offset: seq - 1 },
+        });
+      }
+
+      const frames = await stream.readThrough(REMOTE_ERROR_CODES.streamBackpressure);
+      expect(frames).toContain("event: unavailable");
+      expect(frames).not.toContain("Fixture frame behind registration");
+      expect(host.methods).toContain(RUNTIME_METHODS.sessionsUnsubscribe);
+      expect(host.scopeReplica()!.pendingRegistrationNotice).toBe(pendingNotice);
+    } finally {
+      release.resolve();
+      await stream.close();
+    }
+  });
+
   it("preserves an in-flight result notification across registration with the same digest", async () => {
     const host = await createHost("host", { pushRelay: true });
     const publicKey = generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!;

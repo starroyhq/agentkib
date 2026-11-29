@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
+import { SESSION_MESSAGE_LIMITS, type ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import { truncateUtf8 } from "../../session-event-values";
 
 export type JsonObject = Record<string, any>;
@@ -100,7 +100,7 @@ export function parseClaudeFrame(line: string | Buffer): JsonObject {
 
 export function validateClaudeContent(content: unknown): void {
   if (typeof content === "string") {
-    if (!content.trim() || Buffer.byteLength(content) > 128 * 1024)
+    if (!content.trim() || Buffer.byteLength(content) > SESSION_MESSAGE_LIMITS.bytes)
       throw new Error("invalid Claude text");
     return;
   }
@@ -139,6 +139,6 @@ export function validateClaudeContent(content: unknown): void {
     if (!valid) throw new Error("Claude image format mismatch");
     imageBytes += bytes.length;
   }
-  if (textBytes > 128 * 1024) throw new Error("Claude text exceeds 128 KiB");
+  if (textBytes > SESSION_MESSAGE_LIMITS.bytes) throw new Error("invalid Claude text");
   if (imageBytes > 12 * 1024 * 1024) throw new Error("Claude images exceed 12 MiB");
 }

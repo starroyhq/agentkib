@@ -179,7 +179,6 @@ import {
   REMOTE_ERROR_CONTRACT,
   HISTORY_SEARCH_METHODS,
   RUNTIME_METHODS,
-  SESSION_EVENT_NOTIFICATION,
   sessionCollection,
   managedAgentOf,
   type SessionApprovalAuditContext,
@@ -190,7 +189,12 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { SessionStreamHub } from "./session-stream";
+import {
+  invalidatesContent,
+  reconcilingSessionSnapshot,
+  SessionStreamHub,
+  sessionStreamNotifier,
+} from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -288,7 +292,7 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
-  #catalogRead = new SessionCatalogRead();
+  #catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
@@ -375,7 +379,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
-    this.#catalogRead = new SessionCatalogRead();
+    this.#catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
@@ -908,8 +912,7 @@ export class TypeScriptBackend {
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
-            isSessionObserved: (sessionId) =>
-              this.#sessionStream?.hasSubscribers(sessionId) ?? false,
+            isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
@@ -1339,6 +1342,8 @@ export class TypeScriptBackend {
                 : { sessionId, status: "unsupported" };
             // Optional child summaries must not fail the stream or keep an unverified count.
             delete live.subagents;
+            const checking = reconcilingSessionSnapshot(live);
+            if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
@@ -1414,14 +1419,13 @@ export class TypeScriptBackend {
               ),
             };
           },
-          (event) => {
-            this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (event.type === "invalidate") this.#historySearch?.refresh(event.sessionId);
-          },
+          sessionStreamNotifier(this.notify, (id) => this.#historySearch?.refresh(id)),
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
             this.#claudeManaged?.observeSession(sessionId);
           },
+          () => this.#scope.stamp(),
+          (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
         this.#remoteAgent = new RemoteAgent(
           dataDir,
@@ -2909,18 +2913,18 @@ export class TypeScriptBackend {
     };
     if (!host?.scope) return dispatch();
     const store = this.#store!;
-    const registeredPath = (id: string) =>
-      this.#store === store ? store.workspaces.registrationPath(id) : undefined;
+    const registration = (id: string) =>
+      this.#store === store ? store.workspaces.scopeRegistration(id) : undefined;
     return runScopedSession(
       {
         stamp: () => this.#scope.stamp(),
-        registeredPath,
+        registration,
         watch: ({ workspaceId, session, nativeId }) =>
           watchScopeTarget(
             this.#scope,
             store,
             this.#dataDir!,
-            () => registeredPath(workspaceId),
+            () => registration(workspaceId) || undefined,
             session,
             nativeId,
             (id) => this.#claudeManaged?.savedScope(id),
@@ -2928,7 +2932,7 @@ export class TypeScriptBackend {
         session: (id, captureNative) =>
           this.#withWebRead(async (owner) =>
             checkedCatalogScope(
-              await owner.catalogScope(id, this.#claudeManaged!, captureNative),
+              await owner.catalogScope(id, this.#claudeManaged!, captureNative, true),
               store.sessions.get(id),
               this.#claudeManaged!.savedScope(id),
               this.#dshBridge?.boundScope(id),
@@ -3676,7 +3680,6 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-
   #currentActivitySubagents(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3685,7 +3688,6 @@ export class TypeScriptBackend {
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
-
   #publishSession(
     sessionId: string,
     type: SessionStreamEvent["type"],
@@ -3694,18 +3696,16 @@ export class TypeScriptBackend {
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
   ) {
-    if (type === "invalidate") {
+    const contentInvalidated = invalidatesContent(type, payload.domains);
+    if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);
       this.#activitySnapshots.invalidate(sessionId || undefined);
       this.#snapshotHistory?.invalidate(sessionId || undefined);
       // Claude's completion already invalidates the catalog via read-state recording.
-      if (
-        !catalogFromBridge &&
-        Array.isArray(payload.domains) &&
-        payload.domains.includes("catalog")
-      )
+      const { domains } = payload;
+      if (!catalogFromBridge && Array.isArray(domains) && domains.includes("catalog"))
         this.#catalogChanged();
-    } else {
+    } else if (type !== "invalidate") {
       const state = live ?? payload;
       this.#childSnapshots.publish(sessionId, state);
       // CLI notifications can have partial child lists. Keep the children
@@ -3729,7 +3729,7 @@ export class TypeScriptBackend {
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
-      type === "invalidate" ||
+      contentInvalidated ||
       (type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )

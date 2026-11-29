@@ -11,6 +11,7 @@ export * from "./agents";
 export * from "./session-providers";
 export * from "./session-catalog";
 export * from "./session-state-negotiation";
+export * from "./session-message";
 export * from "./session-plan-progress";
 export * from "./session-interactions";
 export * from "./session-notification-interactions";

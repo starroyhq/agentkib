@@ -6,6 +6,8 @@ import { z } from "zod";
 import {
   REMOTE_ERROR_CODES,
   SESSION_COLLECTIONS,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
   sessionCollection,
 } from "@agentkib/runtime-protocol";
 import {
@@ -27,7 +29,7 @@ import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evi
 import type { ConversationImage } from "../../session-events";
 import type { SessionIndex } from "../../session-index";
 import {
-  managedCatalogAliases,
+  indexedCodexIdentity,
   managedRecordSchema,
   readManagedCatalog,
 } from "./managed-session-catalog";
@@ -5608,7 +5610,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (
           typeof value.text !== "string" ||
           !value.text.trim() ||
-          Buffer.byteLength(value.text) > 16_384
+          !sessionMessageFits(value.text, SESSION_MESSAGE_LIMITS.bytes)
         )
           throw new Error("invalid-text-input");
         textBytes += Buffer.byteLength(value.text);
@@ -5673,7 +5675,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         result.push({ type: "skill", ...match });
       } else throw new Error("unsupported-input-type");
     }
-    if (textBytes > 128 * 1024) throw new Error("input-too-large");
+    if (textBytes > SESSION_MESSAGE_LIMITS.bytes) throw new Error("input-too-large");
     return result;
   }
 
@@ -6271,16 +6273,21 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   /** Resolve only this catalog row and verify native ownership before returning its scope. */
-  async indexedCodexCatalogScope(sessionId: string) {
+  async indexedCodexCatalogScope(sessionId: string, includeRefusal = false) {
     const generation = this.host.indexGeneration();
     const scope = this.#registeredIndexedCodexScope(sessionId, false);
-    if (!scope || !(await this.#distinctIndexedCodexIdentity(sessionId, "catalog"))) return null;
+    if (!scope) return { session: null };
+    const { dataDir, store, sessions } = this.host;
+    const identity = await indexedCodexIdentity(dataDir, store, sessions, sessionId, "catalog");
+    if (identity === "unverified" || (identity === "alias" && !includeRefusal))
+      return { session: null };
     if (
       generation !== this.host.indexGeneration() ||
       JSON.stringify(scope) !== JSON.stringify(this.#registeredIndexedCodexScope(sessionId, false))
     )
-      return null;
-    return { id: sessionId, workspace_id: scope[0], agent: this.agent };
+      return { session: null };
+    if (identity === "alias") return { session: null, refusal: identity };
+    return { session: { id: sessionId, workspace_id: scope[0], agent: this.agent } };
   }
 
   async #indexedCodexEventScope(
@@ -6288,7 +6295,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     resolve = () => this.host.sessions.resolve(sessionId),
   ): Promise<string | null> {
     const scope = this.#registeredIndexedCodexScope(sessionId, true);
-    return scope && (await this.#distinctIndexedCodexIdentity(sessionId, "events", resolve))
+    const { dataDir, store, sessions } = this.host;
+    return scope &&
+      (await indexedCodexIdentity(dataDir, store, sessions, sessionId, "events", resolve)) ===
+        "distinct"
       ? JSON.stringify(scope)
       : null;
   }
@@ -6310,33 +6320,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return typeof workspace === "string"
       ? ([row.workspace_id, workspace, row.created_at] as const)
       : null;
-  }
-
-  async #distinctIndexedCodexIdentity(
-    sessionId: string,
-    purpose: "catalog" | "events",
-    resolve = () => this.host.sessions.resolve(sessionId),
-  ): Promise<boolean> {
-    const catalog = readManagedCatalog(this.host.dataDir);
-    // An incomplete ledger cannot attest that the indexed ID is safe to open directly.
-    if (!catalog.complete || catalog.records.some((record) => record.id === sessionId))
-      return false;
-    if (catalog.records.some((record) => record.native_id)) {
-      const source = await resolve();
-      const ref = source.native.native_ref.toLowerCase();
-      const candidates = catalog.records.filter(
-        (record) => record.native_id?.toLowerCase() === ref,
-      );
-      if (purpose === "catalog" && candidates.length > 1) return false;
-      if (candidates.length) {
-        const aliases = await managedCatalogAliases(this.host.store, this.host.sessions, {
-          records: candidates,
-          complete: true,
-        });
-        if ([...aliases.values()].some((owned) => owned.has(sessionId))) return false;
-      }
-    }
-    return true;
   }
 
   async live(sessionId: string, enabled: boolean) {
@@ -8351,7 +8334,7 @@ function followerInput(
         Object.keys(value).some((key) => !["type", "text", "text_elements"].includes(key)) ||
         typeof value.text !== "string" ||
         !value.text.trim() ||
-        Buffer.byteLength(value.text, "utf8") > 16_384 ||
+        !sessionMessageFits(value.text) ||
         (value.text_elements !== undefined &&
           (!Array.isArray(value.text_elements) || value.text_elements.length !== 0))
       )
@@ -8385,7 +8368,7 @@ function followerInput(
       projected.push({ type: "localImage", path: resolved });
     }
   }
-  if (textBytes > 16_384) throw new Error("text-too-large");
+  if (textBytes > SESSION_MESSAGE_LIMITS.legacyBytes) throw new Error("text-too-large");
   if (Buffer.byteLength(JSON.stringify(projected), "utf8") > 64 * 1024)
     throw new Error("invalid-input-size");
   return projected;

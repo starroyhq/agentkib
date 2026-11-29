@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
   type SessionProvider,
@@ -58,9 +58,12 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     const options: NativeRequest = async (value) =>
       withProviderCapabilities(
         this,
-        (await this.bridge?.createOptions(value.includeModels === true)) ?? {
-          available: false,
-          reason: "platform-unsupported",
+        {
+          ...((await this.bridge?.createOptions(value.includeModels === true)) ?? {
+            available: false,
+            reason: "platform-unsupported",
+          }),
+          messageTextLimitBytes: SESSION_MESSAGE_LIMITS.legacyBytes,
         },
         true,
       );
@@ -114,7 +117,10 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     includeModels?: boolean;
   }) {
     if (!this.bridge) throw new Error("session-unavailable");
-    return this.bridge.createOptions(workspaceId !== undefined || includeModels === true);
+    return {
+      ...(await this.bridge.createOptions(workspaceId !== undefined || includeModels === true)),
+      messageTextLimitBytes: SESSION_MESSAGE_LIMITS.legacyBytes,
+    };
   }
 
   async create(fields: Record<string, unknown>) {

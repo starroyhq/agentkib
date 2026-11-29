@@ -14,6 +14,7 @@ import { homeKeys } from "@/features/home/home-query";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionViewStore } from "./session-view-store";
 import { SessionHubProvider, useSessionHub } from "./SessionHubContext";
+import { SessionDirectoryNotices } from "./SessionSourceNotices";
 
 const doubles = vi.hoisted(() => ({
   navigate: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock("@/core/api", () => ({
     workspaceSessions: vi.fn(),
     workspaceSessionStatus: vi.fn(),
     refreshWorkspaceSessions: vi.fn(),
+    agentInstallations: vi.fn(),
   },
 }));
 vi.mock("@/features/remote/remote-catalog-store", () => ({
@@ -92,7 +94,7 @@ function Consumer() {
       <output data-testid="usable">{String(hub.usable)}</output>
       <output data-testid="loading">{String(hub.loading)}</output>
       <output data-testid="refreshing">{String(hub.refreshing)}</output>
-      {hub.catalogError && <p role="alert">{hub.catalogError}</p>}
+      <SessionDirectoryNotices />
       <button onClick={() => void hub.refresh()}>Refresh directory</button>
       {hub.sessions.map((session) => (
         <div data-testid="directory-row" key={session.id}>
@@ -103,7 +105,7 @@ function Consumer() {
     </>
   );
 }
-function setup() {
+function setup(initialResponse?: DesktopConversationResponse) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   client.setQueryData(homeKeys.workspaces(), [workspace]);
@@ -112,6 +114,7 @@ function setup() {
     status: 200,
     body: { workspaces: [workspace], sessions: [cached], indexEnabled: true },
   }));
+  if (initialResponse) request.mockResolvedValueOnce(initialResponse);
   const bridge: DesktopConversationBridge = {
     request,
     upload: vi.fn(async () => ({ status: 400, body: {} })),
@@ -142,6 +145,7 @@ beforeEach(() => {
   vi.mocked(api.workspaceSessions).mockResolvedValue([cached]);
   vi.mocked(api.workspaceSessionStatus).mockResolvedValue([]);
   vi.mocked(api.refreshWorkspaceSessions).mockResolvedValue([cached]);
+  vi.mocked(api.agentInstallations).mockResolvedValue([]);
   useAppStore.getState().setRuntime({ session_index_enabled: true } as RuntimeInfo);
   useSessionViewStore.getState().resetFilters();
   useSessionViewStore.getState().setCreatingConversation(false);
@@ -199,11 +203,32 @@ describe("real desktop catalog and selection refresh composition", () => {
     );
     request.mockRejectedValueOnce(new Error("temporary catalog failure"));
     fireEvent.click(screen.getByRole("button", { name: "Refresh directory" }));
-    await screen.findByRole("alert");
+    await waitFor(() => expect(screen.getByTestId("refreshing")).toHaveTextContent("false"));
+    expect(screen.queryByText("sessions.catalogReadUnavailable")).toBeNull();
     expect(screen.getByTestId("directory-row")).toHaveTextContent(cached.title);
     expect(screen.getByTestId("current-conversation")).toBe(node);
     expect(screen.getByTestId("loading")).toHaveTextContent("false");
     expect(doubles.navigate).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed catalog read immediately while an unrelated workspace scan is pending", async () => {
+    const scan = holdScan();
+    vi.mocked(api.refreshWorkspaceSessions).mockReturnValueOnce(scan.promise);
+    const { request } = setup({ status: 504, body: { error: "catalog_read_timeout" } });
+    await waitFor(() => expect(api.refreshWorkspaceSessions).toHaveBeenCalledOnce());
+    expect(screen.getByText("sessions.catalogReadTimeout")).toBeVisible();
+    expect(screen.getByTestId("refreshing")).toHaveTextContent("true");
+    const retry = screen.getByRole("button", { name: "sessions.retry" });
+    expect(retry).toBeEnabled();
+    expect(request).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("sessions.catalogReadTimeout")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("directory-row")).toHaveTextContent(cached.title);
+    await act(async () => scan.resolve([cached]));
   });
 
   it("preserves an incomplete source's current conversation, then accepts a complete deletion", async () => {

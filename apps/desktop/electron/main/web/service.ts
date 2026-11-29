@@ -18,10 +18,12 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
+  SESSION_MESSAGE_LIMITS,
   SESSION_RESOURCE_LIMIT,
   managedAgentOf,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
+  sessionMessageFits,
   type ConversationReadStateUpdate,
   type HistoryReference,
   type ManagedAgent,
@@ -53,8 +55,7 @@ import {
   type HostControlValidationResult,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
-import { createServer, ServerResponse, type Server } from "node:http";
-import { gzipSync } from "node:zlib";
+import { createServer, type Server } from "node:http";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
@@ -73,6 +74,7 @@ import { isReadStateUpdateBody } from "./read-state-request";
 import {
   dispatchClaude,
   requestSessionWithTerminalDisplay,
+  settingsWriteStateRequest,
   terminalHandoverRefusal,
 } from "./claude-dispatch";
 import {
@@ -134,6 +136,7 @@ import {
   LocalConversationResponse,
   confirmedReadResultId,
   correlatedControlOutcome,
+  conversationMessagePermission,
   dispatchProjectAgentControl,
   unavailableLive,
   isControlRequest,
@@ -142,9 +145,17 @@ import {
   responseControlOutcome,
   isConversationPath,
   isHistoryReadConversationPath,
+  liveMessageLimitBytes,
+  managedActionInputHash,
+  projectConversationControlEvent,
+  projectMessageTextLimit,
+  readConversationJson,
+  writeConversationJson,
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
+import { beginShadowRead, shadowCurrentDecision } from "./session-scope-shadow-http";
+import type { SessionScopeShadow } from "./session-scope-shadow";
 import type { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
 import {
@@ -225,57 +236,6 @@ function attachmentInputFormat(
   feature: AttachmentAvailability | undefined,
 ): AttachmentFormat | undefined {
   return format === "dsh" && feature?.attachmentKinds?.image === false ? "link" : format;
-}
-
-/** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
-function managedActionInputHash(operation: string, body: Record<string, unknown>): string {
-  const fields = [
-    "sessionId",
-    "expectedRevision",
-    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
-    "text",
-    "attachmentIds",
-    "resourceIds",
-    "historyReferences",
-    "turnId",
-    "queuedSubmissionId",
-    "queuedSubmissionIds",
-    "name",
-    "model",
-    "effort",
-    "permissionMode",
-    "agentPreset",
-    "mode",
-    "serviceTierId",
-    "policyId",
-    "restoreDefaults",
-    "objective",
-    "intent",
-    "tokenBudget",
-    "handoffConfirmed",
-  ];
-  const canonical = (value: unknown): unknown =>
-    Array.isArray(value)
-      ? value.map(canonical)
-      : value && typeof value === "object"
-        ? Object.fromEntries(
-            Object.entries(value)
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([key, item]) => [key, canonical(item)]),
-          )
-        : value;
-  return createHash("sha256")
-    .update(
-      JSON.stringify(
-        canonical({
-          operation,
-          ...Object.fromEntries(
-            fields.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
-          ),
-        }),
-      ),
-    )
-    .digest("hex");
 }
 
 export function lanAddresses(): Array<{ name: string; address: string }> {
@@ -610,8 +570,6 @@ const WORKSPACE_SCOPED_MODES: readonly string[] = [
   "devin-print",
   "dsh-follower",
 ];
-/** 小于这个大小的回复不压缩，省下的字节抵不过压缩本身。 */
-const COMPRESSED_REPLY_MIN_BYTES = 16 * 1024;
 const TASK_CATALOG_MAX_BYTES = 32 * 1024 * 1024;
 const isAccessLevel = (value: unknown): value is WebAccessLevel =>
   value === "read" || value === "full";
@@ -729,6 +687,7 @@ export class WebAccessService {
       dataDir: string;
       staticDir: string;
       traceRequest?: (event: LocalRuntimeTraceEvent) => void;
+      scopeShadow?: SessionScopeShadow;
       sessionRequest?: (input: HostSessionRequest) => Promise<unknown>;
       historyRequest?: (method: string, params: unknown) => Promise<unknown>;
       /** In-process request fakes can supply only the session targets they implement. */
@@ -1419,6 +1378,10 @@ export class WebAccessService {
           ...responseControlOutcome(control),
         },
       };
+      this.options.scopeShadow?.complete(
+        res,
+        shadowCurrentDecision(response.status, response.body),
+      );
       this.requestTraces.error(res, error, response.status, response.body);
       return response;
     } finally {
@@ -1873,18 +1836,7 @@ export class WebAccessService {
   }
 
   private projectControlEvent(event: SessionStreamEvent): SessionStreamEvent {
-    const guard = this.scopedOutcomeFlags(event.sessionId);
-    if (!Object.keys(guard).length) return event;
-    if (event.type === "state") return { ...event, payload: { ...event.payload, ...guard } };
-    if (event.type !== "snapshot") return event;
-    const live = event.payload.live;
-    return {
-      ...event,
-      payload: {
-        ...event.payload,
-        live: { ...(live && typeof live === "object" ? live : {}), ...guard },
-      },
-    };
+    return projectConversationControlEvent(event, this.scopedOutcomeFlags(event.sessionId));
   }
 
   request(input: WebAdminRequest): Promise<WebAdminStatus> {
@@ -4211,18 +4163,14 @@ export class WebAccessService {
       : this.projectClaudeCapabilities(result, latest, sessionId, verified);
     const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
     const mode = snapshotField(result, "executionMode");
-    return this.json(res, 200, {
+    const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);
+    const live =
+      session.agent !== "antigravity" || !this.options.disabledSessionProviders?.antigravity;
+    const response = {
       ...projected,
-      ...(stillAllowed && typeof mode === "string" && planModes?.includes(mode)
-        ? {
-            planProgress: {
-              live:
-                session.agent !== "antigravity" ||
-                !this.options.disabledSessionProviders?.antigravity,
-            },
-          }
-        : {}),
-    });
+      ...(planProgress && { planProgress: { live } }),
+    };
+    return this.json(res, 200, response, { capabilitiesOutsideScope: !stillAllowed });
   }
 
   private codexPermission(
@@ -4696,6 +4644,7 @@ export class WebAccessService {
       ids: unknown;
       text: string;
       requestId: string;
+      limitBytes: number;
     },
   ) {
     // Resolve the bound session's own root, which can be below the registered workspace.
@@ -4737,6 +4686,7 @@ export class WebAccessService {
         input.text,
         cwd,
         input.requestId,
+        input.limitBytes,
       ),
     ];
   }
@@ -4830,6 +4780,7 @@ export class WebAccessService {
     // Every operation has an explicit public-field projection. Paths and raw RPC input never pass through.
     if (["steer", "queue-add", "queue-update"].includes(operation)) {
       const rawText = body.text === undefined ? "" : body.text;
+      const limitBytes = liveMessageLimitBytes(snapshot);
       if (body.attachmentIds !== undefined && !Array.isArray(body.attachmentIds))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAttachments);
       const hasAttachments = Array.isArray(body.attachmentIds) && body.attachmentIds.length > 0;
@@ -4837,8 +4788,7 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueAttachmentsEditUnsupported);
       if (
         typeof rawText !== "string" ||
-        rawText.length > 16000 ||
-        Buffer.byteLength(rawText) > 16384 ||
+        !sessionMessageFits(rawText, limitBytes) ||
         (!rawText.trim() && !hasAttachments && body.historyReferences === undefined)
       )
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
@@ -4849,7 +4799,7 @@ export class WebAccessService {
         dispatch.historyScopeKey = history.scopeKey;
         params.historyReferences = history.references;
         params.historyInputHash = history.inputHash;
-        if (!text.trim() && !hasAttachments)
+        if (!sessionMessageFits(text, limitBytes) || (!text.trim() && !hasAttachments))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
       }
       params.text = text;
@@ -4876,6 +4826,7 @@ export class WebAccessService {
             ids: body.attachmentIds,
             text,
             requestId,
+            limitBytes,
           });
           dispatch.terminalAttachments = true;
           if (!alreadyPinned) dispatch.newlyPinnedDevice = device.id;
@@ -4887,6 +4838,7 @@ export class WebAccessService {
             text,
             format,
             requestId,
+            limitBytes,
           );
           if (prior?.found !== true) dispatch.newlyPinnedDevice = device.id;
         } else {
@@ -4896,6 +4848,7 @@ export class WebAccessService {
             body.attachmentIds,
             text,
             format,
+            limitBytes,
           );
         }
         delete params.text;
@@ -4955,8 +4908,8 @@ export class WebAccessService {
         body.restoreDefaults !== undefined ||
         body.resourceIds !== undefined;
       if (usesFullAccessFields) this.fullAccess(hash);
-      const state = await this.runtime({ operation: "settings-state", sessionId }, undefined, true);
-      // Only the setting fields reach the Provider's parameter validator.
+      const read = settingsWriteStateRequest(sessionId, capabilities.executionMode, body);
+      const state = await this.runtime(read, undefined, true);
       const settingFields = [
         "expectedRevision",
         "expectedSettingsScope",
@@ -6089,7 +6042,7 @@ export class WebAccessService {
       if (provider?.create.mode === "with-first-message") {
         if (typeof body.prompt !== "string" || !body.prompt.trim())
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.missingPrompt);
-        if (Buffer.byteLength(body.prompt, "utf8") > 64 * 1024)
+        if (!sessionMessageFits(body.prompt, SESSION_MESSAGE_LIMITS.bytes))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.promptTooLarge);
         params.prompt = body.prompt;
       }
@@ -6294,7 +6247,10 @@ export class WebAccessService {
   ) {
     if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot))
       snapshot = this.projectPermissionField(
-        this.projectUsageFields(snapshot as Record<string, unknown>, device),
+        this.projectUsageFields(
+          projectMessageTextLimit(snapshot as Record<string, unknown>),
+          device,
+        ),
       );
     if (
       sessionId &&
@@ -6466,52 +6422,18 @@ export class WebAccessService {
         this.streams.delete(res);
       }
   }
-  /**
-   * `compress` 只由确认回复里没有凭据的调用方传入（目录）：同一回复里混有秘密和
-   * 可控内容时，压缩后的长度会泄露秘密（BREACH），所以不对所有回复开压缩。
-   * 只压缩真正的 HTTP 回复；桌面桥和 WebSocket 授权用的内存回复按 JSON 文本读取。
-   */
   private json(
     res: ConversationResponse,
     status: number,
     data: unknown,
-    compress = false,
-    maxBytes = 4 * 1024 * 1024,
+    options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
-    const body = JSON.stringify(data);
-    if (Buffer.byteLength(body) > maxBytes)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    };
-    if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
-      res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-      res.end(gzipSync(body));
-      this.requestTraces.get(res)?.respond(status, data);
-      return;
-    }
-    res.writeHead(status, headers);
-    res.end(body);
+    writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
+    this.options.scopeShadow?.complete(
+      res,
+      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
+    );
     this.requestTraces.get(res)?.respond(status, data);
-  }
-  private async body(req: ConversationRequest): Promise<Record<string, unknown>> {
-    if (req.headers["content-type"]?.split(";")[0] !== "application/json")
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.jsonRequired);
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 64 * 1024) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.bodyTooLarge);
-      chunks.push(Buffer.from(chunk));
-    }
-    try {
-      const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (!value || Array.isArray(value) || typeof value !== "object") throw 0;
-      return value;
-    } catch {
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidJson);
-    }
   }
   private grant(
     hash: string,
@@ -6525,19 +6447,20 @@ export class WebAccessService {
       | "organize"
       | "settings"
       | "extendedApproval",
+    observeOnly = false,
   ) {
     if (hash === "desktop-local" && this.options.mode !== "lan") return this.localDevice;
     const credential = this.credentials.find((c) => c.hash === hash);
     const expired = credential && this.credentialExpired(credential);
-    if (expired) this.checkCredentialExpiry();
+    if (expired && !observeOnly) this.checkCredentialExpiry();
     if (!this.server || !credential || expired || this.browsers.get(hash)?.ended) {
-      this.endStreams(hash);
+      if (!observeOnly) this.endStreams(hash);
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     }
     if (this.accountLoginRequired()) {
       this.requireCloudLoginContext();
       if (!this.validCloudBinding(credential.account)) {
-        this.endStreams(hash);
+        if (!observeOnly) this.endStreams(hash);
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accountLoginRequired);
       }
     }
@@ -6548,6 +6471,26 @@ export class WebAccessService {
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
     return credential.device;
+  }
+  private shadowSessionRead(
+    res: ConversationResponse,
+    path: string,
+    url: URL,
+    hash: string,
+    codexOnly: boolean,
+  ) {
+    if (this.options.acceptanceSessionId) return;
+    const lan = this.options.mode === "lan";
+    beginShadowRead(this.options.scopeShadow, res, path, url, () => {
+      const device = this.grant(hash, undefined, true);
+      return {
+        stamp: this.grantStamp(hash),
+        workspaces: this.config.allowedWorkspaceIds,
+        allRegistered: this.isFullAccess(device),
+        codexOnly,
+        lan,
+      };
+    });
   }
   private field(value: unknown, max = 256): string {
     if (
@@ -6888,8 +6831,7 @@ export class WebAccessService {
       res,
       200,
       { mimeType: image.mimeType, base64: image.base64 },
-      false,
-      12 * 1024 * 1024,
+      { maxBytes: 12 * 1024 * 1024 },
     );
   }
   private async handle(
@@ -7118,6 +7060,9 @@ export class WebAccessService {
               ? "pending"
               : REMOTE_ERROR_CODES.unpaired,
         protocolVersion: CONVERSATION_PROTOCOL_VERSION,
+        ...(device && !browser.ended
+          ? { [REMOTE_CAPABILITIES.access.messageTextLimitBytes]: SESSION_MESSAGE_LIMITS.bytes }
+          : {}),
         [REMOTE_CAPABILITIES.access.readStateVersion]: REMOTE_FEATURE_VERSIONS.readStateVersion,
         ...(device && !browser.ended && !this.options.acceptanceSessionId
           ? {
@@ -7280,7 +7225,14 @@ export class WebAccessService {
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         return this.json(res, 201, result);
       }
-      const body = await this.body(req);
+      const messagePermission = conversationMessagePermission(path, legacyOperation, lan);
+      const body = await readConversationJson(
+        req,
+        res,
+        messagePermission && (trustedLocal || paired)
+          ? { path, legacyOperation, authorize: () => this.grant(hash, messagePermission) }
+          : undefined,
+      );
       if (path === REMOTE_ROUTE.abandonRequest)
         return this.json(res, 200, await this.abandonOutcome(hash, body));
       if (path === REMOTE_ROUTE.approvalRulesRevoke) {
@@ -7709,8 +7661,7 @@ export class WebAccessService {
           (!frozenText.trim() &&
             body.historyReferences === undefined &&
             !(Array.isArray(body.attachmentIds) && body.attachmentIds.length)) ||
-          frozenText.length > 16_000 ||
-          Buffer.byteLength(frozenText, "utf8") > 16_384
+          !sessionMessageFits(frozenText, SESSION_MESSAGE_LIMITS.bytes)
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         params.text = frozenText;
@@ -7993,6 +7944,13 @@ export class WebAccessService {
           )
             throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         }
+        const limitBytes = liveMessageLimitBytes(snapshot);
+        if (
+          operation === "send" &&
+          typeof frozenText === "string" &&
+          !sessionMessageFits(frozenText, limitBytes)
+        )
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
           params.commandAccess = this.dshCommandAccess(this.grant(hash, permission));
         if (operation === "send" && body.attachmentIds !== undefined) {
@@ -8055,6 +8013,7 @@ export class WebAccessService {
               ids: body.attachmentIds,
               text,
               requestId,
+              limitBytes,
             });
           } else {
             params.input =
@@ -8066,6 +8025,7 @@ export class WebAccessService {
                     text,
                     format,
                     requestId,
+                    limitBytes,
                   )
                 : await this.attachmentStore.input(
                     device.id,
@@ -8073,6 +8033,7 @@ export class WebAccessService {
                     body.attachmentIds,
                     text,
                     format,
+                    limitBytes,
                   );
           }
           if (pinnedFormat && !alreadyPinned) newlyPinnedDevice = device.id;
@@ -8257,6 +8218,7 @@ export class WebAccessService {
     }
     if (req.method !== "GET") throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.methodNotAllowed);
     this.grant(hash);
+    this.shadowSessionRead(res, path, url, hash, legacyCodex);
     if (path === REMOTE_ROUTE.pushPolicy || path === REMOTE_ROUTE.pushActivity) {
       if (url.search) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidNotificationQuery);
       if (!this.options.notificationPolicy)
@@ -9040,7 +9002,9 @@ export class WebAccessService {
         if (event.type !== "state") return event;
         // Keep only authorization metadata, never manufacture absent patch fields
         // or refresh chat state while projecting a native notification.
-        const patch = this.projectPermissionField(this.projectUsageFields(event.payload, device));
+        const patch = this.projectPermissionField(
+          this.projectUsageFields(projectMessageTextLimit(event.payload, true), device),
+        );
         const changedSource =
           (pendingContext.runtimeBootId !== undefined &&
             pendingContext.runtimeBootId !== event.runtimeBootId) ||
@@ -9394,7 +9358,10 @@ export class WebAccessService {
     const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
     const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
     // Large task snapshots remain readable independently of the legacy directory size.
-    if (wantsTaskSummary) return this.json(res, 200, { taskSummary }, gzip, TASK_CATALOG_MAX_BYTES);
+    if (wantsTaskSummary) {
+      const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
+      return this.json(res, 200, { taskSummary }, options);
+    }
     if (remoteCatalog) result = projectRemoteCatalog(result);
     if (
       path === REMOTE_ROUTE.catalog &&
@@ -9408,7 +9375,7 @@ export class WebAccessService {
       if (remoteCatalog) delete catalog.orchestrationUnavailable;
       result = catalog;
     }
-    return this.json(res, 200, result, gzip);
+    return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {
     if (req.method !== "GET" && req.method !== "HEAD")

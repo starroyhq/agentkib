@@ -13,6 +13,7 @@ import { StrictMode, useState } from "react";
 import {
   ApiError,
   WebClient,
+  type Approval,
   type ConversationClientBridge,
   type ConversationEvent,
   type ConversationSessionSummary,
@@ -350,7 +351,7 @@ describe("active control receipt ownership", () => {
         });
       else expect(view.result.current.settingsNotice).toBeUndefined();
       expect(view.result.current.controlReady).toBe(true);
-      expect(view.result.current.blocksOutcome("settings")).toBe(unconfirmed);
+      expect(view.result.current.blocksOutcome("settings")).toBe(false);
       expect(readPending(pendingScope("", "local")).map((entry) => entry.requestId)).toEqual(
         unconfirmed ? [own.requestId] : [],
       );
@@ -489,6 +490,193 @@ describe("active control receipt ownership", () => {
     expect(view.result.current.message).toBe("Keep this startup draft");
     expect(view.result.current.canSend).toBe(true);
     expect(sending.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
+  });
+
+  it("accepts fresh input while a visible Claude reply still has an unknown transport receipt", async () => {
+    const { client, streams } = fixture();
+    const scope = pendingScope("", "local");
+    const originalText = "First user message";
+    const reply = "Native Claude reply";
+    let delivered = false;
+    let confirmed: string | undefined;
+    const request = client.request.bind(client);
+    const sending = vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
+      if (path !== "send") return request(path, body, signal);
+      if (delivered) return { status: "running" };
+      delivered = true;
+      throw new ApiError(504, "outcome_unknown", "unknown");
+    });
+    const events = client.events.bind(client);
+    vi.spyOn(client, "events").mockImplementation(async (id, ...args) => {
+      const result = await events(id, ...args);
+      if (id !== "first" || !delivered) return result;
+      return {
+        ...result,
+        events: [
+          ...result.events,
+          {
+            id: "user-event",
+            kind: "user-message",
+            content: originalText,
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "reply-event",
+            kind: "agent-message",
+            content: reply,
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+      };
+    });
+    const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+      found: true,
+      requestId,
+      sessionId: "first",
+      operation: "send",
+      status: requestId === confirmed ? "accepted" : "unknown",
+      completionObserved: requestId === confirmed,
+      executionMode: "claude-managed",
+      ...(requestId === confirmed
+        ? {}
+        : { ack: { recovery: "orphaned-claude-command", accepted: false, completed: false } }),
+    }));
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    act(() => view.result.current.setMessage(originalText));
+    await act(async () => view.result.current.control("send"));
+    const original = readPending(scope)[0];
+    expect(original).toBeDefined();
+    expect(view.result.current.notice).toBe("uncertain");
+    expect(view.result.current.page?.events.map((event) => event.content)).toContain(reply);
+    expect(view.result.current.canSend).toBe(true);
+    expect(view.result.current.message).toBe("");
+
+    act(() => view.result.current.setMessage("New user message"));
+    await act(async () => view.result.current.control("send"));
+    expect(view.result.current.selectedOutcomes).toEqual([original]);
+    act(() => view.result.current.setMessage(originalText));
+    confirmed = original.requestId;
+    act(() =>
+      streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" })),
+    );
+    await waitFor(() => expect(view.result.current.selectedOutcomes).toEqual([]));
+    expect(view.result.current.canSend).toBe(true);
+    expect(view.result.current.message).toBe(originalText);
+    expect(receipts).toHaveBeenCalledWith(original.requestId);
+    const inputs = sending.mock.calls.filter(([path]) => path === "send").map(([, body]) => body);
+    expect(inputs).toEqual([
+      expect.objectContaining({ requestId: original.requestId, text: originalText }),
+      expect.objectContaining({
+        requestId: expect.not.stringContaining(original.requestId),
+        text: "New user message",
+      }),
+    ]);
+  });
+
+  it.each([
+    { action: "settings", fields: { effort: "high" } },
+    { action: "queue-update", fields: { queuedSubmissionId: "entry-2", text: "Updated" } },
+  ] as const)(
+    "allows $action to use fresh authority while its old receipt is unknown",
+    async ({ action, fields }) => {
+      const { client, sessions } = fixture();
+      sessions[0].agent = "codex";
+      const sessionId = "first";
+      const scope = pendingScope("", "local");
+      const previous = { requestId: crypto.randomUUID(), sessionId, kind: action };
+      rememberPending(scope, previous);
+      const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+        found: true,
+        requestId,
+        sessionId,
+        operation: action,
+        status: "unknown",
+        completionObserved: false,
+      }));
+      vi.spyOn(client, "sessionCapabilities").mockResolvedValue({
+        sessionId,
+        executionMode: "codex-managed",
+        status: "idle",
+        features: { [action]: { available: true } },
+      });
+      const perform = vi.spyOn(client, "sessionAction").mockImplementation(async (_, body) => ({
+        accepted: true,
+        requestId: body.requestId,
+        sessionId,
+      }));
+      const view = renderHook(() => useSessionController({ client, embedded: true }));
+      await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+      await act(async () => view.result.current.choose(sessionId));
+      await waitFor(() =>
+        expect(view.result.current.capabilities?.features[action]?.available).toBe(true),
+      );
+      await act(async () => view.result.current.runSessionAction(action, fields));
+      expect(perform).toHaveBeenCalledExactlyOnceWith(
+        action,
+        expect.objectContaining({
+          ...fields,
+          sessionId,
+          expectedRevision: 1,
+          requestId: expect.not.stringContaining(previous.requestId),
+        }),
+        "codex",
+      );
+      expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
+      expect(receipts).toHaveBeenCalledWith(previous.requestId);
+    },
+  );
+  it("uses the current approval target while the previous approval receipt is unknown", async () => {
+    const { client, streams } = fixture();
+    const sessionId = "first";
+    const scope = pendingScope("", "local");
+    const previous = { requestId: crypto.randomUUID(), sessionId, kind: "approve" as const };
+    rememberPending(scope, previous);
+    vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+      found: true,
+      requestId,
+      sessionId,
+      operation: "approve",
+      status: "unknown",
+      completionObserved: false,
+    }));
+    const request = client.request.bind(client);
+    const controls = vi
+      .spyOn(client, "request")
+      .mockImplementation(async (path, body, signal) =>
+        path === "approve" ? { status: "running" } : request(path, body, signal),
+      );
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose(sessionId));
+    const current: Approval = {
+      requestId: "current-approval",
+      turnId: "current-turn",
+      method: "approval",
+      supported: true,
+      availableDecisions: ["deny"],
+    };
+    emitSession(streams.get(sessionId)!, 1, "state", { approvals: [current], revision: 2 });
+    await act(async () =>
+      view.result.current.control("approve", { ...current, requestId: "old-approval" }, "deny"),
+    );
+    expect(controls.mock.calls.filter(([path]) => path === "approve")).toEqual([]);
+    await act(async () => view.result.current.control("approve", current, "deny"));
+    expect(controls.mock.calls.filter(([path]) => path === "approve")).toEqual([
+      [
+        "approve",
+        expect.objectContaining({
+          requestId: expect.not.stringContaining(previous.requestId),
+          turnId: current.turnId,
+          approvalId: current.requestId,
+          expectedRevision: 2,
+        }),
+      ],
+    ]);
+    expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
   });
 });
 
@@ -1044,7 +1232,7 @@ describe("history pagination refresh compatibility", () => {
       expect(view.result.current.page?.next_cursor).toBeUndefined();
       expect(view.result.current.live?.revision).toBe(2);
       expect(view.result.current.error).toBe(false);
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pendingControl);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -1093,7 +1281,7 @@ describe("history pagination refresh compatibility", () => {
     });
 
     await waitFor(() => expect(view.result.current.page?.events[0]?.id).toBe("first-history"));
-    expect(view.result.current.canSend).toBe(false);
+    expect(view.result.current.canSend).toBe(true);
     await act(async () => {
       pending.resolve({ found: false, requestId });
       await choosing;
@@ -2002,8 +2190,8 @@ describe("busy full-refresh recovery", () => {
         streams.get("")!.event("catalog-invalidated", "{}");
       });
       emitSession(streams.get("first")!, 1, "state", { revision: 2 });
-      await waitFor(() => expect(view.result.current.canSend).toBe(!durable));
-      expect(view.result.current.blocksOutcome("send")).toBe(durable);
+      await waitFor(() => expect(view.result.current.canSend).toBe(true));
+      expect(view.result.current.blocksOutcome("send")).toBe(false);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2169,7 +2357,7 @@ describe("event-driven refresh completion", () => {
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
       });
       await waitFor(() => expect(view.result.current.sessions[1].title).toBe("Updated elsewhere"));
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2227,7 +2415,7 @@ describe("event-driven refresh completion", () => {
         revision: 2,
       });
       expect(view.result.current.error).toBe(false);
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2311,7 +2499,7 @@ describe("event-driven refresh completion", () => {
       await refreshing;
     });
     emitSession(streams.get("first")!, 2, "state", { revision: 2 });
-    expect(view.result.current.canSend).toBe(false);
+    expect(view.result.current.canSend).toBe(true);
     expect(events).toHaveBeenCalledTimes(readsAfterAutomaticRecovery);
     expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
   });
@@ -2493,7 +2681,7 @@ describe("session refresh ownership", () => {
   });
 
   it.each([false, true])(
-    "retains only a durable action fence across navigation (durable %s)",
+    "retains only a durable receipt across navigation (durable %s)",
     async (durable) => {
       const { client, sessions } = fixture();
       sessions[0].agent = durable ? "codex" : "cursor";
@@ -2522,11 +2710,11 @@ describe("session refresh ownership", () => {
       await act(async () => view.result.current.choose("second"));
       expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.choose("first"));
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.refresh());
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.refresh(true));
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(scope)).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2549,7 +2737,7 @@ describe("session refresh ownership", () => {
     await act(async () => view.result.current.choose("first"));
     expect(view.result.current.access?.bootId).toBe("restarted");
     expect(view.result.current.selectedOutcomes).toMatchObject([{ requestId }]);
-    expect(view.result.current.blocksOutcome("send")).toBe(true);
+    expect(view.result.current.blocksOutcome("send")).toBe(false);
     expect(view.result.current.blocksOutcome("stop")).toBe(false);
   });
 

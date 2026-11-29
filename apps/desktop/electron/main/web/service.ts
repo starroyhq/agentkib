@@ -8171,7 +8171,7 @@ export class WebAccessService {
           requestId,
           operation,
           deviceId: String(params.deviceId),
-          workspaceId: this.optionalString(snapshot.workspaceId),
+          workspaceId: this.optionalString(snapshotField(snapshot, "workspaceId")),
         });
         const pending = (
           ["claude-managed", "claude-follower"].includes(

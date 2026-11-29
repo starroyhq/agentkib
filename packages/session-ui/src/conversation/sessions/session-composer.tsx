@@ -90,7 +90,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     canStop: boolean;
-    settledOutcomeDraft?: { sessionId: string; requestId: string };
+    detachedOutcomeDraft?: { sessionId: string; requestId: string };
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -305,7 +305,7 @@ export function SessionComposer({
     !session.blocksOutcome?.("settings") &&
     (session.blocksOutcome || notice !== "uncertain") &&
     live.status !== "outcome-unknown" &&
-    session.settingsNotice?.status !== "uncertain" &&
+    (session.blocksOutcome || session.settingsNotice?.status !== "uncertain") &&
     session.settingsNotice?.status !== "writing"
   );
   const changeLimitedPlan = () => {
@@ -473,19 +473,17 @@ export function SessionComposer({
     } else if (notice === "notDispatched" || (notice === "uncertain" && session.blocksOutcome))
       setSubmitted(false);
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
-  const settledDraftId =
-    session.settledOutcomeDraft?.sessionId === selected
-      ? session.settledOutcomeDraft.requestId
+  const detachedDraftId =
+    session.detachedOutcomeDraft?.sessionId === selected
+      ? session.detachedOutcomeDraft.requestId
       : undefined;
   const cleanedDraft = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!settledDraftId || cleanedDraft.current === settledDraftId) return;
-    cleanedDraft.current = settledDraftId;
+    if (!detachedDraftId || cleanedDraft.current === detachedDraftId) return;
+    cleanedDraft.current = detachedDraftId;
     clearUploads();
     setResources([]);
-    setHistoryReferences?.([]);
-    setSubmitted(false);
-  }, [settledDraftId, clearUploads, setHistoryReferences]);
+  }, [detachedDraftId, clearUploads]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;

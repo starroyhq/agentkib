@@ -315,9 +315,11 @@ export function SessionComposerControls({
     resourceScope.current.advancedControl === access?.device?.advancedControl;
   const scopedSettings = desktop || settingsScopeMatches ? settings : undefined;
   const settingsReceiptUncertain = settingsNotice?.status === "uncertain";
-  const settingsUnknown =
-    settingsReceiptUncertain ||
-    (settingsChangedHere && scopedSettings?.applicationStatus === "unknown");
+  const settingsApplicationUnknown =
+    settingsChangedHere && scopedSettings?.applicationStatus === "unknown";
+  const settingsUnknown = settingsReceiptUncertain || settingsApplicationUnknown;
+  const settingsAdmissionUnknown =
+    settingsApplicationUnknown || (!session.blocksOutcome && settingsReceiptUncertain);
   const provider =
     (scopedSettings?.sessionId === selected ? scopedSettings?.provider : undefined) ??
     registeredSettings;
@@ -377,9 +379,8 @@ export function SessionComposerControls({
       online &&
       settingsReadable &&
       feature("settings")?.available === true &&
-      !settingsReceiptUncertain &&
-      !(settingsChangedHere && settings?.applicationStatus === "unknown") &&
-      notice !== "uncertain" &&
+      !settingsAdmissionUnknown &&
+      (session.blocksOutcome || notice !== "uncertain") &&
       live?.status !== "outcome-unknown" &&
       live?.reason !== "control-outcome-unconfirmed" &&
       capabilities?.reason !== "control-outcome-unconfirmed",
@@ -860,7 +861,8 @@ export function SessionComposerControls({
       permitted: full && !compacting && (!changesSettings || !turnActive),
       settingsAllowed:
         !!settings?.available &&
-        (desktop ? !settingsUnknown : settingsScopeMatches && !settingsReceiptUncertain) &&
+        !settingsAdmissionUnknown &&
+        (desktop || settingsScopeMatches) &&
         !settingsReadStale &&
         (capabilities?.sessionId !== selected || feature("settings")?.available === true),
       readRevision: changesSettings ? settings?.revision : goal?.revision,
@@ -1220,7 +1222,7 @@ export function SessionComposerControls({
     busy: disabled || busy || saving || preparingSettings || turnActive,
     stale: settingsReadStale,
     uncertain:
-      settingsUnknown ||
+      settingsAdmissionUnknown ||
       !!session.blocksOutcome?.("settings") ||
       (!session.blocksOutcome && notice === "uncertain"),
     live,

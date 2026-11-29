@@ -173,6 +173,22 @@ export function pendingCreateMatches(
   );
 }
 
+export function isSessionInputControl(kind: PendingControl["kind"]): boolean {
+  return kind === "send" || kind === "steer" || kind === "queue-add";
+}
+
+export function tracksReceiptWithoutBlocking(kind: PendingControl["kind"]): boolean {
+  return (
+    isSessionInputControl(kind) ||
+    kind === "stop" ||
+    kind === "approve" ||
+    kind === "answer" ||
+    kind === "settings" ||
+    kind === "open-model-picker" ||
+    kind.startsWith("queue-")
+  );
+}
+
 export function rememberPending(scope: string, pending: PendingControl): void {
   const entries = readStored(scope);
   const active = entries.filter((entry) => entry.abandonedAt === undefined);
@@ -182,11 +198,12 @@ export function rememberPending(scope: string, pending: PendingControl): void {
     throw new Error("pending_control_storage_invalid");
   if (
     entries.some((entry) => entry.requestId === requestId) ||
-    active.some((entry) =>
-      sessionId
-        ? entry.sessionId === sessionId && entry.kind === kind
-        : pendingCreateMatches(entry, agent ?? "codex", workspaceId!),
-    )
+    (!tracksReceiptWithoutBlocking(kind) &&
+      active.some((entry) =>
+        sessionId
+          ? entry.sessionId === sessionId && entry.kind === kind
+          : pendingCreateMatches(entry, agent ?? "codex", workspaceId!),
+      ))
   )
     throw new Error("control_outcome_unconfirmed");
   if (active.length >= pendingLimit) throw new Error("pending_control_capacity");

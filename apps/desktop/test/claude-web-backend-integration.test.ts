@@ -30,8 +30,10 @@ import {
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
   RUNTIME_METHODS,
+  SCOPE_CHANGED_NOTIFICATION,
   sessionProviderCapabilities,
   type ClaudeBridgeSnapshot,
+  type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
@@ -86,6 +88,22 @@ const transcriptReads = vi.hoisted(() => ({
   },
 }));
 
+const recordWriteFault = vi.hoisted(() => ({
+  active: undefined as
+    | {
+        target: string;
+        directory: string;
+        stage: "rename" | "directory-sync";
+        renamed: boolean;
+        failed: boolean;
+      }
+    | undefined,
+  fail() {
+    this.active!.failed = true;
+    throw Object.assign(new Error("Injected managed record I/O failure"), { code: "EIO" });
+  },
+}));
+
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   const opened = new Map<number, Parameters<typeof fs.openSync>[0]>();
@@ -101,6 +119,19 @@ vi.mock("node:fs", async (importOriginal) => {
     closeSync(fd: number) {
       fs.closeSync(fd);
       opened.delete(fd);
+    },
+    renameSync(from: Parameters<typeof fs.renameSync>[0], to: Parameters<typeof fs.renameSync>[1]) {
+      const active = recordWriteFault.active;
+      if (!active || active.target !== String(to)) return fs.renameSync(from, to);
+      if (active.stage === "rename") recordWriteFault.fail();
+      fs.renameSync(from, to);
+      active.renamed = true;
+    },
+    fsyncSync(fd: number) {
+      const active = recordWriteFault.active;
+      if (active?.stage === "directory-sync" && active.renamed && file(fd) === active.directory)
+        recordWriteFault.fail();
+      fs.fsyncSync(fd);
     },
     readSync: ((...args: Parameters<typeof fs.readSync>) => {
       const bytes = Reflect.apply(fs.readSync, fs, args) as number;
@@ -307,6 +338,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let environment: NodeJS.ProcessEnv;
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
+    let scopeNotifications: ScopeStamp[];
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -370,6 +402,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         environment,
         (method, params) => {
           if (method === "sessions.event") sessionNotifications?.(params);
+          if (method === SCOPE_CHANGED_NOTIFICATION) scopeNotifications.push(params as ScopeStamp);
         },
         undefined,
         checkoutWorkerFilename,
@@ -598,6 +631,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
+      scopeNotifications = [];
       await startBackend();
       await startService();
       cookie = csrf = bootId = "";
@@ -612,6 +646,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       deviceId = paired.body.device.id;
     });
     afterEach(async () => {
+      recordWriteFault.active = undefined;
       try {
         await service?.dispose();
         if (expectUnknownCleanup)
@@ -982,6 +1017,63 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect.objectContaining({ operation: "send", sessionId, deviceId, requestId }),
       );
     });
+
+    it.each(["rename", "directory-sync"] as const)(
+      "reports only visible managed attribution changes when release fails at %s",
+      async (stage) => {
+        const sessionId = await create();
+        const state = await rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        });
+        const before = await rpc(RUNTIME_METHODS.scopeVersion);
+        const notificationsBefore = scopeNotifications.length;
+        const managedDirectory = join(data, "claude-managed");
+        const recordFile = join(managedDirectory, `${sessionId}.json`);
+        const requestId = randomUUID();
+        const fault = {
+          target: recordFile,
+          directory: managedDirectory,
+          stage,
+          renamed: false,
+          failed: false,
+        };
+        recordWriteFault.active = fault;
+        try {
+          const reply = await backend.handleAsync({
+            jsonrpc: "2.0",
+            id: requestId,
+            method: RUNTIME_METHODS.claudeManaged,
+            params: {
+              operation: "release",
+              sessionId,
+              requestId,
+              deviceId,
+              runtimeBootId: state.runtimeBootId,
+              expectedRevision: state.revision,
+            },
+          });
+          expect(reply.error?.data).toMatchObject({
+            detail: "Injected managed record I/O failure",
+          });
+        } finally {
+          recordWriteFault.active = undefined;
+        }
+        const replaced = stage === "directory-sync";
+        expect(fault).toMatchObject({ renamed: replaced, failed: true });
+        expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ released: replaced });
+        const { boot, registry, attribution } = before;
+        const current = { boot, registry, attribution: attribution + Number(replaced) };
+        expect(await rpc(RUNTIME_METHODS.scopeVersion)).toEqual({ ...before, ...current });
+        expect(scopeNotifications.slice(notificationsBefore)).toEqual(replaced ? [current] : []);
+        expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+          found: true,
+          operation: "release",
+          status: "unknown",
+        });
+      },
+    );
 
     it("keeps the first conversation visible while Claude has not written its transcript", async () => {
       const project = join(
@@ -3437,17 +3529,34 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
       // The macOS owner verifier requires evidence for the already exited root.
-      // On Linux the empty Unix process group can be torn down successfully.
+      // On Linux the supervisor can prove that no descendants remain after the CLI exits.
       expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
       expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);
       expect((await action(sessionId, "queue-add", { text: "must wait" })).status).toBe(200);
-      await shared.claudeScheduler!.tick();
-      await expect.poll(async () => (await live(sessionId)).status).toBe("outcome-unknown");
-      await shared.claudeScheduler!.tick();
-      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      const { promise: outcomeUnknown, resolve } = Promise.withResolvers<void>();
+      sessionNotifications = (event) => {
+        const value = event as { sessionId: string; type: string; payload: { status?: string } };
+        if (
+          value.sessionId === sessionId &&
+          value.type === "state" &&
+          value.payload.status === "outcome-unknown"
+        )
+          resolve();
+      };
+      try {
+        await shared.claudeScheduler!.tick();
+        await outcomeUnknown;
+        expect((await live(sessionId)).status).toBe("outcome-unknown");
+        await shared.claudeScheduler!.tick();
+        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+      } finally {
+        sessionNotifications = undefined;
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
     });
   },
 );

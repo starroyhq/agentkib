@@ -1066,7 +1066,7 @@ export class OrchestrationService {
       !this.#enabledLead(owner.lead.sessionId) ||
       !this.#enabledProvider(owner.lane.agent) ||
       this.isUpgradeInterruption(sessionId, turnId) ||
-      owner.lane.reportedTurns.includes(turnId)
+      this.registry.reportedKeys(owner.lead, owner.lane, [turnId]).has(turnId)
     )
       return;
     const endedAt = Date.now();
@@ -1105,14 +1105,13 @@ export class OrchestrationService {
     const owner = this.registry.leadOfLane(sessionId);
     if (!owner || owner.lead.sessionId !== assignment.leadId || owner.lane.id !== assignment.laneId)
       return;
-    this.registry.update(assignment.leadId, (lead) => {
+    this.registry.updateReports(assignment.leadId, (lead, keys) => {
       const lane = lead.lanes.find((item) => item.id === assignment.laneId);
       const key = `quit:${turnId}`;
-      if (!lane || !this.#inAssignedWorkspace(lane) || lane.reportedTurns.includes(key)) return;
+      if (!lane || !this.#inAssignedWorkspace(lane) || !keys.remember(lane, key)) return;
       // The quit status supersedes the generic cancelled-turn report. Persist the status
       // before QuitWork marks this interruption reported in its journal.
-      lane.reportedTurns.push(key);
-      if (!lane.reportedTurns.includes(turnId)) lane.reportedTurns.push(turnId);
+      keys.remember(lane, turnId);
       const text = workerReport(lane, quitWorkReportSummary(outcome, upgrade, reason));
       const occurredAt = Date.now();
       const meta = workerReportPart(lane, occurredAt, {
@@ -1237,9 +1236,15 @@ export class OrchestrationService {
           }
           observations.push({ lane, live, observedAt: Date.now(), sample });
           let turns: LaneEndedTurn[];
+          let reported: Set<string>;
           const started = performance.now();
           try {
             turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
+            reported = this.registry.reportedKeys(
+              lead,
+              lane,
+              turns.map(({ turnId }) => turnId),
+            );
           } catch (error) {
             traceWorkerFailure(
               "worker-turn-scan",
@@ -1262,7 +1267,7 @@ export class OrchestrationService {
             // A long DeepSeek Harness turn can begin before the history it is read from.
             const since = turn.startedAt === null ? ended : started;
             if (
-              lane.reportedTurns.includes(turn.turnId) ||
+              reported.has(turn.turnId) ||
               this.isUpgradeInterruption(lane.sessionId, turn.turnId) ||
               (lane.agent === "devin" && turn.startedAt === null) ||
               !(since >= joined) ||
@@ -1669,7 +1674,7 @@ export class OrchestrationService {
     let fresh: number;
     let pendingCount: number;
     try {
-      const batch = this.registry.update(leadId, (lead) => {
+      const batch = this.registry.updateReports(leadId, (lead, keys) => {
         const lanes = new Map(
           lead.lanes
             .filter((lane) => this.#inAssignedWorkspace(lane))
@@ -1677,13 +1682,13 @@ export class OrchestrationService {
         );
         const pending = (waiting?.reports ?? []).filter(({ laneId, key }) => {
           const lane = lanes.get(laneId);
-          return lane && (key === null || !lane.reportedTurns.includes(key));
+          return lane && !keys.has(lane, key);
         });
         const ready: LaneReport[] = [];
         let until = waiting?.until ?? Infinity;
         for (const report of reports) {
           const lane = lanes.get(report.laneId);
-          if (!lane || (report.key !== null && lane.reportedTurns.includes(report.key))) continue;
+          if (!lane || keys.has(lane, report.key)) continue;
           if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
             if (!pending.some(({ laneId, key }) => laneId === report.laneId && key === report.key))
               pending.push(report);
@@ -1713,10 +1718,7 @@ export class OrchestrationService {
           const { laneId, key, text, reply, occurredAt, meta } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
-          if (key !== null) {
-            if (lane.reportedTurns.includes(key)) continue;
-            lane.reportedTurns.push(key);
-          }
+          if (key !== null && !keys.remember(lane, key)) continue;
           if (text === null) continue;
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {

@@ -3,15 +3,49 @@ import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-p
 import {
   beginManagedLedgerWrite,
   managedSessionHasPendingCommands,
+  notifyManagedCommandResolution,
   openManagedLedger,
+  readPendingManagedCommands,
+  withManagedLedgerReader,
 } from "../../managed-ledger";
 import type { bindControlReceipt } from "../../sessions/control-receipts";
+import { claudeCommandKind } from "./claude-command-fences";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
 import { terminationCodeOf } from "./claude-frame-policy";
+import { validClaudeDeviceId } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
 import { readClaudeManagedCompletion } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
+
+export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
+  const { requestId, deviceId, expectedRevision } = value;
+  const end = value.endOwnedProcess === true;
+  const allowed = new Set([
+    "operation",
+    "sessionId",
+    "requestId",
+    "deviceId",
+    "endOwnedProcess",
+    "runtimeBootId",
+    "expectedRevision",
+  ]);
+  if (
+    !validClaudeDeviceId(deviceId) ||
+    typeof requestId !== "string" ||
+    !uuidPattern.test(requestId) ||
+    (value.endOwnedProcess !== undefined && !end) ||
+    (end && (value.runtimeBootId !== bootId || !Number.isSafeInteger(expectedRevision))) ||
+    Object.keys(value).some((key) => !allowed.has(key))
+  )
+    throw new Error("invalid-managed-reconcile");
+  return {
+    requestId,
+    deviceId,
+    end,
+    expectedRevision: end ? (expectedRevision as number) : undefined,
+  };
+}
 
 export const ORPHANED_CLAUDE_COMMAND = "orphaned-claude-command";
 
@@ -54,11 +88,23 @@ function confirmedSteeringInputs(record: ClaudeRecord | null): string[] | undefi
   return ids;
 }
 
-export function claudeReconcileBlockReason(record: ClaudeRecord | null) {
+/** Windows can verify existing steering receipts without launching a managed session. */
+export function supportsClaudeReconcile(record: ClaudeRecord | null): boolean {
+  return (
+    process.platform === "darwin" ||
+    process.platform === "linux" ||
+    (process.platform === "win32" &&
+      record?.released === false &&
+      record.fresh === false &&
+      confirmedSteeringInputs(record) !== undefined)
+  );
+}
+
+export function claudeReconcileBlockReason(record: ClaudeRecord | null, orphaned = false) {
   const reason = record?.snapshot.reason;
   if (typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed"))
     return REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable;
-  return confirmedSteeringInputs(record) || verifiedHandoverCandidate(record)
+  return orphaned || confirmedSteeringInputs(record) || verifiedHandoverCandidate(record)
     ? null
     : terminationCodeOf(reason);
 }
@@ -70,86 +116,232 @@ type PendingCommand = {
   result: string | null;
 };
 
+function orphanedCommand(sessionId: string, requestId: string) {
+  return JSON.stringify({
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+    reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+    recovery: ORPHANED_CLAUDE_COMMAND,
+    requestId,
+    sessionId,
+  });
+}
+
+// Validate the persisted claim and its current acknowledgement, including the
+// already-written result when a retry follows a failure to save the snapshot.
+const provenSteeringClaim = `session_id=? AND request_id=?
+  AND CASE WHEN json_valid(evidence) THEN
+        json_extract(evidence,'$.operation') IN ('steer','queue-steer')
+        AND json_extract(evidence,'$.workspaceId')=?
+        AND json_extract(evidence,'$.executionMode')='claude-managed'
+      ELSE 0 END
+  AND ((? AND phase='dispatched' AND result IS NULL)
+    OR (phase='resolved' AND CASE WHEN json_valid(result) THEN
+          (json_type(result,'$.accepted')='true'
+            AND json_extract(result,'$.requestId')=request_id
+            AND json_extract(result,'$.sessionId')=session_id
+            AND COALESCE(json_extract(result,'$.controlOutcome'),'accepted')='accepted'
+            AND json_type(result,'$.completed')='false'
+            AND COALESCE(json_type(result,'$.completionObserved'),'false')='false')
+          OR result=?
+        ELSE 0 END))`;
+
+function hasProvenClaudeSteeringReceipts(dataDir: string, record: ClaudeRecord): boolean {
+  const ids = confirmedSteeringInputs(record);
+  if (!ids) return false;
+  try {
+    return (
+      withManagedLedgerReader(dataDir, (database) => {
+        const lookup = database.prepare(
+          `SELECT 1 FROM managed_commands WHERE ${provenSteeringClaim}`,
+        );
+        return ids.every((id) =>
+          lookup.get(record.id, id, record.workspaceId, 1, orphanedCommand(record.id, id)),
+        );
+      }) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function claudeReconcileUnavailableReason(
+  dataDir: string,
+  record: ClaudeRecord | null,
+  orphaned = false,
+) {
+  if (!supportsClaudeReconcile(record)) return REMOTE_ERROR_CODES.platformUnsupported;
+  if (!record || record.released) return null;
+  if (process.platform === "win32" && !hasProvenClaudeSteeringReceipts(dataDir, record))
+    return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  return claudeReconcileBlockReason(record, orphaned);
+}
+
+export function hasOtherPendingClaudeReceipts(
+  dataDir: string,
+  sessionId: string,
+  reconcileId: string,
+): boolean {
+  return (
+    withManagedLedgerReader(dataDir, (database) =>
+      Boolean(
+        database
+          .prepare(
+            "SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>? AND phase IN ('prepared','dispatched') LIMIT 1",
+          )
+          .get(sessionId, reconcileId),
+      ),
+    ) ?? true
+  );
+}
+
+type Retirement = {
+  excludeId?: string;
+  steeringIds?: string[];
+  runtimeBootId?: string;
+  preparedScheduleIds?: ReadonlySet<string>;
+  completedTurnId?: string;
+  handback?: true;
+  steeringOnly?: boolean;
+};
+
+function claudeReceiptScope(encoded: string | null): Record<string, unknown> | null {
+  if (encoded === null) return null;
+  try {
+    const scope: unknown = JSON.parse(encoded);
+    return scope && typeof scope === "object" && !Array.isArray(scope)
+      ? (scope as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function coldOrphanedReceipt(
+  scope: Record<string, unknown> | null,
+  record: ClaudeRecord,
+  bootId: string,
+): boolean {
+  const kind = claudeCommandKind(scope);
+  return (
+    scope?.executionMode === "claude-managed" &&
+    scope.workspaceId === record.workspaceId &&
+    typeof scope.runtimeBootId === "string" &&
+    scope.runtimeBootId.length > 0 &&
+    scope.runtimeBootId !== bootId &&
+    kind !== "lease" &&
+    kind !== "steer" &&
+    kind !== "unclassified"
+  );
+}
+
+export function claudeHasColdRecovery(
+  dataDir: string,
+  record: ClaudeRecord | null,
+  bootId: string,
+) {
+  if (!record || record.released || process.platform === "win32") return false;
+  const steer = record.snapshot.pendingSteeringIds;
+  if (Array.isArray(steer) && steer.length > 0) return false;
+  if (verifiedHandoverCandidate(record)) return true;
+  return readPendingManagedCommands(dataDir, record.id).some(({ evidence }) =>
+    coldOrphanedReceipt(evidence, record, bootId),
+  );
+}
+
 /** Only the caller holding the session lease and verifying the old writer is gone may retire these. */
 function retireOrphanedCommands(
   dataDir: string,
   record: ClaudeRecord,
-  reconcileId: string,
-  preparedScheduleIds?: ReadonlySet<string>,
-  steeringIds?: string[],
+  {
+    excludeId,
+    steeringIds,
+    runtimeBootId,
+    preparedScheduleIds,
+    completedTurnId,
+    handback,
+    steeringOnly = false,
+  }: Retirement,
 ): boolean {
   const database = openManagedLedger(dataDir);
   if (!database) return !steeringIds;
+  const resolved: string[] = [];
   try {
     beginManagedLedgerWrite(database);
-    const rows = database
-      .prepare(
-        "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? AND request_id<>? AND phase IN ('prepared','dispatched')",
-      )
-      .all(record.id, reconcileId) as PendingCommand[];
-    if (
-      rows.some(({ request_id, phase, evidence, result }) => {
-        const scope = evidence === null ? null : JSON.parse(evidence);
-        return (
-          (phase !== "dispatched" &&
-            scope?.operation !== "reconcile" &&
-            !(scope?.operation === "send" && preparedScheduleIds?.has(request_id))) ||
-          result !== null ||
-          scope?.executionMode !== "claude-managed" ||
-          scope.workspaceId !== record.workspaceId ||
-          typeof scope.operation !== "string" ||
-          !scope.operation
-        );
-      })
-    )
-      return false;
+    const rows = steeringOnly
+      ? []
+      : (database
+          .prepare(
+            "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? AND (? IS NULL OR request_id<>?) AND phase IN ('prepared','dispatched')",
+          )
+          .all(record.id, excludeId ?? null, excludeId ?? null) as PendingCommand[]);
 
     const retire = database.prepare(
       "UPDATE managed_commands SET phase='resolved',result=? WHERE session_id=? AND request_id=? AND phase=? AND result IS NULL",
     );
-    const retireSteering = database.prepare(`UPDATE managed_commands SET result=?
-      WHERE session_id=? AND request_id=? AND phase='resolved'
-        AND json_extract(evidence,'$.operation') IN ('steer','queue-steer')
-        AND json_extract(evidence,'$.workspaceId')=?
-        AND json_extract(evidence,'$.executionMode')='claude-managed'
-        AND ((json_type(result,'$.accepted')='true'
-              AND json_extract(result,'$.requestId')=request_id
-              AND json_extract(result,'$.sessionId')=session_id
-              AND COALESCE(json_extract(result,'$.controlOutcome'),'accepted')='accepted'
-              AND json_type(result,'$.completed')='false'
-              AND COALESCE(json_type(result,'$.completionObserved'),'false')='false')
-          OR result=?)`);
-    const orphan = (requestId: string) =>
-      JSON.stringify({
-        accepted: false,
-        completed: false,
-        controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
-        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
-        recovery: ORPHANED_CLAUDE_COMMAND,
-        requestId,
-        sessionId: record.id,
-      });
-    for (const { request_id: requestId, phase } of rows) {
-      const result =
-        phase === "prepared" && preparedScheduleIds?.has(requestId)
+    const retireSteering = database.prepare(
+      `UPDATE managed_commands SET phase='resolved',result=? WHERE ${provenSteeringClaim}`,
+    );
+    for (const { request_id: requestId, phase, evidence, result } of rows) {
+      const scope = claudeReceiptScope(evidence);
+      const kind = claudeCommandKind(scope);
+      if (
+        handback &&
+        scope?.executionMode === "claude-follower" &&
+        scope.workspaceId === record.workspaceId &&
+        kind !== "unclassified" &&
+        kind !== "lease"
+      )
+        continue;
+      if (
+        result !== null ||
+        scope?.executionMode !== "claude-managed" ||
+        scope.workspaceId !== record.workspaceId ||
+        typeof scope.operation !== "string" ||
+        !scope.operation ||
+        (handback && (kind === "lease" || kind === "unclassified")) ||
+        (runtimeBootId !== undefined && !coldOrphanedReceipt(scope, record, runtimeBootId))
+      )
+        return false;
+      const identity = { requestId, sessionId: record.id };
+      const outcome =
+        phase === "prepared"
           ? JSON.stringify({
+              ...identity,
               accepted: false,
               completed: false,
               controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
               reason: REMOTE_ERROR_CODES.requestInterrupted,
-              requestId,
-              sessionId: record.id,
+              ...(scope.operation === "send" && preparedScheduleIds?.has(requestId)
+                ? {}
+                : { recovery: ORPHANED_CLAUDE_COMMAND }),
             })
-          : orphan(requestId);
-      if (retire.run(result, record.id, requestId, phase).changes !== 1) return false;
+          : requestId === completedTurnId && kind === "send"
+            ? JSON.stringify({
+                ...identity,
+                accepted: true,
+                completed: true,
+                controlOutcome: "accepted",
+                completionObserved: true,
+              })
+            : orphanedCommand(record.id, requestId);
+      if (retire.run(outcome, record.id, requestId, phase).changes !== 1) return false;
+      resolved.push(requestId);
     }
     for (const id of steeringIds ?? []) {
-      const result = orphan(id);
+      if (handback && resolved.includes(id)) continue;
+      const result = orphanedCommand(record.id, id);
       // A steer may already have an input ACK. Retire only its unconfirmed completion.
-      if (retireSteering.run(result, record.id, id, record.workspaceId, result).changes !== 1)
+      if (
+        retireSteering.run(result, record.id, id, record.workspaceId, Number(steeringOnly), result)
+          .changes !== 1
+      )
         return false;
+      resolved.push(id);
     }
     database.exec("COMMIT");
+    for (const id of resolved) notifyManagedCommandResolution(dataDir, id);
     return true;
   } finally {
     if (database.isTransaction) database.exec("ROLLBACK");
@@ -157,32 +349,69 @@ function retireOrphanedCommands(
   }
 }
 
+/** Handback has already stopped its owned writer. Do not retire the terminal's receipts. */
+export function retireClaudeManagedReceiptsForHandback(
+  dataDir: string,
+  record: ClaudeRecord,
+  releaseRequestId?: string,
+): boolean {
+  const ids = record.snapshot.pendingSteeringIds;
+  if (
+    ids !== undefined &&
+    (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && uuidPattern.test(id)))
+  )
+    return false;
+  return retireOrphanedCommands(dataDir, record, {
+    excludeId: releaseRequestId,
+    ...(Array.isArray(ids) && ids.length ? { steeringIds: ids } : {}),
+    handback: true,
+  });
+}
+
 export async function reconcileColdClaudeSession(
   record: ClaudeRecord,
   options: {
     dataDir: string;
     reconcileId?: string;
+    runtimeBootId?: string;
     preparedScheduleIds?: ReadonlySet<string>;
+    steeringOnly?: boolean;
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
   },
 ): Promise<boolean> {
-  const { dataDir, reconcileId, current, transcript, verifyNoOwner } = options;
+  const { dataDir, reconcileId, runtimeBootId, steeringOnly, current, transcript, verifyNoOwner } =
+    options;
   if (record.released) return false;
   const steeringIds = confirmedSteeringInputs(record);
+  if (
+    steeringOnly &&
+    (!reconcileId || !steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record))
+  )
+    return false;
   const turnId = verifiedHandoverCandidate(record);
   const pending = () => managedSessionHasPendingCommands(dataDir, record.id);
-  if (reconcileId) {
-    // Explicit protocol stops and unconfirmed process-tree cleanup require their own proof.
-    if (claudeReconcileBlockReason(record)) return false;
-  } else if (!turnId || pending()) return false;
+  const pendingSteer = record.snapshot.pendingSteeringIds;
+  const orphaned =
+    !steeringOnly &&
+    runtimeBootId !== undefined &&
+    !(Array.isArray(pendingSteer) && pendingSteer.length > 0) &&
+    readPendingManagedCommands(dataDir, record.id).some(({ evidence }) =>
+      coldOrphanedReceipt(evidence, record, runtimeBootId),
+    );
+  if (
+    claudeReconcileBlockReason(record, orphaned) ||
+    (!reconcileId && !orphaned && (!turnId || pending()))
+  )
+    return false;
 
   const file = turnId ? transcript() : null;
   const proof =
     file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null;
   if (
     !proof &&
+    !orphaned &&
     (!reconcileId || (!steeringIds && terminationCodeOf(record.snapshot.reason) !== null))
   )
     return false;
@@ -195,14 +424,15 @@ export async function reconcileColdClaudeSession(
   )
     return false;
   if (
-    reconcileId
-      ? !retireOrphanedCommands(
-          dataDir,
-          record,
-          reconcileId,
-          options.preparedScheduleIds,
+    reconcileId || orphaned
+      ? !retireOrphanedCommands(dataDir, record, {
+          excludeId: reconcileId,
           steeringIds,
-        )
+          steeringOnly,
+          runtimeBootId: orphaned && !reconcileId ? runtimeBootId : undefined,
+          preparedScheduleIds: steeringOnly ? undefined : options.preparedScheduleIds,
+          completedTurnId: proof ? turnId : undefined,
+        })
       : pending()
   )
     return false;
@@ -232,16 +462,18 @@ export async function runClaudeReconcile(
     deviceId,
     workspaceId,
     runtimeBootId,
+    expectedRevision,
   }: {
     requestId: string;
     sessionId: string;
     deviceId: string;
     workspaceId: string;
     runtimeBootId: string;
+    expectedRevision?: number;
   },
   readLive: () => Promise<Record<string, unknown>>,
-  recover: () => Promise<boolean>,
-  queueRequiresReconcile: () => boolean = () => false,
+  recover: (live: Record<string, unknown>) => Promise<boolean>,
+  hasPending: () => boolean = () => false,
 ) {
   let live = await readLive();
   const prior = receipt.claim(sessionId, deviceId, {
@@ -249,13 +481,14 @@ export async function runClaudeReconcile(
     workspaceId,
     executionMode: "claude-managed",
     runtimeBootId,
+    ...(expectedRevision === undefined ? {} : { expectedRevision, endOwnedProcess: true }),
   });
   if (prior) return prior;
   const identity = { requestId, sessionId, runtimeBootId };
   try {
     let reason: string | undefined;
-    if (live.status === "outcome-unknown" || queueRequiresReconcile()) {
-      const recovered = await recover().catch((error: unknown) => {
+    if (live.status === "outcome-unknown" || hasPending()) {
+      const recovered = await recover(live).catch((error: unknown) => {
         if (
           !(error instanceof Error) ||
           ![
@@ -270,7 +503,7 @@ export async function runClaudeReconcile(
       });
       if (recovered) live = await readLive();
     }
-    const reconciled = live.status === "idle" && !queueRequiresReconcile();
+    const reconciled = live.status === "idle" && !hasPending();
     const result = {
       ...identity,
       accepted: true,

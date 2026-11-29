@@ -1,3 +1,5 @@
+import type { SessionCapabilities } from "./session-capabilities";
+export type { SessionCapabilities } from "./session-capabilities";
 import { resolveWebConnection, type WebConnection } from "./web-connection";
 export { parseLanOrigin, resolveWebConnection, type WebConnection } from "./web-connection";
 import type {
@@ -98,6 +100,8 @@ import {
   type LiveSessionAgent,
   type ManagedAgent,
   type SessionProviderCapabilities,
+  type SessionStateAccessFields,
+  type SessionStateLiveFields,
 } from "@agentkib/runtime-protocol";
 import type {
   NotificationActivitySnapshot,
@@ -109,7 +113,6 @@ import type {
   SessionApprovalAuditPage,
   ConversationReadState,
   ConversationReadStateMark,
-  ClaudeCommandEntry,
   HistorySearchQuery,
   HistorySearchResult,
   HistoryLocation,
@@ -119,14 +122,12 @@ import type {
   HistorySearchStatus,
   SessionActivity,
   SessionApprovalKind,
-  SessionCommandMenu,
   SessionExecution,
   SessionFeedback,
   SessionInteractionQuestion,
   SessionPendingInteraction,
   SessionPlanProgress,
   SessionProjectAgentCapabilities,
-  SessionProviderDeclaration,
   SessionQueueItemActions,
   SessionSchedule,
   SubagentCatalog,
@@ -362,7 +363,7 @@ export interface LivePreviewTicket {
   url: string;
   expiresAt: number;
 }
-export interface Access {
+export interface Access extends SessionStateAccessFields {
   /** Paired clients can send notes for a managed Claude question with a selected preview. */
   answerNotesVersion?: typeof REMOTE_FEATURE_VERSIONS.answerNotesVersion;
   pushPolicyVersion?:
@@ -489,7 +490,7 @@ export interface UsageLimitNotice {
   /** Automatic continues sent since the person last sent something. */
   autoContinues: number;
 }
-export interface Live {
+export interface Live extends SessionStateLiveFields {
   sessionId: string;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */
   planProgress?: SessionPlanProgress | null;
@@ -720,45 +721,6 @@ export interface LivePermission {
   /** Only with `mode: null`, no selection and Claude Code 2.1.285+, where the CLI may start in auto. */
   possiblyAuto?: true;
 }
-export interface SessionCapabilities {
-  sessionId: string;
-  /** The current provider mode can report a native turn plan. */
-  planProgress?: { live: true };
-  provider?: SessionProviderDeclaration;
-  execution?: SessionExecution;
-  commandMenu?: SessionCommandMenu;
-  feedback?: readonly SessionFeedback[];
-  executionMode: string;
-  codexDesktopVersion?: string;
-  status: string;
-  reason?: string;
-  /** Use with the projected reconcile and queue-resume capabilities. */
-  schedule?: SessionSchedule;
-  features: Partial<
-    Record<
-      | SessionAction
-      | "reconcile"
-      | "settings-state"
-      | "goal"
-      | "goal-draft"
-      | "queue-list"
-      | "attachments"
-      | "context"
-      | "resources"
-      | "send"
-      | "stop"
-      | "files"
-      | "usage",
-      { available: boolean; reason?: string; attachmentKinds?: { image: boolean; files: boolean } }
-    >
-  >;
-  /**
-   * The agent's slash-command catalog: Claude Code's as its last worker reported it (empty before
-   * any worker has run in the session), or the one a running DeepSeek Harness reports. Absent
-   * for devices that cannot send.
-   */
-  commands?: ClaudeCommandEntry[];
-}
 /** @deprecated Use SessionCapabilities. */
 export type CodexCapabilities = SessionCapabilities;
 export interface DevinModelVariantOption {
@@ -857,6 +819,8 @@ export interface CodexResumeCommand {
 export type SessionResumeCommand = CodexResumeCommand;
 export interface ManagedActionBody {
   expectedRevision?: number;
+  /** Verify and stop the session's own confirmed Claude runner before read-only reconciliation. */
+  endOwnedProcess?: true;
   agent?: ManagedAgent;
   bootId: string;
   requestId: string;

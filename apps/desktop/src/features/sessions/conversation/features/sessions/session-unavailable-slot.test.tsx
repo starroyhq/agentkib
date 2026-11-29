@@ -362,4 +362,151 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(forkContinue).toHaveBeenCalledOnce();
     expect(screen.queryByRole("button", { name: "交回终端" })).not.toBeInTheDocument();
   });
+
+  it("clears the Codex Follow unavailable slot once live/capabilities recover after a 409 refusal", () => {
+    const healthyLive = baseLive({
+      executionMode: "codex-managed",
+      status: "idle",
+      sendEnabled: true,
+      stopEnabled: false,
+      reason: undefined,
+    });
+    const healthyCaps = baseCaps({
+      executionMode: "codex-managed",
+      reason: undefined,
+      features: { send: { available: true }, stop: { available: true } },
+    });
+
+    const view = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={undefined}
+        capabilities={undefined}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        notice="notDispatched"
+        noticeReason="codex-desktop-ipc-unavailable"
+        refresh={async () => undefined}
+      />,
+    );
+    expect(screen.getByText("跟随不可用")).toBeVisible();
+
+    // After refresh returns healthy idle + sendable live/capabilities, stale refusal notice must not keep the slot open.
+    view.rerender(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={healthyLive}
+        capabilities={healthyCaps}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        notice="notDispatched"
+        noticeReason="codex-desktop-ipc-unavailable"
+        refresh={async () => undefined}
+      />,
+    );
+    expect(screen.queryByText("跟随不可用")).not.toBeInTheDocument();
+  });
+
+  it("uses short status copy on claude-owner-busy refusal and keeps registered reconcile disabled on read-only grants", async () => {
+    const managedAction = vi.fn(async () => ({ reconciled: false, reason: "claude-owner-busy" }));
+    const refresh = vi.fn(async () => undefined);
+    const client = { managedAction } as unknown as WebClient;
+    const schedule = {
+      paused: true,
+      reason: "scheduled-outcome-unknown",
+      revision: 2,
+      requiresReconcile: true as const,
+    };
+
+    const view = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ schedule })}
+        capabilities={baseCaps({ schedule, features: { reconcile: { available: true } } })}
+        client={client}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        refresh={refresh}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "核对" }));
+    await waitFor(() => expect(screen.getByText("Claude Code 仍在运行")).toBeVisible());
+    expect(screen.queryByText("退出 Claude Code 后再核对")).not.toBeInTheDocument();
+
+    // U16: registered reconcile with read-only grant (manage: false) stays disabled in place instead of swapping to Refresh status.
+    view.rerender(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={{ ...baseAccess, device: { ...baseAccess.device!, manage: false } }}
+        live={baseLive({ schedule })}
+        capabilities={baseCaps({ schedule, features: { reconcile: { available: true } } })}
+        client={client}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome={false}
+        refresh={refresh}
+      />,
+    );
+    const readOnlyVerify = screen.getByRole("button", { name: "核对" });
+    expect(readOnlyVerify).toBeDisabled();
+    expect(readOnlyVerify).not.toHaveAttribute("title");
+    expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+  });
+
+  it("preserves end-process and recovery-fork actions in Slot B when capabilities allow", async () => {
+    const managedAction = vi.fn(async () => ({ reconciled: true }));
+    const fork = vi.fn(async () => undefined);
+    const refresh = vi.fn(async () => undefined);
+
+    render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ status: "outcome-unknown", revision: 7 })}
+        capabilities={baseCaps({
+          features: {
+            reconcile: { available: true },
+            "end-process": { available: true },
+            "recovery-fork": { available: true },
+          },
+        })}
+        client={{ managedAction } as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome
+        revision={7}
+        fork={fork}
+        refresh={refresh}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "结束进程" }));
+    await waitFor(() =>
+      expect(managedAction).toHaveBeenCalledWith(
+        "reconcile",
+        expect.objectContaining({ endOwnedProcess: true, expectedRevision: 7 }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "另开分叉继续" }));
+    expect(fork).toHaveBeenCalledOnce();
+  });
 });

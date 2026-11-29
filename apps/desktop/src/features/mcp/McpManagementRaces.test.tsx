@@ -137,7 +137,10 @@ beforeEach(() => {
     external_tools: [],
   });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("MCP management review regressions", () => {
   function renderTargets(
@@ -301,18 +304,66 @@ describe("MCP management review regressions", () => {
       serverId: "one",
       onSaved: vi.fn().mockResolvedValue(undefined),
     };
-    const view = render(<McpPolicyEditor {...props} revision="r1:0" />);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const editor = (revision: string) => (
+      <QueryClientProvider client={client}>
+        <McpPolicyEditor {...props} revision={revision} />
+      </QueryClientProvider>
+    );
+    const view = render(editor("r1:0"));
     const mode = await screen.findByRole("combobox", { name: "mcp.manage.rule" });
     await waitFor(() => expect(mode).not.toBeDisabled());
     const user = userEvent.setup();
     await user.click(mode);
     await user.click(await screen.findByRole("option", { name: "mcp.manage.rule_selected" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "read" }));
-    view.rerender(<McpPolicyEditor {...props} revision="r1:1" />);
+    view.rerender(editor("r1:1"));
     await waitFor(() => expect(api.getMcpPolicy).toHaveBeenCalledTimes(2));
     expect(mode).toHaveTextContent("mcp.manage.rule_selected");
     expect(screen.getByRole("checkbox", { name: "read" })).toBeChecked();
   });
+
+  it.each([false, true])(
+    "backs off policy reads and offers manual retry only after persistent contention (%s)",
+    async (persistent) => {
+      vi.useFakeTimers();
+      const read = vi.mocked(api.getMcpPolicy);
+      if (persistent) read.mockRejectedValue(new Error("queue-full"));
+      else read.mockRejectedValueOnce(new Error("queue-full"));
+      render(
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <McpPolicyEditor
+            project={workspace.path}
+            serverId="one"
+            revision="r1:0"
+            onSaved={vi.fn().mockResolvedValue(undefined)}
+          />
+        </QueryClientProvider>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(149));
+      const save = screen.getByRole("button", { name: "common.save" });
+      expect(save).toBeDisabled();
+      expect(read).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("button", { name: "common.retry" })).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(310));
+      if (persistent) {
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(save).toBeDisabled();
+        expect(screen.getByRole("status")).toHaveTextContent("mcp.manage.readBusy");
+        read.mockResolvedValue(directory());
+        fireEvent.click(screen.getByRole("button", { name: "common.retry" }));
+        await act(() => vi.advanceTimersByTimeAsync(10));
+        expect(read).toHaveBeenCalledTimes(4);
+      } else expect(read).toHaveBeenCalledTimes(2);
+      expect(save).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "common.retry" })).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(api.saveMcpPolicy).not.toHaveBeenCalled();
+    },
+  );
 
   it("preserves partial batch results when refreshing the failed item also fails", async () => {
     const batchState = { ...state, servers: [...state.servers, entry("three")] };

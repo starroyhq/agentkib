@@ -8,7 +8,13 @@ import {
   type EmbeddedConversationProps,
 } from "./conversation/desktop-embedded-conversation";
 
-import { WebClient, type Access, type ConversationCatalog, type Live } from "@agentkib/web-client";
+import {
+  WebClient,
+  type Access,
+  type ConversationCatalog,
+  type Live,
+  type ManagedActionBody,
+} from "@agentkib/web-client";
 import {
   sessionContinuationCopy,
   claudeConnectionCopy,
@@ -875,7 +881,8 @@ describe("desktop embedded conversation", () => {
       expect(action).toBeDisabled();
       await act(async () => completeFirst(false));
       expect(action).toBeEnabled();
-      expect(screen.getByText("退出 Claude Code 后再核对")).toBeVisible();
+      expect(screen.getByText("Claude Code 仍在运行")).toBeVisible();
+      expect(screen.queryByText("退出 Claude Code 后再核对")).toBeNull();
       expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
       expect(readPending(scope)).toContainEqual(expect.objectContaining({ requestId }));
 
@@ -963,18 +970,27 @@ describe("desktop embedded conversation", () => {
         expect(
           screen.getAllByText(label).some((item) => item.getAttribute("role") === "status"),
         ).toBe(true);
-        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-        const refresh = screen.getByRole("button", { name: "刷新状态" });
-        await act(async () => fireEvent.click(refresh));
-        expect(refresh).toBeEnabled();
-        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+        const registered = reason !== undefined || !manage;
+        if (registered) {
+          const disabledVerify = screen.getByRole("button", { name: "核对" });
+          expect(disabledVerify).toBeDisabled();
+          expect(disabledVerify).not.toHaveAttribute("title");
+          expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+        } else {
+          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+          const refresh = screen.getByRole("button", { name: "刷新状态" });
+          await act(async () => fireEvent.click(refresh));
+          expect(refresh).toBeEnabled();
+          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
 
-        available = true;
-        await act(async () => fireEvent.click(refresh));
-        const verify = screen.queryByRole("button", { name: "核对" });
-        if (manage) expect(verify).toBeEnabled();
-        else expect(verify).not.toBeInTheDocument();
+          available = true;
+          await act(async () => fireEvent.click(refresh));
+          const verify = screen.queryByRole("button", { name: "核对" });
+          if (manage) expect(verify).toBeEnabled();
+          else expect(verify).not.toBeInTheDocument();
+        }
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);
@@ -985,10 +1001,13 @@ describe("desktop embedded conversation", () => {
       initial: Live,
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
+      configure?: (fixture: ReturnType<typeof claudeBridge>) => void,
+      initialPanel?: "terminal",
     ) {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
       const fixture = claudeBridge(initial, adoptAvailable);
+      configure?.(fixture);
       render(
         <EmbeddedConversation
           client={
@@ -999,6 +1018,7 @@ describe("desktop embedded conversation", () => {
             )
           }
           sessionId="claude-session"
+          initialPanel={initialPanel}
           locale={locale}
           onSessionChange={vi.fn()}
         />,
@@ -1006,6 +1026,203 @@ describe("desktop embedded conversation", () => {
       expect(await screen.findByText("Existing Claude history")).toBeVisible();
       return fixture;
     }
+
+    async function returnToTerminal(
+      available: boolean | undefined,
+      release: (body: ManagedActionBody) => Promise<DesktopConversationResponse>,
+      receipt?: DesktopConversationBridge["request"],
+    ) {
+      document.documentElement.dataset.platform = "macos";
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        runtimeBootId: "runtime",
+        executionLocation: "external",
+        ownershipReason: "claude-owner-busy",
+        sendEnabled: false,
+      };
+      const fixture = await open(
+        initial,
+        "zh-CN",
+        false,
+        ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path === "managed/release") return release(body as ManagedActionBody);
+            if (receipt && path.startsWith("requests/")) return receipt(path);
+            if (path.startsWith("managed/capabilities?"))
+              return {
+                status: 200,
+                body: {
+                  sessionId: initial.sessionId,
+                  executionMode: initial.executionMode,
+                  status: initial.status,
+                  ...(available === undefined ? {} : { returnToTerminal: true }),
+                  features: { release: { available: available ?? true } },
+                },
+              };
+            return original(path, body);
+          });
+        },
+        "terminal",
+      );
+      await screen.findByRole("dialog", { name: "连接终端" });
+      return fixture;
+    }
+
+    it("ends only the host-confirmed owned process for the displayed revision", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+        sendEnabled: false,
+      };
+      const recover = vi.fn(async (_body: ManagedActionBody) => ({
+        status: 200,
+        body: { reconciled: true },
+      }));
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "managed/reconcile") return recover(body as ManagedActionBody);
+          if (path.startsWith("managed/capabilities?"))
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                features: {
+                  reconcile: { available: false, reason: "claude-owner-check-unavailable" },
+                  "end-process": { available: true },
+                },
+              },
+            };
+          return original(path, body);
+        });
+      });
+      const stop = await screen.findByRole("button", { name: "结束进程" });
+      expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+      await act(async () => fireEvent.click(stop));
+      expect(recover).toHaveBeenCalledExactlyOnceWith({
+        agent: "claude-code",
+        sessionId: initial.sessionId,
+        bootId: "boot",
+        endOwnedProcess: true,
+        expectedRevision: 7,
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      });
+    });
+
+    it.each([undefined, false])(
+      "does not release an old or unavailable Claude terminal handover (%s)",
+      async (available) => {
+        const release = vi.fn(async () => ({ status: 200, body: {} }));
+        const { bridge } = await returnToTerminal(available, release);
+        await waitFor(() =>
+          expect(
+            vi
+              .mocked(bridge.request)
+              .mock.calls.some(([path]) => path.startsWith("managed/capabilities?")),
+          ).toBe(true),
+        );
+        if (available === undefined)
+          expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
+        else {
+          const button = await screen.findByRole("button", { name: "交还终端" });
+          expect(button).toBeDisabled();
+          fireEvent.click(button);
+        }
+        expect(release).not.toHaveBeenCalled();
+      },
+    );
+
+    it("returns an idle adopted Claude session to its resumed terminal once with the live revision", async () => {
+      let finish!: () => void;
+      const waiting = new Promise<void>((resolve) => (finish = resolve));
+      const release = vi.fn(async ({ sessionId, requestId }: ManagedActionBody) => {
+        await waiting;
+        return {
+          status: 200,
+          body: {
+            sessionId,
+            requestId,
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+          },
+        };
+      });
+      await returnToTerminal(true, release);
+      const button = await screen.findByRole("button", { name: "交还终端" });
+      expect(button).toBeEnabled();
+      act(() => {
+        fireEvent.click(button);
+        fireEvent.click(button);
+      });
+      expect(button).toBeDisabled();
+      expect(release).toHaveBeenCalledExactlyOnceWith({
+        agent: "claude-code",
+        sessionId: "claude-session",
+        expectedRevision: 7,
+        bootId: "boot",
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+      });
+      await act(async () => finish());
+      expect(await screen.findByText("已交还终端")).toBeVisible();
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers terminal handback only while the connection panel is open", async () => {
+      const release = vi.fn(async () => ({ status: 200, body: {} }));
+      await returnToTerminal(true, release);
+      const panel = screen.getByRole("dialog", { name: "连接终端" });
+      expect(await within(panel).findByRole("button", { name: "交还终端" })).toBeVisible();
+      fireEvent.click(within(panel).getByRole("button", { name: "关闭" }));
+      expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
+      expect(release).not.toHaveBeenCalled();
+    });
+
+    it("checks only the original receipt when the return to terminal response is lost", async () => {
+      const release = vi.fn(async (_body: ManagedActionBody) => ({
+        status: 504,
+        body: { error: "outcome_unknown", controlOutcome: "unknown" },
+      }));
+      let correct = false;
+      const receipt = vi.fn(async () => {
+        const { sessionId, requestId, expectedRevision } = release.mock.calls[0]![0];
+        return {
+          status: 200,
+          body: {
+            found: true,
+            requestId,
+            sessionId,
+            operation: "release",
+            executionMode: "claude-managed",
+            runtimeBootId: "runtime",
+            expectedRevision: correct ? expectedRevision : 6,
+            status: "accepted",
+            completionObserved: false,
+            ack: { accepted: true, completed: true, requestId, sessionId },
+          },
+        };
+      });
+      await returnToTerminal(true, release, receipt);
+      fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
+      const check = await screen.findByRole("button", { name: "核对交还结果" });
+      await waitFor(() => expect(check).toBeEnabled());
+      expect(receipt).not.toHaveBeenCalled();
+      await act(async () => fireEvent.click(check));
+      expect(screen.getByText("交还结果未确认")).toBeVisible();
+      expect(release).toHaveBeenCalledTimes(1);
+      correct = true;
+      await act(async () => fireEvent.click(check));
+      expect(await screen.findByText("已交还终端")).toBeVisible();
+      const path = `requests/${release.mock.calls[0]![0].requestId}`;
+      expect(receipt.mock.calls).toEqual([[path], [path]]);
+      expect(release).toHaveBeenCalledTimes(1);
+    });
 
     it.each([
       [false, false],

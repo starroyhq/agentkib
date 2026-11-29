@@ -29,6 +29,7 @@ export const bridgeIdentitySchema = z.object({
     .object({ version: z.literal(1), available: z.array(z.string().min(1).max(64)).max(32) })
     .refine((report) => missingClaudeBridgeCapabilities(report).length === 0),
   instanceId: id,
+  clientFeatures: z.array(z.string().min(1).max(64)).max(32).optional().catch(undefined),
 });
 export const bridgeLeaseSchema = z.object({
   bindingId: id,

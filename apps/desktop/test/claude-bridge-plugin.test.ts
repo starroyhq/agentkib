@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import {
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -523,14 +524,25 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       rateLimitFeature?: boolean;
       workerSettingsFeature?: boolean;
       hostResourcesFeature?: boolean;
+      resume?: {
+        lead: Value;
+        reconnect?(reply: Value): Value | Promise<Value>;
+        sleep?: (ms: number) => Promise<void>;
+        events(body: Value, response: Value): Value | Promise<Value>;
+        poll(body: Value): void;
+        configure?(api: Value): void;
+      };
     } = {},
   ) {
     const registered: Value[] = [];
     const logs: string[] = [];
-    let lead: Value | null = null;
+    let lead: Value | null = options.resume?.lead ?? null;
     let ignoreTakenReports = false;
     let answer: Value = { text: '{"workers":[]}', isError: false };
     const f = await fixture({
+      connect: options.resume ? false : undefined,
+      storedCredential: options.resume !== undefined,
+      sleep: options.resume?.sleep,
       configure(api) {
         api.ui = { ...api.ui, log: (text: string) => void logs.push(text) };
         if (options.register !== false)
@@ -542,18 +554,24 @@ describe("Claude Code native session plugin as a Project Agent", () => {
           };
         const fetch = api.http.fetch;
         api.http.fetch = async (url: string, init: Value) => {
+          if (url.endsWith("/commands")) options.resume?.poll(JSON.parse(init.body));
           const response = await fetch(url, init);
           if (init.method === "GET" || !response.ok) return response;
           const value = JSON.parse(response.text);
           if ((url.endsWith("/pair") || url.endsWith("/reconnect")) && options.feature !== false) {
+            const reply = (await options.resume?.reconnect?.(value)) ?? value;
             const features = ["lead-tools"];
+            if (options.resume) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
             if (options.hostResourcesFeature) features.push(CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE);
-            return { ...response, text: JSON.stringify({ ...value, features }) };
+            return { ...response, text: JSON.stringify({ ...reply, features }) };
           }
+          if (url.endsWith("/events") && options.resume)
+            return options.resume.events(JSON.parse(init.body), response);
           if (url.endsWith("/commands") && lead) {
-            const taken: string[] = JSON.parse(init.body).takenReports ?? [];
+            const body = JSON.parse(init.body);
+            const taken: string[] = [...(body.takenReports ?? []), ...(body.reportAckIds ?? [])];
             if (taken.length && !ignoreTakenReports)
               lead = {
                 ...lead,
@@ -564,6 +582,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
           if (url.endsWith("/lead-call")) return { ...response, text: JSON.stringify(answer) };
           return response;
         };
+        options.resume?.configure?.(api);
       },
     });
     const polls = () =>
@@ -632,6 +651,261 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     });
     return submitted;
   }
+
+  function observeMockReply<T>(reply: Promise<T>, settled: () => void): Promise<T> {
+    return new Promise((resolve, reject) => {
+      void reply.then(
+        (value) => {
+          resolve(value);
+          settled();
+        },
+        (error) => {
+          reject(error);
+          settled();
+        },
+      );
+    });
+  }
+
+  async function resumeWithPendingReport(options: {
+    failures?: number;
+    stalledRequests?: number;
+    transportFailure?: boolean;
+    earlierCompletions?: number;
+  }) {
+    const report = { id: randomUUID(), text: "[AgentKib report] Worker finished during handback" };
+    const firstRequest = deferred<void>();
+    const reconnectStarted = deferred<void>();
+    const allowReconnect = options.earlierCompletions ? deferred<void>() : undefined;
+    const transportFailure = options.transportFailure ? deferred<void>() : undefined;
+    const failedTransportSettled = deferred<void>();
+    const replacementSocket = "/private/replacement-bridge.sock";
+    const replacementLease = randomUUID();
+    let socketPath = "/private/bridge.sock";
+    const probes: string[] = [];
+    const stalls = Array.from({ length: options.stalledRequests ?? 0 }, () => ({
+      requestStarted: deferred<void>(),
+      deadlineScheduled: deferred<void>(),
+      deadline: deferred<void>(),
+      release: deferred<void>(),
+      settled: deferred<void>(),
+    }));
+    const capped = deferred<void>();
+    const retryAfterCap = deferred<void>();
+    const reportOffered = deferred<void>();
+    const reportAcknowledged = deferred<void>();
+    const never = new Promise<never>(() => {});
+    const failedRequests: Value[] = [];
+    const acceptedBatches: Value[][] = [];
+    const pollsBeforeSnapshot: Value[] = [];
+    let snapshotAccepted = false;
+    let snapshotRequests = 0;
+    let deadlines = 0;
+    async function eventResponse(body: Value, response: Value) {
+      const first = failedRequests.length + acceptedBatches.length === 0;
+      if (first) firstRequest.resolve();
+      if (transportFailure && first) {
+        failedRequests.push(body);
+        await transportFailure.promise;
+        socketPath = replacementSocket;
+        throw new Error("connect ECONNREFUSED");
+      }
+      const stall = stalls[failedRequests.length];
+      if (stall) {
+        failedRequests.push(body);
+        stall.requestStarted.resolve();
+        await stall.release.promise;
+        return response;
+      }
+      if (failedRequests.length < (options.failures ?? 0)) {
+        failedRequests.push(body);
+        return { ok: false, status: 503, text: JSON.stringify({ error: "fixture-overloaded" }) };
+      }
+      const { ackSeq } = JSON.parse(response.text);
+      const accepted = body.events.filter((entry: Value) => entry.seq <= ackSeq);
+      acceptedBatches.push(accepted);
+      snapshotAccepted ||= accepted.some((entry: Value) => entry.event.type === "snapshot");
+      return response;
+    }
+
+    const lead = await leading({
+      resume: {
+        lead: { tools: [tool], reports: [report] },
+        async reconnect(reply) {
+          reconnectStarted.resolve();
+          await allowReconnect?.promise;
+          return socketPath === replacementSocket ? { ...reply, leaseId: replacementLease } : reply;
+        },
+        sleep(ms) {
+          // The deadline and a retry backoff may have the same length.
+          if (ms === 2_000 && deadlines < snapshotRequests) {
+            const stall = stalls[deadlines++];
+            stall?.deadlineScheduled.resolve();
+            return stall?.deadline.promise ?? never;
+          }
+          if (stalls.length === 2 && ms === 4_000) {
+            capped.resolve();
+            return retryAfterCap.promise;
+          }
+          return transportFailure && !snapshotAccepted ? never : Promise.resolve();
+        },
+        events: eventResponse,
+        poll(body) {
+          if (!snapshotAccepted) pollsBeforeSnapshot.push(body);
+          if (body.reportAckIds?.includes(report.id)) reportAcknowledged.resolve();
+        },
+        configure(api) {
+          const fetch = api.http.fetch;
+          api.http.fetch = (url: string, init: Value) => {
+            if (init.method === "GET") probes.push(init.socketPath);
+            if (init.socketPath !== socketPath) return Promise.reject(new Error("ECONNREFUSED"));
+            const reply: Promise<Value> = fetch(url, init);
+            if (!url.endsWith("/events") || snapshotAccepted) return reply;
+            const attempt = snapshotRequests++;
+            const settled =
+              stalls[attempt]?.settled ??
+              (transportFailure && attempt === 0 ? failedTransportSettled : undefined);
+            return settled ? observeMockReply(reply, settled.resolve) : reply;
+          };
+          const read = api.fs.read;
+          api.fs.read = async (path: string) => {
+            const value = await read(path);
+            return path.endsWith("/credential.json")
+              ? JSON.stringify({ ...JSON.parse(value), socketPath })
+              : value;
+          };
+          const get = api.store.get;
+          api.store.get = (key: string) => {
+            const reply: Promise<unknown> = get(key);
+            if (!key.startsWith("lead-report:1:") || !key.endsWith(`:${report.id}`)) return reply;
+            return observeMockReply(reply, reportOffered.resolve);
+          };
+        },
+      },
+    });
+    const { f, polls } = lead;
+    const submitted = watchReportSubmissions(f);
+
+    if (allowReconnect) {
+      await reconnectStarted.promise;
+      for (let i = 0; i < options.earlierCompletions!; i++) {
+        await f.run("turn.complete", {
+          turnId: randomUUID(),
+          answer: "completed while reconnecting",
+        });
+      }
+      allowReconnect.resolve();
+    }
+    await firstRequest.promise;
+    for (const stall of stalls) {
+      await Promise.all([stall.requestStarted.promise, stall.deadlineScheduled.promise]);
+      expect(polls()).toHaveLength(0);
+      expect(submitted).toHaveLength(0);
+      stall.deadline.resolve();
+    }
+    if (stalls.length === 2) {
+      expect(
+        await Promise.race([
+          capped.promise.then(() => "limited"),
+          reportOffered.promise.then(() => "offered"),
+        ]),
+      ).toBe("limited");
+      expect(snapshotRequests).toBe(2);
+      stalls[0].release.resolve();
+      await stalls[0].settled.promise;
+      expect(polls()).toHaveLength(0);
+      retryAfterCap.resolve();
+    }
+    if (transportFailure) {
+      transportFailure.resolve();
+      await failedTransportSettled.promise;
+      for (let cooldownTick = 0; cooldownTick < 3; cooldownTick++) {
+        await f.tick();
+        expect(probes).toEqual(["/private/bridge.sock"]);
+      }
+      await f.tick();
+    }
+    await reportOffered.promise;
+    await f.tick();
+    await Promise.all([reportAcknowledged.promise, f.tick()]);
+    expect(pollsBeforeSnapshot).toEqual([]);
+    expect(failedRequests).toHaveLength(
+      transportFailure ? 1 : Math.max(stalls.length, options.failures ?? 0),
+    );
+    expect(polls().flatMap(({ reportAckIds }) => reportAckIds ?? [])).toEqual([report.id]);
+    if (options.earlierCompletions) {
+      expect(acceptedBatches[0].map(({ event }) => event.type)).toEqual(
+        Array.from({ length: options.earlierCompletions }, () => "turn-complete"),
+      );
+      expect(acceptedBatches[1].some(({ event }) => event.type === "snapshot")).toBe(true);
+    }
+    if (failedRequests.length && !transportFailure) {
+      expect(acceptedBatches[0].slice(0, failedRequests[0].events.length)).toEqual(
+        failedRequests[0].events,
+      );
+    }
+
+    // Wait for the duplicate offer to be handled, then confirm its durable ACK.
+    lead.setLead({ tools: [tool], reports: [report] });
+    await f.tick();
+    await f.tick();
+    expect(polls().flatMap(({ reportAckIds }) => reportAckIds ?? [])).toEqual([
+      report.id,
+      report.id,
+    ]);
+    expect(submitted).toEqual([`${report.text}\n\n[AgentKib report ID: ${report.id}]`]);
+    expect(f.nativeStarts).toBe(1);
+    expect(f.dispatches).toBe(1);
+    expect(f.calls.filter(({ url }) => url.endsWith("/pair"))).toHaveLength(0);
+    const reconnects = f.calls.filter(({ url }) => url.endsWith("/reconnect"));
+    expect(reconnects.map(({ init }) => init.socketPath)).toEqual(
+      transportFailure ? ["/private/bridge.sock", replacementSocket] : ["/private/bridge.sock"],
+    );
+    expect(probes).toEqual(reconnects.map(({ init }) => init.socketPath));
+    for (const { body } of reconnects) expect(body.bindingId).toBe(f.connection.bindingId);
+    const deliveries = f.calls.filter(({ url }) => /\/(?:events|commands)$/.test(url));
+    if (transportFailure) expect(deliveries.shift()?.body.leaseId).toBe(f.connection.leaseId);
+    for (const { body, init } of deliveries) {
+      expect(init.socketPath).toBe(socketPath);
+      expect(body).toMatchObject({
+        bindingId: f.connection.bindingId,
+        leaseId: transportFailure ? replacementLease : f.connection.leaseId,
+        nativeId: f.nativeId,
+      });
+    }
+    expect((await f.run("command.run", { command: "agentkib-status", args: "" })).text).toContain(
+      "is connected",
+    );
+    expect(f.snapshots().at(-1)).toMatchObject({
+      status: "idle",
+      outbox: [],
+      capabilities: { read: true, send: true, queue: true },
+    });
+    for (const stall of stalls) stall.release.resolve();
+  }
+
+  it.each([1, 3])(
+    "does not poll for lead work after %i initial snapshot failures",
+    async (failures) => {
+      await resumeWithPendingReport({ failures });
+    },
+  );
+
+  it("recovers the first snapshot after a native HTTP request stalls", async () => {
+    await resumeWithPendingReport({ stalledRequests: 1 });
+  });
+
+  it("caps unresolved first-snapshot requests and retries when one finishes", async () => {
+    await resumeWithPendingReport({ stalledRequests: 2 });
+  });
+
+  it("reconnects through a new socket and lease after the first snapshot transport fails", async () => {
+    await resumeWithPendingReport({ transportFailure: true });
+  });
+
+  it("does not poll for lead work after acknowledging only older events", async () => {
+    await resumeWithPendingReport({ earlierCompletions: 32 });
+  });
 
   async function limitTurn(f: Awaited<ReturnType<typeof fixture>>, extra: Value = {}) {
     const turnId = randomUUID();
@@ -1329,6 +1603,97 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     expect(l.f.calls.some((entry) => entry.url.endsWith("/lead-call"))).toBe(false);
   });
 
+  it("explains managed ownership once and resumes worker tools after release on the same binding", async () => {
+    const l = await leading();
+    l.setLead({ tools: [tool], reports: [] });
+    await l.f.tick();
+    await l.f.tick();
+    expect(l.registered).toEqual([{ ...tool, isDeferred: false }]);
+
+    const refusal = {
+      status: 409,
+      body: { error: "bridge-lease-expired", reason: "session-already-managed" },
+    };
+    const notice =
+      'AgentKib manages this session. Continue in AgentKib, or select "Return to terminal" there to reconnect here.';
+    const status = async () => (await l.f.run("command.run", { command: "agentkib-status" })).text;
+    l.f.nextHttpResponse("/v1/commands", { status: 409, body: { error: "bridge-lease-expired" } });
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/reconnect", refusal);
+    await l.f.tick();
+    expect(await status()).toBe(notice);
+    expect(JSON.parse((await l.call()).deny!)).toEqual({
+      accepted: false,
+      reason: "session-already-managed",
+      controlOutcome: "not-dispatched",
+      message: notice,
+    });
+    expect(l.f.calls.some(({ url }) => url.endsWith("/lead-call"))).toBe(false);
+
+    l.f.nextHttpResponse("/v1/reconnect", refusal);
+    for (let tick = 0; tick < 4; tick++) await l.f.tick();
+    expect(l.logs.filter((entry) => entry === notice)).toHaveLength(1);
+    expect(await status()).toBe(notice);
+    for (let tick = 0; tick < 8; tick++) await l.f.tick();
+    expect(await status()).toContain("is connected");
+    const reconnects = l.f.calls.filter(({ url }) => url.endsWith("/reconnect"));
+    expect(reconnects.map(({ body }) => body.bindingId)).toEqual(
+      Array(3).fill(l.f.connection.bindingId),
+    );
+    expect(await l.call()).toEqual({ result: '{"workers":[]}' });
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+  });
+
+  it("shows the negotiated lease refusal at the prompt and on Worker tools until reconnect", async () => {
+    const l = await leading();
+    await l.f.tick();
+    const rejection = { error: "bridge-lease-expired", reason: "held:lease-pending" };
+    l.f.nextHttpResponse("/v1/lead-call", { status: 409, body: rejection });
+    const stateLine = (surface = "terminal", hasSurvey = false) =>
+      l.f.run(
+        "ui.render",
+        {
+          component: "AbovePrompt",
+          surface,
+          props: { hasSurvey, isWorking: false },
+        },
+        () => null,
+      );
+    const call = await l.call({ tool: "mcp__agentkib-bridge__worker_send", text: "Fixture" });
+    const detail = JSON.parse(call.deny!);
+    expect(detail).toMatchObject({ reason: rejection.reason, controlOutcome: "not-dispatched" });
+    expect(await stateLine()).toEqual({ type: "Text", children: [detail.message] });
+    expect(await stateLine("mobile")).toBeNull();
+    expect(await stateLine("terminal", true)).toBeNull();
+    expect(JSON.parse((await l.call()).deny!)).toEqual(detail);
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/lead-call"))).toHaveLength(1);
+
+    await l.f.tick();
+    expect(l.f.calls.find(({ url }) => url.endsWith("/reconnect"))?.body.clientFeatures).toContain(
+      CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+    );
+    expect(await stateLine()).toBeNull();
+    expect(await l.call()).toEqual({ result: '{"workers":[]}' });
+  });
+
+  it("does not reconnect the terminal instance that AgentKib already took over", async () => {
+    const l = await leading();
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/commands", { status: 409, body: { error: "bridge-lease-expired" } });
+    await l.f.tick();
+    l.f.nextHttpResponse("/v1/reconnect", {
+      status: 409,
+      body: { error: "bridge-lease-expired", reason: "stale-instance" },
+    });
+    await l.f.tick();
+    expect(JSON.parse((await l.call()).deny!)).toMatchObject({
+      reason: "stale-instance",
+      controlOutcome: "not-dispatched",
+    });
+    await l.f.tick();
+    expect(l.f.calls.filter(({ url }) => url.endsWith("/reconnect"))).toHaveLength(1);
+  });
+
   it("tells the Runtime, and the terminal, when its tools cannot be added", async () => {
     const l = await leading({ register: false });
     await l.f.tick();
@@ -1546,6 +1911,20 @@ describe("Claude Code native session plugin", () => {
     expect(result.text).toBe(connectionFailureText("expired-bridge-challenge"));
     expect(result.text).toContain("connection code has expired");
     expect(result.text).toContain("Generate a new connection code");
+  });
+
+  it("explains when an explicit connection is refused because the session is managed", async () => {
+    const log = vi.fn();
+    const f = await fixture({ connect: false, configure: (api) => (api.ui = { log }) });
+    f.nextHttpResponse("/v1/pair", {
+      status: 409,
+      body: { error: "bridge-identity-mismatch", reason: "session-already-managed" },
+    });
+    const result = await f.run("command.run", { command: "agentkib-connect", args: f.ticket });
+    expect(result.text).toContain('select "Return to terminal"');
+    expect((await f.run("command.run", { command: "agentkib-status" })).text).toBe(result.text);
+    expect(f.stored.has(`credentialPath:${f.nativeId}`)).toBe(false);
+    expect(log).not.toHaveBeenCalled();
   });
   it("reports local version failures to the broker without binding the terminal", async () => {
     const f = await fixture({ connect: false });
@@ -2696,6 +3075,42 @@ describe("Claude Code native session plugin", () => {
       expect(f.dispatches).toBe(0);
     },
   );
+
+  it("publishes a reconnected terminal before polling for lead work without clock ticks", async () => {
+    const reconnectStarted = deferred<void>();
+    const allowReconnect = deferred<void>();
+    const snapshotStarted = deferred<void>();
+    const acknowledgeSnapshot = deferred<void>();
+    const firstPoll = deferred<void>();
+    const f = await fixture({
+      connect: false,
+      storedCredential: true,
+      features: ["lead-tools"],
+      httpInterceptor: async (url) => {
+        if (url.endsWith("/reconnect")) {
+          reconnectStarted.resolve();
+          await allowReconnect.promise;
+        } else if (url.endsWith("/events")) {
+          snapshotStarted.resolve();
+          await acknowledgeSnapshot.promise;
+        } else if (url.endsWith("/commands")) firstPoll.resolve();
+      },
+    });
+    const requests = () => f.calls.map(({ url }) => new URL(url).pathname);
+    await reconnectStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect"]);
+    allowReconnect.resolve();
+
+    await snapshotStarted.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events"]);
+    expect(f.snapshots()).toMatchObject([{ capabilities: { read: true } }]);
+    acknowledgeSnapshot.resolve();
+
+    await firstPoll.promise;
+    expect(requests()).toEqual(["/v1/reconnect", "/v1/events", "/v1/commands"]);
+    expect(f.calls.at(-1)?.body.leadTools).toBe(true);
+    expect(f.dispatches).toBe(0);
+  });
 
   it("keeps a slow reconnect private from both timer lanes and preserves native completion", async () => {
     let release!: () => void;

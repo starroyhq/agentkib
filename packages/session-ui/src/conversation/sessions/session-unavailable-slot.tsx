@@ -86,6 +86,7 @@ export function isSessionCodexFollowUnavailable({
   actionUnavailableReason?: string | null;
 }): boolean {
   if (isCodexFollowerUnavailable(live, capabilities, sessionId)) return true;
+  if (live?.sessionId === sessionId || capabilities?.sessionId === sessionId) return false;
   return (
     notice === "notDispatched" &&
     (noticeReason === REMOTE_ERROR_CODES.codexDesktopIpcUnavailable ||
@@ -114,6 +115,8 @@ export function SessionUnavailableSlot({
   noticeReason,
   actionUnavailableReason,
   blocksOutcome,
+  revision,
+  fork,
   refresh,
   runSessionAction,
   extraReconcileActions,
@@ -132,6 +135,8 @@ export function SessionUnavailableSlot({
   noticeReason?: string;
   actionUnavailableReason?: string | null;
   blocksOutcome?: (action: SessionAction) => boolean;
+  revision?: number;
+  fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
   runSessionAction?: (action: SessionAction) => Promise<unknown>;
   extraReconcileActions?: readonly SessionStatusSlotAction[];
@@ -190,6 +195,8 @@ export function SessionUnavailableSlot({
         locale={locale}
         scope={!turnNeedsReconcile && queueNeedsReconcile ? copy.queueScope : undefined}
         extraActions={extraReconcileActions}
+        revision={revision}
+        fork={fork}
         refresh={refresh}
       />
     );

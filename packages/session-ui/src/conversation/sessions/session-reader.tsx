@@ -67,6 +67,7 @@ type ReaderSession = ReadState["session"] &
     runSessionAction?: (action: SessionAction) => Promise<unknown>;
     blocksOutcome?: (action: SessionAction) => boolean;
     refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
+    forkContinuation?: () => Promise<unknown>;
     liveContentVersion?: number;
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
@@ -292,6 +293,8 @@ export function SessionReader({
               noticeReason={noticeReason}
               actionUnavailableReason={session.actionUnavailableReason}
               blocksOutcome={session.blocksOutcome}
+              revision={selectedLive?.revision}
+              fork={session.forkContinuation}
               refresh={() => session.refresh(true, true)}
               runSessionAction={session.runSessionAction}
             />

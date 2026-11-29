@@ -1,4 +1,4 @@
-import { claudeModelDisplayName, type Live } from "@agentkib/web-client";
+import { claudeModelDisplayName, type Live, type SessionSettings } from "@agentkib/web-client";
 
 type ModelExecution = {
   execution?: Live["execution"];
@@ -11,8 +11,16 @@ export function hasManagedPreparedSettings(state?: ModelExecution | null) {
     : state?.executionMode === "claude-managed";
 }
 
+function unobserved(settings?: SessionSettings) {
+  return settings?.available === false && settings.applicationStatus === "unknown";
+}
+
 export const terminalModelSettings = {
   displayName: claudeModelDisplayName,
+  unobserved,
+  currentUnavailable(settings?: SessionSettings, live?: Live) {
+    return unobserved(settings) || (unobserved(live?.settings) && !this.inTerminal(live));
+  },
   inTerminal(state?: ModelExecution | null) {
     return state?.execution
       ? state.execution.owner === "terminal"

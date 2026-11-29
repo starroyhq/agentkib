@@ -7,7 +7,6 @@ import {
 import { useEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "../../interaction-model";
 import { useDelayedBusy } from "../../delayed-busy";
-import { useSessionPlatform } from "../../session-platform";
 import {
   SessionStatusSlot,
   type SessionStatusSlotAction,
@@ -21,48 +20,52 @@ const recoveryCopy = {
     checking: "核对中",
     notVerified: "暂未核对",
     owner: "Claude Code 仍在运行",
-    exitOwner: "退出 Claude Code 后再核对",
     ownerUnconfirmed: "无法核实 Claude Code 进程状态",
     pending: "仍有操作待核对",
     busy: "会话正忙",
     cleanup: "进程退出未确认，仅供查看",
     stopped: "会话已停止，仅供查看",
+    endProcess: "结束进程",
+    fork: "另开分叉继续",
   },
   "zh-Hant": {
     refresh: "重新整理狀態",
     checking: "核對中",
     notVerified: "暫未核對",
     owner: "Claude Code 仍在執行",
-    exitOwner: "結束 Claude Code 後再核對",
     ownerUnconfirmed: "無法確認 Claude Code 程序狀態",
     pending: "仍有操作待核對",
     busy: "對話忙碌中",
     cleanup: "程序尚未確認結束，僅供查看",
     stopped: "對話已停止，僅供查看",
+    endProcess: "結束程序",
+    fork: "另開分支繼續",
   },
   "en-US": {
     refresh: "Refresh status",
     checking: "Verifying",
     notVerified: "Unable to verify yet",
     owner: "Claude Code is still running",
-    exitOwner: "Quit Claude Code, then verify again",
     ownerUnconfirmed: "Claude Code process state could not be verified",
     pending: "An operation still needs verification",
     busy: "Session is busy",
     cleanup: "Process exit unconfirmed. Read-only",
     stopped: "Session stopped. Read-only",
+    endProcess: "End process",
+    fork: "Continue in a fork",
   },
   "ja-JP": {
     refresh: "状態を更新",
     checking: "確認中",
     notVerified: "まだ確認できません",
     owner: "Claude Code は実行中です",
-    exitOwner: "Claude Code を終了してから再確認",
     ownerUnconfirmed: "Claude Code のプロセス状態を確認できません",
     pending: "未確認の操作があります",
     busy: "セッションは処理中です",
     cleanup: "プロセスの終了は未確認です。閲覧のみ",
     stopped: "セッションは停止しました。閲覧のみ",
+    endProcess: "プロセスを終了",
+    fork: "分岐して続ける",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
@@ -92,6 +95,8 @@ export function ClaudeSessionReconcile({
   locale,
   scope,
   extraActions,
+  revision,
+  fork,
   refresh,
 }: {
   visible: boolean;
@@ -103,9 +108,10 @@ export function ClaudeSessionReconcile({
   locale: InteractionLocale;
   scope?: string;
   extraActions?: readonly SessionStatusSlotAction[];
+  revision?: number;
+  fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
 }) {
-  const { kind } = useSessionPlatform();
   const [checking, setChecking] = useState(false);
   const [failure, setFailure] = useState<string>();
   const pending = useRef(false);
@@ -130,14 +136,21 @@ export function ClaudeSessionReconcile({
     access.experimentalEnabled &&
     access.device?.manage &&
     feature?.available === true;
-  const showDisabledReconcile =
-    scope !== undefined &&
+  const showDisabledReconcile = feature !== undefined && !canReconcile;
+  const canEnd =
     canRefresh &&
     access.protocolVersion === 2 &&
     access.experimentalEnabled &&
-    access.device?.manage === true &&
-    feature !== undefined &&
-    !canReconcile;
+    access.device?.manage &&
+    capabilities?.sessionId === sessionId &&
+    capabilities?.features["end-process"]?.available === true &&
+    Number.isSafeInteger(revision);
+  const canFork =
+    canRefresh &&
+    access.device?.manage &&
+    capabilities?.sessionId === sessionId &&
+    capabilities.features["recovery-fork"]?.available === true &&
+    fork !== undefined;
   const copy = claudeConnectionCopy[locale];
   const recovery = recoveryCopy[locale];
   const disabledReason =
@@ -157,7 +170,7 @@ export function ClaudeSessionReconcile({
         return undefined;
       case "claude-owner-busy":
       case "claude-background-session-running":
-        return kind === "desktop" ? recovery.exitOwner : recovery.owner;
+        return recovery.owner;
       case "session-busy":
         return recovery.busy;
       case "control-outcome-unconfirmed":
@@ -169,18 +182,26 @@ export function ClaudeSessionReconcile({
     }
   }
 
-  async function recover() {
-    if (!canRefresh || pending.current || showDisabledReconcile || (canReconcile && busy)) return;
+  async function recover(end = false) {
+    if (
+      !canRefresh ||
+      pending.current ||
+      (!end && showDisabledReconcile) ||
+      ((canReconcile || end) && busy) ||
+      (end && !canEnd)
+    )
+      return;
     pending.current = true;
     setChecking(true);
     let refusal: string | undefined;
     try {
-      if (canReconcile) {
+      if (canReconcile || end) {
         const result = await client.managedAction("reconcile", {
           agent: "claude-code",
           bootId: access.bootId,
           sessionId,
           requestId: crypto.randomUUID(),
+          ...(end ? { endOwnedProcess: true, expectedRevision: revision } : {}),
         });
         if (result.reconciled !== true) refusal = result.reason ?? "unavailable";
       }
@@ -219,6 +240,25 @@ export function ClaudeSessionReconcile({
       disabled: checking,
       busy: checking,
       onClick: () => void recover(),
+    });
+  }
+  if (canEnd) {
+    actions.push({
+      id: "end-process",
+      label: recovery.endProcess,
+      variant: "outline",
+      disabled: busy || checking,
+      busy: checking,
+      onClick: () => void recover(true),
+    });
+  }
+  if (canFork) {
+    actions.push({
+      id: "recovery-fork",
+      label: recovery.fork,
+      variant: "outline",
+      disabled: busy || checking,
+      onClick: () => void fork(),
     });
   }
 

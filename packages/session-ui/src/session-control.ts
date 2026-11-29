@@ -118,6 +118,19 @@ export function isWaitingForOwnerAcknowledgement(
   return value?.status === "waiting-for-owner" || value?.reason === "codex-waiting-for-owner";
 }
 
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: ControlKind },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
+}
+
 export interface SessionControlPending {
   requestId: string;
   sessionId?: string;

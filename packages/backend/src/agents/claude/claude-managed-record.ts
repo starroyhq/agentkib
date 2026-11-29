@@ -1,16 +1,22 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   existsSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
+  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { restrictRemotePath } from "../../remote-tls";
+import { uuidPattern } from "./claude-quit-evidence";
 
 export type ClaudeRecord = {
   version: 1;
@@ -25,6 +31,8 @@ export type ClaudeRecord = {
   adopted: boolean;
   terminalHandover?: true;
   terminalHandoverLeaseId?: string;
+  terminalHandoverInstanceId?: string;
+  terminalHandoverAt?: string;
   terminalAutoAdoptedAt?: string;
   released: boolean;
   fresh: boolean;
@@ -37,7 +45,11 @@ export type ClaudeRecord = {
 };
 
 /** Write the host snapshot atomically after the caller verifies the private directory. */
-export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
+export function writeClaudeRecord(
+  target: string,
+  record: ClaudeRecord,
+  onReplaced?: () => void,
+): void {
   if (existsSync(target)) {
     const info = lstatSync(target);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
@@ -45,6 +57,7 @@ export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
   const directory = path.dirname(target);
   const temporary = path.join(directory, `.${randomUUID()}.tmp`);
   let fd: number | undefined;
+  let replaced = false;
   try {
     fd = openSync(
       temporary,
@@ -56,17 +69,125 @@ export function writeClaudeRecord(target: string, record: ClaudeRecord): void {
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, target);
-    const directoryFd = openSync(directory, constants.O_RDONLY);
-    try {
-      fsyncSync(directoryFd);
-    } finally {
-      closeSync(directoryFd);
+    replaced = true;
+    // Windows does not expose POSIX directory fsync. The snapshot itself is flushed above.
+    if (process.platform !== "win32") {
+      const directoryFd = openSync(directory, constants.O_RDONLY);
+      try {
+        fsyncSync(directoryFd);
+      } finally {
+        closeSync(directoryFd);
+      }
     }
   } catch (error) {
     if (fd !== undefined) closeSync(fd);
     try {
       unlinkSync(temporary);
     } catch {}
+    if (replaced)
+      try {
+        // Readers can already see the replacement even if directory durability failed.
+        onReplaced?.();
+      } catch {
+        // Preserve the original filesystem error and the caller's receipt outcome.
+      }
     throw error;
   }
+  onReplaced?.();
+}
+
+export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new Error("invalid-Claude-metadata");
+  const row = value as Record<string, unknown>;
+  if (
+    row.version !== 1 ||
+    row.id !== id ||
+    typeof row.workspaceId !== "string" ||
+    typeof row.workspace !== "string" ||
+    typeof row.home !== "string" ||
+    typeof row.nativeId !== "string" ||
+    !uuidPattern.test(row.nativeId) ||
+    ((row.forkSourceNativeId !== undefined || row.forkCutoff !== undefined) &&
+      (typeof row.forkSourceNativeId !== "string" ||
+        !uuidPattern.test(row.forkSourceNativeId) ||
+        row.forkSourceNativeId === row.nativeId ||
+        typeof row.forkCutoff !== "string" ||
+        !uuidPattern.test(row.forkCutoff))) ||
+    typeof row.title !== "string" ||
+    typeof row.createdAt !== "string" ||
+    typeof row.adopted !== "boolean" ||
+    (row.terminalHandover !== undefined && row.terminalHandover !== true) ||
+    (row.terminalHandoverLeaseId !== undefined &&
+      (typeof row.terminalHandoverLeaseId !== "string" ||
+        !uuidPattern.test(row.terminalHandoverLeaseId))) ||
+    (row.terminalHandoverInstanceId !== undefined &&
+      (typeof row.terminalHandoverInstanceId !== "string" ||
+        !uuidPattern.test(row.terminalHandoverInstanceId))) ||
+    (row.terminalHandoverAt !== undefined &&
+      (typeof row.terminalHandoverAt !== "string" ||
+        !Number.isFinite(Date.parse(row.terminalHandoverAt)))) ||
+    (row.terminalAutoAdoptedAt !== undefined &&
+      (typeof row.terminalAutoAdoptedAt !== "string" ||
+        !Number.isFinite(Date.parse(row.terminalAutoAdoptedAt)))) ||
+    typeof row.released !== "boolean" ||
+    typeof row.fresh !== "boolean" ||
+    row.snapshot === null ||
+    typeof row.snapshot !== "object" ||
+    Array.isArray(row.snapshot) ||
+    !Array.isArray(row.completedRequests)
+  )
+    throw new Error("invalid-Claude-metadata");
+  return value as ClaudeRecord;
+}
+
+const FILE_LIMIT = 2 * 1024 * 1024;
+export const claudeManagedSessionIdPattern = /^[A-Za-z0-9-]{1,128}$/;
+
+export function verifyClaudeRecordDirectory(directory: string, create: boolean): void {
+  if (create) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    chmodSync(directory, 0o700);
+  }
+  for (let current = directory; ; current = path.dirname(current)) {
+    if (existsSync(current)) {
+      const info = lstatSync(current);
+      if (info.isSymbolicLink()) throw new Error("Claude metadata path is a symlink");
+    }
+    if (path.dirname(current) === current) break;
+  }
+  const info = lstatSync(directory);
+  if (!info.isDirectory() || info.isSymbolicLink())
+    throw new Error("Claude metadata directory unavailable");
+  restrictRemotePath(directory, true);
+}
+
+export function readClaudeRecord(file: string, id: string): ClaudeRecord | null {
+  if (!claudeManagedSessionIdPattern.test(id)) throw new Error("invalid-session");
+  if (!existsSync(file)) return null;
+  verifyClaudeRecordDirectory(path.dirname(file), false);
+  const info = lstatSync(file);
+  if (!info.isFile() || info.isSymbolicLink() || info.size > FILE_LIMIT)
+    throw new Error("invalid-Claude-metadata");
+  restrictRemotePath(file);
+  return parseClaudeRecord(JSON.parse(readFileSync(file, "utf8")), id);
+}
+
+export function listClaudeRecords(directory: string): ClaudeRecord[] {
+  if (!existsSync(directory)) return [];
+  verifyClaudeRecordDirectory(directory, false);
+  const entries = readdirSync(directory, { withFileTypes: true }) as Array<{
+    name: string;
+    isFile(): boolean;
+    isSymbolicLink(): boolean;
+  }>;
+  if (entries.length > 20_000) throw new Error("Claude managed catalog exceeds limit");
+  return entries.flatMap((entry) => {
+    if (!entry.name.endsWith(".json") || entry.isSymbolicLink() || !entry.isFile()) return [];
+    const record = readClaudeRecord(
+      path.join(directory, entry.name),
+      path.basename(entry.name, ".json"),
+    );
+    return record ? [record] : [];
+  });
 }

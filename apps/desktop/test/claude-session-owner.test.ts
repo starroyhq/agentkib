@@ -104,6 +104,22 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === "win32")("Claude session ownership probe", () => {
+  it("finds the single foreground process while the managed writer is still alive", async () => {
+    const f = fixture();
+    const cwd = "/verified/workspace";
+    f.process(200);
+    f.process(300);
+    f.record(200, { kind: "bg", cwd });
+    f.record(300, { cwd });
+    expect(await f.probe.foregroundProcess(nativeId, undefined, 200, cwd)).toEqual({
+      pid: 300,
+      start: procStart,
+    });
+    expect(await f.probe.foregroundProcess(nativeId, undefined, 200, "/other")).toBeUndefined();
+    f.process(301);
+    f.record(301, { cwd });
+    expect(await f.probe.foregroundProcess(nativeId, undefined, 200, cwd)).toBeUndefined();
+  });
   it("requires a verified foreground process for handover and detects disappearance or PID reuse", async () => {
     const f = fixture();
     f.process(300);

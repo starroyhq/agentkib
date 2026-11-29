@@ -127,6 +127,22 @@ describe("WebClient transport boundaries", () => {
     expect(transport).toHaveBeenCalledTimes(5);
   });
 
+  it("returns a runtime failure immediately during an established pairing's access check", async () => {
+    vi.useFakeTimers();
+    const code = REMOTE_ERROR_CODES.runtimeUnavailable;
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json(access))
+      .mockImplementation(() => json({ error: code }, 503));
+    const client = new WebClient(transport);
+    await client.access();
+
+    const failed = expect(client.access()).rejects.toMatchObject({ status: 503, code });
+    await vi.runAllTimersAsync();
+    await failed;
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
   it("stops startup retries when Retry-After exceeds the wait budget", async () => {
     vi.useFakeTimers();
     const code = REMOTE_ERROR_CODES.runtimeUnavailable;

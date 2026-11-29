@@ -1128,6 +1128,7 @@ export class WebClient {
   private bearerToken = "";
   private compatible = false;
   private realtimeVersion = 0;
+  private accessApproved = false;
   private accessFlight?: Promise<Access>;
   constructor(
     private readonly transport?: typeof fetch,
@@ -1142,6 +1143,7 @@ export class WebClient {
     this.csrfToken = "";
     this.compatible = false;
     this.realtimeVersion = 0;
+    this.accessApproved = false;
   }
   async info(signal?: AbortSignal) {
     const info = await this.request<{
@@ -1241,10 +1243,9 @@ export class WebClient {
   private async loadAccess(signal?: AbortSignal, options?: AccessOptions) {
     if (this.connection.type === "lan-http" && !this.compatible) await this.info(signal);
     const path = accessRequestPath(options);
-    const result = await readAccessWithStartupRetry(
-      () => this.request<Access>(path, undefined, signal),
-      signal,
-    );
+    const read = () => this.request<Access>(path, undefined, signal);
+    // Once connected, a failed access check must reach the reconnect UI immediately.
+    const result = await (this.accessApproved ? read() : readAccessWithStartupRetry(read, signal));
     if (result.accountLogin !== undefined) {
       const login = result.accountLogin;
       if (
@@ -1264,6 +1265,7 @@ export class WebClient {
     }
     this.csrfToken = result.csrfToken;
     this.realtimeVersion = result.protocolVersion ?? 0;
+    this.accessApproved = result.status === "approved";
     const { bearerToken: _credential, ...publicAccess } = result;
     return publicAccess;
   }

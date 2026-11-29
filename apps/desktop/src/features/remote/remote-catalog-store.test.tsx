@@ -401,6 +401,10 @@ describe("remote catalog and history isolation", () => {
     expect(retainedBytes).toBeLessThanOrEqual(SESSION_HISTORY_LIMITS.cacheBytes);
     expect(retainedBytes + entryBytes).toBeGreaterThan(SESSION_HISTORY_LIMITS.cacheBytes);
     expect(request).not.toHaveBeenCalled();
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index)!;
+      expect([key, localStorage.getItem(key)].join(" ")).not.toMatch(/host-[ab]|remote:/);
+    }
   });
 
   it("lets newer pages use space freed by replacing entries at the same cursor", async () => {

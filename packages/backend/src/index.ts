@@ -179,7 +179,6 @@ import {
   REMOTE_ERROR_CONTRACT,
   HISTORY_SEARCH_METHODS,
   RUNTIME_METHODS,
-  SESSION_EVENT_NOTIFICATION,
   sessionCollection,
   managedAgentOf,
   type SessionApprovalAuditContext,
@@ -190,7 +189,12 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { invalidatesContent, reconcilingSessionSnapshot, SessionStreamHub } from "./session-stream";
+import {
+  invalidatesContent,
+  reconcilingSessionSnapshot,
+  SessionStreamHub,
+  sessionStreamNotifier,
+} from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -288,7 +292,7 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
-  #catalogRead = new SessionCatalogRead();
+  #catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
@@ -373,7 +377,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
-    this.#catalogRead = new SessionCatalogRead();
+    this.#catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
@@ -1413,15 +1417,13 @@ export class TypeScriptBackend {
               ),
             };
           },
-          (event) => {
-            this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (invalidatesContent(event.type, event.payload.domains))
-              this.#historySearch?.refresh(event.sessionId);
-          },
+          sessionStreamNotifier(this.notify, (id) => this.#historySearch?.refresh(id)),
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
             this.#claudeManaged?.observeSession(sessionId);
           },
+          () => this.#scope.stamp(),
+          (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
         this.#remoteAgent = new RemoteAgent(
           dataDir,
@@ -3678,7 +3680,6 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-
   #currentActivitySubagents(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3687,7 +3688,6 @@ export class TypeScriptBackend {
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
-
   #publishSession(
     sessionId: string,
     type: SessionStreamEvent["type"],

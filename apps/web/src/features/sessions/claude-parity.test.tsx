@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { composerAddCopy, composerGoalCopy, planModeCopy } from "@agentkib/session-ui";
 import {
+  sessionMessageLimit,
   sessionProviderCapabilities,
   WebClient,
   type Access,
@@ -1329,8 +1330,18 @@ describe("Claude Remote parity", () => {
     const edits = screen.getAllByRole("button", { name: copy.queueUpdate });
     await waitFor(() => expect(edits[0]).toBeEnabled());
     fireEvent.click(edits[0]!);
-    fireEvent.change(screen.getByLabelText(copy.text), { target: { value: "Revised follow-up" } });
-    fireEvent.click(screen.getAllByRole("button", { name: copy.queueUpdate })[0]!);
+    const input = screen.getByLabelText(copy.text);
+    const save = screen.getAllByRole("button", { name: copy.queueUpdate })[0]!;
+    const oversized = "中".repeat(Math.floor(sessionMessageLimit(undefined) / 3) + 1);
+    fireEvent.change(input, { target: { value: oversized } });
+    expect(input).toHaveValue(oversized);
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(host.state.mutations).toHaveLength(1);
+    expect(input).toHaveValue(oversized);
+    fireEvent.change(input, { target: { value: "Revised follow-up" } });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
     await waitFor(() =>
       expect(host.state.mutations[1]).toMatchObject({
         operation: "queue-update",

@@ -6,7 +6,6 @@ import {
   useEmbeddedSessionShell,
   useExternalSessionNavigation,
 } from "@agentkib/session-ui";
-import { MAX_MESSAGE_LENGTH } from "@agentkib/conversation-state";
 import {
   ComposerPrimaryAction,
   PendingCenter,
@@ -328,7 +327,6 @@ function ReturningConversationComposer({
           id: "message",
           "aria-label": t.message,
           value: draft,
-          maxLength: MAX_MESSAGE_LENGTH,
           onChange: (event) => {
             if (windowConversation?.warmStreams.hasParked(id))
               windowConversation.setDraft(id, event.currentTarget.value);

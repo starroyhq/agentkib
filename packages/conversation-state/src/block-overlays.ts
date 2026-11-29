@@ -1,4 +1,5 @@
 import {
+  conversationBlockIdentity,
   conversationBlockKey,
   duplicateConversationBlocks,
   mergeConversationBlocks,
@@ -7,6 +8,57 @@ import type { ConversationItem } from "./index";
 
 // Retain one bounded native window's worth of settled identities through reconnects.
 const MAX_SETTLED_BLOCKS = 4096;
+const MAX_NATIVE_BLOCK_TURNS = 4096;
+
+export type NativeBlockScopes = ReadonlyMap<string, string>;
+
+/** Only a latest native read can replace the transcript scope for one proven turn. */
+export function rememberNativeBlockScopes(
+  previous: NativeBlockScopes | undefined,
+  items: readonly ConversationItem[],
+): NativeBlockScopes | undefined {
+  const scopes = new Map<string, string | undefined>();
+  for (const item of items) {
+    if (item.ephemeral === true || !item.turn_id || !conversationBlockKey(item)) continue;
+    const scope = conversationBlockIdentity(item.block_identity)?.scope;
+    if (scope === undefined) continue;
+    if (!scopes.has(item.turn_id)) scopes.set(item.turn_id, scope);
+    else if (scopes.get(item.turn_id) !== scope) scopes.set(item.turn_id, undefined);
+  }
+  let updated: Map<string, string> | undefined;
+  for (const [turn, scope] of scopes) {
+    if (scope === undefined || scope === previous?.get(turn)) continue;
+    updated ??= new Map(previous);
+    updated.delete(turn);
+    updated.set(turn, scope);
+    if (updated.size > MAX_NATIVE_BLOCK_TURNS) updated.delete(updated.keys().next().value!);
+  }
+  return updated ?? previous;
+}
+
+export function foreignConversationPreview(
+  scopes: NativeBlockScopes | undefined,
+  turn: string | null | undefined,
+  identity: unknown,
+): boolean {
+  if (!turn || !scopes?.size) return false;
+  const current = scopes.get(turn);
+  if (current === undefined) return false;
+  const block = conversationBlockIdentity(identity);
+  return block !== undefined && block.scope !== current;
+}
+
+export function removeForeignConversationPreviews(
+  items: ConversationItem[],
+  scopes: NativeBlockScopes | undefined,
+): ConversationItem[] {
+  if (!scopes?.size) return items;
+  const visible = items.filter(
+    (item) =>
+      !item.ephemeral || !foreignConversationPreview(scopes, item.turn_id, item.block_identity),
+  );
+  return visible.length === items.length ? items : visible;
+}
 
 export function visibleConversationBlock(item: ConversationItem): boolean {
   // Only an explicit field selects the new behavior. Old hosted clients and

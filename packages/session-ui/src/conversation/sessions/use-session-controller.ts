@@ -1380,9 +1380,17 @@ export function useSessionController<Words extends ControllerWords>(
                     coverage.historyPagination?.persisted.has(item.id) && !retainedIds.has(item.id),
                 )
               )
-                coverage.historyPagination = createHistoryPagination();
+                coverage.historyPagination = {
+                  ...createHistoryPagination(),
+                  nativeBlockScopes: coverage.historyPagination?.nativeBlockScopes,
+                };
               const pagination = (coverage.historyPagination ??= createHistoryPagination());
-              const nextCursor = recordLatestHistoryPage(pagination, history, attempt.id);
+              const nextCursor = recordLatestHistoryPage(
+                pagination,
+                history,
+                attempt.id,
+                delivered === liveDelivery.current,
+              );
               return {
                 ...result,
                 next_cursor: nextCursor,
@@ -1992,7 +2000,12 @@ export function useSessionController<Words extends ControllerWords>(
               const pagination = (nativeCoverage.current.historyPagination ??=
                 createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
-              const nextCursor = recordLatestHistoryPage(pagination, history, attempt.id);
+              const nextCursor = recordLatestHistoryPage(
+                pagination,
+                history,
+                attempt.id,
+                delivered === liveDelivery.current,
+              );
               completeHistoryRead(nativeCoverage.current, attempt);
               if (epoch === readinessEpoch.current)
                 setError(!!nativeCoverage.current.historyRecoveryFailed);

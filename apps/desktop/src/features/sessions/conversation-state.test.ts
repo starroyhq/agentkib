@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  applyHistoryPagination,
+  beginHistoryPagination,
   createConversationState,
   createConversationStore,
+  createHistoryPagination,
   mergeConversationItems,
   mergeLatestPage,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
+  recordLatestHistoryPage,
   reduceSessionStreamEvent,
   type ConversationItem,
   type SessionStreamEvent,
@@ -252,6 +256,32 @@ describe("stable display blocks", () => {
     });
     expect(store.getSnapshot().items).toEqual([next]);
     expect(store.getSnapshot().settledBlocks?.size).toBe(1);
+  });
+
+  it("does not let older pagination or an out-of-order latest read retire a current preview", () => {
+    const active = blockIdentity(0, { scope: "C".repeat(22) });
+    const confirmed = block("current-file-row", active);
+    const preview = block("current-file-preview", { ...active, index: 1 }, { ephemeral: true });
+    const older = block("older-file-row", blockIdentity());
+    const pagination = createHistoryPagination();
+    recordLatestHistoryPage(
+      pagination,
+      { events: [confirmed], next_cursor: "older", warnings: [] },
+      5,
+    );
+    const earlier = { events: [older], warnings: [] };
+    const ticket = beginHistoryPagination(pagination, "older")!;
+    expect(applyHistoryPagination(pagination, ticket, earlier)).toBe(true);
+    recordLatestHistoryPage(pagination, earlier, 4);
+    // A refresh overtaken by live delivery may still contribute raw pagination.
+    recordLatestHistoryPage(pagination, earlier, 6, false);
+    const coverage = {
+      items: [preview],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      historyPagination: pagination,
+    };
+    expect(mergeNativeCoverage([older, confirmed], coverage)).toEqual([older, confirmed, preview]);
   });
 });
 

@@ -8,10 +8,13 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
+  foreignConversationPreview,
   mergeConversationItems,
   reconcileConversationSnapshot,
+  removeForeignConversationPreviews,
   rememberSettledBlocks,
   visibleConversationBlock,
+  type NativeBlockScopes,
 } from "./block-overlays";
 
 export { nativeIdOfClaudeFollowerTool };
@@ -183,6 +186,7 @@ function resync<Live extends object>(state: ConversationState<Live>, reason: str
 export function reduceSessionStreamEvent<Live extends object>(
   state: ConversationState<Live>,
   event: SessionStreamEvent<Live>,
+  nativeBlockScopes?: NativeBlockScopes,
 ): ConversationState<Live> {
   if (event.sessionId !== state.sessionId) return state;
   if (event.protocolVersion !== 2) return resync(state, "incompatible-protocol");
@@ -197,11 +201,17 @@ export function reduceSessionStreamEvent<Live extends object>(
       event.payload.historyCacheEpoch ?? (sameEpoch ? state.blockHistoryEpoch : undefined);
     const keepSettled = sameEpoch && blockHistoryEpoch === state.blockHistoryEpoch;
     const settled = keepSettled ? state.settledBlocks : undefined;
+    const sameBlockSource =
+      (state.runtimeBootId === undefined || state.runtimeBootId === event.runtimeBootId) &&
+      blockHistoryEpoch === state.blockHistoryEpoch;
     const items = mergeStreamItems(
       [],
       reconcileConversationSnapshot(
         state.items,
-        event.payload.items ?? [],
+        removeForeignConversationPreviews(
+          event.payload.items ?? [],
+          sameBlockSource ? nativeBlockScopes : undefined,
+        ),
         settled,
         event.payload.removedItemIds,
         event.payload.removedTurnIds,
@@ -251,7 +261,11 @@ export function reduceSessionStreamEvent<Live extends object>(
       if (item.ephemeral === true && item.block_identity === null)
         return { ...next, items: withdrawUnprovedBlock(state.items, item.id) };
       const key = conversationBlockKey(item);
-      if (item.ephemeral === true && key !== undefined && state.settledBlocks?.has(key))
+      if (
+        item.ephemeral === true &&
+        ((key !== undefined && state.settledBlocks?.has(key)) ||
+          foreignConversationPreview(nativeBlockScopes, item.turn_id, item.block_identity))
+      )
         return next;
       const settledBlocks = rememberSettledBlocks(state.settledBlocks, [item]);
       return {
@@ -270,6 +284,7 @@ export function reduceSessionStreamEvent<Live extends object>(
       if (block_identity === null && itemId)
         return { ...next, items: withdrawUnprovedBlock(state.items, itemId) };
       const identity = conversationBlockIdentity(block_identity);
+      if (foreignConversationPreview(nativeBlockScopes, turnId, identity)) return next;
       if (block_identity !== undefined && (identity?.kind !== "text" || !itemId)) return next;
       const key = identity
         ? conversationBlockKey({ kind: "agent-message", block_identity: identity })
@@ -338,14 +353,20 @@ export function createConversationStore<Live extends object = Record<string, unk
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    dispatch(event: SessionStreamEvent<Live>) {
-      publish(reduceSessionStreamEvent(state, event));
+    dispatch(event: SessionStreamEvent<Live>, nativeBlockScopes?: NativeBlockScopes) {
+      publish(reduceSessionStreamEvent(state, event, nativeBlockScopes));
       return state;
     },
     /** A verified HTTP page can settle display identities without advancing the stream. */
     rememberNativeBlocks(items: readonly ConversationItem[]) {
       const settledBlocks = rememberSettledBlocks(state.settledBlocks, items);
       if (settledBlocks !== state.settledBlocks) state = { ...state, settledBlocks };
+    },
+    /** Reconcile stream-held previews with the most recent accepted HTTP history. */
+    reconcileNativeBlockScopes(scopes: NativeBlockScopes | undefined) {
+      const items = removeForeignConversationPreviews(state.items, scopes);
+      if (items !== state.items) publish({ ...state, items });
+      return state;
     },
     /** Replace complete control state, including omitted fields, without advancing delivery. */
     replaceLive(live: Live) {

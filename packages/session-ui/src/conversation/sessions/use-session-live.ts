@@ -229,6 +229,12 @@ export function useSessionLive({
           const previousPersistedIds = new Set(pagination.persisted.keys());
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
           store.rememberNativeBlocks(page.events);
+          const previousItems = store.getSnapshot().items;
+          const { items } = store.reconcileNativeBlockScopes(pagination.nativeBlockScopes);
+          if (items !== previousItems) {
+            sourceItems = items;
+            nativeCoverage.current.items = items;
+          }
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
@@ -580,12 +586,20 @@ export function useSessionLive({
             const event = JSON.parse(data) as SessionStreamEvent<Live>;
             if (event.sessionId !== id) return false;
             const previous = store.getSnapshot();
-            const next = store.dispatch(event);
+            const pagination = nativeCoverage.current.historyPagination;
+            const next = store.dispatch(event, pagination?.nativeBlockScopes);
             if (next.resyncRequired) {
               resync();
               return false;
             }
             if (next === previous) return next.cursor ?? false;
+            // Opaque block scopes are issued by one runtime boot.
+            if (
+              pagination?.nativeBlockScopes &&
+              previous.runtimeBootId !== undefined &&
+              previous.runtimeBootId !== next.runtimeBootId
+            )
+              delete pagination.nativeBlockScopes;
             const historyCacheEpoch =
               event.type === "snapshot" ? event.payload.historyCacheEpoch : undefined;
             const resetHistory =

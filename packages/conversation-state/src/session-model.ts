@@ -1,7 +1,9 @@
 import { REMOTE_ERROR_CODES, conversationBlockKey } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
+  foreignConversationPreview,
   mergeConversationItems,
+  removeForeignConversationPreviews,
   visibleConversationBlock,
 } from "./block-overlays";
 import type { ConversationItem } from "./index";
@@ -90,16 +92,34 @@ export function hasAppliedNewerHistory(
   );
 }
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
-  const excluded = new Set([...coverage.authoritativeTurnIds, ...coverage.removedTurnIds]);
+  const scope = coverage.historyPagination?.nativeBlockScopes;
+  const matchingNativeTurns = new Set<string>();
+  if (scope?.size) {
+    for (const item of coverage.items) {
+      if (
+        item.ephemeral !== true &&
+        item.turn_id &&
+        scope.has(item.turn_id) &&
+        conversationBlockKey(item) !== undefined &&
+        !foreignConversationPreview(scope, item.turn_id, item.block_identity)
+      )
+        matchingNativeTurns.add(item.turn_id);
+    }
+  }
+  // Coverage of another transcript generation cannot hide verified HTTP rows.
+  const authoritative = coverage.authoritativeTurnIds.filter(
+    (turn) => !scope?.has(turn) || matchingNativeTurns.has(turn),
+  );
+  const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
   const removed = new Set(coverage.removedTurnIds);
   const removedItems = new Set(coverage.removedItemIds);
-  const visible = history.filter(
+  const visible = removeForeignConversationPreviews(history, scope).filter(
     (item) => !removedItems.has(item.id) && (!item.turn_id || !excluded.has(item.turn_id)),
   );
   let visibleIds: Set<string> | undefined;
   const loaded = historyLookup(history);
   const native = removePersistedOverlays(
-    coverage.items,
+    removeForeignConversationPreviews(coverage.items, scope),
     visible,
     coverage.preserveItemsOutsideCoverage,
   ).flatMap((item) => {

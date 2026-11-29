@@ -298,6 +298,139 @@ describe("conversation block wire replay", () => {
 });
 
 describe("native conversation event delivery", () => {
+  it("retires a prior transcript scope when current HTTP history proves a replacement", async () => {
+    const view = setup();
+    const original = {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text" as const,
+    };
+    const replacement = { ...original, scope: "C".repeat(22) };
+    const preview = {
+      id: "preview-original",
+      kind: "agent-message" as const,
+      turn_id: "turn",
+      content: "Earlier file",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      block_identity: original,
+    };
+    const native = {
+      ...preview,
+      id: "native-replacement",
+      content: "Current file",
+      ephemeral: false,
+      block_identity: replacement,
+    };
+    view.emit(0, "snapshot", {
+      live: initial,
+      items: [preview],
+      authoritativeTurnIds: ["turn"],
+    });
+    expect(view.result.current.page?.events).toEqual([preview]);
+    vi.mocked(view.client.events).mockResolvedValueOnce({ events: [native], warnings: [] });
+    await act(async () => view.emit(1, "invalidate", { domains: ["history"] }));
+    expect(view.result.current.page?.events).toEqual([native]);
+
+    view.emit(2, "text-delta", {
+      turnId: "turn",
+      itemId: preview.id,
+      offset: 128,
+      text: "late continuation",
+      block_identity: original,
+    });
+    view.emit(3, "item-upsert", preview);
+    view.emit(4, "snapshot", {
+      live: initial,
+      items: [preview],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: ["turn"],
+    });
+    expect(view.result.current.page?.events).toEqual([native]);
+    expect(view.client.stream).toHaveBeenCalledOnce();
+
+    view.emit(5, "text-delta", {
+      turnId: "turn",
+      itemId: "same-scope-preview",
+      offset: 0,
+      text: "another block from the current file",
+      block_identity: { ...replacement, index: 1 },
+    });
+    expect(view.result.current.page?.events).toMatchObject([
+      native,
+      { id: "same-scope-preview", ephemeral: true },
+    ]);
+    expect(view.fail).not.toHaveBeenCalled();
+  });
+
+  it("does not let a superseded session's latest HTTP proof withdraw the selected fork's preview", async () => {
+    const view = setup();
+    let finish!: (page: ConversationEventPage) => void;
+    vi.mocked(view.client.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    view.emit(0, "snapshot", { live: initial, items: [] });
+    view.emit(1, "invalidate", { domains: ["history"] });
+    expect(view.client.events).toHaveBeenCalledOnce();
+
+    act(() => {
+      view.result.current.nativeCoverage.current = {
+        items: [],
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+      };
+      view.result.current.setPage(undefined);
+      view.result.current.choose("fork");
+    });
+    const preview = {
+      id: "fork-preview",
+      kind: "agent-message" as const,
+      turn_id: "turn",
+      content: "Fork output",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      block_identity: {
+        scope: "A".repeat(22),
+        message: "B".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    act(() =>
+      view.handlers.at(-1)!.event(
+        "session-event",
+        JSON.stringify({
+          ...envelope(0, "snapshot", { live: { ...initial, sessionId: "fork" }, items: [preview] }),
+          sessionId: "fork",
+        }),
+      ),
+    );
+    await act(async () =>
+      finish({
+        events: [
+          {
+            ...preview,
+            id: "original-history",
+            ephemeral: false,
+            block_identity: { ...preview.block_identity, scope: "C".repeat(22) },
+          },
+        ],
+        warnings: [],
+      }),
+    );
+    expect(view.result.current.page?.events).toEqual([preview]);
+    expect(
+      view.result.current.nativeCoverage.current.historyPagination?.nativeBlockScopes,
+    ).toBeUndefined();
+  });
+
   it.each([false, true])(
     "retrieves history after a local settings write settles without broad refresh (late busy: %s)",
     async (lateBusy) => {

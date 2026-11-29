@@ -1,5 +1,6 @@
 import type { ConversationEventPage } from "./session-model";
 import type { ConversationItem } from "./index";
+import { rememberNativeBlockScopes, type NativeBlockScopes } from "./block-overlays";
 
 type HistoryBatchEvent = ConversationItem & { turn_meta?: { outcome?: string } };
 
@@ -79,6 +80,7 @@ export interface HistoryPagination {
   latestReadOrder?: number;
   latestVersion: number;
   tailItemIds: string[];
+  nativeBlockScopes?: NativeBlockScopes;
 }
 
 export interface HistoryPaginationTicket {
@@ -139,11 +141,16 @@ export function recordLatestHistoryPage(
   state: HistoryPagination,
   page: ConversationEventPage,
   readOrder?: number,
+  observeScope = true,
 ): string | undefined {
   if (readOrder !== undefined) {
     if (state.latestReadOrder !== undefined && readOrder <= state.latestReadOrder)
       return historyPaginationCursor(state);
     state.latestReadOrder = readOrder;
+  }
+  if (observeScope) {
+    const nativeBlockScopes = rememberNativeBlockScopes(state.nativeBlockScopes, page.events);
+    if (nativeBlockScopes !== state.nativeBlockScopes) state.nativeBlockScopes = nativeBlockScopes;
   }
   state.latestVersion++;
   const overlap = page.events.some((item) => state.persisted.has(item.id));
@@ -220,7 +227,7 @@ export function rebaseHistoryPagination(
   state.initialized = false;
   state.ordinal = 0;
   state.tailItemIds = [];
-  recordLatestHistoryPage(state, latest, readOrder);
+  recordLatestHistoryPage(state, latest, readOrder, false);
   return true;
 }
 

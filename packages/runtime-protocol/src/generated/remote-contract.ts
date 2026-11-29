@@ -531,6 +531,18 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
       turn: {
         $ref: "#/$defs/SessionStateTurn",
       },
+      reconciliation: {
+        oneOf: [
+          {
+            $ref: "#/$defs/SessionReconciliation",
+          },
+          {
+            const: null,
+          },
+        ],
+        description:
+          "Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state.",
+      },
       unknownCommands: {
         $ref: "#/$defs/SessionStateUnknownCommands",
       },
@@ -615,6 +627,39 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           },
         },
       },
+      SessionReconciliationFailureReason: {
+        type: "string",
+        enum: ["writer-unconfirmed", "outcome-unknown", "state-unknown"],
+      },
+      SessionReconciliation: {
+        oneOf: [
+          {
+            title: "SessionReconciliationInProgress",
+            type: "object",
+            additionalProperties: false,
+            required: ["phase"],
+            properties: {
+              phase: {
+                const: "reconciling",
+              },
+            },
+          },
+          {
+            title: "SessionReconciliationFailed",
+            type: "object",
+            additionalProperties: false,
+            required: ["phase", "reason"],
+            properties: {
+              phase: {
+                const: "reconcile-failed",
+              },
+              reason: {
+                $ref: "#/$defs/SessionReconciliationFailureReason",
+              },
+            },
+          },
+        ],
+      },
       SessionUnknownCommandKind: {
         type: "string",
         enum: [
@@ -667,6 +712,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "no-active-turn",
           "awaiting-approval",
           "awaiting-answer",
+          "reconciling",
           "outcome-unknown",
           "command-outcome-unknown",
           "worker-ineligible",
@@ -789,7 +835,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
                 items: {
                   $ref: "#/$defs/SessionControlRecovery",
                 },
-                description: "Ordered recovery choices. The first entry is the primary outcome.",
+                description:
+                  "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled.",
               },
               detail: {
                 type: "string",
@@ -8119,6 +8166,20 @@ export type SessionStateTurn = {
     | "takeover-unconfirmed";
 };
 
+export type SessionReconciliationFailureReason =
+  | "writer-unconfirmed"
+  | "outcome-unknown"
+  | "state-unknown";
+
+export type SessionReconciliation =
+  | {
+      phase: "reconciling";
+    }
+  | {
+      phase: "reconcile-failed";
+      reason: SessionReconciliationFailureReason;
+    };
+
 export type SessionUnknownCommandKind =
   | "send"
   | "steer"
@@ -8153,6 +8214,7 @@ export type SessionControlReason =
   | "no-active-turn"
   | "awaiting-approval"
   | "awaiting-answer"
+  | "reconciling"
   | "outcome-unknown"
   | "command-outcome-unknown"
   | "worker-ineligible"
@@ -8213,7 +8275,7 @@ export type SessionControlAvailability =
   | {
       state: "disabled";
       reason: SessionControlReason;
-      /** Ordered recovery choices. The first entry is the primary outcome. */
+      /** Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled. */
       recoveries: Array<SessionControlRecovery>;
       /** Specific reason reported by the authority that declined the operation, such as a Project Agent role refusal. */
       detail?: string;
@@ -8282,6 +8344,8 @@ export type SessionState = {
   revision: number;
   execution: SessionStateExecution;
   turn: SessionStateTurn;
+  /** Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state. */
+  reconciliation?: SessionReconciliation | null;
   unknownCommands: SessionStateUnknownCommands;
   controls: SessionStateControls;
   role: SessionStateRole;

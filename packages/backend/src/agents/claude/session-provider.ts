@@ -161,8 +161,35 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   async #run(value: Record<string, unknown>, managed: NativeRequest, terminal?: NativeRequest) {
     try {
       const { sessionId } = value;
-      const source =
+      let source =
         terminal && typeof sessionId === "string" ? this.executionSource(sessionId) : null;
+      if (source === null && typeof sessionId === "string") {
+        switch (value.operation) {
+          case "settings-state":
+          case "settings-prepare":
+          case "settings": {
+            const handover = this.bridge.terminalHandoverSource(sessionId);
+            if (handover) {
+              if (value.operation === "settings")
+                throw new Error(REMOTE_ERROR_CODES.claudeTerminalHandoverUnavailable);
+              const model =
+                handover.reason === null
+                  ? await this.managed.terminalHandoverModel(handover).catch(() => undefined)
+                  : undefined;
+              // Ownership can change during a read of the native tail.
+              source = this.executionSource(sessionId);
+              if (source === null)
+                return {
+                  executionMode: "claude-managed",
+                  revision: handover.revision,
+                  available: false,
+                  current: model ? { model } : {},
+                  applicationStatus: model ? "confirmed" : "unknown",
+                };
+            }
+          }
+        }
+      }
       const liveOrResult = await (terminal && source === "terminal"
         ? terminal(value)
         : managed(value));
@@ -195,6 +222,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
             ...response,
             features: {
               ...(response.features as Record<string, unknown>),
+              ...(source === null && {
+                settings: { available: false },
+                "settings-state": { available: true },
+              }),
               "adopt-terminal": { available: flag.available, reason: flag.reason },
               "handover-terminal": { available: flag.remoteAvailable === true },
             },

@@ -77,9 +77,13 @@ export async function legacyReadState<Device extends { id: string }>(
   const recheck = async () => {
     check();
     const workspace = await access.workspace();
-    const current = check();
-    if ((!update && workspace !== workspaceId) || !access.allowed(workspace, current))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const assertCurrent = () => {
+      const current = check();
+      if ((!update && workspace !== workspaceId) || !access.allowed(workspace, current))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    };
+    assertCurrent();
+    return assertCurrent;
   };
   check();
   let result: unknown;
@@ -89,8 +93,7 @@ export async function legacyReadState<Device extends { id: string }>(
     if (!update) await recheck();
     mapReadStateFailure(error);
   }
-  await recheck();
-  return result;
+  return { result, assertCurrent: await recheck() };
 }
 
 const imageErrors = new Map<unknown, Parameters<typeof HttpError.fromContract>[0]>([
@@ -135,8 +138,12 @@ export async function legacySessionImage<Device extends { id: string }>(
   }
   check();
   if (workspace !== (await access.workspace())) throw imageScopeChanged();
-  check();
-  return result;
+  const assertCurrent = () => {
+    if (!access.allowed(workspace, check()))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  };
+  assertCurrent();
+  return { result, assertCurrent };
 }
 
 export function sessionImage(result: unknown) {

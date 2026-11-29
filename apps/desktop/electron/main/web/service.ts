@@ -6691,13 +6691,14 @@ export class WebAccessService {
         );
       }
     }
-    const result = await sessionReads.legacyReadState(
+    const { result, assertCurrent } = await sessionReads.legacyReadState(
       this.sessionReadAccess(hash, sessionId),
       request,
       !!update,
     );
     const resultId = update && confirmedReadResultId(result);
     if (resultId !== undefined) this.options.onNotificationRead?.(sessionId, resultId);
+    assertCurrent();
     return this.json(res, 200, result);
   }
   private sessionReadAccess(hash: string, sessionId: string) {
@@ -6775,6 +6776,7 @@ export class WebAccessService {
     const pending = this.scopedSessionRead(res, hash, sessionId);
     const scoped = pending && (await pending);
     let result: unknown;
+    let assertCurrent: (() => void) | undefined;
     if (scoped) {
       try {
         const reply = await scoped.execute((claim) =>
@@ -6788,13 +6790,17 @@ export class WebAccessService {
         );
       }
     } else {
-      result = await sessionReads.legacySessionImage(
+      const reply = await sessionReads.legacySessionImage(
         this.sessionReadAccess(hash, sessionId),
         request,
       );
+      result = reply.result;
+      assertCurrent = reply.assertCurrent;
     }
     // Only this separately bounded media route may exceed the usual 4 MiB JSON reply.
-    return this.json(res, 200, sessionReads.sessionImage(result), { maxBytes: 12 * 1024 * 1024 });
+    const image = sessionReads.sessionImage(result);
+    assertCurrent?.();
+    return this.json(res, 200, image, { maxBytes: 12 * 1024 * 1024 });
   }
   private async handle(
     req: ConversationRequest,

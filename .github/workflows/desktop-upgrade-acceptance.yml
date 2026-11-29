@@ -6,7 +6,7 @@ on:
       previous_version:
         description: Stable desktop version to install first, without the v prefix
         type: string
-        default: "0.35.0"
+        required: true
       expected_latest:
         description: Expected latest stable version, without the v prefix (optional)
         type: string

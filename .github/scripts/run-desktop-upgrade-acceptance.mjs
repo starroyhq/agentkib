@@ -19,7 +19,7 @@ import {
   verifyUpgradeData,
 } from "./desktop-upgrade-fixture.mjs";
 
-const previousVersion = process.env.UPGRADE_PREVIOUS_VERSION || "0.35.0";
+const previousVersion = process.env.UPGRADE_PREVIOUS_VERSION;
 const expectedLatest = process.env.UPGRADE_EXPECTED_LATEST;
 const stableVersion = /^\d+\.\d+\.\d+$/;
 const repository = "starroyhq/agentkib";
@@ -169,7 +169,7 @@ async function installMac(root, installer) {
 
 async function macRestart(executable, bundle, version, previousPid) {
   return until("an automatically relaunched AgentKib process", 155_000, async () => {
-    // The 0.35.0 backend runs the same executable during its shutdown grace period.
+    // The old backend can run the same executable during its shutdown grace period.
     // Wait for ShipIt to replace the bundle and look only for a desktop process.
     if ((await macVersion(bundle).catch(() => null)) !== version) return;
     const { stdout } = await command("/bin/ps", ["-axo", "pid=,comm="], 10_000);
@@ -308,6 +308,12 @@ async function submitUpdate(page, expectedVersion, record) {
 }
 
 async function run() {
+  assert(previousVersion, "UPGRADE_PREVIOUS_VERSION is required");
+  assert.match(
+    previousVersion,
+    stableVersion,
+    "UPGRADE_PREVIOUS_VERSION must be a stable version without the v prefix",
+  );
   assert.equal(process.env.GITHUB_ACTIONS, "true", "Use the GitHub-hosted workflow");
   assert.equal(
     process.env.RUNNER_ENVIRONMENT,
@@ -331,7 +337,6 @@ async function run() {
   };
   try {
     assert(githubToken, "A read-only GitHub token is required for the release downloads");
-    assert.match(previousVersion, stableVersion);
     if (expectedLatest) assert.match(expectedLatest, stableVersion);
     const [previous, latest] = await Promise.all([
       release("tags/v" + previousVersion),
@@ -360,7 +365,16 @@ async function run() {
     await record("install " + previousVersion);
     const executable = mac
       ? await installMac(root, oldAsset.file)
-      : (await windows("install", root, "-Installer", oldAsset.file)).stdout.trim();
+      : (
+          await windows(
+            "install",
+            root,
+            "-Installer",
+            oldAsset.file,
+            "-ExpectedVersion",
+            previousVersion,
+          )
+        ).stdout.trim();
     const bundle = mac ? path.resolve(executable, "../../..") : undefined;
     if (mac) report.initialSignature = await verifyMac(bundle, previousVersion);
 

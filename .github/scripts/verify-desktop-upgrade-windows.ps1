@@ -20,6 +20,10 @@ if (!$IsWindows -or
   throw "Native NSIS upgrade verification requires a GitHub-hosted Windows x64 runner."
 }
 
+if ($ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+  throw "-ExpectedVersion requires a stable version without the v prefix."
+}
+
 $rootPath = [IO.Path]::GetFullPath($Root)
 $installLocation = Join-Path $rootPath "installed"
 $executable = Join-Path $installLocation "AgentKib.exe"
@@ -253,7 +257,7 @@ function Wait-ForRestartedWindow([string] $Path, [int] $OriginalPid, [string] $T
 
 if ($Action -eq "install") {
   if (!$Installer -or (Test-Path -LiteralPath $installLocation)) {
-    throw "Install requires the v0.35.0 NSIS installer and an empty installation path."
+    throw "Install requires the v$ExpectedVersion NSIS installer and an empty installation path."
   }
   $installerFile = (Get-Item -LiteralPath $Installer).FullName
   $installerSignature = Get-VerifiedSignature $installerFile
@@ -262,17 +266,17 @@ if ($Action -eq "install") {
   try {
     if (!$installProcess.WaitForExit(120000)) {
       $installProcess.Kill($true)
-      throw "v0.35.0 NSIS installer timed out."
+      throw "v$ExpectedVersion NSIS installer timed out."
     }
     if ($installProcess.ExitCode -ne 0) {
-      throw "v0.35.0 NSIS installer exited with code $($installProcess.ExitCode)."
+      throw "v$ExpectedVersion NSIS installer exited with code $($installProcess.ExitCode)."
     }
   } finally {
     $installProcess.Dispose()
   }
 
   $initial = [ordered]@{
-    version = Get-VerifiedVersion $executable "0.35.0"
+    version = Get-VerifiedVersion $executable $ExpectedVersion
     installerSignature = $installerSignature
     installedSignature = Get-VerifiedSignature $executable
   }
@@ -282,8 +286,8 @@ if ($Action -eq "install") {
   exit
 }
 
-if (!$TargetInstaller -or $ExpectedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $PreviousPid -lt 1) {
-  throw "Verify requires the checked target installer, its stable version, and the initial process ID."
+if (!$TargetInstaller -or $PreviousPid -lt 1) {
+  throw "Verify requires the checked target installer and the initial process ID."
 }
 $targetFile = (Get-Item -LiteralPath $TargetInstaller).FullName
 $targetInstallerSignature = Get-VerifiedSignature $targetFile

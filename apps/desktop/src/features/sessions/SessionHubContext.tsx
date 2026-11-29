@@ -348,6 +348,7 @@ function useHub(active: boolean) {
       !localAccessDenied &&
       (catalog.loading || (controlled && !controlledCatalog.ready)),
     catalogError,
+    ...(failedControlledCatalog ? { catalogErrorRaw: controlledCatalog.error } : {}),
     ...(controlled && controlledCatalog.sourceIssues !== undefined
       ? { sourceIssues: controlledCatalog.sourceIssues }
       : {}),

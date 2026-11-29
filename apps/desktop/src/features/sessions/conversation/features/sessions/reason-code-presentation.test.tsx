@@ -20,6 +20,8 @@ import {
 import {
   ApiError,
   WebClient,
+  conversationHistoryFailure,
+  decodeApiError,
   type Access,
   type ConversationCatalog,
   type ConversationEventPage,
@@ -121,11 +123,10 @@ describe("reason-code presentation", () => {
       expect(unknown.phrase).not.toContain("secret");
       expect(unknown.phrase).not.toContain("unregistered");
     }
-    const retryableUnknown = presentReasonCode("future-code", "zh-CN", "after-refresh");
-    expect(retryableUnknown).toEqual({
+    const unknownFuture = presentReasonCode("future-code", "zh-CN");
+    expect(unknownFuture).toEqual({
       phrase: "操作未完成",
-      action: "refresh",
-      actionLabel: "刷新",
+      action: "none",
     });
   });
 
@@ -145,6 +146,21 @@ describe("reason-code presentation", () => {
     expect(
       presentHistoryFailure({ reason: "TRANSCRIPT_CURSOR_INVALID", retry: "never" }, "zh-CN"),
     ).toEqual({ phrase: "历史页位置无效", action: "none" });
+    expect(
+      presentHistoryFailure(
+        { reason: "request_failed", retry: "unclassified", unregistered: true },
+        "zh-CN",
+      ),
+    ).toEqual({ phrase: "操作未完成", action: "none" });
+    const decodedUnknown = decodeApiError(
+      500,
+      { error: "request_failed", reason: "neon32_unknown_example" },
+      "events?sessionId=s",
+    );
+    expect(presentHistoryFailure(conversationHistoryFailure(decodedUnknown), "zh-CN")).toEqual({
+      phrase: "操作未完成",
+      action: "none",
+    });
   });
 
   it("handles DSH cached vs offline warnings and hides raw unknown warnings", () => {

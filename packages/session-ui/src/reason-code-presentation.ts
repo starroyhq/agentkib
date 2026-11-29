@@ -1,8 +1,4 @@
-import {
-  ApiError,
-  type ConversationHistoryFailure,
-  type RemoteErrorRetry,
-} from "@agentkib/web-client";
+import { ApiError, type ConversationHistoryFailure } from "@agentkib/web-client";
 import type { InteractionLocale as Locale } from "./interaction-model";
 
 export type ReasonCodeActionKind =
@@ -285,6 +281,24 @@ const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
       "zh-Hant": "歷史讀取超出上限",
       "en-US": "History read exceeds the limit",
       "ja-JP": "履歴の読み込み上限を超えました",
+    },
+  },
+  REMOTE_SESSION_NOT_FOUND: {
+    action: "none",
+    phrase: {
+      "zh-CN": "会话记录不可用",
+      "zh-Hant": "對話記錄無法使用",
+      "en-US": "Conversation record unavailable",
+      "ja-JP": "会話記録を利用できません",
+    },
+  },
+  "transcript-size-limit": {
+    action: "none",
+    phrase: {
+      "zh-CN": "会话记录超出读取上限",
+      "zh-Hant": "對話記錄超出讀取上限",
+      "en-US": "Conversation record exceeds the read limit",
+      "ja-JP": "会話記録が読み込み上限を超えました",
     },
   },
   "devin-source-limit": {
@@ -648,19 +662,6 @@ export function reasonCodeActionLabel(
   return action === "none" ? undefined : ACTION_LABELS[action][locale];
 }
 
-function actionFromRetry(retry?: RemoteErrorRetry): ReasonCodeActionKind {
-  switch (retry) {
-    case "after-refresh":
-      return "refresh";
-    case "after-backoff":
-      return "retry";
-    case "reconcile-only":
-      return "reconcile";
-    default:
-      return "none";
-  }
-}
-
 function buildPresentation(
   phrase: string,
   action: ReasonCodeActionKind,
@@ -690,21 +691,10 @@ export function lookupRegisteredReasonPhrase(
 export function presentReasonCode(
   code: string | null | undefined,
   locale: Locale,
-  retry?: RemoteErrorRetry,
 ): ReasonCodePresentation {
   const entry = code && Object.hasOwn(REASON_ENTRIES, code) ? REASON_ENTRIES[code] : undefined;
-  if (entry) {
-    const action =
-      retry !== undefined &&
-      entry.action === "none" &&
-      retry !== "never" &&
-      retry !== "after-user-action" &&
-      retry !== "unclassified"
-        ? actionFromRetry(retry)
-        : entry.action;
-    return buildPresentation(entry.phrase[locale], action, locale);
-  }
-  return buildPresentation(UNKNOWN_REASON_PHRASE[locale], actionFromRetry(retry), locale);
+  if (entry) return buildPresentation(entry.phrase[locale], entry.action, locale);
+  return buildPresentation(UNKNOWN_REASON_PHRASE[locale], "none", locale);
 }
 
 export function presentHistoryFailure(
@@ -712,7 +702,8 @@ export function presentHistoryFailure(
   locale: Locale,
 ): ReasonCodePresentation | undefined {
   if (!failure) return undefined;
-  return presentReasonCode(failure.reason, locale, failure.retry);
+  if (failure.unregistered) return presentReasonCode(undefined, locale);
+  return presentReasonCode(failure.reason, locale);
 }
 
 export interface HistoryPageWarningItem {

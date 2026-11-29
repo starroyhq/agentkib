@@ -1,62 +1,32 @@
 import { CircleAlert, Info } from "lucide-react";
-import {
-  lookupRegisteredReasonPhrase,
-  presentReasonCode,
-  type ReasonCodePresentation,
-} from "@agentkib/session-ui";
+import { lookupRegisteredReasonPhrase, presentReasonCode } from "@agentkib/session-ui";
 import { ApiError } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useI18n } from "@/core/useI18n";
-import type { SupportedLocale } from "@/core/types";
 
-function diagnosticText(value: unknown): string {
-  if (value instanceof Error) return value.message;
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
+function extractHistoryErrorCode(error: unknown): string | undefined {
+  if (error instanceof ApiError) {
+    if (error.unregisteredReason) return undefined;
+    return error.reason || error.code;
   }
-}
-
-function historyErrorKey(detail: string) {
-  if (/TRANSCRIPT_CURSOR_(?:INVALID|STALE)|invalid.*cursor|stale.*cursor/i.test(detail)) {
-    return "history.error.cursor";
-  }
-  if (/Transcript exceeds the 256 MiB read limit/.test(detail)) {
-    return "history.error.legacyLimit";
-  }
-  if (
-    /TRANSCRIPT_UNREADABLE|REMOTE_SESSION_NOT_FOUND|Transcript is no longer available/.test(detail)
-  ) {
-    return "history.error.unavailable";
-  }
-  if (detail.includes("TRANSCRIPT_SCAN_STATE_LIMIT")) return "history.error.scanState";
-  return undefined;
-}
-
-function registeredHistoryError(
-  error: unknown,
-  detail: string,
-  locale: SupportedLocale,
-): ReasonCodePresentation | undefined {
-  const apiCode = error instanceof ApiError ? error.reason || error.code : undefined;
-  const code = apiCode ?? detail.trim().match(/(?:^|:\s*)([a-z][a-z0-9_.-]*)$/i)?.[1];
-  if (!code || !lookupRegisteredReasonPhrase(code, locale)) return undefined;
-  return presentReasonCode(code, locale);
+  const detail =
+    error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+  if (!detail) return undefined;
+  if (/TRANSCRIPT_CURSOR_INVALID|invalid.*cursor/i.test(detail)) return "TRANSCRIPT_CURSOR_INVALID";
+  if (/TRANSCRIPT_CURSOR_STALE|stale.*cursor/i.test(detail)) return "TRANSCRIPT_CURSOR_STALE";
+  if (/Transcript exceeds the 256 MiB read limit/.test(detail)) return "transcript-size-limit";
+  if (/TRANSCRIPT_SCAN_STATE_LIMIT/.test(detail)) return "TRANSCRIPT_SCAN_STATE_LIMIT";
+  if (/REMOTE_SESSION_NOT_FOUND/.test(detail)) return "REMOTE_SESSION_NOT_FOUND";
+  if (/TRANSCRIPT_UNREADABLE|Transcript is no longer available/.test(detail))
+    return "TRANSCRIPT_UNREADABLE";
+  return detail.trim().match(/(?:^|:\s*)([a-z][a-z0-9_.-]*)$/i)?.[1];
 }
 
 export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const { locale, tr } = useI18n();
-  const detail = diagnosticText(error);
-  const translatedKey = historyErrorKey(detail);
-  const registered = translatedKey ? undefined : registeredHistoryError(error, detail, locale);
-  const message = translatedKey
-    ? tr(translatedKey)
-    : (registered?.phrase ?? tr("history.error.read"));
-  const showAction = !!onRetry && (!registered || registered.action !== "none");
-  const actionLabel = registered?.actionLabel ?? tr("sessions.retry");
+  const { locale } = useI18n();
+  const code = extractHistoryErrorCode(error);
+  const presented = presentReasonCode(code, locale);
+  const showAction = !!onRetry && presented.action !== "none" && !!presented.actionLabel;
   return (
     <div
       role="alert"
@@ -64,22 +34,18 @@ export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () 
     >
       <CircleAlert size={17} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
-        <p>{message}</p>
+        <p>{presented.phrase}</p>
         {showAction && (
-          <Button variant="ghost" onClick={onRetry}>
-            {actionLabel}
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="mt-2 h-[26px] rounded-[7px] px-2.5 text-xs font-medium"
+            onClick={onRetry}
+          >
+            {presented.actionLabel}
           </Button>
         )}
-        <Collapsible className="mt-2 text-xs">
-          <CollapsibleTrigger className="cursor-pointer bg-transparent text-left">
-            {tr("errors.details")}
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">
-              {detail.slice(0, 4096)}
-            </pre>
-          </CollapsibleContent>
-        </Collapsible>
       </div>
     </div>
   );

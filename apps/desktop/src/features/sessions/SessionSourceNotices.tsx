@@ -21,6 +21,7 @@ import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useI18n } from "@/core/useI18n";
 import { AGENT_LABELS } from "@/core/agents";
+import { catalogReadErrorPresentation } from "./catalog-read-error";
 import { sessionSourceNeedsAttention, sessionSourceWasUsed } from "./session-source-status";
 
 const issueReasonKeys: Readonly<Record<string, string>> = {
@@ -130,34 +131,48 @@ export function SessionSourceNotices({
       ? tr("sessions.retry")
       : reasonCodeActionLabel(effectiveAction, locale);
   return (
-    <Collapsible className="min-w-0 px-4 py-2 text-xs leading-relaxed">
+    <Collapsible className="min-w-0 px-3 py-1.5 text-xs leading-relaxed">
       <div
         role={warning ? "alert" : "status"}
-        className={warning ? "text-warning" : "text-muted-foreground"}
+        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 ${
+          warning
+            ? "border-amber-500/30 bg-amber-500/8 text-warning"
+            : "border-border/80 bg-card/70 text-muted-foreground"
+        }`}
       >
-        <span className="whitespace-normal break-words">
+        <span className="min-w-0 flex-1 whitespace-normal break-words">
           {directorySummary ?? tr("sessions.sourceUnavailable", { agent: names })}
-        </span>{" "}
-        <span className="inline-flex items-center gap-2 whitespace-nowrap">
-          {actionLabel && (
-            <Button
-              variant="link"
-              size="content"
-              className="text-xs"
-              disabled={refreshing}
-              onClick={() => void onRetry()}
-            >
-              {actionLabel}
-            </Button>
-          )}
-          {hasDetails && (
-            <CollapsibleTrigger
-              render={<Button variant="link" size="content" className="text-xs" />}
-            >
-              {tr("common.details")}
-            </CollapsibleTrigger>
-          )}
         </span>
+        {(actionLabel || hasDetails) && (
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+            {actionLabel && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-[26px] rounded-[7px] px-2.5 text-xs font-medium"
+                disabled={refreshing}
+                onClick={() => void onRetry()}
+              >
+                {actionLabel}
+              </Button>
+            )}
+            {hasDetails && (
+              <CollapsibleTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-[26px] rounded-[7px] px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                  />
+                }
+              >
+                {tr("common.details")}
+              </CollapsibleTrigger>
+            )}
+          </span>
+        )}
       </div>
       {hasDetails && (
         <CollapsibleContent>
@@ -212,24 +227,20 @@ export function SessionDirectoryNotices() {
   });
   const showLocal = host === "all" || host === "local";
   const catalogError = showLocal ? hub.catalogError : "";
+  const catalogFailure = showLocal
+    ? hub.catalogErrorRaw !== undefined
+      ? catalogReadErrorPresentation(hub.catalogErrorRaw, locale, tr)
+      : catalogError
+        ? {
+            phrase: catalogError,
+            action: (catalogError === tr("sessions.catalogReadTooLarge")
+              ? "none"
+              : "retry") as ReasonCodeActionKind,
+          }
+        : undefined
+    : undefined;
   const workspaceError = showLocal ? hub.workspacesError : "";
   const scanErrors = showLocal ? Object.entries(hub.errors).filter(([, error]) => !!error) : [];
-  const errors = new Map<string, Set<string>>();
-  for (const error of [catalogError, workspaceError]) {
-    if (error) errors.set(error, new Set());
-  }
-  for (const [id, error] of scanErrors) {
-    const names = errors.get(error) ?? new Set<string>();
-    const name = workspaces.get(id)?.name;
-    if (name) names.add(name);
-    errors.set(error, names);
-  }
-  const separator = locale === "en-US" ? ", " : "、";
-  const directoryDetails: DirectoryNoticeDetail[] = [...errors].map(([error, names]) => ({
-    key: `local:${error}`,
-    label: [...names].join(separator),
-    content: <p>{error}</p>,
-  }));
   const visibleSourceIssues: ConversationCatalogSourceIssue[] = showLocal
     ? (hub.sourceIssues ?? []).filter(
         (issue) => (agent === "all" || agent === issue.agent) && workspaces.has(issue.workspaceId),
@@ -255,6 +266,36 @@ export function SessionDirectoryNotices() {
       groupedIssues.set(key, existing);
     }
   }
+  const remoteNotices = (hub.remoteHosts ?? []).filter(
+    (remote) =>
+      (host === "all" || host === remote.id) &&
+      (remote.status !== "online" || hub.remoteErrors?.[remote.id]),
+  );
+  const soleCatalogFailure =
+    catalogFailure &&
+    !statuses.length &&
+    !workspaceError &&
+    !scanErrors.length &&
+    groupedIssues.size === 0 &&
+    !remoteNotices.length
+      ? catalogFailure
+      : undefined;
+  const errors = new Map<string, Set<string>>();
+  for (const error of [soleCatalogFailure ? "" : (catalogFailure?.phrase ?? ""), workspaceError]) {
+    if (error) errors.set(error, new Set());
+  }
+  for (const [id, error] of scanErrors) {
+    const names = errors.get(error) ?? new Set<string>();
+    const name = workspaces.get(id)?.name;
+    if (name) names.add(name);
+    errors.set(error, names);
+  }
+  const separator = locale === "en-US" ? ", " : "、";
+  const directoryDetails: DirectoryNoticeDetail[] = [...errors].map(([error, names]) => ({
+    key: `local:${error}`,
+    label: [...names].join(separator),
+    content: <p>{error}</p>,
+  }));
   for (const [key, item] of groupedIssues) {
     const names = [...item.workspaces].join(separator);
     directoryDetails.push({
@@ -263,11 +304,6 @@ export function SessionDirectoryNotices() {
       content: <p>{item.phrase}</p>,
     });
   }
-  const remoteNotices = (hub.remoteHosts ?? []).filter(
-    (remote) =>
-      (host === "all" || host === remote.id) &&
-      (remote.status !== "online" || hub.remoteErrors?.[remote.id]),
-  );
   for (const remote of remoteNotices) {
     const error = hub.remoteErrors?.[remote.id];
     directoryDetails.push({
@@ -276,16 +312,16 @@ export function SessionDirectoryNotices() {
       content: error && <RemoteErrorDetails error={error} showDiagnostics={false} />,
     });
   }
-  const hasOtherErrors =
-    statuses.length > 0 ||
-    !!catalogError ||
-    !!workspaceError ||
-    scanErrors.length > 0 ||
-    remoteNotices.length > 0;
+  const hasRetryableOtherErrors =
+    statuses.length > 0 || !!workspaceError || scanErrors.length > 0 || remoteNotices.length > 0;
+  const hasOtherErrors = hasRetryableOtherErrors || !!catalogFailure;
   const incompleteWithoutDetails =
     showLocal && hub.catalogComplete === false && !hasOtherErrors && groupedIssues.size === 0;
-  const issueActions = [...groupedIssues.values()].map((item) => item.action);
-  const actionKind: ReasonCodeActionKind = hasOtherErrors
+  const issueActions: ReasonCodeActionKind[] = [
+    ...[...groupedIssues.values()].map((item) => item.action),
+    ...(catalogFailure ? [catalogFailure.action] : []),
+  ];
+  const actionKind: ReasonCodeActionKind = hasRetryableOtherErrors
     ? "retry"
     : incompleteWithoutDetails
       ? "refresh"
@@ -298,13 +334,15 @@ export function SessionDirectoryNotices() {
     !hasOtherErrors && groupedIssues.size === 1 ? [...groupedIssues.values()][0].phrase : undefined;
   const directorySummary = scanErrors.length
     ? tr("sessions.partialFailure", { count: scanErrors.length })
-    : incompleteWithoutDetails
-      ? catalogIncompletePhrase(locale)
-      : singleIssuePhrase
-        ? singleIssuePhrase
-        : directoryDetails.length
-          ? tr("sessions.catalogReadIncomplete")
-          : undefined;
+    : soleCatalogFailure
+      ? soleCatalogFailure.phrase
+      : incompleteWithoutDetails
+        ? catalogIncompletePhrase(locale)
+        : singleIssuePhrase
+          ? singleIssuePhrase
+          : directoryDetails.length
+            ? tr("sessions.catalogReadIncomplete")
+            : undefined;
   return (
     <SessionSourceNotices
       statuses={statuses}

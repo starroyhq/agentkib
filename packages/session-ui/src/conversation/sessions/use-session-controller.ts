@@ -72,6 +72,7 @@ import {
   changesCatalogMembership,
   observeSessionCatalog,
   readableCatalogEvidence,
+  type ForkNavigation,
 } from "./session-catalog-observation";
 import {
   useCallback,
@@ -118,16 +119,6 @@ import type { InteractionLocale as Locale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import type { createSessionImageScope } from "./session-image-scope";
 
-type ForkNavigation = {
-  sourceId: string;
-  generation: number;
-  accessBinding: string;
-  runtimeBootId?: string;
-  requestId?: string;
-  childId?: string;
-  resolve: (id: string | undefined) => void;
-  completion?: Promise<string | undefined>;
-};
 type SettingsTarget = ReturnType<typeof settingsNoticeGroup>;
 export type SettingsNotice = {
   group?: SettingsTarget;

@@ -28,8 +28,8 @@ export function writeConversationJson(
   res: ConversationResponse,
   status: number,
   data: unknown,
-  compress: boolean,
-  maxBytes: number,
+  compress = false,
+  maxBytes = 4 * 1024 * 1024,
 ): void {
   const body = JSON.stringify(data);
   if (Buffer.byteLength(body) > maxBytes)

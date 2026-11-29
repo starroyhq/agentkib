@@ -1,5 +1,10 @@
 // @vitest-environment node
-import { REMOTE_ERROR_CONTRACT, REMOTE_ROUTE, type ScopeStamp } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  REMOTE_ROUTE,
+  type ScopeStamp,
+} from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeRequestError } from "../runtime-host";
 import { HttpError } from "./http-error";
@@ -9,7 +14,7 @@ import {
   type ShadowScopeEnvelope,
   type ShadowScopeOperation,
 } from "./session-scope-shadow";
-import { beginShadowRead } from "./session-scope-shadow-http";
+import { beginShadowRead, shadowCurrentDecision } from "./session-scope-shadow-http";
 
 const boot = "fixture-boot";
 const sessionId = "fixture-session-id";
@@ -28,6 +33,25 @@ const metadata = {
 };
 
 afterEach(() => vi.useRealTimers());
+
+it("recognizes an out-of-scope legacy capability denial only with explicit denied features", () => {
+  const denied = { available: false, reason: REMOTE_ERROR_CODES.permissionDenied };
+  const data = { features: { send: denied } };
+  expect(shadowCurrentDecision(200, data, true)).toBe(false);
+  expect(shadowCurrentDecision(200, data)).toBe(true);
+  expect(shadowCurrentDecision(200, { features: {} }, true)).toBe(true);
+  expect(shadowCurrentDecision(200, { features: [denied] }, true)).toBe(true);
+  expect(
+    shadowCurrentDecision(200, { features: { send: denied, answer: { available: true } } }, true),
+  ).toBe(true);
+  expect(
+    shadowCurrentDecision(
+      200,
+      { features: { send: denied, answer: { available: false, reason: "not_running" } } },
+      true,
+    ),
+  ).toBe(true);
+});
 
 function reply(
   result: unknown = metadata,

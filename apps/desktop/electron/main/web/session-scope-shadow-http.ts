@@ -59,9 +59,30 @@ function shadowReadInput(
   return { operation, sessionId };
 }
 
-export function shadowCurrentDecision(status: number, data: unknown): boolean | undefined {
+function allCapabilitiesDenied(data: unknown): boolean {
+  const features = snapshotField(data, "features");
+  if (!features || typeof features !== "object" || Array.isArray(features)) return false;
+  const entries = Object.values(features);
+  return (
+    entries.length > 0 &&
+    entries.every(
+      (entry) =>
+        snapshotField(entry, "available") === false &&
+        snapshotField(entry, "reason") === REMOTE_ERROR_CODES.permissionDenied,
+    )
+  );
+}
+
+export function shadowCurrentDecision(
+  status: number,
+  data: unknown,
+  capabilitiesOutsideScope = false,
+): boolean | undefined {
   if (denials.has(snapshotField(data, "error"))) return false;
   if (status < 200 || status >= 300) return;
+  // In-scope read-only devices can also have no controls. Use the route's
+  // existing workspace check to distinguish the legacy out-of-scope reply.
+  if (status === 200 && capabilitiesOutsideScope && allCapabilitiesDenied(data)) return false;
   return !(
     snapshotField(data, "status") === "unavailable" &&
     snapshotField(data, "reason") === REMOTE_ERROR_CODES.workspaceNotAuthorized

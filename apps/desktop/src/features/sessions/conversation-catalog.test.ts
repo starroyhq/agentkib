@@ -223,6 +223,32 @@ describe("desktop conversation catalog", () => {
     expect(row()).toEqual(peer);
   });
 
+  it("does not overwrite a row with version=null when manualVersion differs", async () => {
+    const { bridge } = fixture();
+    const newReaderUnread: ConversationReadState = {
+      source: "agentkib",
+      freshness: "current",
+      status: "unread",
+      version: null,
+      manualVersion: "new-reader-v1",
+      canAcknowledge: false,
+      firstUnread: { type: "threadStart" },
+      latestResult: null,
+    };
+    vi.mocked(bridge.request).mockResolvedValue(catalog("selected", newReaderUnread));
+    await refreshConversationCatalog();
+
+    const scopeKey = desktopReadScope().key;
+    const oldReceipt: ConversationReadState = {
+      ...newReaderUnread,
+      status: "read",
+      firstUnread: null,
+      manualVersion: "old-reader-v2",
+    };
+    applyDesktopReadState(scopeKey, "selected", oldReceipt, null, "old-reader-v1");
+    expect(cachedConversationCatalog("selected")?.sessions[0]?.readState).toEqual(newReaderUnread);
+  });
+
   it("keeps the catalog's verified global CLI floor alongside its controlled rows", async () => {
     const { bridge } = fixture();
     vi.mocked(bridge.request).mockResolvedValue({

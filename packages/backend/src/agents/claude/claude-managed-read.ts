@@ -2581,13 +2581,13 @@ export class ClaudeManagedReadOwner {
       this.#permits.delete(permitId);
       this.#hostState.releaseClaim(permit.sessionId, permit.item.id);
     }
-    const records = id
-      ? [this.#load(id)].filter((record): record is ClaudeRecord => !!record)
-      : this.#listRecords();
+    const requested = id ? this.#load(id) : null;
+    const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
-    for (const record of records) {
-      if (record.released) continue;
+    for (const candidate of candidates) {
       try {
+        const record = requested ?? this.#load(candidate);
+        if (!record || record.released) continue;
         this.#validate(record);
         if (!this.#ownerLocks.has(record.id)) {
           const release = this.#tryLock(record.id);

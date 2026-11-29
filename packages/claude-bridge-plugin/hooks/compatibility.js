@@ -13,6 +13,7 @@ export const CLAUDE_BRIDGE_COMPATIBILITY = Object.freeze({
 });
 
 export const CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE = "terminal-lease-refusals";
+export const CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE = "terminal-long-messages";
 export const CLAUDE_BRIDGE_LEASE_REFUSALS = Object.freeze([
   "held:writer-unconfirmed",
   "held:lease-pending",

@@ -57,6 +57,7 @@ import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-ses
 import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
 import {
   DEVIN_EXECUTION_MODE,
+  DEVIN_MAX_PROMPT_BYTES,
   DEVIN_MODEL_EFFORTS,
   DEVIN_PERMISSION_MODES,
   DevinManagedRunner,
@@ -1455,11 +1456,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     if (!executable) return { available: false, reason: "devin-cli-unavailable" };
     return {
       available: true,
+      messageTextLimitBytes: DEVIN_MAX_PROMPT_BYTES,
       permissionModes: DEVIN_PERMISSION_MODES.map((id) => ({ id })),
       ...devinModelOptions(await this.#catalog(executable, environment)),
     };
   }
-
   async #readCatalog() {
     const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
     const executable = devinExecutable(environment);

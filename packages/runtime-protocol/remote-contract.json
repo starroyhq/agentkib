@@ -1414,6 +1414,7 @@
       "approve": "approve"
     },
     "access": {
+      "messageTextLimitBytes": "messageTextLimitBytes",
       "readStateVersion": "readStateVersion",
       "readStateMarkVersion": "readStateMarkVersion",
       "sessionStateVersion": "sessionStateVersion",

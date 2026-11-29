@@ -12,9 +12,12 @@ import { CatalogChanges } from "./catalog-stream";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
+  sessionRouteMessageLimit,
+  SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
 } from "@agentkib/runtime-protocol";
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
@@ -1762,11 +1765,19 @@ describe("WebAccessService loopback security boundary", () => {
     },
   );
   it.each([
-    ["ASCII character limit", "x".repeat(16_000)],
-    ["Chinese UTF-8 byte limit", "中".repeat(5_461) + "x"],
-    ["emoji UTF-8 byte limit", "😀".repeat(4_096)],
+    ["ASCII", "x".repeat(SESSION_MESSAGE_LIMITS.bytes)],
+    [
+      "Chinese",
+      "中".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3)) +
+        "x".repeat(SESSION_MESSAGE_LIMITS.bytes % 3),
+    ],
+    [
+      "emoji",
+      "😀".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 4)) +
+        "x".repeat(SESSION_MESSAGE_LIMITS.bytes % 4),
+    ],
   ])(
-    "rejects text above the %s before runtime dispatch without fencing control",
+    "rejects %s text above the UTF-8 limit before dispatch without fencing control",
     async (_label, boundary) => {
       await bootstrap();
       await pair(true);
@@ -1794,6 +1805,78 @@ describe("WebAccessService loopback security boundary", () => {
       );
     },
   );
+  it("advertises long input after pairing and forwards 200,000 Chinese characters intact", async () => {
+    const capability = REMOTE_CAPABILITIES.access.messageTextLimitBytes;
+    expect((await bootstrap()).json()).not.toHaveProperty(capability);
+    await pair(true);
+    expect((await http("/api/web/v1/access")).json()[capability]).toBe(
+      SESSION_MESSAGE_LIMITS.bytes,
+    );
+    const text = "始" + "中".repeat(199_998) + "终";
+    expect(Buffer.byteLength(text, "utf8")).toBe(600_000);
+    const body = {
+      sessionId: "session",
+      requestId: "long-message",
+      bootId,
+      expectedRevision: 4,
+      text,
+    };
+    expect((await http("/api/web/v1/send", { method: "POST", body })).status).toBe(200);
+    expect(runtime).toHaveBeenLastCalledWith(expect.objectContaining({ operation: "send", text }));
+  });
+  it("keeps the ordinary HTTP body limit on non-message operations", async () => {
+    await bootstrap();
+    await approveLegacyBrowser(service, cookie, { send: true, advancedControl: true });
+    const result = await http("/api/web/v1/managed/action", {
+      method: "POST",
+      body: { operation: "settings", text: "中".repeat(30_000) },
+    });
+    expect(result.status).toBe(413);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.bodyTooLarge,
+      controlOutcome: "not-dispatched",
+    });
+  });
+  it("honors a narrower native session limit before forwarding a message", async () => {
+    await bootstrap();
+    await pair(true);
+    runtime.mockResolvedValue({
+      revision: 4,
+      runtimeBootId: "runtime-one",
+      sendEnabled: true,
+      messageTextLimitBytes: SESSION_MESSAGE_LIMITS.legacyBytes,
+    });
+    const result = await http("/api/web/v1/send", {
+      method: "POST",
+      body: {
+        sessionId: "session",
+        text: "x".repeat(SESSION_MESSAGE_LIMITS.legacyCharacters + 1),
+        requestId: "too-long-for-native-connection",
+        bootId,
+        expectedRevision: 4,
+      },
+    });
+    expect(result.status).toBe(400);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.invalidText,
+      controlOutcome: "not-dispatched",
+    });
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "send" }));
+  });
+  it("returns a structured refusal for an oversized chunked message envelope", async () => {
+    await bootstrap();
+    await pair(true);
+    const result = await http("/api/web/v1/send", {
+      method: "POST",
+      headers: { "Transfer-Encoding": "chunked" },
+      body: { text: "x".repeat(SESSION_MESSAGE_LIMITS.requestBodyBytes) },
+    });
+    expect(result.status).toBe(413);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.bodyTooLarge,
+      controlOutcome: "not-dispatched",
+    });
+  });
   it.each(["send", "approve"])(
     "reserves worker admission across %s preflight and dispatch",
     async (operation) => {
@@ -2468,11 +2551,13 @@ describe("WebAccessService loopback security boundary", () => {
         ],
         questions: [{ ...controls.questions[0], supported: allowed }],
       };
+      const messageTextLimitBytes = sessionRouteMessageLimit(executionMode);
       const stream = openStream();
       try {
         await vi.waitFor(() => expect(stream.chunks.join("")).toContain("event: session-ready"));
         expect(streamEvents(stream.chunks)[0].payload.live).toEqual({
           ...live,
+          ...(messageTextLimitBytes === undefined ? {} : { messageTextLimitBytes }),
           ...expectedControls,
         });
         expect(runtime).toHaveBeenCalledTimes(1);

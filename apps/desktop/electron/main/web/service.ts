@@ -18,10 +18,12 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
+  SESSION_MESSAGE_LIMITS,
   SESSION_RESOURCE_LIMIT,
   managedAgentOf,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
+  sessionMessageFits,
   type ConversationReadStateUpdate,
   type HistoryReference,
   type ManagedAgent,
@@ -135,6 +137,7 @@ import {
   LocalConversationResponse,
   confirmedReadResultId,
   correlatedControlOutcome,
+  conversationMessagePermission,
   dispatchProjectAgentControl,
   unavailableLive,
   isControlRequest,
@@ -143,6 +146,9 @@ import {
   responseControlOutcome,
   isConversationPath,
   isHistoryReadConversationPath,
+  liveMessageLimitBytes,
+  managedActionInputHash,
+  projectMessageTextLimit,
   readConversationJson,
   writeConversationJson,
   type ConversationRequest,
@@ -230,57 +236,6 @@ function attachmentInputFormat(
   feature: AttachmentAvailability | undefined,
 ): AttachmentFormat | undefined {
   return format === "dsh" && feature?.attachmentKinds?.image === false ? "link" : format;
-}
-
-/** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
-function managedActionInputHash(operation: string, body: Record<string, unknown>): string {
-  const fields = [
-    "sessionId",
-    "expectedRevision",
-    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
-    "text",
-    "attachmentIds",
-    "resourceIds",
-    "historyReferences",
-    "turnId",
-    "queuedSubmissionId",
-    "queuedSubmissionIds",
-    "name",
-    "model",
-    "effort",
-    "permissionMode",
-    "agentPreset",
-    "mode",
-    "serviceTierId",
-    "policyId",
-    "restoreDefaults",
-    "objective",
-    "intent",
-    "tokenBudget",
-    "handoffConfirmed",
-  ];
-  const canonical = (value: unknown): unknown =>
-    Array.isArray(value)
-      ? value.map(canonical)
-      : value && typeof value === "object"
-        ? Object.fromEntries(
-            Object.entries(value)
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([key, item]) => [key, canonical(item)]),
-          )
-        : value;
-  return createHash("sha256")
-    .update(
-      JSON.stringify(
-        canonical({
-          operation,
-          ...Object.fromEntries(
-            fields.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
-          ),
-        }),
-      ),
-    )
-    .digest("hex");
 }
 
 export function lanAddresses(): Array<{ name: string; address: string }> {
@@ -4720,6 +4675,7 @@ export class WebAccessService {
       ids: unknown;
       text: string;
       requestId: string;
+      limitBytes: number;
     },
   ) {
     // Resolve the bound session's own root, which can be below the registered workspace.
@@ -4761,6 +4717,7 @@ export class WebAccessService {
         input.text,
         cwd,
         input.requestId,
+        input.limitBytes,
       ),
     ];
   }
@@ -4854,6 +4811,7 @@ export class WebAccessService {
     // Every operation has an explicit public-field projection. Paths and raw RPC input never pass through.
     if (["steer", "queue-add", "queue-update"].includes(operation)) {
       const rawText = body.text === undefined ? "" : body.text;
+      const limitBytes = liveMessageLimitBytes(snapshot);
       if (body.attachmentIds !== undefined && !Array.isArray(body.attachmentIds))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAttachments);
       const hasAttachments = Array.isArray(body.attachmentIds) && body.attachmentIds.length > 0;
@@ -4861,8 +4819,7 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueAttachmentsEditUnsupported);
       if (
         typeof rawText !== "string" ||
-        rawText.length > 16000 ||
-        Buffer.byteLength(rawText) > 16384 ||
+        !sessionMessageFits(rawText, limitBytes) ||
         (!rawText.trim() && !hasAttachments && body.historyReferences === undefined)
       )
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
@@ -4873,7 +4830,7 @@ export class WebAccessService {
         dispatch.historyScopeKey = history.scopeKey;
         params.historyReferences = history.references;
         params.historyInputHash = history.inputHash;
-        if (!text.trim() && !hasAttachments)
+        if (!sessionMessageFits(text, limitBytes) || (!text.trim() && !hasAttachments))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
       }
       params.text = text;
@@ -4900,6 +4857,7 @@ export class WebAccessService {
             ids: body.attachmentIds,
             text,
             requestId,
+            limitBytes,
           });
           dispatch.terminalAttachments = true;
           if (!alreadyPinned) dispatch.newlyPinnedDevice = device.id;
@@ -4911,6 +4869,7 @@ export class WebAccessService {
             text,
             format,
             requestId,
+            limitBytes,
           );
           if (prior?.found !== true) dispatch.newlyPinnedDevice = device.id;
         } else {
@@ -4920,6 +4879,7 @@ export class WebAccessService {
             body.attachmentIds,
             text,
             format,
+            limitBytes,
           );
         }
         delete params.text;
@@ -6115,7 +6075,7 @@ export class WebAccessService {
       if (provider?.create.mode === "with-first-message") {
         if (typeof body.prompt !== "string" || !body.prompt.trim())
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.missingPrompt);
-        if (Buffer.byteLength(body.prompt, "utf8") > 64 * 1024)
+        if (!sessionMessageFits(body.prompt, SESSION_MESSAGE_LIMITS.bytes))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.promptTooLarge);
         params.prompt = body.prompt;
       }
@@ -6312,7 +6272,10 @@ export class WebAccessService {
   ) {
     if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot))
       snapshot = this.projectPermissionField(
-        this.projectUsageFields(snapshot as Record<string, unknown>, device),
+        this.projectUsageFields(
+          projectMessageTextLimit(snapshot as Record<string, unknown>),
+          device,
+        ),
       );
     if (
       sessionId &&
@@ -6487,7 +6450,7 @@ export class WebAccessService {
     data: unknown,
     options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
-    writeConversationJson(res, status, data, options?.compress, options?.maxBytes);
+    writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
     this.options.scopeShadow?.complete(
       res,
       shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
@@ -7118,6 +7081,9 @@ export class WebAccessService {
               ? "pending"
               : REMOTE_ERROR_CODES.unpaired,
         protocolVersion: CONVERSATION_PROTOCOL_VERSION,
+        ...(device && !browser.ended
+          ? { [REMOTE_CAPABILITIES.access.messageTextLimitBytes]: SESSION_MESSAGE_LIMITS.bytes }
+          : {}),
         [REMOTE_CAPABILITIES.access.readStateVersion]: REMOTE_FEATURE_VERSIONS.readStateVersion,
         ...(device && !browser.ended && !this.options.acceptanceSessionId
           ? {
@@ -7280,7 +7246,14 @@ export class WebAccessService {
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         return this.json(res, 201, result);
       }
-      const body = await readConversationJson(req);
+      const messagePermission = conversationMessagePermission(path, legacyOperation, lan);
+      const body = await readConversationJson(
+        req,
+        res,
+        messagePermission && (trustedLocal || paired)
+          ? { path, legacyOperation, authorize: () => this.grant(hash, messagePermission) }
+          : undefined,
+      );
       if (path === REMOTE_ROUTE.abandonRequest)
         return this.json(res, 200, await this.abandonOutcome(hash, body));
       if (path === REMOTE_ROUTE.approvalRulesRevoke) {
@@ -7705,8 +7678,7 @@ export class WebAccessService {
           (!frozenText.trim() &&
             body.historyReferences === undefined &&
             !(Array.isArray(body.attachmentIds) && body.attachmentIds.length)) ||
-          frozenText.length > 16_000 ||
-          Buffer.byteLength(frozenText, "utf8") > 16_384
+          !sessionMessageFits(frozenText, SESSION_MESSAGE_LIMITS.bytes)
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         params.text = frozenText;
@@ -7989,6 +7961,13 @@ export class WebAccessService {
           )
             throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         }
+        const limitBytes = liveMessageLimitBytes(snapshot);
+        if (
+          operation === "send" &&
+          typeof frozenText === "string" &&
+          !sessionMessageFits(frozenText, limitBytes)
+        )
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
         if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
           params.commandAccess = this.dshCommandAccess(this.grant(hash, permission));
         if (operation === "send" && body.attachmentIds !== undefined) {
@@ -8051,6 +8030,7 @@ export class WebAccessService {
               ids: body.attachmentIds,
               text,
               requestId,
+              limitBytes,
             });
           } else {
             params.input =
@@ -8062,6 +8042,7 @@ export class WebAccessService {
                     text,
                     format,
                     requestId,
+                    limitBytes,
                   )
                 : await this.attachmentStore.input(
                     device.id,
@@ -8069,6 +8050,7 @@ export class WebAccessService {
                     body.attachmentIds,
                     text,
                     format,
+                    limitBytes,
                   );
           }
           if (pinnedFormat && !alreadyPinned) newlyPinnedDevice = device.id;
@@ -9039,7 +9021,9 @@ export class WebAccessService {
         if (event.type !== "state") return event;
         // Keep only authorization metadata, never manufacture absent patch fields
         // or refresh chat state while projecting a native notification.
-        const patch = this.projectPermissionField(this.projectUsageFields(event.payload, device));
+        const patch = this.projectPermissionField(
+          this.projectUsageFields(projectMessageTextLimit(event.payload, true), device),
+        );
         const changedSource =
           (pendingContext.runtimeBootId !== undefined &&
             pendingContext.runtimeBootId !== event.runtimeBootId) ||

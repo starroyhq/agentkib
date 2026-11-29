@@ -29,6 +29,7 @@ import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
@@ -3123,6 +3124,7 @@ describe.skipIf(process.platform === "win32")(
         "terminal-worker-activity",
         "terminal-approval-observation",
         "terminal-attachments",
+        CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
         "terminal-handover",
         "terminal-transcript-history",
         "lead-rate-limit-pause",
@@ -3599,6 +3601,7 @@ describe.skipIf(process.platform === "win32")(
         "terminal-worker-activity",
         "terminal-approval-observation",
         "terminal-attachments",
+        CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
         "terminal-handover",
         "terminal-transcript-history",
       ]);

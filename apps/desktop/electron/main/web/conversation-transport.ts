@@ -1,7 +1,7 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
-  REMOTE_ERROR_CONTRACT,
   REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
   REMOTE_LEGACY_CODEX,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
@@ -9,63 +9,131 @@ import {
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
   REMOTE_ROUTE_SPECS,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageLimit,
+  sessionRouteMessageLimit,
+  type SessionStreamEvent,
 } from "@agentkib/runtime-protocol";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { ServerResponse, type IncomingHttpHeaders } from "node:http";
+import { IncomingMessage, ServerResponse, type IncomingHttpHeaders } from "node:http";
 import { gzipSync } from "node:zlib";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import type { ConversationDispatchControl } from "./managed-websocket";
 import { HttpError } from "./http-error";
 
+const DEFAULT_JSON_BODY_BYTES = 64 * 1024;
 const COMPRESSED_REPLY_MIN_BYTES = 16 * 1024;
 
-/**
- * Only callers that have screened their response for credentials opt into compression.
- * The trusted desktop and WebSocket adapters still receive the original JSON text.
- */
-export function writeConversationJson(
-  res: ConversationResponse,
-  status: number,
-  data: unknown,
-  compress = false,
-  maxBytes = 4 * 1024 * 1024,
-): void {
-  const body = JSON.stringify(data);
-  if (Buffer.byteLength(body) > maxBytes)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
-  const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  };
-  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
-    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-    res.end(gzipSync(body));
-  } else {
-    res.writeHead(status, headers);
-    res.end(body);
-  }
+/** Read only message-bearing routes above the ordinary HTTP JSON budget. */
+export function conversationMessagePermission(
+  path: string,
+  legacyOperation: string | undefined,
+  lan: boolean,
+) {
+  if (path === REMOTE_ROUTE.send) return "send";
+  if (!lan && path === REMOTE_ROUTE.managedCreate) return "manage";
+  if (
+    !lan &&
+    path === REMOTE_ROUTE.managedAction &&
+    (legacyOperation === undefined ||
+      ["steer", "queue-add", "queue-update"].includes(legacyOperation))
+  )
+    return "advancedControl";
 }
 
 export async function readConversationJson(
   req: ConversationRequest,
+  res: ConversationResponse,
+  options?: {
+    path: string;
+    legacyOperation?: string;
+    authorize(): unknown;
+  },
 ): Promise<Record<string, unknown>> {
   if (req.headers["content-type"]?.split(";")[0] !== "application/json")
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.jsonRequired);
+  const rejectSize = (): never => {
+    if (req instanceof IncomingMessage) res.setHeader("Connection", "close");
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.bodyTooLarge);
+  };
+  const maximum = options ? SESSION_MESSAGE_LIMITS.requestBodyBytes : DEFAULT_JSON_BODY_BYTES;
+  const declared = Number(req.headers["content-length"]);
+  if (declared > maximum) rejectSize();
+  if (declared > DEFAULT_JSON_BODY_BYTES) options?.authorize();
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Returning early from the default Node iterator destroys the socket before a
+  // structured 413 can be written.
+  const stream = req instanceof IncomingMessage ? req.iterator({ destroyOnReturn: false }) : req;
+  for await (const chunk of stream) {
+    const previousSize = size;
     size += chunk.length;
-    if (size > 64 * 1024) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.bodyTooLarge);
+    if (size > maximum) rejectSize();
+    if (previousSize <= DEFAULT_JSON_BODY_BYTES && size > DEFAULT_JSON_BODY_BYTES)
+      options?.authorize();
     chunks.push(Buffer.from(chunk));
   }
+  let value: Record<string, unknown>;
   try {
-    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (!value || Array.isArray(value) || typeof value !== "object") throw 0;
-    return value;
   } catch {
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidJson);
   }
+  if (size > DEFAULT_JSON_BODY_BYTES && options) {
+    const { path, legacyOperation } = options;
+    const operation = legacyOperation ?? value.operation;
+    const text = path === REMOTE_ROUTE.managedCreate ? value.prompt : value.text;
+    const carriesText =
+      path !== REMOTE_ROUTE.managedAction ||
+      operation === "steer" ||
+      operation === "queue-add" ||
+      operation === "queue-update";
+    if (!carriesText || typeof text !== "string") rejectSize();
+  }
+  return value;
+}
+
+/** A provider may advertise a narrower budget for a native connection. */
+export function liveMessageLimitBytes(live?: unknown): number {
+  const limit = snapshotField(live, "messageTextLimitBytes");
+  return sessionMessageLimit(
+    SESSION_MESSAGE_LIMITS.bytes,
+    typeof limit === "number"
+      ? limit
+      : sessionRouteMessageLimit(snapshotField(live, "executionMode")),
+  );
+}
+
+/** State deltas can change execution mode without supplying the optional limit. */
+export function projectMessageTextLimit(snapshot: Record<string, unknown>, reset = false) {
+  if (snapshot.messageTextLimitBytes !== undefined) return snapshot;
+  const limit = sessionRouteMessageLimit(snapshot.executionMode);
+  if (limit === undefined && (!reset || typeof snapshot.executionMode !== "string"))
+    return snapshot;
+  return { ...snapshot, messageTextLimitBytes: limit ?? SESSION_MESSAGE_LIMITS.bytes };
+}
+
+export function projectConversationControlEvent(
+  event: SessionStreamEvent,
+  guard: { sendEnabled?: boolean; stopEnabled?: boolean },
+): SessionStreamEvent {
+  const guarded = Object.keys(guard).length > 0;
+  if (event.type === "state") {
+    const payload = projectMessageTextLimit(event.payload, true);
+    return guarded || payload !== event.payload
+      ? { ...event, payload: { ...payload, ...guard } }
+      : event;
+  }
+  if (event.type !== "snapshot") return event;
+  const live = event.payload.live;
+  const snapshot = live && typeof live === "object" ? (live as Record<string, unknown>) : undefined;
+  const projected = snapshot ? projectMessageTextLimit(snapshot) : undefined;
+  return guarded || projected !== snapshot
+    ? { ...event, payload: { ...event.payload, live: { ...projected, ...guard } } }
+    : event;
 }
 
 export function unavailableLive(sessionId: string) {
@@ -99,6 +167,85 @@ export interface ConversationResponse extends EventEmitter {
   write(data: string): boolean;
   end(data?: string | Buffer): unknown;
   destroy(): unknown;
+}
+
+/**
+ * `compress` 只由确认回复里没有凭据的调用方传入（目录）：同一回复里混有秘密和
+ * 可控内容时，压缩后的长度会泄露秘密（BREACH），所以不对所有回复开压缩。
+ * 只压缩真正的 HTTP 回复；桌面桥和 WebSocket 授权用的内存回复按 JSON 文本读取。
+ */
+export function writeConversationJson(
+  res: ConversationResponse,
+  status: number,
+  data: unknown,
+  compress: boolean,
+  maxBytes = 4 * 1024 * 1024,
+) {
+  const body = JSON.stringify(data);
+  if (Buffer.byteLength(body) > maxBytes)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
+    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
+    res.end(gzipSync(body));
+    return;
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+/** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
+export function managedActionInputHash(operation: string, body: Record<string, unknown>): string {
+  const fields = [
+    "sessionId",
+    "expectedRevision",
+    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
+    "text",
+    "attachmentIds",
+    "resourceIds",
+    "historyReferences",
+    "turnId",
+    "queuedSubmissionId",
+    "queuedSubmissionIds",
+    "name",
+    "model",
+    "effort",
+    "permissionMode",
+    "agentPreset",
+    "mode",
+    "serviceTierId",
+    "policyId",
+    "restoreDefaults",
+    "objective",
+    "intent",
+    "tokenBudget",
+    "handoffConfirmed",
+  ];
+  const canonical = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(canonical)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([key, item]) => [key, canonical(item)]),
+          )
+        : value;
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        canonical({
+          operation,
+          ...Object.fromEntries(
+            fields.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
+          ),
+        }),
+      ),
+    )
+    .digest("hex");
 }
 
 export async function dispatchProjectAgentControl(

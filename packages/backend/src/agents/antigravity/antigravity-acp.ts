@@ -13,6 +13,7 @@ import { hasText } from "../../session-events";
 import { versionAtLeast } from "../../native-version";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
+export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 export type AcpId = bigint | string;
 /** An MCP server the client offers to one ACP session, for example a host's own tools. */
 export interface AcpMcpServer {
@@ -360,11 +361,11 @@ export class AntigravityAcp {
         typeof input === "string" ? [{ type: "text", text: input }] : input;
       const text = prompt.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
       if (
-        Buffer.byteLength(text) > 65_536 ||
+        Buffer.byteLength(text) > MAX_ACP_PROMPT_BYTES ||
         (!hasText(text) && !prompt.some((block) => block.type !== "text"))
       )
         throw new AcpUndispatchedError(
-          "ACP prompt must be 1–65536 text bytes or contain attachments",
+          `ACP prompt must be 1–${MAX_ACP_PROMPT_BYTES} text bytes or contain attachments`,
         );
       if (
         prompt.some(

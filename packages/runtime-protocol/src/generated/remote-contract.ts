@@ -66,6 +66,7 @@ export const REMOTE_CAPABILITIES = {
     approve: "approve",
   },
   access: {
+    messageTextLimitBytes: "messageTextLimitBytes",
     readStateVersion: "readStateVersion",
     readStateMarkVersion: "readStateMarkVersion",
     sessionStateVersion: "sessionStateVersion",

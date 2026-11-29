@@ -10,7 +10,6 @@ import {
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
-  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -50,8 +49,10 @@ import {
   recordInputMessage,
 } from "./native-input-receipts.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
+import { terminalCommandFingerprint, terminalInputFeatures, validSend } from "./message-input.js";
 
 export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
+export { validSend };
 
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -212,19 +213,6 @@ export function decodeTicket(text) {
   )
     throw new Error("invalid-ticket");
   return { protocol: 1, socketPath: value.socketPath, ticket: value.ticket };
-}
-
-export function validSend(command) {
-  return (
-    typeof command?.text === "string" &&
-    command.text.trim().length > 0 &&
-    !command.text.trimStart().startsWith("/") &&
-    [...command.text].length <= 16_000 &&
-    new TextEncoder().encode(command.text).length <= 16_384 &&
-    typeof command.requestId === "string" &&
-    command.requestId.length > 0 &&
-    command.requestId.length <= 256
-  );
 }
 
 function boundedJson(value) {
@@ -777,7 +765,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
-    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE, INPUT_MESSAGE_IDS_FEATURE],
+    clientFeatures: [...terminalInputFeatures(), INPUT_MESSAGE_IDS_FEATURE],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1857,7 +1845,7 @@ async function deliverSteers($, state) {
 }
 
 async function steer($, state, command, result) {
-  if (!validSend(command)) result.reason = "invalid-text";
+  if (!validSend(command, state.connection)) result.reason = "invalid-text";
   else if (!writable(state)) result.reason = "session-state-unverified";
   else if (!state.currentTurnId || command.turnId !== state.currentTurnId)
     result.reason = "turn-conflict";
@@ -1891,7 +1879,7 @@ async function steer($, state, command, result) {
 }
 
 async function enqueue($, state, command, result) {
-  if (!validSend(command)) result.reason = "invalid-text";
+  if (!validSend(command, state.connection)) result.reason = "invalid-text";
   else if (!writable(state)) result.reason = "session-state-unverified";
   else if (state.outbox.length >= MAX_OUTBOX) result.reason = "outbox-full";
   else {
@@ -2091,8 +2079,11 @@ async function execute($, state, command) {
     invalidate(state, "invalid-command");
     return;
   }
+  const generation = state.generation;
+  const digest = terminalCommandFingerprint(command);
+  const fingerprint = typeof digest === "string" ? digest : await digest;
+  requireGeneration(state, generation, "stale-command-fingerprint");
   const prior = state.results.get(command.commandId);
-  const fingerprint = JSON.stringify(command);
   if (prior) {
     if (prior.fingerprint !== fingerprint) {
       invalidate(state, "command-identity-conflict");
@@ -2124,7 +2115,7 @@ async function execute($, state, command) {
   else if (command.kind === "open-model-picker") await openModelPicker($, state, command, result);
   else if (command.kind === "handover-exit") await handoverExit($, state, command, result);
   else if (command.kind === "send") {
-    if (!validSend(command)) result.reason = "invalid-text";
+    if (!validSend(command, state.connection)) result.reason = "invalid-text";
     else if (
       state.closed ||
       !writable(state) ||

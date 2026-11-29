@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request } from "node:http";
 import { randomUUID, createHash } from "node:crypto";
-import { HISTORY_SEARCH_METHODS, type HistoryReference } from "@agentkib/runtime-protocol";
+import {
+  HISTORY_SEARCH_METHODS,
+  SESSION_MESSAGE_LIMITS,
+  type HistoryReference,
+} from "@agentkib/runtime-protocol";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -744,7 +748,9 @@ describe("history search host authorization and frozen input", () => {
     sourceText = "a".repeat(8193);
     expect((await http("/send", body())).status).toBe(400);
     sourceText = "a".repeat(8000);
-    expect((await http("/send", body("b".repeat(9000)))).status).toBe(400);
+    expect(
+      (await http("/send", body("b".repeat(SESSION_MESSAGE_LIMITS.bytes - 1000)))).status,
+    ).toBe(400);
     sourceText = "quote";
     // Configuration is deliberately tightened inside the Worker await boundary.
     history.mockImplementation(async (method, raw) => {

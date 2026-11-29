@@ -3,8 +3,13 @@
 import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import type { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import {
+  peerPairingCommitment,
+  peerPairingVerification,
+} from "../../../packages/backend/src/remote-peer-pairing";
 import type { RemoteTlsIdentity } from "../../../packages/backend/src/remote-tls";
 import {
+  message,
   peerFixture,
   peerStatus as status,
   peerWire,
@@ -12,15 +17,10 @@ import {
 } from "./fixtures/remote-peer-tls";
 
 type Fixture = Awaited<ReturnType<typeof peerFixture>>;
-type PairRequest = { id: string; expires_at: number };
+type ControllerPairing = { id: string; verification: string; expires_at: number };
 const pairingInvalid = "REMOTE_PAIRING_INVALID";
-
-async function startPairing(f: Fixture, value: string, identity?: RemoteTlsIdentity) {
-  return (await f.exchange(
-    { op: "pair", code: value, name: "Fixture viewer" },
-    identity,
-  )) as PairRequest;
-}
+const pairingAttemptsExhausted = "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED";
+const pairingUpdateRequired = "REMOTE_PAIRING_UPDATE_REQUIRED";
 
 const pairStatus = (f: Fixture, id: string, identity?: RemoteTlsIdentity) =>
   f.exchange({ op: "pair-status", id }, identity);
@@ -30,7 +30,7 @@ async function startControllerPairing(f: Fixture, viewer: RemoteAgent) {
     operation: "pair",
     address: f.address,
     code: await f.generateCode(),
-  })) as PairRequest;
+  })) as ControllerPairing;
   expect(response).toMatchObject({ id: (await status(f.host)).local.id, status: "pending" });
   return response;
 }
@@ -55,13 +55,106 @@ async function expectConnection(viewer: RemoteAgent, id: string, expected: strin
   ]);
 }
 
+it("encodes the pairing hash and verification code in a fixed role order", () => {
+  const client = "11".repeat(32);
+  const host = "22".repeat(32);
+  const nonce = "33".repeat(32);
+  const challenge = "44".repeat(32);
+  expect(peerPairingCommitment(nonce)).toBe(
+    "deb0e38ced1e41de6f92e70e80c418d2d356afaaa99e26f5939dbc7d3ef4772a",
+  );
+  expect(peerPairingVerification(client, host, nonce, challenge)).toBe("581 384");
+  expect(peerPairingVerification(host, client, nonce, challenge)).not.toBe("581 384");
+});
+
+it("pairs through the desktop controller and shows the same verification digits on both peers", async () => {
+  const f = await peerFixture({ pair: false });
+  const viewer = f.makeController();
+  const requests: Record<string, unknown>[] = [];
+  peerWire.beforeRequest = (request) => {
+    requests.push(request);
+  };
+  const response = await startControllerPairing(f, viewer);
+  const { pending, authorized } = await status(f.host);
+
+  expect(requests[0]).toEqual({
+    op: "pair-begin",
+    commitment: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  expect(requests[1]).toMatchObject({ op: "pair-finish", code: expect.stringMatching(/^\d{8}$/) });
+  expect(response.verification).toMatch(/^\d{3} \d{3}$/);
+  expect(pending).toEqual([expect.objectContaining({ verification: response.verification })]);
+  expect(authorized).toEqual([]);
+});
+
+it.each(["revoked", "unsupported remote operation"])(
+  "asks the desktop user to update a host that refuses the new pairing operation with %s",
+  async (legacyFailure) => {
+    const f = await peerFixture({ pair: false });
+    const viewer = f.makeController();
+    const operations: unknown[] = [];
+    peerWire.beforeRequest = ({ op }) => {
+      operations.push(op);
+      throw new Error(legacyFailure);
+    };
+
+    await expect(
+      viewer.request({
+        operation: "pair",
+        address: f.address,
+        code: await f.generateCode(),
+      }),
+    ).rejects.toHaveProperty("message", pairingUpdateRequired);
+    expect(operations).toEqual(["pair-begin"]);
+    expect(await status(f.host)).toMatchObject({ pending: [], authorized: [] });
+    expect((await status(viewer)).connections).toEqual([]);
+  },
+);
+
+it("declines the old pairing request and preserves the current code for an updated viewer", async () => {
+  const f = await peerFixture({ pair: false });
+  const code = await f.generateCode();
+
+  await expect(f.exchange({ op: "pair", code, name: "Fixture viewer" })).rejects.toHaveProperty(
+    "message",
+    pairingUpdateRequired,
+  );
+  expect(await status(f.host)).toMatchObject({ pairing_code: code, pending: [], authorized: [] });
+  await expect(f.requestPairing(code)).resolves.toHaveProperty("id", expect.any(String));
+});
+
+it("reconnects with an existing saved grant through TLS v1 without pairing again", async () => {
+  const grant = { existingGrantId: "saved-v1-pairing-grant" };
+  const f = await peerFixture({ pair: grant });
+  const operations: unknown[] = [];
+  peerWire.beforeRequest = ({ op }) => {
+    operations.push(op);
+  };
+  const viewer = await f.pairedController();
+
+  await expect(f.exchange({ op: "hello" })).resolves.toMatchObject({ id: f.hostId, version: 1 });
+  await expect(viewer.request({ operation: "catalog", id: f.hostId })).resolves.toMatchObject({
+    sessions: [{ id: f.sessionId }],
+  });
+  await expect(f.history()).resolves.toMatchObject({ events: [{ content: message }] });
+  await f.restartHost();
+  await expect(f.history()).resolves.toMatchObject({ events: [{ content: message }] });
+  expect(operations).not.toContain("pair-begin");
+  expect(operations).not.toContain("pair-finish");
+  expect(f.readHostConfig().authorized).toMatchObject({
+    [f.viewer.id]: { grant_id: grant.existingGrantId },
+  });
+  await f.host.request({ operation: "revoke", id: f.viewer.id });
+  await expect(f.history()).rejects.toHaveProperty("message", "REMOTE_REVOKED");
+});
+
 it("expires a pending TLS pairing at its code's deadline and refuses a late approval", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const f = await peerFixture({ pair: false });
   const value = await f.generateCode();
   const { pairing_expires_at: deadline } = await status(f.host);
   vi.setSystemTime(deadline! * 1000 - 1000);
-  const request = await startPairing(f, value);
+  const request = await f.requestPairing(value);
   expect(request.expires_at).toBe(deadline);
   expect((await status(f.host)).pending).toEqual([
     expect.objectContaining({ id: request.id, expires_at: deadline }),
@@ -81,16 +174,81 @@ it("invalidates a pairing code on its fifth unsuccessful attempt", async () => {
   const value = await f.generateCode();
   const mismatch = value === "00000000" ? "00000001" : "00000000";
   for (let attempt = 1; attempt <= 5; attempt++) {
-    await expect(startPairing(f, mismatch)).rejects.toThrow(pairingInvalid);
+    await expect(f.requestPairing(mismatch)).rejects.toHaveProperty(
+      "message",
+      attempt < 5 ? "REMOTE_PAIRING_WRONG_CODE" : pairingAttemptsExhausted,
+    );
     expect((await status(f.host)).pairing_code).toBe(attempt < 5 ? value : null);
   }
-  await expect(startPairing(f, value)).rejects.toThrow(pairingInvalid);
+  await expect(f.requestPairing(value)).rejects.toHaveProperty("message", pairingAttemptsExhausted);
   expect(await status(f.host)).toMatchObject({ pending: [], authorized: [] });
+});
+
+it("counts each pairing start against the budget even when no finish is sent", async () => {
+  const f = await peerFixture({ pair: false });
+  await f.generateCode();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await expect(f.beginPairing()).resolves.toHaveProperty(
+      "challenge",
+      expect.stringMatching(/^[a-f0-9]{64}$/),
+    );
+  }
+  await expect(f.beginPairing()).rejects.toHaveProperty("message", pairingAttemptsExhausted);
+  expect(await status(f.host)).toMatchObject({ pending: [], authorized: [] });
+});
+
+it("refuses an unmatching reveal with a fixed error and keeps approval empty", async () => {
+  const f = await peerFixture({ pair: false });
+  const code = await f.generateCode();
+  const attempt = await f.beginPairing();
+  const changed = Buffer.from(attempt.nonce, "hex");
+  changed[0] = changed[0]! ^ 1;
+  await expect(
+    f.finishPairing({ ...attempt, nonce: changed.toString("hex") }, code),
+  ).rejects.toHaveProperty("message", "REMOTE_PAIRING_MISMATCH");
+  expect(await status(f.host)).toMatchObject({ pending: [], authorized: [] });
+  await expect(f.requestPairing(code)).resolves.toHaveProperty("id", expect.any(String));
+});
+
+it("only completes the latest challenge once for the same TLS peer", async () => {
+  const f = await peerFixture({ pair: false });
+  const code = await f.generateCode();
+  const obsolete = await f.beginPairing();
+  const current = await f.beginPairing();
+  await expect(f.finishPairing(obsolete, code)).rejects.toHaveProperty("message", pairingInvalid);
+  expect((await status(f.host)).pending).toEqual([]);
+
+  const { id } = await f.finishPairing(current, code);
+  await expect(f.finishPairing(current, code)).rejects.toHaveProperty("message", pairingInvalid);
+  expect((await status(f.host)).pending).toEqual([
+    expect.objectContaining({ id, status: "pending" }),
+  ]);
+  await f.host.request({ operation: "approve", id });
+  await expect(f.finishPairing(current, code)).rejects.toHaveProperty("message", pairingInvalid);
+  expect((await status(f.host)).authorized).toEqual([
+    expect.objectContaining({ id: f.viewer.id, grant_id: id }),
+  ]);
+});
+
+it("reports a challenge expiring at the pairing code deadline with a fixed timeout", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = await peerFixture({ pair: false });
+  const code = await f.generateCode();
+  const { pairing_expires_at: deadline } = await status(f.host);
+  vi.setSystemTime(deadline! * 1000 - 1000);
+  const attempt = await f.beginPairing();
+  vi.setSystemTime(deadline! * 1000);
+
+  await expect(f.finishPairing(attempt, code)).rejects.toHaveProperty(
+    "message",
+    "REMOTE_PAIRING_TIMED_OUT",
+  );
+  expect(await status(f.host)).toMatchObject({ pairing_code: null, pending: [], authorized: [] });
 });
 
 it("replaces a pending request when a new code is generated and accepts one new pairing", async () => {
   const f = await peerFixture({ pair: false });
-  const first = await startPairing(f, await f.generateCode());
+  const first = await f.requestPairing(await f.generateCode());
   const newCode = await f.generateCode();
   expect((await status(f.host)).pending).toEqual([]);
   await expect(pairStatus(f, first.id)).rejects.toThrow(pairingInvalid);
@@ -98,7 +256,7 @@ it("replaces a pending request when a new code is generated and accepts one new 
     "pairing expired",
   );
 
-  const second = await startPairing(f, newCode);
+  const second = await f.requestPairing(newCode);
   expect(second.id).not.toBe(first.id);
   await expect(pairStatus(f, second.id)).resolves.toEqual({ status: "pending" });
   expect((await status(f.host)).pending).toEqual([expect.objectContaining({ id: second.id })]);
@@ -108,8 +266,8 @@ it("consumes each code once when two fixture viewers request pairing", async () 
   const f = await peerFixture({ pair: false });
   const value = await f.generateCode();
   const responses = await Promise.allSettled([
-    startPairing(f, value),
-    startPairing(f, value, f.newIdentity()),
+    f.requestPairing(value),
+    f.requestPairing(value, f.newIdentity()),
   ]);
   const winner = responses.find((response) => response.status === "fulfilled");
   expect(winner?.status).toBe("fulfilled");
@@ -124,7 +282,7 @@ it("consumes each code once when two fixture viewers request pairing", async () 
 it("keeps pending and approved status visible only to the requesting TLS identity", async () => {
   const f = await peerFixture({ pair: false });
   const other = f.newIdentity();
-  const request = await startPairing(f, await f.generateCode());
+  const request = await f.requestPairing(await f.generateCode());
 
   await expect(pairStatus(f, request.id, other)).rejects.toThrow(pairingInvalid);
   await expect(pairStatus(f, request.id)).resolves.toEqual({ status: "pending" });
@@ -138,7 +296,7 @@ it("keeps pending and approved status visible only to the requesting TLS identit
 
 it("keeps a pending request on a name-only change on the same listener", async () => {
   const f = await peerFixture({ pair: false });
-  const request = await startPairing(f, await f.generateCode());
+  const request = await f.requestPairing(await f.generateCode());
 
   await f.configureHost(true, f.address, "Renamed fixture host");
   await expect(pairStatus(f, request.id)).resolves.toEqual({ status: "pending" });
@@ -152,7 +310,7 @@ it.each(["change listen port", "turn sharing off and on"])(
   "clears pending approval when the user chooses to %s",
   async (setting) => {
     const f = await peerFixture({ pair: false });
-    const request = await startPairing(f, await f.generateCode());
+    const request = await f.requestPairing(await f.generateCode());
     let newAddress = f.address;
     if (setting === "change listen port") {
       const [host, port] = f.address.split(":");

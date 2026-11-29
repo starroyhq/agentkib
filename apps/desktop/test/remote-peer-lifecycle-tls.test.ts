@@ -356,11 +356,7 @@ it("releases and resumes the same listener when its interface disappears and ret
 
 it("records the pending approval boundary while sharing is closing", async () => {
   const f = await peerFixture({ pair: false });
-  const { id } = (await f.exchange({
-    op: "pair",
-    code: await f.generateCode(),
-    name: "Fixture viewer",
-  })) as { id: string };
+  const { id } = await f.requestPairing(await f.generateCode());
   const closing = f.configureHost(false);
   const approving = f.host.request({ operation: "approve", id });
   await expect(approving).rejects.toThrow("pairing expired");
@@ -446,11 +442,7 @@ it("keeps a durable revocation when the replacement listener starts", async () =
 
 it("keeps the approved grant when a replacement listener starts", async () => {
   const f = await peerFixture({ pair: false });
-  const { id } = (await f.exchange({
-    op: "pair",
-    code: await f.generateCode(),
-    name: "Fixture viewer",
-  })) as { id: string };
+  const { id } = await f.requestPairing(await f.generateCode());
   const gate = holdBind();
   const switching = f.configureHost(true, nextAddress).catch((error: unknown) => error);
   try {

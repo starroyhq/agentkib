@@ -9,7 +9,7 @@ import {
   REMOTE_FEATURE_VERSIONS,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -43,6 +43,13 @@ import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
 import { exchangePeerAtKnownAddress } from "./remote-peer-address";
+import {
+  isPeerPairingNonce,
+  matchesPeerPairingCommitment,
+  newPeerPairingNonce,
+  peerPairingCommitment,
+  peerPairingVerification,
+} from "./remote-peer-pairing";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
 import {
   CATALOG_CHECKOUT_TIMEOUT_MS,
@@ -88,7 +95,15 @@ type Config = {
   authorized: Record<string, Device>;
   connections: Record<string, Connection>;
 };
-type PairingCode = { value: string; expires_at: number; attempts: number };
+type PairingCode = {
+  value: string;
+  expires_at: number;
+  attempts: number;
+  challenge?: { peerId: string; commitment: string; nonce: string };
+};
+type PairingEndReason =
+  | typeof REMOTE_ERROR_CODES.peerPairingAttemptsExhausted
+  | typeof REMOTE_ERROR_CODES.peerPairingTimedOut;
 type CatalogCheckoutEvidence = {
   revision: string;
   input: CatalogCheckoutInput;
@@ -98,6 +113,7 @@ type CatalogCheckoutEvidence = {
 };
 
 const codeTtl = 300;
+const pairingAttemptLimit = 5;
 const LISTENER_CHECK_MS = 30_000;
 const LAST_SEEN_FLUSH_MS = 60_000;
 const catalogRowLimit = 20_000;
@@ -220,6 +236,7 @@ export class RemoteAgent {
   readonly #file: string;
   #config = defaultConfig();
   #code: PairingCode | null = null;
+  #pairingEndReason?: PairingEndReason;
   #pending = new Map<string, Pending>();
   #discovered = new Map<string, { id: string; name: string; address: string }>();
   #mdns: { instance: Bonjour; browser: Browser; service: Service | null } | null = null;
@@ -303,6 +320,7 @@ export class RemoteAgent {
           n = randomBytes(4).readUInt32BE();
         } while (n >= 4_200_000_000);
         this.#pending.clear();
+        this.#pairingEndReason = undefined;
         this.#code = {
           value: String(n % 100_000_000).padStart(8, "0"),
           expires_at: this.#now() + codeTtl,
@@ -403,9 +421,13 @@ export class RemoteAgent {
   }
   #status() {
     const now = this.#now();
-    for (const [id, pending] of this.#pending)
-      if (pending.expires_at <= now) this.#pending.delete(id);
-    if (this.#code && this.#code.expires_at <= now) this.#code = null;
+    for (const [id, pending] of this.#pending) {
+      if (pending.expires_at > now) continue;
+      if (pending.status === "pending")
+        this.#pairingEndReason = REMOTE_ERROR_CODES.peerPairingTimedOut;
+      this.#pending.delete(id);
+    }
+    this.#expirePairingCode(now);
     return {
       local: {
         id: this.#identity.id,
@@ -421,6 +443,7 @@ export class RemoteAgent {
       connections: Object.values(this.#config.connections),
       pairing_code: this.#code?.value ?? null,
       pairing_expires_at: this.#code?.expires_at ?? null,
+      ...(this.#pairingEndReason && { pairing_reason: this.#pairingEndReason }),
     };
   }
   #serializeListener<T>(operation: () => Promise<T>): Promise<T> {
@@ -438,31 +461,26 @@ export class RemoteAgent {
 
   async #bind(address: string): Promise<RemoteTlsListener> {
     let listener: RemoteTlsListener | undefined;
-    listener = await listenRemoteAgent(
-      this.#identity,
-      address,
-      (peer, verify, request, signal, guard) => {
-        const assertListening = () => {
-          if (!listener || listener !== this.#listener || this.#stopped)
-            throw new Error("sharing-disabled");
-        };
-        assertListening();
-        guard?.(assertListening);
-        return this.#serveRequest(
-          peer,
-          verify,
-          request,
-          signal,
-          guard &&
-            ((authorize) => {
-              guard(() => {
-                assertListening();
-                authorize();
-              });
-            }),
-        );
-      },
-    );
+    listener = await listenRemoteAgent(this.#identity, address, (peer, request, signal, guard) => {
+      const assertListening = () => {
+        if (!listener || listener !== this.#listener || this.#stopped)
+          throw new Error("sharing-disabled");
+      };
+      assertListening();
+      guard?.(assertListening);
+      return this.#serveRequest(
+        peer,
+        request,
+        signal,
+        guard &&
+          ((authorize) => {
+            guard(() => {
+              assertListening();
+              authorize();
+            });
+          }),
+      );
+    });
     return listener;
   }
 
@@ -471,6 +489,7 @@ export class RemoteAgent {
     this.#listener = listener;
     this.#generation++;
     this.#code = null;
+    this.#pairingEndReason = undefined;
     this.#pending.clear();
     this.#advertise();
     return old?.close();
@@ -627,12 +646,22 @@ export class RemoteAgent {
   async #pair(address: string, code: string) {
     privateAddress(address);
     if (!/^\d{8}$/.test(code)) throw new Error("8 digit pairing code required");
-    const result = await exchangeRemotePeer(this.#identity, address, null, {
-      op: "pair",
+    const nonce = newPeerPairingNonce();
+    const challenge = await exchangeRemotePeer(this.#identity, address, null, {
+      op: "pair-begin",
+      commitment: peerPairingCommitment(nonce),
+    });
+    if (challenge.peerId === this.#identity.id) throw new Error("cannot pair with this device");
+    const hostNonce = record(challenge.result) ? challenge.result.nonce : undefined;
+    if (!isPeerPairingNonce(hostNonce)) throw new Error("invalid pairing response");
+    if (this.#stopped) throw new Error("remote service stopped");
+    const result = await exchangeRemotePeer(this.#identity, address, challenge.peerId, {
+      op: "pair-finish",
+      challenge: hostNonce,
+      nonce,
       code,
       name: this.#config.name,
     });
-    if (result.peerId === this.#identity.id) throw new Error("cannot pair with this device");
     if (!record(result.result)) throw new Error("invalid pairing response");
     const pendingId = validText(result.result.id, "id");
     const expires =
@@ -669,7 +698,7 @@ export class RemoteAgent {
       .catch(() => undefined);
     return {
       id: result.peerId,
-      verification: result.verification,
+      verification: peerPairingVerification(this.#identity.id, result.peerId, nonce, hostNonce),
       status: "pending",
       expires_at: expires,
     };
@@ -907,40 +936,84 @@ export class RemoteAgent {
             ? "identity-changed"
             : "offline";
   }
+  #expirePairingCode(now: number) {
+    if (this.#code && this.#code.expires_at <= now) {
+      this.#code = null;
+      this.#pairingEndReason = REMOTE_ERROR_CODES.peerPairingTimedOut;
+    }
+  }
+  #activePairingCode() {
+    this.#expirePairingCode(this.#now());
+    if (!this.#code) throw new Error(this.#pairingEndReason ?? "pairing-invalid");
+    return this.#code;
+  }
+  #beginPairing(peerId: string, commitment: unknown) {
+    if (peerId === this.#identity.id || !isPeerPairingNonce(commitment))
+      throw new Error("pairing-invalid");
+    const code = this.#activePairingCode();
+    if (code.attempts >= pairingAttemptLimit)
+      throw new Error(REMOTE_ERROR_CODES.peerPairingAttemptsExhausted);
+    const nonce = newPeerPairingNonce();
+    code.attempts++;
+    code.challenge = { peerId, commitment, nonce };
+    return { nonce };
+  }
+  #finishPairing(peerId: string, request: Record<string, unknown>) {
+    const code = this.#activePairingCode();
+    const challenge = code.challenge;
+    const { nonce, code: entered } = request;
+    if (
+      !challenge ||
+      challenge.peerId !== peerId ||
+      request.challenge !== challenge.nonce ||
+      !isPeerPairingNonce(nonce) ||
+      typeof entered !== "string" ||
+      !/^\d{8}$/.test(entered)
+    )
+      throw new Error("pairing-invalid");
+    const name = validName(request.name);
+    // The authenticated peer can reveal this challenge once. The attempt was charged at begin.
+    code.challenge = undefined;
+    const exhausted = code.attempts >= pairingAttemptLimit;
+    if (exhausted) {
+      this.#code = null;
+      this.#pairingEndReason = REMOTE_ERROR_CODES.peerPairingAttemptsExhausted;
+    }
+    if (!matchesPeerPairingCommitment(nonce, challenge.commitment))
+      throw new Error(REMOTE_ERROR_CODES.peerPairingMismatch);
+    if (!timingSafeEqual(Buffer.from(entered), Buffer.from(code.value))) {
+      throw new Error(
+        exhausted
+          ? REMOTE_ERROR_CODES.peerPairingAttemptsExhausted
+          : REMOTE_ERROR_CODES.peerPairingWrongCode,
+      );
+    }
+    this.#code = null;
+    this.#pairingEndReason = undefined;
+    this.#pending.clear();
+    const pending: Pending = {
+      id: randomUUID(),
+      device_id: peerId,
+      name,
+      verification: peerPairingVerification(peerId, this.#identity.id, nonce, challenge.nonce),
+      expires_at: code.expires_at,
+      status: "pending",
+    };
+    this.#pending.set(pending.id, pending);
+    return { id: pending.id, name: this.#config.name, expires_at: pending.expires_at };
+  }
   async #serveRequest(
     peerId: string,
-    verification: string,
     request: Record<string, unknown>,
     signal: AbortSignal,
     guardWrite?: RemoteTlsWriteGuard,
   ): Promise<unknown> {
     if (!this.#config.enabled) throw new Error("sharing-disabled");
     const op = validText(request.op, "op");
-    if (op === "pair") {
-      const name = validName(request.name);
-      const code = this.#code;
-      if (!code || code.expires_at <= this.#now() || code.attempts >= 5) {
-        this.#code = null;
-        throw new Error("pairing-invalid");
-      }
-      code.attempts++;
-      if (request.code !== code.value) {
-        if (code.attempts >= 5) this.#code = null;
-        throw new Error("pairing-invalid");
-      }
-      this.#code = null;
-      this.#pending.clear();
-      const pending: Pending = {
-        id: randomUUID(),
-        device_id: peerId,
-        name,
-        verification,
-        expires_at: code.expires_at,
-        status: "pending",
-      };
-      this.#pending.set(pending.id, pending);
-      return { id: pending.id, name: this.#config.name, expires_at: pending.expires_at };
-    }
+    // Reject legacy pairing without affecting the stored grant.
+    if (op === "pair") throw new Error(REMOTE_ERROR_CODES.peerPairingUpdateRequired);
+    if (op === "pair-begin") return this.#beginPairing(peerId, request.commitment);
+    if (op === "pair-finish") return this.#finishPairing(peerId, request);
     if (op === "pair-status") {
       const pending = this.#pending.get(validText(request.id, "id"));
       if (!pending || pending.device_id !== peerId || pending.expires_at <= this.#now())

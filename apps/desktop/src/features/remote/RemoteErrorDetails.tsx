@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { localizeMessage, type tr as Translate } from "@/core/i18n";
 import { useI18n } from "@/core/useI18n";
@@ -16,6 +17,14 @@ const errorKeys: Record<string, string> = {
   REMOTE_REQUEST_FAILED: "remote.error.request",
 };
 
+const pairingErrorKeys: Record<string, string> = {
+  [REMOTE_ERROR_CODES.peerPairingUpdateRequired]: "remote.pairing.updateRequired",
+  [REMOTE_ERROR_CODES.peerPairingMismatch]: "remote.pairing.mismatch",
+  [REMOTE_ERROR_CODES.peerPairingAttemptsExhausted]: "remote.pairing.tooManyAttempts",
+  [REMOTE_ERROR_CODES.peerPairingTimedOut]: "remote.pairing.timedOut",
+  [REMOTE_ERROR_CODES.peerPairingWrongCode]: "remote.pairing.wrongCode",
+};
+
 function diagnosticText(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -26,9 +35,12 @@ function diagnosticText(error: unknown): string {
   }
 }
 
-function errorMessage(error: unknown, detail: string, tr: typeof Translate): string {
-  // Electron wraps Runtime errors in a string; match whole codes, not arbitrary substrings.
-  const code = detail.match(/\bREMOTE_[A-Z_]+\b/)?.[0];
+function errorMessage(
+  error: unknown,
+  detail: string,
+  code: string | undefined,
+  tr: typeof Translate,
+): string {
   if (code && errorKeys[code]) return tr(errorKeys[code]);
   // Local validation failures precede the network exchange and have no wire error code.
   if (/pairing expired|invalid pairing code|8 digit pairing code required/i.test(detail)) {
@@ -74,10 +86,13 @@ export function RemoteErrorDetails({
 }) {
   const { tr } = useI18n();
   const detail = diagnosticText(error);
+  // Electron wraps Runtime errors in a string. Match the whole code.
+  const code = detail.match(/\bREMOTE_[A-Z_]+\b/)?.[0];
+  const pairingKey = code && pairingErrorKeys[code];
   return (
     <div className="min-w-0 flex-1 break-words">
-      <p>{errorMessage(error, detail, tr)}</p>
-      {showDiagnostics && (
+      <p>{pairingKey ? tr(pairingKey) : errorMessage(error, detail, code, tr)}</p>
+      {showDiagnostics && !pairingKey && (
         <Collapsible key={detail} className="mt-2 text-xs">
           <CollapsibleTrigger className="cursor-pointer bg-transparent text-left">
             {tr("errors.details")}

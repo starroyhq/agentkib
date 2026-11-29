@@ -1,6 +1,7 @@
 import type {
   ConversationReadState,
   ConversationReadStateMark,
+  REMOTE_ERROR_CODES,
   REMOTE_FEATURE_VERSIONS,
 } from "@agentkib/runtime-protocol";
 import type { ConversationEventPage, ConversationSessionSummary, WorkspaceSummary } from "./types";
@@ -63,6 +64,9 @@ export interface RemoteStatus {
   connections: RemoteConnection[];
   pairing_code: string | null;
   pairing_expires_at: number | null;
+  pairing_reason?:
+    | typeof REMOTE_ERROR_CODES.peerPairingAttemptsExhausted
+    | typeof REMOTE_ERROR_CODES.peerPairingTimedOut;
 }
 
 export interface RemotePairingResult {

@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,6 +23,8 @@ import { SessionReaders } from "../../../../packages/backend/src/session-readers
 import { BackendStore } from "../../../../packages/backend/src/store";
 
 type HandlerOutcome = { result: unknown } | { error: unknown };
+type PairingAttempt = { nonce: string; challenge: string };
+type PairingRequest = { id: string; name: string; expires_at: number };
 type RequestObserver = (
   request: Record<string, unknown>,
   signal: AbortSignal,
@@ -129,10 +132,10 @@ vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
       const listener = await tls.listenRemoteAgent(
         identity,
         "127.0.0.1:0",
-        async (peerId, verification, request, signal, guardWrite) => {
+        async (peerId, request, signal, guardWrite) => {
           if (peerWire.beforeRequest)
             await peerWire.beforeRequest(request, signal, peerId, address);
-          const pending = handler(peerId, verification, request, signal, guardWrite);
+          const pending = handler(peerId, request, signal, guardWrite);
           peerWire.requestStarted?.(request, signal, peerId, address);
           let result: unknown;
           try {
@@ -252,7 +255,7 @@ export async function peerFixture({
   pair = true,
 }: {
   readStates?: ConstructorParameters<typeof RemoteAgent>[4];
-  pair?: boolean;
+  pair?: boolean | { existingGrantId: string };
 } = {}) {
   const root = canonicalize(mkdtempSync(path.join(tmpdir(), "agentkib-peer-scope-tls-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -326,9 +329,34 @@ export async function peerFixture({
     cleanups.push(() => agent.close());
     return agent;
   }
+  const address = peerWire.address;
+  const viewerDirectory = path.join(root, "viewer");
+  const viewer = loadRemoteTlsIdentity(viewerDirectory);
+  if (typeof pair !== "boolean") {
+    const directory = path.join(root, "remote");
+    mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(
+      path.join(directory, "devices.json"),
+      JSON.stringify({
+        name: "Fixture host",
+        enabled: true,
+        address,
+        authorized: {
+          [viewer.id]: {
+            id: viewer.id,
+            name: "Fixture viewer",
+            approved_at: 1,
+            last_seen: null,
+            grant_id: pair.existingGrantId,
+          },
+        },
+        connections: {},
+      }),
+      { mode: 0o600 },
+    );
+  }
   let host = makeAgent(root);
   let deviceCount = 0;
-  const address = peerWire.address;
   const configureHost = (enabled: boolean, endpoint = address, name = "Fixture host") =>
     host.request({
       operation: "configure",
@@ -337,8 +365,6 @@ export async function peerFixture({
       name,
     }) as Promise<PeerStatus>;
   const { local } = await configureHost(true);
-  const viewerDirectory = path.join(root, "viewer");
-  const viewer = loadRemoteTlsIdentity(viewerDirectory);
   const exchange = async (
     request: Record<string, unknown>,
     identity = viewer,
@@ -349,16 +375,27 @@ export async function peerFixture({
     if (!status.pairing_code) throw new Error("Missing fixture pairing code");
     return status.pairing_code;
   };
+  const beginPairing = async (identity = viewer): Promise<PairingAttempt> => {
+    const nonce = randomBytes(32);
+    const { nonce: challenge } = (await exchange(
+      { op: "pair-begin", commitment: createHash("sha256").update(nonce).digest("hex") },
+      identity,
+    )) as { nonce: string };
+    return { nonce: nonce.toString("hex"), challenge };
+  };
+  const finishPairing = async (attempt: PairingAttempt, code: string, identity = viewer) =>
+    (await exchange(
+      { op: "pair-finish", ...attempt, name: "Fixture viewer", code },
+      identity,
+    )) as PairingRequest;
+  const requestPairing = async (code: string, identity = viewer) =>
+    finishPairing(await beginPairing(identity), code, identity);
   const approveViewer = async () => {
-    const { id } = (await exchange({
-      op: "pair",
-      name: "Fixture viewer",
-      code: await generateCode(),
-    })) as { id: string };
+    const { id } = await requestPairing(await generateCode());
     await host.request({ operation: "approve", id });
     return id;
   };
-  if (pair) await approveViewer();
+  if (pair === true) await approveViewer();
 
   return {
     store,
@@ -375,6 +412,9 @@ export async function peerFixture({
     },
     configureHost,
     generateCode,
+    beginPairing,
+    finishPairing,
+    requestPairing,
     approveViewer,
     exchange,
     newIdentity: () => loadRemoteTlsIdentity(path.join(root, `identity-${++deviceCount}`)),

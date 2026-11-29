@@ -193,7 +193,7 @@ async function fixture({
     name: "Synthetic host",
   });
   const request = (body: Record<string, unknown>, id = peer) =>
-    network.handler!(id, "verified", body, new AbortController().signal);
+    network.handler!(id, body, new AbortController().signal);
   const events = { op: "events", session_id: sessionId, cursor: null, limit: 50 };
   const readState = { op: "read-state", session_id: sessionId };
   const update = {
@@ -637,7 +637,7 @@ it("keeps the paired connection online when a directory exceeds its frame limit"
   const f = await fixture();
   network.exchange.mockImplementation(async (_identity, _address, _peer, body) => {
     if (body.op === "catalog") throw new Error("REMOTE_CATALOG_TOO_LARGE");
-    return { result: {}, peerId: f.peer, verification: "verified" };
+    return { result: {}, peerId: f.peer };
   });
   await f.agent.request({ operation: "connect", id: f.peer });
 
@@ -726,7 +726,7 @@ it("filters response event kinds without changing the source page, cursor or war
 it("forwards the viewer's response vocabulary only for declared catalog and events reads", async () => {
   const f = await fixture();
   const request = pageRequest(f.sessionId);
-  network.exchange.mockResolvedValue({ result: {}, peerId: f.peer, verification: "verified" });
+  network.exchange.mockResolvedValue({ result: {}, peerId: f.peer });
   await f.agent.request({ operation: "connect", id: f.peer });
   await f.agent.request({ operation: "catalog", id: f.peer });
   await f.agent.request({ operation: "catalog", id: f.peer, accepts: PEER_RESPONSE_CAPABILITIES });

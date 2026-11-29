@@ -38,7 +38,7 @@ export function waitForSessionRequest(read: Promise<unknown>, operation: unknown
 
 export function catalogDeadline(verifyReadAccess: () => void) {
   const expiresAt = performance.now() + RUNTIME_TIMEOUT_MS;
-  return async <T>(read: () => Promise<T>): Promise<T> => {
+  return async <T>(read: () => Promise<T>, onTimeout?: () => void): Promise<T> => {
     const timeout = HttpError.fromContract(REMOTE_ERROR_CONTRACT.catalogReadTimeout);
     try {
       const remaining = expiresAt - performance.now();
@@ -48,6 +48,7 @@ export function catalogDeadline(verifyReadAccess: () => void) {
       return value;
     } catch (error) {
       verifyReadAccess();
+      if (error === timeout) onTimeout?.();
       throw error;
     }
   };
@@ -61,45 +62,64 @@ export type CatalogHttpProjection = {
   workspaces?: ReadCatalogWorkspaces;
 };
 
-/** Share only unsettled reads for this device and its current access. */
+interface CatalogFlight {
+  stamp: string;
+  read: Promise<unknown>;
+  pending: boolean;
+}
+
+/** A new reader only joins a flight whose previous waiter timed out. */
 export class CatalogHttpReads {
-  #pending = new Map<string, { stamp: string; read: Promise<unknown> }>();
+  #abandoned = new Map<string, CatalogFlight>();
 
   constructor(
     private readonly request: (params: Record<string, unknown>) => Promise<unknown>,
     private readonly grantStamp: (hash: string) => string,
   ) {}
 
-  async read(
+  read(
     hash: string,
     display: boolean,
     trustedLocal: boolean,
-    registry?: ReadCatalogRegistry,
+    registry: ReadCatalogRegistry | undefined,
+    deadline: ReturnType<typeof catalogDeadline>,
   ): Promise<CatalogHttpProjection> {
-    const key = display ? `${hash}:display` : hash;
-    const stamp = this.grantStamp(hash);
-    const canShare = trustedLocal || !!registry;
-    const prior = canShare ? this.#pending.get(key) : undefined;
-    const shared = prior?.stamp === stamp;
-    const read = shared
-      ? prior.read
-      : this.request({
-          operation: "catalog",
-          ...(display && { catalogDisplay: true }),
-          ...(registry && { catalogProof: true }),
-        });
-    if (canShare && !shared) {
-      const flight = { stamp, read };
-      this.#pending.set(key, flight);
-      const release = () => {
-        if (this.#pending.get(key) === flight) this.#pending.delete(key);
-      };
-      void read.then(release, release);
-    }
-    const value = await read;
-    return registry
-      ? { ...readCatalogProjection(value, registry), shared }
-      : { result: value, shared };
+    const key = `${hash}:${display ? "display" : "summary"}:${registry ? "proof" : "legacy"}`;
+    let flight: CatalogFlight | undefined;
+    return deadline(
+      async () => {
+        const stamp = this.grantStamp(hash);
+        const canShare = trustedLocal || !!registry;
+        const prior = canShare ? this.#abandoned.get(key) : undefined;
+        const shared = prior?.stamp === stamp;
+        if (prior) this.#abandoned.delete(key);
+        const read = shared
+          ? prior.read
+          : this.request({
+              operation: "catalog",
+              ...(display && { catalogDisplay: true }),
+              ...(registry && { catalogProof: true }),
+            });
+        if (canShare) flight = shared ? prior : this.#watchFlight(key, stamp, read);
+        const value = await read;
+        return registry
+          ? { ...readCatalogProjection(value, registry), shared }
+          : { result: value, shared };
+      },
+      () => {
+        if (flight?.pending) this.#abandoned.set(key, flight);
+      },
+    );
+  }
+
+  #watchFlight(key: string, stamp: string, read: Promise<unknown>): CatalogFlight {
+    const flight = { stamp, read, pending: true };
+    const release = () => {
+      flight.pending = false;
+      if (this.#abandoned.get(key) === flight) this.#abandoned.delete(key);
+    };
+    void read.then(release, release);
+    return flight;
   }
 }
 

@@ -9,6 +9,7 @@ import { createServer, request, ServerResponse } from "node:http";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
+import { SessionCatalogRead } from "../../../../../packages/backend/src/session-catalog-stream";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
@@ -1145,6 +1146,37 @@ describe("WebAccessService loopback security boundary", () => {
       expect(workspaceRequest).toHaveBeenCalledTimes(2);
     });
 
+    it("starts a backend read for a new catalog reader after invalidation", async () => {
+      const projections = new SessionCatalogRead();
+      const started = deferred<void>();
+      const secondStarted = deferred<void>();
+      const oldProjection = deferred<ReturnType<typeof catalog>>();
+      const load = vi
+        .fn()
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return oldProjection.promise;
+        })
+        .mockResolvedValueOnce(catalog("new"));
+      runtime
+        .mockImplementationOnce(() => projections.read(load, { display: true }))
+        .mockImplementationOnce(() => {
+          secondStarted.resolve();
+          return projections.read(load, { display: true });
+        });
+      const first = service.localRequest("catalog");
+      await started.promise;
+      projections.invalidate();
+
+      const second = service.localRequest("catalog");
+      await secondStarted.promise;
+      oldProjection.resolve(catalog("old"));
+
+      expect(await first).toMatchObject({ status: 200, body: { sessions: [{ id: "old" }] } });
+      expect(await second).toMatchObject({ status: 200, body: { sessions: [{ id: "new" }] } });
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+
     it.each(["catalog", "catalog?taskSummary=1"])(
       "shares the deadline between the catalog and workspace reads for %s",
       async (path) => {
@@ -1243,17 +1275,21 @@ describe("WebAccessService loopback security boundary", () => {
         started.resolve();
         return raw.promise;
       });
-      const first = http("/api/web/v1/catalog");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const initial = http("/api/web/v1/catalog");
       await started.promise;
-      const second = http("/api/web/v1/catalog");
+      await vi.advanceTimersByTimeAsync(20_000);
+      const timedOut = await initial;
+      expect(timedOut.status).toBe(504);
+      expect(timedOut.json()).toEqual(timeout.body);
+      const retry = http("/api/web/v1/catalog");
       await secondWaiting.promise;
       raw.resolve({ result: catalog("older"), scope });
-      for (const response of await Promise.all([first, second])) {
-        expect(response.status).toBe(409);
-        expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.catalogStale });
-      }
+      const response = await retry;
+      expect(response.status).toBe(409);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.catalogStale });
       expect(runtime).toHaveBeenCalledOnce();
-      expect(catalogRegistry).toHaveBeenCalledTimes(2);
+      expect(catalogRegistry).toHaveBeenCalledOnce();
       expect(workspaceRequest).not.toHaveBeenCalled();
 
       runtime.mockResolvedValueOnce({

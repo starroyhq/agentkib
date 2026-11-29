@@ -174,11 +174,12 @@ export class SessionCatalogRead {
       catalogProof,
       readerScope,
     } = options;
-    const version = catalogProof && !fresh ? this.#version() : undefined;
+    const requiresScope = catalogProof && !fresh;
+    const scopeAtStart = requiresScope ? this.scopeStamp?.() : undefined;
     const confirmScope = () => {
-      if (version && (!version.scope || !isDeepStrictEqual(version, this.#version())))
+      if (requiresScope && (!scopeAtStart || !isDeepStrictEqual(scopeAtStart, this.scopeStamp?.())))
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
-      return version?.scope;
+      return scopeAtStart;
     };
     return this.read(read, { fresh, display }).then(
       (value) => {

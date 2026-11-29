@@ -9337,8 +9337,12 @@ export class WebAccessService {
           result = await this.runtime(params);
         }
       } else if (readCatalog) {
-        catalogProjection = await readCatalog(() =>
-          this.catalogHttpReads.read(hash, !wantsTaskSummary, trustedLocal, registry),
+        catalogProjection = await this.catalogHttpReads.read(
+          hash,
+          !wantsTaskSummary,
+          trustedLocal,
+          registry,
+          readCatalog,
         );
         result = catalogProjection.result;
       } else result = await this.runtime(params, undefined, liveRead);

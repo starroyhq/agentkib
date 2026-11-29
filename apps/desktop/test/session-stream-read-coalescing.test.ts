@@ -723,6 +723,25 @@ describe("session stream snapshot reads", () => {
     },
   );
 
+  it("proves a catalog projection even when its directory revision changed during the read", async () => {
+    const scope = { boot: "boot", registry: 1, attribution: 1 };
+    const catalog = new SessionCatalogRead(() => scope);
+    const started = deferred<void>();
+    const pending = deferred<{ sessions: unknown[] }>();
+    const result = catalog.readProjection(
+      () => {
+        started.resolve();
+        return pending.promise;
+      },
+      { catalogProof: true, assignmentScopeCheck: false },
+      (rows) => rows,
+    );
+    await started.promise;
+    catalog.invalidate();
+    pending.resolve({ sessions: [] });
+    await expect(result).resolves.toEqual({ result: { sessions: [] }, scope });
+  });
+
   it.each(["registry", "attribution", "index", "mutation"] as const)(
     "drops the completed projection and retires older reads when %s advances",
     async (change) => {

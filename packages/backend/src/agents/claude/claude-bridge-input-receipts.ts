@@ -197,8 +197,6 @@ export function lateTerminalClaim(
   row: ExitedBinding,
   commandId: string,
   pending: ClaudeBridgeCommand | undefined,
-  bootId: string,
-  idleRevision: number | undefined,
 ) {
   if (pending?.commandId === commandId) return;
   return readUnknownManagedCommands(dataDir, row.target.sessionId).find(
@@ -208,8 +206,8 @@ export function lateTerminalClaim(
       evidence.nativeId === row.target.nativeId &&
       (!pending ||
         evidence.operation === "open-model-picker" ||
-        (evidence.operation === "send" &&
-          precedesTerminalIdleSnapshot(evidence, row, bootId, idleRevision))),
+        (isClaudeTerminalInputReceipt(evidence) &&
+          evidence.workspaceId === row.target.workspaceId)),
   );
 }
 

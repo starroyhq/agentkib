@@ -2784,10 +2784,16 @@ export class TypeScriptBackend {
           interaction,
         );
       },
-      reconcileWorkerRestart: async (lease) =>
-        lease.executionMode === "claude-managed"
+      reconcileWorkerRestart: async (lease) => {
+        const settled = await (lease.executionMode === "claude-managed"
           ? this.#claudeManaged!.reconcileWorkerRestart(lease)
-          : this.#withWebRead((owner) => owner.reconcileWorkerRestart(lease)),
+          : this.#withWebRead((owner) => owner.reconcileWorkerRestart(lease)));
+        if (settled)
+          this.#publishSession(lease.sessionId, "invalidate", {
+            domains: ["receipts", "ownership"],
+          });
+        return settled;
+      },
       restart: async (request, beforeDispatch) => {
         const target = session(request.sessionId);
         if (!target || target.workspaceId !== request.workspaceId)

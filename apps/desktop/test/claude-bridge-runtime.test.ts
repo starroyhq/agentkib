@@ -679,6 +679,7 @@ describe.skipIf(process.platform !== "darwin")(
       const [oldCommand] = await pollEarlier;
       expect(oldCommand).toMatchObject({ kind: "send", requestId: earlier });
       const earlierCommand = oldCommand!.commandId;
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: false });
       expect(
         await plugin(CLAUDE_BRIDGE_PATHS.results, {
           ...lease(),
@@ -688,9 +689,14 @@ describe.skipIf(process.platform !== "darwin")(
         }),
       ).toMatchObject({ status: 200 });
       expect((await earlierSend).body).toMatchObject({ controlOutcome: "unknown" });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       const turnId = randomUUID();
       await events({ type: "turn-start", turnId, revision: 2 });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        stopEnabled: true,
+      });
       await events({
         type: "turn-complete",
         turnId,
@@ -698,16 +704,22 @@ describe.skipIf(process.platform !== "darwin")(
         aborted: false,
         revision: 3,
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       await events({ type: "snapshot", snapshot: { ...snapshot, revision: 4 } });
       expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       await events({ type: "gap", revision: 5 });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "unsupported", sendEnabled: false });
       await events({
         type: "snapshot",
         snapshot: { ...snapshot, revision: 6, status: "running", currentTurnId: randomUUID() },
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", stopEnabled: false });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        steerEnabled: true,
+        stopEnabled: true,
+        queueEnabled: true,
+      });
       await events({ type: "snapshot", snapshot: { ...snapshot, revision: 7 } });
       const current = await live();
       const body = {
@@ -2516,17 +2528,14 @@ describe.skipIf(process.platform !== "darwin")(
         text: "Must remain undispatched",
       });
       await expect
-        .poll(
-          async () =>
-            (
-              await rpc<LiveState>("claude.managed", {
-                operation: "live",
-                sessionId,
-                experimentalEnabled: true,
-              })
-            ).status,
+        .poll(() =>
+          rpc<LiveState>("claude.managed", {
+            operation: "live",
+            sessionId,
+            experimentalEnabled: true,
+          }),
         )
-        .toBe("outcome-unknown");
+        .toMatchObject({ status: "idle", sendEnabled: false });
       await service.request({ operation: "revoke", id: deviceId });
       expect(await commands()).toEqual([]);
       const response = await sent;

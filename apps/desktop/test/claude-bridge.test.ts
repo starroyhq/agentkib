@@ -1837,9 +1837,10 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       bridgeConnectionFailure: { reason: "bridge-capabilities-missing" },
     });
   });
-  it("keeps unknown outcomes and invalid sources ahead of authenticated compatibility feedback", async () => {
+  it("keeps an old receipt separate from reconnect feedback and hides feedback for invalid sources", async () => {
     const f = await fixture();
-    const pending = f.bridge.request(f.control());
+    const input = f.control();
+    const pending = f.bridge.request(input);
     expect((await f.poll()).body.commands).toHaveLength(1);
     await f.events({ type: "invalidated", reason: "synthetic-offline", revision: 1 });
     expect(await pending).toMatchObject({ controlOutcome: "unknown" });
@@ -1847,11 +1848,13 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       reported: true,
     });
     expect(f.live()).toMatchObject({
-      reason: "control-outcome-unconfirmed",
-      status: "outcome-unknown",
+      reason: "bridge-capabilities-missing",
+      status: "unsupported",
       sendEnabled: false,
       stopEnabled: false,
     });
+    expect(await f.bridge.request(input)).toMatchObject({ controlOutcome: "unknown" });
+    expect(await f.poll()).toMatchObject({ status: 409, body: { error: "bridge-lease-expired" } });
     f.invalidate();
     expect(f.live()).toMatchObject({
       reason: "claude-bridge-session-unavailable",
@@ -2146,12 +2149,13 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     );
     expect((await f.poll()).body.commands).toEqual([]);
   });
-  it("scopes a lost chooser receipt to the chooser and accepts its late receipt during a send", async () => {
+  it("keeps a lost chooser receipt independent and accepts its late acknowledgement during a send", async () => {
     const f = await fixture(200);
-    await f.events({
-      type: "snapshot",
-      snapshot: { ...f.snapshot, capabilities: { ...f.snapshot.capabilities, modelPicker: true } },
-    });
+    const snapshot = {
+      ...f.snapshot,
+      capabilities: { ...f.snapshot.capabilities, modelPicker: true },
+    };
+    await f.events({ type: "snapshot", snapshot });
     const input = f.control("open-model-picker");
     const first = f.bridge.request(input);
     const [picker] = (await f.poll()).body.commands;
@@ -2159,11 +2163,10 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(f.live()).toMatchObject({
       status: "idle",
       sendEnabled: true,
-      modelPickerEnabled: false,
+      modelPickerEnabled: true,
     });
-    await expect(f.bridge.request(f.control("open-model-picker"))).rejects.toThrow(
-      "operation-unavailable",
-    );
+    expect(await f.bridge.request(input)).toMatchObject({ controlOutcome: "unknown" });
+    expect((await f.poll()).body.commands).toEqual([]);
     const send = f.bridge.request(f.control());
     const [message] = (await f.poll()).body.commands;
     await f.post("/v1/results", { commandId: picker.commandId, status: "accepted", revision: 0 });
@@ -2172,6 +2175,14 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     await f.post("/v1/results", { commandId: message.commandId, status: "rejected", revision: 0 });
     expect(await send).toMatchObject({ controlOutcome: "not-dispatched" });
     expect(f.live().modelPickerEnabled).toBe(true);
+    await f.events({
+      type: "snapshot",
+      snapshot: { ...snapshot, revision: 2, modelPickerOpen: true },
+    });
+    expect(f.live().modelPickerEnabled).toBe(false);
+    await expect(f.bridge.request(f.control("open-model-picker"))).rejects.toThrow(
+      "operation-unavailable",
+    );
     expect((await f.poll()).body.commands).toEqual([]);
   });
   it("rejects a concurrent second send without queueing", async () => {
@@ -2181,7 +2192,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     await f.manage("bridge-disconnect");
     expect(await first).toMatchObject({ controlOutcome: "not-dispatched" });
   });
-  it("keeps dispatched-but-unconfirmed commands unknown across restart and idle snapshots", async () => {
+  it("keeps the original receipt unknown across restart and admits independent input when idle", async () => {
     const f = await fixture();
     const input = f.control();
     const first = f.bridge.request(input);
@@ -2191,11 +2202,19 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(await f.manage("bridge-status")).toMatchObject({ connected: false, hasBinding: true });
     await expect(f.manage("bridge-challenge")).rejects.toThrow("control-outcome-unconfirmed");
     await f.events({ type: "snapshot", snapshot: f.snapshot });
-    expect(f.live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+    expect(f.live()).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(await f.bridge.request(input)).toMatchObject({ controlOutcome: "unknown" });
+    expect((await f.poll()).body.commands).toEqual([]);
+    const next = f.control("send", { text: "independent input after restart" });
+    const second = f.bridge.request(next);
+    const [command] = (await f.poll()).body.commands;
+    expect(command).toMatchObject({ kind: "send", requestId: next.requestId, text: next.text });
+    await f.post("/v1/results", { commandId: command.commandId, status: "rejected", revision: 1 });
+    expect(await second).toMatchObject({ controlOutcome: "not-dispatched" });
     expect(await f.bridge.request(input)).toMatchObject({ controlOutcome: "unknown" });
     expect((await f.poll()).body.commands).toEqual([]);
   });
-  it("keeps accepted unfinished turns unknown when their completion was not observed", async () => {
+  it("preserves accepted delivery without claiming completion across restart", async () => {
     const f = await fixture();
     const input = f.control();
     const first = f.bridge.request(input);
@@ -2208,10 +2227,12 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       revision: 1,
       turnId,
     });
-    await first;
+    const accepted = await first;
+    expect(accepted).toMatchObject({ controlOutcome: "accepted", completed: false });
     await f.restart();
     await f.events({ type: "snapshot", snapshot: f.snapshot });
-    expect(f.live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+    expect(f.live()).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(await f.bridge.request(input)).toEqual(accepted);
     expect((await f.poll()).body.commands).toEqual([]);
   });
   it("times out before dispatch without claiming that a native action ran", async () => {
@@ -2971,7 +2992,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       ),
     ).toMatchObject({ completionObserved: true });
   });
-  it("settles a matching late rejected stop without unlocking unknown writes from idle alone", async () => {
+  it("keeps a lost stop receipt independent of idle state and settles only its matching reply", async () => {
     const f = await fixture(30),
       turnId = randomUUID();
     await f.events({ type: "turn-start", turnId, revision: 1 });
@@ -2986,7 +3007,9 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       text: "normal completion",
       aborted: false,
     });
-    expect(f.live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+    expect(f.live()).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(await f.bridge.request(input)).toMatchObject({ controlOutcome: "unknown" });
+    expect((await f.poll()).body.commands).toEqual([]);
     await expect(f.manage("bridge-challenge")).rejects.toThrow("control-outcome-unconfirmed");
     await f.reconnect();
     await f.events({ type: "snapshot", snapshot: { ...f.snapshot, revision: 2 } });

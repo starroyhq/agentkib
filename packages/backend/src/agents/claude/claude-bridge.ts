@@ -65,9 +65,9 @@ import type { ClaudeLocalTitleScope } from "./claude-host-state";
 import type { ClaudeBridgePluginUpdater } from "./claude-bridge-plugin-update";
 import {
   observeLateTerminalSend,
-  precedesTerminalIdleSnapshot,
   verifiedTerminalInputIdle,
 } from "./claude-bridge-input-readiness";
+import { claudeOwnershipPending } from "./claude-receipt-scope";
 import {
   lateTerminalClaim,
   oldTerminalInflight,
@@ -86,6 +86,7 @@ import {
   acknowledgeDispatchedManagedCommand,
   finishManagedCommand,
   observeManagedCommandCompletion,
+  readPendingManagedCommands,
   readUnknownManagedCommands,
   type UnknownManagedCommands,
 } from "../../managed-ledger";
@@ -206,7 +207,6 @@ type Connection = {
   seq: number;
   revision: number;
   snapshot: ClaudeBridgeSnapshot | null;
-  idleSnapshotRevision?: number;
   terminalSubagentsObserved: boolean;
   gap: boolean;
   pending: Pending | null;
@@ -1299,20 +1299,10 @@ export class ClaudeBridge {
         (!snapshot.usage.window && this.#contextWindows.has(row.bindingId)))
         ? this.#observation(row, snapshot)
         : undefined;
-    const unknownCommands = (
-      commands ?? readUnknownManagedCommands(this.options.dataDir, id)
-    ).filter((command) => command.requestId !== connection?.pending?.requestId);
+    const leasePending = claudeOwnershipPending(
+      commands ?? readPendingManagedCommands(this.options.dataDir, id),
+    );
     const gap = connection?.gap === true;
-    // A known old receipt does not determine what the current terminal is doing.
-    const idleRevision = online && !gap ? connection?.idleSnapshotRevision : undefined;
-    const uncertain =
-      unknownCommands.some(
-        ({ evidence }) =>
-          evidence?.operation !== "open-model-picker" &&
-          !precedesTerminalIdleSnapshot(evidence, row, this.options.bootId, idleRevision),
-      ) ||
-      (row.inflight !== null &&
-        (!online || !row.inflight.turnId || snapshot?.currentTurnId !== row.inflight.turnId));
     const pickerOpen =
       snapshot?.modelPickerOpen === true &&
       !snapshot.currentTurnId &&
@@ -1329,12 +1319,12 @@ export class ClaudeBridge {
         : null;
     const reason = !valid
       ? "claude-bridge-session-unavailable"
-      : uncertain
-        ? "control-outcome-unconfirmed"
-        : !online
-          ? (connectionFailure?.reason ?? "claude-bridge-disconnected")
-          : gap
-            ? "claude-bridge-event-gap"
+      : !online
+        ? (connectionFailure?.reason ?? "claude-bridge-disconnected")
+        : gap
+          ? "claude-bridge-event-gap"
+          : leasePending
+            ? "control-outcome-unconfirmed"
             : snapshot?.compacting
               ? "session-compacting"
               : snapshot?.waiting === "permission"
@@ -1357,14 +1347,13 @@ export class ClaudeBridge {
     const controllable =
       controls &&
       online &&
-      !uncertain &&
+      !leasePending &&
       !gap &&
       !connection?.pending &&
       !snapshot?.compacting &&
       !pickerOpen;
-    const status = uncertain
-      ? "outcome-unknown"
-      : !online || gap
+    const status =
+      !online || gap
         ? "unsupported"
         : snapshot?.waiting === "permission"
           ? "awaiting-approval"
@@ -1405,15 +1394,12 @@ export class ClaudeBridge {
       ...(snapshot?.compacting ? { activity: "compacting" } : {}),
       reason,
       turnId: snapshot?.currentTurnId ?? null,
-      sendEnabled:
-        controllable && !row.inflight && snapshot?.status === "idle" && snapshot.capabilities.send,
+      sendEnabled: controllable && snapshot?.status === "idle" && snapshot.capabilities.send,
       steerEnabled:
         controllable && !!snapshot?.currentTurnId && snapshot.capabilities.steer === true,
       queueEnabled: controllable && snapshot?.capabilities.queue === true,
       modelPickerEnabled:
         controllable &&
-        !unknownCommands.some((command) => command.evidence?.operation === "open-model-picker") &&
-        !row.inflight &&
         snapshot?.status === "idle" &&
         !snapshot.waiting &&
         !snapshot.currentTurnId &&
@@ -1425,7 +1411,7 @@ export class ClaudeBridge {
       stopEnabled:
         controls &&
         online &&
-        !uncertain &&
+        !leasePending &&
         !gap &&
         !connection?.pending &&
         !!snapshot?.currentTurnId &&
@@ -2593,7 +2579,6 @@ export class ClaudeBridge {
           if (entry.seq <= connection.seq) continue;
           if (entry.seq !== connection.seq + 1 && !["snapshot", "gap"].includes(entry.event.type)) {
             connection.gap = true;
-            delete connection.idleSnapshotRevision;
             this.#publish(row.target.sessionId);
             throw new Error("bridge-event-gap");
           }
@@ -2772,15 +2757,13 @@ export class ClaudeBridge {
         const input = bridgeResultSchema.parse(value);
         persistTerminalInputIdentity(this.options.dataDir, connection.identity, row, input);
         const pending = connection.pending;
-        // A chooser receipt can arrive while an unrelated request is in flight: it fences
-        // reopening the chooser, but never changes that other request's delivery or turn.
+        // A receipt can settle while an unrelated request is in flight. It must
+        // not change that request's delivery or turn.
         const lateClaim = lateTerminalClaim(
           this.options.dataDir,
           row,
           input.commandId,
           pending?.command,
-          this.options.bootId,
-          connection.idleSnapshotRevision,
         );
         const recovering =
           lateClaim !== undefined || (!pending && row.inflight?.commandId === input.commandId);
@@ -2947,7 +2930,6 @@ export class ClaudeBridge {
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "gap") {
       connection.gap = true;
-      delete connection.idleSnapshotRevision;
       connection.revision = ++this.#revision;
       this.invalidate(undefined, id);
       this.#publish(id);
@@ -2998,7 +2980,6 @@ export class ClaudeBridge {
       const snapshot = connection.snapshot;
       if (!snapshot) {
         connection.gap = true;
-        delete connection.idleSnapshotRevision;
         return;
       }
       if (event.revision < snapshot.revision && event.type !== "turn-complete")
@@ -3062,13 +3043,12 @@ export class ClaudeBridge {
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     let inflight: string | undefined;
-    if (connection.gap) delete connection.idleSnapshotRevision;
-    else if (
+    if (
+      !connection.gap &&
       event.type === "snapshot" &&
       !connection.pending &&
       verifiedTerminalInputIdle(event.snapshot)
     ) {
-      connection.idleSnapshotRevision = connection.revision;
       inflight = oldTerminalInflight(
         this.options.dataDir,
         row,

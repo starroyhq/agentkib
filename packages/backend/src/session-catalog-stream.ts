@@ -38,12 +38,16 @@ type CatalogUpdate = {
   auxiliary: boolean;
 } & CatalogFields & { row?: RecordValue; removed?: true };
 type CatalogPayload = typeof CATALOG_DOMAIN & { catalogPatch?: { updates: CatalogUpdate[] } };
-type ContinuationUpdate = CatalogUpdate & {
+export type CatalogContinuationUpdate = CatalogUpdate & {
   continuation: RecordValue;
   activityVersion: number;
   agent: unknown;
 };
-export type SessionCatalogChange = { live: RecordValue; payload?: CatalogPayload };
+export type SessionCatalogChange = {
+  live: RecordValue;
+  payload?: CatalogPayload;
+  continuations: CatalogContinuationUpdate[];
+};
 
 let activityVersion = 0;
 /** Order observations at collection, regardless of when their directory read finishes. */
@@ -73,16 +77,35 @@ export function catalogRequestParams(params: RecordValue) {
 export class SessionCatalogRead {
   #generation = 0;
   #revision = 0;
-  #flight?: { generation: number; revision: number; promise: Promise<unknown> };
+  #flight?: {
+    generation: number;
+    revision: number;
+    scope?: ScopeStamp;
+    continuations: Map<string, CatalogContinuationUpdate>;
+    promise: Promise<unknown>;
+  };
+
+  constructor(private readonly scopeStamp?: () => ScopeStamp) {}
 
   invalidate() {
     this.#generation += 1;
     this.#revision += 1;
   }
 
-  continuationChanged() {
-    // Subsequent callers must read after the patch. The workspace proof is unchanged.
-    this.#generation += 1;
+  continuationChanged(updates: readonly CatalogContinuationUpdate[], scope?: ScopeStamp) {
+    const flight = this.#flight;
+    if (!flight || flight.revision !== this.#revision || !isDeepStrictEqual(flight.scope, scope))
+      return;
+    for (const update of updates) {
+      const prior = flight.continuations.get(update.sessionId);
+      if (prior && prior.activityVersion >= update.activityVersion) continue;
+      if (!prior && flight.continuations.size >= MAX_CATALOG_UPDATES) {
+        // Bound the overlay. A later reader can take a fresh projection after this flight.
+        this.#generation += 1;
+        return;
+      }
+      flight.continuations.set(update.sessionId, update);
+    }
   }
 
   read<T>(read: () => Promise<T>, fresh = false): Promise<T> {
@@ -98,10 +121,20 @@ export class SessionCatalogRead {
       return flight.promise.then(again, again);
     }
     if (!flight) {
+      const scope = this.scopeStamp?.();
+      const continuations = new Map<string, CatalogContinuationUpdate>();
       const started = {
         generation: this.#generation,
         revision: this.#revision,
-        promise: Promise.resolve().then(read),
+        scope,
+        continuations,
+        promise: Promise.resolve()
+          .then(read)
+          .then((value) =>
+            continuations.size && isDeepStrictEqual(scope, this.scopeStamp?.())
+              ? applyCatalogContinuations(value, continuations)
+              : value,
+          ),
       };
       this.#flight = flight = started;
       const release = () => {
@@ -121,6 +154,50 @@ export class SessionCatalogRead {
 
 export function isCatalogRecord(value: unknown): value is RecordValue {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function sameContinuationRow(row: RecordValue, update: CatalogContinuationUpdate) {
+  return (
+    row.agent === update.agent &&
+    row.workspace_id === update.workspaceId &&
+    (row.origin === "auxiliary") === update.auxiliary &&
+    !row.externalTurn
+  );
+}
+
+function applyCatalogContinuations<T>(
+  value: T,
+  updates: ReadonlyMap<string, CatalogContinuationUpdate>,
+): T {
+  if (!isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
+  const rows = new Map<string, number>();
+  const ambiguous = new Set<string>();
+  const original = value.sessions;
+  for (const [index, row] of original.entries()) {
+    if (!isCatalogRecord(row) || typeof row.id !== "string" || !updates.has(row.id)) continue;
+    if (rows.has(row.id)) ambiguous.add(row.id);
+    rows.set(row.id, index);
+  }
+  let sessions: RecordValue[] | undefined;
+  for (const [id, update] of updates) {
+    const index = rows.get(id);
+    if (index === undefined || ambiguous.has(id)) continue;
+    const row = original[index];
+    const version = activityVersionOf(row);
+    if (
+      version === undefined ||
+      version >= update.activityVersion ||
+      !sameContinuationRow(row, update)
+    )
+      continue;
+    sessions ??= original.slice();
+    sessions[index] = {
+      ...row,
+      continuation: update.continuation,
+      activityVersion: update.activityVersion,
+    };
+  }
+  return sessions ? { ...value, sessions } : value;
 }
 
 export function afterCatalogMutation(
@@ -268,8 +345,8 @@ function patch(updates: CatalogUpdate[]): CatalogPayload {
 /** Known runtime states change only their existing row. Discovery and scoped fields still reconcile. */
 export class SessionCatalogStream {
   #rows = new Map<string, number>();
-  #updates = new Map<string, ContinuationUpdate>();
-  #fast = new Map<string, ContinuationUpdate>();
+  #updates = new Map<string, CatalogContinuationUpdate>();
+  #fast = new Map<string, CatalogContinuationUpdate>();
   #nextFastAt = 0;
   #reconcile?: "refresh" | "reconcile";
   #dueAt = Infinity;
@@ -454,19 +531,17 @@ export class SessionCatalogStream {
     return this.#takeUpdates(live, this.#updates);
   }
 
-  #takeUpdates(live: RecordValue, pending: Map<string, ContinuationUpdate>) {
+  #takeUpdates(live: RecordValue, pending: Map<string, CatalogContinuationUpdate>) {
     const current = Array.isArray(live.sessions) ? live.sessions : [];
     let sessions: RecordValue[] | undefined;
     const updates: CatalogUpdate[] = [];
-    for (const { agent, ...update } of pending.values()) {
+    const continuations: CatalogContinuationUpdate[] = [];
+    for (const update of pending.values()) {
       const index = this.#rows.get(update.sessionId);
       if (index === undefined) continue;
       const row = current[index];
       if (
-        row.agent !== agent ||
-        row.workspace_id !== update.workspaceId ||
-        (row.origin === "auxiliary") !== update.auxiliary ||
-        row.externalTurn ||
+        !sameContinuationRow(row, update) ||
         (activityVersionOf(row) ?? 0) >= update.activityVersion
       )
         continue;
@@ -476,12 +551,18 @@ export class SessionCatalogStream {
         continuation: update.continuation,
         activityVersion: update.activityVersion,
       };
+      continuations.push(update);
       if (isDeepStrictEqual(row.continuation, update.continuation)) continue;
-      updates.push({ ...update, externalTurn: null });
+      const { agent: _agent, ...publicUpdate } = update;
+      updates.push({ ...publicUpdate, externalTurn: null });
     }
     pending.clear();
     if (sessions)
-      return { live: { ...live, sessions }, payload: updates.length ? patch(updates) : undefined };
+      return {
+        live: { ...live, sessions },
+        payload: updates.length ? patch(updates) : undefined,
+        continuations,
+      };
   }
 
   reconcile(previous: RecordValue, live: RecordValue, full: boolean): CatalogPayload | undefined {

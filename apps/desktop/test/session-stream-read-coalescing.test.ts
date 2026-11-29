@@ -705,34 +705,87 @@ describe("session stream snapshot reads", () => {
     expect(reader).toHaveBeenCalledTimes(2);
   });
 
-  it("fences new catalog reads after a continuation change without invalidating a scope check", async () => {
-    const idle = deferred<string>();
-    const running = deferred<string>();
-    const newRead = deferred<void>();
-    const reader = vi
-      .fn()
-      .mockReturnValueOnce(idle.promise)
-      .mockImplementationOnce(() => {
-        newRead.resolve();
-        return running.promise;
-      });
-    const catalog = new SessionCatalogRead();
-    const verified = catalog.read(reader, true);
-    const before = catalog.read(reader);
-    catalog.continuationChanged();
-    const after = catalog.read(reader);
-    const overlapping = catalog.read(reader);
+  it("updates one in-flight catalog projection for readers on both sides of a fast patch", async () => {
+    const row = {
+      id: "session",
+      workspace_id: "workspace",
+      agent: "claude-code",
+      activityVersion: nextCatalogActivityVersion(),
+      continuation: { status: "idle" },
+    };
+    const pending = deferred<Snapshot["live"]>();
+    const reader = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ sessions: [] });
+    const read = new SessionCatalogRead();
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "boot",
+      async () => catalogSnapshot([row]),
+      notify,
+      undefined,
+      undefined,
+      (updates, scope) => read.continuationChanged(updates, scope),
+    );
+    hubs.push(hub);
+    await hub.subscribe("");
+    await hub.subscribe("");
+    const before = read.read(reader, true);
     await Promise.resolve();
-    expect(reader).toHaveBeenCalledTimes(1);
+    hub.catalogContinuation(row.id, { workspaceId: row.workspace_id, status: "running" });
+    expect(notify).toHaveBeenCalledTimes(2);
+    const after = read.read(reader);
+    pending.resolve({ sessions: [{ ...row, title: "New title from the full read" }] });
 
-    idle.resolve("idle");
-    await expect(verified).resolves.toBe("idle");
-    await expect(before).resolves.toBe("idle");
-    await newRead.promise;
-    running.resolve("running");
-    await expect(Promise.all([after, overlapping])).resolves.toEqual(["running", "running"]);
-    expect(reader).toHaveBeenCalledTimes(2);
+    const results = await Promise.all([before, after]);
+    expect(reader).toHaveBeenCalledTimes(1);
+    for (const result of results) {
+      expect(result).toMatchObject({
+        sessions: [{ title: "New title from the full read", continuation: { status: "running" } }],
+      });
+    }
   });
+
+  it.each(["newer observation", "different workspace", "ambiguous id", "new scope"] as const)(
+    "does not apply a fast patch to a full read with %s",
+    async (scenario) => {
+      const row = {
+        id: "session",
+        workspace_id: "workspace",
+        agent: "claude-code",
+        activityVersion: nextCatalogActivityVersion(),
+        continuation: { status: "idle" },
+      };
+      const pending = deferred<Snapshot["live"]>();
+      const reader = vi.fn(() => pending.promise);
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const read = new SessionCatalogRead(() => scope);
+      const first = read.read(reader);
+      await Promise.resolve();
+      read.continuationChanged(
+        [
+          {
+            sessionId: row.id,
+            workspaceId: row.workspace_id,
+            agent: row.agent,
+            auxiliary: false,
+            activityVersion: nextCatalogActivityVersion(),
+            continuation: { status: "running" },
+          },
+        ],
+        scope,
+      );
+      const newer = { ...row, activityVersion: nextCatalogActivityVersion() };
+      const sessions = {
+        "newer observation": [newer],
+        "different workspace": [{ ...row, workspace_id: "other" }],
+        "ambiguous id": [row, { ...row }],
+        "new scope": [row],
+      }[scenario];
+      if (scenario === "new scope") scope = { ...scope, attribution: 2 };
+      pending.resolve({ sessions });
+      await expect(first).resolves.toEqual({ sessions });
+      expect(reader).toHaveBeenCalledOnce();
+    },
+  );
 
   it("rejects a scope projection when the catalog was invalidated during the read", async () => {
     const stale = deferred<string>();

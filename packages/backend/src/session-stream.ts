@@ -9,6 +9,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   CATALOG_RECONCILE_MS,
+  type CatalogContinuationUpdate,
   SessionCatalogStream,
   type SessionCatalogChange,
 } from "./session-catalog-stream";
@@ -89,6 +90,10 @@ export class SessionStreamHub {
     private readonly notify: (event: SessionStreamEvent, continuationOnly?: true) => void,
     private readonly onSubscribed?: (sessionId: string) => void,
     private readonly catalogScope?: () => ScopeStamp,
+    private readonly patchCatalog?: (
+      updates: readonly CatalogContinuationUpdate[],
+      scope?: ScopeStamp,
+    ) => void,
   ) {
     this.#timer = setInterval(() => this.#poll(), SNAPSHOT_INTERVAL_MS);
     this.#timer.unref();
@@ -437,6 +442,7 @@ export class SessionStreamHub {
     continuationOnly?: true,
   ): void {
     source.snapshot = { ...source.snapshot, live: change.live };
+    if (continuationOnly) this.patchCatalog?.(change.continuations, this.catalogScope?.());
     if (!change.payload) return;
     source.historyRevision += 1;
     this.#append("", source, "invalidate", change.payload);

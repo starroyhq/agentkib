@@ -282,7 +282,7 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
-  #catalogRead = new SessionCatalogRead();
+  #catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged = (full = true) => {
     this.#catalogRead.invalidate();
@@ -369,7 +369,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
-    this.#catalogRead = new SessionCatalogRead();
+    this.#catalogRead = new SessionCatalogRead(() => this.#scope.stamp());
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
@@ -1406,14 +1406,15 @@ export class TypeScriptBackend {
           },
           (event, continuationOnly) => {
             this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (continuationOnly) this.#catalogRead.continuationChanged();
-            else if (event.type === "invalidate") this.#historySearch?.refresh(event.sessionId);
+            if (!continuationOnly && event.type === "invalidate")
+              this.#historySearch?.refresh(event.sessionId);
           },
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
             this.#claudeManaged?.observeSession(sessionId);
           },
           () => this.#scope.stamp(),
+          (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
         this.#remoteAgent = new RemoteAgent(
           dataDir,

@@ -20,6 +20,8 @@ export * from "./dsh-commands";
 export * from "./claude-models";
 export * from "./claude-permissions";
 export * from "./conversation-tools";
+export * from "./conversation-block-identity";
+export * from "./conversation-blocks";
 export * from "./subagents";
 export * from "./history-search";
 export * from "./session-history-reasons";

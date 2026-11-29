@@ -66,6 +66,7 @@ export function createClaudeHistoryReader({
         retain,
         imageScope(native, workspace),
         imageScanBudget,
+        native.sidechain ? undefined : native.native_ref,
       );
     },
     image({ native, workspace, imageId, transcript }) {

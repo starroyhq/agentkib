@@ -1,4 +1,6 @@
 import { isUtf8 } from "node:buffer";
+import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
+import { truncateUtf8 } from "../../session-event-values";
 
 export type JsonObject = Record<string, any>;
 
@@ -14,6 +16,44 @@ export type FinalizedClaudeTextBlock = {
   id: string;
   text: string;
 };
+
+export function claudeAssistantSnapshot(
+  blocks: readonly FinalizedClaudeTextBlock[],
+  tools: readonly { index: number; item: Record<string, unknown> }[],
+  turnId: string,
+  cliOutput: { cli_output?: true },
+  identityForText: (index: number) => ConversationBlockIdentity | undefined,
+): Record<string, unknown> {
+  const ordered = [
+    ...blocks.map((block) => {
+      const clipped = truncateUtf8(block.text);
+      const identity = identityForText(block.index);
+      return {
+        index: block.index,
+        previousId: block.temporaryId,
+        item: {
+          id: block.id,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: clipped.content,
+          attachment_count: 0,
+          truncated: clipped.truncated,
+          ephemeral: false,
+          ...(identity && { block_identity: identity }),
+          ...cliOutput,
+        } satisfies Record<string, unknown>,
+      };
+    }),
+    ...tools.map(({ index, item }) => ({ index, previousId: "", item })),
+  ].sort((left, right) => left.index - right.index);
+  return {
+    items: ordered.map(({ item }) => item),
+    replaceItemIds: ordered.flatMap(({ previousId, item }) =>
+      previousId ? [previousId, String(item.id)] : [String(item.id)],
+    ),
+    completeItems: false,
+  };
+}
 
 export function finalizeClaudeTextBlocks(
   blocks: readonly unknown[],

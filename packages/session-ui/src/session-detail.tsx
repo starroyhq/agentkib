@@ -40,7 +40,11 @@ export interface SessionDetailProps {
   history: {
     page?: ConversationEventPage | null;
     live?:
-      | (SessionTurnLive & Pick<Live, "streamText" | "streamTextTruncated" | "transcriptTurnId">)
+      | (SessionTurnLive &
+          Pick<
+            Live,
+            "blockIdentityProjection" | "streamText" | "streamTextTruncated" | "transcriptTurnId"
+          >)
       | null;
     observesTerminalQuestions?: boolean;
     turnLive?: SessionTurnLive;
@@ -153,7 +157,9 @@ export function SessionDetail({
     !!live?.turnId &&
     page?.events.some((event) => event.kind === "agent-message" && event.turn_id === live.turnId);
   const liveStreamText =
-    live?.status !== "idle" && live?.streamText
+    !(live?.blockIdentityProjection && live.executionMode === "claude-managed") &&
+    live?.status !== "idle" &&
+    live?.streamText
       ? live.transcriptTurnId
         ? terminalStreamRemainder(live.streamText, page?.events ?? [], live.transcriptTurnId)
         : nativeReply

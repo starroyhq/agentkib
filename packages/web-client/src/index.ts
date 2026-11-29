@@ -599,6 +599,8 @@ export interface Live extends SessionStateLiveFields {
     message: string;
   } | null;
   tokenUsage?: unknown;
+  /** Managed Claude renders individual proven blocks. The aggregate text remains for older clients. */
+  blockIdentityProjection?: true;
   streamText?: string;
   streamTextTruncated?: boolean;
   settings?: SessionSettings;

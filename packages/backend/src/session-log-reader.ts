@@ -6,16 +6,19 @@ export const SESSION_LOG_BLOCK_BYTES = 64 * 1024;
 const MAX_CACHED_LOGS = 8;
 const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
+let nextGeneration = 0;
 
 type Block = { position: number; bytes: Buffer };
 type Version = {
   stat: BigIntStats;
+  generation: number;
   blocks: Map<number, Block>;
   ready: Promise<void>;
   reads: Map<string, Promise<Buffer>>;
 };
 
 export interface SessionLogSnapshot {
+  generation(): Promise<number>;
   stat(): Promise<Stats>;
   stat(options: { bigint: true }): Promise<BigIntStats>;
   read(
@@ -41,7 +44,10 @@ export function sessionLogIdentity(stat: BigIntStats): string {
 
 function sameVersion(first: BigIntStats, next: BigIntStats): boolean {
   return (
-    first.size === next.size && first.mtimeNs === next.mtimeNs && first.ctimeNs === next.ctimeNs
+    first.birthtimeNs === next.birthtimeNs &&
+    first.size === next.size &&
+    first.mtimeNs === next.mtimeNs &&
+    first.ctimeNs === next.ctimeNs
   );
 }
 
@@ -90,6 +96,10 @@ class SessionLog {
       const version = this.#select(fd, opened);
       const stat = (options?: { bigint: true }) => (options ? fd.stat(options) : fd.stat());
       return {
+        generation: async () => {
+          await version.ready;
+          return version.generation;
+        },
         stat: stat as SessionLogSnapshot["stat"],
         read: async (buffer, offset, length, position) => {
           if (released) throw new Error("transcript read after close");
@@ -131,13 +141,18 @@ class SessionLog {
     if (previous && sameVersion(previous.stat, stat)) return previous;
     const version: Version = {
       stat,
+      generation: ++nextGeneration,
       blocks: new Map(),
       reads: new Map(),
       ready: Promise.resolve(),
     };
     if (previous && stat.ctimeNs < previous.stat.ctimeNs) return version;
     this.#version = version;
-    if (previous && stat.size > previous.stat.size) {
+    if (
+      previous &&
+      stat.birthtimeNs === previous.stat.birthtimeNs &&
+      stat.size > previous.stat.size
+    ) {
       version.ready = (async () => {
         await previous.ready;
         // A short witness at each end of the retained window distinguishes normal
@@ -153,6 +168,7 @@ class SessionLog {
           readBytes(fd, last.position + last.bytes.length - tail.length, tail.length),
         ]);
         if (head.equals(headNow) && tail.equals(tailNow)) {
+          version.generation = previous.generation;
           for (const [key, block] of previous.blocks) version.blocks.set(key, block);
         }
       })().catch(() => {

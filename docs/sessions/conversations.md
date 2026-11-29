@@ -245,6 +245,10 @@ Codex、Claude Code 与 DeepSeek Harness 的原生历史图片在桌面和 Web �
 
 Remote 保留 `/api/web/v1` 路径；`info.protocolVersion` 保持读取协议 1，新增 `conversationProtocolVersion: 2` 声明实时协议，`access.protocolVersion` 返回会话协议 2。SSE 请求带 `protocolVersion=2`，控制请求带 `X-AgentKib-Protocol: 2`。旧客户端仍可握手、配对、读取历史和回执；其控制请求明确返回 `incompatible_protocol` 和 `controlOutcome: not-dispatched`，不向原生派发。新客户端连接旧主机时保留读取，只在确认实时协议 2 后发送对应协议头或开放实时与控制能力。Electron 与随应用打包的 Runtime 必须使用匹配的内部协议。
 
+Claude 托管的会话条目和文字增量可以带 `block_identity`。它包含当前原生文件代的不透明范围、不透明 API 消息标识、原始块位置与块类型。同一范围内，原生条目按身份接替预览。会话条目 `id`、分页游标和旧替换标记仍用于传输。缺少字段时沿用原对账。新托管预览的显式 `null` 表示当前无法证明其位置，支持该能力的客户端只显示轮次活动，等原生正文出现。
+
+托管实时状态的可选 `blockIdentityProjection: true` 告知客户端使用各个正文块。原有整段 `streamText` 继续供旧客户端使用。终端桥接路径沿用当前轮次及工具结果的对账。开发诊断只记录重复的类别、投影来源和数量。
+
 ## 验证边界
 
 托管执行账本的读取使用只读 SQLite 连接，在 Runtime 生命周期内有界复用；每次读取仍核对文件身份与访问权限，文件替换或权限变化会使旧连接失效。Codex 流式文本与计划增量立即通知界面，临时预览按 250ms 间隔合并保存；结束、审批、控制边界及正常关闭立即保存。250ms 是调度间隔，不是进程被强杀时保证的最大丢失窗口，尚未保存的临时预览仍需从原生历史恢复。

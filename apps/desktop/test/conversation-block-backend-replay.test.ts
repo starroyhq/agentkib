@@ -8,7 +8,7 @@ import {
   type NativeCoverage,
   type SessionStreamEvent as ConversationStreamEvent,
 } from "@agentkib/conversation-state";
-import type { SessionStreamEvent } from "@agentkib/runtime-protocol";
+import { duplicateConversationBlocks, type SessionStreamEvent } from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import replay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
@@ -73,6 +73,8 @@ it.each(replay.cases as Scenario[])(
 
     const dispatch = (raw: SessionStreamEvent) => {
       const event = raw as ConversationStreamEvent;
+      if (event.type === "snapshot" && event.payload.items)
+        expect(duplicateConversationBlocks(event.payload.items)).toBe(0);
       const previous = store.getSnapshot();
       delivered.push(raw);
       const next = store.dispatch(event);
@@ -157,6 +159,7 @@ it.each(replay.cases as Scenario[])(
           }
           case "history":
             history = mergeOrderedPersistedHistory(history, step.page.events, "latest");
+            store.rememberNativeBlocks(step.page.events);
             break;
           case "resume": {
             const checkpoint = checkpoints[step.after - 1];
@@ -190,6 +193,7 @@ it.each(replay.cases as Scenario[])(
               ...coverage,
               items: store.getSnapshot().items,
             });
+            expect(duplicateConversationBlocks(items)).toBe(0);
             expect(items).toEqual(step.items.map((item) => expect.objectContaining(item)));
             if (step.segments)
               expect(

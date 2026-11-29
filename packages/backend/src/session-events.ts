@@ -1,4 +1,5 @@
 import type {
+  ConversationBlockIdentity,
   ConversationCompactionTrigger,
   ConversationEventKind,
   ConversationQuestionnaire,
@@ -21,6 +22,7 @@ export interface ConversationImage {
 }
 export interface ConversationEvent {
   id: string;
+  block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;
   turn_id?: string;

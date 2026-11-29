@@ -620,6 +620,593 @@
           ]
         }
       ]
+    },
+    {
+      "name": "identified blocks keep authority through out-of-order delivery, replay and stale previews",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": []
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "toolu_fixture_after_commentary",
+              "kind": "tool-summary",
+              "turn_id": "fixture-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "completed",
+              "attachment_count": 0,
+              "truncated": false,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 2,
+                "kind": "tool-use"
+              }
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "toolu_fixture_before_commentary",
+              "kind": "tool-summary",
+              "turn_id": "fixture-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "completed",
+              "attachment_count": 0,
+              "truncated": false,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 0,
+                "kind": "tool-use"
+              }
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "text": "Continue after the first tool.",
+              "offset": 0,
+              "itemId": "fixture-proven-preview",
+              "turnId": "fixture-turn",
+              "ephemeral": true,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-native-block",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Continue after the first tool.",
+              "attachment_count": 0,
+              "truncated": false,
+              "message_phase": "commentary",
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary",
+              "content": "",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary",
+              "content": "",
+              "tool_status": "completed"
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "text": "Stale bytes from a retired preview.",
+              "offset": 0,
+              "itemId": "fixture-proven-preview",
+              "turnId": "fixture-turn",
+              "ephemeral": true,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [
+                {
+                  "id": "toolu_fixture_after_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "block_identity": {
+                    "scope": "synthetic_snapshot_001",
+                    "message": "synthetic_response_001",
+                    "index": 2,
+                    "kind": "tool-use"
+                  }
+                },
+                {
+                  "id": "fixture-proven-preview",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Continue after the first tool.",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "message_phase": "commentary",
+                  "block_identity": {
+                    "scope": "synthetic_snapshot_001",
+                    "message": "synthetic_response_001",
+                    "index": 1,
+                    "kind": "text"
+                  },
+                  "ephemeral": true
+                },
+                {
+                  "id": "toolu_fixture_before_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "block_identity": {
+                    "scope": "synthetic_snapshot_001",
+                    "message": "synthetic_response_001",
+                    "index": 0,
+                    "kind": "tool-use"
+                  }
+                }
+              ],
+              "completeItems": true,
+              "replaceItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary",
+              "content": "",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary",
+              "content": "",
+              "tool_status": "completed"
+            }
+          ]
+        },
+        {
+          "kind": "resume",
+          "after": 4
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary",
+              "content": "",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary",
+              "content": "",
+              "tool_status": "completed"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an authoritative HTTP block fences a later wire preview under a different address",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": []
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "fixture-native-block",
+                "kind": "agent-message",
+                "turn_id": "fixture-turn",
+                "content": "Continue after the first tool.",
+                "attachment_count": 0,
+                "truncated": false,
+                "message_phase": "commentary",
+                "block_identity": {
+                  "scope": "synthetic_snapshot_001",
+                  "message": "synthetic_response_001",
+                  "index": 1,
+                  "kind": "text"
+                }
+              }
+            ],
+            "next_cursor": "fixture-proven-older",
+            "warnings": []
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-proven-preview",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Continue after the first tool.",
+              "attachment_count": 0,
+              "truncated": false,
+              "message_phase": "commentary",
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              },
+              "ephemeral": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "itemId": "fixture-proven-preview",
+              "turnId": "fixture-turn",
+              "offset": 8,
+              "text": "A stale suffix.",
+              "ephemeral": true,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "unverified new managed previews stay outside persisted conversation rows",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": []
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "text": "Continue after the first tool.",
+              "offset": 0,
+              "itemId": "fixture-proven-preview",
+              "turnId": "fixture-turn",
+              "ephemeral": true,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-proven-preview",
+              "content": "Continue after the first tool."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "text": "Continue after the first tool.",
+              "offset": 0,
+              "itemId": "fixture-proven-preview",
+              "turnId": "fixture-turn",
+              "ephemeral": true,
+              "block_identity": null
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-proven-preview",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Continue after the first tool.",
+              "attachment_count": 0,
+              "truncated": false,
+              "message_phase": "commentary",
+              "block_identity": null,
+              "ephemeral": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": []
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "text": "Continue after the first tool.",
+              "offset": 0,
+              "itemId": "fixture-proven-preview-after-check",
+              "turnId": "fixture-turn",
+              "ephemeral": true,
+              "block_identity": {
+                "scope": "synthetic_snapshot_001",
+                "message": "synthetic_response_001",
+                "index": 1,
+                "kind": "text"
+              }
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-proven-preview-after-check",
+              "content": "Continue after the first tool."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-proven-preview-after-check",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Continue after the first tool.",
+              "attachment_count": 0,
+              "truncated": false,
+              "message_phase": "commentary",
+              "block_identity": null,
+              "ephemeral": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": []
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [
+                {
+                  "id": "toolu_fixture_before_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false
+                },
+                {
+                  "id": "fixture-native-block",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Continue after the first tool.",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "message_phase": "commentary"
+                },
+                {
+                  "id": "toolu_fixture_after_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "completeItems": true,
+              "replaceItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary",
+              "content": "",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary",
+              "content": "",
+              "tool_status": "completed"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

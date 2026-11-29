@@ -23,6 +23,7 @@ import {
   beginHistoryRead,
   completeHistoryRead,
   failHistoryRead,
+  duplicateConversationBlocks,
   groupConversationEvents,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
@@ -278,6 +279,7 @@ describe("conversation block wire replay", () => {
           const items = view.result.current.page?.events ?? [];
           expect(items).toMatchObject(step.items);
           expect(new Set(items.map(({ id }) => id)).size).toBe(items.length);
+          expect(duplicateConversationBlocks(items)).toBe(0);
           if (step.segments)
             expect(
               groupConversationEvents(items).flatMap(({ segments }) =>

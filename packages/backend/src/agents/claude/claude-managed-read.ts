@@ -1675,6 +1675,7 @@ export class ClaudeManagedReadOwner {
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
         onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
         beforeStart: () => this.#beforeRunnerStart(id),
+        blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#version?.value ? { cliVersion: this.#version.value } : {}),
         backgroundTasks:
@@ -5052,6 +5053,8 @@ export class ClaudeManagedReadOwner {
     live.workspaceId = record.workspaceId;
     live.runtimeBootId = this.bootId;
     live.executionMode = "claude-managed";
+    if (!record.released && typeof this.sessions.claudeBlockScope === "function")
+      live.blockIdentityProjection = true;
     live.permissionMode = "cli-configured";
     live.cliVersion = version;
     if (!runner?.hasWorker && isObject(live.usage))
@@ -5179,6 +5182,9 @@ export class ClaudeManagedReadOwner {
       workspaceId: record?.workspaceId ?? null,
       runtimeBootId: this.bootId,
       executionMode: "claude-managed",
+      ...(record &&
+        !record.released &&
+        typeof this.sessions.claudeBlockScope === "function" && { blockIdentityProjection: true }),
       executionLocation:
         this.#runners.get(id)?.hasWorker || this.#starting.has(id) ? "agentkib" : null,
       ownershipReason: this.#ownershipReasons.get(id)?.reason ?? null,

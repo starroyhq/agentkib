@@ -1,10 +1,22 @@
 import {
+  conversationBlockIdentity,
+  conversationBlockKey,
   nativeIdOfClaudeFollowerTool,
+  type ConversationBlockIdentity,
   type ConversationCompactionTrigger,
   type ConversationEventKind,
 } from "@agentkib/runtime-protocol";
+import {
+  assertUniqueConversationBlocks,
+  mergeConversationItems,
+  reconcileConversationSnapshot,
+  rememberSettledBlocks,
+  visibleConversationBlock,
+} from "./block-overlays";
 
 export { nativeIdOfClaudeFollowerTool };
+export { duplicateConversationBlocks } from "@agentkib/runtime-protocol";
+export { mergeConversationItems };
 
 /** Transport-independent conversation state shared by desktop and Remote. */
 export interface ConversationItem {
@@ -24,6 +36,7 @@ export interface ConversationItem {
   truncated: boolean;
   /** Live-only identity that an authoritative native history response may replace. */
   ephemeral?: boolean;
+  block_identity?: ConversationBlockIdentity | null;
   /** Text the CLI wrote itself (a local command's output, an API or failed-turn error). */
   cli_output?: boolean;
 }
@@ -65,6 +78,7 @@ export type SessionStreamEvent<Live extends object = Record<string, unknown>> = 
           turnId?: string;
           itemId?: string;
           ephemeral?: boolean;
+          block_identity?: ConversationBlockIdentity | null;
         };
       }
     | { type: "item-upsert"; payload: ConversationItem }
@@ -86,6 +100,9 @@ export interface ConversationState<Live extends object = Record<string, unknown>
   resyncRequired?: string;
   invalidatedDomains: string[];
   retiredEpochs: string[];
+  /** Native identities remain settled even if a bounded snapshot omits their rows. */
+  settledBlocks?: ReadonlySet<string>;
+  blockHistoryEpoch?: string;
 }
 
 export interface ConversationSubscription<Live extends object = Record<string, unknown>> {
@@ -114,27 +131,17 @@ export function createConversationState<Live extends object = Record<string, unk
   };
 }
 
-/** Identity wins over content: identical text in separate messages must stay separate. */
-export function mergeConversationItems(
-  previous: readonly ConversationItem[],
-  incoming: readonly ConversationItem[],
-): ConversationItem[] {
-  const items = [...previous];
-  const positions = new Map(items.map((item, index) => [item.id, index]));
-  for (const item of incoming) {
-    const index = positions.get(item.id);
-    if (index === undefined) {
-      positions.set(item.id, items.length);
-      items.push(item);
-    } else items[index] = item;
-  }
-  return items;
-}
-
 const streamWireIds = new WeakMap<ConversationItem, string>();
 
 export function sessionStreamItemWireId(item: ConversationItem): string {
   return streamWireIds.get(item) ?? item.id;
+}
+
+function withdrawUnprovedBlock(items: ConversationItem[], id: string): ConversationItem[] {
+  const visible = items.filter(
+    (item) => item.ephemeral !== true || sessionStreamItemWireId(item) !== id,
+  );
+  return visible.length === items.length ? items : visible;
 }
 
 function mergeStreamItems(
@@ -143,6 +150,7 @@ function mergeStreamItems(
 ): ConversationItem[] {
   let persistedTools: Set<string> | undefined;
   const items = incoming.flatMap((item) => {
+    if (!visibleConversationBlock(item)) return [];
     // The wire keeps preview IDs separate so already loaded Web clients can
     // remove them independently. Use native identity only for the local view.
     const nativeId =
@@ -185,6 +193,21 @@ export function reduceSessionStreamEvent<Live extends object>(
   if (event.type === "snapshot") {
     // A new subscription may replay its baseline; it must never overwrite newer items.
     if (sameEpoch && event.seq < state.seq) return state;
+    const blockHistoryEpoch =
+      event.payload.historyCacheEpoch ?? (sameEpoch ? state.blockHistoryEpoch : undefined);
+    const keepSettled = sameEpoch && blockHistoryEpoch === state.blockHistoryEpoch;
+    const settled = keepSettled ? state.settledBlocks : undefined;
+    const items = mergeStreamItems(
+      [],
+      reconcileConversationSnapshot(
+        state.items,
+        event.payload.items ?? [],
+        settled,
+        event.payload.removedItemIds,
+        event.payload.removedTurnIds,
+      ),
+    );
+    const settledBlocks = rememberSettledBlocks(settled, items);
     return {
       sessionId: state.sessionId,
       subscriptionId: event.subscriptionId,
@@ -193,13 +216,15 @@ export function reduceSessionStreamEvent<Live extends object>(
       seq: event.seq,
       cursor: event.cursor,
       live: event.payload.live,
-      items: mergeStreamItems([], event.payload.items ?? []),
+      items,
       streamText: streamTextOf(event.payload.live),
       invalidatedDomains: [],
       retiredEpochs:
         !sameEpoch && state.epoch !== undefined
           ? [...state.retiredEpochs, JSON.stringify([state.runtimeBootId, state.epoch])].slice(-16)
           : state.retiredEpochs,
+      ...(blockHistoryEpoch !== undefined && { blockHistoryEpoch }),
+      ...(settledBlocks && { settledBlocks }),
     };
   }
   if (!sameEpoch) return resync(state, "epoch-changed");
@@ -221,16 +246,49 @@ export function reduceSessionStreamEvent<Live extends object>(
         live: { ...state.live, ...event.payload },
         streamText: "streamText" in event.payload ? streamTextOf(event.payload) : state.streamText,
       };
-    case "item-upsert":
-      return { ...next, items: mergeStreamItems(state.items, [event.payload]) };
+    case "item-upsert": {
+      const item = event.payload;
+      if (item.ephemeral === true && item.block_identity === null)
+        return { ...next, items: withdrawUnprovedBlock(state.items, item.id) };
+      const key = conversationBlockKey(item);
+      if (item.ephemeral === true && key !== undefined && state.settledBlocks?.has(key))
+        return next;
+      const settledBlocks = rememberSettledBlocks(state.settledBlocks, [item]);
+      return {
+        ...next,
+        items: mergeStreamItems(state.items, [item]),
+        ...(settledBlocks && { settledBlocks }),
+      };
+    }
     case "invalidate":
       return {
         ...next,
         invalidatedDomains: [...new Set([...state.invalidatedDomains, ...event.payload.domains])],
       };
     case "text-delta": {
-      const { text, offset, itemId, turnId, ephemeral } = event.payload;
-      const existing = itemId ? state.items.find((item) => item.id === itemId) : undefined;
+      const { text, offset, itemId, turnId, ephemeral, block_identity } = event.payload;
+      if (block_identity === null && itemId)
+        return { ...next, items: withdrawUnprovedBlock(state.items, itemId) };
+      const identity = conversationBlockIdentity(block_identity);
+      if (block_identity !== undefined && (identity?.kind !== "text" || !itemId)) return next;
+      const key = identity
+        ? conversationBlockKey({ kind: "agent-message", block_identity: identity })
+        : undefined;
+      if (key !== undefined && state.settledBlocks?.has(key)) return next;
+      const identified =
+        key === undefined
+          ? undefined
+          : state.items.find((item) => conversationBlockKey(item) === key);
+      const existing =
+        identified ??
+        (itemId
+          ? state.items.find(
+              (item) =>
+                item.id === itemId && (key === undefined || item.block_identity === undefined),
+            )
+          : undefined);
+      if (key !== undefined && existing && existing.ephemeral !== true && existing.block_identity)
+        return next;
       const previous = itemId ? (existing?.content ?? "") : state.streamText;
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > previous.length)
         return resync(state, "text-offset-gap");
@@ -241,13 +299,17 @@ export function reduceSessionStreamEvent<Live extends object>(
       const content = previous + text.slice(overlap);
       if (!itemId) return { ...next, streamText: content };
       const item: ConversationItem = {
-        id: itemId,
         kind: "agent-message",
         attachment_count: 0,
         truncated: false,
         ...existing,
+        id: itemId,
         ...(turnId ? { turn_id: turnId } : {}),
-        ...(ephemeral !== undefined ? { ephemeral } : {}),
+        ...(identity
+          ? { block_identity: identity, ephemeral: true }
+          : ephemeral !== undefined
+            ? { ephemeral }
+            : {}),
         content,
       };
       return { ...next, items: mergeConversationItems(state.items, [item]) };
@@ -266,6 +328,7 @@ export function createConversationStore<Live extends object = Record<string, unk
   const listeners = new Set<() => void>();
   const publish = (next: ConversationState<Live>) => {
     if (next === state) return;
+    if (next.items !== state.items) assertUniqueConversationBlocks(next.items, "stream");
     state = next;
     for (const listener of listeners) listener();
   };
@@ -278,6 +341,11 @@ export function createConversationStore<Live extends object = Record<string, unk
     dispatch(event: SessionStreamEvent<Live>) {
       publish(reduceSessionStreamEvent(state, event));
       return state;
+    },
+    /** A verified HTTP page can settle display identities without advancing the stream. */
+    rememberNativeBlocks(items: readonly ConversationItem[]) {
+      const settledBlocks = rememberSettledBlocks(state.settledBlocks, items);
+      if (settledBlocks !== state.settledBlocks) state = { ...state, settledBlocks };
     },
     /** Replace complete control state, including omitted fields, without advancing delivery. */
     replaceLive(live: Live) {

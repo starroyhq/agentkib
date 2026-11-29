@@ -228,6 +228,7 @@ export function useSessionLive({
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
+          store.rememberNativeBlocks(page.events);
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
@@ -663,6 +664,14 @@ export function useSessionLive({
               const removedIds =
                 event.type === "snapshot" ? (event.payload.removedItemIds ?? []) : [];
               const retiredPreviews = new Set(removedIds.map(nativeIdOfClaudeFollowerTool));
+              const withdrawn =
+                event.type === "item-upsert" &&
+                event.payload.ephemeral === true &&
+                event.payload.block_identity === null
+                  ? event.payload.id
+                  : event.type === "text-delta" && event.payload.block_identity === null
+                    ? event.payload.itemId
+                    : undefined;
               sourceItems = next.items;
               nativeCoverage.current = {
                 items: next.items,
@@ -685,12 +694,13 @@ export function useSessionLive({
                 historyReads: nativeCoverage.current.historyReads,
                 historyPagination: nativeCoverage.current.historyPagination,
               };
-              if (next.items.length || replace)
+              if (next.items.length || replace || withdrawn)
                 setPage((page) => ({
                   events: mergeNativeCoverage(
                     (page?.events ?? []).filter(
                       (item) =>
                         (!item.turn_id || !removedTurns.has(item.turn_id)) &&
+                        (!item.ephemeral || item.id !== withdrawn) &&
                         (!item.ephemeral ||
                           item.kind !== "tool-summary" ||
                           !retiredPreviews.has(item.id)) &&

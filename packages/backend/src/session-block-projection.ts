@@ -1,0 +1,59 @@
+import {
+  conversationBlockKey,
+  duplicateConversationBlocks,
+  mergeConversationBlocks,
+} from "@agentkib/runtime-protocol";
+
+type Item = Record<string, unknown>;
+
+export class SessionBlockProjection {
+  readonly #confirmed = new Set<string>();
+
+  constructor(private readonly limit: number) {}
+
+  hasConfirmed(key: string | undefined): boolean {
+    return key !== undefined && this.#confirmed.has(key);
+  }
+
+  project(previous: readonly Item[], incoming: Item[], removed: Set<string>): Item[] {
+    if (!incoming.some(conversationBlockKey)) return incoming;
+    const known = new Map<string, Item>();
+    for (const item of previous) {
+      const key = conversationBlockKey(item);
+      if (key && item.ephemeral !== true) known.set(key, item);
+    }
+    const rows = incoming.flatMap((item) => {
+      const key = conversationBlockKey(item);
+      if (!key || item.ephemeral !== true) return [item];
+      const native = known.get(key);
+      if (native) return [native];
+      // An evicted completed block still fences a late preview in the replay window.
+      return this.hasConfirmed(key) ? [] : [item];
+    });
+    const projected = mergeConversationBlocks([], rows);
+    if (process.env.NODE_ENV === "development") {
+      const count = duplicateConversationBlocks(projected);
+      if (count) process.stderr.write(`conversation-block-duplicate backend-projection ${count}\n`);
+    }
+    const byIdentity = new Map<string, Item>();
+    const visibleIds = new Set(projected.map((item) => item.id));
+    for (const item of projected) {
+      const key = conversationBlockKey(item);
+      if (!key) continue;
+      byIdentity.set(key, item);
+      if (item.ephemeral !== true) {
+        this.#confirmed.delete(key);
+        this.#confirmed.add(key);
+      }
+    }
+    for (const item of [...previous, ...incoming]) {
+      if (typeof item.id !== "string" || visibleIds.has(item.id)) continue;
+      const key = conversationBlockKey(item);
+      if (key && (byIdentity.has(key) || (item.ephemeral === true && this.hasConfirmed(key))))
+        removed.add(item.id);
+    }
+    while (this.#confirmed.size > this.limit)
+      this.#confirmed.delete(this.#confirmed.values().next().value!);
+    return projected;
+  }
+}

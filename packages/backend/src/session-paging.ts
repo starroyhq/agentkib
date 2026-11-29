@@ -38,6 +38,7 @@ import {
 import { toolEventBytes, type ToolContext } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
+import { ClaudeBlockSources, type ClaudeBlockSource } from "./agents/claude/claude-block-identity";
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
   SCAN_LINES = 20_000,
@@ -176,11 +177,12 @@ class ReverseReader {
     }
   }
 }
-/** Bytes an event adds to a page: its text plus any tool detail and turn data. */
+/** Bytes of variable event content and additional projection metadata. */
 function eventPageBytes(event: ConversationEvent): number {
   return (
     (event.content ? Buffer.byteLength(event.content) : 0) +
     toolEventBytes(event) +
+    (event.block_identity ? Buffer.byteLength(JSON.stringify(event.block_identity)) : 0) +
     (event.images ? Buffer.byteLength(JSON.stringify(event.images)) : 0)
   );
 }
@@ -251,6 +253,7 @@ export class SessionPaging {
   #generation = 0;
   #livePages = new Map<string, { version: string; page: ConversationEventPage }>();
   #liveReads = new Map<string, Promise<ConversationEventPage>>();
+  readonly claudeBlocks = new ClaudeBlockSources();
   /**
    * Drops expired scan states when they expire. They were dropped only when another one was
    * stored, so the last ones read kept up to the whole cache budget while the app sat idle.
@@ -276,6 +279,7 @@ export class SessionPaging {
     this.#states.clear();
     this.#livePages.clear();
     this.#liveReads.clear();
+    this.claudeBlocks.clear();
     this.#images.clear();
     if (this.#expiry) clearTimeout(this.#expiry);
     this.#expiry = undefined;
@@ -341,17 +345,21 @@ export class SessionPaging {
     retain: boolean,
     imageScope: string = file,
     imageScanBudget?: { remainingBytes: number },
+    claudeNativeId?: string,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
     const fd = await openSessionLog(file).catch((error) => {
       throw transcriptOpenError(error);
     });
     try {
+      const blockSource =
+        cursor === null && claudeNativeId
+          ? await this.claudeBlocks.prepare(imageScope, claudeNativeId, file, fd)
+          : undefined;
       if (generation !== this.#generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      // Only background snapshots have no cursor or image-scan budget to update.
-      if (cursor !== null || retain || imageScanBudget)
-        return await this.#readTranscriptPage(
+      const readPage = async () => {
+        const page = await this.#readTranscriptPage(
           fd,
           file,
           cursor,
@@ -361,7 +369,13 @@ export class SessionPaging {
           retain,
           imageScope,
           imageScanBudget,
+          blockSource,
         );
+        if (blockSource) this.claudeBlocks.remember(blockSource);
+        return page;
+      };
+      // Only background snapshots have no cursor or image-scan budget to update.
+      if (cursor !== null || retain || imageScanBudget) return await readPage();
 
       const metadata = await fd.stat({ bigint: true });
       if (generation !== this.#generation)
@@ -375,9 +389,13 @@ export class SessionPaging {
         context.cwd,
         context.home,
       ]);
-      const version = [identity(metadata), metadata.size, metadata.mtimeNs, metadata.ctimeNs].join(
-        ":",
-      );
+      const version = [
+        identity(metadata),
+        metadata.size,
+        metadata.mtimeNs,
+        metadata.ctimeNs,
+        blockSource?.scope,
+      ].join(":");
       const cached = this.#livePages.get(key);
       if (
         cached?.version === version &&
@@ -387,21 +405,13 @@ export class SessionPaging {
       ) {
         this.#livePages.delete(key);
         this.#livePages.set(key, cached);
+        if (blockSource) this.claudeBlocks.remember(blockSource);
         return structuredClone(cached.page);
       }
       const request = JSON.stringify([key, version]);
       const active = this.#liveReads.get(request);
       if (active) return structuredClone(await active);
-      const loading = this.#readTranscriptPage(
-        fd,
-        file,
-        cursor,
-        limit,
-        format,
-        context,
-        retain,
-        imageScope,
-      );
+      const loading = readPage();
       this.#liveReads.set(request, loading);
       try {
         const page = await loading;
@@ -440,6 +450,7 @@ export class SessionPaging {
     retain: boolean,
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
+    blockSource?: ClaudeBlockSource,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
     const page = this.#readPage(
@@ -452,6 +463,7 @@ export class SessionPaging {
       imageScope,
       imageScanBudget,
       cursor === null,
+      blockSource,
     );
     let next = page.next();
     while (!next.done) {
@@ -478,6 +490,7 @@ export class SessionPaging {
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
     firstScreen = false,
+    claudeBlockSource?: ClaudeBlockSource,
   ): ReadSteps<ConversationEventPage> {
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
@@ -495,6 +508,7 @@ export class SessionPaging {
       const length = Number(metadata.size);
       state = {
         ...initialEventState(format, context),
+        claudeBlockSource,
         snapshot: {
           path: file,
           scope: imageScope,

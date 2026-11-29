@@ -43,12 +43,14 @@ describe("desktop remote TLS read state", () => {
     expect(() =>
       parseRemoteReadState({ readState: { ...readState, source: "unsupported" } }),
     ).toThrow("REMOTE_INVALID_RESPONSE");
-    expect(() =>
-      parseRemoteCatalog({
-        ...input,
-        sessions: [{ ...input.sessions[0], readState: { ...readState, version: 1 } }],
-      }),
-    ).toThrow("REMOTE_INVALID_RESPONSE");
+    const partial = parseRemoteCatalog({
+      ...input,
+      sessions: [
+        ...input.sessions,
+        { ...input.sessions[0], id: "malformed", readState: { ...readState, version: 1 } },
+      ],
+    });
+    expect(partial.sessions).toMatchObject([{ id: "s", readState }]);
   });
   it("retains the explicit version and temporary automatic confirmation gate", () => {
     const pending = {

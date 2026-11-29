@@ -33,6 +33,7 @@ export * from "./notification-activity";
 export * from "./notification-actions";
 export * from "./notification-policy";
 export * from "./scope-registry";
+export * from "./peer-payload";
 export {
   SESSION_COLLECTIONS,
   sessionCollection,

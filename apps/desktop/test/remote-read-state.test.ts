@@ -2,18 +2,34 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { REMOTE_ERROR_CODES, SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
+import {
+  PEER_RESPONSE_CAPABILITIES,
+  REMOTE_ERROR_CODES,
+  SESSION_COLLECTIONS,
+} from "@agentkib/runtime-protocol";
 import { Commands } from "../../../packages/backend/src/commands";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
-import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
+import { compactionBoundaryEvent } from "../../../packages/backend/src/session-compaction-boundary";
+import type {
+  ConversationEvent,
+  ConversationEventPage,
+} from "../../../packages/backend/src/session-events";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
-import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { SESSION_AGENTS, SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
-import type { RemoteTlsRequestHandler } from "../../../packages/backend/src/remote-tls";
+import type {
+  exchangeRemotePeer,
+  RemoteTlsRequestHandler,
+} from "../../../packages/backend/src/remote-tls";
+import { parseRemoteCatalog, parseRemoteEvents } from "../src/features/remote/remote-payload";
+import * as parser037 from "./fixtures/remote-payload-v0.37";
 
-const network = vi.hoisted(() => ({ handler: undefined as RemoteTlsRequestHandler | undefined }));
+const network = vi.hoisted(() => ({
+  handler: undefined as RemoteTlsRequestHandler | undefined,
+  exchange: vi.fn<typeof exchangeRemotePeer>(),
+}));
 vi.mock("node:os", async (original) => ({
   ...(await original<typeof import("node:os")>()),
   networkInterfaces: () => ({
@@ -33,6 +49,7 @@ vi.mock("bonjour-service", () => ({
 }));
 vi.mock("../../../packages/backend/src/remote-tls", async (original) => ({
   ...(await original<typeof import("../../../packages/backend/src/remote-tls")>()),
+  exchangeRemotePeer: network.exchange,
   listenRemoteAgent: async (
     _identity: unknown,
     address: string,
@@ -46,10 +63,14 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
   vi.restoreAllMocks();
+  network.exchange.mockReset();
   network.handler = undefined;
 });
 
-async function fixture() {
+async function fixture({
+  agent: sourceAgent = "codex",
+  workspaceNames = ["First", "Second"],
+}: { agent?: NativeSession["agent"]; workspaceNames?: readonly [string, string] } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-remote-read-state-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, "remote"), { mode: 0o700 });
@@ -60,7 +81,16 @@ async function fixture() {
       name: "Synthetic host",
       enabled: false,
       address: null,
-      connections: {},
+      connections: {
+        [peer]: {
+          id: peer,
+          name: "Synthetic sharing computer",
+          address: "192.168.20.11:39091",
+          status: "disconnected",
+          last_seen: null,
+          error: null,
+        },
+      },
       authorized: {
         [peer]: {
           id: peer,
@@ -80,8 +110,8 @@ async function fixture() {
   });
   cleanup.push(() => store.close());
   for (const [id, name] of [
-    ["w", "First"],
-    ["next", "Second"],
+    ["w", workspaceNames[0]],
+    ["next", workspaceNames[1]],
   ] as const) {
     const workspace = path.join(root, id);
     mkdirSync(workspace);
@@ -99,7 +129,7 @@ async function fixture() {
   const readers = new SessionReaders(
     store.sessions,
     commands,
-    { PATH: "", CODEX_HOME: path.join(root, "codex") },
+    { HOME: root, USERPROFILE: root, PATH: "", CODEX_HOME: path.join(root, "codex") },
     { profiles: () => [] },
   );
   cleanup.push(() => readers.close());
@@ -107,7 +137,7 @@ async function fixture() {
   cleanup.push(() => index.close());
   const native: NativeSession = {
     native_ref: "synthetic-thread",
-    agent: "codex",
+    agent: sourceAgent,
     title: "Synthetic",
     created_at: null,
     updated_at: null,
@@ -118,9 +148,11 @@ async function fixture() {
     archived: false,
     sidechain: false,
   };
-  const indexIn = (workspaceId: string) => store.sessions.sync(workspaceId, "codex", [native]);
+  const indexIn = (workspaceId: string) => store.sessions.sync(workspaceId, native.agent, [native]);
   indexIn("w");
   const sessionId = store.sessions.id(native.agent, native.native_ref);
+  const row = store.sessions.get(sessionId);
+  if (!row) throw new Error("The fixture session was not indexed");
   const state = {
     source: "agentkib" as const,
     status: "unread" as const,
@@ -163,6 +195,8 @@ async function fixture() {
     readers,
     scope,
     store,
+    native,
+    row,
     sessionId,
     events,
     readState,
@@ -259,6 +293,263 @@ it("does not dispatch an acknowledgement after revocation during session preflig
   await expect(f.request(f.update)).rejects.toThrow("revoked");
   await revocation;
   expect(f.receipts.update).not.toHaveBeenCalled();
+});
+
+function payloadEvent(kind: ConversationEvent["kind"]): ConversationEvent {
+  return {
+    id: `fixture-${kind}`,
+    kind,
+    content: "synthetic event",
+    timestamp: "2026-11-29T00:00:00Z",
+    attachment_count: 0,
+    tool_name: null,
+    tool_status: null,
+    duration_ms: null,
+    truncated: false,
+  };
+}
+
+const mixedPage: ConversationEventPage = {
+  events: [
+    payloadEvent("user-message"),
+    { ...payloadEvent("compaction-boundary"), compaction_trigger: "manual" },
+    payloadEvent("tool-summary"),
+    payloadEvent("agent-message"),
+  ],
+  next_cursor: "cursor-for-older-page",
+  warnings: ["read-budget-exhausted"],
+};
+function pageRequest(sessionId: string) {
+  return { op: "events", session_id: sessionId, cursor: "incoming-page-cursor", limit: 4 };
+}
+
+// These cases mirror the catalog and history shapes observed over a paired v0.37.0 desktop link.
+it.each([
+  { agent: "cursor", workspace: "CursorProject", title: "Peer Cursor" },
+  { agent: "deepseek-harness", workspace: "DshProject", title: "Peer DSH" },
+] as const)("keeps two Claude sessions when the catalog also has $agent", async (third) => {
+  const f = await fixture({
+    agent: "claude-code",
+    workspaceNames: ["ClaudeProject", third.workspace],
+  });
+  const claude = [
+    { ...f.native, native_ref: "compacted", title: "Peer Claude compacted" },
+    { ...f.native, native_ref: "ordinary", title: "Peer Claude ordinary" },
+  ];
+  const extra = {
+    ...f.native,
+    native_ref: "extra",
+    agent: third.agent,
+    title: third.title,
+  };
+  f.store.sessions.sync("w", "claude-code", claude);
+  f.store.sessions.sync("next", third.agent, [extra]);
+  const expected = (
+    { agent, native_ref, title, availability }: NativeSession,
+    workspaceId: string,
+  ) => ({
+    id: f.store.sessions.id(agent, native_ref),
+    agent,
+    title,
+    availability,
+    workspace_id: workspaceId,
+  });
+  const expectedClaude = claude.map((session) => expected(session, "w"));
+
+  const raw = await f.request({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  expect(() => parser037.parseRemoteCatalog(raw)).toThrow("REMOTE_INVALID_RESPONSE");
+  const parsed = parseRemoteCatalog(raw);
+  expect(parsed.workspaces.map(({ name }) => name).sort()).toEqual(
+    ["ClaudeProject", third.workspace].sort(),
+  );
+  expect(parsed.sessions).toHaveLength(3);
+  for (const session of [...expectedClaude, expected(extra, "next")]) {
+    expect(parsed.sessions).toContainEqual(expect.objectContaining(session));
+  }
+
+  const oldReply = await f.request({ op: "catalog" });
+  const old = parser037.parseRemoteCatalog(oldReply);
+  expect(old.sessions).toHaveLength(2);
+  for (const session of expectedClaude) {
+    expect(old.sessions).toContainEqual(expect.objectContaining(session));
+  }
+});
+
+it("keeps both complete Claude turns around a manual compaction on the first history page", async () => {
+  const f = await fixture({ agent: "claude-code" });
+  const firstTurn = [
+    {
+      ...payloadEvent("user-message"),
+      id: "before-user",
+      turn_id: "first",
+      content: "Before compaction",
+    },
+    {
+      ...payloadEvent("agent-message"),
+      id: "before-agent",
+      turn_id: "first",
+      content: "First reply",
+    },
+  ];
+  const boundary = compactionBoundaryEvent(
+    "claude-compaction:fixture",
+    "2026-11-29T00:00:01Z",
+    "manual",
+  );
+  const secondTurn = [
+    {
+      ...payloadEvent("user-message"),
+      id: "after-user",
+      turn_id: "second",
+      content: "After compaction",
+    },
+    {
+      ...payloadEvent("agent-message"),
+      id: "after-agent",
+      turn_id: "second",
+      content: "Second reply",
+    },
+  ];
+  const events = [...firstTurn, boundary, ...secondTurn];
+  vi.spyOn(f.readers, "events").mockResolvedValue({ events, next_cursor: null, warnings: [] });
+  const messageOf = ({
+    id,
+    kind,
+    content,
+    turn_id,
+  }: {
+    id: string;
+    kind: string;
+    content?: string | null;
+    turn_id?: string | null;
+  }) => ({ id, kind, content: content ?? undefined, turn_id: turn_id ?? undefined });
+
+  const raw = await f.request({ ...f.events, accepts: PEER_RESPONSE_CAPABILITIES });
+  expect(raw).toMatchObject({ next_cursor: null, warnings: [] });
+  expect(() => parser037.parseRemoteEvents(raw)).toThrow("REMOTE_INVALID_RESPONSE");
+  const parsed = parseRemoteEvents(raw);
+  expect(parsed).toMatchObject({ next_cursor: undefined, warnings: [] });
+  expect(parsed.events.map(messageOf)).toEqual(events.map(messageOf));
+  expect(parsed.events[2]).toMatchObject({ compaction_trigger: "manual" });
+
+  const oldReply = await f.request(f.events);
+  expect(oldReply).toMatchObject({ next_cursor: null, warnings: [] });
+  const old = parser037.parseRemoteEvents(oldReply);
+  expect(old).toMatchObject({ next_cursor: undefined, warnings: [] });
+  expect(old.events.map(messageOf)).toEqual([...firstTurn, ...secondTurn].map(messageOf));
+});
+
+it("serves the frozen 0.37 decoder and the current decoder from the same projected catalog", async () => {
+  const f = await fixture();
+  const rows = SESSION_AGENTS.map((agent) => ({ ...f.row, id: `fixture-${agent}`, agent }));
+  expect(rows).toHaveLength(10);
+  vi.spyOn(f.index, "read").mockImplementation(async (workspaceId) =>
+    workspaceId === "w" ? rows : [],
+  );
+  vi.spyOn(f.index, "catalogSources").mockReturnValue([
+    { workspaceId: "w", agent: "cursor", complete: false, reasons: ["source-unavailable"] },
+  ]);
+
+  // The undecorated 0.37 parser rejects the full page, but decodes the wire response
+  // produced when a client sends exactly its original request.
+  const all = await f.request({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  expect(parseRemoteCatalog(all).sessions.map(({ agent }) => agent)).toEqual(
+    rows.map(({ agent }) => agent),
+  );
+  expect(() => parser037.parseRemoteCatalog(all)).toThrow("REMOTE_INVALID_RESPONSE");
+  const reply037 = await f.request({ op: "catalog" });
+  expect(reply037).toMatchObject({ complete: true, incompleteSources: [], sourceIssues: [] });
+  const parsed037 = parser037.parseRemoteCatalog(reply037);
+  expect(parsed037.sessions.map(({ agent }) => agent)).toEqual([
+    "codex",
+    "claude-code",
+    "opencode",
+    "open-claw",
+    "hermes",
+    "grok-build",
+    "antigravity",
+    "devin",
+  ]);
+  expect(parsed037.workspaces.map(({ id }) => id).sort()).toEqual(["next", "w"]);
+
+  const onlyCursor = await f.request({
+    op: "catalog",
+    accepts: { agents: ["future-coding-agent", "cursor"] },
+  });
+  expect(parseRemoteCatalog(onlyCursor).sessions.map(({ agent }) => agent)).toEqual(["cursor"]);
+  expect(onlyCursor).toMatchObject({
+    complete: false,
+    incompleteSources: [{ workspaceId: "w", agent: "cursor" }],
+    sourceIssues: [{ workspaceId: "w", agent: "cursor", reasons: ["source-unavailable"] }],
+  });
+});
+
+it("filters response event kinds without changing the source page, cursor or warnings", async () => {
+  const f = await fixture();
+  const request = pageRequest(f.sessionId);
+  const read = vi.spyOn(f.readers, "events").mockResolvedValue(mixedPage);
+  const all = await f.request({ ...request, accepts: PEER_RESPONSE_CAPABILITIES });
+  expect(parseRemoteEvents(all).events.map(({ kind }) => kind)).toEqual(
+    mixedPage.events.map(({ kind }) => kind),
+  );
+  expect(() => parser037.parseRemoteEvents(all)).toThrow("REMOTE_INVALID_RESPONSE");
+  const old = await f.request(request);
+  expect(parser037.parseRemoteEvents(old).events.map(({ kind }) => kind)).toEqual([
+    "user-message",
+    "tool-summary",
+    "agent-message",
+  ]);
+  expect(old).toMatchObject({ next_cursor: mixedPage.next_cursor, warnings: mixedPage.warnings });
+
+  const empty = await f.request({
+    ...request,
+    accepts: { eventKinds: ["future-event"], agents: [] },
+  });
+  expect(empty).toEqual({ ...mixedPage, events: [] });
+  expect(read.mock.calls).toEqual(
+    Array.from({ length: 3 }, () => [
+      { sessionId: f.sessionId, cursor: request.cursor, limit: request.limit },
+    ]),
+  );
+  expect(mixedPage.events).toHaveLength(4);
+});
+
+it("forwards the viewer's response vocabulary only for declared catalog and events reads", async () => {
+  const f = await fixture();
+  const request = pageRequest(f.sessionId);
+  network.exchange.mockResolvedValue({ result: {}, peerId: f.peer, verification: "verified" });
+  await f.agent.request({ operation: "connect", id: f.peer });
+  await f.agent.request({ operation: "catalog", id: f.peer });
+  await f.agent.request({ operation: "catalog", id: f.peer, accepts: PEER_RESPONSE_CAPABILITIES });
+  await f.agent.request({
+    operation: "events",
+    id: f.peer,
+    sessionId: f.sessionId,
+    cursor: request.cursor,
+    limit: request.limit,
+    accepts: PEER_RESPONSE_CAPABILITIES,
+  });
+  await f.agent.request({ operation: "read-state", id: f.peer, sessionId: f.sessionId });
+  const wireRequests = network.exchange.mock.calls.map(([, , , request]) => request);
+  expect(wireRequests).toEqual([
+    { op: "hello" },
+    { op: "heartbeat" },
+    { op: "catalog" },
+    { op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES },
+    { ...request, accepts: PEER_RESPONSE_CAPABILITIES },
+    f.readState,
+  ]);
+});
+
+it("rechecks a negotiated page before returning it when the paired grant is withdrawn", async () => {
+  const f = await fixture();
+  vi.spyOn(f.readers, "events").mockImplementationOnce(async () => {
+    await f.agent.request({ operation: "revoke", id: f.peer });
+    return mixedPage;
+  });
+  await expect(
+    f.request({ ...pageRequest(f.sessionId), accepts: PEER_RESPONSE_CAPABILITIES }),
+  ).rejects.toThrow("revoked");
 });
 
 const page: ConversationEventPage = { events: [], next_cursor: "synthetic-cursor", warnings: [] };

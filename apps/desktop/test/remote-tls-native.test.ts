@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import tls from "node:tls";
+import tls, { type TLSSocket } from "node:tls";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -15,6 +15,7 @@ import {
   exchangeRemotePeer,
   restrictRemotePath,
   type RemoteTlsIdentity,
+  type RemoteTlsRequestHandler,
 } from "../../../packages/backend/src/remote-tls";
 import {
   sessionHistoryError,
@@ -35,12 +36,12 @@ function directory() {
 function digest(value: Buffer) {
   return createHash("sha256").update(value).digest("hex");
 }
-async function readLegacyPeerFrame(
+async function exchangeFixtureFrame(
   viewer: RemoteTlsIdentity,
   address: string,
   hostId: string,
   request: Record<string, unknown>,
-): Promise<unknown> {
+): Promise<Buffer> {
   const [host, port] = address.split(":");
   const socket = tls.connect({
     ...viewer.clientOptions,
@@ -48,7 +49,7 @@ async function readLegacyPeerFrame(
     port: Number(port),
     servername: "agentkib.local",
   });
-  socket.setTimeout(5000, () => socket.destroy(new Error("TLS peer test timed out")));
+  socket.setTimeout(5000, () => socket.destroy(new Error("TLS frame test timed out")));
   try {
     await once(socket, "secureConnect");
     expect(digest(socket.getPeerCertificate(true).raw)).toBe(hostId);
@@ -58,12 +59,25 @@ async function readLegacyPeerFrame(
     socket.write(Buffer.concat([header, data]));
     const chunks: Buffer[] = [];
     for await (const chunk of socket) chunks.push(Buffer.from(chunk));
-    const frame = Buffer.concat(chunks);
-    expect(frame.readUInt32BE(0)).toBe(frame.length - 4);
-    return JSON.parse(frame.subarray(4).toString("utf8")) as unknown;
+    return Buffer.concat(chunks);
   } finally {
     socket.destroy();
   }
+}
+
+function decodeFixtureFrame(frame: Buffer): unknown {
+  expect(frame.length).toBeGreaterThanOrEqual(4);
+  expect(frame.readUInt32BE(0)).toBe(frame.length - 4);
+  return JSON.parse(frame.subarray(4).toString("utf8")) as unknown;
+}
+
+async function readLegacyPeerFrame(
+  viewer: RemoteTlsIdentity,
+  address: string,
+  hostId: string,
+  request: Record<string, unknown>,
+): Promise<unknown> {
+  return decodeFixtureFrame(await exchangeFixtureFrame(viewer, address, hostId, request));
 }
 
 function windowsAcl(file: string, isDirectory: boolean) {
@@ -114,6 +128,158 @@ $acl = if ($env:AGENTKIB_ACL_DIRECTORY -eq 'true') {
   expect(result.status).toBe(0);
   return JSON.parse(result.stdout.replace(/^\uFEFF/, "").trim()) as unknown;
 }
+
+describe("peer TLS transport limits", () => {
+  async function fixture(handle: RemoteTlsRequestHandler) {
+    const host = loadRemoteTlsIdentity(directory());
+    const viewer = loadRemoteTlsIdentity(directory());
+    const listener = await listenRemoteAgent(host, "127.0.0.1:0", handle, {
+      allowLoopback: true,
+    });
+    const request = async (body: Record<string, unknown> = { op: "catalog" }) =>
+      (await exchangeRemotePeer(viewer, listener.address, host.id, body, { allowLoopback: true }))
+        .result;
+    return { host, viewer, listener, request };
+  }
+
+  it("writes no frame for an oversized non-catalog response and keeps the listener available", async () => {
+    const oversized = { data: "x".repeat(4 * 1024 * 1024) };
+    const handle = vi
+      .fn<RemoteTlsRequestHandler>()
+      .mockResolvedValueOnce(oversized)
+      .mockResolvedValueOnce(oversized)
+      .mockResolvedValueOnce({ ok: true });
+    const peer = await fixture(handle);
+    try {
+      const request = { op: "events" };
+      const wire = await exchangeFixtureFrame(
+        peer.viewer,
+        peer.listener.address,
+        peer.host.id,
+        request,
+      );
+      expect(wire).toHaveLength(0);
+      expect(handle).toHaveBeenCalledTimes(1);
+      await expect(peer.request(request)).rejects.toThrow("REMOTE_OFFLINE");
+      await expect(peer.request()).resolves.toEqual({ ok: true });
+      expect(handle).toHaveBeenCalledTimes(3);
+    } finally {
+      await peer.listener.close();
+    }
+  });
+
+  it("rejects a request above the 16 KiB frame budget before dispatch", async () => {
+    const handle = vi.fn<RemoteTlsRequestHandler>().mockResolvedValue({ ok: true });
+    const peer = await fixture(handle);
+    try {
+      const oversized = { op: "catalog", data: "x".repeat(16 * 1024) };
+      const wire = await exchangeFixtureFrame(
+        peer.viewer,
+        peer.listener.address,
+        peer.host.id,
+        oversized,
+      );
+      expect(decodeFixtureFrame(wire)).toEqual({ version: 1, error: "limit" });
+      expect(handle).not.toHaveBeenCalled();
+      await expect(peer.request(oversized)).rejects.toThrow("REMOTE_OFFLINE");
+      expect(handle).not.toHaveBeenCalled();
+      await expect(peer.request()).resolves.toEqual({ ok: true });
+      expect(handle).toHaveBeenCalledTimes(1);
+    } finally {
+      await peer.listener.close();
+    }
+  });
+
+  it("refuses the seventeenth concurrent connection and recovers after replies complete", async () => {
+    const full = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const active = new Set<AbortSignal>();
+    const limit = 16;
+    const handle = vi.fn<RemoteTlsRequestHandler>(async (_id, _verification, _request, signal) => {
+      active.add(signal);
+      signal.addEventListener(
+        "abort",
+        () => {
+          active.delete(signal);
+          if (active.size === 0) drained.resolve();
+        },
+        { once: true },
+      );
+      if (active.size === limit) full.resolve();
+      await release.promise;
+      return { ok: true };
+    });
+    const peer = await fixture(handle);
+    const responses = Promise.all(Array.from({ length: limit }, () => peer.request()));
+    try {
+      await Promise.race([
+        full.promise,
+        responses.then(() => {
+          throw new Error("Fixture requests completed before filling the listener");
+        }),
+      ]);
+      await expect(peer.request()).rejects.toThrow("REMOTE_OFFLINE");
+      expect(handle).toHaveBeenCalledTimes(limit);
+      release.resolve();
+      await expect(responses).resolves.toHaveLength(limit);
+      await drained.promise;
+      await expect(peer.request()).resolves.toEqual({ ok: true });
+      expect(handle).toHaveBeenCalledTimes(limit + 1);
+    } finally {
+      release.resolve();
+      await peer.listener.close();
+      await responses.catch(() => undefined);
+    }
+  });
+
+  it("closes an idle TLS connection at the request deadline", async () => {
+    const handle = vi.fn<RemoteTlsRequestHandler>().mockResolvedValue({ ok: true });
+    const serverSide = Promise.withResolvers<TLSSocket>();
+    const createServer = tls.createServer;
+    vi.spyOn(tls, "createServer").mockImplementation((...args) => {
+      const server = createServer(...args);
+      server.once("secureConnection", serverSide.resolve);
+      return server;
+    });
+    const peer = await fixture(handle);
+    const { viewer, listener } = peer;
+    const [host, port] = listener.address.split(":");
+    const socket = tls.connect({
+      ...viewer.clientOptions,
+      host,
+      port: Number(port),
+      servername: "agentkib.local",
+    });
+    const closed = new Promise<void>((resolve) => socket.once("close", resolve));
+    let clientTimedOut = false;
+    socket.setTimeout(3_000, () => {
+      clientTimedOut = true;
+      socket.destroy();
+    });
+    try {
+      await once(socket, "secureConnect", { signal: AbortSignal.timeout(3_000) });
+      expect(digest(socket.getPeerCertificate(true).raw)).toBe(peer.host.id);
+      // Fire the actual listener's deadline without waiting on the wall clock.
+      const accepted = await Promise.race([
+        serverSide.promise,
+        closed.then(() => {
+          throw new Error("The idle connection closed before the listener set its deadline");
+        }),
+      ]);
+      expect(accepted.timeout).toBe(10_000);
+      accepted.emit("timeout");
+      await closed;
+      expect(clientTimedOut).toBe(false);
+      expect(accepted.destroyed).toBe(true);
+      expect(handle).not.toHaveBeenCalled();
+      await expect(peer.request()).resolves.toEqual({ ok: true });
+    } finally {
+      socket.destroy();
+      await listener.close();
+    }
+  });
+});
 
 describe("native remote identity protection", () => {
   it.each(["conflict", "unavailable", "unsupported"])(

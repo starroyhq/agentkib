@@ -1,4 +1,4 @@
-import { DelayedSpinner } from "@agentkib/session-ui";
+import { DelayedSpinner, retryBusyRead } from "@agentkib/session-ui";
 import { Badge } from "@agentkib/ui/badge";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { queryDefaults, useOptionalQueryClient } from "@/features/home/home-query";
@@ -31,7 +31,7 @@ export function NativeImportRecoveryPanel({
     {
       ...queryDefaults,
       queryKey,
-      queryFn: () => api.nativeImportOperations(workspaceId),
+      queryFn: ({ signal }) => retryBusyRead(() => api.nativeImportOperations(workspaceId), signal),
       staleTime: 0,
     },
     queryClient,

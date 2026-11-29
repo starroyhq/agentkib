@@ -104,10 +104,7 @@ describe("when AgentKib continues after a usage limit", () => {
     });
 
   it("arms 30–90 s after a reset at most a day away, as Claude Code does", () => {
-    expect(hold(now + 2 * HOUR)).toMatchObject({
-      continueAt: now + 2 * HOUR + 60_000,
-      manual: null,
-    });
+    expect(hold(now + 2 * HOUR)).toMatchObject({ continueAt: now + 2 * HOUR + 60_000, manual: null });
     const early = holdUsageLimit("claude-code", hit(now + HOUR), {
       deviceId: "d",
       bootId: "b",
@@ -126,14 +123,10 @@ describe("when AgentKib continues after a usage limit", () => {
     expect(hold(null)).toMatchObject({ continueAt: null, manual: "reset-unknown" });
     // DeepSeek Harness has no reset time to wait for.
     expect(
-      holdUsageLimit(
-        "deepseek-harness",
-        { ...hit(null), kind: "quota" },
-        {
-          deviceId: "d",
-          bootId: "b",
-        },
-      ),
+      holdUsageLimit("deepseek-harness", { ...hit(null), kind: "quota" }, {
+        deviceId: "d",
+        bootId: "b",
+      }),
     ).toMatchObject({ continueAt: null, manual: "reset-unknown" });
   });
 
@@ -259,12 +252,7 @@ describe("the host state of a session its usage limit holds", () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-claude-limit-"));
     directories.push(directory);
     const bootId = randomUUID();
-    return {
-      directory,
-      bootId,
-      sessionId: randomUUID(),
-      store: new ClaudeHostStateStore(directory, bootId),
-    };
+    return { directory, bootId, sessionId: randomUUID(), store: new ClaudeHostStateStore(directory, bootId) };
   }
   const limit = (resetsAt: number): UsageLimitHit => ({
     resetsAt,
@@ -303,9 +291,9 @@ describe("the host state of a session its usage limit holds", () => {
     const continueAt = state.usageLimit!.continueAt!;
     expect(continueAt).toBeGreaterThanOrEqual(resetsAt + 30_000);
     expect(store.next(sessionId)).toBeNull();
-    expect(
-      store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt - 1),
-    ).toBe("wait");
+    expect(store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt - 1)).toBe(
+      "wait",
+    );
     expect(store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt)).toBe(
       "continued",
     );
@@ -390,10 +378,7 @@ describe("the host state of a session its usage limit holds", () => {
     const later = new ClaudeHostStateStore(directory, randomUUID());
     const armed = later.read(other).usageLimit!;
     expect(later.continueAfterLimit(other, "continue", armed.continueAt!)).toBe("never");
-    expect(usageLimitView(armed, later.bootId)).toMatchObject({
-      continueAt: null,
-      manual: "restarted",
-    });
+    expect(usageLimitView(armed, later.bootId)).toMatchObject({ continueAt: null, manual: "restarted" });
   });
 });
 
@@ -450,12 +435,7 @@ describe("reading Codex's account limits for the reset time", () => {
 
 describe("the person's choice about continuing after a reset", () => {
   const now = Date.UTC(2026, 10, 16, 6, 0);
-  const hit: UsageLimitHit = {
-    resetsAt: now + HOUR,
-    kind: "five-hour",
-    scope: null,
-    message: text,
-  };
+  const hit: UsageLimitHit = { resetsAt: now + HOUR, kind: "five-hour", scope: null, message: text };
   const context = { deviceId: "d", bootId: "boot-1", now, random: () => 0.5 };
 
   it("is on unless turned off for this computer", async () => {
@@ -478,9 +458,7 @@ describe("the person's choice about continuing after a reset", () => {
   it("can be asked for this time after all, while the reset is still ahead", () => {
     const off = holdUsageLimit("claude-code", hit, { ...context, autoContinue: false });
     expect(usageLimitArmable(off, "boot-1", now)).toBe(true);
-    expect(
-      armUsageLimit({ ...off, autoContinues: 3 }, { bootId: "boot-2", now, random: () => 0 }),
-    ).toMatchObject({
+    expect(armUsageLimit({ ...off, autoContinues: 3 }, { bootId: "boot-2", now, random: () => 0 })).toMatchObject({
       continueAt: now + HOUR + 30_000,
       manual: null,
       autoContinues: 0,
@@ -493,11 +471,7 @@ describe("the person's choice about continuing after a reset", () => {
     expect(usageLimitArmable(armed, "boot-1", now)).toBe(false);
     expect(usageLimitArmable(off, "boot-1", now + 2 * HOUR)).toBe(false);
     expect(
-      usageLimitArmable(
-        holdUsageLimit("codex", { ...hit, resetsAt: null }, context),
-        "boot-1",
-        now,
-      ),
+      usageLimitArmable(holdUsageLimit("codex", { ...hit, resetsAt: null }, context), "boot-1", now),
     ).toBe(false);
     // Armed by an earlier run of AgentKib, which no longer fires it.
     expect(usageLimitArmable(armed, "boot-2", now)).toBe(true);

@@ -999,6 +999,8 @@ describe.skipIf(process.platform !== "darwin")(
               sessionId,
               workspaceId: "workspace",
               auxiliary: false,
+              activityVersion: expect.any(Number),
+              externalTurn: null,
               continuation: {
                 status: "idle",
                 executionLocation: "terminal",

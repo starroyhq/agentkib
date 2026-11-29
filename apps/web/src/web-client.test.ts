@@ -8,7 +8,9 @@ import {
   decodeApiError,
   isRetryableReadStateUpdateError,
   isTemporaryReadStateError,
+  mergeCatalogSessions,
   REMOTE_ERROR_CODES,
+  rememberConversationCatalogPatch,
   SseParser,
   WebClient,
   type ConversationSessionSummary,
@@ -77,6 +79,93 @@ it("keeps delegation flags on whole-row catalog updates and clears them with the
 
   const cleared = applyConversationCatalogPatch(assigned, project([worker]), (row) => row);
   expect(cleared.map(({ orchestration }) => orchestration)).toEqual([roles[0], undefined]);
+});
+
+describe("catalog activity ordering", () => {
+  const row: ConversationSessionSummary = {
+    id: "session",
+    workspace_id: "workspace",
+    agent: "codex",
+    availability: "readable",
+    archived: false,
+    sidechain: false,
+    activityVersion: 2,
+    title: "Newer read",
+    continuation: { status: "outcome-unknown", reason: "control-outcome-unconfirmed" },
+  };
+  const scope = { sessionId: row.id, workspaceId: row.workspace_id, auxiliary: false };
+  const externalTurn = { status: "running" as const, startedAt: null, turnId: "native-turn" };
+  const running = { continuation: { status: "running" }, externalTurn };
+  const decodePatch = (fields: Record<string, unknown>) =>
+    conversationCatalogPatch({ catalogPatch: { updates: [{ ...scope, ...fields }] } });
+
+  it("ignores older activity replayed over a newer read and still applies metadata", () => {
+    const patch = decodePatch({ ...running, activityVersion: 1, title: "Renamed" })!;
+    expect(applyConversationCatalogPatch([row], patch)).toMatchObject([
+      {
+        activityVersion: 2,
+        continuation: row.continuation,
+        externalTurn: undefined,
+        title: "Renamed",
+      },
+    ]);
+    const latest = decodePatch({ ...running, activityVersion: 3 })!;
+    expect(applyConversationCatalogPatch([row], latest)).toMatchObject([
+      { activityVersion: 3, ...running, title: row.title },
+    ]);
+  });
+
+  it("applies later whole-row metadata while retaining the newer activity", () => {
+    const older = { ...row, ...running, activityVersion: 1, title: "Renamed", archived: true };
+    const structural = decodePatch({ row: older })!;
+    const direct = applyConversationCatalogPatch([row], structural, (replacement) => replacement);
+    expect(direct).toMatchObject([
+      { ...row, title: "Renamed", archived: true, externalTurn: undefined },
+    ]);
+    expect(mergeCatalogSessions([row], [older])).toMatchObject([
+      { ...row, title: "Renamed", archived: true, externalTurn: undefined },
+    ]);
+    const moved = { ...older, workspace_id: "another-workspace" };
+    expect(mergeCatalogSessions([row], [moved])).toEqual([moved]);
+  });
+
+  it("coalesces structural and activity updates by sampled version", () => {
+    const older = { ...row, ...running, activityVersion: 1, title: "Renamed" };
+    const structural = decodePatch({ row: older })!;
+    const newer = decodePatch({
+      activityVersion: 3,
+      continuation: { status: "idle" },
+      externalTurn: null,
+    })!;
+    for (const first of [structural, newer]) {
+      const pending = new Map();
+      rememberConversationCatalogPatch(pending, first);
+      rememberConversationCatalogPatch(pending, first === structural ? newer : structural);
+      const delayed = decodePatch({ ...running, activityVersion: 1, archived: true })!;
+      rememberConversationCatalogPatch(pending, delayed);
+      const replay = { updates: [...pending.values()] };
+      expect(
+        applyConversationCatalogPatch([row], replay, (replacement) => replacement),
+      ).toMatchObject([
+        {
+          activityVersion: 3,
+          continuation: { status: "idle" },
+          externalTurn: null,
+          archived: true,
+          title: "Renamed",
+        },
+      ]);
+    }
+  });
+
+  it("preserves arrival order without a stamp and validates versioned observations", () => {
+    const { activityVersion: _activityVersion, ...unstamped } = row;
+    expect(applyConversationCatalogPatch([unstamped], decodePatch(running)!)).toMatchObject([
+      running,
+    ]);
+    expect(decodePatch({ ...running, activityVersion: -1 })).toBeUndefined();
+    expect(decodePatch({ continuation: running.continuation, activityVersion: 3 })).toBeUndefined();
+  });
 });
 
 describe("WebClient transport boundaries", () => {

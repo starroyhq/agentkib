@@ -287,9 +287,6 @@ export class TypeScriptBackend {
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
   };
-  #catalogContinuation(id: string, live: Record<string, unknown>) {
-    if (this.#sessionStream?.catalogContinuation(id, live)) this.#catalogRead.continuationChanged();
-  }
   #webRead?: WebReadRequests;
   #readStates?: ConversationReadStates;
   #sessionPins?: SessionPins;
@@ -1203,7 +1200,7 @@ export class TypeScriptBackend {
           publishCatalog: (id, live) => {
             if (claudeProvider.executionSource(id) !== "agentkib") {
               this.#noticeStates.update(id, live);
-              this.#catalogContinuation(id, live);
+              this.#sessionStream?.catalogContinuation(id, live);
             } else this.#catalogChanged(false);
           },
           completed: (target, turnId, aborted, timing) =>
@@ -1408,8 +1405,8 @@ export class TypeScriptBackend {
           },
           (event, continuationOnly) => {
             this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (event.type === "invalidate" && !continuationOnly)
-              this.#historySearch?.refresh(event.sessionId);
+            if (continuationOnly) this.#catalogRead.continuationChanged();
+            else if (event.type === "invalidate") this.#historySearch?.refresh(event.sessionId);
           },
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
@@ -3342,15 +3339,9 @@ export class TypeScriptBackend {
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       void claude.refreshExternalTurns().catch(() => undefined);
-      const { records, project } = readClaudeCatalog(claude, this.#claudeBridge);
-      const aliases = new Set(
-        records.flatMap((record) =>
-          typeof record.indexedSessionId === "string" ? [record.indexedSessionId] : [],
-        ),
-      );
-      const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
+      const { records, project, indexedRows } = readClaudeCatalog(claude, this.#claudeBridge);
       const merged = [
-        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
+        ...indexedRows(catalog.sessions),
         ...(records.length
           ? await owner.annotateCatalogWorktrees(records, checkoutDeadline)
           : records),
@@ -3723,7 +3714,7 @@ export class TypeScriptBackend {
       this.#noticeStates.update(sessionId, live);
     this.#sessionStream?.publish(sessionId, type, payload, live, textItem);
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
-      this.#catalogContinuation(sessionId, live ?? payload);
+      this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
       type === "invalidate" ||
       (type === "state" &&

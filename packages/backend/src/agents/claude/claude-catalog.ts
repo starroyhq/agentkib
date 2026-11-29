@@ -1,5 +1,5 @@
 import { readUnknownManagedCommandsBySession } from "../../managed-ledger";
-import { isCatalogRecord } from "../../session-catalog-stream";
+import { isCatalogRecord, nextCatalogActivityVersion } from "../../session-catalog-stream";
 import type { ClaudeBridge } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
@@ -9,8 +9,21 @@ export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: Clau
   const owners = new Set<string>();
   const records = managed.catalog(undefined, true, { owners, commands: unknown ?? new Map() });
   const managedIds = new Set(records.map((record) => record.id));
+  const activityVersion = nextCatalogActivityVersion();
+  const aliases = new Set(
+    records.flatMap(({ indexedSessionId }) =>
+      typeof indexedSessionId === "string" ? [indexedSessionId] : [],
+    ),
+  );
+
+  function indexedRows(sessions: unknown) {
+    return Array.isArray(sessions)
+      ? sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id)))
+      : [];
+  }
 
   function project(row: Record<string, unknown>, id: string) {
+    row = { ...row, activityVersion };
     if (!unknown)
       return {
         ...row,
@@ -23,7 +36,9 @@ export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: Clau
     const commands = unknown.get(id) ?? [];
     const owned = owners.has(id);
     const projection = row.continuation;
-    let live = managedIds.has(id)
+    const managedRecord = managedIds.has(id);
+    if (!managedRecord) row.activityVersion = nextCatalogActivityVersion();
+    let live = managedRecord
       ? isCatalogRecord(projection)
         ? projection
         : undefined
@@ -33,7 +48,10 @@ export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: Clau
     let source;
     try {
       source = claudeExecutionSource(id, undefined, bridge, { owned, commands });
-      if (source === "terminal") live = bridge?.live(id, false, commands);
+      if (source === "terminal") {
+        live = bridge?.live(id, false, commands);
+        row.activityVersion = nextCatalogActivityVersion();
+      }
     } catch {
       // A broken connection registry must not prevent read-only catalog access.
       if (live?.status !== "outcome-unknown")
@@ -64,5 +82,5 @@ export function readClaudeCatalog(managed: ClaudeManagedReadOwner, bridge?: Clau
       },
     };
   }
-  return { records, project };
+  return { records, project, indexedRows };
 }

@@ -51,6 +51,7 @@ interface Source {
   replayBytes: number;
   nextPollAt: number;
   catalog?: SessionCatalogStream;
+  catalogActivityTimer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
   pollFailures?: number;
   removedItemIds: Set<string>;
@@ -208,6 +209,7 @@ export class SessionStreamHub {
     ) {
       const source = this.#sources.get(subscription.sessionId);
       if (source?.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      if (source?.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
       this.#sources.delete(subscription.sessionId);
     }
     return { removed };
@@ -230,9 +232,24 @@ export class SessionStreamHub {
       live,
       this.catalogScope?.(),
     );
-    if (!transition) return false;
-    this.#publishCatalogChange(source, transition, true);
-    return true;
+    if (transition) this.#publishCatalogChange(source, transition, true);
+    const dueAt = source.catalog?.fastDueAt;
+    if (dueAt !== undefined && !source.catalogActivityTimer) {
+      source.catalogActivityTimer = setTimeout(
+        () => {
+          source.catalogActivityTimer = undefined;
+          const ready = source.catalog?.takeFast(
+            source.snapshot.live,
+            Math.max(Date.now(), dueAt),
+            this.catalogScope?.(),
+          );
+          if (ready) this.#publishCatalogChange(source, ready, true);
+        },
+        Math.max(0, dueAt - Date.now()),
+      );
+      source.catalogActivityTimer.unref();
+    }
+    return !!transition || dueAt !== undefined;
   }
 
   publish(
@@ -374,8 +391,10 @@ export class SessionStreamHub {
   close(): void {
     this.#closed = true;
     clearInterval(this.#timer);
-    for (const source of this.#sources.values())
+    for (const source of this.#sources.values()) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      if (source.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
+    }
     this.#subscriptions.clear();
     this.#sources.clear();
     this.#snapshotReads.clear();
@@ -418,6 +437,7 @@ export class SessionStreamHub {
     continuationOnly?: true,
   ): void {
     source.snapshot = { ...source.snapshot, live: change.live };
+    if (!change.payload) return;
     source.historyRevision += 1;
     this.#append("", source, "invalidate", change.payload);
     this.#broadcastLatest("", source, continuationOnly);
@@ -432,7 +452,11 @@ export class SessionStreamHub {
       if (this.#sources.get(sessionId) !== source) return;
       source.pollFailures = 0;
       if (source.catalog) {
-        const live = source.catalog.finishRead(read.live, this.catalogScope?.());
+        const live = source.catalog.finishRead(
+          read.live,
+          source.snapshot.live,
+          this.catalogScope?.(),
+        );
         if (!live) {
           source.catalog.invalidate(undefined, forceCatalog);
           return;

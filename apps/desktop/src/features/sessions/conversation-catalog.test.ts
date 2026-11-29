@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionStreamEvent } from "@agentkib/conversation-state";
-import type { ConversationReadState, Live } from "@agentkib/web-client";
+import type { ConversationCatalogPatch, ConversationReadState, Live } from "@agentkib/web-client";
 import type {
   DesktopConversationBridge,
   DesktopConversationResponse,
@@ -46,6 +46,31 @@ function snapshot(ids: string[], extra: Record<string, unknown> = {}): DesktopCo
       ...extra,
     },
   };
+}
+
+function catalogInvalidation(
+  seq: number,
+  payload: Extract<SessionStreamEvent<Live>, { type: "invalidate" }>["payload"] & {
+    catalogPatch?: ConversationCatalogPatch;
+  } = {
+    domains: ["catalog"],
+  },
+): SessionStreamEvent<Live> {
+  return {
+    protocolVersion: 2,
+    sessionId: "",
+    subscriptionId: "catalog",
+    runtimeBootId: "boot",
+    epoch: "epoch",
+    seq,
+    cursor: `epoch:${seq}`,
+    type: "invalidate",
+    payload,
+  };
+}
+
+async function advanceTime(ms: number) {
+  await act(async () => vi.advanceTimersByTimeAsync(ms));
 }
 
 function fixture() {
@@ -223,6 +248,32 @@ describe("desktop conversation catalog", () => {
     expect(row()).toEqual(peer);
   });
 
+  it("does not overwrite a row with version=null when manualVersion differs", async () => {
+    const { bridge } = fixture();
+    const newReaderUnread: ConversationReadState = {
+      source: "agentkib",
+      freshness: "current",
+      status: "unread",
+      version: null,
+      manualVersion: "new-reader-v1",
+      canAcknowledge: false,
+      firstUnread: { type: "threadStart" },
+      latestResult: null,
+    };
+    vi.mocked(bridge.request).mockResolvedValue(catalog("selected", newReaderUnread));
+    await refreshConversationCatalog();
+
+    const scopeKey = desktopReadScope().key;
+    const oldReceipt: ConversationReadState = {
+      ...newReaderUnread,
+      status: "read",
+      firstUnread: null,
+      manualVersion: "old-reader-v2",
+    };
+    applyDesktopReadState(scopeKey, "selected", oldReceipt, null, "old-reader-v1");
+    expect(cachedConversationCatalog("selected")?.sessions[0]?.readState).toEqual(newReaderUnread);
+  });
+
   it("keeps the catalog's verified global CLI floor alongside its controlled rows", async () => {
     const { bridge } = fixture();
     vi.mocked(bridge.request).mockResolvedValue({
@@ -253,47 +304,196 @@ describe("desktop conversation catalog", () => {
   });
 
   it.each(["catalog_read_timeout", "outcome_unknown"])(
-    "silently retries a catalog read timeout reported as %s",
+    "retains the directory and applies stream patches while backing off 504 %s",
     async (code) => {
-      const { bridge } = fixture();
+      const { bridge, emit } = fixture();
+      const workspaces = [{ id: "workspace", name: "Synthetic workspace" }];
+      const initial = snapshot(["initial", "another"], { workspaces, indexEnabled: true });
+      vi.mocked(bridge.request).mockResolvedValue(initial);
       const errors: unknown[] = [];
       const view = renderHook(() => {
         const value = useConversationCatalog(true);
         errors.push(value.error);
         return value;
       });
-      await waitFor(() => expect(view.result.current.ready).toBe(true));
+      await act(async () => {
+        await refreshConversationCatalog({ joinPending: true });
+      });
+      expect(view.result.current.ready).toBe(true);
+      vi.useFakeTimers();
       const reads = vi.mocked(bridge.request).mock.calls.length;
       vi.mocked(bridge.request)
         .mockResolvedValueOnce({ status: 504, body: { error: code } })
-        .mockResolvedValueOnce(catalog("recovered"));
-      await act(async () => {
-        await refreshConversationCatalog();
+        .mockResolvedValueOnce({ status: 504, body: { error: code } })
+        .mockResolvedValueOnce(initial);
+      act(() => emit(catalogInvalidation(1)));
+      await advanceTime(40);
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 1);
+      act(() => {
+        emit(catalogInvalidation(2));
+        emit(
+          catalogInvalidation(3, {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [
+                {
+                  sessionId: "initial",
+                  workspaceId: "workspace",
+                  continuation: { status: "running" },
+                },
+              ],
+            },
+          }),
+        );
       });
+      expect(view.result.current.sessions).toHaveLength(2);
+      expect(view.result.current.sessions.find(({ id }) => id === "initial")).toMatchObject({
+        continuation: { status: "running" },
+      });
+      await act(async () => {
+        await refreshConversationCatalog({ respectBackoff: true });
+      });
+      await advanceTime(1_999);
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 1);
+      await advanceTime(1);
       expect(bridge.request).toHaveBeenCalledTimes(reads + 2);
-      expect(view.result.current.sessions[0]?.id).toBe("recovered");
+      await advanceTime(3_999);
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 2);
+      expect(view.result.current.sessions).toHaveLength(2);
+      await advanceTime(1);
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 3);
+      expect(view.result.current.ready).toBe(true);
+      expect(view.result.current.sessions).toHaveLength(2);
       expect(errors.filter(Boolean)).toEqual([]);
     },
   );
 
-  it("reports a persistent read timeout after retrying and keeps the previous directory", async () => {
-    const { bridge } = fixture();
+  it("reports persistent failure at 60 seconds, caps backoff at 30 seconds, and allows immediate retry", async () => {
+    const { bridge, emit } = fixture();
     const view = renderHook(() => useConversationCatalog(true));
-    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    await act(async () => {
+      await refreshConversationCatalog({ joinPending: true });
+    });
+    expect(view.result.current.ready).toBe(true);
+    vi.useFakeTimers();
     const reads = vi.mocked(bridge.request).mock.calls.length;
-    vi.mocked(bridge.request).mockResolvedValue({
+    const timeout = {
+      status: 504,
+      body: { error: "catalog_read_timeout" },
+    };
+    vi.mocked(bridge.request).mockResolvedValue(timeout);
+    act(() => emit(catalogInvalidation(1)));
+    await advanceTime(40);
+    let finish!: (response: DesktopConversationResponse) => void;
+    let retries = 0;
+    for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000]) {
+      await advanceTime(delay - 1);
+      expect(view.result.current.error).toBeUndefined();
+      expect(view.result.current.sessions[0]?.id).toBe("initial");
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 1 + retries);
+      if (delay === 30_000)
+        vi.mocked(bridge.request).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+      await advanceTime(1);
+      retries++;
+      expect(bridge.request).toHaveBeenCalledTimes(reads + 1 + retries);
+    }
+    expect(view.result.current.error).toMatchObject({ code: "catalog_read_timeout" });
+    expect(view.result.current.usable).toBe(true);
+    expect(view.result.current.refreshing).toBe(true);
+    await act(async () => finish(timeout));
+    await advanceTime(29_999);
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 6);
+    await advanceTime(1);
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 7);
+    vi.mocked(bridge.request).mockResolvedValueOnce(catalog("manual-recovery"));
+    await act(async () => {
+      await refreshConversationCatalog();
+    });
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 8);
+    expect(view.result.current.sessions[0]?.id).toBe("manual-recovery");
+    expect(view.result.current.ready).toBe(true);
+    expect(view.result.current.error).toBeUndefined();
+    await advanceTime(60_000);
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 8);
+  });
+
+  it("reports the first failure with no usable directory and still backs off automatic recovery", async () => {
+    vi.useFakeTimers();
+    const { bridge } = fixture();
+    vi.mocked(bridge.request).mockResolvedValueOnce({
       status: 504,
       body: { error: "catalog_read_timeout" },
     });
+    const view = renderHook(() => useConversationCatalog(true));
     await act(async () => {
-      await expect(refreshConversationCatalog()).rejects.toMatchObject({
-        code: "catalog_read_timeout",
+      await expect(refreshConversationCatalog({ joinPending: true })).rejects.toMatchObject({
+        status: 504,
       });
     });
-    expect(bridge.request).toHaveBeenCalledTimes(reads + 2);
-    expect(view.result.current.sessions[0]?.id).toBe("initial");
+    expect(bridge.request).toHaveBeenCalledTimes(1);
+    expect(view.result.current.sessions).toHaveLength(0);
+    expect(view.result.current.usable).toBe(false);
     expect(view.result.current.error).toMatchObject({ code: "catalog_read_timeout" });
-    expect(view.result.current.usable).toBe(true);
+    await advanceTime(1_999);
+    expect(bridge.request).toHaveBeenCalledTimes(1);
+    await advanceTime(1);
+    expect(bridge.request).toHaveBeenCalledTimes(2);
+    expect(view.result.current.ready).toBe(true);
+    expect(view.result.current.error).toBeUndefined();
+  });
+
+  it("does not automatically retry a directory that exceeds the read limit", async () => {
+    vi.useFakeTimers();
+    const { bridge } = fixture();
+    vi.mocked(bridge.request).mockResolvedValueOnce({
+      status: 413,
+      body: { error: "response_too_large" },
+    });
+    const view = renderHook(() => useConversationCatalog(true));
+    await act(async () => {
+      await expect(refreshConversationCatalog({ joinPending: true })).rejects.toMatchObject({
+        status: 413,
+      });
+    });
+    expect(view.result.current.error).toMatchObject({ status: 413 });
+    await advanceTime(60_000);
+    expect(bridge.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the failure deadline and pending retry when the runtime boot changes", async () => {
+    const { bridge, emit } = fixture();
+    const view = renderHook(() => useConversationCatalog(true));
+    await act(async () => {
+      await refreshConversationCatalog({ joinPending: true });
+    });
+    expect(view.result.current.ready).toBe(true);
+    const baseline = await bridge.subscribe("", undefined);
+    vi.useFakeTimers();
+    const reads = vi.mocked(bridge.request).mock.calls.length;
+    vi.mocked(bridge.request)
+      .mockResolvedValueOnce({ status: 504, body: { error: "catalog_read_timeout" } })
+      .mockResolvedValue(catalog("new-runtime"));
+    act(() => emit(catalogInvalidation(1)));
+    await advanceTime(40);
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 1);
+    const next = {
+      ...baseline.events[0],
+      runtimeBootId: "new-boot",
+      epoch: "new-epoch",
+      cursor: "new-epoch:0",
+    };
+    vi.mocked(bridge.subscribe).mockResolvedValue({
+      ...baseline,
+      cursor: "new-epoch:0",
+      events: [next],
+    });
+    await act(async () => emit(next));
+    expect(view.result.current.sessions).toEqual([]);
+    await advanceTime(40);
+    expect(view.result.current.sessions[0]?.id).toBe("new-runtime");
+    await advanceTime(60_000);
+    expect(view.result.current.error).toBeUndefined();
+    expect(bridge.request).toHaveBeenCalledTimes(reads + 2);
   });
 
   it("stops after three busy reads and retains the previous rows", async () => {
@@ -383,12 +583,15 @@ describe("desktop conversation catalog", () => {
     const { bridge } = fixture();
     const view = renderHook(() => useConversationCatalog(true));
     await waitFor(() => expect(view.result.current.sessions[0]?.id).toBe("initial"));
-    const failure = new Error("catalog storage unavailable");
-    vi.mocked(bridge.request).mockRejectedValueOnce(failure);
-    await act(async () => {
-      await expect(refreshConversationCatalog()).rejects.toBe(failure);
+    vi.mocked(bridge.request).mockResolvedValueOnce({
+      status: 413,
+      body: { error: "response_too_large" },
     });
-    expect(view.result.current.error).toBe(failure);
+    await act(async () => {
+      await expect(refreshConversationCatalog()).rejects.toMatchObject({ status: 413 });
+    });
+    const failure = view.result.current.error;
+    expect(failure).toMatchObject({ status: 413 });
     vi.mocked(bridge.request).mockResolvedValue({ status: 409, body: { error: "operation_busy" } });
     await act(async () => {
       await expect(refreshConversationCatalog()).rejects.toMatchObject({ code: "operation_busy" });
@@ -771,7 +974,8 @@ describe("desktop conversation catalog", () => {
     expect(second.result.current.usable).toBe(true);
     expect(second.result.current.ready).toBe(false);
     await act(async () => reject(new Error("storage unavailable")));
-    await waitFor(() => expect(second.result.current.error).toBeInstanceOf(Error));
+    expect(second.result.current.error).toBeUndefined();
+    expect(second.result.current.refreshing).toBe(false);
     expect(second.result.current.sessions).toBe(rows);
     expect(second.result.current.usable).toBe(true);
     expect(second.result.current.ready).toBe(false);
@@ -903,6 +1107,14 @@ describe("desktop conversation catalog", () => {
       const { bridge } = fixture();
       const view = renderHook(() => useConversationCatalog(true, true));
       await waitFor(() => expect(view.result.current.ready).toBe(true));
+      vi.useFakeTimers();
+      vi.mocked(bridge.request).mockResolvedValueOnce({
+        status: 504,
+        body: { error: "catalog_read_timeout" },
+      });
+      await act(async () => {
+        await expect(refreshConversationCatalog()).rejects.toMatchObject({ status: 504 });
+      });
       vi.mocked(bridge.request).mockResolvedValue({ status, body: { error: "forbidden" } });
       await act(async () => {
         await expect(refreshConversationCatalog()).rejects.toMatchObject({ status });
@@ -913,6 +1125,9 @@ describe("desktop conversation catalog", () => {
         ready: false,
         accessDenied: true,
       });
+      const deniedReads = vi.mocked(bridge.request).mock.calls.length;
+      await advanceTime(60_000);
+      expect(bridge.request).toHaveBeenCalledTimes(deniedReads);
       vi.mocked(bridge.request).mockResolvedValue(catalog("authorized-again"));
       await act(async () => {
         await refreshConversationCatalog();

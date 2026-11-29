@@ -149,6 +149,7 @@ describe("SessionDirectory", () => {
       errors: {},
       loading: false,
       refreshing: false,
+      catalogRefreshing: false,
       ready: true,
       usable: true,
       historyRevision: 0,
@@ -163,6 +164,7 @@ describe("SessionDirectory", () => {
       select: vi.fn(),
       selectionVersion: () => 0,
       refresh: vi.fn().mockResolvedValue(undefined),
+      retryCatalogRead: vi.fn().mockResolvedValue(undefined),
       retryWorkspaces: vi.fn(),
     };
     vi.mocked(useSessionHub).mockImplementation(() => ({
@@ -512,7 +514,8 @@ describe("SessionDirectory", () => {
     const retry = tree.getAllByRole("button", { name: tr("sessions.retry") });
     expect(retry).toHaveLength(1);
     fireEvent.click(retry[0]);
-    expect(hub.refresh).toHaveBeenCalledOnce();
+    expect(hub.refresh).toHaveBeenCalledWith({ skipCatalogRead: true });
+    expect(hub.retryCatalogRead).toHaveBeenCalledOnce();
   });
 
   it("keeps empty source notices in the scroll tree and honors installation, host and Agent filters", () => {

@@ -11,6 +11,7 @@ import {
   statSync,
   symlinkSync,
   truncateSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -144,14 +145,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
-  if(mode==='steer-rollover') {
-   const gate = process.env.PARITY_RESULT_GATE;
+  if(mode==='steer-rollover' || mode==='queue-append') {
+   const gate = mode==='queue-append'
+    ? process.env.PARITY_RESULT_GATE+'.'+frame.uuid
+    : process.env.PARITY_RESULT_GATE;
    const release = () => {
     if(!fs.existsSync(gate)) return;
     watching.close();
     finish();
    };
    const watching = fs.watch(require('node:path').dirname(gate),{persistent:false},release);
+   if(mode==='queue-append') fs.writeFileSync(gate+'.ready','ready');
    release();
   } else if(['steer','stage-next-settings'].includes(mode)) { const timer=setInterval(()=>{if(fs.existsSync(process.env.PARITY_RESULT_GATE)){clearInterval(timer);finish();}},10).unref(); } else finish();
  }
@@ -279,7 +283,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     makeOwner,
     owner: makeOwner(),
     frames,
-    releaseResult: () => writeFileSync(resultGate, "go"),
+    waitForResultGate: (turnId: string) => {
+      const ready = deferred<void>();
+      const mark = `${resultGate}.${turnId}.ready`;
+      const observe = () => {
+        if (!existsSync(mark)) return;
+        watcher.close();
+        ready.resolve();
+      };
+      const watcher = watch(root, { persistent: false }, observe);
+      cleanups.push(() => watcher.close());
+      observe();
+      return ready.promise;
+    },
+    releaseResult: (turnId?: string) =>
+      writeFileSync(turnId ? `${resultGate}.${turnId}` : resultGate, "go"),
     setExternalOwner: (id: string | null) => {
       externalOwner = id;
     },
@@ -2449,6 +2467,142 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("appends to the same managed queue when a turn has advanced the live revision", async () => {
+      const firstTurnId = randomUUID();
+      const firstFinished = deferred<void>();
+      const queuedFinished = deferred<void>();
+      let queuedTurnId: string | undefined;
+      const f = fixture("2.1.286", 0, "queue-append", (live) => {
+        if (live.status !== "idle") return;
+        if (live.turnId === firstTurnId) firstFinished.resolve();
+        if (queuedTurnId && live.turnId === queuedTurnId) queuedFinished.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      const idle = await f.owner.live(sessionId, true);
+      await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+      await f.waitForResultGate(firstTurnId);
+      const running = await f.owner.live(sessionId, true);
+      expect(running.status).toBe("running");
+      expect(Number(running.revision)).toBeGreaterThan(Number(idle.revision));
+      expect(idle.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+      expect(running.queueAppendScope).toBe(idle.queueAppendScope);
+
+      const baseRequest = {
+        operation: "queue-add",
+        sessionId,
+        deviceId: "browser-device-a",
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: idle.revision,
+        experimentalEnabled: true,
+        text: "Follow-up input",
+      };
+      const request = {
+        ...baseRequest,
+        requestId: randomUUID(),
+        expectedQueueAppendScope: idle.queueAppendScope,
+      };
+      await expect(f.owner.request({ ...baseRequest, requestId: randomUUID() })).rejects.toThrow(
+        "stale-Claude-revision",
+      );
+      await expect(
+        f.owner.request({
+          ...request,
+          requestId: randomUUID(),
+          expectedQueueAppendScope: "a".repeat(64),
+          expectedRevision: running.revision,
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      const result = await f.owner.request(request);
+      expect(result).toMatchObject({
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId: request.requestId,
+        runtimeBootId: f.owner.bootId,
+        sessionId,
+      });
+      expect(await f.owner.request(request)).toEqual(result);
+      await expect(f.owner.request({ ...request, text: "Different input" })).rejects.toThrow(
+        "request-id-reused-with-different-input",
+      );
+      await expect(
+        f.owner.request({ ...request, requestId: randomUUID(), runtimeBootId: randomUUID() }),
+      ).rejects.toThrow("invalid-managed-control");
+      const state = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
+      expect(state.work).toMatchObject([
+        { input: "Follow-up input", originRequestId: request.requestId, status: "pending" },
+      ]);
+      await expect(
+        f.owner.request({
+          ...baseRequest,
+          operation: "queue-delete",
+          requestId: randomUUID(),
+          queuedSubmissionId: state.work[0].id,
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      const inputs = () =>
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map(({ uuid, message }) => ({ uuid, content: message.content }));
+      const firstInput = { uuid: firstTurnId, content: "First turn" };
+      expect(inputs()).toEqual([firstInput]);
+      f.releaseResult(firstTurnId);
+      await firstFinished.promise;
+
+      const permit = await prepare(f.owner, sessionId);
+      queuedTurnId = permit.requestId;
+      expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true });
+      await f.waitForResultGate(permit.requestId);
+      f.releaseResult(permit.requestId);
+      await queuedFinished.promise;
+      await expect(dispatch(f.owner, permit)).rejects.toThrow();
+      expect((await next(f.owner, sessionId)).next).toBeNull();
+      expect(inputs()).toEqual([
+        firstInput,
+        { uuid: permit.requestId, content: "Follow-up input" },
+      ]);
+    });
+
+    it("rejects an original managed queue append after a native owner takes over in the same workspace", async () => {
+      const firstTurnId = randomUUID();
+      const finished = deferred<void>();
+      const f = fixture("2.1.286", 0, "ordinary", (live) => {
+        if (live.status === "idle" && live.turnId === firstTurnId) finished.resolve();
+      });
+      const { sessionId, sourceSessionId } = await create(f.owner);
+      const original = await f.owner.live(sessionId, true);
+      expect(original.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+      await control(f.owner, sessionId, "send", {
+        requestId: firstTurnId,
+        text: "First turn",
+      });
+      await finished.promise;
+
+      f.setExternalOwner(sourceSessionId);
+      await expect(
+        f.owner.request({
+          operation: "queue-add",
+          sessionId,
+          deviceId: "browser-device-a",
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: original.revision,
+          expectedQueueAppendScope: original.queueAppendScope,
+          requestId: randomUUID(),
+          experimentalEnabled: true,
+          text: "Do not switch owners",
+        }),
+      ).rejects.toThrow("stale-Claude-revision");
+      expect(await f.owner.live(sessionId, true)).toMatchObject({
+        workspaceId: original.workspaceId,
+        executionMode: "claude-managed",
+        executionLocation: "external",
+        queueAppendScope: null,
+      });
+      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+      expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+    });
+
     it("prepares queued input without a user frame and dispatches exactly once with original receipt settlement", async () => {
       const f = fixture();
       const created = await create(f.owner);
@@ -3412,6 +3566,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         accepted: false,
         controlOutcome: "not-dispatched",
         error: "control-preflight-rejected",
+        reason: "stale-Claude-revision",
         publicInputHash: "d".repeat(64),
       });
       expect(

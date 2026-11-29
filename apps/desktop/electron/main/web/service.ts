@@ -32,6 +32,7 @@ import {
   type SessionProviderCapabilities,
   type SessionAttachmentKinds,
   type SessionQueueItemActions,
+  type ScopeWorkspace,
 } from "@agentkib/runtime-protocol";
 import {
   historyInputHash,
@@ -82,8 +83,10 @@ import {
   pendingInteractionRefusal,
   projectQueueActionAck,
   refusedReceiptReason,
-  serialQueueTransactionReason,
+  queueActionRefusal,
   stopRefusal,
+  validateSessionActionSnapshot,
+  type SessionActionSnapshot,
 } from "./session-control-reasons";
 import {
   ControlOutcomeFences,
@@ -112,7 +115,17 @@ import {
   sendAdmissionRefusal,
 } from "./continuation-reason";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
-import { fileReferencePath, fileReferenceTargets } from "./markdown-links";
+import {
+  readScopeRegistry,
+  reservedPreviewPorts,
+  resolveArtifactPage,
+  resolveArtifactReference,
+  startFilePreviewServer,
+  workspaceFileLease,
+  workspaceFileScope,
+  type WorkspaceFileLease,
+} from "./workspace-file-scope";
+import type { HostScopeReplica } from "./scope-replica";
 import {
   describePendingInteractions,
   resolvePendingInteractionDecision,
@@ -219,6 +232,7 @@ function managedActionInputHash(operation: string, body: Record<string, unknown>
   const fields = [
     "sessionId",
     "expectedRevision",
+    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
     "text",
     "attachmentIds",
     "resourceIds",
@@ -748,6 +762,7 @@ export class WebAccessService {
        */
       computerName?: () => Promise<string | undefined>;
       workspaceRequest?: () => Promise<{ id: string; name: string; path: string }[]>;
+      scopeReplica?: () => HostScopeReplica | undefined;
       supportsCatalogScope?: boolean;
       notificationPolicy?: NotificationPolicyStore;
       onNotificationRead?: (sessionId: string, resultId: string) => void;
@@ -866,22 +881,39 @@ export class WebAccessService {
     ) {
       const body = input as Record<string, unknown>;
       const sessionId = this.field(body.sessionId);
-      const scope = await this.localArtifactScope(sessionId);
+      const lease = await this.workspaceFileLease();
+      const { scope } = await this.localArtifactScope(sessionId, lease);
       await this.startDesktopPreview();
       const artifacts = this.desktopArtifacts;
       if (!artifacts) throw new Error(REMOTE_ERROR_CODES.previewUnavailable);
-      if (body.operation === "files")
-        return artifacts.list(
+      if (body.operation === "files") {
+        const result = await artifacts.list(
           scope,
           body.directoryId === undefined ? undefined : this.field(body.directoryId),
+          lease,
         );
-      if (body.operation === "file-text")
-        return artifacts.readText(scope, this.field(body.artifactId), this.field(body.revision));
-      return artifacts.issueTicket(scope, {
-        artifactId: this.field(body.artifactId),
-        expectedRevision: this.field(body.revision),
-        download: body.download === true,
-      });
+        if (lease) await lease.confirm();
+        return result;
+      }
+      if (body.operation === "file-text") {
+        const result = await artifacts.readText(
+          scope,
+          this.field(body.artifactId),
+          this.field(body.revision),
+          lease,
+        );
+        if (lease) await lease.confirm();
+        return result;
+      }
+      return artifacts.issueTicket(
+        scope,
+        {
+          artifactId: this.field(body.artifactId),
+          expectedRevision: this.field(body.revision),
+          download: body.download === true,
+        },
+        lease,
+      );
     }
     const body = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
     const operation = String(body.operation);
@@ -1049,14 +1081,14 @@ export class WebAccessService {
       }
     }
   }
-  private async localArtifactScope(sessionId: string) {
+  private async localArtifactScope(sessionId: string, view?: WorkspaceFileLease | "verified") {
     const session = await this.catalogSession(sessionId);
-    if (
-      session?.agent !== "claude-code" ||
-      !(await this.registeredWorkspaces()).some((row) => row.id === session.workspace_id)
-    )
+    if (session?.agent !== "claude-code")
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
-    return { deviceId: CLAUDE_LOCAL_OWNER, sessionId, workspaceId: session.workspace_id };
+    const { workspace_id: workspaceId } = session;
+    const root = (await this.fileWorkspaces(view)).find((row) => row.id === workspaceId)?.path;
+    if (!root) throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+    return { scope: { deviceId: CLAUDE_LOCAL_OWNER, sessionId, workspaceId }, root };
   }
   private isFullAccess(device?: WebDevice) {
     return this.options.mode !== "lan" && device?.accessMode === "full";
@@ -2168,7 +2200,7 @@ export class WebAccessService {
     const result = this.status();
     try {
       if (this.options.mode === "lan" || !this.codexSessionRequest) return result;
-      result.workspaces = await this.registeredWorkspaces();
+      result.workspaces = await this.workspaceDetails();
     } catch {
       /* Settings remain available when the runtime is offline. */
     }
@@ -3019,55 +3051,32 @@ export class WebAccessService {
             ancestors: artifacts.frameAncestors(),
           }),
           authorize: (deviceId) => this.livePreviewAllowed(deviceId),
-          reservedPorts: () => this.ownPorts(),
+          reservedPorts: () =>
+            reservedPreviewPorts(this.config.port, this.previewServer, this.desktopPreviewServer),
         });
-    const server = createServer((req, res) => {
-      const handled =
-        live && LivePreviewService.owns(req.url)
-          ? live.handle(req, res)
-          : artifacts.handle(req, res);
-      void handled.catch((error: unknown) => {
-        const known =
-          error instanceof ArtifactError || error instanceof LivePreviewError ? error : undefined;
-        if (!res.headersSent)
-          this.json(res, known?.status ?? 500, {
-            error: known?.message ?? REMOTE_ERROR_CODES.previewFailed,
-          });
-        else res.destroy();
-      });
-    });
-    server.headersTimeout = 10_000;
-    server.requestTimeout = 120_000;
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("preview_start_failed");
-    const previewOrigin = `http://127.0.0.1:${address.port}`;
+    const { server, previewOrigin } = await startFilePreviewServer(
+      () => artifacts,
+      live,
+      this.json.bind(this),
+    );
     artifacts = new ArtifactService({
       bytesPerSecond: this.config.previewBytesPerSecond,
       allowHttpLoopback: true,
       appOrigin: (!desktop && this.config.externalOrigin) || `http://127.0.0.1:${this.config.port}`,
       previewOrigin,
       desktopAppOrigin: desktop ? this.options.desktopOrigin : undefined,
-      authorize: async (scope) => {
+      workspaceLease: this.workspaceFileLease,
+      authorize: async (scope, verifyRegistry, lease) => {
         try {
+          const view = verifyRegistry || !lease ? "verified" : lease;
           if (scope.deviceId === CLAUDE_LOCAL_OWNER) {
-            const verified = await this.localArtifactScope(this.field(scope.sessionId));
+            const { scope: verified, root } = await this.localArtifactScope(
+              this.field(scope.sessionId),
+              view,
+            );
             if (verified.workspaceId !== scope.workspaceId)
               throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-            const root = (await this.registeredWorkspaces()).find(
-              (row) => row.id === verified.workspaceId,
-            );
-            if (!root) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-            return {
-              root: root.path,
-              epoch: digest(`${this.bootId}|${root.path}|${scope.sessionId}`),
-            };
+            return { root, epoch: digest(`${this.bootId}|${root}|${scope.sessionId}`) };
           }
           const credential =
             scope.deviceId === this.localDevice.id
@@ -3075,7 +3084,7 @@ export class WebAccessService {
               : this.credentials.find((c) => c.device.id === scope.deviceId);
           if (!credential) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
           this.grant(credential.hash, REMOTE_CAPABILITIES.device.files);
-          const roots = await this.fileRoots(credential.device);
+          const roots = await this.fileRoots(credential.device, view);
           const root = roots.find((item) => item.id === scope.workspaceId);
           if (!root) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
           this.grant(credential.hash, REMOTE_CAPABILITIES.device.files);
@@ -3106,15 +3115,6 @@ export class WebAccessService {
       this.livePreview = live;
     }
   }
-  /** Loopback ports of AgentKib's own listeners, which the web preview never opens. */
-  private ownPorts(): number[] {
-    const ports = [this.config.port];
-    for (const server of [this.previewServer, this.desktopPreviewServer]) {
-      const address = server?.address();
-      if (address && typeof address !== "string") ports.push(address.port);
-    }
-    return ports;
-  }
   /** Checked again on every proxied request: full access with advanced control. */
   private livePreviewAllowed(deviceId: string) {
     const credential = this.credentials.find(
@@ -3128,70 +3128,67 @@ export class WebAccessService {
       this.controlsEnabled(undefined, device)
     );
   }
-  private async fileRoots(device?: WebDevice) {
-    const workspaces = await this.registeredWorkspaces();
+  private fileWorkspaces(view?: WorkspaceFileLease | "verified") {
+    return view === "verified"
+      ? this.registeredWorkspaces()
+      : (view?.workspaces ?? this.workspaceDetails());
+  }
+  private async fileRoots(device: WebDevice, view?: WorkspaceFileLease | "verified") {
     return [
-      ...workspaces.filter(
+      ...(await this.fileWorkspaces(view)).filter(
         (w) => this.isFullAccess(device) || this.config.allowedWorkspaceIds?.includes(w.id),
       ),
       ...(this.config.extraRoots ?? []),
     ];
   }
-  private async registeredWorkspaces(
-    reserved = false,
-  ): Promise<{ id: string; name: string; path: string }[]> {
-    // Workspace registration is read by the main runtime worker, independently
-    // of the dedicated execution worker's control admission and long requests.
+  private async registeredWorkspaces(reserved = false) {
+    const replica = this.options.scopeReplica?.();
+    if (replica) return (await readScopeRegistry(replica, true)).workspaces;
+    return this.workspaceDetails(reserved);
+  }
+  private async workspaceDetails(reserved = false) {
     if (this.options.workspaceRequest) return this.options.workspaceRequest();
-    const catalog = (await this.scopeCatalog(reserved)) as {
-      workspaces?: { id: string; name: string; path: string }[];
-    };
+    const catalog = (await this.scopeCatalog(reserved)) as { workspaces?: ScopeWorkspace[] };
     return catalog.workspaces ?? [];
   }
-  private async fileScopeFor(device: WebDevice, workspaceId: string) {
-    if (!(await this.fileRoots(device)).some((w) => w.id === workspaceId))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    return { deviceId: device.id, workspaceId };
-  }
-  /** 供有副作用的调用方使用（如签发预览票据）：await 之后必须立刻确认授权仍然有效。 */
-  private async fileScope(hash: string, workspaceId: string) {
-    const scope = await this.fileScopeFor(
-      this.grant(hash, REMOTE_CAPABILITIES.device.files),
-      workspaceId,
-    );
-    this.grant(hash, REMOTE_CAPABILITIES.device.files);
-    return scope;
-  }
+  private workspaceFileLease = (verified = false) =>
+    workspaceFileLease(this.options.scopeReplica?.(), verified);
   private async files(res: ConversationResponse, hash: string, path: string, url: URL) {
-    // 这里全是只读操作：开始时授权一次，响应前再确认一次。期间被撤销的设备
-    // 拿不到任何数据，中间步骤无需反复重查。
-    const device = this.grant(hash, REMOTE_CAPABILITIES.device.files);
-    const result = await this.readFiles(device, path, url);
-    const current = this.grant(hash, REMOTE_CAPABILITIES.device.files);
+    const grant = () => this.grant(hash, REMOTE_CAPABILITIES.device.files);
+    const device = grant();
+    const lease =
+      path === REMOTE_ROUTE.filesWorkspaces ? undefined : await this.workspaceFileLease();
+    const result = await this.readFiles(device, path, url, lease).catch(async (error: unknown) => {
+      if (lease) await lease.confirm();
+      grant();
+      throw error;
+    });
     if (path === REMOTE_ROUTE.diff && url.searchParams.get("context") === "1") {
+      const current = grant();
       const workspaceId = this.field(url.searchParams.get("workspaceId"));
       if (!(await this.workspaceAllowed(workspaceId, current, this.admission)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-      if (this.grant(hash, REMOTE_CAPABILITIES.device.files) !== current)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      if (grant() !== current) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     }
+    if (lease) await lease.confirm();
+    grant();
     return this.json(res, 200, result);
   }
-  private async readFiles(device: WebDevice, path: string, url: URL): Promise<unknown> {
+  private async readFiles(device: WebDevice, path: string, url: URL, lease?: WorkspaceFileLease) {
     if (path === REMOTE_ROUTE.filesWorkspaces) {
       const roots = await this.fileRoots(device);
       return { workspaces: roots.map(({ id, name }) => ({ id, name })) };
     }
     const workspaceId = this.field(url.searchParams.get("workspaceId"));
-    const scope = await this.fileScopeFor(device, workspaceId);
-    let result: unknown;
+    const roots = await this.fileRoots(device, lease);
+    const scope = workspaceFileScope(device.id, workspaceId, roots);
     if (path === REMOTE_ROUTE.diff) {
       if (!(await this.workspaceAllowed(workspaceId, device, this.admission)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       const kind = url.searchParams.get("kind") ?? "worktree";
       if (!["worktree", "staged", "commit"].includes(kind))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidDiffKind);
-      result = await this.runtime({
+      return this.runtime({
         operation: "diff",
         workspaceId,
         kind,
@@ -3199,56 +3196,44 @@ export class WebAccessService {
         oid: url.searchParams.get("oid") ?? undefined,
         ...(url.searchParams.get("context") === "1" ? { context: true } : {}),
       });
-    } else {
-      const artifacts = this.artifactsFor(scope.deviceId);
-      if (!artifacts) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.previewUnavailable);
-      if (path === REMOTE_ROUTE.filesList)
-        result = await artifacts.list(scope, url.searchParams.get("directoryId") ?? undefined);
-      else if (path === REMOTE_ROUTE.filesText)
-        result = await artifacts.readText(
-          scope,
-          this.field(url.searchParams.get("artifactId")),
-          url.searchParams.get("revision") ?? undefined,
-        );
-      else if (path === REMOTE_ROUTE.artifacts || path === REMOTE_ROUTE.artifactsResolve) {
-        const sessionId = this.field(url.searchParams.get("sessionId"));
-        const catalog = (await this.scopeCatalog()) as {
-          sessions: { id: string; workspace_id: string }[];
-        };
-        if (!catalog.sessions.some((s) => s.id === sessionId && s.workspace_id === workspaceId))
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionWorkspaceMismatch);
-        const directory = await this.sessionDirectory(sessionId);
-        if (path === REMOTE_ROUTE.artifactsResolve) {
-          // 手机点开回复里的一个文件引用。找不到或不允许读取都返回 null，不区分原因。
-          const reference = fileReferencePath(this.field(url.searchParams.get("reference"), 4096));
-          const [artifact] = reference
-            ? await artifacts.resolveReferences(scope, [reference], directory)
-            : [];
-          result = { artifact: artifact ?? null };
-        } else {
-          // 只要这一页的文件引用，不为下一页保留游标，免得挤掉客户端翻页用的游标。
-          const page = (await this.runtime({
-            operation: "events",
-            sessionId,
-            limit: 50,
-            cursor: url.searchParams.get("cursor") ?? undefined,
-            retainCursor: false,
-          })) as { events: { content?: string }[]; next_cursor?: string };
-          // 同一个文件常被反复提到。去重后再截到上限，引用多的一页也不会整页失败。
-          const refs = [
-            ...new Set(page.events.flatMap((event) => fileReferenceTargets(event.content ?? ""))),
-          ].slice(0, 100);
-          const found = await artifacts.resolveReferences(scope, refs, directory);
-          result = {
-            artifacts: found.filter(
-              (item, index) => found.findIndex((other) => other.id === item.id) === index,
-            ),
-            next_cursor: page.next_cursor,
-          };
-        }
-      } else throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
     }
-    return result;
+    const artifacts = this.artifactsFor(scope.deviceId);
+    if (!artifacts) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.previewUnavailable);
+    if (path === REMOTE_ROUTE.filesList)
+      return artifacts.list(scope, url.searchParams.get("directoryId") ?? undefined, lease);
+    if (path === REMOTE_ROUTE.filesText)
+      return artifacts.readText(
+        scope,
+        this.field(url.searchParams.get("artifactId")),
+        url.searchParams.get("revision") ?? undefined,
+        lease,
+      );
+    if (path !== REMOTE_ROUTE.artifacts && path !== REMOTE_ROUTE.artifactsResolve)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
+    const sessionId = this.field(url.searchParams.get("sessionId"));
+    const catalog = (await this.scopeCatalog()) as {
+      sessions: { id: string; workspace_id: string }[];
+    };
+    if (!catalog.sessions.some((s) => s.id === sessionId && s.workspace_id === workspaceId))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionWorkspaceMismatch);
+    const directory = await this.sessionDirectory(sessionId);
+    if (path === REMOTE_ROUTE.artifactsResolve)
+      return resolveArtifactReference(
+        artifacts,
+        scope,
+        this.field(url.searchParams.get("reference"), 4096),
+        directory,
+        lease,
+      );
+    // 只要这一页的文件引用，不为下一页保留游标，免得挤掉客户端翻页用的游标。
+    const page = (await this.runtime({
+      operation: "events",
+      sessionId,
+      limit: 50,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+      retainCursor: false,
+    })) as { events: { content?: string }[]; next_cursor?: string };
+    return resolveArtifactPage(artifacts, scope, page, directory, lease);
   }
   /**
    * 会话的工作目录，只用来摆放回复里的相对路径，不扩大文件授权。
@@ -3944,7 +3929,9 @@ export class WebAccessService {
     const artifacts = this.artifactsFor(deviceId);
     if (artifacts) {
       try {
-        directory = await artifacts.list(scope, directoryId);
+        const lease = await this.workspaceFileLease();
+        directory = await artifacts.list(scope, directoryId, lease);
+        if (lease) await lease.confirm();
       } catch (error) {
         if (error instanceof ArtifactError) throw new HttpError(error.status, error.code);
         throw error;
@@ -4763,7 +4750,6 @@ export class WebAccessService {
       device,
       sessionId,
       requestId,
-      legacyCodex,
       prior,
       publicInputHash,
     } = admission;
@@ -4815,19 +4801,15 @@ export class WebAccessService {
       { operation: "live", sessionId, experimentalEnabled: true },
       undefined,
       true,
-    )) as { revision: number; runtimeBootId: string; status?: string; executionMode?: string };
+    )) as SessionActionSnapshot;
     dispatch.executionMode = snapshot.executionMode;
-    if (
-      (operation !== "resume" && snapshot.revision !== body.expectedRevision) ||
-      !snapshot.runtimeBootId
-    )
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-    if (
-      policy.idleExecutionMode &&
-      (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode)
-    )
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-    if (operation === "queue-add" && legacyCodex && snapshot.status !== "running")
+    const expectedQueueAppendScope = validateSessionActionSnapshot(
+      admission,
+      snapshot,
+      policy,
+      capabilities.executionMode,
+    );
+    if (operation === "queue-add" && admission.legacyCodex && snapshot.status !== "running")
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
     const params: Record<string, unknown> & { runtimeBootId: string } = {
       operation,
@@ -4836,6 +4818,7 @@ export class WebAccessService {
       deviceId: device.id,
       expectedRevision: body.expectedRevision,
       runtimeBootId: snapshot.runtimeBootId,
+      ...(expectedQueueAppendScope ? { expectedQueueAppendScope } : {}),
       experimentalEnabled: true,
       ...(policy.publicReceipt ? { publicInputHash } : {}),
       ...(ownerWaitOnly ? { ownerWaitOnly: true } : {}),
@@ -5117,7 +5100,7 @@ export class WebAccessService {
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
     if (result.accepted !== true) {
       const reason = result.reason ?? result.error;
-      const queueRefusal = serialQueueTransactionReason(operation, dispatch.executionMode, reason);
+      const queueRefusal = queueActionRefusal(operation, dispatch.executionMode, reason);
       const refusal =
         operation === "handover-terminal" ? terminalHandoverRefusal(reason) : undefined;
       if (
@@ -5134,8 +5117,7 @@ export class WebAccessService {
         if (refusal || queueRefusal) control.priorUncertain = false;
         if (dispatch.newlyPinnedDevice)
           await this.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
-        if (queueRefusal)
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed, queueRefusal);
+        if (queueRefusal) throw queueRefusal;
         throw new HttpError(409, refusal ?? continuationPreflightReason(reason));
       }
       throw new HttpError(
@@ -5560,15 +5542,17 @@ export class WebAccessService {
     const limit = Number(url.searchParams.get("limit") ?? "30");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidApprovalAuditQuery);
-    const scope = async () => {
+    const scope = async (captureLease = false) => {
       this.checkPairedHostScope(hash);
       const boot = this.bootId;
       const device = this.grant(hash);
       const readerScope = this.readerScope();
+      const lease =
+        captureLease && hash !== "desktop-local" ? await this.workspaceFileLease(true) : undefined;
       const workspaces =
         hash === "desktop-local"
           ? undefined
-          : (await this.registeredWorkspaces(true))
+          : (lease?.workspaces ?? (await this.registeredWorkspaces(true)))
               .filter(
                 (item) =>
                   this.isFullAccess(device) ||
@@ -5582,9 +5566,9 @@ export class WebAccessService {
           REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
           REMOTE_ERROR_CODES.accessChanged,
         );
-      return { boot, readerScope, device, workspaces };
+      return { snapshot: { boot, readerScope, device, workspaces }, lease };
     };
-    const initial = await scope();
+    const { snapshot: initial, lease } = await scope(true);
     const result = await this.requestSession({
       operation: "approval-audit-list",
       ...(before !== null ? { before } : {}),
@@ -5597,7 +5581,8 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidApprovalAuditQuery);
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.approvalAuditUnavailable);
     });
-    if (JSON.stringify(initial) !== JSON.stringify(await scope()))
+    if (lease) await lease.confirm();
+    if (JSON.stringify(initial) !== JSON.stringify((await scope()).snapshot))
       throw new HttpError(
         REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
         REMOTE_ERROR_CODES.accessChanged,
@@ -5616,12 +5601,16 @@ export class WebAccessService {
       this.config.allowedWorkspaceIds?.includes(workspaceId);
     if (!allowsWorkspace(device))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const lease = workspaceId ? await this.workspaceFileLease(true) : undefined;
     const workspace = workspaceId
-      ? (await this.registeredWorkspaces()).find((item) => item.id === workspaceId)
+      ? (lease?.workspaces ?? (await this.registeredWorkspaces())).find(
+          (item) => item.id === workspaceId,
+        )
       : undefined;
     if (workspaceId && !workspace)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const canonical = workspace ? await realpath(workspace.path).catch(() => undefined) : undefined;
+    if (lease) await lease.confirm();
     const pathKey = (path: string) =>
       process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
     const current =
@@ -7537,16 +7526,25 @@ export class WebAccessService {
           control,
         );
       if (path === REMOTE_ROUTE.artifactTickets) {
-        const scope = await this.fileScope(hash, this.field(body.workspaceId));
+        const workspaceId = this.field(body.workspaceId);
+        const device = this.grant(hash, REMOTE_CAPABILITIES.device.files);
+        const lease = await this.workspaceFileLease(true);
+        const roots = await this.fileRoots(device, lease);
+        const scope = workspaceFileScope(device.id, workspaceId, roots);
+        this.grant(hash, REMOTE_CAPABILITIES.device.files);
         const artifacts = this.artifactsFor(scope.deviceId);
         if (!artifacts) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.previewUnavailable);
-        const result = await artifacts.issueTicket(scope, {
-          artifactId: this.field(body.artifactId),
-          ...(body.expectedRevision !== undefined
-            ? { expectedRevision: this.field(body.expectedRevision) }
-            : {}),
-          download: body.download === true,
-        });
+        const result = await artifacts.issueTicket(
+          scope,
+          {
+            artifactId: this.field(body.artifactId),
+            ...(body.expectedRevision !== undefined
+              ? { expectedRevision: this.field(body.expectedRevision) }
+              : {}),
+            download: body.download === true,
+          },
+          lease,
+        );
         this.grant(hash, REMOTE_CAPABILITIES.device.files);
         return this.json(res, 200, result);
       }
@@ -8644,7 +8642,7 @@ export class WebAccessService {
       }
       const options = await this.sessionCreationOptions(agent, workspaceId);
       const device = this.grant(hash, permission);
-      const workspaces = device.manage === true ? await this.registeredWorkspaces() : [];
+      const workspaces = device.manage === true ? await this.workspaceDetails() : [];
       const current = this.grant(hash, permission);
       const allowed = workspaces.filter(
         (w) => this.isFullAccess(current) || this.config.allowedWorkspaceIds?.includes(w.id),
@@ -8949,6 +8947,8 @@ export class WebAccessService {
       const stopBackpressure = () => unavailable(REMOTE_ERROR_CODES.streamBackpressure, true);
       this.streams.set(res, { hash, sessionId, evict: unavailable });
       const write = async (frame: string) => {
+        let notice: Promise<void> | undefined;
+        while ((notice = this.options.scopeReplica?.()?.pendingRegistrationNotice)) await notice;
         authorized();
         if (closed || res.destroyed || res.writableEnded) return;
         if (res.write(frame)) return;
@@ -9272,7 +9272,6 @@ export class WebAccessService {
         if (recheckReadScope) await recheckReadScope();
         if (closed) return;
         authorized();
-        // Baseline/replay precedes notifications that arrived while subscribe was resolving.
         const pending = queue.splice(0);
         queuedBytes = 0;
         if (sessionId) for (const event of [...subscription.events, ...pending]) enqueue(event);

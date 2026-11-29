@@ -1,9 +1,11 @@
-import type {
-  ManagedAgent,
-  SessionApprovalAuditContext,
-  SessionApprovalAuditDecision,
+import {
+  REMOTE_ERROR_CONTRACT,
+  type ManagedAgent,
+  type SessionApprovalAuditContext,
+  type SessionApprovalAuditDecision,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import { RpcFault } from "../rpc";
 import type { SessionApprovalAuditStore } from "./approval-audit";
 import { interactionEvidence } from "./interaction-evidence";
 import { classifyInteractionRisk } from "./interaction-risk";
@@ -262,6 +264,15 @@ function isExpired(value: unknown): boolean {
   return typeof value === "string" && expiredReasons.has(value.toLowerCase().replace(/[ _]/g, "-"));
 }
 
+function decisionFailure(error: unknown): "denied" | "expired" | undefined {
+  const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
+  if (error instanceof RpcFault && error.code === denial.rpcCode) {
+    const data = record(error.data);
+    if (data?.detail === denial.detail && data.stage === "not-dispatched") return "denied";
+  }
+  if (error instanceof Error && isExpired(error.message)) return "expired";
+}
+
 function controlOutcome(
   operation: ApprovalAuditOperation,
   request: ControlRequest,
@@ -310,8 +321,8 @@ export async function recordApprovalDecision<T>(
     }
     return result;
   } catch (error) {
-    if (entry?.created && error instanceof Error && isExpired(error.message))
-      await audit.finish(entry.id, "expired").catch(() => undefined);
+    const outcome = entry?.created && decisionFailure(error);
+    if (outcome) await audit.finish(entry.id, outcome).catch(() => undefined);
     throw error;
   }
 }

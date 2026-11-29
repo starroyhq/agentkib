@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { restrictRemotePath } from "../../remote-tls";
+import type { ManagedAttributionChange } from "../../scope-versions";
 import { uuidPattern } from "./claude-quit-evidence";
 import {
   validClaudeReconcileFailure,
@@ -49,17 +50,38 @@ export type ClaudeRecord = {
   nativeTitle?: string;
 };
 
+export function claudeRecordScope(record: ClaudeRecord | null) {
+  return (
+    record && {
+      agent: "claude-code",
+      workspace_id: record.workspaceId,
+      nativeId: record.nativeId,
+      independent: !record.released || !record.adopted,
+    }
+  );
+}
+
 /** Write the host snapshot atomically after the caller verifies the private directory. */
 export function writeClaudeRecord(
   target: string,
   record: ClaudeRecord,
-  onReplaced?: () => void,
+  onReplaced?: (change: ManagedAttributionChange) => void,
 ): void {
   if (existsSync(target)) {
     const info = lstatSync(target);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
   }
   const directory = path.dirname(target);
+  const nativeIds = [record.nativeId];
+  if (onReplaced) {
+    try {
+      const previous = readClaudeRecord(target, record.id)?.nativeId;
+      if (previous && previous !== record.nativeId) nativeIds.push(previous);
+    } catch {
+      // Replacing unreadable metadata still changes the exact record's binding.
+    }
+  }
+  const reportReplacement = () => onReplaced?.({ sessions: [record.id], nativeIds });
   const temporary = path.join(directory, `.${randomUUID()}.tmp`);
   let fd: number | undefined;
   let replaced = false;
@@ -92,13 +114,13 @@ export function writeClaudeRecord(
     if (replaced)
       try {
         // Readers can already see the replacement even if directory durability failed.
-        onReplaced?.();
+        reportReplacement();
       } catch {
         // Preserve the original filesystem error and the caller's receipt outcome.
       }
     throw error;
   }
-  onReplaced?.();
+  reportReplacement();
 }
 
 export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {

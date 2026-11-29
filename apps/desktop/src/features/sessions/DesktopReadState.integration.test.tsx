@@ -168,7 +168,8 @@ describe("actual desktop reader read-state integration", () => {
     const f = setup({ warnings: ["TRANSCRIPT_SCAN_BUDGET"] });
     const { focus, viewport } = await conversation(f.client);
     expect(screen.getByText("Actual terminal result")).toBeVisible();
-    expect(screen.getByText(/TRANSCRIPT_SCAN_BUDGET/)).toBeVisible();
+    expect(screen.getByText("Showing partial history")).toBeVisible();
+    expect(screen.queryByText(/TRANSCRIPT_SCAN_BUDGET/)).toBeNull();
 
     focus.mockReturnValue(true);
     fireEvent.focus(window);

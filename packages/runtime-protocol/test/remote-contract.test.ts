@@ -28,6 +28,8 @@ import {
   REMOTE_VERSIONS,
   REMOTE_WORKER_REPORT_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
+  SESSION_HISTORY_LIMITS,
+  SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type SessionReconciliation,
   type RemoteErrorRetry,
@@ -47,6 +49,11 @@ import type { ConversationEventPage } from "../../web-client/src/conversation-ev
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("peer history uses a 2 MiB page and the 640 KiB shared message budget", () => {
+  assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
+  assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
+});
 
 type SessionStateSample = {
   access: { status: string; sessionStateVersion?: 1; sessionStateProviders?: string[] };

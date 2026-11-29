@@ -126,6 +126,13 @@ export const REMOTE_CAPABILITIES = {
   ],
 } as const;
 
+export const SESSION_MESSAGE_LIMITS = {
+  legacyCharacters: 16000,
+  legacyBytes: 16384,
+  bytes: 655360,
+  requestBodyBytes: 4194304,
+} as const;
+
 export const REMOTE_CONVERSATION_EVENTS = {
   userMessage: {
     kind: "user-message",
@@ -1561,6 +1568,10 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
     "end-process": "endProcess",
     fork: "fork",
   },
+} as const;
+
+export const SESSION_HISTORY_LIMITS = {
+  pageBytes: 2097152,
 } as const;
 
 export const REMOTE_ROUTE_BASE = "/api/web/v1" as const;

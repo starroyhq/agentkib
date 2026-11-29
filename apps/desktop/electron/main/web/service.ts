@@ -32,6 +32,7 @@ import {
   type SessionProviderCapabilities,
   type SessionAttachmentKinds,
   type SessionQueueItemActions,
+  type ScopeWorkspace,
 } from "@agentkib/runtime-protocol";
 import {
   historyInputHash,
@@ -3139,15 +3140,12 @@ export class WebAccessService {
   }
   private async registeredWorkspaces(reserved = false) {
     const replica = this.options.scopeReplica?.();
-    return replica
-      ? (await readScopeRegistry(replica, true)).workspaces
-      : this.workspaceDetails(reserved);
+    if (replica) return (await readScopeRegistry(replica, true)).workspaces;
+    return this.workspaceDetails(reserved);
   }
   private async workspaceDetails(reserved = false) {
     if (this.options.workspaceRequest) return this.options.workspaceRequest();
-    const catalog = (await this.scopeCatalog(reserved)) as {
-      workspaces?: { id: string; name: string; path: string }[];
-    };
+    const catalog = (await this.scopeCatalog(reserved)) as { workspaces?: ScopeWorkspace[] };
     return catalog.workspaces ?? [];
   }
   private workspaceFileLease = (verified = false) =>

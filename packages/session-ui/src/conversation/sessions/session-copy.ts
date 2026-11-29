@@ -850,31 +850,29 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code could not authenticate: it is not logged in, or the API key was rejected. Run claude in a terminal on this computer and log in with /login. For an API key, put it in the env block of ~/.claude/settings.json or configure apiKeyHelper. Variables exported in your shell profile usually do not reach AgentKib (for example when it is opened from the Dock). After fixing it, send again; AgentKib starts Claude Code with the new settings.",
     "claude-command-clear":
-      "/clear moves Claude Code to a new session that AgentKib cannot follow. This message was not sent. For an empty context, start a new session; this one is kept. To free up context, use /compact.",
+      "/clear moves Claude Code to a new session that AgentKib cannot follow. For an empty context, start a new session; this one is kept. To free up context, use /compact.",
     "claude-command-background":
-      "/loop and /batch start background work that AgentKib cannot supervise. This message was not sent. Add follow-up messages to Queued messages, or use a persistent goal.",
+      "/loop and /batch start background work that AgentKib cannot supervise. Add follow-up messages to Queued messages, or use a persistent goal.",
     "claude-command-goal":
-      "Claude Code's /goal keeps working without AgentKib knowing. This message was not sent. Use AgentKib's persistent goal instead.",
+      "Claude Code's /goal keeps working without AgentKib knowing. Use AgentKib's persistent goal instead.",
     "claude-command-rename":
-      "/rename changes only the name in Claude Code, not the one in AgentKib. This message was not sent. Rename the session in AgentKib instead.",
+      "/rename changes only the name in Claude Code, not the one in AgentKib. Rename the session in AgentKib instead.",
     "claude-command-settings":
-      "/model and /effort with an argument change only the running process, which AgentKib cannot keep. This message was not sent. Change the model or reasoning effort in Session settings.",
+      "/model and /effort with an argument change only the running process, which AgentKib cannot keep. Change the model or reasoning effort in Session settings.",
     "claude-command-owner-only":
-      "This command can change Claude Code settings or files on this computer, so it only runs from AgentKib on this computer or a terminal. This message was not sent.",
+      "This command can change Claude Code settings or files on this computer, so it only runs from AgentKib on this computer or a terminal.",
     "claude-model-unsupported":
       "Session settings support only the models they list, and this one is not listed. The model was not changed. Use a listed model, by its name or full model ID.",
     "claude-effort-unsupported":
       "Reasoning effort can be only low, medium, high, xhigh, or max, and only a level the selected model supports. Session settings were not changed; choose a level in Session settings.",
     "codex-command-agentkib":
-      "AgentKib stands in for this Codex command with its own action, which is not available right now. This message was not sent. Wait for the current turn to end, or check this device's permissions on this computer.",
-    "codex-command-arguments":
-      "In AgentKib this command takes no argument. This message was not sent. Send it without the argument.",
+      "AgentKib stands in for this Codex command with its own action, which is not available right now.",
+    "codex-command-arguments": "In AgentKib this command takes no argument.",
     "codex-command-new":
-      "/new and /clear move the Codex terminal to a new conversation. For an empty context, start a new session in AgentKib; this one is kept. This message was not sent.",
+      "/new and /clear move the Codex terminal to a new conversation. For an empty context, start a new session in AgentKib; this one is kept.",
     "codex-command-review":
-      "/review takes one branch, tag or commit, such as /review main, or nothing to review the uncommitted changes. This message was not sent.",
-    "codex-command-terminal":
-      "This command works only in Codex's terminal interface. This message was not sent.",
+      "/review takes one branch, tag or commit, such as /review main, or nothing to review the uncommitted changes.",
+    "codex-command-terminal": "This command works only in Codex's terminal interface.",
     permission_denied:
       "This browser needs the corresponding permission. Grant it in AgentKib on this computer.",
   },
@@ -1028,31 +1026,29 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code の認証に失敗しました。ログインしていないか、API キーが拒否されています。このコンピューターのターミナルで claude を実行し、/login でログインしてください。API キーを使う場合は ~/.claude/settings.json の env に書くか、apiKeyHelper を設定してください。シェルの設定ファイルで export した変数は、通常 AgentKib には届きません（Dock から開いた場合など）。修正したらそのまま再送信してください。AgentKib が新しい設定で Claude Code を起動します。",
     "claude-command-clear":
-      "/clear を実行すると Claude Code は新しい会話に切り替わり、AgentKib は追従できません。このメッセージは送信されていません。空のコンテキストが必要な場合は新しい会話を開始してください（この会話は残ります）。コンテキストを空けるだけなら /compact を使えます。",
+      "/clear を実行すると Claude Code は新しい会話に切り替わり、AgentKib は追従できません。空のコンテキストが必要な場合は新しい会話を開始してください（この会話は残ります）。コンテキストを空けるだけなら /compact を使えます。",
     "claude-command-background":
-      "/loop と /batch は AgentKib が監督できないバックグラウンド作業を開始します。このメッセージは送信されていません。続けて実行したいメッセージは送信待ちキューに追加するか、継続目標を使ってください。",
+      "/loop と /batch は AgentKib が監督できないバックグラウンド作業を開始します。続けて実行したいメッセージは送信待ちキューに追加するか、継続目標を使ってください。",
     "claude-command-goal":
-      "Claude Code の /goal は AgentKib の知らないところで作業を続けます。このメッセージは送信されていません。AgentKib の継続目標を使ってください。",
+      "Claude Code の /goal は AgentKib の知らないところで作業を続けます。AgentKib の継続目標を使ってください。",
     "claude-command-rename":
-      "/rename は Claude Code 内の名前だけを変更し、AgentKib の名前は変わりません。このメッセージは送信されていません。AgentKib で会話の名前を変更してください。",
+      "/rename は Claude Code 内の名前だけを変更し、AgentKib の名前は変わりません。AgentKib で会話の名前を変更してください。",
     "claude-command-settings":
-      "引数付きの /model と /effort は実行中のプロセスだけを変更し、AgentKib には保持されません。このメッセージは送信されていません。会話の設定でモデルまたは推論の強度を変更してください。",
+      "引数付きの /model と /effort は実行中のプロセスだけを変更し、AgentKib には保持されません。会話の設定でモデルまたは推論の強度を変更してください。",
     "claude-command-owner-only":
-      "このコマンドはこのコンピューター上の Claude Code の設定やファイルを変更する可能性があるため、このコンピューター上の AgentKib またはターミナルからのみ実行できます。このメッセージは送信されていません。",
+      "このコマンドはこのコンピューター上の Claude Code の設定やファイルを変更する可能性があるため、このコンピューター上の AgentKib またはターミナルからのみ実行できます。",
     "claude-model-unsupported":
       "会話の設定で使えるのは一覧にあるモデルだけで、このモデルは一覧にありません。モデルは変更されていません。一覧にあるモデルを、名前か完全なモデル ID で指定してください。",
     "claude-effort-unsupported":
       "推論の強度は low、medium、high、xhigh、max のいずれかで、選択したモデルが対応しているものに限られます。会話の設定は変更されていません。会話の設定で選んでください。",
     "codex-command-agentkib":
-      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、今は使えません。このメッセージは送信されていません。現在のターンが終わるのを待つか、このコンピューターでこのデバイスの権限を確認してください。",
-    "codex-command-arguments":
-      "AgentKib ではこのコマンドは引数を取りません。このメッセージは送信されていません。引数を外して送信してください。",
+      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、今は使えません。",
+    "codex-command-arguments": "AgentKib ではこのコマンドは引数を取りません。",
     "codex-command-new":
-      "/new と /clear は Codex のターミナルを新しい会話に切り替えます。空のコンテキストが必要な場合は AgentKib で新しい会話を開始してください（この会話は残ります）。このメッセージは送信されていません。",
+      "/new と /clear は Codex のターミナルを新しい会話に切り替えます。空のコンテキストが必要な場合は AgentKib で新しい会話を開始してください（この会話は残ります）。",
     "codex-command-review":
-      "/review に指定できるのはブランチ、タグ、コミットのどれか 1 つです（例：/review main）。何も指定しなければ未コミットの変更をレビューします。このメッセージは送信されていません。",
-    "codex-command-terminal":
-      "このコマンドは Codex のターミナル画面でのみ機能します。このメッセージは送信されていません。",
+      "/review に指定できるのはブランチ、タグ、コミットのどれか 1 つです（例：/review main）。何も指定しなければ未コミットの変更をレビューします。",
+    "codex-command-terminal": "このコマンドは Codex のターミナル画面でのみ機能します。",
     permission_denied:
       "このブラウザーには対応する権限が必要です。このコンピューター上の AgentKib で権限を付与してください。",
   },
@@ -1103,9 +1099,9 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "AgentKib could not parse Claude Code's output and stopped the session for safety. Earlier messages were saved (the last few may be missing), and this session is now read-only.",
     "claude-command-owner-only":
-      "This command changes Claude Code settings or files on the computer and isn't available over remote access. The message was not sent.",
+      "This command changes Claude Code settings or files on the computer and isn't available over remote access.",
     "codex-command-agentkib":
-      "AgentKib handles this Codex command with its own control, which is currently unavailable. The message was not sent. Wait for the current turn to end and try again.",
+      "AgentKib handles this Codex command with its own control, which is currently unavailable.",
     permission_denied: "This browser does not have permission for this action.",
   },
   "ja-JP": {
@@ -1117,9 +1113,9 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "Claude Code の出力を解析できなかったため安全のためセッションを停止しました。以前の履歴は保存されており、現在は読み取り専用です。",
     "claude-command-owner-only":
-      "このコマンドはコンピューター上の Claude Code の設定やファイルを変更するため、リモートアクセスからは実行できません。このメッセージは送信されていません。",
+      "このコマンドはコンピューター上の Claude Code の設定やファイルを変更するため、リモートアクセスからは実行できません。",
     "codex-command-agentkib":
-      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、現在は利用できません。このメッセージは送信されていません。現在のターンが終わってから再試行してください。",
+      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、現在は利用できません。",
     permission_denied: "このブラウザーにはこの操作の権限がありません。",
   },
 };

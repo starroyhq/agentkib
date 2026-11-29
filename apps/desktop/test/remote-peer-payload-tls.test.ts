@@ -1,29 +1,24 @@
 // @vitest-environment node
 
 import { appendFileSync } from "node:fs";
-import * as protocol from "@agentkib/runtime-protocol";
+import { PEER_RESPONSE_CAPABILITIES, REMOTE_CONVERSATION_EVENTS } from "@agentkib/runtime-protocol";
 import { expect, it } from "vitest";
 import { SESSION_AGENTS } from "../../../packages/backend/src/session-readers";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
 import { parseRemoteCatalog, parseRemoteEvents } from "../src/features/remote/remote-payload";
 import { peerFixture } from "./fixtures/remote-peer-tls";
 
-const accepts = {
-  agents: SESSION_AGENTS,
-  eventKinds: Object.values(protocol.REMOTE_CONVERSATION_EVENTS).map(({ kind }) => kind),
-};
-const payloadDeclarations = Object.hasOwn(protocol, "PEER_RESPONSE_CAPABILITIES");
-const agentsPendingParserSupport = new Set(["cursor", "deepseek-harness"]);
-
 it("carries each indexed Agent through TLS to the catalog parser", async () => {
   const f = await peerFixture();
   const existing = f.store.sessions.get(f.sessionId);
-  expect(existing).not.toBeNull();
-  for (const agent of SESSION_AGENTS.filter((agent) => agent !== existing?.agent)) {
+  if (!existing) throw new Error("Missing synthetic session");
+  const expected = [{ id: f.sessionId, agent: existing.agent, workspace_id: f.workspaceId }];
+  for (const agent of SESSION_AGENTS.filter((agent) => agent !== existing.agent)) {
+    const nativeRef = `fixture-${agent}`;
     f.store.sessions.sync(f.workspaceId, agent, [
       {
         agent,
-        native_ref: `fixture-${agent}`,
+        native_ref: nativeRef,
         title: `Fixture ${agent}`,
         created_at: null,
         updated_at: null,
@@ -35,26 +30,20 @@ it("carries each indexed Agent through TLS to the catalog parser", async () => {
         availability: "metadata-only",
       },
     ]);
+    expected.push({
+      id: f.store.sessions.id(agent, nativeRef),
+      agent,
+      workspace_id: f.workspaceId,
+    });
   }
 
-  const catalog = (await f.exchange({ op: "catalog", accepts })) as {
-    workspaces: unknown[];
-    sessions: { id: string; agent: string; workspace_id: string }[];
-  };
-  expect(catalog.sessions.map(({ agent }) => agent).sort()).toEqual([...SESSION_AGENTS].sort());
-  if (payloadDeclarations)
-    expect(parseRemoteCatalog(catalog).sessions.map(({ id }) => id)).toEqual(
-      catalog.sessions.map(({ id }) => id),
-    );
-  for (const session of catalog.sessions) {
-    const parseSession = () => parseRemoteCatalog({ ...catalog, sessions: [session] }).sessions;
-    if (!payloadDeclarations && agentsPendingParserSupport.has(session.agent))
-      expect(parseSession).toThrow("REMOTE_INVALID_RESPONSE");
-    else
-      expect(parseSession()).toMatchObject([
-        { id: session.id, agent: session.agent, workspace_id: f.workspaceId },
-      ]);
-  }
+  const catalog = await f.exchange({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  const parsed = parseRemoteCatalog(catalog);
+  expect(
+    parsed.sessions
+      .map(({ id, agent, workspace_id }) => ({ id, agent, workspace_id }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  ).toEqual(expected.sort((a, b) => a.id.localeCompare(b.id)));
 });
 
 it("carries all conversation event kinds from native history through TLS to the history parser", async () => {
@@ -89,22 +78,20 @@ it("carries all conversation event kinds from native history through TLS to the 
     session_id: f.sessionId,
     cursor: null,
     limit: 50,
-    accepts,
+    accepts: PEER_RESPONSE_CAPABILITIES,
   })) as ConversationEventPage;
-  expect(page.events.map(({ kind }) => kind).sort()).toEqual([...accepts.eventKinds].sort());
-  const boundary = protocol.REMOTE_CONVERSATION_EVENTS.compactionBoundary.kind;
-  expect(page.events.find(({ kind }) => kind === boundary)).toMatchObject({
-    timestamp,
-    compaction_trigger: "unknown",
-  });
-  if (payloadDeclarations)
-    expect(parseRemoteEvents(page).events).toContainEqual(
-      expect.objectContaining({ kind: boundary, timestamp, compaction_trigger: "unknown" }),
-    );
-  for (const event of page.events) {
-    const parseEvent = () => parseRemoteEvents({ ...page, events: [event] }).events;
-    if (!payloadDeclarations && event.kind === boundary)
-      expect(parseEvent).toThrow("REMOTE_INVALID_RESPONSE");
-    else expect(parseEvent()).toMatchObject([{ id: event.id, kind: event.kind }]);
-  }
+  const parsed = parseRemoteEvents(page);
+  expect(parsed.events.map(({ kind }) => kind).sort()).toEqual(
+    [...PEER_RESPONSE_CAPABILITIES.eventKinds].sort(),
+  );
+  expect(parsed.events.map(({ id, kind }) => ({ id, kind }))).toEqual(
+    page.events.map(({ id, kind }) => ({ id, kind })),
+  );
+  expect(parsed.events).toContainEqual(
+    expect.objectContaining({
+      kind: REMOTE_CONVERSATION_EVENTS.compactionBoundary.kind,
+      timestamp,
+      compaction_trigger: "unknown",
+    }),
+  );
 });

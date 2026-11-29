@@ -12,6 +12,24 @@ const readState = {
   latestResult: null,
 };
 
+function observeRequestSignal(operation: string) {
+  const started = Promise.withResolvers<AbortSignal>();
+  peerWire.requestStarted = (request, signal) => {
+    if (request.op === operation) started.resolve(signal);
+  };
+  return started.promise;
+}
+
+function holdBind() {
+  const started = Promise.withResolvers<string>();
+  const binding = Promise.withResolvers<"listen" | "fail">();
+  peerWire.beforeListen = async (address) => {
+    started.resolve(address);
+    if ((await binding.promise) === "fail") throw new Error("fixture bind failed");
+  };
+  return { started: started.promise, finish: binding.resolve };
+}
+
 it("persists a revocation before disconnecting an admitted directory request", async () => {
   const f = await peerFixture();
   const gate = holdReply("catalog");
@@ -70,6 +88,30 @@ it("keeps an old request disconnected when the same device is paired again", asy
   await expect(f.history()).resolves.toMatchObject({ events: expect.any(Array) });
 });
 
+it("refuses a history reply from the replaced grant without disconnecting its socket first", async () => {
+  const f = await peerFixture();
+  const [original] = (await peerStatus(f.host)).authorized;
+  const started = observeRequestSignal("events");
+  const gate = holdReply("events");
+  const reply = f.history().catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.settled, reply])).toMatchObject({
+      result: { events: expect.any(Array) },
+    });
+    const signal = await started;
+    const grantId = await f.approveViewer();
+    expect(grantId).not.toBe(original.grant_id);
+    expect((await peerStatus(f.host)).authorized).toMatchObject([
+      { id: f.viewer.id, grant_id: grantId },
+    ]);
+    expect(signal.aborted).toBe(false);
+  } finally {
+    gate.send();
+  }
+  expect(await reply).toMatchObject({ message: "REMOTE_REVOKED" });
+  await expect(f.history()).resolves.toMatchObject({ events: expect.any(Array) });
+});
+
 it.each(["catalog", "events", "read-state-update"])(
   "disconnects an admitted %s request when sharing stops",
   async (operation) => {
@@ -111,18 +153,37 @@ it.each(["catalog", "events", "read-state-update"])(
 
 it("disconnects a heartbeat already waiting for its reply when the device is revoked", async () => {
   const f = await peerFixture();
-  const started = Promise.withResolvers<AbortSignal>();
-  peerWire.requestStarted = (request, signal) => {
-    if (request.op === "heartbeat") started.resolve(signal);
-  };
+  const started = observeRequestSignal("heartbeat");
   const reply = f.exchange({ op: "heartbeat" }).catch((error: unknown) => error);
-  const signal = await Promise.race([started.promise, reply]);
+  const signal = await Promise.race([started, reply]);
   expect(signal).toBeInstanceOf(AbortSignal);
   expect((signal as AbortSignal).aborted).toBe(false);
   await f.host.request({ operation: "revoke", id: f.viewer.id });
   expect((signal as AbortSignal).aborted).toBe(true);
   expect(await reply).toMatchObject({ message: "REMOTE_OFFLINE" });
   await expect(f.exchange({ op: "heartbeat" })).rejects.toThrow("REMOTE_REVOKED");
+});
+
+it("refuses a waiting heartbeat after replacing the grant on its connected socket", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const f = await peerFixture();
+  const [original] = (await peerStatus(f.host)).authorized;
+  const started = observeRequestSignal("heartbeat");
+  const reply = f.exchange({ op: "heartbeat" }).catch((error: unknown) => error);
+  const signal = await Promise.race([started, reply]);
+  expect(signal).toBeInstanceOf(AbortSignal);
+  const grantId = await f.approveViewer();
+  expect(grantId).not.toBe(original.grant_id);
+  expect(f.readHostConfig().authorized[f.viewer.id]).toMatchObject({ grant_id: grantId });
+  expect((signal as AbortSignal).aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(await reply).toMatchObject({ message: "REMOTE_REVOKED" });
+
+  const nextStarted = observeRequestSignal("heartbeat");
+  const next = f.exchange({ op: "heartbeat" });
+  expect(await Promise.race([nextStarted, next])).toBeInstanceOf(AbortSignal);
+  await vi.advanceTimersByTimeAsync(5000);
+  await expect(next).resolves.toMatchObject({ capabilities: expect.arrayContaining(["events"]) });
 });
 
 it.each(["disconnect", "remove"])(
@@ -248,4 +309,64 @@ it("keeps a prior device revocation when a stop-sharing request is also pending"
   await revocation;
   expect(await stopping).toMatchObject({ local: { enabled: false }, authorized: [] });
   expect(Object.keys(f.readHostConfig().authorized)).toEqual([]);
+});
+
+const nextAddress = "192.168.20.10:39092";
+
+it("records the approved grant while a replacement listener is binding", async () => {
+  const f = await peerFixture({ pair: false });
+  const { id } = (await f.exchange({
+    op: "pair",
+    code: await f.generateCode(),
+    name: "Fixture viewer",
+  })) as { id: string };
+  const gate = holdBind();
+  const switching = f.configureHost(true, nextAddress).catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.started, switching])).toBe(nextAddress);
+    const approved = await f.host.request({ operation: "approve", id });
+    expect(approved).toMatchObject({
+      local: { enabled: true, address: f.address },
+      authorized: [{ id: f.viewer.id, grant_id: id }],
+    });
+    expect(f.readHostConfig()).toMatchObject({
+      enabled: true,
+      address: f.address,
+      authorized: { [f.viewer.id]: { grant_id: id } },
+    });
+  } finally {
+    gate.finish("listen");
+    await switching;
+  }
+  // The current listener change commits the configuration captured before binding.
+  expect(await switching).toMatchObject({
+    local: { enabled: true, address: nextAddress },
+    pending: [],
+    authorized: [],
+  });
+  expect(f.readHostConfig()).toMatchObject({ enabled: true, address: nextAddress });
+  expect(f.readHostConfig().authorized).toEqual({});
+});
+
+it("keeps a durable revocation when the replacement listener fails to bind", async () => {
+  const f = await peerFixture();
+  const gate = holdBind();
+  const switching = f.configureHost(true, nextAddress).catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.started, switching])).toBe(nextAddress);
+    await f.host.request({ operation: "revoke", id: f.viewer.id });
+    expect((await peerStatus(f.host)).authorized).toEqual([]);
+    expect(f.readHostConfig().authorized).toEqual({});
+  } finally {
+    gate.finish("fail");
+    await switching;
+  }
+  expect(await switching).toMatchObject({ message: "fixture bind failed" });
+  expect(await peerStatus(f.host)).toMatchObject({
+    local: { enabled: true, address: f.address },
+    authorized: [],
+  });
+  expect(f.readHostConfig()).toMatchObject({ enabled: true, address: f.address });
+  expect(f.readHostConfig().authorized).toEqual({});
+  await expect(f.catalog()).rejects.toThrow("REMOTE_REVOKED");
 });

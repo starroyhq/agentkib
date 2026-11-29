@@ -343,6 +343,7 @@ export async function peerFixture({
     readHostConfig() {
       return JSON.parse(readFileSync(path.join(root, "remote", "devices.json"), "utf8")) as {
         enabled: boolean;
+        address: string | null;
         authorized: Record<string, { grant_id: string }>;
       };
     },

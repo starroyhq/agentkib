@@ -35,11 +35,12 @@ function directory() {
 function digest(value: Buffer) {
   return createHash("sha256").update(value).digest("hex");
 }
-async function readLegacyHistoryFrame(
+async function exchangeFixtureFrame(
   viewer: RemoteTlsIdentity,
   address: string,
   hostId: string,
-): Promise<unknown> {
+  request: Record<string, unknown>,
+): Promise<Buffer> {
   const [host, port] = address.split(":");
   const socket = tls.connect({
     ...viewer.clientOptions,
@@ -47,24 +48,40 @@ async function readLegacyHistoryFrame(
     port: Number(port),
     servername: "agentkib.local",
   });
-  socket.setTimeout(5000, () => socket.destroy(new Error("TLS history test timed out")));
+  socket.setTimeout(5000, () => socket.destroy(new Error("TLS frame test timed out")));
   try {
     await once(socket, "secureConnect");
     expect(digest(socket.getPeerCertificate(true).raw)).toBe(hostId);
-    const data = Buffer.from(
-      JSON.stringify({ version: 1, request: { op: "events", session_id: "synthetic", limit: 50 } }),
-    );
+    const data = Buffer.from(JSON.stringify({ version: 1, request }));
     const header = Buffer.alloc(4);
     header.writeUInt32BE(data.length);
     socket.write(Buffer.concat([header, data]));
     const chunks: Buffer[] = [];
     for await (const chunk of socket) chunks.push(Buffer.from(chunk));
-    const frame = Buffer.concat(chunks);
-    expect(frame.readUInt32BE(0)).toBe(frame.length - 4);
-    return JSON.parse(frame.subarray(4).toString("utf8")) as unknown;
+    return Buffer.concat(chunks);
   } finally {
     socket.destroy();
   }
+}
+
+function decodeFixtureFrame(frame: Buffer): unknown {
+  expect(frame.length).toBeGreaterThanOrEqual(4);
+  expect(frame.readUInt32BE(0)).toBe(frame.length - 4);
+  return JSON.parse(frame.subarray(4).toString("utf8")) as unknown;
+}
+
+async function readLegacyHistoryFrame(
+  viewer: RemoteTlsIdentity,
+  address: string,
+  hostId: string,
+): Promise<unknown> {
+  return decodeFixtureFrame(
+    await exchangeFixtureFrame(viewer, address, hostId, {
+      op: "events",
+      session_id: "synthetic",
+      limit: 50,
+    }),
+  );
 }
 
 function windowsAcl(file: string, isDirectory: boolean) {
@@ -129,16 +146,23 @@ describe("peer TLS transport limits", () => {
     return { host, viewer, listener, request };
   }
 
-  it("reports an oversized response as offline and keeps the listener available", async () => {
+  it("writes no frame for an oversized response and keeps the listener available", async () => {
+    const oversized = { data: "x".repeat(4 * 1024 * 1024) };
     const handle = vi
       .fn<RemoteTlsRequestHandler>()
-      .mockResolvedValueOnce({ data: "x".repeat(4 * 1024 * 1024) })
+      .mockResolvedValueOnce(oversized)
+      .mockResolvedValueOnce(oversized)
       .mockResolvedValueOnce({ ok: true });
     const peer = await fixture(handle);
     try {
+      const wire = await exchangeFixtureFrame(peer.viewer, peer.listener.address, peer.host.id, {
+        op: "catalog",
+      });
+      expect(wire).toHaveLength(0);
+      expect(handle).toHaveBeenCalledTimes(1);
       await expect(peer.request()).rejects.toThrow("REMOTE_OFFLINE");
       await expect(peer.request()).resolves.toEqual({ ok: true });
-      expect(handle).toHaveBeenCalledTimes(2);
+      expect(handle).toHaveBeenCalledTimes(3);
     } finally {
       await peer.listener.close();
     }
@@ -148,9 +172,17 @@ describe("peer TLS transport limits", () => {
     const handle = vi.fn<RemoteTlsRequestHandler>().mockResolvedValue({ ok: true });
     const peer = await fixture(handle);
     try {
-      await expect(peer.request({ op: "catalog", data: "x".repeat(16 * 1024) })).rejects.toThrow(
-        "REMOTE_OFFLINE",
+      const oversized = { op: "catalog", data: "x".repeat(16 * 1024) };
+      const wire = await exchangeFixtureFrame(
+        peer.viewer,
+        peer.listener.address,
+        peer.host.id,
+        oversized,
       );
+      expect(decodeFixtureFrame(wire)).toEqual({ version: 1, error: "limit" });
+      expect(handle).not.toHaveBeenCalled();
+      await expect(peer.request(oversized)).rejects.toThrow("REMOTE_OFFLINE");
+      expect(handle).not.toHaveBeenCalled();
       await expect(peer.request()).resolves.toEqual({ ok: true });
       expect(handle).toHaveBeenCalledTimes(1);
     } finally {

@@ -1,7 +1,32 @@
 // @vitest-environment node
 
+import { readFileSync, renameSync } from "node:fs";
+import { basename } from "node:path";
+import { parseAst } from "vite";
 import { expect, it, vi } from "vitest";
 import { holdReply, peerFixture, peerStatus, peerWire } from "./fixtures/remote-peer-tls";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, renameSync: vi.fn(fs.renameSync) };
+});
+
+function persistedConfigurations() {
+  return vi
+    .mocked(renameSync)
+    .mock.calls.filter(
+      ([, target]) => typeof target === "string" && basename(target) === "devices.json",
+    ).length;
+}
+
+function observeListenerChecks() {
+  const interval = vi.spyOn(globalThis, "setInterval");
+  return async () => {
+    const check = interval.mock.calls.findLast(([, delay]) => delay === 30_000)?.[0];
+    if (!check) throw new Error("Missing periodic peer listener check");
+    await check();
+  };
+}
 
 const readState = {
   source: "agentkib" as const,
@@ -267,24 +292,67 @@ it("drops a directory reply from a closed host and restores sharing on restart",
 });
 
 it.each(["no interface", "listen failed"])(
-  "records that startup disables saved sharing when %s",
+  "preserves saved sharing and retries the listener when startup has %s",
   async (failure) => {
     const f = await peerFixture();
-    expect(f.readHostConfig().enabled).toBe(true);
+    const initialConfig = f.readHostConfig();
+    const before = persistedConfigurations();
+    const checkListener = observeListenerChecks();
     const beforeListen = vi.fn(() => {
       throw new Error("fixture bind failed");
     });
     if (failure === "no interface") peerWire.hasInterface = false;
     else peerWire.beforeListen = beforeListen;
-    expect((await f.restartHost()).local.enabled).toBe(false);
-    expect(f.readHostConfig().enabled).toBe(false);
+
+    expect((await f.restartHost()).local).toMatchObject({
+      enabled: true,
+      address: f.address,
+      listening: false,
+    });
+    expect(f.readHostConfig()).toEqual(initialConfig);
+    expect(persistedConfigurations()).toBe(before);
     expect(beforeListen).toHaveBeenCalledTimes(failure === "listen failed" ? 1 : 0);
+    await expect(f.catalog()).rejects.toThrow("REMOTE_OFFLINE");
+
     peerWire.hasInterface = true;
     peerWire.beforeListen = undefined;
-    expect((await f.restartHost()).local.enabled).toBe(false);
-    await expect(f.catalog()).rejects.toThrow("REMOTE_OFFLINE");
+    await checkListener();
+    expect((await peerStatus(f.host)).local).toMatchObject({
+      enabled: true,
+      address: f.address,
+      listening: true,
+    });
+    expect(f.readHostConfig()).toEqual(initialConfig);
+    await expect(f.catalog()).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
   },
 );
+
+it("releases and resumes the same listener when its interface disappears and returns", async () => {
+  const f = await peerFixture();
+  const checkListener = observeListenerChecks();
+  expect((await f.restartHost()).local).toMatchObject({ listening: true });
+  const initialConfig = f.readHostConfig();
+
+  peerWire.hasInterface = false;
+  await checkListener();
+  expect((await peerStatus(f.host)).local).toMatchObject({
+    enabled: true,
+    address: f.address,
+    listening: false,
+  });
+  expect(f.readHostConfig()).toEqual(initialConfig);
+  await expect(f.catalog()).rejects.toThrow("REMOTE_OFFLINE");
+
+  peerWire.hasInterface = true;
+  await checkListener();
+  expect((await peerStatus(f.host)).local).toMatchObject({
+    enabled: true,
+    address: f.address,
+    listening: true,
+  });
+  expect(f.readHostConfig()).toEqual(initialConfig);
+  await expect(f.catalog()).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
+});
 
 it("records the pending approval boundary while sharing is closing", async () => {
   const f = await peerFixture({ pair: false });
@@ -313,23 +381,70 @@ it("keeps a prior device revocation when a stop-sharing request is also pending"
 
 const nextAddress = "192.168.20.10:39092";
 
-it.each(["memory", "disk"])(
-  "preserves a committed revocation in %s on a successful listener switch",
-  async (storage) => {
-    const f = await peerFixture();
-    await f.host.request({ operation: "revoke", id: f.viewer.id });
-    const switched = await f.configureHost(true, nextAddress);
-    expect(switched.local).toMatchObject({ enabled: true, address: nextAddress });
-    if (storage === "memory") {
-      expect((await peerStatus(f.host)).authorized).toEqual([]);
-    } else {
-      expect(f.readHostConfig()).toMatchObject({ enabled: true, address: nextAddress });
-      expect(f.readHostConfig().authorized).toEqual({});
+it("commits two listener configuration requests in order while the first binding is pending", async () => {
+  const f = await peerFixture();
+  const finalAddress = "192.168.20.10:39093";
+  const gate = holdBind();
+  const beforeFirstBind = peerWire.beforeListen!;
+  const secondStarted = Promise.withResolvers<string | null>();
+  peerWire.beforeListen = (address) => {
+    if (address === finalAddress) {
+      secondStarted.resolve(f.readHostConfig().address);
+      return;
     }
-  },
-);
+    return beforeFirstBind(address);
+  };
 
-it("records the approved grant while a replacement listener is binding", async () => {
+  const first = f.configureHost(true, nextAddress).catch((error: unknown) => error);
+  let second: Promise<unknown> | undefined;
+  try {
+    expect(await Promise.race([gate.started, first])).toBe(nextAddress);
+    second = f.configureHost(true, finalAddress).catch((error: unknown) => error);
+    gate.finish("listen");
+    expect(await Promise.race([secondStarted.promise, second])).toBe(nextAddress);
+    expect(await first).toMatchObject({
+      local: { enabled: true, listening: true, address: nextAddress },
+    });
+    expect(await second).toMatchObject({
+      local: { enabled: true, listening: true, address: finalAddress },
+    });
+  } finally {
+    gate.finish("listen");
+    await first;
+    await second;
+  }
+  expect(f.readHostConfig()).toMatchObject({ enabled: true, address: finalAddress });
+  await expect(f.exchange({ op: "catalog" }, f.viewer, finalAddress)).resolves.toMatchObject({
+    sessions: [{ id: f.sessionId }],
+  });
+});
+
+it("keeps a durable revocation when the replacement listener starts", async () => {
+  const f = await peerFixture();
+  const gate = holdBind();
+  const switching = f.configureHost(true, nextAddress).catch((error: unknown) => error);
+  try {
+    expect(await Promise.race([gate.started, switching])).toBe(nextAddress);
+    await f.host.request({ operation: "revoke", id: f.viewer.id });
+    expect((await peerStatus(f.host)).authorized).toEqual([]);
+    expect(f.readHostConfig().authorized).toEqual({});
+  } finally {
+    gate.finish("listen");
+    await switching;
+  }
+  expect(await switching).toMatchObject({
+    local: { enabled: true, address: nextAddress, listening: true },
+    authorized: [],
+  });
+  expect((await peerStatus(f.host)).authorized).toEqual([]);
+  expect(f.readHostConfig()).toMatchObject({
+    enabled: true,
+    address: nextAddress,
+    authorized: {},
+  });
+});
+
+it("keeps the approved grant when a replacement listener starts", async () => {
   const f = await peerFixture({ pair: false });
   const { id } = (await f.exchange({
     op: "pair",
@@ -354,14 +469,18 @@ it("records the approved grant while a replacement listener is binding", async (
     gate.finish("listen");
     await switching;
   }
-  // The current listener change commits the configuration captured before binding.
   expect(await switching).toMatchObject({
-    local: { enabled: true, address: nextAddress },
-    pending: [],
-    authorized: [],
+    local: { enabled: true, address: nextAddress, listening: true },
+    authorized: [{ id: f.viewer.id, grant_id: id }],
   });
-  expect(f.readHostConfig()).toMatchObject({ enabled: true, address: nextAddress });
-  expect(f.readHostConfig().authorized).toEqual({});
+  expect(f.readHostConfig()).toMatchObject({
+    enabled: true,
+    address: nextAddress,
+    authorized: { [f.viewer.id]: { grant_id: id } },
+  });
+  await expect(f.exchange({ op: "catalog" }, f.viewer, nextAddress)).resolves.toMatchObject({
+    sessions: [{ id: f.sessionId }],
+  });
 });
 
 it("keeps a durable revocation when the replacement listener fails to bind", async () => {
@@ -385,4 +504,108 @@ it("keeps a durable revocation when the replacement listener fails to bind", asy
   expect(f.readHostConfig()).toMatchObject({ enabled: true, address: f.address });
   expect(f.readHostConfig().authorized).toEqual({});
   await expect(f.catalog()).rejects.toThrow("REMOTE_REVOKED");
+});
+
+it("combines last-seen writes on both computers and persists grant changes immediately", async () => {
+  vi.useFakeTimers({
+    toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  const f = await peerFixture();
+  const intervals = vi.spyOn(globalThis, "setInterval");
+  const started = observeRequestSignal("heartbeat");
+  const initialHeartbeat = Promise.withResolvers<unknown>();
+  peerWire.afterExchange = (request, outcome) => {
+    if (request.op === "heartbeat") initialHeartbeat.resolve(outcome);
+  };
+  const controller = await f.pairedController();
+  await started;
+  // Control the initial heartbeat explicitly and measure the requests below
+  // without also scheduling the recurring heartbeat.
+  const heartbeat = intervals.mock.calls.findIndex(([, delay]) => delay === 10_000);
+  expect(heartbeat).toBeGreaterThanOrEqual(0);
+  clearInterval(intervals.mock.results[heartbeat]?.value);
+  const before = persistedConfigurations();
+  const viewerLastSeen = f.readViewerConfig().connections[f.hostId]?.last_seen;
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await initialHeartbeat.promise).toMatchObject({ result: expect.any(Object) });
+
+  const catalog = () => controller.request({ operation: "catalog", id: f.hostId });
+  await expect(catalog()).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
+  await vi.advanceTimersByTimeAsync(25_000);
+  await expect(catalog()).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
+  await vi.advanceTimersByTimeAsync(30_000);
+  await expect(catalog()).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
+  const lastSeen = Math.floor(Date.now() / 1_000);
+  expect((await peerStatus(f.host)).authorized).toMatchObject([
+    { id: f.viewer.id, last_seen: lastSeen },
+  ]);
+  expect((await peerStatus(controller)).connections).toMatchObject([
+    { id: f.hostId, last_seen: lastSeen },
+  ]);
+  expect(f.readHostConfig().authorized[f.viewer.id]).toMatchObject({ last_seen: null });
+  expect(f.readViewerConfig().connections[f.hostId]?.last_seen).toBe(viewerLastSeen);
+  expect(persistedConfigurations()).toBe(before);
+
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(persistedConfigurations()).toBe(before + 2);
+  expect(f.readHostConfig().authorized[f.viewer.id]).toMatchObject({ last_seen: lastSeen });
+  expect(f.readViewerConfig().connections[f.hostId]?.last_seen).toBe(lastSeen);
+
+  await catalog();
+  await f.host.request({ operation: "revoke", id: f.viewer.id });
+  expect(persistedConfigurations()).toBe(before + 3);
+  expect(f.readHostConfig().authorized).toEqual({});
+  await controller.request({ operation: "disconnect", id: f.hostId });
+  expect(persistedConfigurations()).toBe(before + 4);
+  expect(f.readViewerConfig().connections[f.hostId]?.status).toBe("disconnected");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(persistedConfigurations()).toBe(before + 4);
+  expect(f.readHostConfig().authorized).toEqual({});
+});
+
+type ConfigAstNode = {
+  type: string;
+  name?: string;
+  operator?: string;
+  key?: ConfigAstNode;
+  argument?: ConfigAstNode;
+  left?: ConfigAstNode;
+  object?: ConfigAstNode;
+  property?: ConfigAstNode;
+};
+
+function targetsConfig(node?: ConfigAstNode): boolean {
+  return (
+    node?.type === "MemberExpression" &&
+    ((node.property?.type === "PrivateIdentifier" && node.property.name === "config") ||
+      targetsConfig(node.object))
+  );
+}
+
+it("assigns the peer configuration only in updateConfig", () => {
+  const source = readFileSync(
+    new URL("../../../packages/backend/src/remote-agent.ts", import.meta.url),
+    "utf8",
+  );
+  const writes: string[] = [];
+  function visit(value: unknown, method: string) {
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, method);
+      return;
+    }
+    if (!value || typeof value !== "object" || !("type" in value)) return;
+    const node = value as ConfigAstNode;
+    if (node.type === "MethodDefinition") method = node.key?.name ?? method;
+    if (
+      (node.type === "AssignmentExpression" && targetsConfig(node.left)) ||
+      ((node.type === "UpdateExpression" ||
+        (node.type === "UnaryExpression" && node.operator === "delete")) &&
+        targetsConfig(node.argument))
+    ) {
+      writes.push(method);
+    }
+    for (const child of Object.values(node)) visit(child, method);
+  }
+  visit(parseAst(source, { lang: "ts" }, "remote-agent.ts"), "<outside method>");
+  expect(writes).toEqual(["updateConfig"]);
 });

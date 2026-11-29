@@ -140,6 +140,31 @@ it("persists only bounded diagnostic metadata and validates exported rows again"
   }
 });
 
+it("records shell environment fallbacks without output or environment values", async () => {
+  const { files, trace } = await fixture();
+  trace.record({
+    kind: "runtime-shell-environment",
+    reason: "timeout",
+    environment: { PATH: "synthetic private value" },
+    stderr: "synthetic shell output",
+  } as LocalRuntimeTraceEvent);
+  await trace.close();
+  expect(JSON.parse((await readFile(files[0]!, "utf8")).trim())).toEqual({
+    v: 1,
+    at: expect.any(Number),
+    kind: "runtime-shell-environment",
+    reason: "timeout",
+  });
+  expect(
+    parseLocalRuntimeTraceRow({
+      v: 1,
+      at: 1,
+      kind: "runtime-shell-environment",
+      reason: "synthetic shell output",
+    }),
+  ).toBeUndefined();
+});
+
 it("retains only fixed Worker operations and reasons in control diagnostics", async () => {
   const { trace, files } = await fixture();
   const base = {

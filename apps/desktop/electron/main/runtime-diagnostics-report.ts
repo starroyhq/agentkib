@@ -141,6 +141,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "delegation-pause": 0,
     "read-deadline": 0,
     "session-scope-shadow": 0,
+    "runtime-shell-environment": 0,
   };
   let ignoredLines = 0;
   let droppedRecords = 0;

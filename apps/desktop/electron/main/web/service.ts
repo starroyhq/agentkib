@@ -145,6 +145,7 @@ import {
   isConversationPath,
   isHistoryReadConversationPath,
   liveMessageLimitBytes,
+  managedActionInputHash,
   projectConversationControlEvent,
   projectMessageTextLimit,
   readConversationJson,
@@ -152,6 +153,8 @@ import {
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
+import { beginShadowRead, shadowCurrentDecision } from "./session-scope-shadow-http";
+import type { SessionScopeShadow } from "./session-scope-shadow";
 import type { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
 import {
@@ -232,57 +235,6 @@ function attachmentInputFormat(
   feature: AttachmentAvailability | undefined,
 ): AttachmentFormat | undefined {
   return format === "dsh" && feature?.attachmentKinds?.image === false ? "link" : format;
-}
-
-/** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
-function managedActionInputHash(operation: string, body: Record<string, unknown>): string {
-  const fields = [
-    "sessionId",
-    "expectedRevision",
-    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
-    "text",
-    "attachmentIds",
-    "resourceIds",
-    "historyReferences",
-    "turnId",
-    "queuedSubmissionId",
-    "queuedSubmissionIds",
-    "name",
-    "model",
-    "effort",
-    "permissionMode",
-    "agentPreset",
-    "mode",
-    "serviceTierId",
-    "policyId",
-    "restoreDefaults",
-    "objective",
-    "intent",
-    "tokenBudget",
-    "handoffConfirmed",
-  ];
-  const canonical = (value: unknown): unknown =>
-    Array.isArray(value)
-      ? value.map(canonical)
-      : value && typeof value === "object"
-        ? Object.fromEntries(
-            Object.entries(value)
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([key, item]) => [key, canonical(item)]),
-          )
-        : value;
-  return createHash("sha256")
-    .update(
-      JSON.stringify(
-        canonical({
-          operation,
-          ...Object.fromEntries(
-            fields.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
-          ),
-        }),
-      ),
-    )
-    .digest("hex");
 }
 
 export function lanAddresses(): Array<{ name: string; address: string }> {
@@ -617,7 +569,6 @@ const WORKSPACE_SCOPED_MODES: readonly string[] = [
   "devin-print",
   "dsh-follower",
 ];
-/** 小于这个大小的回复不压缩，省下的字节抵不过压缩本身。 */
 const TASK_CATALOG_MAX_BYTES = 32 * 1024 * 1024;
 const isAccessLevel = (value: unknown): value is WebAccessLevel =>
   value === "read" || value === "full";
@@ -735,6 +686,7 @@ export class WebAccessService {
       dataDir: string;
       staticDir: string;
       traceRequest?: (event: LocalRuntimeTraceEvent) => void;
+      scopeShadow?: SessionScopeShadow;
       sessionRequest?: (input: HostSessionRequest) => Promise<unknown>;
       historyRequest?: (method: string, params: unknown) => Promise<unknown>;
       /** In-process request fakes can supply only the session targets they implement. */
@@ -1425,6 +1377,10 @@ export class WebAccessService {
           ...responseControlOutcome(control),
         },
       };
+      this.options.scopeShadow?.complete(
+        res,
+        shadowCurrentDecision(response.status, response.body),
+      );
       this.requestTraces.error(res, error, response.status, response.body);
       return response;
     } finally {
@@ -4206,18 +4162,14 @@ export class WebAccessService {
       : this.projectClaudeCapabilities(result, latest, sessionId, verified);
     const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
     const mode = snapshotField(result, "executionMode");
-    return this.json(res, 200, {
+    const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);
+    const live =
+      session.agent !== "antigravity" || !this.options.disabledSessionProviders?.antigravity;
+    const response = {
       ...projected,
-      ...(stillAllowed && typeof mode === "string" && planModes?.includes(mode)
-        ? {
-            planProgress: {
-              live:
-                session.agent !== "antigravity" ||
-                !this.options.disabledSessionProviders?.antigravity,
-            },
-          }
-        : {}),
-    });
+      ...(planProgress && { planProgress: { live } }),
+    };
+    return this.json(res, 200, response, { capabilitiesOutsideScope: !stillAllowed });
   }
 
   private codexPermission(
@@ -6473,10 +6425,13 @@ export class WebAccessService {
     res: ConversationResponse,
     status: number,
     data: unknown,
-    compress = false,
-    maxBytes?: number,
+    options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
-    writeConversationJson(res, status, data, compress, maxBytes);
+    writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
+    this.options.scopeShadow?.complete(
+      res,
+      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
+    );
     this.requestTraces.get(res)?.respond(status, data);
   }
   private grant(
@@ -6491,19 +6446,20 @@ export class WebAccessService {
       | "organize"
       | "settings"
       | "extendedApproval",
+    observeOnly = false,
   ) {
     if (hash === "desktop-local" && this.options.mode !== "lan") return this.localDevice;
     const credential = this.credentials.find((c) => c.hash === hash);
     const expired = credential && this.credentialExpired(credential);
-    if (expired) this.checkCredentialExpiry();
+    if (expired && !observeOnly) this.checkCredentialExpiry();
     if (!this.server || !credential || expired || this.browsers.get(hash)?.ended) {
-      this.endStreams(hash);
+      if (!observeOnly) this.endStreams(hash);
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     }
     if (this.accountLoginRequired()) {
       this.requireCloudLoginContext();
       if (!this.validCloudBinding(credential.account)) {
-        this.endStreams(hash);
+        if (!observeOnly) this.endStreams(hash);
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accountLoginRequired);
       }
     }
@@ -6514,6 +6470,26 @@ export class WebAccessService {
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
     return credential.device;
+  }
+  private shadowSessionRead(
+    res: ConversationResponse,
+    path: string,
+    url: URL,
+    hash: string,
+    codexOnly: boolean,
+  ) {
+    if (this.options.acceptanceSessionId) return;
+    const lan = this.options.mode === "lan";
+    beginShadowRead(this.options.scopeShadow, res, path, url, () => {
+      const device = this.grant(hash, undefined, true);
+      return {
+        stamp: this.grantStamp(hash),
+        workspaces: this.config.allowedWorkspaceIds,
+        allRegistered: this.isFullAccess(device),
+        codexOnly,
+        lan,
+      };
+    });
   }
   private field(value: unknown, max = 256): string {
     if (
@@ -6854,8 +6830,7 @@ export class WebAccessService {
       res,
       200,
       { mimeType: image.mimeType, base64: image.base64 },
-      false,
-      12 * 1024 * 1024,
+      { maxBytes: 12 * 1024 * 1024 },
     );
   }
   private async handle(
@@ -8242,6 +8217,7 @@ export class WebAccessService {
     }
     if (req.method !== "GET") throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.methodNotAllowed);
     this.grant(hash);
+    this.shadowSessionRead(res, path, url, hash, legacyCodex);
     if (path === REMOTE_ROUTE.pushPolicy || path === REMOTE_ROUTE.pushActivity) {
       if (url.search) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidNotificationQuery);
       if (!this.options.notificationPolicy)
@@ -9381,7 +9357,10 @@ export class WebAccessService {
     const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
     const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
     // Large task snapshots remain readable independently of the legacy directory size.
-    if (wantsTaskSummary) return this.json(res, 200, { taskSummary }, gzip, TASK_CATALOG_MAX_BYTES);
+    if (wantsTaskSummary) {
+      const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
+      return this.json(res, 200, { taskSummary }, options);
+    }
     if (remoteCatalog) result = projectRemoteCatalog(result);
     if (
       path === REMOTE_ROUTE.catalog &&
@@ -9395,7 +9374,7 @@ export class WebAccessService {
       if (remoteCatalog) delete catalog.orchestrationUnavailable;
       result = catalog;
     }
-    return this.json(res, 200, result, gzip);
+    return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {
     if (req.method !== "GET" && req.method !== "HEAD")

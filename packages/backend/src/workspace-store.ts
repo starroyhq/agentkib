@@ -43,13 +43,15 @@ export class WorkspaceStore {
     ).map(({ id, name, path }) => ({ id: String(id), name: String(name), path: String(path) }));
   }
 
-  registrationPath(id: string): string | undefined {
+  /** A false result denotes an exact ID whose manifest alias can resolve elsewhere. */
+  scopeRegistration(id: string): string | false | undefined {
     const row = this.#rows(
-      `SELECT canonical_path FROM workspaces AS registered
-       WHERE id = ? AND ${unambiguousRegistration}`,
+      `SELECT canonical_path, ${unambiguousRegistration} AS unambiguous
+       FROM workspaces AS registered WHERE id = ?`,
       id,
     )[0];
-    return typeof row?.canonical_path === "string" ? row.canonical_path : undefined;
+    if (typeof row?.canonical_path !== "string") return undefined;
+    return row.unambiguous === 1n ? row.canonical_path : false;
   }
 
   prepareWorkspace(

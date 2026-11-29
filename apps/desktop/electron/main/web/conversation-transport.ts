@@ -14,6 +14,7 @@ import {
   sessionRouteMessageLimit,
   type SessionStreamEvent,
 } from "@agentkib/runtime-protocol";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { IncomingMessage, ServerResponse, type IncomingHttpHeaders } from "node:http";
 import { gzipSync } from "node:zlib";
@@ -194,6 +195,57 @@ export function writeConversationJson(
   }
   res.writeHead(status, headers);
   res.end(body);
+}
+
+/** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
+export function managedActionInputHash(operation: string, body: Record<string, unknown>): string {
+  const fields = [
+    "sessionId",
+    "expectedRevision",
+    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
+    "text",
+    "attachmentIds",
+    "resourceIds",
+    "historyReferences",
+    "turnId",
+    "queuedSubmissionId",
+    "queuedSubmissionIds",
+    "name",
+    "model",
+    "effort",
+    "permissionMode",
+    "agentPreset",
+    "mode",
+    "serviceTierId",
+    "policyId",
+    "restoreDefaults",
+    "objective",
+    "intent",
+    "tokenBudget",
+    "handoffConfirmed",
+  ];
+  const canonical = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(canonical)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([key, item]) => [key, canonical(item)]),
+          )
+        : value;
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        canonical({
+          operation,
+          ...Object.fromEntries(
+            fields.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]),
+          ),
+        }),
+      ),
+    )
+    .digest("hex");
 }
 
 export async function dispatchProjectAgentControl(

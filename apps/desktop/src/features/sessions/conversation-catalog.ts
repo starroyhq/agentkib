@@ -184,11 +184,25 @@ function applyCatalogPatch(patch: ConversationCatalogPatch) {
   });
 }
 
+function readStateVersionMatches(
+  current: ConversationReadState | undefined,
+  expectedVersion: string | null | undefined,
+  expectedManualVersion?: string | null,
+  checkManualVersion = false,
+): boolean {
+  if (current?.version !== expectedVersion) return false;
+  if (checkManualVersion) {
+    return (current?.manualVersion ?? null) === (expectedManualVersion ?? null);
+  }
+  return true;
+}
+
 export function applyDesktopReadState(
   scopeKey: string,
   sessionId: string,
   readState: ConversationReadState,
   catalogVersionAtDispatch: string | null | undefined,
+  catalogManualVersionAtDispatch?: string | null,
 ) {
   const scope = desktopReadScope();
   if (!scope.ready || scope.key !== scopeKey) return;
@@ -196,9 +210,28 @@ export function applyDesktopReadState(
   const index = current.sessions.findIndex((session) => session.id === sessionId);
   if (index < 0) return;
   const session = current.sessions[index]!;
-  if (session.readState?.version !== catalogVersionAtDispatch) {
+  const checkManualVersion =
+    catalogManualVersionAtDispatch !== undefined ||
+    (catalogVersionAtDispatch == null && session.readState?.manualVersion != null);
+  if (
+    !readStateVersionMatches(
+      session.readState,
+      catalogVersionAtDispatch,
+      catalogManualVersionAtDispatch,
+      checkManualVersion,
+    )
+  ) {
     // The directory may already reflect a write from another device.
-    if (session.readState?.version !== readState.version) scheduleCatalogRefresh();
+    if (
+      !readStateVersionMatches(
+        session.readState,
+        readState.version,
+        readState.manualVersion,
+        readState.version == null,
+      )
+    ) {
+      scheduleCatalogRefresh();
+    }
     return;
   }
   // Reconcile any catalog response that began before this confirmed update.

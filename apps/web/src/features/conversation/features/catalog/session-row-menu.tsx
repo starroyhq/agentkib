@@ -52,6 +52,7 @@ export function SessionRowMenu({
       readStateMark={{
         supported: access?.status === "approved" && access.readStateMarkVersion === 1,
         available: !error,
+        scopeKey: access ? `${access.bootId}:${access.device?.id ?? ""}` : undefined,
         onUpdated: (readState) => applySessionReadState?.(session.id, readState),
       }}
       sidebar={sidebar ? { onOpenFork } : undefined}

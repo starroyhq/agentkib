@@ -176,14 +176,30 @@ export function applyRemoteReadState(
   hostId: string,
   originalSessionId: string,
   readState: ConversationReadState,
+  catalogVersionAtDispatch?: string | null,
+  catalogManualVersionAtDispatch?: string | null,
 ) {
   useRemoteCatalogStore.setState((state) => {
     const cached = state.catalogs[hostId];
     if (!cached) return state;
     const index = cached.sessions.findIndex((session) => session.id === originalSessionId);
     if (index < 0) return state;
+    const existing = cached.sessions[index]!;
+    if (
+      catalogVersionAtDispatch !== undefined &&
+      existing.readState?.version !== catalogVersionAtDispatch
+    ) {
+      return state;
+    }
+    if (
+      (catalogManualVersionAtDispatch !== undefined ||
+        (catalogVersionAtDispatch === null && existing.readState?.manualVersion != null)) &&
+      (existing.readState?.manualVersion ?? null) !== (catalogManualVersionAtDispatch ?? null)
+    ) {
+      return state;
+    }
     const sessions = [...cached.sessions];
-    sessions[index] = { ...sessions[index]!, readState };
+    sessions[index] = { ...existing, readState };
     return {
       catalogs: { ...state.catalogs, [hostId]: { ...cached, sessions } },
     };

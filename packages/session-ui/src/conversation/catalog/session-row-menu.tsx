@@ -153,6 +153,27 @@ export function SessionPinnedMark({ locale }: { locale: InteractionLocale }) {
   );
 }
 
+const readStateMarkRegistrationCache = new WeakMap<object, Map<string, boolean>>();
+
+function readCachedReadStateMarkRegistration(host: object, scopeKey: string): boolean | undefined {
+  return readStateMarkRegistrationCache.get(host)?.get(scopeKey);
+}
+
+function writeCachedReadStateMarkRegistration(host: object, scopeKey: string, registered: boolean) {
+  let scoped = readStateMarkRegistrationCache.get(host);
+  if (!scoped) {
+    scoped = new Map<string, boolean>();
+    readStateMarkRegistrationCache.set(host, scoped);
+  }
+  scoped.set(scopeKey, registered);
+}
+
+export type ReadStateMarkDispatch = {
+  scopeKey?: string;
+  version: string | null | undefined;
+  manualVersion: string | null | undefined;
+};
+
 export type SessionManagementRowMenuProps = {
   session: ConversationSessionSummary;
   client: WebClient;
@@ -163,15 +184,15 @@ export type SessionManagementRowMenuProps = {
   readStateMark?: {
     supported?: boolean;
     available?: boolean;
+    scopeKey?: string;
+    getScopeKey?: () => string | undefined;
+    cacheHost?: object;
     submit?: (
       expectedVersion: string,
       seenResultId: string | null,
       mark: ConversationReadStateMark,
     ) => Promise<{ readState: ConversationReadState; acknowledged: boolean; conflict?: true }>;
-    onUpdated?: (
-      readState: ConversationReadState,
-      catalogVersionAtDispatch: string | null | undefined,
-    ) => void;
+    onUpdated?: (readState: ConversationReadState, dispatch: ReadStateMarkDispatch) => void;
   };
   sidebar?: {
     local?: boolean;
@@ -261,7 +282,21 @@ export function SessionManagementRowMenu({
   const [open, setOpen] = useState(false);
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
   const [features, setFeatures] = useState<SessionManagementFeatures>();
-  const [detectedReadStateMark, setDetectedReadStateMark] = useState(false);
+  const cacheHost = readStateMark?.cacheHost ?? client;
+  const cacheScopeKey = readStateMark?.scopeKey ?? "";
+  const latestScopeKey = useRef(readStateMark?.scopeKey);
+  latestScopeKey.current = readStateMark?.scopeKey;
+  const [probeState, setProbeState] = useState<{
+    host: object;
+    scopeKey: string;
+    registered?: boolean;
+    available: boolean;
+  }>(() => ({
+    host: cacheHost,
+    scopeKey: cacheScopeKey,
+    registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+    available: true,
+  }));
   const [resumeCommand, setResumeCommand] = useState<string>();
   const [dialog, setDialog] = useState<
     "rename" | "delete" | "notice" | "pin-notice" | "action-notice" | null
@@ -277,6 +312,11 @@ export function SessionManagementRowMenu({
   const canManage = !pinOnly && !!managedAgentOf(agent);
   const registered = sessionManagementCapabilities(agent);
   const readStateProvider = sessionDetailCapabilities(agent).history.readState;
+  const sameProbeScope = probeState.host === cacheHost && probeState.scopeKey === cacheScopeKey;
+  const cachedRegistration = readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey);
+  const detectedReadStateMark =
+    (sameProbeScope ? probeState.registered : undefined) ?? cachedRegistration ?? false;
+  const probeAvailable = sameProbeScope ? probeState.available : true;
   const readStateMarkSupported = readStateMark?.supported ?? detectedReadStateMark;
   const showReadStateMark = readStateProvider && readStateMarkSupported;
   const loadResume = sidebar?.local && sessionContinuationRegistration(agent)?.loadResumeCommand;
@@ -289,7 +329,11 @@ export function SessionManagementRowMenu({
   const readStateLabel =
     session.readState?.status === "read" ? readMark.markUnread : readMark.markRead;
   const readStateEnabled =
-    showReadStateMark && !busy && readStateMark?.available !== false && readTarget !== null;
+    showReadStateMark &&
+    !busy &&
+    readStateMark?.available !== false &&
+    (readStateMark?.supported !== undefined || probeAvailable) &&
+    readTarget !== null;
   const sidebarMenu = !!sidebar;
   const shouldProbeReadStateMark =
     readStateProvider && readStateMark?.supported === undefined && !pinOnly;
@@ -299,16 +343,36 @@ export function SessionManagementRowMenu({
     client
       .access(abort.signal)
       .then((access) => {
-        if (!abort.signal.aborted)
-          setDetectedReadStateMark(
-            access.status === "approved" && access.readStateMarkVersion === 1,
-          );
+        if (abort.signal.aborted) return;
+        if (access.status === "approved") {
+          const isRegistered = access.readStateMarkVersion === 1;
+          writeCachedReadStateMarkRegistration(cacheHost, cacheScopeKey, isRegistered);
+          setProbeState({
+            host: cacheHost,
+            scopeKey: cacheScopeKey,
+            registered: isRegistered,
+            available: true,
+          });
+        } else {
+          setProbeState({
+            host: cacheHost,
+            scopeKey: cacheScopeKey,
+            registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+            available: false,
+          });
+        }
       })
       .catch(() => {
-        if (!abort.signal.aborted) setDetectedReadStateMark(false);
+        if (abort.signal.aborted) return;
+        setProbeState({
+          host: cacheHost,
+          scopeKey: cacheScopeKey,
+          registered: readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey),
+          available: false,
+        });
       });
     return () => abort.abort();
-  }, [open, shouldProbeReadStateMark, client]);
+  }, [open, shouldProbeReadStateMark, client, cacheHost, cacheScopeKey]);
   useEffect(() => {
     if (!open || !canManage || !managementAllowed) return;
     const abort = new AbortController();
@@ -367,7 +431,15 @@ export function SessionManagementRowMenu({
     if (!readStateEnabled || !readTarget || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
-    const catalogVersionAtDispatch = session.readState?.version;
+    const dispatchScopeKey = readStateMark?.getScopeKey?.() ?? readStateMark?.scopeKey;
+    const dispatch: ReadStateMarkDispatch = {
+      scopeKey: dispatchScopeKey,
+      version: session.readState?.version,
+      manualVersion: session.readState?.manualVersion,
+    };
+    const isSameScope = () =>
+      dispatchScopeKey === undefined ||
+      (readStateMark?.getScopeKey?.() ?? latestScopeKey.current) === dispatchScopeKey;
     try {
       const result = readStateMark?.submit
         ? await readStateMark.submit(
@@ -381,10 +453,12 @@ export function SessionManagementRowMenu({
             readTarget.seenResultId,
             readTarget.mark,
           );
-      readStateMark?.onUpdated?.(result.readState, catalogVersionAtDispatch);
+      if (!isSameScope()) return;
+      readStateMark?.onUpdated?.(result.readState, dispatch);
       publishSessionInvalidation(client, id, ["catalog", "read-state"]);
       onChanged?.();
     } catch {
+      if (!isSameScope()) return;
       onChanged?.();
       setFailure(readMark.failed);
       setNoticeTitle(readStateLabel);
@@ -495,9 +569,8 @@ export function SessionManagementRowMenu({
             setPointerAnchor(undefined);
             returnFocus.current = null;
           } else {
-            // What the host offers can change between openings.
+            // What the host offers can change between openings; keep confirmed capability registration.
             setFeatures(undefined);
-            setDetectedReadStateMark(false);
             setResumeCommand(undefined);
           }
           setOpen(value);

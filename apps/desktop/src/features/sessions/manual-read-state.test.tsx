@@ -13,19 +13,24 @@ import { remoteReadStateClient } from "@/features/remote/remote-read-state";
 import { sessionCopy } from "./conversation/session-copy";
 import { SessionRowMenu } from "./SessionRowMenu";
 
-const { client, createConversationClient, applyDesktopReadStateMock } = vi.hoisted(() => ({
-  client: {
-    sessionCapabilities: vi.fn(),
-    access: vi.fn(),
-    live: vi.fn(),
-    sessionAction: vi.fn(),
-    setSessionPinned: vi.fn(),
-    markReadState: vi.fn(),
-    readState: vi.fn(),
-  },
-  createConversationClient: vi.fn(),
-  applyDesktopReadStateMock: vi.fn(),
-}));
+const { client, createConversationClient, applyDesktopReadStateMock, readScopeMock } = vi.hoisted(
+  () => ({
+    client: {
+      sessionCapabilities: vi.fn(),
+      access: vi.fn(),
+      live: vi.fn(),
+      sessionAction: vi.fn(),
+      setSessionPinned: vi.fn(),
+      markReadState: vi.fn(),
+      readState: vi.fn(),
+    },
+    createConversationClient: vi.fn(),
+    applyDesktopReadStateMock: vi.fn(),
+    readScopeMock: {
+      current: { key: "local-scope:1", ready: true, identityKey: "local-scope" },
+    },
+  }),
+);
 
 vi.mock("@/core/conversation-bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/core/conversation-bridge")>()),
@@ -34,6 +39,10 @@ vi.mock("@/core/conversation-bridge", async (importOriginal) => ({
 vi.mock("./conversation-catalog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./conversation-catalog")>()),
   applyDesktopReadState: applyDesktopReadStateMock,
+}));
+vi.mock("./read-state-scope", () => ({
+  desktopReadScope: () => readScopeMock.current,
+  useDesktopReadScope: () => readScopeMock.current,
 }));
 vi.mock("@/core/api", () => ({
   api: {
@@ -75,7 +84,14 @@ const makeSession = (
 });
 
 beforeAll(() => initializeI18n("zh-CN"));
+let testScopeCounter = 0;
 beforeEach(() => {
+  testScopeCounter += 1;
+  readScopeMock.current = {
+    key: `local-scope:${testScopeCounter}`,
+    ready: true,
+    identityKey: `local-scope:${testScopeCounter}`,
+  };
   for (const mock of Object.values(client)) mock.mockReset();
   applyDesktopReadStateMock.mockReset();
   vi.mocked(api.remoteRequest).mockReset();
@@ -162,6 +178,7 @@ describe("manual read-state marking (desktop local and peer-remote)", () => {
         "session-1",
         updated,
         "agentkib:v1",
+        undefined,
       );
     },
   );
@@ -200,6 +217,7 @@ describe("manual read-state marking (desktop local and peer-remote)", () => {
       "session-1",
       markedUnread,
       "codex:v1",
+      undefined,
     );
   });
 
@@ -290,6 +308,7 @@ describe("manual read-state marking (desktop local and peer-remote)", () => {
       "session-1",
       serverState,
       "agentkib:v1",
+      undefined,
     );
   });
 
@@ -375,5 +394,61 @@ describe("manual read-state marking (desktop local and peer-remote)", () => {
     const item = screen.getByRole("menuitem", { name: "标为已读" });
     expect(item).toHaveAttribute("aria-disabled", "true");
     expect(item).not.toHaveAttribute("title");
+  });
+
+  it("keeps a confirmed mark item visible and disabled when reopening hits a 503 capability probe failure (U16)", async () => {
+    const readSession = makeSession("claude-code", {
+      readState: makeReadState({ status: "read", version: "agentkib:v1", firstUnread: null }),
+    });
+    openRowMenu(readSession);
+    const enabledItem = await screen.findByRole("menuitem", { name: "标为未读" });
+    expect(enabledItem).not.toHaveAttribute("aria-disabled");
+
+    // Close the menu.
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "标为未读" })).toBeNull());
+
+    // Reopen while capability probe transiently returns 503: item must remain in place and disabled.
+    client.access.mockRejectedValueOnce(new Error("503 service unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+    const disabledItem = await screen.findByRole("menuitem", { name: "标为未读" });
+    await waitFor(() => expect(disabledItem).toHaveAttribute("aria-disabled", "true"));
+    expect(disabledItem).not.toHaveAttribute("title");
+  });
+
+  it("drops an old reader receipt when reader scope changes while markReadState is in flight", async () => {
+    let settleWrite!: (value: { readState: ConversationReadState; acknowledged: boolean }) => void;
+    client.markReadState.mockImplementationOnce(
+      () => new Promise((resolve) => (settleWrite = resolve)),
+    );
+    const pendingProof = makeReadState({
+      status: "unread",
+      version: null,
+      manualVersion: "old-reader-v1",
+      canAcknowledge: false,
+    });
+    const onChanged = vi.fn();
+    openRowMenu(makeSession("claude-code", { readState: pendingProof }), { onChanged });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "标为已读" }));
+    await waitFor(() => expect(client.markReadState).toHaveBeenCalledOnce());
+
+    // Switch to a different reader scope before the old receipt resolves.
+    readScopeMock.current = {
+      key: "account:new-reader:99",
+      ready: true,
+      identityKey: "account:new-reader",
+    };
+    const oldReceipt = makeReadState({
+      status: "read",
+      version: null,
+      manualVersion: "old-reader-v2",
+      firstUnread: null,
+    });
+    await act(async () => {
+      settleWrite({ readState: oldReceipt, acknowledged: true });
+    });
+
+    expect(applyDesktopReadStateMock).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
   });
 });

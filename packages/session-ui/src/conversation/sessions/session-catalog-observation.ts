@@ -32,6 +32,17 @@ type Observation = {
   setFailed(failed: boolean): void;
 };
 
+export type ForkNavigation = {
+  sourceId: string;
+  generation: number;
+  accessBinding: string;
+  runtimeBootId?: string;
+  requestId?: string;
+  childId?: string;
+  resolve: (id: string | undefined) => void;
+  completion?: Promise<string | undefined>;
+};
+
 export function applyScopedCatalogPatch(
   records: ConversationSessionSummary[],
   patch: ConversationCatalogPatch,

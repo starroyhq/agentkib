@@ -38,7 +38,7 @@ import { displaySessionTitle } from "@/features/workspace/session-title";
 import { applyRemoteReadState, refreshRemoteCatalog } from "@/features/remote/remote-catalog-store";
 import { remoteReadStateClient } from "@/features/remote/remote-read-state";
 import { applyDesktopReadState } from "./conversation-catalog";
-import { desktopReadScope } from "./read-state-scope";
+import { desktopReadScope, useDesktopReadScope } from "./read-state-scope";
 import { Dialog as SessionDialog } from "./conversation/components/dialog";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
 import { SessionWorkerAssignmentDialog } from "./SessionWorkerAssignmentDialog";
@@ -128,10 +128,12 @@ export function SessionRowMenu({
     session.availability !== "readable" ||
     session.archived ||
     session.sidechain;
+  const currentScope = useDesktopReadScope();
   const readStateMark: SessionManagementRowMenuProps["readStateMark"] = session.remote
     ? {
         supported: remoteReadStateMarkSupported === true,
         available: session.remote.online === true,
+        scopeKey: `remote:${session.remote.host_id}`,
         submit: (
           expectedVersion: string,
           seenResultId: string | null,
@@ -143,20 +145,37 @@ export function SessionRowMenu({
             seenResultId,
             mark,
           ),
-        onUpdated: (readState: ConversationReadState) => {
-          applyRemoteReadState(session.remote!.host_id, session.remote!.original_id, readState);
+        onUpdated: (readState: ConversationReadState, dispatch) => {
+          applyRemoteReadState(
+            session.remote!.host_id,
+            session.remote!.original_id,
+            readState,
+            dispatch.version,
+            dispatch.manualVersion,
+          );
           void refreshRemoteCatalog(session.remote!.host_id, true);
         },
       }
     : {
-        available: desktopReadScope().ready,
-        onUpdated: (
-          readState: ConversationReadState,
-          catalogVersionAtDispatch: string | null | undefined,
-        ) => {
+        available: currentScope.ready,
+        scopeKey: currentScope.ready ? currentScope.key : undefined,
+        getScopeKey: () => {
           const scope = desktopReadScope();
-          if (scope.ready)
-            applyDesktopReadState(scope.key, session.id, readState, catalogVersionAtDispatch);
+          return scope.ready ? scope.key : undefined;
+        },
+        cacheHost: window.desktopConversation ?? client,
+        onUpdated: (readState: ConversationReadState, dispatch) => {
+          if (!dispatch.scopeKey) return;
+          const scope = desktopReadScope();
+          if (scope.ready && scope.key === dispatch.scopeKey) {
+            applyDesktopReadState(
+              dispatch.scopeKey,
+              session.id,
+              readState,
+              dispatch.version,
+              dispatch.manualVersion,
+            );
+          }
         },
       };
   return (

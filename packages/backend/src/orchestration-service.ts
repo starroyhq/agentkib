@@ -124,6 +124,7 @@ import {
   reasonCode,
   ACCESS_REASONS,
   offlineState,
+  visibleWorkerLimit,
   workerCommands,
   workerIsRunning,
   workerLimit,
@@ -2363,7 +2364,7 @@ export class OrchestrationService {
   async #healthView(lane: Lane, live: Record<string, unknown> | null) {
     if (!this.#inAssignedWorkspace(lane, live)) return {};
     const watch = this.#workerWatch.get(lane.id);
-    const limit = workerLimit(live);
+    const limit = visibleWorkerLimit(live, Date.now());
     const offline =
       offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
     const turnId = offline || limit ? null : observedTurn(live);
@@ -2387,7 +2388,7 @@ export class OrchestrationService {
       progress?.turnId === turnId &&
       observed &&
       observedTurn(observed) === turnId &&
-      !workerLimit(observed) &&
+      !visibleWorkerLimit(observed, now) &&
       !offlineState(observed) &&
       this.#inAssignedWorkspace(lane, observed) &&
       workerCommands(observed)?.length === 0 &&

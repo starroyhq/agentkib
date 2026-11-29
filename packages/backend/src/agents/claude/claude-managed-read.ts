@@ -4542,6 +4542,14 @@ export class ClaudeManagedReadOwner {
         JSON.stringify(this.#load(id)) === JSON.stringify(record),
       transcript: () =>
         this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+      onFailedTurn: (turnId, limit) =>
+        this.#hostState.complete(id, turnId, {
+          success: false,
+          usage: null,
+          usageLimit:
+            limit && (limit.resetsAt === null || limit.resetsAt > Date.now()) ? limit : null,
+          autoContinue: false,
+        }),
       verifyNoOwner: () =>
         steeringOnly
           ? ensureNoWindowsClaudeRecoveryOwner(this.environment, record.nativeId)

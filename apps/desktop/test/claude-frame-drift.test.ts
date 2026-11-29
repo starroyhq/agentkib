@@ -1211,19 +1211,20 @@ describe("P14: damaged frames still stop the session", () => {
     ).toEqual({ message: "invalid Claude text delta", code: undefined });
   });
 
-  it("keeps the failure of a result that reports a failed turn", () => {
+  it("settles a valid result that reports a failed turn", () => {
     const state = turn();
-    try {
-      state.frame({
-        type: "result",
-        subtype: "error_during_execution",
-        is_error: true,
-        errors: ["boom"],
-      });
-      throw new Error("expected a failure");
-    } catch (error) {
-      expect((error as Error).message).toBe("Claude turn failed: boom");
-      expect(error).not.toBeInstanceOf(ClaudeProtocolError);
-    }
+    state.frame({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["boom"],
+    });
+    expect(state.snapshot()).toMatchObject({
+      status: "idle",
+      reason: "Claude turn failed: boom",
+      sendEnabled: true,
+      lastOutcome: "failed",
+      terminalResult: { success: false },
+    });
   });
 });

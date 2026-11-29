@@ -35,6 +35,21 @@ export function workerLimit(live: Record<string, unknown> | null): WorkerLimit |
   };
 }
 
+/** A dated Claude hold with no scheduled continuation stops blocking delegation at reset. */
+export function visibleWorkerLimit(
+  live: Record<string, unknown> | null,
+  now: number,
+): WorkerLimit | null {
+  const limit = workerLimit(live);
+  return live?.executionMode === "claude-managed" &&
+    limit &&
+    limit.resetsAt !== null &&
+    limit.resetsAt <= now &&
+    limit.continueAt === null
+    ? null
+    : limit;
+}
+
 export function workerCommands(live: Record<string, unknown> | null) {
   const commands: unknown = live?.commands;
   return Array.isArray(commands) &&

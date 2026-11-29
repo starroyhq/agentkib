@@ -1405,6 +1405,44 @@ describe("Project Agent supervision", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("projects a managed Claude five-hour hold until reset without blocking a fresh task", async () => {
+    const { orchestration, lives, calls, list, read } = await supervised({ agent: "claude-code" });
+    const resetsAt = now + 60_000;
+    const hold = { kind: "five-hour", resetsAt, continueAt: null, manual: "restarted" };
+    const live = { status: "idle", executionMode: "claude-managed", sendEnabled: true };
+    lives.set(WORKER, { ...live, usageLimit: hold });
+    const send = () =>
+      orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "a fresh task" });
+
+    vi.setSystemTime(resetsAt - 1);
+    expect(await list()).toHaveProperty("usageLimit", hold);
+    expect(await read()).toHaveProperty("usageLimit", hold);
+    expect(parse(await send())).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-usage-limited",
+      resetsAt,
+    });
+    expect(calls).toEqual([]);
+
+    vi.setSystemTime(resetsAt);
+    expect(await list()).not.toHaveProperty("usageLimit");
+    expect(await read()).not.toHaveProperty("usageLimit");
+    expect(parse(await send())).toMatchObject({ accepted: true, operation: "send" });
+    expect(calls).toEqual([
+      expect.objectContaining({ sessionId: WORKER, operation: "send", text: "a fresh task" }),
+    ]);
+
+    for (const limit of [
+      { ...hold, resetsAt: null, manual: "reset-unknown" },
+      { ...hold, continueAt: resetsAt + 30_000, manual: null },
+    ]) {
+      lives.set(WORKER, { ...live, usageLimit: limit });
+      expect(await list()).toHaveProperty("usageLimit", limit);
+      expect(await read()).toHaveProperty("usageLimit", limit);
+    }
+  });
+
   it("does not report the same weekly reset after unrelated reports fill the worker's history", async () => {
     const caughtUp = Array.from({ length: 64 }, (_, index) => ({
       turnId: `catch-up-${index}`,

@@ -28,7 +28,7 @@ function isScopeStamp(value: unknown): value is ScopeStamp {
 export function attachHostScopeReplica(
   runtime: EventEmitter,
   request: <T>(method: string, params: unknown) => Promise<T>,
-  onChange: (change: { registry: boolean; attribution: boolean }) => void,
+  onChange: () => void,
 ): () => HostScopeReplica | undefined {
   let supported = false;
   const replica = new HostScopeReplica({

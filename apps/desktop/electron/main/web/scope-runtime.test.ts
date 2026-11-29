@@ -78,17 +78,16 @@ describe("desktop scope registry connection", () => {
     runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, notice);
     runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, notice);
     runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, { ...notice, registry: -1 });
-    expect(onChange.mock.calls).toEqual([[{ registry: true, attribution: true }]]);
+    expect(onChange).not.toHaveBeenCalled();
     const second = await replica.current();
+    expect(onChange).toHaveBeenCalledTimes(1);
 
     setSnapshot({ registry: 3, attribution: 3, digest: "third", workspaces: [] });
     await expect(replica.confirm(second)).resolves.toBe(false);
-    expect(onChange.mock.calls).toEqual([
-      [{ registry: true, attribution: true }],
-      [{ registry: true, attribution: true }],
-    ]);
+    expect(onChange).toHaveBeenCalledTimes(2);
     expect(reply.mock.calls).toEqual([
       [RUNTIME_METHODS.scopeRegistry, {}],
+      [RUNTIME_METHODS.scopeVersion, {}],
       [RUNTIME_METHODS.scopeRegistry, {}],
       [RUNTIME_METHODS.scopeVersion, {}],
     ]);

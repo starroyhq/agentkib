@@ -8948,6 +8948,8 @@ export class WebAccessService {
       const stopBackpressure = () => unavailable(REMOTE_ERROR_CODES.streamBackpressure, true);
       this.streams.set(res, { hash, sessionId, evict: unavailable });
       const write = async (frame: string) => {
+        let notice: Promise<void> | undefined;
+        while ((notice = this.options.scopeReplica?.()?.pendingRegistrationNotice)) await notice;
         authorized();
         if (closed || res.destroyed || res.writableEnded) return;
         if (res.write(frame)) return;
@@ -9271,7 +9273,6 @@ export class WebAccessService {
         if (recheckReadScope) await recheckReadScope();
         if (closed) return;
         authorized();
-        // Baseline/replay precedes notifications that arrived while subscribe was resolving.
         const pending = queue.splice(0);
         queuedBytes = 0;
         if (sessionId) for (const event of [...subscription.events, ...pending]) enqueue(event);

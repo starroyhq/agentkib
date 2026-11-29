@@ -34,7 +34,7 @@ function setup() {
 
 describe("host scope replica", () => {
   it("shares an empty or stale load and returns a fresh snapshot synchronously", async () => {
-    const { replica, registry, onChange } = setup();
+    const { replica, registry, version, onChange } = setup();
     const first = replica.current();
     expect(replica.current()).toBe(first);
     const snapshot = await first;
@@ -43,17 +43,18 @@ describe("host scope replica", () => {
     expect(onChange).not.toHaveBeenCalled();
 
     const updated = { ...initial, registry: 2, digest: "changed", workspaces: [] };
+    version.mockResolvedValue(updated);
     expect(replica.observe(updated)).toBe(true);
     registry.mockResolvedValue(updated);
     const refreshed = replica.current();
     expect(replica.current()).toBe(refreshed);
     expect(await refreshed).toEqual(updated);
     expect(registry).toHaveBeenCalledTimes(2);
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({ registry: true, attribution: false });
+    expect(onChange).toHaveBeenCalledTimes(1);
   });
 
   it("ignores foreign, duplicate and out-of-order notices and keeps attribution out of the cache", async () => {
-    const { replica, registry, onChange } = setup();
+    const { replica, registry, version, onChange } = setup();
     const snapshot = await replica.current();
     expect(replica.observe({ ...initial, attribution: 3 })).toBe(true);
     expect(replica.observe({ ...initial, attribution: 2 })).toBe(false);
@@ -61,7 +62,8 @@ describe("host scope replica", () => {
     expect(replica.observe({ ...initial, boot: "old", registry: 50 })).toBe(false);
     expect(replica.current()).toBe(snapshot);
     expect(registry).toHaveBeenCalledTimes(1);
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({ registry: false, attribution: true });
+    expect(version).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("rejects an older in-flight registry reply and a timed-out stale read", async () => {
@@ -98,7 +100,7 @@ describe("host scope replica", () => {
     registry.mockResolvedValue(removed);
 
     await expect(replica.confirm(snapshot)).resolves.toBe(false);
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({ registry: true, attribution: true });
+    expect(onChange).toHaveBeenCalledTimes(1);
     await expect(replica.current()).resolves.toEqual(removed);
   });
 
@@ -160,7 +162,7 @@ describe("host scope replica", () => {
     await expect(replica.confirm(snapshot)).resolves.toBe(false);
     oldRead.resolve(initial);
     await expect(earlier).resolves.toBe(false);
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({ registry: true, attribution: false });
+    expect(onChange).toHaveBeenCalledTimes(1);
     await expect(replica.current()).resolves.toEqual(changed);
   });
 
@@ -187,6 +189,39 @@ describe("host scope replica", () => {
     version.mockResolvedValueOnce({ ...initial, boot: "new boot" });
     await expect(replica.confirm(fresh)).resolves.toBe(false);
     expect(() => replica.current()).toThrow(REMOTE_ERROR_CODES.runtimeUnavailable);
-    expect(onChange).toHaveBeenLastCalledWith({ registry: true, attribution: true });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a registration notice without a current digest as a scope change", async () => {
+    const { replica, version, onChange } = setup();
+    await replica.current();
+    const compared = Promise.withResolvers<void>();
+    onChange.mockImplementation(compared.resolve);
+    version.mockRejectedValueOnce(new Error("unavailable during registration"));
+    expect(replica.observe({ ...initial, registry: 2 })).toBe(true);
+    expect(replica.observe({ ...initial, registry: 2 })).toBe(false);
+
+    await compared.promise;
+    expect(version).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks a newer notice once when the in-flight version reply is out of date", async () => {
+    const { replica, version, onChange } = setup();
+    await replica.current();
+    const earlier = deferred<ScopeVersion>();
+    const later = Promise.withResolvers<void>();
+    version.mockReturnValueOnce(earlier.promise).mockImplementationOnce(async () => {
+      later.resolve();
+      return { ...initial, registry: 3 };
+    });
+    replica.observe({ ...initial, registry: 2 });
+    replica.observe({ ...initial, registry: 3 });
+    expect(version).toHaveBeenCalledTimes(1);
+    earlier.resolve({ ...initial, registry: 2 });
+    await later.promise;
+    await Promise.resolve();
+    expect(version).toHaveBeenCalledTimes(2);
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

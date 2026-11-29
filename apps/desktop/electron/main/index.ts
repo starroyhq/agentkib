@@ -349,14 +349,10 @@ async function startApplication(): Promise<void> {
   runtimeHost = selectedRuntimeHost;
   // 本机与 LAN 两个 Web 服务共用同一个 runtime 与控制栅栏，只有传输和数据目录不同。
   const sharedControl = createWebControlState();
-  const scopeReplica = attachHostScopeReplica(
-    selectedRuntimeHost,
-    requestWhenRuntimeReady,
-    ({ registry }) => {
-      if (registry) sharedControl.claudeScheduler?.authorizationChanged();
-      conversationHub?.scopesChanged();
-    },
-  );
+  const scopeReplica = attachHostScopeReplica(selectedRuntimeHost, requestWhenRuntimeReady, () => {
+    sharedControl.claudeScheduler?.authorizationChanged();
+    conversationHub?.scopesChanged();
+  });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
     startupBenchmark.setRuntimePid(handshake.pid);

@@ -6,14 +6,14 @@ import {
 } from "@agentkib/runtime-protocol";
 import { RuntimeUnavailableError } from "../runtime-host";
 
-type ScopeChange = { registry: boolean; attribution: boolean };
 type ReplicaState =
   | { kind: "empty" | "stale" }
   | { kind: "fresh"; snapshot: ScopeRegistry }
   | { kind: "loading"; result: Promise<ScopeRegistry> };
 
 interface Connection extends ScopeStamp {
-  digest?: { value: string; request: number };
+  digest?: { value: string; request: number; registry: number };
+  notice?: Promise<void>;
 }
 
 function unavailable() {
@@ -31,7 +31,7 @@ export class HostScopeReplica {
     private readonly options: {
       registry: () => Promise<ScopeRegistry>;
       version: () => Promise<ScopeVersion>;
-      onChange?: (change: ScopeChange) => void;
+      onChange?: () => void;
     },
   ) {}
 
@@ -49,7 +49,14 @@ export class HostScopeReplica {
   observe(stamp: ScopeStamp): boolean {
     const connection = this.#connection;
     if (!connection || stamp.boot !== connection.boot) return false;
-    return this.#remember(connection, stamp);
+    const registrationNotice = stamp.registry > connection.registry;
+    const advanced = this.#remember(connection, stamp);
+    if (registrationNotice) this.#checkNotice(connection);
+    return advanced;
+  }
+
+  get pendingRegistrationNotice() {
+    return this.#connection?.notice;
   }
 
   current(): ScopeRegistry | Promise<ScopeRegistry> {
@@ -122,11 +129,29 @@ export class HostScopeReplica {
     if (this.#accept(connection, version, request)) return version;
   }
 
+  #checkNotice(connection: Connection) {
+    if (connection.notice) return;
+    const registry = connection.registry;
+    const settle = () => {
+      connection.notice = undefined;
+      if (connection !== this.#connection || connection.digest?.registry === connection.registry)
+        return;
+      if (connection.registry > registry) {
+        this.#checkNotice(connection);
+        return connection.notice;
+      }
+      // No current digest could be confirmed. Drop streams which may contain old scope.
+      this.options.onChange?.();
+    };
+    connection.notice = this.#readVersion(connection).then(settle, settle);
+  }
+
   #accept(connection: Connection, version: ScopeVersion, request: number): boolean {
     if (connection !== this.#connection) return false;
+    if (typeof version.digest !== "string" || !version.digest) return false;
     if (connection.boot !== version.boot) {
       this.disconnect();
-      this.options.onChange?.({ registry: true, attribution: true });
+      this.options.onChange?.();
       return false;
     }
     if (version.registry < connection.registry) return false;
@@ -139,27 +164,25 @@ export class HostScopeReplica {
       digest.value !== version.digest
     )
       return false;
-    this.#remember(connection, version, { value: version.digest, request });
+    this.#remember(connection, version, {
+      value: version.digest,
+      request,
+      registry: version.registry,
+    });
     return true;
   }
 
   #remember(connection: Connection, stamp: ScopeStamp, digest?: Connection["digest"]): boolean {
     const registryAdvanced = stamp.registry > connection.registry;
     const digestChanged = digest && connection.digest && digest.value !== connection.digest.value;
-    const registry = registryAdvanced || Boolean(digestChanged);
     const attribution = stamp.attribution > connection.attribution;
-    // A first snapshot seeds the watermarks. A notice may already invalidate a live stream.
-    const initialSnapshot = digest && connection.registry === 0;
-    if (registryAdvanced) {
-      connection.registry = stamp.registry;
-      connection.digest = undefined;
-    }
+    if (registryAdvanced) connection.registry = stamp.registry;
     if (digest && (!connection.digest || digest.request >= connection.digest.request))
       connection.digest = digest;
     if (attribution) connection.attribution = stamp.attribution;
-    if (registry && this.#state.kind === "fresh") this.#state = { kind: "stale" };
-    if ((registry || attribution) && !initialSnapshot)
-      this.options.onChange?.({ registry, attribution });
-    return registry || attribution;
+    if ((registryAdvanced || digestChanged) && this.#state.kind === "fresh")
+      this.#state = { kind: "stale" };
+    if (digestChanged) this.options.onChange?.();
+    return registryAdvanced || Boolean(digestChanged) || attribution;
   }
 }

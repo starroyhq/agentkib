@@ -10,6 +10,7 @@ import {
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SCOPE_CHANGED_NOTIFICATION,
+  SESSION_EVENT_NOTIFICATION,
   type ScopeRegistry,
 } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -200,7 +201,41 @@ describe("host workspace registry routes", () => {
     expect(paired.status).toBe(200);
     const pairing = await paired.json();
     expect(pairing).toMatchObject({ status: "approved", device: { id: expect.any(String) } });
-    return { get, post, runtime, methods, service, scopeReplica, deviceId: pairing.device.id };
+    return { get, post, runtime, methods, service, scopeReplica, hub, deviceId: pairing.device.id };
+  }
+
+  function notifyAdvance(runtime: EventEmitter, field: "registry" | "attribution") {
+    registry = { ...registry, [field]: registry[field] + 1 };
+    const { boot, registry: version, attribution } = registry;
+    runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, {
+      boot,
+      registry: version,
+      attribution,
+    });
+  }
+
+  async function openStream(host: Awaited<ReturnType<typeof createHost>>) {
+    const response = await host.get(
+      `/stream?protocolVersion=${CONVERSATION_PROTOCOL_VERSION}&sessionId=${sessionId}`,
+    );
+    expect(response.status).toBe(200);
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let frames = "";
+    const readThrough = async (marker: string) => {
+      while (!frames.includes(marker)) {
+        const next = await reader.read();
+        if (next.done) throw new Error(`Stream ended before ${marker}: ${frames}`);
+        frames += next.value;
+      }
+      return frames;
+    };
+    try {
+      await readThrough("event: session-ready");
+    } catch (error) {
+      await reader.cancel();
+      throw error;
+    }
+    return { readThrough, close: () => reader.cancel() };
   }
 
   function removeWorkspace() {
@@ -333,6 +368,80 @@ describe("host workspace registry routes", () => {
     ).toBeUndefined();
   });
 
+  it.each(["registry", "attribution"] as const)(
+    "leaves an authorized stream and the hub generation intact for a harmless %s advance",
+    async (field) => {
+      const host = await createHost("host");
+      const stream = await openStream(host);
+      try {
+        const generation = host.hub.scopeGeneration;
+        const checked = Promise.withResolvers<void>();
+        if (field === "registry")
+          beforeVersionRead.mockImplementationOnce(async () => checked.resolve());
+        host.methods.length = 0;
+        notifyAdvance(host.runtime, field);
+        if (field === "registry") await checked.promise;
+        host.hub.notification(SESSION_EVENT_NOTIFICATION, {
+          protocolVersion: CONVERSATION_PROTOCOL_VERSION,
+          subscriptionId: "host-1",
+          sessionId,
+          runtimeBootId: registry.boot,
+          epoch: "epoch",
+          seq: 1,
+          cursor: "epoch:1",
+          type: "text-delta",
+          payload: { text: "Fixture continuation" },
+        });
+        const frames = await stream.readThrough("Fixture continuation");
+        expect(frames).not.toContain("event: unavailable");
+        expect(host.hub.scopeGeneration).toBe(generation);
+        expect(host.methods).toEqual(field === "registry" ? [RUNTIME_METHODS.scopeVersion] : []);
+      } finally {
+        await stream.close();
+      }
+    },
+  );
+
+  it("preserves an in-flight result notification across registration with the same digest", async () => {
+    const host = await createHost("host", { pushRelay: true });
+    const publicKey = generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!;
+    const response = await host.post("/push/subscribe", {
+      publicKey,
+      ref: "phone-ref",
+      alerts: true,
+      liveActivity: false,
+    });
+    expect(await response.json()).toEqual({ subscribed: true });
+    const [target] = host.service.pushTargets();
+    expect(target).toBeDefined();
+    await host.scopeReplica()!.current();
+    const generation = host.hub.scopeGeneration;
+    const authorizing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const noticeChecked = Promise.withResolvers<void>();
+    beforeVersionRead
+      .mockImplementationOnce(async () => {
+        authorizing.resolve();
+        await release.promise;
+      })
+      .mockImplementationOnce(async () => noticeChecked.resolve());
+    const pending = host.service.notificationAlertContext(
+      target!,
+      { id: sessionId, workspace_id: workspaceId, agent: "codex", availability: "readable" },
+      "completed",
+    );
+    try {
+      expect(await Promise.race([authorizing.promise, pending])).toBeUndefined();
+      notifyAdvance(host.runtime, "registry");
+      await noticeChecked.promise;
+      await host.scopeReplica()!.pendingRegistrationNotice;
+      expect(host.hub.scopeGeneration).toBe(generation);
+    } finally {
+      release.resolve();
+    }
+    expect((await pending)?.isCurrent?.()).toBe(true);
+  });
+
   it("invalidates an open stream on one host and checks file output on a host that missed the notification", async () => {
     const first = await createHost("first");
     const second = await createHost("second");
@@ -358,6 +467,7 @@ describe("host workspace registry routes", () => {
     );
     expect(response.status).toBe(200);
     const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const generation = first.hub.scopeGeneration;
     let frames = "";
     try {
       while (!frames.includes("event: session-ready")) {
@@ -365,10 +475,35 @@ describe("host workspace registry routes", () => {
         if (next.done) throw new Error(`Stream ended before readiness: ${frames}`);
         frames += next.value;
       }
+      const verifying = Promise.withResolvers<void>();
+      const releaseVersion = Promise.withResolvers<void>();
+      beforeVersionRead.mockImplementationOnce(async () => {
+        verifying.resolve();
+        await releaseVersion.promise;
+      });
       first.runtime.emit("notification", SCOPE_CHANGED_NOTIFICATION, removeWorkspace());
+      try {
+        await verifying.promise;
+        first.hub.notification(SESSION_EVENT_NOTIFICATION, {
+          protocolVersion: CONVERSATION_PROTOCOL_VERSION,
+          subscriptionId: "first-1",
+          sessionId,
+          runtimeBootId: registry.boot,
+          epoch: "epoch",
+          seq: 1,
+          cursor: "epoch:1",
+          type: "text-delta",
+          payload: { text: "Frame waiting on registration" },
+        });
+        await Promise.resolve();
+      } finally {
+        releaseVersion.resolve();
+      }
       for (let next = await reader.read(); !next.done; next = await reader.read())
         frames += next.value;
       expect(frames).toContain("event: unavailable");
+      expect(frames).not.toContain("Frame waiting on registration");
+      expect(first.hub.scopeGeneration).toBe(generation + 1);
       expect(first.methods).toContain(RUNTIME_METHODS.sessionsUnsubscribe);
       expect((await first.get(listingPath)).status).toBe(403);
 

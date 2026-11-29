@@ -155,10 +155,11 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         const gate = process.env.PARITY_ROLLOVER_GATE;
         const release = () => {
           if(!fs.existsSync(gate)) return;
-          watching.close();
+          clearInterval(poll);
           continueTurn();
         };
-        const watching = fs.watch(require('node:path').dirname(gate), {persistent:false}, release);
+        // The gate is durable even if its creation event would have been missed.
+        const poll = setInterval(release, 25).unref();
         release();
       } else continueTurn();
       return;

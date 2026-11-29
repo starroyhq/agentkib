@@ -205,6 +205,8 @@ export function SessionDirectory({
         </p>
         {(hub.statuses?.some((status) => status.error_key) ||
           hasCatalogReadError ||
+          !!hub.sourceIssues?.length ||
+          hub.catalogComplete === false ||
           hub.remoteHosts?.some(
             (host) => host.status !== "online" || hub.remoteErrors?.[host.id],
           )) && <SessionDirectoryNotices />}
@@ -542,6 +544,12 @@ export function SessionDirectory({
                               sessions={hub.sessions}
                               workerSessions={workerSessions}
                               local={!owner.remote && sessionVisible}
+                              remoteReadStateMarkSupported={
+                                rowSession.remote
+                                  ? hub.remoteReadStateMarkHosts?.[rowSession.remote.host_id] ===
+                                    true
+                                  : undefined
+                              }
                               onChanged={() => void hub.refresh()}
                               onOpenFork={() => {
                                 useSessionViewStore

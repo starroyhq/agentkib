@@ -18,6 +18,23 @@ export {
 } from "./session-read-retry";
 export { useDelayedBusy } from "./delayed-busy";
 export { DelayedSpinner, LoadingSkeleton } from "./loading-feedback";
+export {
+  UNKNOWN_REASON_PHRASE,
+  catalogIncompletePhrase,
+  dshCachedHistoryPhrase,
+  lookupRegisteredReasonPhrase,
+  presentCatalogReadError,
+  presentCatalogSourceReason,
+  presentHistoryFailure,
+  presentHistoryPageWarnings,
+  presentHistorySearchError,
+  presentReasonCode,
+  reasonCodeActionLabel,
+  type HistoryPageWarningItem,
+  type HistoryPageWarningsPresentation,
+  type ReasonCodeActionKind,
+  type ReasonCodePresentation,
+} from "./reason-code-presentation";
 export { unavailableReasonText } from "./conversation/live-status";
 export {
   SessionPlatformProvider,
@@ -112,6 +129,8 @@ export {
   SessionManagementRowMenu,
   SessionPinnedMark,
   hasSessionPinning,
+  manualReadStateTarget,
+  type ManualReadStateTarget,
   type SessionManagementRowMenuProps,
 } from "./conversation/catalog/session-row-menu";
 export {
@@ -596,3 +615,15 @@ export {
   type NewSessionDraft,
   type NewSessionGoalDraft,
 } from "./new-session-draft";
+export {
+  SessionStatusSlot,
+  type SessionStatusSlotAction,
+  type SessionStatusSlotProps,
+  type SessionStatusSlotTone,
+} from "./session-status-slot";
+export {
+  isSessionCodexFollowUnavailable,
+  latestSessionSchedule,
+  SessionUnavailableSlot,
+} from "./conversation/sessions/session-unavailable-slot";
+export { isCodexFollowerUnavailable } from "./agents/session-turn-controls";

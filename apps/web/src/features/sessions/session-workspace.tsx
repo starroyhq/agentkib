@@ -402,6 +402,8 @@ function WorkspaceShell() {
               locale={locale}
               indexEnabled={indexEnabled}
               status={session.catalogStatus}
+              complete={session.catalogMeta?.complete}
+              sourceIssues={session.catalogMeta?.sourceIssues}
               rowMenu={(row) => (
                 <SessionRowMenu
                   session={row}

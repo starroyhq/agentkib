@@ -522,6 +522,17 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
       turn: {
         $ref: "#/$defs/SessionStateTurn",
       },
+      reconciliation: {
+        oneOf: [
+          {
+            $ref: "#/$defs/SessionReconciliation",
+          },
+          {
+            const: null,
+          },
+        ],
+        description: "Automatic receipt reconciliation. Null clears the earlier observation.",
+      },
       unknownCommands: {
         $ref: "#/$defs/SessionStateUnknownCommands",
       },
@@ -606,6 +617,32 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           },
         },
       },
+      SessionReconciliation: {
+        oneOf: [
+          {
+            title: "SessionReconciliationInProgress",
+            type: "object",
+            additionalProperties: false,
+            required: ["phase"],
+            properties: {
+              phase: {
+                const: "reconciling",
+              },
+            },
+          },
+          {
+            title: "SessionReconciliationUnconfirmed",
+            type: "object",
+            additionalProperties: false,
+            required: ["phase"],
+            properties: {
+              phase: {
+                const: "unconfirmed",
+              },
+            },
+          },
+        ],
+      },
       SessionUnknownCommandKind: {
         type: "string",
         enum: [
@@ -674,9 +711,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
       SessionRecoveryAction: {
         type: "string",
         enum: [
-          "reconcile",
           "reconnect",
-          "retry",
           "takeover",
           "configure-handover",
           "stop",
@@ -699,7 +734,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "control-readiness",
           "ownership-change",
           "receipt-reconciled",
-          "reconcile-ready",
+          "state-probe",
           "lease-change",
           "queue-change",
           "connection-change",
@@ -888,7 +923,6 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "steer",
           "queue",
           "handback",
-          "reconcile",
           "resumeQueue",
           "report",
           "approve",
@@ -919,9 +953,6 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
             $ref: "#/$defs/SessionControlAvailability",
           },
           handback: {
-            $ref: "#/$defs/SessionControlAvailability",
-          },
-          reconcile: {
             $ref: "#/$defs/SessionControlAvailability",
           },
           resumeQueue: {
@@ -1507,7 +1538,6 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
     "resume-queue": "resumeQueue",
     stop: "stop",
     takeover: "takeover",
-    reconcile: "reconcile",
     approve: "approve",
     answer: "answer",
     "end-process": "endProcess",
@@ -8100,6 +8130,14 @@ export type SessionStateTurn = {
     | "takeover-unconfirmed";
 };
 
+export type SessionReconciliation =
+  | {
+      phase: "reconciling";
+    }
+  | {
+      phase: "unconfirmed";
+    };
+
 export type SessionUnknownCommandKind =
   | "send"
   | "steer"
@@ -8147,9 +8185,7 @@ export type SessionControlReason =
   | "handover-workspace-mismatch";
 
 export type SessionRecoveryAction =
-  | "reconcile"
   | "reconnect"
-  | "retry"
   | "takeover"
   | "configure-handover"
   | "stop"
@@ -8169,7 +8205,7 @@ export type SessionRecoverySignal =
   | "control-readiness"
   | "ownership-change"
   | "receipt-reconciled"
-  | "reconcile-ready"
+  | "state-probe"
   | "lease-change"
   | "queue-change"
   | "connection-change";
@@ -8212,7 +8248,6 @@ export type SessionStateControls = {
   steer: SessionControlAvailability;
   queue: SessionControlAvailability;
   handback: SessionControlAvailability;
-  reconcile: SessionControlAvailability;
   resumeQueue: SessionControlAvailability;
   report: SessionControlAvailability;
   approve: SessionControlAvailability;
@@ -8263,6 +8298,8 @@ export type SessionState = {
   revision: number;
   execution: SessionStateExecution;
   turn: SessionStateTurn;
+  /** Automatic receipt reconciliation. Null clears the earlier observation. */
+  reconciliation?: SessionReconciliation | null;
   unknownCommands: SessionStateUnknownCommands;
   controls: SessionStateControls;
   role: SessionStateRole;

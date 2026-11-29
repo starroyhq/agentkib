@@ -91,14 +91,13 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.equal(unconfirmed.turn.phase, "idle");
   assert.equal(unconfirmed.controls.send.state, "enabled");
   assert.equal(unconfirmed.controls.assign.state, "enabled");
-  assert.deepEqual(unconfirmed.controls.settings, {
-    state: "disabled",
-    reason: "command-outcome-unknown",
-    recoveries: [{ kind: "action", action: "reconcile" }],
-  });
+  assert.deepEqual(unconfirmed.controls.settings, { state: "enabled" });
+  assert.deepEqual(unconfirmed.reconciliation, { phase: "unconfirmed" });
+  assert.equal(Object.hasOwn(unconfirmed.controls, "reconcile"), false);
 
   const terminal = parseSessionState(samples.terminalWaitingForSendAck.live.state)!;
   assert.equal(terminal.turn.phase, "idle");
+  assert.deepEqual(terminal.reconciliation, { phase: "reconciling" });
   assert.deepEqual(terminal.controls.send, {
     state: "disabled",
     reason: "awaiting-send-ack",
@@ -114,12 +113,13 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.equal(mismatch.controls.fork.state, "enabled");
 
   const cleanup = parseSessionState(samples.writerCleanupUnconfirmed.live.state)!;
-  assert.deepEqual(cleanup.controls.reconcile, {
+  assert.equal(cleanup.reconciliation, null);
+  assert.deepEqual(cleanup.controls.send, {
     state: "disabled",
     reason: "writer-unconfirmed",
     recoveries: [
-      { kind: "action", action: "fork" },
       { kind: "action", action: "end-process" },
+      { kind: "action", action: "fork" },
     ],
   });
 });

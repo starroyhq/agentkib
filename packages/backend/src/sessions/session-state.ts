@@ -6,6 +6,7 @@ import {
   type SessionControlAvailability,
   type SessionControlReason,
   type SessionControlRecovery,
+  type SessionReconciliation,
   type SessionRecoveryAction,
   type SessionRecoverySignal,
   type SessionState,
@@ -18,7 +19,6 @@ import {
 } from "@agentkib/runtime-protocol";
 
 export type SessionControl = keyof SessionStateControls;
-type ReceiptTarget = SessionUnknownCommandKind | "turn" | "ledger";
 type InputPath = "ready" | "awaiting-ack" | "unavailable";
 type QueuePauseReason = NonNullable<SessionState["queue"]["reason"]>;
 
@@ -36,7 +36,7 @@ type MappedCommandKind = Exclude<SessionUnknownCommandKind, "lease" | "unclassif
 const commandOperations: Record<MappedCommandKind, readonly string[]> = {
   send: ["create", "send", "resume", "compact", "usage-limit-continue"],
   steer: ["steer", "queue-steer"],
-  stop: ["stop", "worker-restart"],
+  stop: ["stop"],
   settings: ["settings", "open-model-picker"],
   report: ["orchestration-report", "report"],
   interaction: ["approve", "answer"],
@@ -49,6 +49,7 @@ const commandOperations: Record<MappedCommandKind, readonly string[]> = {
     "goal-pause",
     "goal-resume",
     "goal-clear",
+    "queue-add",
     "queue-update",
     "queue-reorder",
     "queue-pause",
@@ -63,24 +64,32 @@ const commandKinds = new Map(
   ),
 );
 
+export function sessionCommandKind(
+  operation: unknown,
+  side: SessionPendingCommand["side"],
+): SessionUnknownCommandKind {
+  if (
+    operation === "adopt-terminal" ||
+    operation === "handover-terminal" ||
+    operation === "release" ||
+    operation === "worker-restart"
+  )
+    return "lease";
+  if (side === "terminal" && (operation === "queue-add" || operation === "queue-delete"))
+    return "steer";
+  return (
+    (typeof operation === "string" ? commandKinds.get(operation) : undefined) ?? "unclassified"
+  );
+}
+
 export function classifySessionCommand(
   operation: unknown,
   scope: Pick<SessionPendingCommand, "side" | "requestId" | "phase">,
 ): SessionPendingCommand {
-  if (
-    operation === "adopt-terminal" ||
-    operation === "handover-terminal" ||
-    operation === "release"
-  )
-    return {
-      ...scope,
-      kind: "lease",
-      direction: operation === "release" ? "handback" : "takeover",
-    };
-  if (scope.side === "terminal" && (operation === "queue-add" || operation === "queue-delete"))
-    return { ...scope, kind: "steer" };
-  const kind = typeof operation === "string" ? commandKinds.get(operation) : undefined;
-  return { ...scope, kind: kind ?? "unclassified" };
+  const kind = sessionCommandKind(operation, scope.side);
+  return kind === "lease"
+    ? { ...scope, kind, direction: operation === "release" ? "handback" : "takeover" }
+    : { ...scope, kind };
 }
 
 export interface SessionStateFacts {
@@ -98,6 +107,7 @@ export interface SessionStateFacts {
   unknownCommands:
     | { knowledge: "known"; entries: readonly SessionPendingCommand[] }
     | { knowledge: "unknown" };
+  reconciliation?: SessionReconciliation | null;
   queue:
     | { state: "running" | "unknown" }
     | { state: "paused"; reason: QueuePauseReason; cause: "present" | "absent" | "unknown" };
@@ -112,7 +122,6 @@ export interface SessionStateFacts {
   stopPath: InputPath;
   /** Session-local result from PA-5. The selected lead and final assignment are checked separately. */
   workerEligibility: ProjectAgentRoleAvailability | { available: null };
-  reportRequestId?: string;
   compacting: boolean;
   canActivate: boolean;
   canStageSettings: boolean;
@@ -140,28 +149,26 @@ export interface SessionStateFacts {
     canFork: boolean;
     canRestartWorker: boolean;
     inputPathUpdates: ReadonlySet<"send" | "stop">;
-    receiptUpdates: ReadonlySet<ReceiptTarget>;
+    receiptUpdates: ReadonlySet<SessionUnknownCommandKind | "turn" | "ledger">;
   };
 }
 
-const globalFences = ["lease", "unclassified"] as const;
-const fencedBy: Record<SessionControl, readonly SessionUnknownCommandKind[]> = {
-  send: ["send", "steer", ...globalFences],
-  steer: globalFences,
-  queue: globalFences,
-  stop: ["stop", ...globalFences],
-  settings: ["settings", ...globalFences],
-  assign: ["send", "steer", "stop", ...globalFences],
-  takeover: ["send", "steer", "report", "interaction", ...globalFences],
-  handback: globalFences,
-  reconcile: [],
-  endProcess: [],
-  fork: [],
-  resumeQueue: globalFences,
-  report: ["send", "report", ...globalFences],
-  approve: ["interaction", ...globalFences],
-  answer: ["interaction", ...globalFences],
-};
+const sessionControls = [
+  "send",
+  "steer",
+  "queue",
+  "stop",
+  "settings",
+  "assign",
+  "takeover",
+  "handback",
+  "endProcess",
+  "fork",
+  "resumeQueue",
+  "report",
+  "approve",
+  "answer",
+] as const satisfies readonly SessionControl[];
 
 const terminalReasons = new Set<SessionControlReason>([
   "permission-denied",
@@ -268,7 +275,6 @@ type Context = {
 type Blocker = {
   reason: SessionControlReason;
   detail?: ProjectAgentRoleReason;
-  targets?: ReceiptTarget[];
 };
 const blocked = (reason: SessionControlReason, detail?: ProjectAgentRoleReason): Blocker => ({
   reason,
@@ -303,7 +309,6 @@ export function automaticSessionHandbackBlocker(
     return "state-unknown";
   const { entries } = facts.unknownCommands;
   if (entries.some(({ kind }) => kind === "lease")) return "lease-pending";
-  if (entries.some(({ kind }) => kind === "unclassified")) return "command-outcome-unknown";
 }
 
 function workerBlocker(facts: SessionStateFacts): Blocker | undefined {
@@ -329,7 +334,7 @@ function workerBlocker(facts: SessionStateFacts): Blocker | undefined {
     case codes.workerTerminalDisconnected:
       return blocked("connection-lost", detail);
     case codes.controlOutcomeUnconfirmed:
-      return { ...blocked("outcome-unknown", detail), targets: ["turn"] };
+      return;
     default:
       return blocked("state-unknown", detail);
   }
@@ -351,44 +356,23 @@ function stateBlocker(
   const active = isTurnActive(turn.phase);
   if (facts.reachability === "unavailable")
     return blocked("session-unavailable", facts.unavailableDetail);
-  if (control === "endProcess")
-    return lease.reason === "writer-unconfirmed" && facts.recovery.canEndProcess
-      ? undefined
-      : blocked("not-applicable");
-  if (control === "fork")
-    return lease.reason === "writer-unconfirmed" && facts.recovery.canFork
-      ? undefined
-      : blocked("not-applicable");
   if (
     facts.reachability === "unknown" ||
     owner === "unknown" ||
     facts.unknownCommands.knowledge === "unknown"
   )
     return blocked("state-unknown");
-  if (control === "reconcile") {
-    const needed =
-      turn.phase === "outcome-unknown" ||
-      entries.length > 0 ||
-      (facts.queue.state === "paused" &&
-        facts.queue.reason !== "user-paused" &&
-        facts.queue.cause === "absent");
-    if (!needed) return blocked("not-applicable");
-    if (writersAbsent) return;
-    if (lease.reason === "writer-unconfirmed") return blocked("writer-unconfirmed");
-    if (lease.reason === "contested") return blocked("lease-contested");
-    if (owner === "external") return blocked("external-owner");
-    if (owner === "terminal" && facts.terminalConnection === "gap")
-      return blocked("connection-lost");
-    return {
-      reason: "outcome-unknown",
-      targets: [
-        ...entries.map((entry) => entry.kind),
-        ...(turn.phase === "outcome-unknown" ? ["turn" as const] : []),
-      ],
-    };
-  }
   if (lease.reason === "takeover-unconfirmed" || lease.reason === "handback-unconfirmed")
     return blocked("lease-pending");
+  if (control === "endProcess")
+    return lease.reason === "writer-unconfirmed" && facts.recovery.canEndProcess
+      ? undefined
+      : blocked("not-applicable");
+  if (control === "fork")
+    return facts.recovery.canFork &&
+      (lease.reason === "writer-unconfirmed" || facts.handover === "wrong-workspace")
+      ? undefined
+      : blocked("not-applicable");
   if (lease.reason === "writer-unconfirmed")
     return blocked(control === "takeover" ? "owned-by-agentkib" : "writer-unconfirmed");
   if (control === "takeover" && facts.managedRecord === "held") return blocked("owned-by-agentkib");
@@ -422,39 +406,25 @@ function stateBlocker(
     );
   }
 
-  const fences = entries.filter(
-    (entry) =>
-      (entry.kind === "unclassified" || !writersAbsent || control === "handback") &&
-      fencedBy[control].includes(entry.kind) &&
-      (entry.kind !== "report" ||
-        control !== "report" ||
-        entry.requestId === facts.reportRequestId) &&
-      (entry.kind !== "steer" || control !== "send" || !active),
-  );
+  if (
+    (control === "takeover" || control === "handback") &&
+    entries.some(({ kind }) => kind === "unclassified")
+  )
+    return blocked("command-outcome-unknown");
   if (control === "takeover") {
-    if (turn.phase === "outcome-unknown" && owner !== "terminal")
-      return { reason: "outcome-unknown", targets: ["turn"] };
+    if (turn.phase === "outcome-unknown" && owner !== "terminal" && !writersAbsent)
+      return blocked("outcome-unknown");
     if (facts.handover !== "available" && !(owner === "none" && facts.canActivate))
       return blocked("handover-unavailable");
   }
   const worker = control === "assign" ? workerBlocker(facts) : undefined;
   if (worker) return worker;
   if (owner === "terminal" && control === "settings") return blocked("terminal-settings");
-  if (fences.length)
-    return { reason: "command-outcome-unknown", targets: fences.map((entry) => entry.kind) };
-
   if (control === "handback" || control === "takeover") return;
   if (control === "resumeQueue") {
     if (queue.state === "unknown") return blocked("state-unknown");
     return queue.state === "paused" ? undefined : blocked("not-applicable");
   }
-  if (
-    turn.phase === "outcome-unknown" &&
-    !(writersAbsent && owner === "agentkib" && facts.turn.phase === "outcome-unknown")
-  )
-    return control === "stop" && owner !== "terminal"
-      ? blocked("no-active-turn")
-      : { reason: "outcome-unknown", targets: ["turn"] };
   if (lease.reason === "contested" && control === "stop") return stopBlocker(facts, facts.turn);
   if (turn.phase === "unknown") return blocked("state-unknown");
   if (control === "stop") return stopBlocker(facts, turn);
@@ -512,37 +482,25 @@ function recoveryFor(
   const continueInAgentKib = () => {
     if (!facts.supported.has("takeover") || !facts.permitted.has("takeover")) return;
     if (allowed("takeover")) return action("takeover");
-    const pending = ctx.entries.filter(({ kind }) => fencedBy.takeover.includes(kind));
-    if (pending.length && hints.automaticReconcile && allowed("reconcile"))
-      return automatic("receipt-reconciled");
-    if (pending.length && pending.every(({ kind }) => hints.receiptUpdates.has(kind)))
+    if (ctx.entries.some(({ kind }) => kind === "lease") && hints.leaseUpdates)
+      return automatic("lease-change");
+    if (
+      hints.automaticReconcile &&
+      (ctx.turn.phase === "outcome-unknown" ||
+        ctx.entries.some(({ kind }) => kind === "unclassified"))
+    )
       return automatic("receipt-reconciled");
   };
   switch (blocker.reason) {
     case "state-unknown":
-      if (facts.reachability === "unknown")
-        return hints.connectionUpdates ? automatic("connection-change") : undefined;
-      if (ctx.execution.owner === "unknown")
-        return hints.ownershipUpdates ? automatic("ownership-change") : undefined;
-      if (facts.unknownCommands.knowledge === "unknown")
-        return hints.receiptUpdates.has("ledger") ? automatic("receipt-reconciled") : undefined;
-      if (ctx.queue.state === "unknown" && (control === "resumeQueue" || control === "report"))
-        return hints.queueUpdates ? automatic("queue-change") : undefined;
-      if (ctx.turn.phase === "unknown")
-        return hints.turnUpdates ? automatic("turn-change") : undefined;
-      if (hints.inputPathUpdates.has(control === "stop" ? "stop" : "send"))
-        return automatic("control-readiness");
-      break;
+      return automatic("state-probe");
     case "lease-pending":
-      if (hints.automaticReconcile && allowed("reconcile")) return automatic("receipt-reconciled");
       if (hints.leaseUpdates) return automatic("lease-change");
       break;
     case "lease-contested": {
       const handback = automaticSessionHandbackBlocker(facts);
       if (ctx.lease.reason === "contested" && !handback) return automatic("lease-change");
       if (allowed("handback")) return action("handback");
-      if (handback === "command-outcome-unknown" && hints.receiptUpdates.has("unclassified"))
-        return automatic("receipt-reconciled");
       if (hints.ownershipUpdates) return automatic("ownership-change");
       break;
     }
@@ -561,7 +519,7 @@ function recoveryFor(
       break;
     case "handover-unavailable":
       if (facts.handover === "needs-settings") return action("configure-handover");
-      if (facts.handover === "awaiting-report" && hints.receiptUpdates.has("report"))
+      if (facts.handover === "awaiting-report" && hints.automaticReconcile)
         return automatic("receipt-reconciled");
       if (facts.handover === "awaiting-owner" && hints.ownershipUpdates)
         return automatic("ownership-change");
@@ -603,16 +561,7 @@ function recoveryFor(
       break;
     case "outcome-unknown":
     case "command-outcome-unknown":
-      if (hints.automaticReconcile && allowed("reconcile")) return automatic("receipt-reconciled");
-      if (
-        blocker.targets?.length &&
-        blocker.targets.every((kind) => hints.receiptUpdates.has(kind))
-      )
-        return automatic("receipt-reconciled");
-      if (ctx.execution.owner === "terminal" && allowed("takeover")) return action("takeover");
-      if (allowed("stop")) return action("stop");
-      if (facts.role.kind === "worker" && hints.canRestartWorker) return action("restart-worker");
-      if (allowed("handback")) return action("handback");
+      if (hints.automaticReconcile) return automatic("receipt-reconciled");
       break;
     case "queue-paused":
       if (
@@ -627,19 +576,6 @@ function recoveryFor(
   if (terminalReasons.has(blocker.reason)) return { kind: "terminal" };
 }
 
-function unavailableRecovery(reason: SessionControlReason): SessionControlRecovery {
-  switch (reason) {
-    case "outcome-unknown":
-    case "command-outcome-unknown":
-    case "lease-pending":
-      return automatic("receipt-reconciled");
-    case "writer-unconfirmed":
-      return automatic("ownership-change");
-    default:
-      return automatic("control-readiness");
-  }
-}
-
 export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
   const execution = observation(facts);
   const entries = facts.unknownCommands.knowledge === "known" ? facts.unknownCommands.entries : [];
@@ -651,11 +587,10 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
     entries,
     writersAbsent: sessionStateWritersAbsent(facts),
   };
-  const keys = Object.keys(fencedBy) as SessionControl[];
   const visible = (key: SessionControl) =>
     facts.supported.has(key) && !(facts.surface === "remote" && key === "handback");
   const blockers = new Map<SessionControl, Blocker>();
-  for (const key of keys) {
+  for (const key of sessionControls) {
     if (!visible(key)) continue;
     const blocker = facts.permitted.has(key)
       ? stateBlocker(key, facts, ctx)
@@ -665,20 +600,21 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
   const allowed = (key: SessionControl) => visible(key) && !blockers.has(key);
   const missingRecovery: Array<{ control: SessionControl; reason: SessionControlReason }> = [];
   const controls = Object.fromEntries(
-    keys.map((key): [SessionControl, SessionControlAvailability] => {
+    sessionControls.map((key): [SessionControl, SessionControlAvailability] => {
       if (!visible(key)) return [key, { state: "hidden" }];
       const blocker = blockers.get(key);
       if (!blocker) return [key, { state: "enabled" }];
       const { reason, detail } = blocker;
       const recovery = recoveryFor(key, blocker, facts, ctx, allowed);
       if (!recovery) missingRecovery.push({ control: key, reason });
-      const diagnosticsRecovery = recovery ?? unavailableRecovery(reason);
+      const diagnosticsRecovery = recovery ?? automatic("state-probe");
       const recoveries = [diagnosticsRecovery];
       if (
         allowed("fork") &&
-        reason === "writer-unconfirmed" &&
-        recovery?.kind === "action" &&
-        recovery.action === "end-process"
+        (reason === "handover-workspace-mismatch" ||
+          (reason === "writer-unconfirmed" &&
+            recovery?.kind === "action" &&
+            recovery.action === "end-process"))
       )
         recoveries.push(action("fork"));
       return [
@@ -714,6 +650,7 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
       knowledge: facts.unknownCommands.knowledge,
       kinds: [...new Set(entries.map((entry) => entry.kind))].sort(),
     },
+    ...(facts.reconciliation === undefined ? {} : { reconciliation: facts.reconciliation }),
     controls,
     role: facts.role,
     projectAgentToolsReady: facts.projectAgentToolsReady,

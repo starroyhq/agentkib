@@ -1,6 +1,31 @@
 {
   "unsupported version": { "version": 2 },
   "negative revision": { "revision": -1 },
+  "manual reconciliation control": { "controls": { "reconcile": { "state": "enabled" } } },
+  "manual reconciliation action": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "state-unknown",
+        "recoveries": [{ "kind": "action", "action": "reconcile" }]
+      }
+    }
+  },
+  "manual state retry action": {
+    "controls": {
+      "send": {
+        "state": "disabled",
+        "reason": "state-unknown",
+        "recoveries": [{ "kind": "action", "action": "retry" }]
+      }
+    }
+  },
+  "old failed reconciliation phase": {
+    "reconciliation": { "phase": "reconcile-failed", "reason": "outcome-unknown" }
+  },
+  "private reason on an unconfirmed receipt": {
+    "reconciliation": { "phase": "unconfirmed", "reason": "writer-unconfirmed" }
+  },
   "private execution detail": {
     "execution": { "owner": "agentkib", "evidence": "live", "pid": 123 }
   },

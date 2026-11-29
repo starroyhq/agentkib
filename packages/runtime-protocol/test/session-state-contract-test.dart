@@ -36,13 +36,24 @@ void main() {
         throw StateError('Workspace mismatch lost its status or verified fork');
       }
     }
+    if (sample.key == 'unconfirmedSettings' &&
+        (state!.reconciliation is! SessionReconciliationUnconfirmed ||
+            state.controls.send is! SessionControlEnabled ||
+            state.controls.settings is! SessionControlEnabled)) {
+      throw StateError('Historical receipt changed the available controls');
+    }
+    if (sample.key == 'terminalWaitingForSendAck' &&
+        state!.reconciliation is! SessionReconciliationInProgress) {
+      throw StateError('Active reconciliation was lost');
+    }
     if (sample.key == 'writerCleanupUnconfirmed') {
-      final reconcile = state!.controls.reconcile as SessionControlDisabled;
-      if (reconcile.recoveries.length != 2 ||
-          (reconcile.recoveries.first as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.fork ||
-          (reconcile.recoveries.last as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.endProcess) {
+      final send = state!.controls.send as SessionControlDisabled;
+      if (state.reconciliation != null ||
+          send.recoveries.length != 2 ||
+          (send.recoveries.first as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.endProcess ||
+          (send.recoveries.last as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.fork) {
         throw StateError('Cleanup recovery choices lost their order');
       }
     }

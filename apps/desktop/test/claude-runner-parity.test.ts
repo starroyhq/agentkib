@@ -177,7 +177,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       id: first, model:'fixture-model', usage:{input_tokens:7},content:[],
     }});
     if(process.env.PARITY_MODE === 'missing-result') {
-      process.stdout.end(() => process.exit(0));
+      // Let macOS capture the still-owned CLI after EOF. On other platforms,
+      // the supervisor also holds stdout and confirms the actual exit.
+      if (process.platform === 'darwin') process.stdout.end();
+      else process.stdout.end(() => process.exit(0));
       return;
     }
     send({type:'result',subtype:process.env.PARITY_MODE === 'error' ? 'error_during_execution' : 'success',
@@ -880,13 +883,13 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       expect(launches[1].args).not.toContain("--fork-session");
     });
 
-    it("does not infer completion or usage totals when the CLI exits without a native result", async () => {
+    it("does not infer completion or usage totals when the CLI closes the stream without a result", async () => {
       const f = fixture("missing-result");
       await f.runner.send(f.executable, "unfinished", randomUUID(), 0);
-      await expect.poll(() => f.runner.snapshot().status).toBe("outcome-unknown");
-      expect(f.runner.snapshot().terminalResult).toBeNull();
+      const unknown = await f.waitForSnapshot((snapshot) => snapshot.status === "outcome-unknown");
+      expect(unknown.terminalResult).toBeNull();
       expect(f.results).toEqual([]);
-      expect(f.runner.snapshot().sendEnabled).toBe(false);
+      expect(unknown.sendEnabled).toBe(false);
     });
   },
 );

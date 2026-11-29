@@ -12,8 +12,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  RUNTIME_METHODS,
+  sessionRouteMessageLimit,
+} from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_ACP_PROMPT_BYTES } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import { DevinSessionSettings } from "../../../../packages/backend/src/agents/devin/devin-session-settings";
@@ -257,6 +262,7 @@ function liveBody(
 ) {
   return {
     executionMode: "devin-print",
+    messageTextLimitBytes: sessionRouteMessageLimit("devin-print"),
     status: turn.running ? "running" : "idle",
     revision,
     turnId: turn.running ?? null,
@@ -341,6 +347,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       status: 200,
       body: {
         available: true,
+        messageTextLimitBytes: MAX_ACP_PROMPT_BYTES,
         workspaces: [{ id: workspaceId, name: "Offline workspace" }],
         provider: {
           create: { mode: "with-first-message", catalogScope: "workspace" },

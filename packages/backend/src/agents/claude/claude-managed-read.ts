@@ -26,7 +26,14 @@ import {
   ClaudeAutomaticReconciliation,
 } from "./claude-automatic-reconciliation";
 import {
+  claudeCatalogIdentity,
+  claudeCatalogForkSourceId,
+  claudeCatalogRecordTitle,
+  type ClaudeCatalogSelection,
+} from "./claude-catalog";
+import {
   claudeManagedSessionIdPattern as sessionIdPattern,
+  claudeRecordScope,
   listClaudeRecords,
   readClaudeRecord,
   verifyClaudeRecordDirectory,
@@ -168,6 +175,7 @@ import {
   readPendingManagedCommands,
   openManagedLedger,
 } from "../../managed-ledger";
+import type { ManagedAttributionChange } from "../../scope-versions";
 import { admitControlReceipt, bindControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import {
@@ -358,7 +366,7 @@ export class ClaudeManagedReadOwner {
   #publishConversationEvent?: ClaudeConversationPublisher;
   #aliasConversationItem?: ClaudeConversationAliaser;
   #catalogChanged?: () => void;
-  #attributionChanged?: () => void;
+  #attributionChanged?: (change: ManagedAttributionChange) => void;
   #forgetIndexed?: (ids: string[]) => void;
   // Claude Desktop's session records, read for the delete capability at most every 10 s.
   #desktopClaims?: { at: number; claims: Set<string> | null };
@@ -412,7 +420,7 @@ export class ClaudeManagedReadOwner {
       publish: ClaudeConversationPublisher;
       alias: ClaudeConversationAliaser;
       catalogChanged?: () => void;
-      attributionChanged?: () => void;
+      attributionChanged?: (change: ManagedAttributionChange) => void;
       /** Drops deleted sessions from the conversation index (and what it feeds). */
       forgetIndexed?: (ids: string[]) => void;
     },
@@ -3874,7 +3882,7 @@ export class ClaudeManagedReadOwner {
     for (const sessionId of ids) {
       try {
         unlinkSync(this.#path(sessionId));
-        this.#attributionChanged?.();
+        this.#attributionChanged?.({ sessions: [sessionId], nativeIds: [nativeId] });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -4428,48 +4436,40 @@ export class ClaudeManagedReadOwner {
   catalogScopes(sessionId: string, includeNativeAliases: boolean) {
     return this.catalog(sessionId, includeNativeAliases, "scope");
   }
-  catalog(sessionId?: string, includeNativeAliases = true, facts?: ClaudeCatalogFacts | "scope") {
+  catalog(
+    sessionId?: string,
+    includeNativeAliases = true,
+    facts?: ClaudeCatalogFacts | "scope",
+    selection?: ClaudeCatalogSelection,
+  ) {
     const direct =
       sessionId && !includeNativeAliases
         ? sessionIdPattern.test(sessionId) && this.#load(sessionId)
         : undefined;
     const records = direct === undefined ? this.#listRecords() : direct ? [direct] : [];
     const metadataShare: ClaudeControlMetadataShare = {};
+    const indexedId = (nativeId: string) => this.store.sessions.id("claude-code", nativeId);
     return records.flatMap<Record<string, unknown>>((record) => {
-      const indexedSessionId = this.store.sessions.id("claude-code", record.nativeId);
-      if (sessionId && record.id !== sessionId && indexedSessionId !== sessionId) return [];
+      const identity = claudeCatalogIdentity(
+        record,
+        indexedId(record.nativeId),
+        sessionId,
+        selection,
+      );
+      if (!identity) return [];
       try {
         this.#validate(record);
         if (record.released && record.adopted) return [];
-        const identity = { id: record.id, indexedSessionId, workspace_id: record.workspaceId };
         if (facts === "scope") return [{ ...identity, agent: "claude-code" }];
         const native = record.fresh
           ? undefined
           : this.#nativeMetadata(record.nativeId, record.workspace, metadataShare);
-        // Older named creates predate host.title initialization. Keep their explicit name;
-        // adopted native sessions still follow the verified native display title.
-        const namedCreateTitle =
-          !record.adopted && !record.forkSourceNativeId && record.title !== "Claude Code"
-            ? record.title
-            : undefined;
-        const legacyForkTitle =
-          record.forkSourceNativeId && record.title === "Claude Code (fork)"
-            ? this.#nativeMetadata(record.forkSourceNativeId, record.workspace, metadataShare)
-                ?.title
-            : undefined;
-        const forkSources = record.forkSourceNativeId
-          ? records.filter(
-              (source) =>
-                source.nativeId === record.forkSourceNativeId &&
-                source.workspace === record.workspace &&
-                source.home === record.home,
-            )
-          : [];
-        const forkSourceId = record.forkSourceNativeId
-          ? forkSources.length === 1
-            ? forkSources[0]!.id
-            : this.store.sessions.id("claude-code", record.forkSourceNativeId)
-          : null;
+        const title = claudeCatalogRecordTitle(
+          record,
+          native?.title ?? undefined,
+          (id) => this.#nativeMetadata(id, record.workspace, metadataShare)?.title ?? undefined,
+        );
+        const forkSourceId = claudeCatalogForkSourceId(record, records, indexedId);
         const host = this.#hostState.peek(record.id);
         const commands = facts?.commands.get(record.id) ?? [];
         const unconfirmed = claudeOwnershipPending(commands);
@@ -4480,12 +4480,7 @@ export class ClaudeManagedReadOwner {
           {
             ...identity,
             agent: "claude-code",
-            title:
-              host?.localTitle ??
-              host?.title ??
-              (record.forkSourceNativeId
-                ? (legacyForkTitle ?? record.title)
-                : (namedCreateTitle ?? native?.title ?? record.title)),
+            title: host?.localTitle ?? host?.title ?? title,
             origin: "interactive",
             created_at: record.createdAt,
             updated_at: native?.updated_at ?? record.createdAt,
@@ -4599,6 +4594,10 @@ export class ClaudeManagedReadOwner {
 
   hasManagedSession(id: string): boolean {
     return sessionIdPattern.test(id) && this.#load(id) !== null;
+  }
+
+  savedScope(id: string) {
+    return sessionIdPattern.test(id) ? claudeRecordScope(this.#load(id)) : null;
   }
 
   async hasRunningNativeTerminal(id: string, shareObservation = false): Promise<boolean> {

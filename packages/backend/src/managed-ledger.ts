@@ -387,10 +387,18 @@ export function saveManagedRecord(dataDir: string, record: Record<string, unknow
   if (!database) throw new Error("session-unavailable");
   try {
     const previous = upsertManagedRecord(database, id, record);
-    if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
+    if (managedAttributionChanged(previous, record))
+      changedManagedScope(dataDir, id, nativeIdFromStoredRecord(previous), record.native_id);
   } finally {
     database.close();
   }
+}
+
+function changedManagedScope(dataDir: string, id: string, ...nativeIds: unknown[]): void {
+  codexAttributionChanged(dataDir, {
+    sessions: [id],
+    nativeIds: nativeIds.filter((nativeId): nativeId is string => typeof nativeId === "string"),
+  });
 }
 
 /** Roll back a first attachment while its owner still holds the managed session lease. */
@@ -398,8 +406,10 @@ export function deleteManagedSessionRecord(dataDir: string, sessionId: string): 
   const database = openManagedLedger(dataDir);
   if (!database) return;
   try {
-    const { changes } = database.prepare("DELETE FROM managed_sessions WHERE id=?").run(sessionId);
-    if (changes > 0) codexAttributionChanged(dataDir);
+    const deleted = database
+      .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
+      .get(sessionId);
+    if (deleted) changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
   } finally {
     database.close();
   }
@@ -578,7 +588,8 @@ export function claimManagedCommand(
 export function deleteManagedSessions(dataDir: string, ids: readonly string[]): void {
   const database = openManagedLedger(dataDir);
   if (!database) return;
-  let deleted = false;
+  const sessions: string[] = [],
+    nativeIds: string[] = [];
   try {
     beginManagedLedgerWrite(database);
     const deleteReports = hasLedgerTable(database, "worker_report_deliveries")
@@ -588,14 +599,20 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       ? database.prepare("DELETE FROM worker_report_messages WHERE session_id=?")
       : undefined;
     for (const id of new Set(ids)) {
-      if (database.prepare("DELETE FROM managed_sessions WHERE id=?").run(id).changes > 0)
-        deleted = true;
+      const deleted = database
+        .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
+        .get(id);
+      if (deleted) {
+        sessions.push(id);
+        const nativeId = nativeIdFromStoredRecord(deleted.record);
+        if (nativeId) nativeIds.push(nativeId);
+      }
       database.prepare("DELETE FROM managed_events WHERE session_id=?").run(id);
       deleteReports?.run(id);
       deleteBindings?.run(id);
     }
     database.exec("COMMIT");
-    if (deleted) codexAttributionChanged(dataDir);
+    if (sessions.length) codexAttributionChanged(dataDir, { sessions, nativeIds });
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -605,6 +622,16 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
     throw error;
   } finally {
     database.close();
+  }
+}
+
+function nativeIdFromStoredRecord(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  try {
+    const record: unknown = JSON.parse(value);
+    if (isObject(record) && typeof record.native_id === "string") return record.native_id;
+  } catch {
+    // A damaged row has no usable native identity to invalidate.
   }
 }
 
@@ -771,7 +798,8 @@ export function saveManagedSettingsReceipt(
     resolvePreparedSettings(database, record.id, { requestId, result });
     const previous = upsertManagedRecord(database, record.id, record);
     database.exec("COMMIT");
-    if (managedAttributionChanged(previous, record)) codexAttributionChanged(dataDir);
+    if (managedAttributionChanged(previous, record))
+      changedManagedScope(dataDir, record.id, nativeIdFromStoredRecord(previous), record.native_id);
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
     throw error;
@@ -1141,7 +1169,8 @@ export function persistManagedSnapshot(
     }
     if (receipt) resolvePreparedSettings(database, expected.id, receipt);
     database.exec("COMMIT");
-    if (currentNative !== updates.nativeId) codexAttributionChanged(dataDir);
+    if (currentNative !== updates.nativeId)
+      changedManagedScope(dataDir, expected.id, currentNative, updates.nativeId);
     return nextRevision;
   } catch (error) {
     try {

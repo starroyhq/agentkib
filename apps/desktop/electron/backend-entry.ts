@@ -6,6 +6,10 @@ import { initializeLocalRuntimeDiagnostics } from "@agentkib/backend/local-runti
 import { serveLocalRuntime } from "@agentkib/backend/local-runtime-service";
 import { BACKEND_INITIALIZE } from "@agentkib/backend/migration";
 import { NativeHistoryWork } from "@agentkib/backend/native-history-work";
+import {
+  finalizeScopedSubscriptionReply,
+  isScopedSubscriptionRequest,
+} from "@agentkib/backend/session-stream";
 import { RUNTIME_METHODS } from "./generated/runtime-protocol";
 
 const readWorkerFilename = path.join(
@@ -152,6 +156,10 @@ function startAttachedBackend() {
           : await backend.handleAsync(request, () => {
               observation = "cancelled";
             });
+        if (!response.error && isScopedSubscriptionRequest(request))
+          response.result = finalizeScopedSubscriptionReply(response.result, (seed) =>
+            backend.finalizeScopedSubscription(seed),
+          );
         reply = response;
         await send(response);
         if (

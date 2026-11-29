@@ -9,6 +9,7 @@ import {
   ReadStateReconciliationError,
   REMOTE_ERROR_CODES,
   serializeReadStateReads,
+  type ConversationReadStateMark,
 } from "@agentkib/web-client";
 import { api } from "@/core/api";
 import type { ConversationEvent, ConversationSessionSummary } from "@/core/types";
@@ -82,6 +83,39 @@ export function remoteReadStateClient(hostId: string, sessionId: string) {
         } catch (cause) {
           throw new ReadStateReconciliationError(cause, conflict);
         }
+      }
+    },
+    async markReadState(
+      _id: string,
+      expectedVersion: string,
+      seenResultId: string | null,
+      mark: ConversationReadStateMark,
+      signal?: AbortSignal,
+    ) {
+      signal?.throwIfAborted();
+      try {
+        const result = parseRemoteReadState(
+          await api.remoteRequest({
+            operation: "read-state-update",
+            id: hostId,
+            sessionId,
+            expectedVersion,
+            seenResultId,
+            mark,
+          }),
+        );
+        return { ...result, acknowledged: true };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const conflict =
+          error instanceof Error && /(?:^|: )REMOTE_READ_STATE_CONFLICT$/.test(error.message);
+        // Never replay an uncertain update; read back the host's current state instead.
+        const result = await readState(_id, signal);
+        return {
+          ...result,
+          acknowledged: false,
+          ...(conflict ? { conflict: true as const } : {}),
+        };
       }
     },
   };

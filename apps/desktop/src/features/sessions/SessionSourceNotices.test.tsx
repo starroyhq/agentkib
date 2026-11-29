@@ -31,7 +31,8 @@ describe("named source notices", () => {
       tr("sessions.sourceUnavailable", { agent: "Antigravity" }),
     );
     expect(screen.getByRole("status")).toHaveClass("text-muted-foreground");
-    expect(screen.getByRole("button", { name: "Retry" })).toHaveClass("text-primary-text");
+    expect(screen.getByRole("button", { name: "Retry" })).toHaveClass("border-border");
+    expect(screen.getByRole("button", { name: "Retry" })).not.toHaveClass("text-primary-text");
     expect(
       screen.getByText(tr("sessions.sourceUnavailable", { agent: "Antigravity" })),
     ).not.toHaveClass("truncate");

@@ -60,6 +60,7 @@ import {
   sessionQuerySchema as managedQuerySchema,
   sessionSettingsStateSchema,
 } from "./sessions/routing";
+import type { CatalogSelection } from "./sessions/scoped-catalog";
 import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
 
@@ -162,7 +163,7 @@ export class WebReadRequests {
     return this.claudeProvider;
   }
 
-  devinSessionProvider(): SessionProviders["devin"] {
+  devinSessionProvider(): DevinSessionProvider {
     return this.#devin;
   }
 
@@ -704,18 +705,20 @@ export class WebReadRequests {
     this.#codex.observeSession(sessionId);
   }
 
-  request(value: unknown, checkoutDeadline?: number) {
-    return this.#runOperation(() => this.#request(value, checkoutDeadline));
+  request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
+    return this.#runOperation(() => this.#request(value, checkoutDeadline, selection));
   }
 
   async annotateCatalogWorktrees<T extends object>(
     rows: readonly T[],
     checkoutDeadline?: number,
+    workspaceScope?: ReadonlySet<string>,
   ): Promise<readonly T[]> {
     const generation = this.indexGeneration();
     const enabled = indexEnabled(this.dataDir);
     const registrations = catalogWorkspaceRegistrations(this.store);
-    const facts = await this.#catalogCheckoutFacts(registrations, rows, checkoutDeadline);
+    const selected = registrations.filter(({ id }) => !workspaceScope || workspaceScope.has(id));
+    const facts = await this.#catalogCheckoutFacts(selected, rows, checkoutDeadline);
     this.#assertCatalogCurrent(generation, enabled, registrations);
     if (!facts) return rows;
     return rows.map((row, index) => {
@@ -783,7 +786,7 @@ export class WebReadRequests {
     });
   }
 
-  async #request(value: unknown, checkoutDeadline?: number) {
+  async #request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
     const request = requestSchema.parse(value);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
       const managed = readManagedRecords(this.dataDir, this.store).find(
@@ -851,27 +854,33 @@ export class WebReadRequests {
     const generation = this.indexGeneration();
     const enabled = indexEnabled(this.dataDir);
     if (request.operation === "catalog") {
-      const catalog = readManagedCatalog(this.dataDir);
-      const managed = catalog.records.filter((record) =>
-        hasManagedCatalogWorkspace(this.store, record),
+      const visibleWorkspace = (id: string) => !selection || selection.workspaces.has(id);
+      const visibleAgent = (agent: unknown) =>
+        !selection?.agents || (typeof agent === "string" && selection.agents.has(agent));
+      const includeCodex =
+        visibleAgent(this.#codex.agent) && (!selection || selection.workspaces.size > 0);
+      const catalog = includeCodex
+        ? readManagedCatalog(this.dataDir)
+        : { records: [], complete: true };
+      // The full managed catalog is still used below to detect conflicting aliases.
+      const managed = catalog.records.filter(
+        (record) =>
+          visibleWorkspace(record.workspace_id) && hasManagedCatalogWorkspace(this.store, record),
       );
-      const allWorkspaces = this.store.listWorkspaces() as Array<{
-        id: string;
-        name: string;
-        path: string;
-        status: string;
-        asset_count: number;
-        warning_count: number;
-        last_active_at: string | null;
-        last_scanned_at: string | null;
-      }>;
+      const allWorkspaces = selection
+        ? scopedCatalogWorkspaces(this.store, selection.workspaces)
+        : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
       const sourceCoverage = (registered?: ReadonlySet<string>) => ({
         indexEnabled: enabled,
         managedComplete: catalog.complete,
         sources:
-          this.sessionIndex?.catalogSources(
-            allWorkspaces.filter(({ id }) => !registered || registered.has(id)).map(({ id }) => id),
-          ) ?? [],
+          this.sessionIndex
+            ?.catalogSources(
+              allWorkspaces
+                .filter(({ id }) => !registered || registered.has(id))
+                .map(({ id }) => id),
+            )
+            .filter(({ agent }) => visibleAgent(agent)) ?? [],
       });
       if (!enabled && managed.length === 0)
         return {
@@ -885,25 +894,31 @@ export class WebReadRequests {
       const sessionRows: unknown[] = [];
       if (enabled)
         for (const workspace of allWorkspaces) {
-          sessionRows.push(
-            ...(this.sessionIndex
+          const rows =
+            this.sessionIndex && includeCodex
               ? await this.sessionIndex.read(workspace.id)
-              : this.store.sessions.list(workspace.id)),
-          );
+              : this.store.sessions.list(workspace.id);
+          sessionRows.push(...rows.filter(({ agent }) => visibleAgent(agent)));
           if (sessionRows.length > 20_000) throw new Error("response-too-large");
         }
       const registrations = catalogWorkspaceRegistrations(this.store);
-      const registered = new Set(registrations.map(({ id }) => id));
+      const selected = registrations.filter(({ id }) => visibleWorkspace(id));
+      const registered = new Set(selected.map(({ id }) => id));
       const managedWorkspaceIds = new Set(managed.map((record) => record.workspace_id));
       const workspaces = allWorkspaces.filter(
         (workspace) => enabled || managedWorkspaceIds.has(workspace.id),
       );
+      const hiddenAliases = new Set<string>();
       const { aliases: aliasesByOwner, nativeByOwner } = await managedCatalogProjection(
         this.store,
         this.sessions,
         catalog,
+        selection && { workspaces: selection.workspaces, hiddenAliases },
       );
-      const aliases = new Set([...aliasesByOwner.values()].flatMap((owned) => [...owned]));
+      const aliases = new Set([
+        ...hiddenAliases,
+        ...[...aliasesByOwner.values()].flatMap((owned) => [...owned]),
+      ]);
       const sessions = sessionRows.filter(
         (session): session is { id: string; workspace_id: string } => {
           if (!isSessionSummary(session)) return false;
@@ -911,7 +926,9 @@ export class WebReadRequests {
         },
       );
       sessions.push(...this.#codex.catalogRows(managed, aliasesByOwner, nativeByOwner));
-      const runtime = this.#codex.catalogRuntime(sessions, enabled);
+      const runtime = includeCodex
+        ? this.#codex.catalogRuntime(sessions, enabled && !selection)
+        : null;
       const taskSummarySourceCoverage = sourceCoverage(registered);
       const incompleteSources = enabled
         ? taskSummarySourceCoverage.sources.flatMap(({ reasons, workspaceId, agent }) =>
@@ -925,8 +942,10 @@ export class WebReadRequests {
       if (this.indexGeneration() !== generation || indexEnabled(this.dataDir) !== enabled)
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       const [externalTurns, checkouts] = await Promise.all([
-        this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled),
-        this.#catalogCheckoutFacts(registrations, sessions, checkoutDeadline),
+        includeCodex
+          ? this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled)
+          : new Map(),
+        this.#catalogCheckoutFacts(selected, sessions, checkoutDeadline),
       ]);
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
@@ -1060,7 +1079,11 @@ export class WebReadRequests {
     return this.catalogScope(sessionId, claude);
   }
 
-  catalogScope(sessionId: string, claude: Pick<ClaudeManagedReadOwner, "catalogScopes">) {
+  catalogScope(
+    sessionId: string,
+    claude: Pick<ClaudeManagedReadOwner, "catalogScopes">,
+    captureNative = false,
+  ) {
     const indexed = this.store.sessions.get(sessionId);
     const managed = claude.catalogScopes(sessionId, indexed?.agent === this.claudeProvider.agent);
     const projected = managed.find((session) => session.id === sessionId);
@@ -1122,10 +1145,15 @@ export class WebReadRequests {
     }
     if (indexed) {
       if (indexedCodex)
-        return this.#codex.indexedCodexCatalogScope(sessionId).then((session) => ({
-          handled: true,
-          session: catalogScopeRow(session),
-        }));
+        return this.#codex.indexedCodexCatalogScope(sessionId).then(async (session) => {
+          const row = catalogScopeRow(session);
+          if (!row || !captureNative) return { handled: true, session: row };
+          const source = await this.sessions.resolve(sessionId).catch(() => undefined);
+          return {
+            handled: true,
+            session: { ...row, ...(source && { nativeId: source.native.native_ref }) },
+          };
+        });
       const registered = this.store.sessions.sql.one(
         "SELECT 1 FROM workspaces WHERE id=?",
         indexed.workspace_id,
@@ -1185,6 +1213,21 @@ function catalogScopeRow(value: unknown) {
     agent: value.agent,
     workspaceRegistered: true,
   };
+}
+
+function scopedCatalogWorkspaces(store: BackendStore, workspaces: ReadonlySet<string>) {
+  return store.sql
+    .rows(
+      `SELECT id, name, canonical_path FROM workspaces
+       WHERE id IN (SELECT value FROM json_each(?))
+       ORDER BY COALESCE(last_active_at, last_scanned_at) DESC, name ASC`,
+      JSON.stringify([...workspaces]),
+    )
+    .map(({ id, name, canonical_path }) => ({
+      id: String(id),
+      name: String(name),
+      path: String(canonical_path),
+    }));
 }
 
 /** Read only the registry facts that can influence a Git annotation. */

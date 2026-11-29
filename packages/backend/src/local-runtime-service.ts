@@ -28,6 +28,11 @@ import { BACKEND_INITIALIZE } from "./migration";
 import { readPreferences } from "./preferences";
 import { quitWorkDecisionSchema } from "./sessions/quit-work";
 import { restrictRemotePath } from "./remote-tls";
+import {
+  finalizeScopedSubscriptionReply,
+  isScopedSubscriptionRequest,
+  scopeTerminated,
+} from "./session-stream";
 
 const MAX_CLIENTS = 32;
 const MAX_PENDING_RPC = 128;
@@ -191,7 +196,9 @@ export async function serveLocalRuntime(
       const frame = { jsonrpc: "2.0", method, params };
       if (method === SESSION_EVENT_NOTIFICATION) {
         const id = record(params)?.subscriptionId;
-        const client = typeof id === "string" ? subscriptions.get(id) : undefined;
+        if (typeof id !== "string") return;
+        const client = subscriptions.get(id);
+        if (scopeTerminated(params)) subscriptions.delete(id);
         if (client) writeFrame(client, frame);
         return;
       }
@@ -362,8 +369,20 @@ export async function serveLocalRuntime(
       }
     }
     const reply = await backend.handleAsync(value, onAbort);
-    if (method === RUNTIME_METHODS.sessionsSubscribe && !reply.error) {
-      const subscriptionId = record(reply.result)?.subscriptionId;
+    const scopedSubscription = isScopedSubscriptionRequest(value);
+    if ((method === RUNTIME_METHODS.sessionsSubscribe || scopedSubscription) && !reply.error) {
+      if (scopedSubscription)
+        reply.result = finalizeScopedSubscriptionReply(reply.result, (result) =>
+          backend.finalizeScopedSubscription(result),
+        );
+      const subscription = record(scopedSubscription ? record(reply.result)?.result : reply.result);
+      const subscriptionId = subscription?.subscriptionId;
+      if (
+        scopedSubscription &&
+        Array.isArray(subscription?.events) &&
+        scopeTerminated(subscription.events[0])
+      )
+        return respond(reply);
       if (typeof subscriptionId === "string") {
         if (client.socket.destroyed || !clients.has(client)) {
           await removeSubscription(subscriptionId);

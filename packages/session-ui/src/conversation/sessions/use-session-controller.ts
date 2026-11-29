@@ -74,10 +74,12 @@ import {
 } from "@agentkib/conversation-state";
 import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
+  applyCatalogReadState,
   applyScopedCatalogPatch,
   changesCatalogMembership,
   observeSessionCatalog,
   readableCatalogEvidence,
+  type ForkNavigation,
 } from "./session-catalog-observation";
 import {
   useCallback,
@@ -124,16 +126,6 @@ import type { InteractionLocale as Locale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import type { createSessionImageScope } from "./session-image-scope";
 
-type ForkNavigation = {
-  sourceId: string;
-  generation: number;
-  accessBinding: string;
-  runtimeBootId?: string;
-  requestId?: string;
-  childId?: string;
-  resolve: (id: string | undefined) => void;
-  completion?: Promise<string | undefined>;
-};
 type SettingsTarget = ReturnType<typeof settingsNoticeGroup>;
 export type SettingsNotice = {
   group?: SettingsTarget;
@@ -260,14 +252,13 @@ export function useSessionController<Words extends ControllerWords>(
   const isLan = client.connection.type === "lan-http";
   const [locale, setLocale] = useState<Locale>(initialLocale),
     [theme, setTheme] = useState(initialTheme),
-    [accent, setAccent] = useState("blue");
-  const t = words(locale);
-  const c = catalogCopy[locale];
-  const [access, setAccess] = useState<Access>(),
+    [accent, setAccent] = useState("blue"),
+    [access, setAccess] = useState<Access>(),
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
     [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
+    [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
     [{ page, historyDetailTurnId }, publishPage] = useState<{
@@ -293,6 +284,8 @@ export function useSessionController<Words extends ControllerWords>(
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
     [modal, setModal] = useState<"preferences" | "metadata" | Approval | UserQuestionRequest>();
+  const t = words(locale),
+    c = catalogCopy[locale];
   const controlReadyRef = useRef(false);
   const setMessage = useCallback(
     (text: string) => {
@@ -697,6 +690,7 @@ export function useSessionController<Words extends ControllerWords>(
     excludedIds.current = new Set();
     setExcludedSessionIds(excludedIds.current);
     setCatalogNotice(false);
+    setCatalogMeta({});
     if (!desktop) setCatalogStatus("loading");
     catalogWorkspaceIds.current = new Set();
     setWorkspaces(undefined);
@@ -861,6 +855,7 @@ export function useSessionController<Words extends ControllerWords>(
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
       acceptCatalog(catalog.sessions, catalog, { updates });
+      setCatalogMeta({ complete: catalog.complete, sourceIssues: catalog.sourceIssues });
       setWorkspaces(catalog.workspaces);
     },
     [client, clear, acceptCatalog, sessionImages],
@@ -2887,6 +2882,8 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailableReason,
     runSessionAction,
     dropDeletedSession,
+    applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
+      applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
@@ -2910,6 +2907,7 @@ export function useSessionController<Words extends ControllerWords>(
     setShowExecution,
     catalogNotice,
     catalogStatus,
+    catalogMeta,
     workspaces,
     selected,
     page,

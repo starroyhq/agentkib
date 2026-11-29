@@ -1,0 +1,15 @@
+# Conversation block replay
+
+`conversation-block-replay.json` contains synthetic records and protocol v2 replay inputs. The desktop test runs the frames through `SessionStreamHub` and applies its delivered events to the conversation store. The Web test feeds the same frames to the production stream consumer and resolves the HTTP history reads explicitly. The file is plain JSON so the Dart tests can use it offline.
+
+| Step      | Meaning                                                                                                                                                                                     |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `frame`   | A stream type and payload. Each test supplies its connection envelope. An explicit `frame.sessionId` delivers a late frame from another session.                                            |
+| `history` | A persisted history page and its pagination cursor. The preceding invalidation or cache-generation change starts the read.                                                                  |
+| `resume`  | Resume just after the numbered frame in the current session. The backend uses its real cursor and the client receives the retained suffix, including any preview preceding its replacement. |
+| `select`  | Switch the consumer to the specified session with fresh history coverage. A session can reuse the same raw record ID as its parent.                                                         |
+| `check`   | Assert the exact visible row order and supplied fields. `segments` specifies the grouping and order within each group when relevant.                                                        |
+
+The `native` values are shared by the synthetic CLI and transcript tests. Those tests exercise native block confirmations, request-blob copies, and both a new managed session and a terminal takeover with a 1.13 GB sparse transcript. The sparse file is created in a temporary directory at test time. The fixture carries no real transcript content or paths.
+
+These scenarios fix the baseline from U96 and U113. Future optional block identities can extend the same fixtures while retaining cases without the field.

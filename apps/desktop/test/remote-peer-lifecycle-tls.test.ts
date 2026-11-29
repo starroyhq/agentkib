@@ -313,6 +313,22 @@ it("keeps a prior device revocation when a stop-sharing request is also pending"
 
 const nextAddress = "192.168.20.10:39092";
 
+it.each(["memory", "disk"])(
+  "preserves a committed revocation in %s on a successful listener switch",
+  async (storage) => {
+    const f = await peerFixture();
+    await f.host.request({ operation: "revoke", id: f.viewer.id });
+    const switched = await f.configureHost(true, nextAddress);
+    expect(switched.local).toMatchObject({ enabled: true, address: nextAddress });
+    if (storage === "memory") {
+      expect((await peerStatus(f.host)).authorized).toEqual([]);
+    } else {
+      expect(f.readHostConfig()).toMatchObject({ enabled: true, address: nextAddress });
+      expect(f.readHostConfig().authorized).toEqual({});
+    }
+  },
+);
+
 it("records the approved grant while a replacement listener is binding", async () => {
   const f = await peerFixture({ pair: false });
   const { id } = (await f.exchange({

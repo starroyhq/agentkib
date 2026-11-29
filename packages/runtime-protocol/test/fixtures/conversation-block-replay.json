@@ -1,0 +1,625 @@
+{
+  "version": 1,
+  "native": {
+    "sparseBytes": 1130000000,
+    "text": "Continue after the first tool.",
+    "messageId": "msg_fixture_commentary"
+  },
+  "cases": [
+    {
+      "name": "U96: terminal tool preview and late snapshot after native history",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": []
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "claude-follower-tool:fixture-terminal-tool",
+              "kind": "tool-summary",
+              "turn_id": "fixture-bridge-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "running",
+              "attachment_count": 0,
+              "truncated": false,
+              "ephemeral": true
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "fixture-terminal-tool",
+                "kind": "tool-summary",
+                "turn_id": "fixture-turn",
+                "content": "",
+                "tool_name": "Read",
+                "tool_status": "completed",
+                "attachment_count": 0,
+                "truncated": false
+              },
+              {
+                "id": "fixture-terminal-reply",
+                "kind": "agent-message",
+                "turn_id": "fixture-turn",
+                "content": "A synthetic terminal response.",
+                "attachment_count": 0,
+                "truncated": false
+              }
+            ],
+            "next_cursor": "fixture-terminal-older",
+            "warnings": []
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-terminal-tool",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-terminal-reply",
+              "content": "A synthetic terminal response."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "claude-follower-tool:fixture-terminal-tool",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-bridge-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "running",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "ephemeral": true
+                }
+              ],
+              "replaceItems": true,
+              "completeItems": true,
+              "preserveItemsOutsideCoverage": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-terminal-tool",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-terminal-reply",
+              "content": "A synthetic terminal response."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "claude-follower-tool:fixture-terminal-tool",
+              "kind": "tool-summary",
+              "turn_id": "fixture-bridge-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "running",
+              "attachment_count": 0,
+              "truncated": false,
+              "ephemeral": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-terminal-tool",
+              "tool_status": "completed"
+            },
+            {
+              "id": "fixture-terminal-reply",
+              "content": "A synthetic terminal response."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "U113: managed commentary between tools with reconnect across replacement",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": []
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "toolu_fixture_before_commentary",
+              "kind": "tool-summary",
+              "turn_id": "fixture-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "completed",
+              "attachment_count": 0,
+              "truncated": false
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "text-delta",
+            "payload": {
+              "itemId": "fixture-stream-block",
+              "turnId": "fixture-turn",
+              "text": "Continue after the first tool.",
+              "offset": 0
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "toolu_fixture_after_commentary",
+              "kind": "tool-summary",
+              "turn_id": "fixture-turn",
+              "content": "",
+              "tool_name": "Read",
+              "tool_status": "completed",
+              "attachment_count": 0,
+              "truncated": false
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "toolu_fixture_before_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false
+                },
+                {
+                  "id": "fixture-native-block",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Continue after the first tool.",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "message_phase": "commentary"
+                },
+                {
+                  "id": "toolu_fixture_after_commentary",
+                  "kind": "tool-summary",
+                  "turn_id": "fixture-turn",
+                  "content": "",
+                  "tool_name": "Read",
+                  "tool_status": "completed",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "replaceItems": true,
+              "completeItems": true,
+              "replaceItemIds": ["fixture-stream-block"],
+              "removedItemIds": ["fixture-stream-block"]
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary"
+            }
+          ],
+          "segments": [
+            {
+              "kind": "process",
+              "ids": ["toolu_fixture_before_commentary"]
+            },
+            {
+              "kind": "event",
+              "ids": ["fixture-native-block"]
+            },
+            {
+              "kind": "process",
+              "ids": ["toolu_fixture_after_commentary"]
+            }
+          ]
+        },
+        {
+          "kind": "resume",
+          "after": 2
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "toolu_fixture_before_commentary"
+            },
+            {
+              "id": "fixture-native-block",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "toolu_fixture_after_commentary"
+            }
+          ],
+          "segments": [
+            {
+              "kind": "process",
+              "ids": ["toolu_fixture_before_commentary"]
+            },
+            {
+              "kind": "event",
+              "ids": ["fixture-native-block"]
+            },
+            {
+              "kind": "process",
+              "ids": ["toolu_fixture_after_commentary"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "replacement transcript generation and separate fork with reused raw ID",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "fixture-reused-record",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Text from the old transcript generation.",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "replaceItems": true,
+              "completeItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-reused-record",
+              "content": "Text from the old transcript generation."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "fixture-reused-record",
+                "kind": "agent-message",
+                "turn_id": "fixture-turn",
+                "content": "Text from the old transcript generation.",
+                "attachment_count": 0,
+                "truncated": false
+              }
+            ],
+            "next_cursor": "fixture-before-generation",
+            "warnings": []
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "fixture-reused-record",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Text from the replacement transcript generation.",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "replaceItems": true,
+              "completeItems": true,
+              "historyCacheEpoch": "fixture-replacement-generation"
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "fixture-reused-record",
+                "kind": "agent-message",
+                "turn_id": "fixture-turn",
+                "content": "Text from the replacement transcript generation.",
+                "attachment_count": 0,
+                "truncated": false
+              }
+            ],
+            "next_cursor": "fixture-after-generation",
+            "warnings": []
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-reused-record",
+              "content": "Text from the replacement transcript generation."
+            }
+          ]
+        },
+        {
+          "kind": "select",
+          "sessionId": "fixture-fork"
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "fixture-fork",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "fixture-reused-record",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Text on the separate fork.",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "replaceItems": true,
+              "completeItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-reused-record",
+              "content": "Text on the separate fork."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "sessionId": "s",
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-late-parent-row",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Text from the old transcript generation.",
+              "attachment_count": 0,
+              "truncated": false
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-reused-record",
+              "content": "Text on the separate fork."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "keeps matching text from two distinct native blocks",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "running",
+                "turnId": "fixture-turn",
+                "sendEnabled": false,
+                "approvals": []
+              },
+              "items": [
+                {
+                  "id": "fixture-distinct-a",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Continue after the first tool.",
+                  "attachment_count": 0,
+                  "truncated": false
+                },
+                {
+                  "id": "fixture-distinct-b",
+                  "kind": "agent-message",
+                  "turn_id": "fixture-turn",
+                  "content": "Continue after the first tool.",
+                  "attachment_count": 0,
+                  "truncated": false
+                }
+              ],
+              "completeItems": true,
+              "replaceItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-distinct-a",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "fixture-distinct-b",
+              "content": "Continue after the first tool."
+            }
+          ]
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "item-upsert",
+            "payload": {
+              "id": "fixture-distinct-a",
+              "kind": "agent-message",
+              "turn_id": "fixture-turn",
+              "content": "Continue after the first tool.",
+              "attachment_count": 0,
+              "truncated": false
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "fixture-distinct-a",
+              "content": "Continue after the first tool."
+            },
+            {
+              "id": "fixture-distinct-b",
+              "content": "Continue after the first tool."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

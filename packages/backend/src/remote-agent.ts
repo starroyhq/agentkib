@@ -43,6 +43,7 @@ import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
 import { catalogCheckouts } from "./git-checkouts";
+import { projectCatalog } from "./sessions/scoped-catalog";
 import type { ConversationReadStates } from "./conversation-read-state";
 
 type Device = {
@@ -824,17 +825,13 @@ export class RemoteAgent {
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
-        const incompleteSources = catalog.incompleteSources.filter(({ agent }) =>
-          agents.has(agent),
-        );
+        const registrations = this.store.workspaces.registrations();
+        const workspaces = new Set(registrations.map(({ id }) => id));
+        const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
         return {
-          ...catalog,
-          complete: incompleteSources.length === 0,
-          incompleteSources,
-          ...(catalog.sourceIssues && {
-            sourceIssues: catalog.sourceIssues.filter(({ agent }) => agents.has(agent)),
-          }),
-          sessions: catalog.sessions.filter(({ agent }) => agents.has(agent)),
+          ...projected,
+          complete: !projected.incompleteSources?.length,
+          ...(catalog.sourceIssues && { sourceIssues: projected.sourceIssues ?? [] }),
         };
       }
       throw new RemotePeerScopeError("request-failed");

@@ -755,6 +755,73 @@ describe("Project Agent worker settings", () => {
     expect(f.writeSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("writes the same Claude model at max through either native catalog and reads it while running", async () => {
+    const f = await fixture("claude-code");
+    const resolvedModel = "claude-fable-5-2";
+    const idle = { status: "idle", runtimeBootId: "boot", revision: 3 };
+    f.lives.set(WORKER, idle);
+    let token = resolvedModel;
+    let selected: { model: string; effort?: string } = { model: "fable" };
+    const write = vi.fn(async (value: Record<string, unknown>) => {
+      selected = { model: String(value.model), effort: String(value.effort) };
+      return { accepted: true, requestId: value.requestId };
+    });
+    f.lanes.sessionSettings = async (value) =>
+      value.operation === "settings-state"
+        ? {
+            available: true,
+            revision: 3,
+            runtimeBootId: "boot",
+            selected,
+            current: { model: resolvedModel, effort: selected.effort ?? "max" },
+            models: [
+              {
+                id: token,
+                ...(token !== resolvedModel && { resolvedModel }),
+                name: "Fable 5.2",
+                efforts: ["low", "max"],
+              },
+            ],
+            writable: { model: true, effort: true },
+          }
+        : write(value);
+
+    expect(await f.call("worker_settings")).toMatchObject({
+      settings: { model: { id: "fable", label: "Fable 5.2" }, reasoningEffort: "max" },
+    });
+
+    for (const [catalogId, requested] of [
+      [resolvedModel, "fable"],
+      ["fable", resolvedModel],
+    ] as const) {
+      token = catalogId;
+      expect(
+        await f.call("worker_settings", { ...worker, modelId: requested, reasoningEffort: "max" }),
+      ).toMatchObject({ accepted: true });
+      expect(write).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model: token, effort: "max" }),
+      );
+    }
+
+    const running = { ...idle, status: "running", turnId: "turn", revision: 4 };
+    f.lives.set(WORKER, running);
+    const runningSettings = {
+      model: { id: resolvedModel, label: "Fable 5.2" },
+      reasoningEffort: "max",
+      editable: false,
+    };
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: runningSettings }],
+    });
+    expect(await f.call("worker_settings")).toMatchObject({ settings: runningSettings });
+    expect(await f.call("worker_settings", { ...worker, reasoningEffort: "low" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-running",
+    });
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
     const f = await fixture();
     expect(await f.call("worker_settings", { ...worker, serviceTierId: null })).toMatchObject({

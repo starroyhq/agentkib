@@ -16,6 +16,8 @@ import { isReparseOrSymlink } from "./native-files";
 export const LOCAL_RUNTIME_IDENTITY = "localRuntime.identity";
 export const LOCAL_RUNTIME_PRESENCE = "localRuntime.presence";
 export const LOCAL_RUNTIME_PRESENCE_CHANGED = "localRuntime.presenceChanged";
+/** A diagnostic-only method for the authenticated desktop runtime transport. */
+export const LOCAL_RUNTIME_SCOPE_SHADOW = "localRuntime.scopeShadow";
 export type LocalRuntimeIdentity = { version: string };
 export type LocalRuntimePresence = { peers: number; primary: boolean };
 

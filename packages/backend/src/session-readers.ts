@@ -302,8 +302,9 @@ export class SessionReaders {
   managedCodexCandidates(
     nativeRefs: Iterable<string>,
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,
+    matches?: (nativeRef: string) => boolean,
   ) {
-    return this.#codex.list(null, { nativeRefs, matchesScope }).sessions;
+    return this.#codex.list(null, { nativeRefs, matchesScope, matches }).sessions;
   }
   verifiedCodexIndexedIdentities(nativeRefs: Iterable<string>, rolloutHome: string) {
     return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome);

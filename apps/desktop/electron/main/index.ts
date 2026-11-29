@@ -39,6 +39,7 @@ import type { QuotaSnapshot, RefreshJobStatus, SupportedLocale } from "../../src
 import { RUNTIME_METHODS, type RuntimeHandshakeResult } from "../generated/runtime-protocol";
 import {
   DesktopRuntimeHost,
+  RuntimeUnavailableError,
   retryRuntimeQueueRead,
   type RuntimeHostStatus,
   type RuntimeHost,
@@ -1283,7 +1284,7 @@ async function requestWhenRuntimeReady<TResult = unknown>(
   method: string,
   params: unknown,
 ): Promise<TResult> {
-  if (!runtimeHandshake) throw new Error("runtime_unavailable");
+  if (!runtimeHandshake) throw new RuntimeUnavailableError(new Error("runtime_unavailable"));
   return requireRuntime().request<TResult>(method, params);
 }
 

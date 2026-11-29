@@ -48,6 +48,14 @@ try {
   );
   assert.equal(files(all).size, all.length, "A test file must belong to exactly one project");
   assertHistorySourceIsolation(ctx, all);
+  for (const project of ctx.projects) {
+    assert.equal(project.config.testTimeout, 15_000, `${project.name} must use the shared timeout`);
+    assert.equal(
+      project.config.retry ?? 0,
+      0,
+      `${project.name} must surface first-attempt failures`,
+    );
+  }
 
   const projectByFile = new Map(
     all.map((specification) => [
@@ -120,7 +128,6 @@ try {
     root: desktopRoot,
     watch: false,
     maxWorkers: 2,
-    testTimeout: 15_000,
   });
   let stabilityFiles;
   try {

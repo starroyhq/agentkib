@@ -21,6 +21,6 @@ test("both Windows architectures bound helper concurrency without dropping fixtu
     );
     assert.match(job, /run: node \.github\/scripts\/run-windows-installer-policy-tests\.mjs/);
     assert.match(job, /run: pnpm typecheck/);
-    assert.match(job, /run: pnpm test:backend:stability --maxWorkers=2 --testTimeout=15000/);
+    assert.match(job, /^        run: pnpm test:backend:stability --maxWorkers=2$/m);
   }
 });

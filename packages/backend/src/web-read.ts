@@ -40,7 +40,7 @@ import type { SessionProviderRegistry, SessionProviders } from "./session-provid
 import type { SessionReaders } from "./session-readers";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
-import { BackendTaskError, currentTask } from "./task-executor";
+import { currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
   admitManagedControl,

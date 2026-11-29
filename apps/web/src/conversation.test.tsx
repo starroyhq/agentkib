@@ -562,7 +562,10 @@ describe("stale queue append", () => {
 
   it("keeps a stale request with an unknown outcome fenced for receipt lookup", async () => {
     const { client, view, write } = await openRunningSession();
-    const receipt = vi.spyOn(client, "receipt").mockResolvedValue({ found: false });
+    const receipt = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+      found: false,
+      requestId,
+    }));
     write.mockRejectedValue(new ApiError(409, "stale_state", "unknown"));
     await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
     expect(write).toHaveBeenCalledTimes(1);

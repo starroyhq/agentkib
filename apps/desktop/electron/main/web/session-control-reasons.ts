@@ -26,13 +26,12 @@ export function validateSessionActionSnapshot(
     operation: string;
     body: Record<string, unknown>;
     workspaceId: string;
-    legacyCodex: boolean;
   },
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
   executionMode?: string,
 ): string | undefined {
-  const { operation, body, workspaceId, legacyCodex } = action;
+  const { operation, body, workspaceId } = action;
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -57,8 +56,6 @@ export function validateSessionActionSnapshot(
       (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-  if (operation === "queue-add" && legacyCodex && snapshot.status !== "running")
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
   return queueWorkspaceId;
 }
 

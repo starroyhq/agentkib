@@ -4765,7 +4765,6 @@ export class WebAccessService {
       device,
       sessionId,
       requestId,
-      legacyCodex,
       prior,
       publicInputHash,
     } = admission;
@@ -4825,6 +4824,8 @@ export class WebAccessService {
       policy,
       capabilities.executionMode,
     );
+    if (operation === "queue-add" && admission.legacyCodex && snapshot.status !== "running")
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueRequiresRunningTurn);
     const params: Record<string, unknown> & { runtimeBootId: string } = {
       operation,
       sessionId,

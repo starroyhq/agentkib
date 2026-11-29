@@ -146,12 +146,16 @@ async function fixture({
           revision: 4,
           status: "idle",
           sendEnabled: true,
-          ...(session.agent === "claude-code" ? claudeLive : undefined),
+          ...(session.executionMode === "claude-managed" ? claudeLive : undefined),
         };
       if (!["queue-add", "queue-delete", "send", "compact"].includes(String(input.operation)))
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
-      if (session.agent === "claude-code" && input.operation === "queue-add" && claudeQueueRefusal)
+      if (
+        session.executionMode === "claude-managed" &&
+        input.operation === "queue-add" &&
+        claudeQueueRefusal
+      )
         return {
           accepted: false,
           completed: false,

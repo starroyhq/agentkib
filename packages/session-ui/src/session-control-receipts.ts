@@ -18,6 +18,7 @@ import {
 } from "@agentkib/web-client";
 import type { SessionControlPending } from "./session-control";
 import { sessionQueuePanel } from "./agents/session-queue";
+import type { PendingControl } from "./conversation/sessions/pending-controls";
 import { retryBusyRead } from "./session-read-retry";
 
 export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
@@ -104,7 +105,7 @@ export async function retryStaleQueueAppend<T>(
 
 export function matchesPendingSettingsReceipt(
   result: Extract<ControlReceipt, { found: true }>,
-  entry: SessionControlPending,
+  entry: PendingControl,
 ) {
   if (
     !isLegacyPreparedReceipt(result, entry.requestId) &&

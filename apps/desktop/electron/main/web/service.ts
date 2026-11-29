@@ -1215,7 +1215,7 @@ export class WebAccessService {
         },
         settled: async (sessionId) => {
           if (this.options.receiptRequest)
-            await settleClaudeAttachments(
+            return settleClaudeAttachments(
               this.attachmentStore,
               this.options.receiptRequest,
               sessionId,

@@ -266,7 +266,8 @@ export function claudeHasColdRecovery(
   record: ClaudeRecord | null,
   bootId: string,
 ) {
-  if (!record || record.released || process.platform === "win32") return false;
+  if (!record || record.released) return false;
+  if (process.platform === "win32") return hasProvenClaudeSteeringReceipts(dataDir, record);
   if (
     endedForegroundTurn(record) ||
     confirmedSteeringInputs(record) ||
@@ -384,6 +385,7 @@ function retireOrphanedCommands(
     }
     for (const id of steeringIds ?? []) {
       if (handback && resolved.includes(id)) continue;
+      if (!delivered?.has(id) && (holdUnproven || incompleteRanges?.has(id))) continue;
       const result = delivered?.has(id)
         ? JSON.stringify({
             requestId: id,
@@ -417,12 +419,15 @@ async function readReceiptDeliveries(
   record: ClaudeRecord,
   transcript: () => string,
   steeringIds: readonly string[] = [],
+  steeringOnly = false,
 ) {
   const requests: Array<{ requestId: string; kind: "send" | "steer" }> = steeringIds.map(
     (requestId) => ({ requestId, kind: "steer" }),
   );
   const marked: Array<{ requestId: string; kind: "send" | "steer"; mark: unknown }> = [];
-  for (const { requestId, evidence } of readPendingManagedCommands(dataDir, record.id)) {
+  for (const { requestId, evidence } of steeringOnly
+    ? []
+    : readPendingManagedCommands(dataDir, record.id)) {
     if (evidence?.executionMode !== "claude-managed" || evidence.workspaceId !== record.workspaceId)
       continue;
     const operation = evidence.operation;
@@ -494,6 +499,7 @@ export async function reconcileColdClaudeSession(
     preparedScheduleIds?: ReadonlySet<string>;
     steeringOnly?: boolean;
     holdUnproven?: boolean;
+    forWrite?: boolean;
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
@@ -503,10 +509,7 @@ export async function reconcileColdClaudeSession(
     options;
   if (record.released) return false;
   const steeringIds = confirmedSteeringInputs(record);
-  if (
-    steeringOnly &&
-    (!reconcileId || !steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record))
-  )
+  if (steeringOnly && (!steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record)))
     return false;
   const expiredForegroundTurn =
     !steeringOnly && (runtimeBootId || reconcileId) ? endedForegroundTurn(record) : undefined;
@@ -526,6 +529,7 @@ export async function reconcileColdClaudeSession(
       : undefined;
   const turnId = expiredForegroundTurn ?? verifiedHandoverCandidate(record) ?? orphanedTurn;
   const retire =
+    (steeringOnly && !!steeringIds) ||
     orphaned.length > 0 ||
     expiredForegroundTurn !== undefined ||
     (runtimeBootId !== undefined && record.snapshot.status !== "idle" && !record.fresh);
@@ -541,7 +545,13 @@ export async function reconcileColdClaudeSession(
   } catch {
     // A missing transcript cannot prove delivery or completion.
   }
-  const delivery = await readReceiptDeliveries(dataDir, record, transcript, steeringIds);
+  const delivery = await readReceiptDeliveries(
+    dataDir,
+    record,
+    transcript,
+    steeringIds,
+    steeringOnly,
+  );
   const proof =
     file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null;
   if (
@@ -567,7 +577,7 @@ export async function reconcileColdClaudeSession(
           preparedScheduleIds: steeringOnly ? undefined : options.preparedScheduleIds,
           completedTurnId: proof ? turnId : undefined,
           delivered: stillDelivered(delivery),
-          incompleteRanges: delivery?.incompleteRanges,
+          incompleteRanges: options.forWrite ? undefined : delivery?.incompleteRanges,
           stopResultKnown: true,
           holdUnproven: options.holdUnproven,
           endedForegroundTurnId: expiredForegroundTurn,
@@ -586,6 +596,17 @@ export async function reconcileColdClaudeSession(
     delete settled.exitedForegroundTurnId;
     // A final native reply can establish delivery, even when the turn failed.
     settled.lastOutcome = null;
+  }
+  const pendingSteering = steeringIds?.filter(
+    (id) =>
+      !delivery?.delivered.has(id) &&
+      (options.holdUnproven || (!options.forWrite && delivery?.incompleteRanges.has(id))),
+  );
+  if (pendingSteering?.length) {
+    // Retain the verified native binding until the remaining receipts finish the next scan.
+    record.snapshot.pendingSteeringIds = pendingSteering;
+    record.snapshot.steeringRecovery = { version: 1, inputIds: pendingSteering };
+    return true;
   }
   if (steeringIds) {
     delete settled.pendingSteeringIds;

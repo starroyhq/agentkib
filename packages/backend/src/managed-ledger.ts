@@ -945,10 +945,14 @@ export function readPendingManagedCommands(
 }
 
 /** Read the durable fences for a whole directory from one ledger snapshot. */
-export function readUnknownManagedCommandsBySession(dataDir: string) {
+export function readUnknownManagedCommandsBySession(dataDir: string, includePrepared = false) {
   const commands = new Map<string, UnknownManagedCommand[]>();
   try {
-    for (const { sessionId, command } of queryManagedCommands(dataDir)) {
+    for (const { sessionId, command } of queryManagedCommands(
+      dataDir,
+      undefined,
+      includePrepared,
+    )) {
       const known = commands.get(sessionId);
       if (known) known.push(command);
       else commands.set(sessionId, [command]);

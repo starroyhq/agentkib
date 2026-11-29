@@ -172,6 +172,7 @@ import {
   beginManagedLedgerWrite,
   finishManagedCommand,
   readUnknownManagedCommands,
+  readUnknownManagedCommandsBySession,
   readPendingManagedCommands,
   openManagedLedger,
 } from "../../managed-ledger";
@@ -448,6 +449,8 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("invalid-Claude-continuation-timeout");
     this.#idleTimeoutMs = configuredIdle;
+    for (const id of readUnknownManagedCommandsBySession(dataDir, true)?.keys() ?? [])
+      if (this.#load(id)) this.#automaticReconciliation.remember(id);
     this.#maintenanceTimer = setInterval(() => {
       if (this.#maintenance || this.#shuttingDown) return;
       this.#maintenance = this.#maintain().finally(() => {
@@ -784,7 +787,7 @@ export class ClaudeManagedReadOwner {
     try {
       if (
         recover &&
-        !(await this.#recoverHandoverCompletion(id, undefined, !write && !finalize).catch(
+        !(await this.#recoverHandoverCompletion(id, undefined, !write && !finalize, write).catch(
           () => false,
         ))
       )
@@ -2571,6 +2574,8 @@ export class ClaudeManagedReadOwner {
           this.#ownerLocks.set(record.id, release);
         }
         const before = await this.#live(record.id, true);
+        if (this.automaticReconciliationNeeded(record.id))
+          this.#automaticReconciliation.remember(record.id);
         const next =
           before.status === "idle" && before.activity !== "compacting" && !before.ownershipReason
             ? this.#hostState.next(record.id)
@@ -4014,8 +4019,10 @@ export class ClaudeManagedReadOwner {
     if (!record || record.released) throw new Error("session-unavailable");
     this.#validate(record);
     if (
-      readUnknownManagedCommands(this.dataDir, id).some(
-        (command) => command.requestId !== this.#activeHostClaims.get(id),
+      claudeOwnershipPending(
+        readPendingManagedCommands(this.dataDir, id).filter(
+          (command) => command.requestId !== this.#activeHostClaims.get(id),
+        ),
       )
     )
       throw new Error("control-outcome-unconfirmed");
@@ -4532,11 +4539,11 @@ export class ClaudeManagedReadOwner {
     id: string,
     reconcileId?: string,
     holdUnproven = false,
+    forWrite = false,
   ): Promise<boolean> {
     const record = this.#load(id);
     const steeringOnly = process.platform === "win32";
-    if (!record || (!supportsClaudeManagedRunner() && (!steeringOnly || !reconcileId)))
-      return false;
+    if (!record || !supportsClaudeReconcile(record)) return false;
     const runner = this.#runners.get(id);
     const busy = () =>
       this.#shuttingDown ||
@@ -4561,6 +4568,7 @@ export class ClaudeManagedReadOwner {
       reconcileId,
       steeringOnly,
       holdUnproven,
+      forWrite,
       runtimeBootId: this.bootId,
       preparedScheduleIds,
       current: () =>
@@ -5511,6 +5519,7 @@ export class ClaudeManagedReadOwner {
         return quitWorkBlocked("skipped", note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
       if (!(await this.#canResumeQuit(sessionId, evidence, note))) return "skipped";
       try {
+        await this.#requestLocked("send", () => undefined, sessionId);
         const live = await this.#live(sessionId, true);
         const result = await this.#control(
           {

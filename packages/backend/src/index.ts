@@ -201,7 +201,7 @@ import {
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
-import { readClaudeCatalog } from "./agents/claude/claude-catalog";
+import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
 import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
@@ -3358,27 +3358,17 @@ export class TypeScriptBackend {
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       if (!selection) void claude.refreshExternalTurns().catch(() => undefined);
-      const { records, project, aliases } = readClaudeCatalog(
-        claude,
-        this.#claudeBridge,
-        selection,
+      const merged = await mergeClaudeCatalogRows(
+        catalog.sessions,
+        readClaudeCatalog(claude, this.#claudeBridge, selection),
+        (records) =>
+          owner.annotateCatalogWorktrees(records, checkoutDeadline, selection?.workspaces),
+        (row, id) =>
+          row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
-      const sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
-      const merged = [
-        ...sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id))),
-        ...(records.length
-          ? await owner.annotateCatalogWorktrees(records, checkoutDeadline, selection?.workspaces)
-          : records),
-      ].map((row) => {
-        if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
-        if (row.agent === "deepseek-harness")
-          return projectDshCatalogRow(this.#dshBridge, row.id, row);
-        return row.agent === "claude-code" ? project(row, row.id) : row;
-      });
       const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
-      const organized = claude.projectLocalTitles(
-        this.#sessionPins?.project(withRoles) ?? withRoles,
-      );
+      const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
+      const organized = claude.projectLocalTitles(pinned);
       return {
         ...catalog,
         ...(orchestrationUnavailable && { orchestrationUnavailable }),

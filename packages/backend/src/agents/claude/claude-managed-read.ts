@@ -20,6 +20,12 @@ import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  claudeCatalogIdentity,
+  claudeCatalogForkSourceId,
+  claudeCatalogRecordTitle,
+  type ClaudeCatalogSelection,
+} from "./claude-catalog";
+import {
   claudeManagedSessionIdPattern as sessionIdPattern,
   claudeRecordScope,
   listClaudeRecords,
@@ -4445,7 +4451,7 @@ export class ClaudeManagedReadOwner {
     sessionId?: string,
     includeNativeAliases = true,
     facts?: ClaudeCatalogFacts | "scope",
-    selection?: { workspaces: ReadonlySet<string>; hiddenAliases: Set<string> },
+    selection?: ClaudeCatalogSelection,
   ) {
     const direct =
       sessionId && !includeNativeAliases
@@ -4453,46 +4459,28 @@ export class ClaudeManagedReadOwner {
         : undefined;
     const records = direct === undefined ? this.#listRecords() : direct ? [direct] : [];
     const metadataShare: ClaudeControlMetadataShare = {};
+    const indexedId = (nativeId: string) => this.store.sessions.id("claude-code", nativeId);
     return records.flatMap<Record<string, unknown>>((record) => {
-      const indexedSessionId = this.store.sessions.id("claude-code", record.nativeId);
-      if (sessionId && record.id !== sessionId && indexedSessionId !== sessionId) return [];
-      if (selection && !selection.workspaces.has(record.workspaceId)) {
-        // An out-of-scope managed record can suppress its native alias without reading its workspace.
-        if (!record.released || !record.adopted) selection.hiddenAliases.add(indexedSessionId);
-        return [];
-      }
+      const identity = claudeCatalogIdentity(
+        record,
+        indexedId(record.nativeId),
+        sessionId,
+        selection,
+      );
+      if (!identity) return [];
       try {
         this.#validate(record);
         if (record.released && record.adopted) return [];
-        const identity = { id: record.id, indexedSessionId, workspace_id: record.workspaceId };
         if (facts === "scope") return [{ ...identity, agent: "claude-code" }];
         const native = record.fresh
           ? undefined
           : this.#nativeMetadata(record.nativeId, record.workspace, metadataShare);
-        // Older named creates predate host.title initialization. Keep their explicit name;
-        // adopted native sessions still follow the verified native display title.
-        const namedCreateTitle =
-          !record.adopted && !record.forkSourceNativeId && record.title !== "Claude Code"
-            ? record.title
-            : undefined;
-        const legacyForkTitle =
-          record.forkSourceNativeId && record.title === "Claude Code (fork)"
-            ? this.#nativeMetadata(record.forkSourceNativeId, record.workspace, metadataShare)
-                ?.title
-            : undefined;
-        const forkSources = record.forkSourceNativeId
-          ? records.filter(
-              (source) =>
-                source.nativeId === record.forkSourceNativeId &&
-                source.workspace === record.workspace &&
-                source.home === record.home,
-            )
-          : [];
-        const forkSourceId = record.forkSourceNativeId
-          ? forkSources.length === 1
-            ? forkSources[0]!.id
-            : this.store.sessions.id("claude-code", record.forkSourceNativeId)
-          : null;
+        const title = claudeCatalogRecordTitle(
+          record,
+          native?.title ?? undefined,
+          (id) => this.#nativeMetadata(id, record.workspace, metadataShare)?.title ?? undefined,
+        );
+        const forkSourceId = claudeCatalogForkSourceId(record, records, indexedId);
         const host = this.#hostState.peek(record.id);
         const unconfirmed =
           facts && claudeCommandFences(facts.commands.get(record.id) ?? [])("send");
@@ -4501,12 +4489,7 @@ export class ClaudeManagedReadOwner {
           {
             ...identity,
             agent: "claude-code",
-            title:
-              host?.localTitle ??
-              host?.title ??
-              (record.forkSourceNativeId
-                ? (legacyForkTitle ?? record.title)
-                : (namedCreateTitle ?? native?.title ?? record.title)),
+            title: host?.localTitle ?? host?.title ?? title,
             origin: "interactive",
             created_at: record.createdAt,
             updated_at: native?.updated_at ?? record.createdAt,

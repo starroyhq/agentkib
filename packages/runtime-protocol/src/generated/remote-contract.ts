@@ -108,6 +108,7 @@ export const REMOTE_CAPABILITIES = {
     "context-doctor",
     "changesets",
     "catalog",
+    "catalog-display-cache",
     "memory",
     "native-memory",
     "git",

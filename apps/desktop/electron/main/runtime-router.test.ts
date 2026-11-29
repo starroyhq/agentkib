@@ -61,9 +61,9 @@ class Host extends EventEmitter implements RuntimeHost {
     this.calls.push(method);
     return (await this.handler(method, params)) as T;
   }
-  ready() {
+  ready(currentHandshake = handshake) {
     this.status.state = "ready";
-    this.emit("ready", handshake);
+    this.emit("ready", currentHandshake);
   }
   crash() {
     this.status = { state: "restarting", restartCount: this.status.restartCount + 1 };
@@ -326,6 +326,31 @@ describe("RuntimeRouter session controls", () => {
     expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(result);
     expect(received).toHaveBeenCalledExactlyOnceWith(RUNTIME_METHODS.sessionRequest, params);
     expect(received.mock.calls[0]?.[1]).toBe(params);
+    await router.stop();
+  });
+
+  it("sends the catalog display flag only to a backend that advertises it", async () => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    await router.start();
+    const request = { operation: "catalog", readerScope: "local" };
+    const params = { host: { request, catalogDisplay: true } };
+    const result = { sessions: [] };
+    const received = vi.fn((_params: unknown) => result);
+    const handle = host.handler;
+    host.handler = (method, values) =>
+      method === RUNTIME_METHODS.sessionRequest ? received(values) : handle(method, values);
+
+    expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(result);
+    expect(received).toHaveBeenNthCalledWith(1, { host: { request } });
+
+    host.crash();
+    const waiting = router.request(RUNTIME_METHODS.sessionRequest, params);
+    host.ready({ ...handshake, capabilities: ["catalog-display-cache"] });
+    expect(await waiting).toBe(result);
+    expect(received).toHaveBeenNthCalledWith(2, params);
+    expect(received.mock.calls[1]?.[0]).toBe(params);
+    expect(received).toHaveBeenCalledTimes(2);
     await router.stop();
   });
 

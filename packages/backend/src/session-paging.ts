@@ -348,14 +348,23 @@ export class SessionPaging {
     claudeNativeId?: string,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
+    const onOpenFailure = claudeNativeId && this.claudeBlocks.onOpenFailure(imageScope, file);
     const fd = await openSessionLog(file).catch((error) => {
+      if (onOpenFailure) onOpenFailure();
       throw transcriptOpenError(error);
     });
     try {
-      const blockSource =
-        cursor === null && claudeNativeId
-          ? await this.claudeBlocks.prepare(imageScope, claudeNativeId, file, fd)
-          : undefined;
+      const blockSource = claudeNativeId
+        ? await this.claudeBlocks.prepare(imageScope, claudeNativeId, file, fd)
+        : undefined;
+      const verifyBlockSource = async () => {
+        if (
+          blockSource &&
+          (!(await this.claudeBlocks.verify(blockSource, fd)) ||
+            !this.claudeBlocks.remember(blockSource))
+        )
+          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      };
       if (generation !== this.#generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       const readPage = async () => {
@@ -370,14 +379,25 @@ export class SessionPaging {
           imageScope,
           imageScanBudget,
           blockSource,
-        );
-        if (blockSource) this.claudeBlocks.remember(blockSource);
+        ).catch(async (error: unknown) => {
+          if (blockSource) {
+            if (
+              cursor === null &&
+              error instanceof Error &&
+              error.message === REMOTE_ERROR_CODES.transcriptCursorStale
+            )
+              this.claudeBlocks.withdraw(blockSource);
+            else await this.claudeBlocks.verify(blockSource, fd);
+          }
+          throw error;
+        });
+        if (blockSource) await verifyBlockSource();
         return page;
       };
       // Only background snapshots have no cursor or image-scan budget to update.
       if (cursor !== null || retain || imageScanBudget) return await readPage();
 
-      const metadata = await fd.stat({ bigint: true });
+      const metadata = blockSource ? fd.opened : await fd.stat({ bigint: true });
       if (generation !== this.#generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       const key = JSON.stringify([
@@ -405,7 +425,7 @@ export class SessionPaging {
       ) {
         this.#livePages.delete(key);
         this.#livePages.set(key, cached);
-        if (blockSource) this.claudeBlocks.remember(blockSource);
+        if (blockSource) await verifyBlockSource();
         return structuredClone(cached.page);
       }
       const request = JSON.stringify([key, version]);
@@ -466,6 +486,8 @@ export class SessionPaging {
       blockSource,
     );
     let next = page.next();
+    // The first stat must describe the exact descriptor version that supplied the block identities.
+    if (blockSource && !next.done) next = page.next(fd.opened);
     while (!next.done) {
       const block = next.value;
       const bytes = block
@@ -504,6 +526,8 @@ export class SessionPaging {
       if (!cached || performance.now() - cached.created >= TTL)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       state = clone(cached.state);
+      if (claudeBlockSource && state.claudeBlockSource?.scope !== claudeBlockSource.scope)
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     } else {
       const length = Number(metadata.size);
       state = {

@@ -873,7 +873,7 @@ export class ClaudeRunnerState {
     this.revision++;
   }
 
-  frame(frame: unknown): JsonObject | null {
+  frame(frame: unknown, verifiedTextIndex?: number): JsonObject | null {
     if (!object(frame) || typeof frame.type !== "string")
       throw new Error("Claude frame missing type");
     this.finalizedTextBlocks = [];
@@ -1008,11 +1008,12 @@ export class ClaudeRunnerState {
             this.#observeWorkerBlock(block);
           }
         if (hasText && nativeId && Array.isArray(blocks)) {
-          const textBlocks = finalizeClaudeTextBlocks(blocks, nativeId, frame.message?.id, {
+          const preview = {
             messageId: this.streamMessageId,
             activeIndex: this.activeTextBlockIndex,
             blocks: this.textBlocks,
-          });
+          };
+          const textBlocks = finalizeClaudeTextBlocks(frame, nativeId, preview, verifiedTextIndex);
           this.finalizedTextBlocks = textBlocks;
           for (const block of textBlocks)
             if (!block.temporaryId) this.#appendOutputText(block.text);
@@ -2887,9 +2888,19 @@ export class ClaudeManagedRunnerProcess {
         const previousItemId = this.state.streamItemId;
         const previousItemText = this.state.streamItemText;
         const origin = frameOrigin(frame);
+        const blockProof = this.#blockEvidence.observe(
+          frame,
+          previousTurnId,
+          this.options.blockScope,
+        );
+        if (blockProof) {
+          await blockProof;
+          if (!this.#acceptsFrames(child)) return;
+        }
+        const verifiedText = this.#blockEvidence.confirm(frame, previousTurnId, 0, "text");
         let response: JsonObject | null;
         try {
-          response = inbound(() => this.state.frame(frame));
+          response = inbound(() => this.state.frame(frame, verifiedText?.index));
           if (this.#interruptEnded && this.state.interrupting === null) this.#interruptEnded();
         } finally {
           this.#logDiagnostics();
@@ -2956,15 +2967,6 @@ export class ClaudeManagedRunnerProcess {
         }
         if (frame.type === "system" && frame.subtype === "commands_changed")
           this.#commands = projectCommands(frame.commands);
-        const blockProof = this.#blockEvidence.observe(
-          frame,
-          this.state.turnId,
-          this.options.blockScope,
-        );
-        if (blockProof) {
-          await blockProof;
-          if (!this.#acceptsFrames(child)) return;
-        }
         const conversationItems = this.#conversationItems(frame);
         const live = this.state.snapshot();
         const itemId = this.state.streamItemId;

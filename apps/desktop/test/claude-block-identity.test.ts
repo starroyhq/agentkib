@@ -6,15 +6,45 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeStreamBlocks } from "../../../packages/backend/src/agents/claude/claude-block-identity";
+import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
+import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+
+const io = vi.hoisted(() => ({
+  beforePageStat: undefined as { file: string; replace: () => void } | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const handle = await fs.open(...args);
+      if (args[0] !== io.beforePageStat?.file) return handle;
+      const stat = handle.stat.bind(handle);
+      let calls = 0;
+      handle.stat = ((...params: Parameters<FileHandle["stat"]>) => {
+        if (++calls === 2) {
+          io.beforePageStat?.replace();
+          io.beforePageStat = undefined;
+        }
+        return stat(...params);
+      }) as FileHandle["stat"];
+      return handle;
+    },
+  };
+});
 
 const directories: string[] = [];
 const pagers: SessionPaging[] = [];
 afterEach(() => {
+  io.beforePageStat = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -167,12 +197,116 @@ it("retires an active proof when a known same-length rewrite keeps the inode and
   expect(Buffer.byteLength(encode(first))).toBe(Buffer.byteLength(encode(second)));
   writeFileSync(file, encode(second));
   utimesSync(file, 0, 1);
+  await preview.observe(delta, turn);
+  expect(preview.textDelta(delta, turn)).toBeNull();
   expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
   const replaced = (await read()).events[0];
   expect(replaced?.id).toBe(uuid(2));
   expect(replaced?.block_identity?.scope).not.toBe(old?.scope);
   expect(preview.textDelta(delta, turn)).toBeNull();
   expect(preview.confirm(first, turn, 0, "text")).toBeUndefined();
+});
+
+it.each(["stream", "history"])(
+  "withdraws a proved scope when its path disappears before a %s read",
+  async (caller) => {
+    const { dir, file, paging, read } = setup([assistant(uuid(2), text, 1)]);
+    const first = (await read()).events[0]?.block_identity;
+    const proof = await paging.claudeBlocks.prove("fixture");
+    expect(proof?.isCurrent()).toBe(true);
+    const moved = join(dir, "detached.jsonl");
+    renameSync(file, moved);
+    if (caller === "stream") expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+    else await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.historyReadMissing);
+    expect(proof?.isCurrent()).toBe(false);
+    renameSync(moved, file);
+    expect((await read()).events[0]?.block_identity?.scope).not.toBe(first?.scope);
+    expect(proof?.isCurrent()).toBe(false);
+  },
+);
+
+it("rejects a same-length replacement between opening and the first page stat", async () => {
+  const { file, read } = setup([assistant(uuid(2), { ...text, text: "Generation A" }, 1)]);
+  io.beforePageStat = {
+    file,
+    replace: () => {
+      writeFileSync(file, encode(assistant(uuid(2), { ...text, text: "Generation B" }, 1)));
+      utimesSync(file, 0, 1);
+    },
+  };
+  await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+  const current = (await read()).events[0];
+  expect(current?.content).toBe("Generation B");
+  expect(current?.block_identity).toBeDefined();
+});
+
+it("keeps the generation and older cursor after byte-cache eviction and further appends", async () => {
+  const { dir, file, paging, read } = setup([
+    assistant(uuid(2), text, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const first = await read("fixture", file, 1);
+  const originalIdentity = first.events[0]?.block_identity;
+  expect(originalIdentity).toBeDefined();
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(proof?.scope).toBe(originalIdentity?.scope);
+  appendFileSync(file, encode(assistant(uuid(4), text, 2)));
+  expect((await read()).events[1]?.block_identity).toEqual(originalIdentity);
+  for (let index = 0; index < 8; index++) {
+    const other = join(dir, `other-${index}.jsonl`);
+    writeFileSync(other, encode(assistant(uuid(90 + index), text, 0)));
+    await read(`other-${index}`, other);
+  }
+  expect(proof?.isCurrent()).toBe(true);
+  appendFileSync(file, encode(assistant(uuid(5), text, 3)));
+  expect(await proof?.revalidate()).toBe(true);
+  const reopened = await read();
+  expect(reopened.events[1]?.block_identity).toEqual(originalIdentity);
+  const continued = await read("fixture", file, 1, first.next_cursor);
+  expect(continued.events[0]?.block_identity?.scope).toBe(originalIdentity?.scope);
+  expect((await read()).events[3]?.block_identity?.scope).toBe(originalIdentity?.scope);
+  expect(proof?.isCurrent()).toBe(true);
+});
+
+it("replaces only the text preview named by a verified singleton block position", async () => {
+  const first = assistant(uuid(2), { ...text, text: "Same prefix for block one" }, 1);
+  const { paging, read } = setup([first]);
+  const canonical = (await read()).events[0]?.block_identity;
+  expect(canonical).toBeDefined();
+  const preview = new ClaudeStreamBlocks();
+  const state = new ClaudeRunnerState(nativeId);
+  state.initialized = true;
+  const turn = uuid(9);
+  state.begin("Synthetic request", turn);
+  const message = stream({ type: "message_start", message: { id: messageId, role: "assistant" } });
+  await preview.observe(message, turn, () => paging.claudeBlocks.prove("fixture"));
+  state.frame(message);
+  for (const index of [1, 2]) {
+    const block = stream({
+      type: "content_block_start",
+      index,
+      content_block: { ...text, text: "Same prefix" },
+    });
+    await preview.observe(block, turn);
+    state.frame(block);
+  }
+  const firstPreview = state.textBlocks.get(1)?.id;
+  const secondPreview = state.textBlocks.get(2)?.id;
+  expect(firstPreview).toEqual(expect.any(String));
+  expect(secondPreview).toEqual(expect.any(String));
+  await preview.observe(first, turn);
+  const identity = preview.confirm(first, turn, 0, "text");
+  expect(identity).toEqual(canonical);
+  state.frame(first, identity?.index);
+  const projected = claudeAssistantSnapshot(
+    state.finalizedTextBlocks,
+    [],
+    turn,
+    {},
+    () => identity,
+  );
+  expect(projected.replaceItemIds).toEqual([firstPreview, uuid(2)]);
+  expect(state.textBlocks.get(2)?.id).toBe(secondPreview);
 });
 
 it("marks a temporary text block without a verified file as unconfirmed", async () => {

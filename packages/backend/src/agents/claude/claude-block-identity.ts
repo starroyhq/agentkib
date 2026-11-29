@@ -1,10 +1,15 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
-import { openSessionLog, type SessionLogSnapshot } from "../../session-log-reader";
+import {
+  isSessionLogVersion,
+  openSessionLog,
+  type SessionLogSnapshot,
+} from "../../session-log-reader";
 import { frameOrigin, isClaudeToolItemId } from "./claude-frame-policy";
 import type { JsonObject } from "./claude-managed-io";
 
 const secret = randomBytes(32);
+const MAX_BLOCK_SOURCES = 128;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)
@@ -81,12 +86,14 @@ type ObservedSource = ClaudeBlockSource & {
   generation: number;
   namespace: string;
   request: number;
+  retiredScope?: string;
   invalidated?: true;
 };
 
 export type ClaudeBlockScopeProof = {
   scope: string;
   isCurrent(): boolean;
+  revalidate(): Promise<boolean>;
 };
 
 /** Scope proofs come from a normal history read. The runner only reopens a known file. */
@@ -109,6 +116,13 @@ export class ClaudeBlockSources {
     const namespace = this.#namespace;
     const request = ++this.#nextRequest;
     const generation = await log.generation();
+    const previous = this.#sources.get(key);
+    const retiredScope =
+      previous?.generation === generation
+        ? previous.invalidated
+          ? previous.scope
+          : previous.retiredScope
+        : undefined;
     return {
       key,
       nativeId: nativeId.toLowerCase(),
@@ -116,21 +130,48 @@ export class ClaudeBlockSources {
       generation,
       namespace,
       request,
-      scope: sign("claude-main", key, String(generation), namespace),
+      retiredScope,
+      scope: sign("claude-main", key, String(generation), namespace, retiredScope ?? ""),
     };
   }
 
-  remember(source: ObservedSource): void {
+  remember(source: ObservedSource): boolean {
     const previous = this.#sources.get(source.key);
     if (
+      source.invalidated ||
       source.namespace !== this.#namespace ||
-      (previous?.request ?? 0) > source.request ||
       (previous?.invalidated && previous.scope === source.scope)
     )
-      return;
+      return false;
+    if (previous && previous.request > source.request) return previous.scope === source.scope;
     this.#sources.delete(source.key);
     this.#sources.set(source.key, source);
-    if (this.#sources.size > 8) this.#sources.delete(this.#sources.keys().next().value!);
+    if (this.#sources.size > MAX_BLOCK_SOURCES)
+      this.#sources.delete(this.#sources.keys().next().value!);
+    return true;
+  }
+
+  onOpenFailure(key: string, file: string): () => void {
+    const source = this.#sources.get(key);
+    return () => {
+      if (source?.file === file) this.withdraw(source);
+    };
+  }
+
+  async verify(source: ObservedSource, log: SessionLogSnapshot): Promise<boolean> {
+    try {
+      if ((await log.currentGeneration()) === source.generation) return true;
+    } catch {
+      // Missing or changing history withdraws the last proof of this source.
+    }
+    this.withdraw(source);
+    return false;
+  }
+
+  withdraw(source: ObservedSource): void {
+    source.invalidated = true;
+    const current = this.#sources.get(source.key);
+    if (current?.scope === source.scope) current.invalidated = true;
   }
 
   async prove(key: string): Promise<ClaudeBlockScopeProof | undefined> {
@@ -138,23 +179,37 @@ export class ClaudeBlockSources {
     if (!source || source.invalidated) return;
     const isCurrent = () => {
       const current = this.#sources.get(key);
-      return current?.scope === source.scope && !current.invalidated;
+      return !source.invalidated && current?.scope === source.scope && !current.invalidated;
     };
-    try {
-      const log = await openSessionLog(source.file);
+    const readVersion = async () => {
       try {
-        const generation = await log.generation();
-        if (generation === source.generation && isCurrent())
-          return { scope: source.scope, isCurrent };
-        const current = this.#sources.get(key);
-        if (generation !== source.generation && current?.scope === source.scope)
-          current.invalidated = true;
-      } finally {
-        await log.close();
+        const log = await openSessionLog(source.file);
+        try {
+          if ((await this.verify(source, log)) && isCurrent()) return log.opened;
+        } finally {
+          await log.close();
+        }
+      } catch {
+        this.withdraw(source);
       }
-    } catch {
-      // Missing or changing history simply leaves a preview without identity proof.
-    }
+    };
+    let version = await readVersion();
+    if (!version) return;
+    return {
+      scope: source.scope,
+      isCurrent,
+      revalidate: async () => {
+        if (!isCurrent()) return false;
+        try {
+          if (!version || !(await isSessionLogVersion(source.file, version)))
+            version = await readVersion();
+        } catch {
+          this.withdraw(source);
+          return false;
+        }
+        return !!version && isCurrent();
+      },
+    };
   }
 }
 
@@ -180,6 +235,9 @@ export class ClaudeStreamBlocks {
   ): Promise<void> | undefined {
     if (frameOrigin(frame).kind !== "main") return;
     if (this.#response?.turn !== turn || frame.type === "result") this.#response = undefined;
+    const proof = this.#response?.proof;
+    if (frame.type === "assistant" && frame.message?.id === this.#response?.id && proof)
+      return proof.revalidate().then(() => undefined);
     if (frame.type !== "stream_event") return;
     const { event } = frame;
     if (event?.type === "message_start") {
@@ -201,6 +259,8 @@ export class ClaudeStreamBlocks {
         })
         .catch(() => undefined);
     }
+    if (event?.type === "content_block_delta" && event.delta?.type === "text_delta" && proof)
+      return proof.revalidate().then(() => undefined);
     if (event?.type !== "content_block_start" || !claudeApiBlockIndex(event.index)) return;
     const response = this.#response;
     if (!response?.proof?.isCurrent()) return;

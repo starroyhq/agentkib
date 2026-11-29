@@ -56,15 +56,17 @@ export function claudeAssistantSnapshot(
 }
 
 export function finalizeClaudeTextBlocks(
-  blocks: readonly unknown[],
+  frame: JsonObject,
   nativeId: string,
-  messageId: unknown,
   stream: {
     messageId: string | undefined;
     activeIndex: number;
     blocks: Map<number, { id: string; text: string }>;
   },
+  verifiedIndex?: number,
 ): FinalizedClaudeTextBlock[] {
+  const messageId: unknown = frame.message?.id;
+  const blocks: readonly unknown[] = frame.message.content;
   const hasMessageIds = !!stream.messageId && typeof messageId === "string" && !!messageId;
   const sameMessage = hasMessageIds && stream.messageId === messageId;
   // Claude Code emits a singleton assistant frame before the streamed block's stop event.
@@ -74,9 +76,10 @@ export function finalizeClaudeTextBlocks(
     if (!object(block) || block.type !== "text") return [];
     if (typeof block.text !== "string") throw new Error("invalid Claude text");
 
-    const previewIndex = singleton ? stream.activeIndex : index;
+    const previewIndex = verifiedIndex ?? (singleton ? stream.activeIndex : index);
     const preview = !hasMessageIds || sameMessage ? stream.blocks.get(previewIndex) : undefined;
-    const matches = preview && (!singleton || block.text.startsWith(preview.text));
+    const matches =
+      preview && (verifiedIndex !== undefined || !singleton || block.text.startsWith(preview.text));
     if (matches) stream.blocks.delete(previewIndex);
     return [
       {

@@ -49,22 +49,20 @@ export async function settleClaudeAttachments(
   store: AttachmentStore,
   receipt: (params: { requestId: string; deviceId: string }) => Promise<unknown>,
   sessionId: string,
-): Promise<void> {
+): Promise<boolean> {
+  let complete = true;
   for (const pending of await store.pendingRequests(sessionId)) {
     const value = await receipt(pending);
-    if (!value || typeof value !== "object") continue;
-    const result = value as Record<string, unknown>;
+    const result = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
     if (
-      result.found !== true ||
-      result.sessionId !== sessionId ||
-      result.requestId !== pending.requestId
-    )
-      continue;
-    if (
-      result.status === "not-dispatched" ||
-      (result.status === "accepted" && result.completionObserved === true)
+      result?.found === true &&
+      result.sessionId === sessionId &&
+      result.requestId === pending.requestId &&
+      (result.status === "not-dispatched" ||
+        (result.status === "accepted" && result.completionObserved === true))
     ) {
       await store.settle(pending.deviceId, sessionId, pending.requestId);
-    }
+    } else complete = false;
   }
+  return complete;
 }

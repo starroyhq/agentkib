@@ -34,16 +34,20 @@ import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_PLUGIN_VERSION,
   CONVERSATION_PROTOCOL_VERSION,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   RUNTIME_METHODS,
+  SESSION_MESSAGE_LIMITS,
   SESSION_EVENT_NOTIFICATION,
   SESSION_NOTIFICATION_INTERACTIONS_CHANGED,
   type SessionNotificationInteractions,
@@ -75,6 +79,7 @@ interface LiveState {
   sendEnabled: boolean;
   stopEnabled: boolean;
   turnId?: string;
+  messageTextLimitBytes?: number;
   activities?: readonly SessionActivity[];
 }
 
@@ -199,7 +204,11 @@ describe.skipIf(process.platform !== "darwin")(
       });
       expect(result.status, JSON.stringify(result.body)).toBe(200);
     }
-    async function connect({ pluginVersion = "0.4.0", handover = false } = {}) {
+    async function connect({
+      pluginVersion = "0.4.0",
+      handover = false,
+      longMessages = false,
+    } = {}) {
       const result = await rpc<{ challenge: string }>("claude.managed", {
         operation: "bridge-challenge",
         sessionId,
@@ -215,6 +224,7 @@ describe.skipIf(process.platform !== "darwin")(
         cwd: workspace,
         cliVersion: "2.1.301",
         pluginVersion,
+        ...(longMessages && { clientFeatures: [CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE] }),
         nativeCapabilities: {
           version: 1 as const,
           available: [
@@ -475,6 +485,41 @@ describe.skipIf(process.platform !== "darwin")(
       }
     });
 
+    it("shares a completed directory projection with paired display reads while keeping scope reads fresh", async () => {
+      const request = vi.spyOn(WebReadRequests.prototype, "request");
+      const projections = () =>
+        request.mock.calls.filter(([params]) => params.operation === "catalog").length;
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId: "",
+      });
+      expect(subscription.events[0]?.payload.live).toMatchObject({
+        sessions: [expect.objectContaining({ id: sessionId })],
+      });
+      expect(projections()).toBe(1);
+      await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+        subscriptionId: subscription.subscriptionId,
+      });
+
+      const display = await http<{ sessions: ConversationSessionSummary[] }>("/catalog");
+      expect(display.status).toBe(200);
+      expect(display.body.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(1);
+
+      const scoped = await rpc<{ sessions: ConversationSessionSummary[] }>(
+        RUNTIME_METHODS.sessionRequest,
+        { host: { request: { operation: "catalog", readerScope: "local" } } },
+      );
+      expect(scoped.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(2);
+
+      const assignment = await rpc<{ sessions: ConversationSessionSummary[] }>(
+        RUNTIME_METHODS.sessionRequest,
+        { host: { request: { operation: "catalog", assignmentScopeCheck: true } } },
+      );
+      expect(assignment.sessions).toContainEqual(expect.objectContaining({ id: sessionId }));
+      expect(projections()).toBe(3);
+    });
+
     it("distinguishes an unregistered workspace from an unindexed session during automatic pairing", async () => {
       const discovery = join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json");
       await vi.waitFor(() => expect(existsSync(discovery)).toBe(true));
@@ -717,6 +762,49 @@ describe.skipIf(process.platform !== "darwin")(
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({
         completionObserved: true,
       });
+    });
+
+    it("negotiates expanded prompt bytes with the original terminal and forwards UTF-8 intact", async () => {
+      await connect({ pluginVersion: CLAUDE_BRIDGE_PLUGIN_VERSION, longMessages: true });
+      expect(binding.features).toContain(CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE);
+      const initial = await live();
+      expect(initial.messageTextLimitBytes).toBe(SESSION_MESSAGE_LIMITS.bytes);
+      const text = "长报告正文".repeat(40_000);
+      const requestId = randomUUID();
+      const pendingCommands = commands(2_000);
+      const result = http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: initial.revision,
+        requestId,
+        text,
+      });
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", requestId });
+      expect(command?.kind === "send" && command.text === text).toBe(true);
+      const turnId = randomUUID();
+      await events({ type: "turn-start", turnId, revision: 2 });
+      await accept(command!, turnId, 2);
+      expect(await result).toMatchObject({ status: 200, body: { accepted: true } });
+      expect(await commands()).toEqual([]);
+    });
+
+    it("rejects an oversized prompt before dispatch to an older terminal plugin", async () => {
+      await connect();
+      const initial = await live();
+      expect(initial.messageTextLimitBytes).toBe(SESSION_MESSAGE_LIMITS.legacyBytes);
+      const result = await http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: initial.revision,
+        requestId: randomUUID(),
+        text: "长报告正文".repeat(40_000),
+      });
+      expect(result.body).toMatchObject({
+        error: "invalid_text",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await commands()).toEqual([]);
     });
 
     it("observes consecutive terminal approvals without a catalog subscription or their contents", async () => {
@@ -969,6 +1057,11 @@ describe.skipIf(process.platform !== "darwin")(
         expect.anything(),
         sessionId,
         expect.objectContaining({ status: "running", turnId }),
+        expect.objectContaining({
+          boot: expect.any(String),
+          registry: expect.any(Number),
+          attribution: expect.any(Number),
+        }),
       );
 
       const updated = next((event) => catalogFrame(event) && row()?.title === "Reconciled title");
@@ -979,7 +1072,15 @@ describe.skipIf(process.platform !== "darwin")(
 
       const catalogRefresh = vi.spyOn(SessionCatalogStream.prototype, "invalidate");
       const completed = next(catalogFrame);
-      const invalidated = next((event) => detailFrame(event) && event.type === "invalidate");
+      const directoryInvalidated = next(
+        (event) => catalogFrame(event) && !conversationCatalogPatch(event.payload),
+      );
+      let refreshesAtCompletion = 0;
+      const invalidated = next((event) => {
+        if (!detailFrame(event) || event.type !== "invalidate") return false;
+        refreshesAtCompletion = catalogRefresh.mock.calls.length;
+        return true;
+      });
       await events({
         type: "turn-complete",
         turnId,
@@ -988,10 +1089,30 @@ describe.skipIf(process.platform !== "darwin")(
         revision: 4,
       });
       expect((await invalidated).payload.domains).toEqual(["history", "catalog", "receipts"]);
+      expect((await completed).payload).toEqual({
+        domains: ["catalog"],
+        catalogPatch: {
+          updates: [
+            {
+              sessionId,
+              workspaceId: "workspace",
+              auxiliary: false,
+              activityVersion: expect.any(Number),
+              externalTurn: null,
+              continuation: {
+                status: "idle",
+                executionLocation: "terminal",
+                ownershipReason: null,
+              },
+            },
+          ],
+        },
+      });
       // Reader-scoped receipts still need the full catalog. The detail invalidation
-      // must not separately queue another global refresh.
-      expect((await completed).payload).toEqual({ domains: ["catalog"] });
-      expect(catalogRefresh).toHaveBeenCalledTimes(1);
+      // must not separately queue another global refresh. Later read-state polling
+      // may independently invalidate the catalog during the settle window.
+      expect(refreshesAtCompletion).toBe(1);
+      expect((await directoryInvalidated).payload).toEqual({ domains: ["catalog"] });
       const refreshed = await rpc<{ sessions: ConversationSessionSummary[] }>(
         RUNTIME_METHODS.sessionRequest,
         { host: { request: { operation: "catalog" } } },

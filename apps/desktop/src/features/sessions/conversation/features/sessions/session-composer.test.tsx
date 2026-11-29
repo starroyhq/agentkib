@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
@@ -150,6 +151,66 @@ describe("composer sending shortcuts", () => {
     localStorage.removeItem("agentkib.send-while-running");
     vi.unstubAllGlobals();
   });
+
+  it.each([false, true])(
+    "keeps a long Chinese draft and checks the host's message limit (%s)",
+    async (advertised) => {
+      doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
+      if (advertised)
+        doubles.session.access = {
+          ...doubles.session.access!,
+          messageTextLimitBytes: SESSION_MESSAGE_LIMITS.bytes,
+        };
+      const report = "长篇报告".repeat(50_000);
+      const { input } = renderComposer(report);
+      expect(input).not.toHaveAttribute("maxlength");
+      expect(input).toHaveValue(report);
+      const send = screen.getByRole("button", { name: "Send" });
+      if (advertised) expect(send).toBeEnabled();
+      else expect(send).toBeDisabled();
+      await act(async () => fireEvent.click(send));
+      expect(doubles.control).toHaveBeenCalledTimes(advertised ? 1 : 0);
+      expect(input).toHaveValue(advertised ? "" : report);
+    },
+  );
+
+  it.each([undefined, SESSION_MESSAGE_LIMITS.bytes])(
+    "keeps stop available and preserves an oversized draft (host limit %s)",
+    async (hostLimit) => {
+      doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
+      doubles.session.access = {
+        ...doubles.session.access!,
+        status: "approved",
+        device: { ...doubles.session.access!.device, advancedControl: true },
+        messageTextLimitBytes: hostLimit,
+      } as SessionController["access"];
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.live = {
+        ...doubles.session.live!,
+        sendEnabled: false,
+        status: "running",
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        turnId: "turn",
+      };
+      const report = "中".repeat(Math.floor(sessionMessageLimit(hostLimit) / 3) + 1);
+      const { input } = renderComposer(report);
+
+      expect(input).toHaveValue(report);
+      const stop = screen.getByRole("button", { name: "Stop" });
+      expect(stop).toBeEnabled();
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(doubles.control).not.toHaveBeenCalled();
+
+      await act(async () => fireEvent.click(stop));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(input).toHaveValue(report);
+    },
+  );
 
   it("submits Enter through the same form path as the send button", async () => {
     const { input, form } = renderComposer();

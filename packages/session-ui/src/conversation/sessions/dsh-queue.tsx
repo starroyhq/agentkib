@@ -10,8 +10,11 @@ import {
 } from "lucide-react";
 import {
   ApiError,
+  sessionMessageFits,
+  sessionMessageLimit,
   type Access,
   type ConversationSessionSummary,
+  type Live,
   type ResolvedHistoryReference,
   type SessionCapabilities,
   type SessionQueue,
@@ -48,6 +51,7 @@ type SendQueueSession = {
   controlReady: boolean;
   locale: InteractionLocale;
   access?: Access | null;
+  live?: Live;
 };
 
 export function SessionSendQueue({
@@ -71,7 +75,9 @@ export function SessionSendQueue({
     controlReady,
     locale,
     access,
+    live,
   } = session;
+  const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const copy = sessionCopyForSurface(locale, kind);
   const agentCopy = sessionAgentCopy[locale];
   const panel = sessionQueuePanel(
@@ -216,6 +222,7 @@ export function SessionSendQueue({
           const editableText =
             editable && !item.hasAttachments && item.actions?.update?.available !== false;
           const canEdit = editableText && enabled("update");
+          const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
           const canRemove =
             removable && enabled("delete") && item.actions?.delete?.available !== false;
           const canSteer = pending && enabled("steer") && item.actions?.steer?.available !== false;
@@ -233,8 +240,7 @@ export function SessionSendQueue({
                   className="flex min-w-0 flex-1 items-center gap-2"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    if (canEdit && text.trim())
-                      void run("update", { queuedSubmissionId: item.id, text });
+                    if (canSave) void run("update", { queuedSubmissionId: item.id, text });
                   }}
                 >
                   <Input
@@ -249,12 +255,7 @@ export function SessionSendQueue({
                       if (event.key === "Escape") setEdit(undefined);
                     }}
                   />
-                  <Button
-                    type="submit"
-                    size="sm"
-                    variant="outline"
-                    disabled={!enabled("update") || !text.trim()}
-                  >
+                  <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
                     {copy.queueSave}
                   </Button>
                   <Button
@@ -365,6 +366,7 @@ export function useBasicSendQueue(
     controlReady,
     current,
     historyReferences = [],
+    live,
     locale,
     message,
     online,
@@ -378,6 +380,7 @@ export function useBasicSendQueue(
   if (panel?.surface !== "basic") return {};
 
   const text = message.trim();
+  const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const readable = canReadSessionQueue(panel, selected, capabilities, access);
   const canQueue =
     access?.experimentalEnabled &&
@@ -388,6 +391,7 @@ export function useBasicSendQueue(
     queueActionGranted(panel, "add", access) &&
     capabilities?.features["queue-add"]?.available === true &&
     !!text &&
+    sessionMessageFits(text, limit) &&
     !historyReferences.length;
   const label = sessionCopy[locale].queueAdd;
   return {

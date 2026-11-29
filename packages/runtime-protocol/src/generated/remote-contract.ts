@@ -66,6 +66,7 @@ export const REMOTE_CAPABILITIES = {
     approve: "approve",
   },
   access: {
+    messageTextLimitBytes: "messageTextLimitBytes",
     readStateVersion: "readStateVersion",
     readStateMarkVersion: "readStateMarkVersion",
     sessionStateVersion: "sessionStateVersion",
@@ -108,6 +109,7 @@ export const REMOTE_CAPABILITIES = {
     "context-doctor",
     "changesets",
     "catalog",
+    "catalog-display-cache",
     "session-scope-proof",
     "memory",
     "native-memory",

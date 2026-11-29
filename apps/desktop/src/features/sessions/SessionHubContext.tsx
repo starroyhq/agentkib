@@ -353,7 +353,12 @@ function useHub(active: boolean) {
       !localAccessDenied &&
       (catalog.loading || (controlled && !controlledCatalog.ready)),
     catalogError,
-    ...(failedControlledCatalog ? { catalogErrorRaw: controlledCatalog.error } : {}),
+    ...(failedControlledCatalog
+      ? {
+          catalogErrorRaw: controlledCatalog.error,
+          catalogRefreshStale: controlledCatalog.staleRefresh,
+        }
+      : {}),
     ...(controlled && controlledCatalog.sourceIssues !== undefined
       ? { sourceIssues: controlledCatalog.sourceIssues }
       : {}),

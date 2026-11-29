@@ -414,7 +414,8 @@ async function run() {
     }
 
     await record("verify the original pairing, sessions, workspace and delegation");
-    report.data = await verifyUpgradeData({ root, fixture, dataDir });
+    report.startupAccess = { failures: 0 };
+    report.data = await verifyUpgradeData({ fixture, dataDir, startup: report.startupAccess });
     report.passed = true;
     await record("passed");
   } catch (error) {

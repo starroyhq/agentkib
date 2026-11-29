@@ -3,6 +3,7 @@ import {
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
   type LocalRuntimeTraceRow,
+  type SessionScopeShadowTrace,
 } from "@agentkib/backend/local-runtime-trace";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { constants } from "node:fs";
@@ -26,6 +27,7 @@ type PushSummary = Pick<Push, "operation" | "outcome" | "count"> & {
   reason?: Extract<Push, { reason: string }>["reason"];
   retryAt?: number;
 };
+type SessionScopeShadowSummary = Omit<SessionScopeShadowTrace, "kind"> & { count: number };
 type RequestSummary = Pick<Request, "method" | "operation"> & {
   count: number;
   totalDurationMs: number;
@@ -127,6 +129,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const requestOutcomes = new Map<string, RequestOutcomeSummary>();
   const sqlite = new Map<string, SqliteSummary>();
   const push = new Map<string, PushSummary>();
+  const sessionScopeShadow = new Map<string, SessionScopeShadowSummary>();
   const seenFiles = new Set<string>();
   const counts = {
     runtime: 0,
@@ -137,6 +140,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     push: 0,
     "delegation-pause": 0,
     "read-deadline": 0,
+    "session-scope-shadow": 0,
     "runtime-shell-environment": 0,
   };
   let ignoredLines = 0;
@@ -207,6 +211,19 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           if (isGenericReason(reason)) genericReasonRequests++;
           if (isFailureOutcome(outcome))
             keepRecent(recentFailures, { at: row.at, ...dimensions, outcome }, RECENT_FAILURES);
+        } else if (row.kind === "session-scope-shadow") {
+          const { operation, outcome, tier, refusal } = row;
+          const key = `${operation}\0${outcome}\0${tier ?? ""}\0${refusal ?? ""}`;
+          const summary = sessionScopeShadow.get(key);
+          if (summary) summary.count++;
+          else
+            sessionScopeShadow.set(key, {
+              operation,
+              outcome,
+              ...(tier && { tier }),
+              ...(refusal && { refusal }),
+              count: 1,
+            });
         } else if (row.kind === "push") {
           const reason = row.outcome === "delivered" ? undefined : row.reason;
           const retryAt = row.outcome === "delivered" ? undefined : row.retryAt;
@@ -272,6 +289,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
       partialRequests,
       sqlite: [...sqlite.values()],
       push: [...push.values()],
+      sessionScopeShadow: [...sessionScopeShadow.values()],
     },
   };
 }

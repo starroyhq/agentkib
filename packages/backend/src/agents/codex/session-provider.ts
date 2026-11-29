@@ -149,6 +149,7 @@ import {
   saveManagedSettingsReceipt,
 } from "../../managed-ledger";
 import { CodexLeadTurns } from "../../lead-turn-origin";
+import { codexStartedTask } from "./codex-worker-command";
 import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
@@ -5837,6 +5838,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         persist,
         (value, result, current) => {
           if (leadAdoption && !verifiedLeadAdoption) return;
+          const task = codexStartedTask(value, current.nativeId);
+          if (task) this.host.observeLane((observer) => observer.taskStarted?.(record.id, task));
           const live = current.snapshot(this.host.runtimeBootId, session.connected);
           const envelope = isObject(value) ? value : {};
           const method = typeof envelope.method === "string" ? envelope.method : "";
@@ -5870,8 +5873,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           }
           if (method === "turn/completed" && isObject(params.turn))
             this.#usageLimits.onTurnCompleted(record.id, session, current.limitedTurn, params.turn);
-          // Also for a session created by this runner, whose native ID the record does not hold
-          // yet: a lead hears of its new worker's first turn too.
+          // A new worker reports its first turn before its native ID is stored.
           if (
             method === "turn/completed" &&
             isObject(params.turn) &&

@@ -5,6 +5,7 @@ import { TurnSummaryProjection } from "../../session-turn-summary";
 import { codexTurnEndEvent, codexTurnMeta } from "./codex-turn-end";
 import { codexErrorText, codexTurnErrorEvent } from "./codex-turn-error";
 import { codexPlanProgress } from "./plan-progress";
+import { codexUserTaskRequestId } from "./codex-worker-command";
 
 type JsonRecord = Record<string, unknown>;
 export type FollowerModelSettings = { model: string; effort: string | null; modelProvider: string };
@@ -152,6 +153,20 @@ export class CodexFollowerState {
     )
       return null;
     return active;
+  }
+
+  activeTaskRequestIds(): string[] {
+    if (this.#status !== "running" && this.#status !== "awaiting-approval") return [];
+    const active = this.activeTurn();
+    if (!active) return [];
+    const turns = this.#conversationTurns()?.filter((turn) => turn.turnId === active);
+    const items = turns?.length === 1 ? turns[0]?.items : undefined;
+    return Array.isArray(items)
+      ? items.flatMap((item) => {
+          const requestId = codexUserTaskRequestId(item);
+          return requestId ? [requestId] : [];
+        })
+      : [];
   }
 
   hasPendingRequest(requestId: unknown, turnId: string): boolean {

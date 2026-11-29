@@ -252,6 +252,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       observeTurn: (sessionId) => ({
+        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
@@ -281,6 +282,7 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
+      taskStarted: (sessionId, requestId) => this.#observeAcpTaskStart(sessionId, requestId),
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
@@ -559,6 +561,12 @@ export class WebReadRequests {
       if (target.agent === "antigravity") return this.#antigravity.control(value, beforeDispatch);
       return this.#devin.control(value, beforeDispatch);
     });
+  }
+
+  #observeAcpTaskStart(sessionId: string, requestId: string) {
+    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
+      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin)),
+    );
   }
 
   serialScheduleList() {

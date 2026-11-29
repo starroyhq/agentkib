@@ -7,7 +7,7 @@ import {
 import { readControlReceipt } from "./control-receipt";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { isTraceWorkerWrite, LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "./local-runtime-trace";
-import { addLeadRecord, type Lead, type LeadRegistry } from "./orchestration-registry";
+import { addLeadRecord, discardWorkerTaskTitle, type LeadRegistry } from "./orchestration-registry";
 import type { EndpointResult } from "./orchestration-endpoint";
 import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
@@ -318,11 +318,14 @@ export function recordWorkerControl(
   operation: Parameters<typeof addLeadRecord>[1],
   requestId: string,
   outcome: WorkerControlOutcome | string,
-  change?: (current: Lead) => void,
 ) {
   preserveWorkerOutcome(() => {
     registry.update(leadId, (current) => {
-      change?.(current);
+      if (
+        (operation === "send" && outcome === "not-dispatched") ||
+        (operation === "stop" && outcome === "cancelled")
+      )
+        discardWorkerTaskTitle(current, laneId, requestId);
       addLeadRecord(
         current,
         operation,

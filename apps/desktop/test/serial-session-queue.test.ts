@@ -93,6 +93,19 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled text for Devin and Antigravity", () => {
+  it("maps a native start back to the original queue request after the send receipt", async () => {
+    const f = await fixture();
+    const requestId = randomUUID();
+    await f.control()("queue-add", { text: "Queued task", requestId });
+    const dispatch = await f.prepare();
+    expect(dispatch.requestId).not.toBe(requestId);
+    const started = vi.fn();
+    expect(await f.queue.schedule(dispatch)).toMatchObject({ accepted: true });
+    expect(started).not.toHaveBeenCalled();
+    f.queue.observeTaskStart(f.sessionId, dispatch.requestId, started);
+    expect(started).toHaveBeenCalledExactlyOnceWith(requestId);
+  });
+
   it.each([
     ["devin", "devin-print"],
     ["antigravity", "antigravity-acp-managed"],

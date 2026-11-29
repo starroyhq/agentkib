@@ -52,6 +52,14 @@ const log = (value) => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 log({args: process.argv.slice(2)});
 const mode = process.env.PARITY_MODE;
+const closeForegroundStream = code => {
+  process.stdout.write('', () => {
+    // macOS must freeze the live root before it can prove descendant exit.
+    // On other platforms the supervisor itself proves a natural exit.
+    if(process.platform === 'darwin') fs.closeSync(1);
+    else process.exit(code);
+  });
+};
 let first, firstSession;
 const steers = [];
 const lifecycle = (command_uuid, state) => send({type:'command_lifecycle', command_uuid, state});
@@ -162,6 +170,28 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         release();
       } else continueTurn();
       return;
+    }
+    if(mode.startsWith('foreground-') && frame.message.content === 'run a foreground tool') {
+      send({type:'assistant',parent_tool_use_id:null,message:{id:'msg_'+frame.uuid, model:'fixture-model',
+        content:[{type:'tool_use', id:'toolu_foreground', name:'Bash', input:{command:'echo fixture'}}]}});
+      send({type:'system', subtype:'task_started', task_type:'local_bash', task_id:'foreground-task',
+        tool_use_id:'toolu_foreground', is_backgrounded:false});
+      if(mode === 'foreground-exit') {
+        closeForegroundStream(3);
+        return;
+      }
+      if(mode === 'foreground-limit') {
+        send({type:'rate_limit_event',rate_limit_info:{status:'rejected',rateLimitType:'five_hour',resetsAt:1800000000}});
+        send({type:'result',subtype:'success',is_error:true,api_error:'usage_limit_reached',
+          api_error_status:429,result:'Synthetic 5-hour limit reached',user_message_uuid:frame.uuid});
+        return;
+      }
+      if(mode === 'foreground-result-and-exit') {
+        send({type:'result',subtype:'error_during_execution',is_error:true,errors:['Synthetic failure'],
+          user_message_uuid:frame.uuid});
+        closeForegroundStream(1);
+        return;
+      }
     }
     if(process.env.PARITY_MODE === 'inherited-plan-late')
       send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
@@ -810,6 +840,86 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       expect(launches).toHaveLength(2);
       expect(launches[1].args).toContain(`--resume=${f.runner.sessionId}`);
       expect(launches[1].args).not.toContain("--fork-session");
+    });
+
+    it("settles a usage-limit result while a foreground task is still listed", async () => {
+      const f = fixture("foreground-limit");
+      const requestId = randomUUID();
+      const completed = f.waitForResult(requestId);
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      await completed;
+      const idle = await f.waitForSnapshot((state) => state.status === "idle");
+      expect(idle).toMatchObject({
+        turnId: requestId,
+        lastOutcome: "failed",
+        sendEnabled: true,
+        reason: "claude-usage-limit: Synthetic 5-hour limit reached",
+        terminalResult: { turnId: requestId, success: false, subtype: "success" },
+      });
+      expect(f.runner.state.usageLimit).toMatchObject({
+        kind: "five-hour",
+        resetsAt: 1_800_000_000_000,
+      });
+      expect(f.runner.state.foregroundTasks.size).toBe(0);
+      const nextId = randomUUID();
+      const nextCompleted = f.waitForResult(nextId);
+      await f.runner.send(f.executable, "next task", nextId, idle.revision);
+      await nextCompleted;
+      expect(f.results.map(({ turnId, success }) => [turnId, success])).toEqual([
+        [requestId, false],
+        [nextId, true],
+      ]);
+      expect(f.frames().filter((frame) => frame.args)).toHaveLength(1);
+    });
+
+    it("reads the final failed result before confirming the writer's exit", async () => {
+      const f = fixture("foreground-result-and-exit");
+      const requestId = randomUUID();
+      const completed = f.waitForResult(requestId);
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      await completed;
+      const idle = await f.waitForSnapshot(
+        (state) => state.status === "idle" && !f.runner.hasWorker,
+      );
+      expect(idle).toMatchObject({
+        turnId: requestId,
+        sendEnabled: true,
+        lastOutcome: "failed",
+        terminalResult: { turnId: requestId, success: false },
+      });
+      expect(idle).not.toHaveProperty("exitedForegroundTurnId");
+      expect(f.results).toHaveLength(1);
+    });
+
+    it("releases a foreground turn after verified process exit without confirming its receipt", async () => {
+      const f = fixture("foreground-exit");
+      const requestId = randomUUID();
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      const idle = await f.waitForSnapshot((state) => state.exitedForegroundTurnId === requestId);
+      expect(idle).toMatchObject({
+        status: "idle",
+        turnId: "",
+        sendEnabled: true,
+        stopEnabled: false,
+        lastOutcome: null,
+        terminalResult: null,
+      });
+      expect(f.runner.hasWorker).toBe(false);
+      expect(f.runner.state.foregroundTasks.size).toBe(0);
+      expect(f.results).toEqual([]);
+
+      const nextId = randomUUID();
+      const nextCompleted = f.waitForResult(nextId);
+      await f.runner.send(f.executable, "new input", nextId, idle.revision);
+      await nextCompleted;
+      expect(f.runner.snapshot()).not.toHaveProperty("exitedForegroundTurnId");
+      expect(f.results.map(({ turnId }) => turnId)).toEqual([nextId]);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([requestId, nextId]);
     });
 
     it("does not infer completion or usage totals when the CLI exits without a native result", async () => {

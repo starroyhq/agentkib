@@ -50,6 +50,12 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
 import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
+import {
+  claudeResultDetails,
+  claudeResultError,
+  interruptedClaudeResult,
+  unsuccessfulClaudeResult,
+} from "./claude-runner-result";
 import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
 import {
   ClaudeSteeringDeadline,
@@ -256,6 +262,8 @@ export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
   turnOrigin: "host" | "self";
   terminalResult: ClaudeRunnerTerminalResult | null;
   lastOutcome: string | null;
+  /** The previous foreground turn lost its writer without a native result. */
+  exitedForegroundTurnId?: string;
   model: string | null;
   tokenUsage: unknown;
   usage: ContextUsage;
@@ -312,6 +320,7 @@ export class ClaudeRunnerState {
   readonly #usageGeneration = createContextUsageGeneration();
   modelWindows = new Map<string, number>();
   lastOutcome: string | null = null;
+  exitedForegroundTurnId?: string;
   partial = false;
   foregroundBashContract = false;
   bashToolIds = new Set<string>();
@@ -410,6 +419,7 @@ export class ClaudeRunnerState {
       usageReportId: this.usageReportId,
       modelWindows: new Map(this.modelWindows),
       lastOutcome: this.lastOutcome,
+      exitedForegroundTurnId: this.exitedForegroundTurnId,
       partial: this.partial,
       foregroundBashContract: this.foregroundBashContract,
       bashToolIds: new Set(this.bashToolIds),
@@ -487,6 +497,7 @@ export class ClaudeRunnerState {
       ...this.#steering.snapshot(),
       terminalResult: this.terminalResult ? structuredClone(this.terminalResult) : null,
       lastOutcome: this.lastOutcome,
+      ...(this.exitedForegroundTurnId && { exitedForegroundTurnId: this.exitedForegroundTurnId }),
       model: this.model,
       tokenUsage: this.usage,
       usage: projectContextUsage(
@@ -546,6 +557,7 @@ export class ClaudeRunnerState {
     this.partial = false;
     this.reason = null;
     this.lastOutcome = null;
+    this.exitedForegroundTurnId = undefined;
     this.terminalResult = null;
     this.apiRetry = null;
     this.authFailed = false;
@@ -644,6 +656,10 @@ export class ClaudeRunnerState {
 
   /** Clears what only a living worker has. Called whenever the worker is gone. */
   workerEnded(): void {
+    this.bashToolIds.clear();
+    this.foregroundTasks.clear();
+    this.subagentBashToolIds.clear();
+    this.subagentTasks.clear();
     this.backgroundTasks.clear();
     this.backgroundTaskIds.clear();
     this.scheduled.clear();
@@ -777,10 +793,6 @@ export class ClaudeRunnerState {
   processStopped(): void {
     this.interrupting = null;
     this.subagentObservation.unavailable(true);
-    this.bashToolIds.clear();
-    this.foregroundTasks.clear();
-    this.subagentBashToolIds.clear();
-    this.subagentTasks.clear();
     this.workerEnded();
     this.unknownRequests = 0;
     this.status = "idle";
@@ -816,33 +828,37 @@ export class ClaudeRunnerState {
    */
   #interruptEnded(frame: JsonObject): void {
     this.interrupting = null;
-    // Interrupted commands report `stopped` first (2.1.263, 2.1.323); anything still listed
-    // ended with the turn.
-    if (this.foregroundTasks.size) {
-      this.diagnostics.record("observedTaskTypes", "interrupted_foreground");
-      this.foregroundTasks.clear();
-    }
-    this.status = "idle";
-    this.lastOutcome = "cancelled";
     this.terminalResult = {
       turnId: this.turnId,
       ...this.#steering.result(frame, this.turnOrigin === "host" ? this.turnId : undefined),
-      success: false,
-      subtype: "error_during_execution",
+      ...claudeResultDetails(frame),
       terminalReason: "cancelled",
-      usage: object(frame.usage) ? structuredClone(frame.usage) : null,
-      modelUsage: object(frame.modelUsage) ? structuredClone(frame.modelUsage) : null,
       costUsd: null,
     };
+    this.#clearForegroundAtEnd();
+    this.#turnEnded("cancelled");
     this.approvals = [];
     this.questions = [];
     this.pendingUser = null;
     this.reason = null;
+    this.partial = false;
+    this.revision++;
+  }
+
+  #clearForegroundAtEnd(): void {
+    if (!this.foregroundTasks.size) return;
+    this.diagnostics.record("observedTaskTypes", "interrupted_foreground");
+    for (const id of this.foregroundTasks.values()) this.workerTools.delete(id);
+    this.foregroundTasks.clear();
+    this.bashToolIds.clear();
+  }
+
+  #turnEnded(outcome: "succeeded" | "failed" | "cancelled"): void {
+    this.status = "idle";
+    this.lastOutcome = outcome;
     this.activity = null;
     this.apiRetry = null;
     this.streamText = "";
-    this.partial = false;
-    this.revision++;
   }
 
   fail(reason: string): void {
@@ -1047,16 +1063,17 @@ export class ClaudeRunnerState {
             !frame.result &&
             !this.authFailed &&
             !this.limitHit) ||
-            ["aborted", "aborted_streaming", "aborted_tools", "cancelled", "interrupted"].includes(
-              frame.terminal_reason,
-            )) &&
+            interruptedClaudeResult(frame)) &&
           !this.approvals.length &&
           !this.questions.length
         ) {
           this.#interruptEnded(frame);
           break;
         }
-        if (this.foregroundTasks.size)
+        const foregroundEnded = this.foregroundTasks.size > 0;
+        const unsteeredHostTurn =
+          this.turnOrigin === "host" && !this.#steering.started.size ? this.turnId : undefined;
+        if (foregroundEnded && !unsuccessfulClaudeResult(frame, unsteeredHostTurn))
           throw new Error("Claude result with unresolved foreground tasks");
         // result usage is a per-turn aggregate; only the latest main-loop API input
         // report measures context occupancy. modelUsage supplies the native limit.
@@ -1087,28 +1104,11 @@ export class ClaudeRunnerState {
         this.terminalResult = {
           turnId: this.turnId,
           ...this.#steering.result(frame, this.turnOrigin === "host" ? this.turnId : undefined),
-          success:
-            frame.is_error !== true &&
-            frame.subtype === "success" &&
-            (frame.terminal_reason === undefined || frame.terminal_reason === "completed"),
-          subtype: typeof frame.subtype === "string" ? frame.subtype : "unknown",
-          terminalReason: typeof frame.terminal_reason === "string" ? frame.terminal_reason : null,
-          usage: object(frame.usage) ? structuredClone(frame.usage) : null,
-          modelUsage: object(frame.modelUsage) ? structuredClone(frame.modelUsage) : null,
-          costUsd:
-            typeof frame.total_cost_usd === "number" &&
-            Number.isFinite(frame.total_cost_usd) &&
-            frame.total_cost_usd >= 0
-              ? frame.total_cost_usd
-              : null,
+          ...claudeResultDetails(frame),
         };
+        if (foregroundEnded) this.#clearForegroundAtEnd();
         if (frame.is_error === true || frame.subtype !== "success") {
-          const detail = Array.isArray(frame.errors)
-            ? frame.errors.filter((item: unknown) => typeof item === "string").join("; ")
-            : "";
-          const status = Number.isSafeInteger(frame.api_error_status)
-            ? Number(frame.api_error_status)
-            : null;
+          const { detail, status } = claudeResultError(frame);
           if (this.authFailed || status === 401) {
             // The CLI ended the turn itself before doing anything on a rejected login or key, so
             // the outcome is known and nothing is left running. The session stays usable once
@@ -1122,11 +1122,7 @@ export class ClaudeRunnerState {
                 this.apiKeySource ? `; key source: ${this.apiKeySource}` : "",
               ].join(""),
             );
-            this.status = "idle";
-            this.lastOutcome = "failed";
-            this.activity = null;
-            this.apiRetry = null;
-            this.streamText = "";
+            this.#turnEnded("failed");
             this.retireRequested = true;
             break;
           }
@@ -1151,24 +1147,18 @@ export class ClaudeRunnerState {
               message: text,
             };
             this.reason = formatTermination("claude-usage-limit", text);
-            this.status = "idle";
-            this.lastOutcome = "failed";
-            this.activity = null;
-            this.apiRetry = null;
-            this.streamText = "";
+            this.#turnEnded("failed");
             break;
           }
-          throw new ClaudeTurnFailure(
-            `Claude turn failed: ${detail || frame.result || "unknown execution error"}`,
-          );
+          const reason = `Claude turn failed: ${detail || frame.result || "unknown execution error"}`;
+          if (!foregroundEnded) throw new ClaudeTurnFailure(reason);
+          this.reason = truncateUtf8(reason, 4096).content;
+          this.#turnEnded(interruptedClaudeResult(frame) ? "cancelled" : "failed");
+          break;
         }
         if (!this.streamText && typeof frame.result === "string") this.#append(frame.result);
-        this.status = "idle";
-        this.lastOutcome = this.terminalResult.success ? "succeeded" : "cancelled";
         if (this.activity === "compacting") this.#staleUsage();
-        this.activity = null;
-        this.apiRetry = null;
-        this.streamText = "";
+        this.#turnEnded(this.terminalResult.success ? "succeeded" : "cancelled");
         break;
       case "system":
         if (frame.subtype === "init" && typeof frame.model === "string") this.model = frame.model;
@@ -2358,10 +2348,6 @@ export class ClaudeManagedRunnerProcess {
         this.state.initialized = false;
         this.state.initId = "";
         this.state.seenRequests.clear();
-        this.state.bashToolIds.clear();
-        this.state.foregroundTasks.clear();
-        this.state.subagentBashToolIds.clear();
-        this.state.subagentTasks.clear();
         this.state.subagentObservation.unavailable();
         this.state.contextUsage = {
           ...this.state.contextUsage,
@@ -2751,6 +2737,8 @@ export class ClaudeManagedRunnerProcess {
     });
     // A process can fail while stdin's first write is still pending.
     void this.#initializing.catch(() => undefined);
+    const afterFrames = (reason: string, code: ClaudeStartupFailureCode) =>
+      void this.#frameChain.then(() => this.#workerClosed(child, reason, code));
     child.stdout?.on("data", (chunk: Buffer) => this.#data(child, chunk));
     child.stdout?.on("end", () => {
       if (!this.#acceptsFrames(child)) return;
@@ -2760,10 +2748,7 @@ export class ClaudeManagedRunnerProcess {
         this.#bufferLength = 0;
         this.#enqueueFrame(child, final);
       }
-      void this.#frameChain.finally(() => {
-        if (this.#acceptsFrames(child))
-          this.#fail("Claude stream closed", undefined, "stream-closed");
-      });
+      afterFrames("Claude stream closed", "stream-closed");
     });
     child.stdin?.on("error", (error) => {
       if (!this.#acceptsFrames(child)) return;
@@ -2775,11 +2760,33 @@ export class ClaudeManagedRunnerProcess {
       this.#rejectInitialization?.(error);
       this.#fail(error.message, undefined, "process-start-failed");
     });
-    child.on("close", (code) => {
-      if (this.#acceptsFrames(child))
-        this.#fail(`Claude process exited (${code ?? "unknown"})`, undefined, "process-exited");
-    });
+    child.on("close", (code) =>
+      afterFrames(`Claude process exited (${code ?? "unknown"})`, "process-exited"),
+    );
     return child;
+  }
+
+  async #workerClosed(child: ChildProcess, reason: string, code: ClaudeStartupFailureCode) {
+    if (!this.#acceptsFrames(child)) return;
+    const { status, turnId, terminalResult, lastOutcome, reason: resultReason } = this.state;
+    const finished = status === "idle" && terminalResult?.turnId === turnId;
+    if (!finished && (!this.state.foregroundTasks.size || this.#tree instanceof UnixProcessGroup))
+      return this.#fail(reason, undefined, code);
+    try {
+      await this.#terminate();
+    } catch {
+      // Cleanup preserves the lost writer's fence if the owned tree could not be confirmed exited.
+      return;
+    }
+    this.state.processStopped();
+    this.state.terminalResult = finished ? terminalResult : null;
+    this.state.lastOutcome = finished ? lastOutcome : null;
+    this.state.reason = finished ? resultReason : null;
+    if (!finished) {
+      this.state.exitedForegroundTurnId = turnId;
+      this.state.turnId = "";
+    }
+    this.#notify();
   }
 
   #acquireLease(): void {

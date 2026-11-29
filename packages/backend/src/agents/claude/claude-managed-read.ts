@@ -20,6 +20,11 @@ import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import { projectClaudeQueue, readClaudeSettingsInput } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  CLAUDE_LOCKED_READS,
+  CLAUDE_RECONCILIATION_TRIGGERS,
+  ClaudeAutomaticReconciliation,
+} from "./claude-automatic-reconciliation";
+import {
   claudeManagedSessionIdPattern as sessionIdPattern,
   listClaudeRecords,
   readClaudeRecord,
@@ -395,6 +400,7 @@ export class ClaudeManagedReadOwner {
   // The device whose message each session's runner last took: a limit it meets is held for it.
   #senders = new Map<string, string>();
   #maintenanceTimer: ReturnType<typeof setInterval>;
+  #automaticReconciliation = new ClaudeAutomaticReconciliation();
   #maintenance?: Promise<void>;
   #shuttingDown = false;
   #idleTimeoutMs: number;
@@ -759,38 +765,24 @@ export class ClaudeManagedReadOwner {
   }
 
   async #requestLocked(operation: string, run: () => unknown, id?: string): Promise<unknown> {
-    const readOperations = new Set([
-      "live",
-      "capabilities",
-      "inspect",
-      "context",
-      "events",
-      "subagents",
-      "subagent-events",
-      "settings-state",
-      "usage",
-      "goal",
-      "resources",
-      "reconcile",
-      "queue-list",
-    ]);
-    const hasRecord = id !== undefined && this.#load(id) !== null;
-    const ownedHere = id !== undefined && this.#ownerLocks.has(id);
-    const hasRunner = id !== undefined && this.#runners.has(id);
-    const release =
-      hasRecord && readOperations.has(operation) && !ownedHere && !hasRunner
-        ? this.#tryLock(id!, true)
-        : null;
-    if (hasRecord && readOperations.has(operation) && !release && !ownedHere && !hasRunner)
-      throw new Error("session-managed-by-another-runtime");
-    if (release) this.#ownerLocks.set(id!, release);
+    if (id === undefined) return await run();
+    const recover =
+      CLAUDE_RECONCILIATION_TRIGGERS.has(operation) && this.automaticReconciliationNeeded(id);
+    const needsLock =
+      (recover || CLAUDE_LOCKED_READS.has(operation)) &&
+      this.#load(id) &&
+      !this.#ownerLocks.has(id) &&
+      !this.#runners.has(id);
+    const release = needsLock ? this.#tryLock(id, true) : null;
+    if (needsLock && !release) throw new Error("session-managed-by-another-runtime");
+    if (release) this.#ownerLocks.set(id, release);
     try {
-      if (id && (operation === "live" || operation === "capabilities" || operation === "inspect"))
-        await this.#recoverHandoverCompletion(id).catch(() => undefined);
+      if (recover && !(await this.#recoverHandoverCompletion(id).catch(() => false)))
+        this.#automaticReconciliation.remember(id);
       return await run();
     } finally {
-      if (release && this.#ownerLocks.get(id!) === release && !this.#runners.has(id!)) {
-        this.#ownerLocks.delete(id!);
+      if (release && this.#ownerLocks.get(id) === release && !this.#runners.has(id)) {
+        this.#ownerLocks.delete(id);
         release();
       }
     }
@@ -1607,8 +1599,11 @@ export class ClaudeManagedReadOwner {
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
-        if (snapshot.status === "outcome-unknown" && snapshot.turnId)
-          this.#hostState.complete(id, snapshot.turnId, {
+        const unresolvedTurn =
+          snapshot.exitedForegroundTurnId ||
+          (snapshot.status === "outcome-unknown" ? snapshot.turnId : undefined);
+        if (unresolvedTurn)
+          this.#hostState.complete(id, unresolvedTurn, {
             success: false,
             usage: null,
             unknown: true,
@@ -4147,6 +4142,12 @@ export class ClaudeManagedReadOwner {
     const workers = new Map(runners.map(([id, runner]) => [id, runner.processId] as const));
     await Promise.allSettled([
       external,
+      this.#automaticReconciliation.retry((id) =>
+        this.#serializeSession(id, async () => {
+          await this.#requestLocked("live", () => undefined, id);
+          return !this.automaticReconciliationNeeded(id);
+        }),
+      ),
       ...[...this.#ownershipReasons]
         .filter(([id, { reason }]) => reason === "claude-owner-busy" && !this.#runners.has(id))
         .map(([id]) =>
@@ -4484,6 +4485,8 @@ export class ClaudeManagedReadOwner {
         const host = this.#hostState.peek(record.id);
         const unconfirmed =
           facts && claudeCommandFences(facts.commands.get(record.id) ?? [])("send");
+        if (unconfirmed || record.snapshot.status === "outcome-unknown")
+          this.#automaticReconciliation.remember(record.id);
         if (!record.released) facts?.owners.add(record.id);
         return [
           {
@@ -4525,10 +4528,7 @@ export class ClaudeManagedReadOwner {
   async projectAgentControlRefusal(id: string) {
     if (this.#starting.has(id)) return "session-busy";
     // A changing or inaccessible source leaves the original fence in place.
-    if (
-      claudeHasColdRecovery(this.dataDir, this.#load(id), this.bootId) &&
-      !this.#runners.get(id)?.hasWorker
-    )
+    if (this.automaticReconciliationNeeded(id) && !this.#runners.get(id)?.hasWorker)
       await this.#serializeSession(id, () =>
         this.#requestLocked("live", () => undefined, id),
       ).catch(() => undefined);
@@ -4536,6 +4536,10 @@ export class ClaudeManagedReadOwner {
     const status = this.catalogContinuation(id, this.#load(id)?.snapshot)?.status;
     if (status === "outcome-unknown" || claudeCommandUnconfirmed(this.dataDir, id, "assign"))
       return "control-outcome-unconfirmed";
+  }
+
+  automaticReconciliationNeeded(id: string): boolean {
+    return claudeHasColdRecovery(this.dataDir, this.#load(id), this.bootId);
   }
 
   /** Assignment can be the first read since startup. Recover facts without starting a runner. */
@@ -4599,6 +4603,7 @@ export class ClaudeManagedReadOwner {
     if (!steeringOnly) this.#catalogUnconfirmed.delete(id);
     this.#forgetOwnership(id);
     this.#catalogChanged?.();
+    this.#publishConversationEvent?.(id, "invalidate", { domains: ["receipts", "ownership"] });
     return true;
   }
 
@@ -5969,8 +5974,7 @@ export class ClaudeManagedReadOwner {
       value.found !== true ||
       value.executionMode !== "claude-managed" ||
       typeof value.sessionId !== "string" ||
-      typeof value.requestId !== "string" ||
-      (isObject(value.ack) && value.ack.recovery === ORPHANED_CLAUDE_COMMAND)
+      typeof value.requestId !== "string"
     )
       return value;
     const record = this.#load(value.sessionId);
@@ -5997,6 +6001,7 @@ export class ClaudeManagedReadOwner {
         // An unavailable or still unwritten transcript supplies no evidence.
       }
     }
+    if (value.ack?.recovery === ORPHANED_CLAUDE_COMMAND) return value;
     await this.request({ operation: "live", sessionId: value.sessionId }).catch(() => {
       // Live refresh can recover more evidence, but the device's durable receipt remains valid.
     });

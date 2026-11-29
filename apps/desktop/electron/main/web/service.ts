@@ -87,8 +87,11 @@ import {
 } from "./session-control-reasons";
 import {
   ControlOutcomeFences,
+  ControlReceiptObservation,
   observeLateClaudeReconcile,
   receiptSettlesOutcomeFence,
+  type ControlOutcomeFence,
+  type OutcomeReceipt,
 } from "./control-outcome-fences";
 import {
   ClaudeHostScheduler,
@@ -662,9 +665,9 @@ export class WebAccessService {
   // Some controls still reserve the shared worker across preflight and dispatch.
   // Settings use only the session reservation in active.
   private controlAdmission = false;
-  // Survives runtime replacement and HTTP listener restarts within this host.
-  // An underlying promise settling is not proof that the HTTP reply succeeded.
+  // Receipt tracking survives backend replacement and listener restarts within this host.
   private outcomeFences = new ControlOutcomeFences();
+  private readonly outcomeReceiptReads = new ControlReceiptObservation();
   private requests = new Set<string>();
   private controlEvents = new EventEmitter().setMaxListeners(64);
   private pushEvents = new EventEmitter();
@@ -920,12 +923,7 @@ export class WebAccessService {
         };
       }
     }
-    if (
-      mutation &&
-      (this.admission ||
-        (sessionId && this.active.has(sessionId)) ||
-        (sessionId && this.outcomeFences.blocks(sessionId, operation, requestId)))
-    ) {
+    if (mutation && (this.admission || (sessionId && this.active.has(sessionId)))) {
       // A rejected duplicate may already have run through either local surface.
       // Only its authoritative receipt can establish that it was never dispatched.
       const control = { priorUncertain: true };
@@ -966,7 +964,7 @@ export class WebAccessService {
         dispatched = true;
         if (requestId) rememberRequest(this.requests, requestId);
         if (sessionId && requestId && operation !== "reconcile") {
-          this.outcomeFences.record({
+          this.trackOutcome("desktop-local", this.codexPermission(operation), {
             sessionId,
             requestId,
             operation,
@@ -1036,8 +1034,6 @@ export class WebAccessService {
         ) {
           this.settleOutcome(settledSession, requestId);
         }
-        if (operation === "live" && sessionId)
-          return { ...value, ...this.scopedOutcomeFlags(sessionId) };
       }
       return result;
     } finally {
@@ -1401,10 +1397,7 @@ export class WebAccessService {
   ): Promise<SessionSubscription> {
     if (sessionId) this.field(sessionId);
     if (!this.options.conversationHub) throw new Error(REMOTE_ERROR_CODES.incompatibleProtocol);
-    const result = await this.options.conversationHub.subscribe(sessionId, afterCursor, (event) =>
-      listener(this.projectControlEvent(event)),
-    );
-    return { ...result, events: result.events.map((event) => this.projectControlEvent(event)) };
+    return this.options.conversationHub.subscribe(sessionId, afterCursor, listener);
   }
 
   canDownloadDesktopArtifact(url: string) {
@@ -1555,8 +1548,7 @@ export class WebAccessService {
     if (!isCurrent()) return;
     if (
       snapshotField(live, "sessionId") !== session.id ||
-      snapshotField(live, "workspaceId") !== workspaceId ||
-      this.interactionOutcomeBlocked(session.id, kind)
+      snapshotField(live, "workspaceId") !== workspaceId
     )
       return context;
     const enabled = await this.controlsEnabledForSnapshot(session.id, live, device, true);
@@ -1564,7 +1556,7 @@ export class WebAccessService {
       await this.pendingInteractionDescriptions(session.id, live, device, enabled, true)
     )?.filter((interaction) => interaction.kind === kind);
     if (!(await this.workspaceAllowed(workspaceId, this.grant(hash), true)) || !isCurrent()) return;
-    if (this.interactionOutcomeBlocked(session.id, kind) || matching?.length !== 1) return context;
+    if (matching?.length !== 1) return context;
     return {
       ...this.pushApprovalActions.project(
         matching[0]!,
@@ -1613,7 +1605,6 @@ export class WebAccessService {
       this.readerScope() !== scope ||
       this.notificationTarget(target) !== credential ||
       credential.push?.updatedAt !== target.updatedAt ||
-      this.interactionOutcomeBlocked(sessionId, kind) ||
       snapshotField(live, "sessionId") !== sessionId ||
       snapshotField(live, "workspaceId") !== session.workspace_id ||
       snapshotField(live, "executionMode") !== "claude-follower"
@@ -1754,7 +1745,61 @@ export class WebAccessService {
   }
 
   private settleOutcome(sessionId: string, requestId: string) {
-    if (this.outcomeFences.settle(sessionId, requestId)) this.notifyControlChanged(sessionId);
+    if (this.outcomeFences.settle(sessionId, requestId)) {
+      this.outcomeReceiptReads.forget(requestId);
+      this.notifyControlChanged(sessionId);
+    }
+  }
+
+  private trackOutcome(
+    hash: string,
+    permission: ReturnType<WebAccessService["codexPermission"]>,
+    entry: Omit<ControlOutcomeFence, "createdAt">,
+  ) {
+    const fence = this.outcomeFences.record(entry);
+    if (fence && this.options.receiptRequest)
+      this.outcomeReceiptReads.observe(entry.requestId, () =>
+        this.readTrackedOutcome(hash, permission, fence),
+      );
+  }
+
+  private async readTrackedOutcome(
+    hash: string,
+    permission: ReturnType<WebAccessService["codexPermission"]>,
+    fence: ControlOutcomeFence,
+  ): Promise<boolean> {
+    const { requestId, sessionId, deviceId } = fence;
+    const current = () => !this.disposed && this.outcomeFences.get(requestId) === fence;
+    const read = this.options.receiptRequest;
+    if (!read || !current()) return true;
+    if (this.active.has(sessionId)) return false;
+    const grant = () => this.grant(hash, permission);
+    const device = grant();
+    if (
+      device.id !== deviceId &&
+      !(device.id === "desktop-local" && deviceId === CLAUDE_LOCAL_OWNER)
+    )
+      return true;
+    const stamp = this.grantStamp(hash);
+    const receipt = (await this.runtime(
+      { operation: "receipt" },
+      read({ requestId, deviceId }),
+      true,
+    )) as OutcomeReceipt | undefined;
+    if (!receipt || !receiptSettlesOutcomeFence(receipt, fence, requestId, deviceId)) return false;
+    const workspaceId = fence.workspaceId ?? receipt.workspaceId;
+    if (
+      workspaceId &&
+      !(this.options.mode === "lan" && isCodexMode(receipt.executionMode)
+        ? await this.lanCodexScopeAllowed(sessionId, workspaceId, true)
+        : await this.workspaceAllowed(workspaceId, device, true))
+    )
+      return false;
+    if (!current()) return true;
+    if (grant() !== device || stamp !== this.grantStamp(hash) || this.active.has(sessionId))
+      return false;
+    this.settleOutcome(sessionId, requestId);
+    return true;
   }
 
   private settleSessionOutcomes(sessionId: string) {
@@ -1829,32 +1874,6 @@ export class WebAccessService {
     return { abandoned: true };
   }
 
-  private scopedOutcomeFlags(sessionId: string) {
-    return {
-      ...(this.outcomeFences.blocks(sessionId, "send") ? { sendEnabled: false } : {}),
-      ...(this.outcomeFences.blocks(sessionId, "stop") ? { stopEnabled: false } : {}),
-    };
-  }
-
-  private interactionOutcomeBlocked(sessionId: string, kind: "approval" | "question") {
-    return this.outcomeFences.blocks(sessionId, kind === "approval" ? "approve" : "answer");
-  }
-
-  private projectControlEvent(event: SessionStreamEvent): SessionStreamEvent {
-    const guard = this.scopedOutcomeFlags(event.sessionId);
-    if (!Object.keys(guard).length) return event;
-    if (event.type === "state") return { ...event, payload: { ...event.payload, ...guard } };
-    if (event.type !== "snapshot") return event;
-    const live = event.payload.live;
-    return {
-      ...event,
-      payload: {
-        ...event.payload,
-        live: { ...(live && typeof live === "object" ? live : {}), ...guard },
-      },
-    };
-  }
-
   request(input: WebAdminRequest): Promise<WebAdminStatus> {
     return this.queueAdmin(() => this.admin(input));
   }
@@ -1921,6 +1940,7 @@ export class WebAccessService {
    */
   dispose(): Promise<void> {
     this.disposed = true;
+    this.outcomeReceiptReads.close();
     clearInterval(this.accountTimer);
     this.accountTimer = undefined;
     this.unregisterScheduler?.();
@@ -4510,8 +4530,8 @@ export class WebAccessService {
       (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
-    if (this.requests.has(requestId) || this.outcomeFences.blocks(sessionId, operation)) {
-      control.priorUncertain = this.requests.has(requestId);
+    if (this.requests.has(requestId) || this.outcomeFences.get(requestId)) {
+      control.priorUncertain = true;
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
     }
     if (this.admission || this.active.has(sessionId))
@@ -4519,8 +4539,8 @@ export class WebAccessService {
     const workspaceId = lanQueueDelete
       ? await this.queueScope(sessionId, hash)
       : await this.codexScope(sessionId, hash, false, !generic);
-    if (this.requests.has(requestId) || this.outcomeFences.blocks(sessionId, operation)) {
-      control.priorUncertain = this.requests.has(requestId);
+    if (this.requests.has(requestId) || this.outcomeFences.get(requestId)) {
+      control.priorUncertain = true;
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
     }
     if (this.admission || this.active.has(sessionId))
@@ -5073,7 +5093,13 @@ export class WebAccessService {
     }
     this.rate(`control:${hash}`, 30);
     rememberRequest(this.requests, requestId);
-    this.outcomeFences.record({ sessionId, requestId, operation, deviceId: current.id });
+    this.trackOutcome(hash, permission, {
+      sessionId,
+      requestId,
+      operation,
+      deviceId: current.id,
+      workspaceId,
+    });
     dispatch.dispatched = true;
     control.dispatched = true;
     this.requestTraces.get(res)?.markDispatched();
@@ -5253,11 +5279,6 @@ export class WebAccessService {
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
     const workspaceId = await this.codexScope(sessionId, hash, false, false);
-    if (
-      this.outcomeFences.blocks(sessionId, "settings") ||
-      this.outcomeFences.blocks(sessionId, "open-model-picker")
-    )
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
     if (this.admission || this.active.has(sessionId))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     this.active.add(sessionId);
@@ -6357,12 +6378,10 @@ export class WebAccessService {
           supported:
             approval.supported === true &&
             device.approve === true &&
-            (!sessionId || !this.interactionOutcomeBlocked(sessionId, "approval")) &&
             (!approval.requiresExtendedApproval || device.extendedApproval === true),
           decisionOptions: device.extendedApproval === true ? approval.decisionOptions : undefined,
         })),
-        ...(state.questions &&
-        (!device.send || (!!sessionId && this.interactionOutcomeBlocked(sessionId, "question")))
+        ...(state.questions && !device.send
           ? {
               questions: state.questions.map((question) => ({ ...question, supported: false })),
             }
@@ -6389,7 +6408,6 @@ export class WebAccessService {
             : [],
         };
       }
-      if (sessionId) return { ...snapshot, ...this.scopedOutcomeFlags(sessionId) };
     }
     return snapshot;
   }
@@ -7679,16 +7697,12 @@ export class WebAccessService {
         prior.sessionId === sessionId &&
         ["claude-managed", "claude-follower", "dsh-follower"].includes(String(prior.executionMode));
       this.grant(hash, permission);
-      if (!claudeReplay && this.requests.has(requestId)) {
+      if (!claudeReplay && (this.requests.has(requestId) || this.outcomeFences.get(requestId))) {
         control.priorUncertain = true;
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
       }
       if (this.active.has(sessionId))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-      if (!claudeReplay && this.outcomeFences.blocks(sessionId, operation)) {
-        control.priorUncertain = this.requests.has(requestId);
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
-      }
       if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
       const params: Record<string, unknown> = {
@@ -8152,11 +8166,12 @@ export class WebAccessService {
         dispatched = true;
         control.dispatched = true;
         this.requestTraces.get(res)?.markDispatched();
-        this.outcomeFences.record({
+        this.trackOutcome(hash, permission, {
           sessionId,
           requestId,
           operation,
           deviceId: String(params.deviceId),
+          workspaceId: this.optionalString(snapshot.workspaceId),
         });
         const pending = (
           ["claude-managed", "claude-follower"].includes(
@@ -9095,7 +9110,6 @@ export class WebAccessService {
                 approval.supported === true &&
                 enabled &&
                 device.approve &&
-                (!sessionId || !this.interactionOutcomeBlocked(sessionId, "approval")) &&
                 (!approval.requiresExtendedApproval || device.extendedApproval === true),
               decisionOptions: device.extendedApproval ? approval.decisionOptions : undefined,
               ...(!enabled && controlContext.executionMode !== "claude-follower"
@@ -9107,17 +9121,6 @@ export class WebAccessService {
           if ("sendEnabled" in patch) patch.sendEnabled = false;
           if ("stopEnabled" in patch) patch.stopEnabled = false;
           if (Array.isArray(patch.questions))
-            patch.questions = patch.questions.map((question) => ({
-              ...question,
-              supported: false,
-            }));
-        }
-        if (sessionId) {
-          Object.assign(patch, this.scopedOutcomeFlags(sessionId));
-          if (
-            Array.isArray(patch.questions) &&
-            this.interactionOutcomeBlocked(sessionId, "question")
-          )
             patch.questions = patch.questions.map((question) => ({
               ...question,
               supported: false,

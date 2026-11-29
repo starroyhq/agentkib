@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -686,6 +687,67 @@ it.skipIf(process.platform !== "win32")(
       await host?.dispose();
       await backend?.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("checks one unresolved session at a time and stops after the retry window", async () => {
+  const pending = new ClaudeAutomaticReconciliation();
+  const check = vi.fn(async (id: string) => id === "settled");
+  pending.remember("old", 0);
+  pending.remember("settled", 0);
+  await pending.retry(check, 4_999);
+  expect(check).not.toHaveBeenCalled();
+  await pending.retry(check, 5_000);
+  await pending.retry(check, 5_000);
+  await pending.retry(check, 14_999);
+  expect(check.mock.calls).toEqual([["old"], ["settled"]]);
+  await pending.retry(check, 15_000);
+  await pending.retry(check, 120_000);
+  expect(check.mock.calls).toEqual([["old"], ["settled"], ["old"]]);
+});
+
+it.each(["released-result", "owned-process-exit"] as const)(
+  "automatically recovers a foreground interruption without replay (%s)",
+  async (evidence) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "claude-foreground-recovery-"));
+    try {
+      const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+      const turnId = add("send", { runtimeBootId: "current-boot" }, true);
+      const releasedResult = evidence === "released-result";
+      record.snapshot = {
+        ...record.snapshot,
+        ...(releasedResult
+          ? {
+              status: "outcome-unknown",
+              reason: "claude-protocol-violation: Claude result with unresolved foreground tasks",
+              turnId,
+            }
+          : { status: "idle", reason: null, turnId: "", exitedForegroundTurnId: turnId }),
+      };
+      const occupied = vi.fn(async () => {
+        throw new Error("claude-owner-busy");
+      });
+      await expect(
+        reconcileColdClaudeSession(record, { ...options, verifyNoOwner: occupied }),
+      ).rejects.toThrow("claude-owner-busy");
+      expect(ledgerPhases(dataDir, [turnId])).toEqual(["dispatched"]);
+
+      await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
+      expect(record.snapshot).toMatchObject({
+        status: "idle",
+        lastOutcome: null,
+        sendEnabled: true,
+      });
+      expect(record.snapshot).not.toHaveProperty("exitedForegroundTurnId");
+      expect(record.completedRequests).not.toContain(turnId);
+      expect(lookup(turnId)).toMatchObject({
+        status: "unknown",
+        ack: { recovery: "orphaned-claude-command", completed: false, requestId: turnId },
+      });
+      expect(readFileSync(file, "utf8")).toBe(bytes);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
     }
   },
 );

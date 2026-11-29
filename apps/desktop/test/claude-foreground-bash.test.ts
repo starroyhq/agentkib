@@ -194,6 +194,42 @@ describe("foreground Bash contract on the main thread (behavior that must not ch
     expect(state.status).toBe("idle");
   });
 
+  it.each([
+    ["failed", { subtype: "error_during_execution", is_error: true }],
+    [
+      "cancelled",
+      { subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" },
+    ],
+    ["cancelled", { subtype: "success", is_error: false, terminal_reason: "interrupted" }],
+  ] as const)("ends an explicitly %s turn with a foreground task", (lastOutcome, result) => {
+    const state = tracked();
+    const turnId = state.turnId;
+    state.frame({ type: "result", user_message_uuid: turnId, ...result });
+    expect(state.snapshot()).toMatchObject({
+      status: "idle",
+      lastOutcome,
+      sendEnabled: true,
+      terminalResult: { turnId, success: false },
+    });
+    expect(state.foregroundTasks.size).toBe(0);
+    expect(state.bashToolIds.size).toBe(0);
+    expect(() => state.frame(taskDone("task-1", "bash-1"))).not.toThrow();
+    expect(state.begin("next turn", randomUUID()).type).toBe("user");
+  });
+
+  it.each([
+    { subtype: "unknown-result", is_error: true },
+    { subtype: "error_during_execution", is_error: true, user_message_uuid: randomUUID() },
+    { subtype: "error_during_execution", is_error: true, parent_tool_use_id: SPAWN },
+  ])("requires a usable main-thread failure result to end unresolved work", (result) => {
+    const state = tracked();
+    expect(() => state.frame({ type: "result", ...result })).toThrow(
+      "Claude result with unresolved foreground tasks",
+    );
+    expect(state.foregroundTasks.size).toBe(1);
+    expect(state.terminalResult).toBeNull();
+  });
+
   it("still refuses a Bash call outside the current turn that no sub-agent owns", () => {
     // While idle, any main-thread content frame is already the CLI working on its own.
     const ended = turn();

@@ -2761,25 +2761,13 @@ export class TypeScriptBackend {
               sessionId,
             ),
           );
-        if (agent !== "claude-code")
-          return (await this.#withWebRead((owner) =>
-            owner.request({ operation: "live", sessionId }),
-          )) as Record<string, unknown>;
-        const terminal = this.#claudeBridge;
-        const claude = this.#claudeManaged;
-        const source = this.#claudeSessionProvider?.executionSource(sessionId);
-        if (source === "terminal" && terminal) return terminal.workerObservation(sessionId);
-        // An idle managed session needs no transcript or ownership probe. Use the existing
-        // host queue ledger for its quota and the in-memory runner status for active turns.
-        if (source === "agentkib" && claude) {
-          const state = claude.catalogContinuation(sessionId);
-          if (state?.status === "running") {
-            const live = await claude.live(sessionId, false);
-            return { ...live, ...claude.workerObservation(sessionId, live.turnId) };
-          }
-          return { status: "idle", ...state, usageLimit: claudeLimit(sessionId) };
-        }
-        return live(sessionId);
+        if (agent === "claude-code")
+          return this.#claudeSessionProvider!.observeWorker(sessionId, () =>
+            claudeLimit(sessionId),
+          );
+        return (await this.#withWebRead((owner) =>
+          owner.request({ operation: "live", sessionId }),
+        )) as Record<string, unknown>;
       },
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;

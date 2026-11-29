@@ -25,7 +25,14 @@ import {
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import type { WorkerRestartRequest } from "../../../packages/backend/src/orchestration-service";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
+import {
+  OrchestrationService,
+  type WorkerRestartRequest,
+} from "../../../packages/backend/src/orchestration-service";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { BackendStore } from "../../../packages/backend/src/store";
@@ -640,6 +647,131 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "managed Claude Worker restart",
   () => {
+    it("reconciles a cold Worker during catch-up and sends only the next delegation", async () => {
+      const f = fixture();
+      const { id, nativeId } = f.create();
+      const deviceId = "agentkib-local-owner";
+      const workspaceId = "workspace";
+      const leadId = "fixture-project-agent";
+      const provider = new ClaudeSessionProvider(
+        f.owner,
+        {
+          sessionOperations: new Map(),
+          claimsExecution: () => false,
+        } as unknown as ClaudeBridge,
+        (_value, result) => result,
+        () => {},
+      );
+      const native = vi.spyOn(provider, "native");
+      const control = vi.fn((value: Record<string, unknown>) => provider.native(value));
+      const orchestration = new OrchestrationService(
+        f.root,
+        f.owner.bootId,
+        {
+          control,
+          live: (sessionId) => f.owner.live(sessionId, true),
+          observe: (sessionId) => provider.observeWorker(sessionId, () => null),
+          events: async () => [],
+          session: (sessionId) =>
+            sessionId === id || sessionId === leadId
+              ? { agent: "claude-code", workspaceId, title: null }
+              : null,
+          projectAgentRole: async (sessionId) => ({
+            executionSide: "agentkib",
+            reason: sessionId === id ? await f.owner.projectAgentControlRefusal(id) : undefined,
+          }),
+          workspaces: () => [{ id: workspaceId, name: "Synthetic workspace" }],
+        },
+        (sessionId) => sessionId === leadId,
+      );
+      cleanups.push(() => orchestration.close());
+      await orchestration.assignWorkers({
+        sessionId: leadId,
+        deviceId,
+        workspaceId,
+        workers: [id],
+      });
+      const previous = randomUUID();
+      claimManagedCommand(f.root, previous, id, "a".repeat(64), deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId,
+        runtimeBootId: randomUUID(),
+      });
+      dispatchManagedCommand(f.root, previous);
+      const file = path.join(f.root, "claude-managed", `${id}.json`);
+      const record = JSON.parse(readFileSync(file, "utf8")) as {
+        snapshot: Record<string, unknown>;
+      };
+      record.snapshot = {
+        ...record.snapshot,
+        status: "outcome-unknown",
+        sendEnabled: false,
+        turnId: previous,
+        turnOrigin: "host",
+      };
+      writeFileSync(file, JSON.stringify(record));
+
+      await orchestration.catchUp();
+      expect(native).toHaveBeenCalledExactlyOnceWith({ operation: "live", sessionId: id });
+      expect(control).not.toHaveBeenCalled();
+      expect(f.frames()).toEqual([]);
+      expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: { controlOutcome: "unknown" },
+      });
+      await orchestration.catchUp();
+      expect(native).toHaveBeenCalledTimes(1);
+
+      const next = await orchestration.call(leadId, "worker_send", {
+        worker: "worker-1",
+        text: "New assignment",
+      });
+      expect(JSON.parse(next.text)).toMatchObject({ accepted: true });
+      expect(control).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          operation: "send",
+          sessionId: id,
+          requestId: expect.any(String),
+          text: "New assignment",
+        }),
+      );
+      expect(control.mock.calls[0]?.[0].requestId).not.toBe(previous);
+      expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: { controlOutcome: "unknown" },
+      });
+      const transcript = path.join(f.root, "home", ".claude", `${nativeId}.jsonl`);
+      const readOriginal = () =>
+        f.owner.receipt(readControlReceipt(f.root, { requestId: previous, deviceId }), deviceId);
+      const append = (row: Record<string, unknown>) =>
+        appendFileSync(transcript, JSON.stringify({ sessionId: nativeId, ...row }) + "\n");
+      const message = { role: "user", content: "Already delivered input" };
+      append({ type: "user", uuid: randomUUID(), message });
+      await expect(readOriginal()).resolves.toMatchObject({ status: "unknown" });
+      append({ type: "user", uuid: previous, message });
+      append({
+        type: "assistant",
+        uuid: randomUUID(),
+        parentUuid: previous,
+        message: { role: "assistant", content: [{ type: "text", text: "Already answered" }] },
+      });
+      await expect(readOriginal()).resolves.toMatchObject({
+        status: "accepted",
+        requestId: previous,
+        ack: { accepted: true, reconciled: true },
+      });
+      expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({
+        status: "accepted",
+      });
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).not.toContain(previous);
+    });
+
     async function restartRequest(owner: ClaudeManagedReadOwner, sessionId: string) {
       const live = await owner.live(sessionId, true);
       return {

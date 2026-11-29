@@ -5291,6 +5291,127 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it.each([
+    "proved",
+    "unconfirmed",
+    "busy",
+    "fork-writer",
+    "native-queue",
+    "conversation",
+  ] as const)("checks a previous-runtime Worker or conversation send (%s)", async (previous) => {
+    const f = fixture();
+    const live = await f.live();
+    const requestId = randomUUID();
+    const request = {
+      operation: "send",
+      text: "Previous delegation",
+      requestId,
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      sessionId: f.summary.id,
+    };
+    f.setTurnFailure(new Error("native turn response lost"));
+    expect(await f.web.managedControl(request)).toMatchObject({ controlOutcome: "unknown" });
+    await f.web.closeAsync();
+    f.setTurnFailure(undefined);
+
+    const busy = previous === "busy" || previous === "fork-writer";
+    const writerId = previous === "fork-writer" ? forkId : nativeId;
+    const rolloutId = previous === "fork-writer" ? `${forkId}_${nativeId}` : nativeId;
+    const transcript = path.join(f.home, "sessions", `rollout-${rolloutId}.jsonl`);
+    mkdirSync(path.dirname(transcript), { recursive: true });
+    writeFileSync(
+      transcript,
+      f.history +
+        JSON.stringify({
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: nativeId,
+            turn_id: "previous-turn",
+            item: {
+              type: "UserMessage",
+              client_id: previous === "proved" ? requestId : randomUUID(),
+            },
+          },
+        }) +
+        "\n",
+    );
+    f.readers.verifiedCodexReadTranscript = () => transcript;
+    const writerDirectory = path.join(f.home, "thread-writer-locks");
+    mkdirSync(writerDirectory, { recursive: true });
+    if (busy)
+      cleanups.push(acquirePortableFileLease(path.join(writerDirectory, `${writerId}.lock`)));
+    const queuedId = randomUUID();
+    if (previous === "native-queue") {
+      claimManagedCommand(f.root, queuedId, f.summary.id, "queued", "fixture", {
+        operation: "queue-add",
+        executionMode: "codex-managed",
+        workspaceId: "workspace",
+        runtimeBootId: request.runtimeBootId,
+      });
+      dispatchManagedCommand(f.root, queuedId);
+    }
+
+    const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+      CODEX_HOME: f.home,
+      HOME: f.root,
+      PATH: f.bin,
+    });
+    cleanups.push(() => restarted.closeAsync());
+    const provider = restarted.codexSessionProvider() as CodexSessionProvider;
+    const before = [...f.requests];
+    const launches = f.start.mock.calls.length;
+    const next =
+      previous === "conversation"
+        ? await provider.live(f.summary.id, true)
+        : await provider.workerLive(f.summary.id, false);
+    const stillFenced = busy || previous === "native-queue";
+    expect(next.reason).toBe(stillFenced ? "control-outcome-unconfirmed" : null);
+    const calls =
+      previous === "conversation"
+        ? [...before, { method: "thread/read", params: { threadId: nativeId, includeTurns: true } }]
+        : before;
+    expect(f.requests).toEqual(calls);
+    if (previous !== "conversation") expect(f.start).toHaveBeenCalledTimes(launches);
+    const receipt = () => readControlReceipt(f.root, { requestId, deviceId: "fixture" });
+    expect(receipt()).toMatchObject({
+      requestId,
+      status: previous === "proved" ? "accepted" : "unknown",
+    });
+    expect(readUnknownManagedCommands(f.root, f.summary.id).map((row) => row.requestId)).toEqual(
+      busy ? [requestId] : previous === "native-queue" ? [queuedId] : [],
+    );
+    if (stillFenced) return;
+
+    expect(await restarted.managedControl(request)).toMatchObject({
+      requestId,
+      accepted: previous === "proved",
+      controlOutcome: previous === "proved" ? "accepted" : "unknown",
+    });
+    expect(f.requests).toEqual(calls);
+    const controls = await provider.workerLive(f.summary.id, true, "send");
+    expect(controls.sendEnabled).toBe(true);
+    const nextId = randomUUID();
+    expect(
+      await restarted.managedControl({
+        ...request,
+        text: "Next delegation",
+        requestId: nextId,
+        runtimeBootId: controls.runtimeBootId,
+        expectedRevision: controls.revision,
+      }),
+    ).toMatchObject({ accepted: true, requestId: nextId });
+    expect(
+      f.requests
+        .filter(({ method }) => method === "turn/start")
+        .map(({ params }) => (params as { clientUserMessageId: string }).clientUserMessageId),
+    ).toEqual([requestId, nextId]);
+    expect(receipt()).toMatchObject({ status: previous === "proved" ? "accepted" : "unknown" });
+  });
+
   it("retains the legacy adoption fence if the native read returns another thread", async () => {
     const f = fixture();
     const requestId = dispatchLegacyAdoption(f);

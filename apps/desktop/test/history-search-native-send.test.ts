@@ -133,7 +133,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       timestamp,
       message: { role: "assistant", content: sourceBody },
     };
-  await fs.writeFile(sourceFile, JSON.stringify(source) + "\n");
+  const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
+  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
   const store = new BackendStore(path.join(dataDir, "agentkib.db"));
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES(?,?,?,?,?,?)",
@@ -151,7 +152,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       title: "Source decision",
       created_at: timestamp,
       updated_at: timestamp,
-      message_count: 1,
+      message_count: null,
+      cwd: workspace,
       git_branch: null,
       archived: false,
       sidechain: false,
@@ -322,7 +324,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const receipt = (requestId: string) => local(`/requests/${requestId}`);
   const rewriteSource = async () => {
     source.message.content = "rewritten source must never replace frozen accepted input";
-    await fs.writeFile(sourceFile, JSON.stringify(source) + "\n");
+    const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
+  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
   };
   return {
     root,

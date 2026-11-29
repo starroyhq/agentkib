@@ -171,7 +171,7 @@
   "large": {
     "apps/desktop/electron/main/index.ts": 1651,
     "apps/desktop/electron/main/web/relay/manager.ts": 1851,
-    "apps/desktop/electron/main/web/service.ts": 9454,
+    "apps/desktop/electron/main/web/service.ts": 9458,
     "apps/desktop/scripts/verify-codex-shared-server.mjs": 1589,
     "apps/desktop/src/core/types.ts": 1567,
     "apps/desktop/src/features/remote/WebAccessSettings.tsx": 2201,

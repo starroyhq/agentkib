@@ -1,5 +1,22 @@
 import { usageLimitContinue } from "../../usage-limit";
-import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
+import { preserveWorkerOutcome } from "../../orchestration-tool-results";
+import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
+
+export type ClaudeTaskObserver = (sessionId: string, requestId: string) => void;
+
+export function observeScheduledClaudeTaskStart(
+  store: Pick<ClaudeHostStateStore, "peek">,
+  sessionId: string,
+  requestId: string,
+  notify?: ClaudeTaskObserver,
+): void {
+  if (!notify) return;
+  preserveWorkerOutcome(() => {
+    // A queued task is dispatched under a fresh ID. Edits replace its original request.
+    const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
+    notify(sessionId, scheduled?.originRequestId ?? requestId);
+  });
+}
 
 type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
 

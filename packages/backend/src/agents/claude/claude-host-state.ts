@@ -30,7 +30,10 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
-import { preserveWorkerOutcome } from "../../orchestration-tool-results";
+import {
+  observeScheduledClaudeTaskStart,
+  type ClaudeTaskObserver,
+} from "./claude-schedule-recovery";
 import { z } from "zod";
 
 const localTitleRequest = z.strictObject({
@@ -696,17 +699,8 @@ export class ClaudeHostStateStore {
     });
   }
 
-  observeTaskStart(
-    sessionId: string,
-    requestId: string,
-    notify?: (sessionId: string, requestId: string) => void,
-  ): void {
-    if (!notify) return;
-    preserveWorkerOutcome(() => {
-      // A queued task is dispatched under a fresh ID. Edits replace its original request.
-      const scheduled = this.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-      notify(sessionId, scheduled?.originRequestId ?? requestId);
-    });
+  observeTaskStart(sessionId: string, requestId: string, notify?: ClaudeTaskObserver): void {
+    observeScheduledClaudeTaskStart(this, sessionId, requestId, notify);
   }
 
   /** A read-only shortlist. The session owner still validates the row and its live state. */

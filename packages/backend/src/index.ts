@@ -539,7 +539,6 @@ export class TypeScriptBackend {
       return rpcFailure(response.id, error);
     }
   }
-
   #registerReadAndBatchMethods() {
     const rpc = RUNTIME_METHODS;
     return new Map(
@@ -3699,17 +3698,15 @@ export class TypeScriptBackend {
     observationOnly = false,
   ) {
     const contentInvalidated = invalidatesContent(type, payload.domains);
-    if (type === "invalidate") {
-      if (contentInvalidated) {
-        this.#childSnapshots.invalidate(sessionId || undefined);
-        this.#activitySnapshots.invalidate(sessionId || undefined);
-        this.#snapshotHistory?.invalidate(sessionId || undefined);
-      }
+    if (contentInvalidated) {
+      this.#childSnapshots.invalidate(sessionId || undefined);
+      this.#activitySnapshots.invalidate(sessionId || undefined);
+      this.#snapshotHistory?.invalidate(sessionId || undefined);
       // Claude's completion already invalidates the catalog via read-state recording.
       const { domains } = payload;
       if (!catalogFromBridge && Array.isArray(domains) && domains.includes("catalog"))
         this.#catalogChanged();
-    } else {
+    } else if (type !== "invalidate") {
       const state = live ?? payload;
       this.#childSnapshots.publish(sessionId, state);
       // CLI notifications can have partial child lists. Keep the children

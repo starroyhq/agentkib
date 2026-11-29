@@ -43,7 +43,7 @@ function isReadFailure(error: unknown): boolean {
 export function useSessionCatalog(
   workspaces: WorkspaceSummary[],
   enabled: boolean,
-  afterRefresh?: () => Promise<unknown>,
+  afterRefresh?: (automatic: boolean) => Promise<unknown>,
   indexEnabled = enabled,
 ) {
   const { tr } = useI18n();
@@ -148,11 +148,13 @@ export function useSessionCatalog(
       force,
       initial,
       key,
+      skipCatalogRead,
     }: {
       signal: AbortSignal;
       force: boolean;
       initial: boolean;
       key: string;
+      skipCatalogRead?: boolean;
     }) => {
       if (initial)
         await Promise.allSettled(
@@ -222,7 +224,7 @@ export function useSessionCatalog(
       );
       signal.throwIfAborted();
       // Workspace queries and catalog events publish interim changes while scanning.
-      await afterRefresh?.();
+      if (!skipCatalogRead) await afterRefresh?.(!force);
       signal.throwIfAborted();
       return errors;
     },
@@ -288,7 +290,7 @@ export function useSessionCatalog(
     }
   }
   const startRefresh = useCallback(
-    (force = true): Promise<void> => {
+    (force = true, skipCatalogRead = false): Promise<void> => {
       if (
         !enabled ||
         !indexEnabled ||
@@ -303,7 +305,13 @@ export function useSessionCatalog(
         signal: controller.current.signal,
         key,
         initial: false,
-        request: performSync({ signal: controller.current.signal, force, initial: false, key }),
+        request: performSync({
+          signal: controller.current.signal,
+          force,
+          initial: false,
+          key,
+          skipCatalogRead,
+        }),
       }).then(
         () => {},
         () => {},
@@ -316,7 +324,10 @@ export function useSessionCatalog(
     },
     [enabled, indexEnabled, ids, key, mutateAsync, performSync],
   );
-  const refresh = useCallback(() => startRefresh(true), [startRefresh]);
+  const refresh = useCallback(
+    (skipCatalogRead = false) => startRefresh(true, skipCatalogRead),
+    [startRefresh],
+  );
   const refreshInBackground = useCallback(() => startRefresh(false), [startRefresh]);
   const indexStatuses = statuses.flatMap((query) => query.data ?? []);
   const incompleteSources = indexStatuses

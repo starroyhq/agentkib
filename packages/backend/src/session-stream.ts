@@ -40,6 +40,13 @@ export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snaps
   if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
 }
 
+export function invalidatesContent(type: SessionStreamEvent["type"], domains: unknown): boolean {
+  return (
+    type === "invalidate" &&
+    !(Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities")
+  );
+}
+
 interface HistoryPrefix {
   length: number;
   fingerprint: string;
@@ -60,10 +67,10 @@ export interface SessionSubscriptionScope {
   release?(): void;
 }
 
-interface PendingScope extends OpeningState {
+interface PendingScope {
   guard: SessionSubscriptionScope;
+  key: symbol;
   moved?: boolean;
-  complete?: (snapshot: Snapshot) => void;
 }
 
 interface ScopedSource {
@@ -100,14 +107,11 @@ interface Source {
   };
 }
 
-interface OpeningState {
+interface OpeningSource {
+  readers: number;
   reconciliationLive?: Record<string, unknown>;
   capabilitiesChanged?: true;
   baseline?: SessionStreamEvent;
-}
-
-interface OpeningSource extends OpeningState {
-  readers: number;
 }
 
 interface Subscription {
@@ -177,7 +181,7 @@ export class SessionStreamHub {
       complete: (snapshot: Snapshot) => void;
     }
   >();
-  #opening = new Map<string, OpeningSource>();
+  #opening = new Map<SourceKey, OpeningSource>();
   #pendingSubscriptions = 0;
   #pendingScopes = new Map<string, Set<PendingScope>>();
   #scopeRevision = 0;
@@ -207,7 +211,7 @@ export class SessionStreamHub {
         throw new Error("session-subscription-limit");
 
       this.#pendingSubscriptions += 1;
-      const pending = scope ? { guard: scope } : undefined;
+      const pending = scope ? { guard: scope, key: Symbol(sessionId) } : undefined;
       const seeds = pending && (this.#pendingScopes.get(sessionId) ?? new Set<PendingScope>());
       if (seeds && pending) {
         seeds.add(pending);
@@ -237,46 +241,40 @@ export class SessionStreamHub {
     // A newly authorized stream cannot replay or reconcile a snapshot from an
     // earlier workspace binding, or reuse an unscoped subscriber's pending read.
     const guard = pending?.guard;
-    const key = guard ? Symbol(sessionId) : sessionId;
+    const key = pending?.key ?? sessionId;
     const previousSource = this.#sources.get(key);
     const previousHistoryRevision = previousSource?.historyRevision;
-    const opening =
-      !guard && sessionId && !previousSource ? this.#beginOpening(sessionId) : undefined;
+    const opening = sessionId && !previousSource ? this.#beginOpening(key) : undefined;
     let snapshot: Snapshot | undefined;
     let seedError: unknown;
+    let valid: boolean;
     try {
       // A running catalog subscription maintains one baseline for all observers.
-      if (pending) {
-        const seed = new Promise<Snapshot>((resolve, reject) => {
-          pending.complete = resolve;
-          void this.readSnapshot(sessionId).then(resolve, reject);
-        });
-        snapshot = await seed.catch((error: unknown) => {
-          seedError = error;
-          return undefined;
-        });
-      } else {
-        snapshot =
-          previousSource && !sessionId
-            ? previousSource.snapshot
-            : await this.#readSnapshot(sessionId, previousSource);
+      if (previousSource && !sessionId) snapshot = previousSource.snapshot;
+      else {
+        const reading = this.#readSnapshot(sessionId, previousSource, key);
+        snapshot = guard
+          ? await reading.catch((error: unknown) => {
+              seedError = error;
+              return undefined;
+            })
+          : await reading;
       }
+      // The settlement can arrive while the scoped seed is being rechecked.
+      valid =
+        !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
     } finally {
-      if (pending) delete pending.complete;
-      if (opening && --opening.readers === 0) this.#opening.delete(sessionId);
+      if (opening && --opening.readers === 0) this.#opening.delete(key);
     }
-    const valid =
-      !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
     if (this.#closed) throw new Error("session-stream-unavailable");
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
-    const observed = snapshot.stateOnly ? (pending ?? opening) : opening;
     let source = this.#sources.get(key);
     if (!source) {
       // The reconciliation may settle before the read awakened by its start installs a source.
-      if (observed?.reconciliationLive)
-        snapshot = { ...snapshot, live: { ...snapshot.live, ...observed.reconciliationLive } };
+      if (opening?.reconciliationLive)
+        snapshot = { ...snapshot, live: { ...snapshot.live, ...opening.reconciliationLive } };
       const initialItems = [...snapshot.items];
       const retainedAll = this.#retainItems(initialItems);
       const completeItems = snapshot.completeItems && retainedAll;
@@ -314,8 +312,8 @@ export class SessionStreamHub {
       };
       this.#recordCompleteCoverage(source, snapshot.items, snapshot.completeItems, initialItems);
       this.#sources.set(key, source);
-      if (observed?.capabilitiesChanged) {
-        observed.baseline = this.#event(
+      if (opening?.capabilitiesChanged) {
+        opening.baseline = this.#event(
           sessionId,
           "",
           source,
@@ -346,8 +344,8 @@ export class SessionStreamHub {
     const subscriptionId = randomUUID();
     const previousSequence = this.#sequence(afterCursor, source.epoch);
     const baseline =
-      previousSequence === undefined && observed?.baseline?.epoch === source.epoch
-        ? observed.baseline
+      previousSequence === undefined && opening?.baseline?.epoch === source.epoch
+        ? opening.baseline
         : undefined;
     const cursorSequence = previousSequence ?? baseline?.seq;
     const earliest = source.replay[0]?.seq ?? source.seq;
@@ -531,45 +529,48 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
-    const current = live ?? payload;
-    const reconciliationState = type === "state" && Object.hasOwn(current, "reconciliation");
-    const capabilitiesChanged =
-      type === "invalidate" &&
-      Array.isArray(payload.domains) &&
-      payload.domains.includes("capabilities");
-    const opening = this.#opening.get(sessionId);
-    if (opening && !this.#sources.has(sessionId)) {
-      if (reconciliationState) opening.reconciliationLive = current;
-      if (capabilitiesChanged) opening.capabilitiesChanged = true;
-    }
-    const checking = reconciliationState ? reconcilingSessionSnapshot(current) : undefined;
-    if (checking) this.#snapshotReads.get(sessionId)?.complete(checking);
     const payloadLive =
       type === "state"
         ? payload
         : type === "snapshot" && isRecord(payload.live)
           ? payload.live
           : undefined;
+    const state = live ?? payload;
+    const checking = type === "state" ? reconcilingSessionSnapshot(state) : undefined;
+    this.#updateOpening(sessionId, type, payload, state, checking);
     for (const pending of this.#pendingScopes.get(sessionId) ?? []) {
       if (outsideWorkspace(pending.guard, live) || outsideWorkspace(pending.guard, payloadLive))
         pending.moved = true;
-      if (pending.moved || (!reconciliationState && !capabilitiesChanged)) continue;
-      if (!this.#currentScope(pending.guard)) continue;
-      if (capabilitiesChanged) pending.capabilitiesChanged = true;
-      if (
-        reconciliationState &&
-        current.sessionId === sessionId &&
-        current.workspaceId === pending.guard.workspaceId
-      ) {
-        pending.reconciliationLive = current;
-        if (checking) pending.complete?.(checking);
-      }
+      if (!pending.moved && this.#currentScope(pending.guard))
+        this.#updateOpening(pending.key, type, payload, state, checking);
     }
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
       if (!this.#acceptPublication(source, live, payloadLive)) continue;
+      if (source.scope && checking) this.#snapshotReads.get(source.key)?.complete(checking);
       this.#publishSource(sessionId, source, type, payload, live, textItem);
     }
+  }
+
+  #updateOpening(
+    key: SourceKey,
+    type: SessionStreamEvent["type"],
+    payload: Record<string, unknown>,
+    state: Record<string, unknown>,
+    checking?: Snapshot,
+  ): void {
+    const opening = this.#opening.get(key);
+    if (opening && !this.#sources.has(key)) {
+      if (type === "state" && Object.hasOwn(state, "reconciliation"))
+        opening.reconciliationLive = state;
+      if (
+        type === "invalidate" &&
+        Array.isArray(payload.domains) &&
+        payload.domains.includes("capabilities")
+      )
+        opening.capabilitiesChanged = true;
+    }
+    if (checking) this.#snapshotReads.get(key)?.complete(checking);
   }
 
   #publishSource(
@@ -724,15 +725,18 @@ export class SessionStreamHub {
     this.#opening.clear();
   }
 
-  #beginOpening(sessionId: string): OpeningSource {
-    const opening = this.#opening.get(sessionId) ?? { readers: 0 };
+  #beginOpening(key: SourceKey): OpeningSource {
+    const opening = this.#opening.get(key) ?? { readers: 0 };
     opening.readers += 1;
-    this.#opening.set(sessionId, opening);
+    this.#opening.set(key, opening);
     return opening;
   }
 
-  #readSnapshot(sessionId: string, source: Source | undefined): Promise<Snapshot> {
-    const key = source?.key ?? sessionId;
+  #readSnapshot(
+    sessionId: string,
+    source: Source | undefined,
+    key = source?.key ?? sessionId,
+  ): Promise<Snapshot> {
     const historyRevision = source?.historyRevision;
     const pending = this.#snapshotReads.get(key);
     if (pending && pending.source === source && pending.historyRevision === historyRevision)
@@ -743,9 +747,10 @@ export class SessionStreamHub {
     // Reconciliation can take the provider queue after this read fetched live state.
     // Its published state can also supply a cold subscriber while history is waiting.
     let complete!: (snapshot: Snapshot) => void;
+    let fail!: (error: unknown) => void;
     const promise = new Promise<Snapshot>((resolve, reject) => {
       complete = resolve;
-      void this.readSnapshot(sessionId).then(resolve, reject);
+      fail = reject;
     });
     const read = { source, historyRevision, promise, complete };
     this.#snapshotReads.set(key, read);
@@ -753,6 +758,11 @@ export class SessionStreamHub {
       if (this.#snapshotReads.get(key) === read) this.#snapshotReads.delete(key);
     };
     void read.promise.then(release, release);
+    try {
+      void this.readSnapshot(sessionId).then(complete, fail);
+    } catch (error) {
+      fail(error);
+    }
     return read.promise;
   }
 

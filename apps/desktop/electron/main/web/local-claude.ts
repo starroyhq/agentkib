@@ -19,6 +19,7 @@ export interface LocalClaudeDependencies {
   managed(params: unknown): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
+  sawDispatch?(requestId: string): boolean;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
   expiredApproval?(snapshot: unknown, params: Record<string, unknown>): void;
   attachments: AttachmentStore;
@@ -104,7 +105,14 @@ export async function localClaudeRequest(
     },
   };
   try {
-    if (mutation) await tracked.receipt({ requestId: field(input.requestId), deviceId: OWNER });
+    if (mutation) {
+      const requestId = field(input.requestId);
+      const original = await tracked.receipt({ requestId, deviceId: OWNER });
+      if (deps.sawDispatch?.(requestId) && record(original).found !== true) {
+        priorUncertain = true;
+        throw new Error(REMOTE_ERROR_CODES.outcomeUnknown);
+      }
+    }
     return await localClaudeRequestInner(tracked, input);
   } catch (error) {
     if (String(input.operation).startsWith("lead-") && error instanceof RuntimeRequestError) {

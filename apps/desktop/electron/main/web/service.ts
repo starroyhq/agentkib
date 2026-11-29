@@ -924,7 +924,6 @@ export class WebAccessService {
       }
     }
     if (mutation && (this.admission || (sessionId && this.active.has(sessionId)))) {
-      // A duplicate may already have run through either local surface; only its receipt settles it.
       const control = { priorUncertain: true };
       if (requestId) {
         control.priorUncertain = this.requests.has(requestId);
@@ -990,6 +989,7 @@ export class WebAccessService {
             if (approvalAudit) void this.recordExpiredApproval(approvalAudit, snapshot, params);
           },
           receipt: this.options.receiptRequest,
+          sawDispatch: (id) => this.requests.has(id),
           attachments: this.attachmentStore,
           history: async (body) => {
             const history = await this.resolveHistoryInput(body, "desktop-local", "send", true);

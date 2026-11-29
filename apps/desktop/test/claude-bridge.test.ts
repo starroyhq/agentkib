@@ -1,6 +1,14 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { existsSync, chmodSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  chmodSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -44,6 +52,56 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it.each([false, true])(
+    "reconciles a terminal input from scoped native evidence (UUID capability: %s)",
+    async (withNativeId) => {
+      const f = await fixture();
+      if (withNativeId) Object.assign(f.hello, { clientFeatures: ["input-message-ids"] });
+      expect((await f.reconnect()).body.features.includes("input-message-ids")).toBe(withNativeId);
+      expect((await f.events({ type: "snapshot", snapshot: f.snapshot })).status).toBe(200);
+      const input = f.control();
+      const transcript = path.join(f.root, "native-session.jsonl");
+      const line = (id: string, text: string) =>
+        JSON.stringify({
+          type: "user",
+          entrypoint: "cli",
+          sessionId: f.target.nativeId,
+          uuid: id,
+          message: { role: "user", content: [{ type: "text", text }] },
+        }) + "\n";
+      writeFileSync(transcript, line(randomUUID(), "synthetic message"));
+      Object.assign(f.options, { validate: () => transcript });
+      const received = f.bridge.request(input);
+      const command = (await f.poll()).body.commands[0];
+      const messageId = randomUUID();
+      const result = await f.post("/v1/results", {
+        commandId: command.commandId,
+        revision: f.snapshot.revision,
+        status: "unknown",
+        ...(withNativeId ? { inputRequestId: input.requestId, messageId } : {}),
+      });
+      expect(result.status).toBe(200);
+      expect(await received).toMatchObject({ controlOutcome: "unknown" });
+      const read = (deviceId = input.deviceId) =>
+        f.bridge.reconcileReceipt(
+          readControlReceipt(f.options.dataDir, { requestId: input.requestId, deviceId }),
+          deviceId,
+        );
+      expect(await read()).toMatchObject({ status: "unknown", completionObserved: false });
+      appendFileSync(
+        transcript,
+        line(messageId, withNativeId ? "Native rewritten input" : "synthetic message"),
+      );
+      expect(await read("another-device")).toEqual({ found: false, requestId: input.requestId });
+      expect(await read()).toMatchObject({
+        status: "accepted",
+        completionObserved: false,
+        ack: { accepted: true, completed: false, requestId: input.requestId },
+      });
+      expect((await f.poll()).body.commands).toEqual([]);
+    },
+  );
+
   it("only negotiates lease refusal details for a verified terminal acquisition", async () => {
     const f = await fixture();
     const acquireTerminal = vi.fn(async (_target, _claim: ClaudeTerminalResumeClaim) => {

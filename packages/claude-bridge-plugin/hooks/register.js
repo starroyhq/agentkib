@@ -86,6 +86,7 @@ const AUTO_RETRY_REASONS = [
 // messages. A Runtime that does not name it hears nothing of it.
 const LEAD_FEATURE = "lead-tools";
 const LEAD_REPORT_ACKS_FEATURE = "lead-report-acks";
+const INPUT_MESSAGE_IDS_FEATURE = "input-message-ids";
 // Host releases before native receipts merged reports up to this size.
 const MAX_LEGACY_REPORT_TEXT = 32_000;
 const LEAD_RATE_LIMIT_FEATURE = "lead-rate-limit-pause";
@@ -770,7 +771,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
-    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+    clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE, INPUT_MESSAGE_IDS_FEATURE],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1777,6 +1778,7 @@ function outboxItem(command, kind, turnId) {
   return {
     // The host lists and withdraws the message under the command that sent it.
     id: command.commandId,
+    requestId: command.requestId,
     kind,
     text: command.text,
     // The turn a steer waits for; null once it waits for the next one.
@@ -1806,6 +1808,7 @@ async function appendSteer($, state, item) {
   }
   if (!appended || typeof appended !== "object" || "deny" in appended) return "refused";
   if (typeof appended.uuid !== "string") return "unknown";
+  if (validNativeMessageId(appended.uuid)) item.messageId = appended.uuid;
   await note($, `AgentKib added to this turn: ${previewText(item.text, 512)}`);
   state.dirty = true;
   return "delivered";
@@ -1832,8 +1835,10 @@ async function deliverSteers($, state) {
   for (const item of claimed) item.status = "dispatching";
   for (const item of claimed) {
     const outcome = await appendSteer($, state, item);
-    if (outcome === "delivered") state.outbox = state.outbox.filter((entry) => entry !== item);
-    else if (outcome === "refused") {
+    if (outcome === "delivered") {
+      recordInputMessage(state, item.id, item.requestId, item.messageId);
+      state.outbox = state.outbox.filter((entry) => entry !== item);
+    } else if (outcome === "refused") {
       item.status = "pending";
       item.appendRefused = true;
     } else {
@@ -1874,6 +1879,10 @@ async function steer($, state, command, result) {
       result.status = "accepted";
       delete result.reason;
       result.turnId = item.turnId;
+      if (item.messageId && validNativeMessageId(command.requestId)) {
+        result.inputRequestId = command.requestId;
+        result.messageId = item.messageId;
+      }
     }
   }
 }
@@ -2037,7 +2046,11 @@ async function dispatchOutbox($, state) {
       if (item.reportReceiptKey) {
         // The new protocol needs native row attribution as well as turn start.
         markOutboxUnknown(state, item, pending);
-      } else state.outbox = state.outbox.filter((entry) => entry !== item);
+      } else {
+        if (item.kind === "steer")
+          recordInputMessage(state, item.id, item.requestId, pending.messageId);
+        state.outbox = state.outbox.filter((entry) => entry !== item);
+      }
     } else {
       markOutboxUnknown(state, item, pending);
     }
@@ -2055,10 +2068,26 @@ async function dispatchOutbox($, state) {
   }
 }
 
+function recordInputMessage(state, commandId, inputRequestId, messageId) {
+  const entry = state.results.get(commandId);
+  if (!entry || !validNativeMessageId(inputRequestId) || !validNativeMessageId(messageId)) return;
+  const evidence = { ...entry.result, inputRequestId, messageId };
+  entry.result = evidence;
+  state.unacknowledgedResults.set(commandId, evidence);
+}
+
 async function reportResult($, state, result) {
   if (!state.connection || state.closed) return;
-  await request($, state, "/v1/results", { ...lease(state), ...result });
-  state.unacknowledgedResults.delete(result.commandId);
+  const { inputRequestId, messageId, ...base } = result;
+  await request($, state, "/v1/results", {
+    ...lease(state),
+    ...base,
+    ...(state.connection.features.includes(INPUT_MESSAGE_IDS_FEATURE) && messageId
+      ? { inputRequestId, messageId }
+      : {}),
+  });
+  if (state.unacknowledgedResults.get(result.commandId) === result)
+    state.unacknowledgedResults.delete(result.commandId);
 }
 
 async function execute($, state, command) {
@@ -2146,6 +2175,10 @@ async function execute($, state, command) {
         result.reason = "native-submit-result-unknown";
         state.sendDisabled = true;
       } finally {
+        if (pending.messageId && !pending.competing && validNativeMessageId(command.requestId)) {
+          result.inputRequestId = command.requestId;
+          result.messageId = pending.messageId;
+        }
         if (state.pendingSend === pending) state.pendingSend = null;
       }
     }
@@ -3274,6 +3307,7 @@ export function register(on) {
         // Self-raised prompt.submit hooks are skipped by Claude's re-entry
         // guard. This engine-stamped row proves which prompt actually entered.
         pending.observed = true;
+        if (e.message?.type === "user" && validNativeMessageId(e.uuid)) pending.messageId = e.uuid;
         if (pending.report && e.message?.type === "user") pending.reportAppended = true;
       } else if (pending) {
         pending.competing = true;

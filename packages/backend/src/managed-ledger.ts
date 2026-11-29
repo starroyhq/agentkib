@@ -664,6 +664,63 @@ export function acknowledgeDispatchedManagedCommand(
   }
 }
 
+/** Stash native input identity against the original claim without changing its outcome. */
+export function annotateManagedInputMessage(
+  dataDir: string,
+  input: {
+    requestId: string;
+    sessionId: string;
+    commandId: string;
+    bindingId: string;
+    nativeId: string;
+    messageId: string;
+    turnId?: string;
+  },
+): void {
+  const database = openManagedLedger(dataDir);
+  if (!database) throw new Error("session-unavailable");
+  try {
+    const row = database.prepare(managedCommandReplaySql).get(input.requestId) as
+      | (ManagedCommandReplayRow & { session_id: string })
+      | undefined;
+    if (!row?.evidence || row.session_id !== input.sessionId) return;
+    const evidence: unknown = JSON.parse(row.evidence);
+    if (
+      !isObject(evidence) ||
+      evidence.executionMode !== "claude-follower" ||
+      (evidence.operation !== "send" && evidence.operation !== "steer") ||
+      evidence.commandId !== input.commandId ||
+      evidence.bindingId !== input.bindingId ||
+      evidence.nativeId !== input.nativeId ||
+      (evidence.operation === "steer" && evidence.turnId !== input.turnId) ||
+      evidence.nativeMessageId !== undefined
+    )
+      return;
+    if (
+      row.phase !== "dispatched" &&
+      !(
+        row.phase === "resolved" &&
+        row.result &&
+        projectedManagedResult(row.result, row.evidence).controlOutcome === "accepted"
+      )
+    )
+      return;
+    database
+      .prepare(
+        "UPDATE managed_commands SET evidence=? WHERE request_id=? AND session_id=? AND phase=? AND evidence=?",
+      )
+      .run(
+        JSON.stringify({ ...evidence, nativeMessageId: input.messageId }),
+        input.requestId,
+        input.sessionId,
+        row.phase,
+        row.evidence,
+      );
+  } finally {
+    database.close();
+  }
+}
+
 export function finishManagedCommand(
   dataDir: string,
   requestId: string,

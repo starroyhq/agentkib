@@ -715,12 +715,15 @@ describe("hosted LAN transport", () => {
     });
     expect(duplicate.data.error).toBe("duplicate_request");
     expect(runtime).not.toHaveBeenCalled();
-    shared.outcomeFences.record({
-      requestId: "request-from-loopback",
-      sessionId: "session",
-      deviceId: paired.data.pending.id,
-      operation: "send",
-    });
+    shared.receiptObservation.observe(
+      {
+        requestId: "request-from-loopback",
+        sessionId: "session",
+        deviceId: paired.data.pending.id,
+        operation: "send",
+      },
+      async () => false,
+    );
     const current = {
       events: [],
       runtimeBootId: "runtime",
@@ -902,7 +905,7 @@ describe("hosted LAN transport", () => {
             expect(reply.status).toBe(200);
           }
         }
-        if (!revoke) expect(shared.outcomeFences.get(body.requestId)).toBeDefined();
+        if (!revoke) expect(shared.receiptObservation.get(body.requestId)).toBeDefined();
       } finally {
         releasePreflight();
         await local.shutdown();

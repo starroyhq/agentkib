@@ -517,7 +517,7 @@ describe("Codex conversation controls", () => {
           policyId: "workspace",
         });
         expect(second.response.status).toBe(200);
-        expect(control.outcomeFences.get(requestId) === undefined).toBe(settles);
+        expect(control.receiptObservation.get(requestId) === undefined).toBe(settles);
         expect(
           runtime.mock.calls.filter(
             ([input]) => (input as { operation: string }).operation === "settings",

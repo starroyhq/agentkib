@@ -1495,7 +1495,9 @@ export class TypeScriptBackend {
           ? await codexProvider.receipt(receipt, deviceId)
           : receipt;
         const dshReceipt = this.#dshBridge?.receipt(codexReceipt) ?? codexReceipt;
-        const nativeReceipt = this.#claudeBridge?.receipt(dshReceipt) ?? dshReceipt;
+        const nativeReceipt = this.#claudeBridge
+          ? await this.#claudeBridge.reconcileReceipt(dshReceipt, deviceId)
+          : dshReceipt;
         const result = this.#claudeManaged
           ? await this.#claudeManaged.receipt(nativeReceipt, deviceId)
           : nativeReceipt;

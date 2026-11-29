@@ -1006,14 +1006,17 @@ describe("Claude host control boundary", () => {
     };
     receipts.set(requestId, { ...sendReceipt, operation: "stop" });
     expect((await http(`/requests/${requestId}`)).status).toBe(200);
-    expect(control.outcomeFences.get(requestId)).toMatchObject({ operation: "send", deviceId });
+    expect(control.receiptObservation.get(requestId)).toMatchObject({
+      operation: "send",
+      deviceId,
+    });
     expect((await service.localRequest("/live?sessionId=claude-session")).body).toMatchObject({
       status: "idle",
       sendEnabled: true,
     });
     receipts.set(requestId, sendReceipt);
     await http(`/requests/${requestId}`);
-    expect(control.outcomeFences.get(requestId)).toBeUndefined();
+    expect(control.receiptObservation.get(requestId)).toBeUndefined();
     const localId = randomUUID();
     const managedImplementation = managed.getMockImplementation()!;
     let rejectLocal!: (error: Error) => void;
@@ -1042,7 +1045,7 @@ describe("Claude host control boundary", () => {
     rejectLocal(new Error("receipt lost"));
     await failed;
     managed.mockImplementation(managedImplementation);
-    expect(control.outcomeFences.get(localId)).toMatchObject({ operation: "send" });
+    expect(control.receiptObservation.get(localId)).toMatchObject({ operation: "send" });
     expect(
       await service.localClaude({
         operation: "send",
@@ -1067,7 +1070,7 @@ describe("Claude host control boundary", () => {
         requestId: randomUUID(),
       }),
     ).toMatchObject({ controlOutcome: "not-dispatched" });
-    expect(control.outcomeFences.get(localId)).toMatchObject({ operation: "send" });
+    expect(control.receiptObservation.get(localId)).toMatchObject({ operation: "send" });
     receipts.set(localId, {
       found: true,
       requestId: localId,
@@ -1076,7 +1079,7 @@ describe("Claude host control boundary", () => {
       status: "accepted",
     });
     await service.localClaude({ operation: "receipt", requestId: localId });
-    expect(control.outcomeFences.get(localId)).toBeUndefined();
+    expect(control.receiptObservation.get(localId)).toBeUndefined();
     expect(
       managed.mock.calls.filter(
         ([value]) => (value as Record<string, unknown>).operation === "send",
@@ -1463,7 +1466,7 @@ describe("Claude host control boundary", () => {
       });
       const live = async () => (await http(`/live?sessionId=${sessionId}`)).body;
       expect((await live())[controlField]).toBe(true);
-      expect(control.outcomeFences.get(requestId)).toMatchObject({ operation, deviceId });
+      expect(control.receiptObservation.get(requestId)).toMatchObject({ operation, deviceId });
 
       const ack = {
         accepted: false,
@@ -1489,7 +1492,7 @@ describe("Claude host control boundary", () => {
       const lateRead = signal();
       const settled = signal();
       const unsubscribe = service.onControlChanged((changed) => {
-        if (changed === sessionId && !control.outcomeFences.get(requestId)) settled.resolve();
+        if (changed === sessionId && !control.receiptObservation.get(requestId)) settled.resolve();
       });
       managed.mockImplementationOnce(async () => {
         started.resolve();
@@ -1505,7 +1508,7 @@ describe("Claude host control boundary", () => {
           sessionId,
         };
       });
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       try {
         const response = http("/managed/reconcile", {
           agent: "claude-code",
@@ -1523,11 +1526,13 @@ describe("Claude host control boundary", () => {
           lateRead.resolve();
           return value;
         });
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await lateRead.promise;
       } finally {
         vi.useRealTimers();
         release.resolve();
       }
-      await lateRead.promise;
       expect(receipt).toHaveBeenCalledTimes(1);
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId });
       if (operation === "stop") {
@@ -1551,7 +1556,7 @@ describe("Claude host control boundary", () => {
         expect(managed).toHaveBeenCalledTimes(1);
         return;
       }
-      expect(control.outcomeFences.get(requestId)).toBeDefined();
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
 
       const receiptPath = `/requests/${requestId}`;
       for (const mismatch of [
@@ -1564,7 +1569,7 @@ describe("Claude host control boundary", () => {
       ]) {
         receipts.set(requestId, { ...retired, ...mismatch });
         expect((await http(receiptPath)).status).toBe(200);
-        expect(control.outcomeFences.get(requestId)).toBeDefined();
+        expect(control.receiptObservation.get(requestId)).toBeDefined();
       }
       receipts.set(requestId, retired);
       const originalAccess = { cookie, csrf, bootId };
@@ -1574,14 +1579,11 @@ describe("Claude host control boundary", () => {
       expect((await http(receiptPath)).status).toBe(200);
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId: anotherDevice });
       ({ cookie, csrf, bootId } = originalAccess);
-      expect(control.outcomeFences.get(requestId)).toBeDefined();
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
 
       expect(await http(receiptPath)).toMatchObject({ status: 200, body: retired });
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId });
-      expect(control.outcomeFences.get(requestId)).toBeDefined();
-      receipts.set(requestId, { ...retired, status: "accepted", ack: null });
-      expect(await http(receiptPath)).toMatchObject({ status: 200, body: { status: "accepted" } });
-      expect(control.outcomeFences.get(requestId)).toBeUndefined();
+      expect(control.receiptObservation.get(requestId)).toBeUndefined();
       unsubscribe();
       expect((await live())[controlField]).toBe(true);
       expect(

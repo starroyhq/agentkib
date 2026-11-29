@@ -100,6 +100,8 @@ async function connectedBridgeFixture(
   const receipts = previous?.receipts ?? new Map<string, unknown>();
   const messages = previous?.messages ?? [];
   const polls: Value[] = [];
+  const results: Value[] = [];
+  let commands: Value[] = [];
   const lostLeadCalls: Value[] = [];
   let failPoll = false;
   let reconnects = 0;
@@ -110,6 +112,7 @@ async function connectedBridgeFixture(
   ];
   let registerTool = async (_tool: Value): Promise<void> => undefined;
   let submit = async (_text: string): Promise<Value> => ({});
+  let append = async (_message: Value): Promise<Value> => ({});
   const api = {
     session: {
       id: async () => nativeId,
@@ -118,6 +121,7 @@ async function connectedBridgeFixture(
       version: async () => ({ version: "2.1.301" }),
       messages: async () => messages,
       usage: async () => null,
+      append: ({ message }: Value) => append(message),
     },
     command: { register: async () => undefined },
     tool: { register: (tool: Value) => registerTool(tool) },
@@ -169,7 +173,7 @@ async function connectedBridgeFixture(
             ok: true,
             status: 200,
             text: JSON.stringify({
-              commands: [],
+              commands: commands.splice(0),
               lead: {
                 tools,
                 toolsRegistrationId,
@@ -178,6 +182,7 @@ async function connectedBridgeFixture(
             }),
           };
         }
+        if (url.endsWith("/results")) results.push(body);
         if (url.endsWith("/events"))
           snapshots.push(
             ...body.events
@@ -226,6 +231,7 @@ async function connectedBridgeFixture(
     poll: timers[1],
     dispatch: timers[2],
     polls,
+    results,
     lostLeadCalls,
     receipts,
     messages,
@@ -238,6 +244,9 @@ async function connectedBridgeFixture(
     offer(values: typeof reports) {
       reports = values;
     },
+    offerCommand(command: Value) {
+      commands.push(command);
+    },
     offerTools(id: string, names: string[]) {
       toolsRegistrationId = id;
       tools = names.map((name) => ({ name, description: name, inputSchema: { type: "object" } }));
@@ -247,6 +256,9 @@ async function connectedBridgeFixture(
     },
     submit(fn: typeof submit) {
       submit = fn;
+    },
+    append(fn: typeof append) {
+      append = fn;
     },
   };
 }
@@ -369,6 +381,73 @@ async function nativeReportAppended(
     message: { type: "user", content: [{ type: "text", text }] },
   });
 }
+
+test("send result reports the native prompt UUID only when negotiated", async () => {
+  for (const features of [[], ["input-message-ids"]]) {
+    const fixture = await connectedBridgeFixture(features);
+    const requestId = crypto.randomUUID();
+    const messageId = crypto.randomUUID();
+    const turnId = crypto.randomUUID();
+    const commandId = crypto.randomUUID();
+    fixture.submit(async (text) => {
+      await nativeReportAppended(fixture, text, messageId);
+      await fixture.run("turn.start", { turnId, text });
+      return { text };
+    });
+    fixture.offerCommand({
+      kind: "send",
+      commandId,
+      requestId,
+      text: "Synthetic input",
+      expectedRevision: fixture.snapshots.at(-1)!.revision,
+    });
+    await fixture.poll();
+    expect(fixture.results.at(-1)).toMatchObject({ commandId, status: "accepted", turnId });
+    if (features.length)
+      expect(fixture.results.at(-1)).toMatchObject({ inputRequestId: requestId, messageId });
+    else expect(fixture.results.at(-1)).not.toHaveProperty("messageId");
+  }
+});
+
+test("a queued steer reports the original input ID and the UUID returned when its row is appended", async () => {
+  const fixture = await connectedBridgeFixture(["input-message-ids"]);
+  const commandId = crypto.randomUUID();
+  const requestId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const messageId = crypto.randomUUID();
+  const appended: unknown[] = [];
+  fixture.append(async (message) => {
+    appended.push(message);
+    return { uuid: messageId };
+  });
+  await fixture.run("turn.start", { turnId, text: "Existing turn" });
+  fixture.offerCommand({
+    kind: "steer",
+    commandId,
+    requestId,
+    turnId,
+    text: "Synthetic steer",
+    expectedRevision: fixture.snapshots.at(-1)!.revision,
+  });
+  await fixture.poll();
+  expect(fixture.results.at(-1)).toMatchObject({ commandId, turnId, status: "accepted" });
+  expect(fixture.results.at(-1)).not.toHaveProperty("messageId");
+  await fixture.run("tool.call", {
+    tool: "Bash",
+    tool_use_id: crypto.randomUUID(),
+    command: "echo fixture",
+  });
+  await fixture.poll();
+  expect(appended).toEqual([
+    { type: "user", content: [{ type: "text", text: "Synthetic steer" }] },
+  ]);
+  expect(fixture.results.at(-1)).toMatchObject({
+    commandId,
+    turnId,
+    inputRequestId: requestId,
+    messageId,
+  });
+});
 
 test("project report receipt follows native turn evidence even when submit loses its result", async () => {
   const fixture = await connectedBridgeFixture(RECEIPT_FEATURES);

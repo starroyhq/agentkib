@@ -201,4 +201,6 @@ export const bridgeResultSchema = bridgeLeaseSchema.extend({
   reason: z.string().max(256).optional(),
   revision,
   turnId: id.optional(),
+  inputRequestId: id.optional(),
+  messageId: id.optional(),
 });

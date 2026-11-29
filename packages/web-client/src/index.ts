@@ -46,11 +46,8 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
-export {
-  SESSION_MESSAGE_LIMITS,
-  sessionMessageFits,
-  sessionMessageLimit,
-} from "@agentkib/runtime-protocol";
+export { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";

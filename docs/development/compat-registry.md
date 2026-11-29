@@ -29,6 +29,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
 | `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyCharacters` | 核对桌面原生会话在派发前遵守旧字符预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyBytes` | 验证纯文本和带附件的正文共用原生字节预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyCharacters` | 验证纯文本和带附件的正文共用原生字符预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
 | `packages/runtime-protocol/remote-contract.json` | `Legacy live fields remain available` | `live.state` 是协商后的新增字段。旧宿主、客户端及未接线的 Provider 继续使用既有实时状态和能力字段。 | 未声明或未识别 v1 的受支持桌面、配对 Web 和手机，以及未迁移的 Provider | 所有受支持的宿主、Provider 和客户端均已迁移，并核对已载入的 Web、手机及冷启动后，再移除旧字段的读取适配。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Hosts outside the negotiated version still use the legacy session fields.` | 未协商版本或未在覆盖表内的 Provider 保留既有字段。已覆盖 Provider 的状态校验失败时，写入保持停用。 | 仍受支持的旧宿主、未接线 Provider，以及使用不同状态版本的客户端 | 确认全部受支持的版本组合均能在同一 Provider 上协商完整状态，且已核对混合 Provider 和快照丢失的路径后，再移除旧字段的读取分支。 |
 | `packages/backend/src/orchestration-tool-results.ts` | `legacyPanelStopReason` | 停止 Worker 时，原生运行器已不可用仍使用旧 RPC `detail: project-agent-failed`，具体原因由 `reason: session-runner-unavailable` 返回。 | 仍读取旧 RPC 主码的项目 Agent 面板客户端，包括 0.36.4 | 所有受支持的面板已读取 `reason`，并核对旧主码的任何依赖已移除后，删除映射。 |

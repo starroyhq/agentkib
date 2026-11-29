@@ -520,12 +520,7 @@ const resultSchema = z
 const promptContentSchema = z
   .array(
     z.union([
-      z
-        .object({
-          type: z.literal("text"),
-          text: z.string().refine((text) => sessionMessageFits(text)),
-        })
-        .strict(),
+      z.object({ type: z.literal("text"), text: z.string().refine(sessionMessageFits) }).strict(),
       z
         .object({
           type: z.literal("image"),

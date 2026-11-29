@@ -214,7 +214,6 @@ it.each([false, true])(
   "keeps an oversized basic queue message unsent and its edit intact (host limit advertised: %s)",
   async (advertised) => {
     state.capabilities!.features["queue-add"] = available;
-    // Exercise the fallback composer through a provider that advertises a basic queue.
     state.capabilities!.provider = {
       composer: { surface: "basic" },
       history: { readState: false },

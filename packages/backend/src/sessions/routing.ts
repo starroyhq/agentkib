@@ -43,6 +43,7 @@ const hostSessionEnvelope = z.strictObject({
     request: z.record(z.string(), z.unknown()),
     terminalDisplay: z.literal(true).optional(),
     catalogDisplay: z.literal(true).optional(),
+    catalogProof: z.literal(true).optional(),
     // Host-derived device authorization stays outside the user's request and receipt fingerprint.
     restrictCodexNativePolicy: z.literal(true).optional(),
     approvalAudit: approvalAuditContextSchema.optional(),

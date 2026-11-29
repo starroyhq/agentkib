@@ -194,6 +194,7 @@ import {
   catalogRequestParams,
   isCatalogRecord,
   SessionCatalogRead,
+  type CatalogProjectionOptions,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
@@ -2936,7 +2937,7 @@ export class TypeScriptBackend {
 
   /** These reads are limited to the host's authorized workspace snapshot. */
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
-    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay, catalogDisplay } = options;
+    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);
@@ -2985,7 +2986,7 @@ export class TypeScriptBackend {
       const handled = this.#dshSessionProvider.legacy(params.operation, params);
       if (handled !== undefined) return handled;
     }
-    return this.#requestWebSession(params, restrictCodexNativePolicy, catalogDisplay);
+    return this.#requestWebSession(params, restrictCodexNativePolicy, options);
   }
 
   #approvalAuditTarget(sessionId: string): ApprovalAuditTarget | undefined {
@@ -3211,7 +3212,7 @@ export class TypeScriptBackend {
   #requestWebSession(
     params: Record<string, unknown>,
     restrictCodexNativePolicy = false,
-    display = false,
+    catalog: CatalogProjectionOptions = {},
   ) {
     if (params.operation === "session-pin") {
       const input = parseSessionPinRequest(params);
@@ -3332,12 +3333,11 @@ export class TypeScriptBackend {
       return this.#codexControl(params, restrictCodexNativePolicy);
     if (params.operation !== "catalog" || Object.keys(params).length !== 1)
       return this.#withWebRead((owner) => owner.request(params));
-    return this.#catalogRead
-      .read(() => this.#readCatalog(params), { fresh: assignmentScopeCheck, display })
-      .then((value) => {
-        if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
-        return { ...value, sessions: this.#readStates!.project(value.sessions, readerScope) };
-      });
+    return this.#catalogRead.readProjection(
+      () => this.#readCatalog(params),
+      { ...catalog, assignmentScopeCheck, readerScope },
+      (rows, scope) => this.#readStates!.project(rows, scope),
+    );
   }
 
   #readCatalog(params: Record<string, unknown>) {

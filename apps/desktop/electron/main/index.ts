@@ -65,6 +65,8 @@ import { ElectronRefreshCoordinator } from "./refresh-coordinator";
 import { CostObservation, requireLocalCostProvider } from "./cost-observation";
 import { NativeMemoryObservation } from "./native-memory-observation";
 import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
+  type ScopeRegistry,
   NATIVE_MEMORY_CHANGED,
   QUIT_WORK_RESULTS_CHANGED,
   type QuitWorkDecision,
@@ -442,6 +444,10 @@ async function startApplication(): Promise<void> {
       ),
     sessionRequest: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
     supportsCatalogScope: true,
+    catalogRegistry: () =>
+      runtimeHandshake?.capabilities.includes(CATALOG_SCOPE_PROOF_CAPABILITY)
+        ? () => requestWhenRuntimeReady<ScopeRegistry>(RUNTIME_METHODS.scopeRegistry, {})
+        : undefined,
     verifiedCodex: process.platform === "darwin",
     verifiedClaudeManaged: process.platform === "darwin",
     enableClaudeScheduler: process.platform === "darwin",

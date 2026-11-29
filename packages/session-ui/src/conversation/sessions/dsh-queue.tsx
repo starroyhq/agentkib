@@ -190,9 +190,7 @@ export function SessionSendQueue({
         <div className="flex min-h-9 items-center justify-between gap-2">
           <span className="min-w-0 text-xs text-muted-foreground">
             {paused
-              ? queue?.data.some((item) => item.status === "unknown")
-                ? agentCopy.queueRecovery
-                : agentCopy.queuePaused
+              ? agentCopy.queuePaused
               : queue?.data.length === 0
                 ? copy.queueEmpty
                 : copy.queue}
@@ -277,6 +275,14 @@ export function SessionSendQueue({
                   <span className="min-w-0 flex-1 truncate" title={item.text}>
                     {item.text || (item.hasAttachments ? "" : item.id)}
                   </span>
+                  {item.status === "unknown" && (
+                    <span
+                      role="status"
+                      className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                    >
+                      {agentCopy.queueItemUnconfirmed}
+                    </span>
+                  )}
 
                   <Button
                     type="button"

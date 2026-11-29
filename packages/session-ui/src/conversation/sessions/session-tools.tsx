@@ -529,14 +529,16 @@ export function SessionTools({
                   <p role="alert" className="text-xs text-destructive-text">
                     {settingsStatus}
                   </p>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void refresh(true)}
-                  >
-                    {copy.refresh}
-                  </Button>
+                  {settingsNotice?.status !== "uncertain" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void refresh(true)}
+                    >
+                      {copy.refresh}
+                    </Button>
+                  )}
                 </OperationRow>
               )}
             </OperationGroup>
@@ -551,16 +553,13 @@ export function SessionTools({
                 </OperationRow>
               )}
               <OperationRow className="flex-wrap gap-2">
-                {queue?.requiresResume ? (
-                  <p role="status" className="min-w-0 flex-1 text-muted-foreground">
-                    {agentCopy.queueRecovery}
-                  </p>
-                ) : (
-                  queuePaused && (
-                    <span className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground">
-                      {agentCopy.queuePaused}
-                    </span>
-                  )
+                {queuePaused && (
+                  <span
+                    role="status"
+                    className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
+                  >
+                    {agentCopy.queuePaused}
+                  </span>
                 )}
                 {actionButton(
                   `queue-${queuePauseAction}`,
@@ -597,10 +596,16 @@ export function SessionTools({
                 return (
                   <OperationRow key={item.id} className="block space-y-2">
                     <p className="whitespace-pre-wrap break-words">{item.text || item.id}</p>
-                    {item.reason && (
+                    {item.reason ? (
                       <span role="status" className="text-xs text-muted-foreground">
                         {explainReason(item.reason).text}
                       </span>
+                    ) : (
+                      item.status === "unknown" && (
+                        <span role="status" className="text-xs text-muted-foreground">
+                          {agentCopy.queueItemUnconfirmed}
+                        </span>
+                      )
                     )}
                     {item.hasAttachments && (
                       <p className="text-xs text-muted-foreground">{copy.queueAttachments}</p>

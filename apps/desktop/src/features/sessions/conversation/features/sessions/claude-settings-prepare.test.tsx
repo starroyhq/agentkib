@@ -1273,7 +1273,7 @@ it.each(["observation", "late-read", "access-denied", "uncertain-receipt"] as co
     const models = within(
       await screen.findByRole("dialog", { name: composerModelCopy["en-US"].model }),
     );
-    if (race === "access-denied" || race === "uncertain-receipt")
+    if (race === "access-denied")
       expect(models.queryByRole("button", { name: "Claude session" })).not.toBeInTheDocument();
     else
       await waitFor(() =>

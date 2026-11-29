@@ -11,6 +11,7 @@ import {
 import type { InteractionLocale } from "../../interaction-model";
 import { ClaudeSessionReconcile } from "../../agents/claude-code/session-reconcile";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
+import { useDelayedBusy } from "../../delayed-busy";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
 import type { PendingControl } from "./pending-controls";
 
@@ -188,7 +189,11 @@ export function SessionUnavailableSlot({
     bannerReconcileOutcome &&
     selectedLive?.executionMode === "claude-managed" &&
     (hostTurnUnconfirmed || !pendingSendOutcome);
-  const queueNeedsReconcile = schedule?.paused === true && schedule.requiresReconcile === true;
+  const resumeQueueAvailable =
+    capabilities?.sessionId === sessionId &&
+    capabilities.features["queue-resume"]?.available === true;
+  const queueNeedsReconcile =
+    schedule?.paused === true && schedule.requiresReconcile === true && !resumeQueueAvailable;
   const usageLimitScheduled =
     selectedLive?.status === "idle" && selectedLive.usageLimit?.continueAt != null;
   const queuePaused =
@@ -208,6 +213,18 @@ export function SessionUnavailableSlot({
       noticeReason,
       actionUnavailableReason,
     });
+  const pendingSendSettled = pendingSendOutcome
+    ? canContinueOutcome?.(pendingSendOutcome) === true
+    : false;
+  const checkingPendingSend =
+    !turnNeedsReconcile &&
+    !queueNeedsReconcile &&
+    !queuePaused &&
+    !codexUnavailable &&
+    !!pendingSendOutcome &&
+    !pendingSendSettled;
+  // U44 + D7b: Keep Slot B silent for <300ms after auto-reconciliation begins.
+  const showCheckingPendingSend = useDelayedBusy(checkingPendingSend);
 
   const [resuming, setResuming] = useState(false);
   const [resumeFailedRevision, setResumeFailedRevision] = useState<string>();
@@ -231,6 +248,7 @@ export function SessionUnavailableSlot({
         visible
         sessionId={sessionId}
         access={access}
+        live={selectedLive}
         capabilities={capabilities}
         client={client}
         busy={busy}
@@ -335,29 +353,35 @@ export function SessionUnavailableSlot({
   }
 
   if (pendingSendOutcome) {
-    const settled = canContinueOutcome?.(pendingSendOutcome) === true;
+    if (pendingSendSettled) {
+      return (
+        <SessionStatusSlot slot="B" tone="amber" label={copy.outcomeUnconfirmed} actions={[]} />
+      );
+    }
+    if (!showCheckingPendingSend) return null;
     return (
       <SessionStatusSlot
         slot="B"
-        tone={settled ? "amber" : "blue"}
-        label={settled ? copy.outcomeUnconfirmed : copy.checking}
-        busy={!settled}
+        tone="blue"
+        label={copy.checking}
+        busy
+        busyImmediate
         actions={[]}
       />
     );
   }
 
   if (showNotDispatched) {
-    const canRetrySlot = access.status === "approved" && online && !busy && !refreshing;
+    const canRetrySlot =
+      Boolean(onRetrySend) && access.status === "approved" && online && !busy && !refreshing;
     const runSlotRetry = async () => {
-      if (!canRetrySlot || pendingRefresh.current) return;
+      if (!canRetrySlot || pendingRefresh.current || !onRetrySend) return;
       pendingRefresh.current = true;
       setRefreshing(true);
       try {
-        if (onRetrySend) await onRetrySend();
-        else await refresh();
+        await onRetrySend();
       } catch {
-        // The refreshed or retried state determines what shows next.
+        // The retried state determines what shows next.
       } finally {
         pendingRefresh.current = false;
         if (mounted.current) setRefreshing(false);
@@ -372,16 +396,20 @@ export function SessionUnavailableSlot({
           (notDispatchedActionKind === "control" ? copy.notRun : copy.notSent)
         }
         busy={refreshing}
-        actions={[
-          {
-            id: "retry",
-            label: copy.retry,
-            variant: "outline",
-            disabled: !canRetrySlot,
-            busy: refreshing,
-            onClick: () => void runSlotRetry(),
-          },
-        ]}
+        actions={
+          onRetrySend
+            ? [
+                {
+                  id: "retry",
+                  label: copy.retry,
+                  variant: "outline",
+                  disabled: !canRetrySlot,
+                  busy: refreshing,
+                  onClick: () => void runSlotRetry(),
+                },
+              ]
+            : []
+        }
       />
     );
   }

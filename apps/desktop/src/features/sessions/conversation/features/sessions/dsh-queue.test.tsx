@@ -129,10 +129,18 @@ it.each(["devin", "antigravity"] as const)(
       queuedSubmissionId: "item-1",
       text: "run tests first",
     });
-    read.mockResolvedValue({ sessionId: "session", paused: true, data: [] });
+    read.mockResolvedValue({
+      sessionId: "session",
+      paused: true,
+      requiresResume: true,
+      data: [{ id: "item-u", status: "unknown", text: "retired uncertain item" }],
+    });
     await user.click(screen.getByRole("button", { name: "Pause queue" }));
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-pause", undefined);
-    await user.click(await screen.findByRole("button", { name: "Resume queue" }));
+    expect(await screen.findByText("Queue paused")).toBeVisible();
+    expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+    expect(screen.queryByText(/Check the previous outcome/i)).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Resume" }));
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-resume", undefined);
   },
 );

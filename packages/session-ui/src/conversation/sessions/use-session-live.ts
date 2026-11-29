@@ -432,11 +432,7 @@ export function useSessionLive({
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
             }
-            setControlReady(
-              streamReady.current &&
-                !refreshRequired.current &&
-                reconciled.live?.status !== "outcome-unknown",
-            );
+            setControlReady(streamReady.current && !refreshRequired.current);
           })
           .catch((error) => {
             if (!currentResponse()) return;
@@ -549,9 +545,7 @@ export function useSessionLive({
                   reconcileControls();
                 } else if (snapshotSeen)
                   setControlReady(
-                    !controlReconciliationPending.current &&
-                      !refreshRequired.current &&
-                      state.live.status !== "outcome-unknown",
+                    !controlReconciliationPending.current && !refreshRequired.current,
                   );
                 return state.cursor;
               }
@@ -645,8 +639,7 @@ export function useSessionLive({
               setControlReady(
                 streamReady.current &&
                   !controlReconciliationPending.current &&
-                  !refreshRequired.current &&
-                  next.live.status !== "outcome-unknown",
+                  !refreshRequired.current,
               );
             }
             if (next.items !== previous.items) {

@@ -373,16 +373,7 @@ export function SessionComposerControls({
     advancedControl: access?.device?.advancedControl,
     accessStatus: access?.status,
     execution: settingsExecutionScope,
-    allowed:
-      online &&
-      settingsReadable &&
-      feature("settings")?.available === true &&
-      !settingsReceiptUncertain &&
-      !(settingsChangedHere && settings?.applicationStatus === "unknown") &&
-      notice !== "uncertain" &&
-      live?.status !== "outcome-unknown" &&
-      live?.reason !== "control-outcome-unconfirmed" &&
-      capabilities?.reason !== "control-outcome-unconfirmed",
+    allowed: online && settingsReadable && feature("settings")?.available === true,
   };
   const currentPreparation = useRef(preparationAuthority);
   currentPreparation.current = preparationAuthority;
@@ -397,7 +388,7 @@ export function SessionComposerControls({
   const [objective, setObjective] = useState("");
   const [tokenBudget, setTokenBudget] = useState("");
   const compacting = live?.activity === "compacting";
-  const running = live?.status !== "idle" || compacting;
+  const running = (live?.status !== "idle" && live?.status !== "outcome-unknown") || compacting;
   const turnActive = !!sessionTurnStatus(selected, live, current?.externalTurn);
   const activeWrite = settingWrite?.scope === historyScope ? settingWrite : undefined;
   const history =
@@ -1596,21 +1587,23 @@ export function SessionComposerControls({
           className="absolute inset-x-0 bottom-full z-20 mb-2 flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2 text-xs text-destructive-text shadow-sm"
         >
           <span>{writeStatus}</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={!online || busy || saving}
-            onClick={() => {
-              if (!settingsUnknown && (settingsNotice?.target ?? settingsNotice?.group) === "model")
-                openModel("effort", true);
-              else if (!settingsUnknown && permissionRegistered && !permissionTriggerLocked)
-                changePermissionOpen(true);
-              else void (session.refresh ? session.refresh(true) : load(false, "settings"));
-            }}
-          >
-            {settingsUnknown ? layout.reloadDraft : copy.settings}
-          </Button>
+          {!settingsUnknown && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!online || busy || saving}
+              onClick={() => {
+                if ((settingsNotice?.target ?? settingsNotice?.group) === "model")
+                  openModel("effort", true);
+                else if (permissionRegistered && !permissionTriggerLocked)
+                  changePermissionOpen(true);
+                else void (session.refresh ? session.refresh(true) : load(false, "settings"));
+              }}
+            >
+              {copy.settings}
+            </Button>
+          )}
         </div>
       )}
       {goalRegistered && goalDialog && (

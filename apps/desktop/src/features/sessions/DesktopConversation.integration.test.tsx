@@ -865,15 +865,17 @@ describe("desktop embedded conversation", () => {
     it.each([
       {
         reason: "claude-owner-check-unavailable",
-        label: "进程退出未确认，仅供查看",
+        label: "占用中",
+        scope: "后台进程",
+        hasDisabledEndProcess: true,
         manage: true,
       },
       { reason: "claude-protocol-violation", label: "会话已停止，仅供查看", manage: true },
       { reason: undefined, label: "结果未确认", manage: true },
       { reason: undefined, label: "结果未确认", manage: false },
     ])(
-      "renders buttonless read-only status for $label with manage=$manage",
-      async ({ reason, label, manage }) => {
+      "renders status for $label with manage=$manage",
+      async ({ reason, label, scope, hasDisabledEndProcess, manage }) => {
         vi.spyOn(window, "scrollTo").mockImplementation(() => {});
         const current = {
           ...live(),
@@ -927,6 +929,14 @@ describe("desktop embedded conversation", () => {
         expect(
           screen.getAllByText(label).some((item) => item.getAttribute("role") === "status"),
         ).toBe(true);
+        if (scope) expect(screen.getByText(scope)).toBeVisible();
+        if (hasDisabledEndProcess) {
+          const endBtn = screen.getByRole("button", { name: "结束进程" });
+          expect(endBtn).toBeDisabled();
+          expect(endBtn).not.toHaveAttribute("title");
+        } else {
+          expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+        }
         expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
@@ -942,7 +952,7 @@ describe("desktop embedded conversation", () => {
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
       configure?: (fixture: ReturnType<typeof claudeBridge>) => void,
-      initialPanel?: "terminal",
+      initialPanel?: "terminal" | "actions",
     ) {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
@@ -1053,6 +1063,269 @@ describe("desktop embedded conversation", () => {
         expectedRevision: 7,
         requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       });
+    });
+
+    it("does not block sending or settings writes on ordinary outcome-unknown and hides process-recovery actions", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+        sendEnabled: true,
+      };
+      const writes: Array<{ path: string; body: unknown }> = [];
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "send" || path === "managed/action") {
+            writes.push({ path, body });
+            return { status: 200, body: { accepted: true } };
+          }
+          if (path.startsWith("managed/settings?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                available: true,
+                revision: 7,
+                applicationStatus: "confirmed",
+                current: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                selected: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                defaults: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                options: {
+                  models: [
+                    {
+                      id: "claude-sonnet-4-6",
+                      displayName: "Sonnet 4.6",
+                      efforts: [],
+                    },
+                  ],
+                  policies: [],
+                  permissionModes: [
+                    { id: "default" },
+                    { id: "acceptEdits" },
+                    { id: "bypassPermissions" },
+                  ],
+                },
+                writable: {
+                  model: { available: true },
+                  effort: { available: true },
+                  permissionMode: { available: true },
+                  policy: { available: false },
+                },
+              },
+            };
+          }
+          if (path.startsWith("managed/capabilities?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                reason: initial.reason,
+                features: {
+                  send: { available: true },
+                  settings: { available: true },
+                  "settings-state": { available: true },
+                  reconcile: { available: true },
+                  "end-process": { available: true },
+                  "recovery-fork": { available: true },
+                },
+              },
+            };
+          }
+          return original(path, body);
+        });
+      });
+
+      expect(screen.getByText("结果未确认")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+
+      // Permission change dispatches a real settings write despite ordinary outcome-unknown.
+      const permissionTrigger = await screen.findByRole("button", { name: /工具权限/ });
+      expect(permissionTrigger).toBeEnabled();
+      fireEvent.click(permissionTrigger);
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动接受编辑/ }));
+      await waitFor(() =>
+        expect(writes).toContainEqual(
+          expect.objectContaining({
+            path: "managed/action",
+            body: expect.objectContaining({
+              operation: "settings",
+              permissionMode: "acceptEdits",
+            }),
+          }),
+        ),
+      );
+
+      // Typing and clicking Send dispatches a real send despite ordinary outcome-unknown.
+      const input = screen.getByRole("textbox");
+      expect(input).not.toHaveAttribute("readonly");
+      fireEvent.change(input, { target: { value: "Next message while outcome unknown" } });
+      const sendBtn = screen.getByRole("button", { name: "发送" });
+      expect(sendBtn).toBeEnabled();
+      fireEvent.click(sendBtn);
+      await waitFor(() =>
+        expect(writes).toContainEqual(
+          expect.objectContaining({
+            path: "send",
+            body: expect.objectContaining({
+              text: "Next message while outcome unknown",
+            }),
+          }),
+        ),
+      );
+    });
+
+    it("retries only the refused queue-delete action without submitting an unrelated composer draft", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "running",
+        turnId: "turn-1",
+        sendEnabled: true,
+      };
+      const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
+      let deleteAttempts = 0;
+      await open(
+        initial,
+        "zh-CN",
+        false,
+        ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              return {
+                status: 200,
+                body: {
+                  sessionId: initial.sessionId,
+                  executionMode: initial.executionMode,
+                  status: initial.status,
+                  features: {
+                    send: { available: true },
+                    steer: { available: true },
+                    queue: { available: true },
+                    "queue-list": { available: true },
+                    "queue-delete": { available: true },
+                  },
+                },
+              };
+            }
+            if (path.startsWith("managed/queue?")) {
+              return {
+                status: 200,
+                body: {
+                  paused: false,
+                  requiresResume: false,
+                  data: [
+                    {
+                      id: "q-42",
+                      text: "Queued follow-up to remove",
+                      status: "pending",
+                      actions: { delete: { available: true } },
+                    },
+                  ],
+                },
+              };
+            }
+            if (path === "managed/action") {
+              const payload = body as Record<string, unknown>;
+              actions.push({ operation: String(payload.operation), body: payload });
+              if (payload.operation === "queue-delete" && deleteAttempts === 0) {
+                deleteAttempts++;
+                return {
+                  status: 409,
+                  body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                };
+              }
+              return { status: 200, body: { accepted: true } };
+            }
+            return original(path, body);
+          });
+        },
+        "actions",
+      );
+
+      // Keep an unrelated draft in the composer while Session operations is open.
+      const input = document.querySelector("textarea") as HTMLTextAreaElement;
+      expect(input).not.toBeNull();
+      fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
+
+      // Delete queue item q-42 from the Session operations dialog.
+      fireEvent.click(await screen.findByRole("button", { name: "移除" }));
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+
+      // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
+      expect(await screen.findByText("未执行")).toBeVisible();
+      expect(screen.queryByText("未发送")).not.toBeInTheDocument();
+      expect(input.value).toBe("Unrelated composer draft");
+
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(actions).toHaveLength(2));
+      expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
+      expect(actions[1].body).toMatchObject({
+        operation: "queue-delete",
+        queuedSubmissionId: "q-42",
+      });
+      expect(input.value).toBe("Unrelated composer draft");
+    });
+
+    it("keeps Slot B silent during initial send wait and for <300ms after 504 before showing checking", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "idle",
+          sendEnabled: true,
+        };
+        let rejectSend!: (value: { status: number; body: Record<string, unknown> }) => void;
+        await open(initial, "zh-CN", false, ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path === "send") {
+              return new Promise((resolve) => {
+                rejectSend = resolve;
+              });
+            }
+            if (path.startsWith("requests/")) {
+              return { status: 200, body: { found: false } };
+            }
+            return original(path, body);
+          });
+        });
+
+        const input = screen.getByRole("textbox");
+        fireEvent.change(input, { target: { value: "Wait for first ack silently" } });
+        fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+        // Even past 400ms while waiting on the initial send response, Slot B must stay empty.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(450);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        // Once the initial send fails with 504, auto-reconciliation begins: stay silent <300ms.
+        await act(async () => {
+          rejectSend({ status: 504, body: { error: "outcome_unknown" } });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        // After 300ms in auto-reconciliation, Slot B displays 核对中 with zero buttons.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(150);
+        });
+        expect(screen.getByText("核对中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([undefined, false])(

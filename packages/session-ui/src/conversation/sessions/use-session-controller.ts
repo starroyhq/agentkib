@@ -23,6 +23,7 @@ import {
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
+import { useRetryableSessionAction } from "./use-retryable-session-action";
 import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
 import {
   historyMessageText,
@@ -281,7 +282,7 @@ export function useSessionController<Words extends ControllerWords>(
       online: boolean;
       notice?: ControlNotice;
       reason?: NotDispatchedReason;
-      source?: ControlKind;
+      source?: PendingControl["kind"];
     }>({ online: false }),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
@@ -290,18 +291,24 @@ export function useSessionController<Words extends ControllerWords>(
   const t = words(locale),
     c = catalogCopy[locale];
   const controlReadyRef = useRef(false);
+  const [canRetryNotDispatchedAction, retryAction] = useRetryableSessionAction();
   const setMessage = useCallback(
     (text: string) => {
       const id = selection.current;
       if (id && canRetainPage()) retention?.setDraft(id, text);
       publishMessage(text);
-      setConnectionNotice((prev) =>
-        prev.notice === "notDispatched" && (!prev.source || prev.source === "send")
-          ? { online: prev.online }
-          : prev,
-      );
+      setConnectionNotice((prev) => {
+        if (
+          prev.notice === "notDispatched" &&
+          (prev.source === "send" || prev.source === "steer" || prev.source === "queue-add")
+        ) {
+          retryAction.clear();
+          return { online: prev.online };
+        }
+        return prev;
+      });
     },
-    [canRetainPage, retention],
+    [canRetainPage, retention, retryAction],
   );
   const setControlReady = useCallback((next: SetStateAction<boolean>) => {
     controlReadyRef.current = typeof next === "function" ? next(controlReadyRef.current) : next;
@@ -360,7 +367,8 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
   const setNotice = useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => {
+    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
+      if (notice !== "notDispatched") retryAction.clear();
       setConnectionNotice((value) => ({
         ...value,
         notice,
@@ -368,7 +376,7 @@ export function useSessionController<Words extends ControllerWords>(
         source: notice ? source : undefined,
       }));
     },
-    [],
+    [retryAction],
   );
   const setOnline = useCallback(
     (next: SetStateAction<boolean>) => {
@@ -1114,13 +1122,7 @@ export function useSessionController<Words extends ControllerWords>(
                 }
                 return;
               }
-              const source =
-                entry.kind === "send" ||
-                entry.kind === "stop" ||
-                entry.kind === "approve" ||
-                entry.kind === "answer"
-                  ? entry.kind
-                  : undefined;
+              const source = entry.kind !== "create" ? entry.kind : undefined;
               setNotice(
                 orphaned ? undefined : result.status === "accepted" ? "accepted" : "notDispatched",
                 reason,
@@ -1440,8 +1442,7 @@ export function useSessionController<Words extends ControllerWords>(
           setControlReady(
             streamReady.current &&
               !controlReconciliationPending.current &&
-              next.protocolVersion === 2 &&
-              liveValue.current?.status !== "outcome-unknown",
+              next.protocolVersion === 2,
           );
           refreshRequired.current = false;
           if (!durablePending.current.some((entry) => entry.sessionId === selection.current))
@@ -1810,7 +1811,9 @@ export function useSessionController<Words extends ControllerWords>(
   useSessionForegroundRefresh(selected, foregroundRefresh);
   const selectedOutcomes =
     pendingScopeKey === durableScope.current
-      ? pendingOutcomes.filter((entry) => entry.sessionId === selected)
+      ? pendingOutcomes.filter(
+          (entry) => entry.sessionId === selected && !awaitsReceiptResponse(entry.requestId),
+        )
       : [];
   const canContinueOutcome = (entry: PendingControl) =>
     entry.createdAt !== undefined &&
@@ -2046,8 +2049,7 @@ export function useSessionController<Words extends ControllerWords>(
             streamReady.current &&
               !controlReconciliationPending.current &&
               accessRef.current?.protocolVersion === 2 &&
-              !refreshRequired.current &&
-              liveValue.current?.status !== "outcome-unknown",
+              !refreshRequired.current,
           );
         } catch (e) {
           if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
@@ -2299,12 +2301,6 @@ export function useSessionController<Words extends ControllerWords>(
       !live ||
       (settingsAction && !!sessionTurnStatus(selected, live)) ||
       (action !== "inspect" &&
-        !dismissingOwnerWait &&
-        !canFork(action, capabilities) &&
-        (live.status === "outcome-unknown" ||
-          live.reason === "control-outcome-unconfirmed" ||
-          capabilities?.reason === "control-outcome-unconfirmed")) ||
-      (action !== "inspect" &&
         action !== "resume" &&
         (!online || (!controlReady && action !== "fork"))) ||
       capabilities?.sessionId !== selected ||
@@ -2371,12 +2367,6 @@ export function useSessionController<Words extends ControllerWords>(
       liveValue.current?.status !== live.status ||
       (settingsAction && !!sessionTurnStatus(id, liveValue.current)) ||
       (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
-      (action !== "inspect" &&
-        !dismissingOwnerWait &&
-        !canFork(action, checked) &&
-        (liveValue.current?.status === "outcome-unknown" ||
-          liveValue.current?.reason === "control-outcome-unconfirmed" ||
-          checked?.reason === "control-outcome-unconfirmed")) ||
       (liveValue.current?.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
@@ -2387,8 +2377,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (g === generation.current && selection.current === id) {
         const outcomeUnknown =
           blocksOutcome(id, action) ||
-          liveValue.current?.status === "outcome-unknown" ||
-          liveValue.current?.reason === "control-outcome-unconfirmed" ||
+          checked?.features[action]?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed";
         // This fork never dispatched, but a concurrent receipt can still fence
         // the conversation. Do not replace that outcome with this local refusal.
@@ -2398,12 +2387,12 @@ export function useSessionController<Words extends ControllerWords>(
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
-        if (outcomeUnknown) {
-          refreshRequired.current = true;
-          setControlReady(false);
+        if (!settingsContext || outcomeUnknown) {
+          if (!outcomeUnknown && !settingsContext)
+            retryAction.remember({ sessionId: id, generation: g, action, fields });
+          else retryAction.clear();
+          setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
-        if (!settingsContext || outcomeUnknown)
-          setNotice(outcomeUnknown ? "uncertain" : "notDispatched");
       }
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
@@ -2557,8 +2546,13 @@ export function useSessionController<Words extends ControllerWords>(
       forgetPending(scope, requestId);
       if (durableScope.current === scope) durablePending.current = readPending(scope);
       if (generation.current !== g) return;
-      setNotice("accepted");
-      if (["steer", "queue-add"].includes(action)) setHistoryReferences([]);
+      retryAction.clear();
+      setNotice("accepted", undefined, action);
+      if (["steer", "queue-add"].includes(action)) {
+        setHistoryReferences([]);
+        if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
+          setMessage("");
+      }
       if (action === "delete") dropDeletedSession(id);
       else if (action === "fork") void refresh(true);
       else await refresh(true);
@@ -2578,7 +2572,9 @@ export function useSessionController<Words extends ControllerWords>(
             catalogSessions.current.find((session) => session.id === id)?.agent,
             refusal.code,
           );
-        setNotice(refusal ? "notDispatched" : "uncertain", reason);
+        if (refusal) retryAction.remember({ sessionId: id, generation: g, action, fields });
+        else retryAction.clear();
+        setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;
         if (
@@ -2596,6 +2592,10 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       setBusy(false);
     }
+  }
+  async function retryNotDispatchedAction() {
+    const pending = retryAction.readCurrent(selection.current, generation.current);
+    return pending ? runSessionAction(pending.action, pending.fields) : undefined;
   }
   const control = createSessionControl({
     client,
@@ -2863,9 +2863,6 @@ export function useSessionController<Words extends ControllerWords>(
       access.experimentalEnabled &&
       access.device?.manage &&
       live?.sessionId === selected &&
-      live.status !== "outcome-unknown" &&
-      live.reason !== "control-outcome-unconfirmed" &&
-      capabilities?.reason !== "control-outcome-unconfirmed" &&
       capabilities?.sessionId === selected &&
       capabilities.features.fork?.available &&
       !blocksOutcome(selected, "fork") &&
@@ -2886,6 +2883,8 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
+    canRetryNotDispatchedAction,
+    retryNotDispatchedAction,
     dropDeletedSession,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
       applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),

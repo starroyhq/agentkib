@@ -20,6 +20,8 @@ export interface SessionStatusSlotProps {
   label: string;
   scope?: string;
   busy?: boolean;
+  /** Render the spinner immediately when the caller has already enforced the 300ms U44 threshold. */
+  busyImmediate?: boolean;
   actions?: readonly SessionStatusSlotAction[];
   className?: string;
 }
@@ -58,13 +60,15 @@ export function SessionStatusSlot({
   label,
   scope,
   busy = false,
+  busyImmediate = false,
   actions = [],
   className,
 }: SessionStatusSlotProps) {
   const {
     components: { Button },
   } = useSessionPlatform();
-  const showSpinner = useDelayedBusy(busy);
+  const delayedSpinner = useDelayedBusy(busy && !busyImmediate);
+  const showSpinner = busyImmediate ? busy : delayedSpinner;
 
   return (
     <div

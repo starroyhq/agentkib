@@ -66,6 +66,8 @@ type ReaderSession = ReadState["session"] &
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
     runSessionAction?: (action: SessionAction) => Promise<unknown>;
+    canRetryNotDispatchedAction?: boolean;
+    retryNotDispatchedAction?: () => Promise<unknown>;
     blocksOutcome?: (action: SessionAction) => boolean;
     refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
     forkContinuation?: () => Promise<unknown>;
@@ -224,7 +226,6 @@ export function SessionReader({
     noticeReason !== "antigravity-acp-disabled" &&
     !noticeExternallyHandled;
   const slotNotDispatchedIsSend =
-    !session.noticeSource ||
     session.noticeSource === "send" ||
     session.noticeSource === "steer" ||
     session.noticeSource === "queue-add";
@@ -233,6 +234,17 @@ export function SessionReader({
       ? explainReason((session.actionUnavailableReason || noticeReason)!)
       : slotNotDispatched && slotNotDispatchedIsSend
         ? t.notDispatched
+        : undefined;
+  const retryNotDispatched =
+    slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
+      ? async () => {
+          await session.retryNotDispatchedAction?.();
+        }
+      : slotNotDispatched && session.noticeSource === "send"
+        ? async () => {
+            if (composerSurface === "managed") await retrySendRef.current?.();
+            else if (composerSurface === "basic") await control("send");
+          }
         : undefined;
   const slotUncertain =
     !turnStartError &&
@@ -335,15 +347,7 @@ export function SessionReader({
                 notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
                 showNotDispatched={slotNotDispatched}
                 showUncertain={slotUncertain}
-                onRetrySend={
-                  slotNotDispatchedIsSend
-                    ? async () => {
-                        if (composerSurface === "managed") await retrySendRef.current?.();
-                        else if (composerSurface === "basic") await control("send");
-                        else await session.refresh(true, true);
-                      }
-                    : undefined
-                }
+                onRetrySend={retryNotDispatched}
                 blocksOutcome={session.blocksOutcome}
                 revision={selectedLive?.revision}
                 fork={session.forkContinuation}

@@ -1,6 +1,7 @@
 import {
   ApiError,
   type Access,
+  type Live,
   type SessionCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
@@ -17,41 +18,70 @@ import { claudeConnectionCopy } from "./connection-copy";
 const recoveryCopy = {
   "zh-CN": {
     checking: "核对中",
-    cleanup: "进程退出未确认，仅供查看",
+    occupied: "占用中",
+    backgroundProcess: "后台进程",
     stopped: "会话已停止，仅供查看",
     endProcess: "结束进程",
     fork: "另开分叉继续",
   },
   "zh-Hant": {
     checking: "核對中",
-    cleanup: "程序尚未確認結束，僅供查看",
+    occupied: "佔用中",
+    backgroundProcess: "背景程序",
     stopped: "對話已停止，僅供查看",
     endProcess: "結束程序",
     fork: "另開分支繼續",
   },
   "en-US": {
     checking: "Checking",
-    cleanup: "Process exit unconfirmed, read-only",
+    occupied: "In use",
+    backgroundProcess: "Background process",
     stopped: "Session stopped, read-only",
     endProcess: "End process",
     fork: "Fork & continue",
   },
   "ja-JP": {
     checking: "確認中",
-    cleanup: "プロセスの終了未確認（閲覧のみ）",
+    occupied: "使用中",
+    backgroundProcess: "バックグラウンドプロセス",
     stopped: "会話停止（閲覧のみ）",
     endProcess: "プロセスを終了",
     fork: "分岐して続ける",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
-function unavailableStatus(
-  reason: string | undefined,
-  copy: (typeof recoveryCopy)[InteractionLocale],
-) {
+function executionLeaseReason(execution: unknown): string | undefined {
+  if (!execution || typeof execution !== "object" || !("lease" in execution)) return undefined;
+  const lease = (execution as { lease?: { reason?: unknown } }).lease;
+  return typeof lease?.reason === "string" ? lease.reason : undefined;
+}
+
+/**
+ * D7b / U118: End-process and recovery-fork controls belong strictly to physical
+ * owned-child blockage (`writer-unconfirmed`), never ordinary outcome-unknown states.
+ */
+export function isWriterUnconfirmed(
+  live: Live | undefined,
+  capabilities: SessionCapabilities | undefined,
+  sessionId: string,
+): boolean {
+  const selectedLive = live?.sessionId === sessionId ? live : undefined;
+  const selectedCaps = capabilities?.sessionId === sessionId ? capabilities : undefined;
+  const sendControl = selectedLive?.state?.controls?.send;
+  return (
+    selectedLive?.state?.lease?.reason === "writer-unconfirmed" ||
+    selectedLive?.state?.turn?.cause === "writer-unconfirmed" ||
+    (sendControl?.state === "disabled" && sendControl.reason === "writer-unconfirmed") ||
+    executionLeaseReason(selectedLive?.execution) === "writer-unconfirmed" ||
+    executionLeaseReason(selectedCaps?.execution) === "writer-unconfirmed" ||
+    selectedLive?.reason === "writer-unconfirmed" ||
+    selectedLive?.reason === "claude-owner-check-unavailable" ||
+    selectedCaps?.features.reconcile?.reason === "claude-owner-check-unavailable"
+  );
+}
+
+function stoppedStatus(reason: string | undefined, copy: (typeof recoveryCopy)[InteractionLocale]) {
   switch (reason) {
-    case "claude-owner-check-unavailable":
-      return copy.cleanup;
     case "claude-background-task":
     case "claude-unrequested-turn":
     case "claude-protocol-violation":
@@ -65,6 +95,7 @@ export function ClaudeSessionReconcile({
   visible,
   sessionId,
   access,
+  live,
   capabilities,
   client,
   busy,
@@ -78,6 +109,7 @@ export function ClaudeSessionReconcile({
   visible: boolean;
   sessionId: string;
   access: Access;
+  live?: Live;
   capabilities?: SessionCapabilities;
   client: WebClient;
   busy: boolean;
@@ -106,7 +138,9 @@ export function ClaudeSessionReconcile({
     (scope !== undefined || capabilities.executionMode === "claude-managed")
       ? capabilities.features.reconcile
       : undefined;
+  const writerBlocked = scope === undefined && isWriterUnconfirmed(live, capabilities, sessionId);
   const canEnd =
+    writerBlocked &&
     canRefresh &&
     access.protocolVersion === 2 &&
     access.experimentalEnabled &&
@@ -114,20 +148,35 @@ export function ClaudeSessionReconcile({
     capabilities?.sessionId === sessionId &&
     capabilities?.features["end-process"]?.available === true &&
     Number.isSafeInteger(revision);
+  const hasRecoveryForkFeature =
+    writerBlocked &&
+    capabilities?.sessionId === sessionId &&
+    capabilities.features["recovery-fork"] !== undefined &&
+    fork !== undefined;
   const canFork =
+    hasRecoveryForkFeature &&
     canRefresh &&
     access.device?.manage &&
-    capabilities?.sessionId === sessionId &&
-    capabilities.features["recovery-fork"]?.available === true &&
-    fork !== undefined;
+    capabilities?.features["recovery-fork"]?.available === true;
   const copy = claudeConnectionCopy[locale];
   const recovery = recoveryCopy[locale];
-  const disabledReason =
-    feature?.available === false ? unavailableStatus(feature.reason, recovery) : undefined;
-  const status = showChecking ? recovery.checking : (disabledReason ?? copy.managedUnconfirmed);
+  const stoppedReason =
+    !writerBlocked && feature?.available === false
+      ? stoppedStatus(feature.reason, recovery)
+      : undefined;
+  const status = showChecking
+    ? recovery.checking
+    : writerBlocked
+      ? recovery.occupied
+      : (stoppedReason ?? copy.managedUnconfirmed);
+  const slotScope = showChecking
+    ? scope
+    : writerBlocked
+      ? (scope ?? recovery.backgroundProcess)
+      : scope;
   const tone: SessionStatusSlotTone = showChecking
     ? "blue"
-    : canEnd || canFork || disabledReason || failure
+    : writerBlocked || stoppedReason || failure
       ? "red"
       : "amber";
 
@@ -163,24 +212,24 @@ export function ClaudeSessionReconcile({
   }
 
   const actions: SessionStatusSlotAction[] = showChecking ? [] : [...(extraActions ?? [])];
-  if (!showChecking && canEnd) {
+  if (!showChecking && writerBlocked) {
     actions.push({
       id: "end-process",
       label: recovery.endProcess,
       variant: "outline",
-      disabled: busy || checking,
+      disabled: !canEnd || busy || checking,
       busy: checking,
       onClick: () => void endOwnedProcess(),
     });
-  }
-  if (!showChecking && canFork) {
-    actions.push({
-      id: "recovery-fork",
-      label: recovery.fork,
-      variant: "outline",
-      disabled: busy || checking,
-      onClick: () => void fork(),
-    });
+    if (hasRecoveryForkFeature) {
+      actions.push({
+        id: "recovery-fork",
+        label: recovery.fork,
+        variant: "outline",
+        disabled: !canFork || busy || checking,
+        onClick: () => void fork(),
+      });
+    }
   }
 
   return (
@@ -188,7 +237,7 @@ export function ClaudeSessionReconcile({
       slot="B"
       tone={tone}
       label={status}
-      scope={scope}
+      scope={slotScope}
       busy={checking}
       actions={actions}
     />

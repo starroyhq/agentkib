@@ -119,7 +119,7 @@ export function isWaitingForOwnerAcknowledgement(
 }
 
 export function clearNoticeOnHealthyRefresh<
-  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: ControlKind },
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
 >(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
   const clear =
     previous.notice === "uncertain" ||
@@ -382,12 +382,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           (extra.resourceIds?.length && !checked?.features.context?.available) ||
           (extra.requiresGoal && !canSubmitGoalDraft(checked))
         ) {
-          if (
-            blocksOutcome(id, kind) ||
-            liveValue.current?.status === "outcome-unknown" ||
-            liveValue.current?.reason === "control-outcome-unconfirmed" ||
-            checked?.reason === "control-outcome-unconfirmed"
-          ) {
+          if (blocksOutcome(id, kind)) {
             if (g === generation.current && selection.current === id) {
               refreshRequired.current = true;
               setControlReady(false);

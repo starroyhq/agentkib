@@ -296,6 +296,23 @@ export class ClaudeStreamBlocks {
       : null;
   }
 
+  textDeltaPayload(
+    frame: JsonObject,
+    item: { id: string; text: string; turnId: string },
+    offset: number,
+    withIdentity: boolean,
+  ) {
+    const ephemeral = item.id.startsWith("live:");
+    return {
+      itemId: item.id,
+      turnId: item.turnId,
+      text: item.text.slice(offset),
+      offset,
+      ephemeral,
+      ...(withIdentity && ephemeral && { block_identity: this.textDelta(frame, item.turnId) }),
+    };
+  }
+
   confirm(
     frame: JsonObject,
     turn: string,

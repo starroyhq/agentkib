@@ -3032,21 +3032,13 @@ export class ClaudeManagedRunnerProcess {
           itemText.startsWith(previousItemText) &&
           itemText.length > previousItemText.length
         ) {
-          this.#emit(
-            "text-delta",
-            {
-              itemId,
-              turnId: this.state.turnId,
-              text: itemText.slice(previousItemText.length),
-              offset: previousItemText.length,
-              ephemeral: itemId.startsWith("live:"),
-              ...(this.options.blockScope &&
-                itemId.startsWith("live:") && {
-                  block_identity: this.#blockEvidence.textDelta(frame, this.state.turnId),
-                }),
-            },
-            live,
+          const delta = this.#blockEvidence.textDeltaPayload(
+            frame,
+            { id: itemId, text: itemText, turnId: this.state.turnId },
+            previousItemText.length,
+            !!this.options.blockScope,
           );
+          this.#emit("text-delta", delta, live);
         }
         if (
           frame.type === "assistant" &&

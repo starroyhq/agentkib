@@ -114,6 +114,7 @@ abstract final class AgentKibRemoteContract {
       "changesets",
       "catalog",
       "catalog-display-cache",
+      "session-scope-proof",
       "memory",
       "native-memory",
       "git",
@@ -2175,6 +2176,7 @@ abstract final class AgentKibRemoteContract {
     "nativeSessionWorkspaceMismatch": "session-workspace-mismatch",
     "unverifiedSessionIdentity": "unverified-session-identity",
     "accessChanged": "access_changed",
+    "sessionScopeChanged": "access-changed",
     "accessEnded": "access_ended",
     "accountLoginRequired": "account_login_required",
     "accountLoginUnavailable": "account_login_unavailable",
@@ -2858,6 +2860,15 @@ abstract final class AgentKibRemoteContract {
       },
       "ipc": {
         "kind": "none",
+      },
+    },
+    "sessionScopeChanged": {
+      "code": "access-changed",
+      "retry": "after-refresh",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "access-changed",
       },
     },
     "accessEnded": {
@@ -3708,7 +3719,7 @@ abstract final class AgentKibRemoteContract {
     },
     "catalogStaleDetail": {
       "code": "catalog-stale",
-      "retry": "unclassified",
+      "retry": "after-refresh",
       "ipc": {
         "kind": "rpc",
         "rpcCode": -32000,

@@ -6607,10 +6607,7 @@ export class WebAccessService {
     const read = this.requestSession(
       catalog ? { ...(params as Record<string, unknown>), readerScope } : params,
     );
-    if (
-      snapshotField(params, "operation") === "catalog" &&
-      Object.keys(params as object).length === 1
-    ) {
+    if (catalog && Object.keys(params as object).length === 1) {
       const flight = { boot: this.bootId, readerScope, read };
       this.catalogFlight = flight;
       const release = () => {

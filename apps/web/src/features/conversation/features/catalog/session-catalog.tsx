@@ -1,7 +1,10 @@
 import {
+  catalogIncompletePhrase,
   IconAction,
   LoadingSkeleton,
   PendingReviewLane,
+  presentCatalogSourceReason,
+  reasonCodeActionLabel,
   sessionContinuationListState,
   SessionContinuationDot,
   SessionPinnedMark,
@@ -9,6 +12,7 @@ import {
   sessionGroupActivity,
   SessionGroupActivity,
   catalogCopyForSurface,
+  type ReasonCodeActionKind,
 } from "@agentkib/session-ui";
 import { OrchestrationIcon, orchestrationText, toggleLeadWorkersLabel } from "@agentkib/session-ui";
 import { WorktreeMark, worktreeCopy, worktreeLabel } from "@agentkib/session-ui";
@@ -37,6 +41,7 @@ import {
   isSessionListed,
 } from "@agentkib/session-catalog";
 import type {
+  ConversationCatalogSourceIssue,
   ConversationSessionSummary,
   ConversationWorkspaceSummary,
 } from "@agentkib/web-client";
@@ -81,6 +86,8 @@ export function SessionCatalog({
   indexEnabled = true,
   pendingSessions = {},
   status = "ready",
+  complete,
+  sourceIssues,
   rowMenu,
   execution = false,
   onExecutionChange,
@@ -100,6 +107,8 @@ export function SessionCatalog({
   indexEnabled?: boolean;
   pendingSessions?: Record<string, boolean>;
   status?: CatalogStatus;
+  complete?: boolean;
+  sourceIssues?: ConversationCatalogSourceIssue[];
   /** Per-row management (rename, archive, delete); rendered beside the row, never inside it. */
   rowMenu?: (session: ConversationSessionSummary) => ReactNode;
   /** Also list program-started sessions; the option shows only with a change handler. */
@@ -135,6 +144,34 @@ export function SessionCatalog({
   const agents = [
     ...new Set([...visibleSessions.map((s) => s.agent), ...(agent === "all" ? [] : [agent])]),
   ];
+  const catalogIssueItems = (() => {
+    const items: Array<{ key: string; phrase: string; action: ReasonCodeActionKind }> = [];
+    const seen = new Set<string>();
+    for (const issue of sourceIssues ?? []) {
+      if (agent !== "all" && agent !== issue.agent) continue;
+      for (const reason of issue.reasons) {
+        const presented = presentCatalogSourceReason(reason, locale);
+        if (!presented || seen.has(presented.phrase)) continue;
+        seen.add(presented.phrase);
+        items.push({
+          key: `${issue.agent}:${reason}`,
+          phrase: presented.phrase,
+          action: presented.action,
+        });
+      }
+    }
+    return items;
+  })();
+  const incompleteWithoutIssues =
+    status === "ready" && complete === false && !catalogIssueItems.length;
+  const catalogNoticeAction: ReasonCodeActionKind = incompleteWithoutIssues
+    ? "refresh"
+    : catalogIssueItems.some((item) => item.action === "retry")
+      ? "retry"
+      : catalogIssueItems.some((item) => item.action === "refresh")
+        ? "refresh"
+        : "none";
+  const catalogNoticeActionLabel = reasonCodeActionLabel(catalogNoticeAction, locale);
   return (
     <>
       <header className="flex items-center justify-between gap-2 px-4 pb-2 pt-6 md:pt-4">
@@ -234,6 +271,24 @@ export function SessionCatalog({
           <p role="status">{c.missing}</p>
         ) : (
           <>
+            {(catalogIssueItems.length > 0 || incompleteWithoutIssues) && (
+              <div
+                role="status"
+                data-catalog-source-issues="true"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+              >
+                <span className="min-w-0 flex-1">
+                  {incompleteWithoutIssues
+                    ? catalogIncompletePhrase(locale)
+                    : catalogIssueItems.map((item) => item.phrase).join(" · ")}
+                </span>
+                {catalogNoticeActionLabel && onRetry && (
+                  <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+                    {catalogNoticeActionLabel}
+                  </Button>
+                )}
+              </div>
+            )}
             {groups.map((group) => {
               const { sessions: rows, label } = group;
               const open = !!query.trim() || !collapsed[group.id];

@@ -28,7 +28,8 @@ export function SessionRowMenu({
   sidebar?: boolean;
   onOpenFork?: () => void;
 }) {
-  const { client, locale, refresh, dropDeletedSession, access, error } = useSession();
+  const { client, locale, refresh, dropDeletedSession, applySessionReadState, access, error } =
+    useSession();
   const copy = sessionCopyForSurface(locale, "web");
   const reason = (action: SessionManagementAction, code: string) => {
     if (sidebar && code === "follower-operation-unverified")
@@ -48,6 +49,12 @@ export function SessionRowMenu({
       locale={locale}
       canPin={!error && access?.device?.organize === true}
       pinOnly={pinOnly}
+      readStateMark={{
+        supported: access?.status === "approved" && access.readStateMarkVersion === 1,
+        available: !error,
+        scopeKey: access ? `${access.bootId}:${access.device?.id ?? ""}` : undefined,
+        onUpdated: (readState) => applySessionReadState?.(session.id, readState),
+      }}
       sidebar={sidebar ? { onOpenFork } : undefined}
       canManage={!sidebar || (!error && access?.device?.organize === true)}
       copy={copy}

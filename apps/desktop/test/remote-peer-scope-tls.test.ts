@@ -149,7 +149,7 @@ async function fixture(readStates?: ConstructorParameters<typeof RemoteAgent>[4]
   // Use real index reads and explicit committed fixture updates, with no background file watcher.
   const index = new SessionIndex(store.sessions, { list: readers.list.bind(readers) }, () => true);
   cleanups.push(() => index.close());
-  const host = new RemoteAgent(root, store, readers, index, readStates, versions.stamp);
+  const host = new RemoteAgent(root, store, readers, index, readStates, () => versions.stamp());
   cleanups.push(() => host.close());
   const { local } = (await host.request({
     operation: "configure",

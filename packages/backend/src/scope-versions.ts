@@ -28,9 +28,9 @@ export class ScopeVersions {
     this.#changed();
   };
 
-  stamp = (): ScopeStamp => {
+  stamp(): ScopeStamp {
     return { boot: this.boot, registry: this.#registry, attribution: this.#attribution };
-  };
+  }
 
   #changed(): void {
     this.notify(SCOPE_CHANGED_NOTIFICATION, this.stamp());

@@ -80,7 +80,7 @@ async function fixture(address: string | null = null) {
   cleanups.push(() => index.close());
   const scope = new ScopeVersions(() => {});
   function createAgent() {
-    const agent = new RemoteAgent(root, store, readers, index, undefined, scope.stamp);
+    const agent = new RemoteAgent(root, store, readers, index, undefined, () => scope.stamp());
     cleanups.push(() => agent.close());
     return agent;
   }

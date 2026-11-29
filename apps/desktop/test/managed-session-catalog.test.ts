@@ -273,7 +273,7 @@ function fixture(
         },
       }),
     );
-    const agent = new RemoteAgent(root, store, readers, index, undefined, scope.stamp);
+    const agent = new RemoteAgent(root, store, readers, index, undefined, () => scope.stamp());
     cleanups.push(() => agent.close());
     await agent.request({
       operation: "configure",

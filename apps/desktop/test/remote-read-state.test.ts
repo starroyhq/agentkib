@@ -134,7 +134,7 @@ async function fixture() {
     update: vi.fn(async () => state),
     project: <T>(rows: T[]) => rows.map((item) => ({ ...item, readState: state })),
   };
-  const agent = new RemoteAgent(root, store, readers, index, receipts, scope.stamp);
+  const agent = new RemoteAgent(root, store, readers, index, receipts, () => scope.stamp());
   cleanup.push(() => agent.close());
   await agent.request({
     operation: "configure",

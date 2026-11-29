@@ -225,10 +225,14 @@ function modelOnMainChain(promptId: string, links: ModelLink[]): string | undefi
   return model;
 }
 
-async function latestMainModel(lines: AsyncIterable<Buffer>, nativeId: string) {
+async function latestMainModel(
+  lines: AsyncIterable<Buffer>,
+  nativeId: string,
+  includesStart: boolean,
+) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const links: ModelLink[] = [];
-  let promptProof: { parentId: string; model: string } | undefined;
+  let proof: { ancestorId: string | null; model: string } | undefined;
   for await (const line of lines) {
     if (unknownHistoryHeader(line, claudeHistory)) continue;
     const text = decoder.decode(line).trim();
@@ -244,20 +248,28 @@ async function latestMainModel(lines: AsyncIterable<Buffer>, nativeId: string) {
     )
       continue;
     const id = uuid(row.uuid);
-    if (promptProof) {
-      if (id === promptProof.parentId) return promptProof.model;
+    if (proof) {
+      if (!id) continue;
+      // Only the first native record can anchor an ordinary null-root chain.
+      if (proof.ancestorId === null) return;
+      if (id !== proof.ancestorId) continue;
+    } else if (row.type === "user" && turnStart(row, 0) !== undefined) {
+      if (!id) return;
+      const model = modelOnMainChain(id, links);
+      if (!model) return;
+      proof = { ancestorId: id, model };
+    }
+    const parentId = uuid(row.parentUuid);
+    if (proof) {
+      // The reverse walk requires each actual parent before its child, up to an explicit root.
+      if (parentId) proof.ancestorId = parentId;
+      else if (row.parentUuid !== null) return;
+      else if (row.type === "system" && row.subtype === "compact_boundary") return proof.model;
+      else if (includesStart) proof.ancestorId = null;
+      else return;
       continue;
     }
     if (row.isCompactSummary) continue;
-    const parentId = uuid(row.parentUuid);
-    if (row.type === "user" && turnStart(row, 0) !== undefined) {
-      const model = id && modelOnMainChain(id, links);
-      if (!model || row.parentUuid == null) return model;
-      // A plausible reply rooted in an orphaned prompt cannot prove a main model.
-      if (!parentId) return;
-      promptProof = { parentId, model };
-      continue;
-    }
     if (!id || !parentId) continue;
     const message = row.message;
     const assistant =
@@ -278,7 +290,7 @@ async function latestMainModel(lines: AsyncIterable<Buffer>, nativeId: string) {
         : undefined;
     links.push({ id, parentId, assistant, model });
   }
-  return undefined;
+  return proof?.ancestorId === null ? proof.model : undefined;
 }
 
 /** The actual model of the last complete main-thread response in a stable native tail. */
@@ -286,10 +298,15 @@ export async function readClaudeTerminalMainModel(transcript: string, nativeId: 
   const observation = await readVerifiedClaudeTail(transcript, async (log, version) => {
     const key = `${nativeId}\0${sessionLogIdentity(version)}:${version.birthtimeNs}`;
     const saved = mainModelCache.get(key);
+    const size = Number(version.size);
     const model =
       saved && sameClaudeTranscript(saved.version, version)
         ? saved.model
-        : await latestMainModel(completeClaudeTail(log, Number(version.size)), nativeId);
+        : await latestMainModel(
+            completeClaudeTail(log, size),
+            nativeId,
+            size <= MAX_CLAUDE_TAIL_BYTES,
+          );
     return { key, version, model };
   });
   if (!observation) return undefined;

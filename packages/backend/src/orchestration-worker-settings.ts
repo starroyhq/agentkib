@@ -1,5 +1,5 @@
 import {
-  claudeModelOption,
+  sessionModelCatalogPolicy,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
@@ -35,25 +35,6 @@ function option(value: unknown): SettingOption | undefined {
 function writable(value: unknown): boolean {
   return value === true || record(value).available === true;
 }
-
-type FindWorkerModel = (
-  models: readonly ModelOption[],
-  id: string,
-  explicit: boolean,
-) => ModelOption | undefined;
-
-const workerModelResolvers = new Map<string, FindWorkerModel>([
-  [
-    "claude-code",
-    (models, id) =>
-      claudeModelOption(
-        models.map((model) => ({ ...model, value: model.id })),
-        id,
-      ),
-  ],
-]);
-const findListedWorkerModel: FindWorkerModel = (models, id, explicit) =>
-  models.find((model) => model.id === id || (!explicit && model.resolvedModel === id));
 
 export function workerSettingsChanging(input: RecordValue): boolean {
   return ["modelId", "reasoningEffort", "serviceTierId"].some((key) => Object.hasOwn(input, key));
@@ -134,11 +115,16 @@ export function projectWorkerSettings(
   const providerDefault = records(state.models).find((row) => row.isDefault === true);
   const modelId =
     modelOf(effective) ?? modelOf(current) ?? modelOf(defaults) ?? string(providerDefault?.id);
-  const resolver = agent ? workerModelResolvers.get(agent) : undefined;
+  const policy = sessionModelCatalogPolicy(agent);
+  const catalog = policy ? models.map((model) => ({ ...model, value: model.id })) : [];
   const findModel = (id: string | undefined, explicit = false) =>
-    id ? (resolver ?? findListedWorkerModel)(models, id, explicit) : undefined;
+    !id
+      ? undefined
+      : policy
+        ? policy.option(catalog, id)
+        : models.find((model) => model.id === id || (!explicit && model.resolvedModel === id));
   const modelIdentity = (id: string | undefined) =>
-    resolver && id ? (findModel(id)?.resolvedModel ?? id).trim().toLowerCase() : id;
+    policy && id ? policy.identity(catalog, id) : id;
   const sameModel = (left: string | undefined, right: string | undefined) =>
     modelIdentity(left) === modelIdentity(right);
   const matchingModel = findModel(modelId);

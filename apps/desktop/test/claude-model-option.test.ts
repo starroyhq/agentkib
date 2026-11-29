@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { claudeModelDisplayName, claudeModelOption } from "@agentkib/runtime-protocol";
+import {
+  claudeModelDisplayName,
+  claudeModelIdentity,
+  claudeModelOption,
+} from "@agentkib/runtime-protocol";
 import type { ClaudeModelOption } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 
 // The list CLI 2.1.311 reports at initialize (offline, local API stub), trimmed to what matters.
@@ -28,10 +32,16 @@ describe("the model /model names", () => {
   it("selects the same Fable when a native catalog uses the alias or the concrete ID", () => {
     const resolvedModel = "claude-fable-5-2";
     for (const value of [resolvedModel, "fable"]) {
-      const option = { value, resolvedModel, displayName: "Fable 5.2" };
+      const option = {
+        value,
+        ...(value !== resolvedModel && { resolvedModel }),
+        displayName: "Fable 5.2",
+      };
       const catalog = [...models.filter((row) => row.value !== "fable"), option];
       expect(claudeModelOption(catalog, resolvedModel)).toBe(option);
       expect(claudeModelOption(catalog, "FABLE")).toBe(option);
+      expect(claudeModelIdentity(catalog, " FABLE ")).toBe(resolvedModel);
+      expect(claudeModelIdentity(catalog, resolvedModel)).toBe(resolvedModel);
     }
   });
 

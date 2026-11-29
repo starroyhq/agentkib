@@ -14,6 +14,7 @@ import { afterEach, expect, it } from "vitest";
 import { ClaudeTerminalDisplay } from "../../../packages/backend/src/agents/claude/claude-terminal-display";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import {
+  MAX_CLAUDE_TAIL_BYTES,
   readClaudeTerminalMainModel,
   readClaudeTerminalTurnEvidence,
 } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
@@ -147,6 +148,68 @@ it("withholds the model of a newer prompt with no native ancestor", async () => 
   const next = prompt(fable.uuid);
   write(main, fable, next, answer(next.uuid, { model: "claude-fable-5-2" }));
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+});
+
+it.each([
+  "missing ancestor",
+  "missing parent field",
+  "missing ancestor parent field",
+  "separate null root",
+] as const)("withholds the model of an unmarked Haiku branch with %s", async (kind) => {
+  const { transcript, sessionId, prompt, answer, write } = fixture();
+  const user = prompt();
+  const main = answer(user.uuid, { model: "claude-fable-5-2" });
+  const detached = answer(randomUUID(), { model: "claude-haiku-5-5" });
+  const newer = prompt(detached.uuid);
+  const reply = answer(newer.uuid, { model: "claude-haiku-5-5" });
+  if (kind === "missing ancestor") write(user, main, detached, newer, reply);
+  else if (kind === "missing parent field")
+    write(user, main, { ...newer, parentUuid: undefined }, reply);
+  else if (kind === "missing ancestor parent field")
+    write(user, main, { ...detached, parentUuid: undefined }, newer, reply);
+  else write(user, main, { ...newer, parentUuid: null }, reply);
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+});
+
+it("reads the proved model in the main segment after a native compaction", async () => {
+  const { transcript, sessionId, record, prompt, answer, end, write } = fixture();
+  const user = prompt();
+  const reply = answer(user.uuid, { model: "claude-haiku-5-5" });
+  const boundary = record("system", null, {
+    subtype: "compact_boundary",
+    logicalParentUuid: reply.uuid,
+  });
+  const summary = { ...prompt(boundary.uuid), isCompactSummary: true };
+  const next = prompt(summary.uuid);
+  const final = answer(next.uuid, { model: "claude-fable-5-2" });
+  write(
+    user,
+    reply,
+    { type: "api-request-blob", data: "a".repeat(MAX_CLAUDE_TAIL_BYTES) },
+    boundary,
+    summary,
+    next,
+    final,
+    end(final.uuid),
+  );
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+});
+
+it("withholds the model when the earlier main chain is outside the read window", async () => {
+  const { transcript, sessionId, prompt, answer, end, write } = fixture();
+  const user = prompt();
+  const reply = answer(user.uuid, { model: "claude-haiku-5-5" });
+  const marker = end(reply.uuid);
+  const next = prompt(marker.uuid);
+  write(
+    user,
+    reply,
+    { type: "api-request-blob", data: "a".repeat(MAX_CLAUDE_TAIL_BYTES) },
+    marker,
+    next,
+    answer(next.uuid, { model: "claude-fable-5-2" }),
+  );
+  expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
 });
 
 it.each(["detached", "competing", "incomplete"] as const)(

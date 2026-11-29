@@ -95,8 +95,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     const response = frame.request.subtype === 'initialize' ? {
       models: process.env.PARITY_MODE === 'model-alias'
         ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
-        : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:mode === 'hold-startup-effort' ? ['low','high','max'] : ['low','high'],
-            ...(process.env.PARITY_MODE === 'bad-resolved-model' ? {resolvedModel:[]} : {})}],
+        : mode === 'fable-concrete-catalog'
+          ? [{value:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['low','max']}]
+          : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:mode === 'hold-startup-effort' ? ['low','high','max'] : ['low','high'],
+              ...(process.env.PARITY_MODE === 'bad-resolved-model' ? {resolvedModel:[]} : {})}],
       commands: [{name:'fixture:check',description:'Synthetic command'}],
       account: {apiKeySource:'must-not-be-forwarded'},
     } : {};
@@ -357,14 +359,50 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       const f = fixture();
       await f.runner.prepare(f.executable);
       const revision = f.runner.snapshot().revision;
-      await expect(f.runner.configure({ model: "unknown" }, revision)).rejects.toThrow(
+      const claim = vi.fn();
+      await expect(f.runner.configure({ model: "unknown" }, revision, claim)).rejects.toThrow(
         "unsupported Claude model",
       );
       await expect(
-        f.runner.configure({ model: "fixture-model", effort: "max" }, revision),
+        f.runner.configure({ model: "fixture-model", effort: "max" }, revision, claim),
       ).rejects.toThrow("unsupported Claude effort");
+      expect(claim).not.toHaveBeenCalled();
       expect(f.frames().filter((frame) => frame.type === "control_request")).toHaveLength(1);
       expect(f.runner.snapshot().status).toBe("idle");
+    });
+
+    it("changes only effort when the launch alias matches the catalog's concrete ID", async () => {
+      const f = fixture("fable-concrete-catalog", { model: "fable" }, false);
+      const prepared = await f.runner.prepare(f.executable);
+      expect(prepared.models).toEqual([
+        {
+          value: "claude-fable-5-2",
+          displayName: "Fable 5.2",
+          supportedEffortLevels: ["low", "max"],
+        },
+      ]);
+      expect(prepared.settings.model).toBe("fable");
+      const claim = vi.fn();
+      const configured = await f.runner.configure(
+        { effort: "max" },
+        f.runner.snapshot().revision,
+        claim,
+      );
+      expect(claim).toHaveBeenCalledOnce();
+      expect(configured.settings).toMatchObject({ model: "fable", effort: "max" });
+      const controls = () =>
+        f
+          .frames()
+          .filter((frame) => frame.type === "control_request")
+          .map((frame) => frame.request);
+      expect(controls()).toEqual([
+        { subtype: "initialize", hooks: null },
+        { subtype: "apply_flag_settings", settings: { effortLevel: "max" } },
+      ]);
+      await expect(
+        f.runner.configure({ model: "FABLE" }, f.runner.snapshot().revision),
+      ).resolves.toMatchObject({ settings: { model: "claude-fable-5-2", effort: "max" } });
+      expect(controls().at(-1)).toEqual({ subtype: "set_model", model: "claude-fable-5-2" });
     });
 
     it("validates effort against the resolved inherited model without selecting the alias", async () => {

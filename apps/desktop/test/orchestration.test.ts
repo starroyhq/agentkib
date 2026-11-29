@@ -757,7 +757,7 @@ describe("Project Agent worker settings", () => {
     const idle = { status: "idle", runtimeBootId: "boot", revision: 3 };
     f.lives.set(WORKER, idle);
     let token = resolvedModel;
-    let selected = { model: token, effort: "low" };
+    let selected: { model: string; effort?: string } = { model: "fable" };
     const write = vi.fn(async (value: Record<string, unknown>) => {
       selected = { model: String(value.model), effort: String(value.effort) };
       return { accepted: true, requestId: value.requestId };
@@ -769,11 +769,22 @@ describe("Project Agent worker settings", () => {
             revision: 3,
             runtimeBootId: "boot",
             selected,
-            current: { model: resolvedModel, effort: selected.effort },
-            models: [{ id: token, resolvedModel, name: "Fable 5.2", efforts: ["low", "max"] }],
+            current: { model: resolvedModel, effort: selected.effort ?? "max" },
+            models: [
+              {
+                id: token,
+                ...(token !== resolvedModel && { resolvedModel }),
+                name: "Fable 5.2",
+                efforts: ["low", "max"],
+              },
+            ],
             writable: { model: true, effort: true },
           }
         : write(value);
+
+    expect(await f.call("worker_settings")).toMatchObject({
+      settings: { model: { id: "fable", label: "Fable 5.2" }, reasoningEffort: "max" },
+    });
 
     for (const [catalogId, requested] of [
       [resolvedModel, "fable"],

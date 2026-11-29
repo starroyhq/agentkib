@@ -1,4 +1,5 @@
 import { isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { readClaudeTranscriptObservation } from "./claude-context-usage";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 
@@ -17,4 +18,24 @@ export async function readClaudeHandoverSettings(
   if (!isClaudePermissionMode(permissionMode))
     throw new Error("claude-terminal-handover-permission-unconfirmed");
   return { model, permissionMode };
+}
+
+/** Reports can be appended while the model is read. Use this snapshot for both writes. */
+export function currentClaudeHandoverSource(
+  source: ClaudeTerminalHandoverSource,
+  current: ClaudeTerminalHandoverSource | undefined,
+): ClaudeTerminalHandoverSource {
+  if (
+    !current ||
+    current.bindingId !== source.bindingId ||
+    current.lastLeaseId !== source.lastLeaseId ||
+    current.lastInstanceId !== source.lastInstanceId ||
+    current.target.nativeId !== source.target.nativeId ||
+    current.target.workspaceId !== source.target.workspaceId ||
+    current.target.workspace !== source.target.workspace ||
+    current.target.registeredWorkspace !== source.target.registeredWorkspace
+  )
+    throw new Error("unverified-session-identity");
+  if (current.reason) throw new Error(current.reason);
+  return current;
 }

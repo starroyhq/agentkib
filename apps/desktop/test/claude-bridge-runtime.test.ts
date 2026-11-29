@@ -24,7 +24,9 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
+import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
@@ -1203,6 +1205,77 @@ describe.skipIf(process.platform !== "darwin")(
       );
     }
 
+    it.each(["adopt-terminal", "send"])(
+      "imports reports merged while the handover reads the terminal model (%s)",
+      async (operation) => {
+        const local = "agentkib-local-owner";
+        await connect({ pluginVersion: "0.5.17", handover: true });
+        expect(
+          await plugin(CLAUDE_BRIDGE_PATHS.commands, {
+            ...lease(),
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+          }),
+        ).toMatchObject({ status: 200 });
+        const leadChanged = vi.spyOn(ClaudeBridge.prototype, "leadChanged");
+        await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
+        const bridge = leadChanged.mock.contexts[0] as ClaudeBridge;
+        await disconnectTerminalForAdoption();
+        const before = await live();
+        const firstId = randomUUID();
+        const secondId = randomUUID();
+        const first = "Synthetic first Worker report";
+        const second = "Synthetic merged Worker report";
+        expect(bridge.queueReport(sessionId, first, firstId)).toBe(false);
+
+        const reading = Promise.withResolvers<void>();
+        const readModel = Promise.withResolvers<void>();
+        const actualRead = terminalTurnEvidence.readClaudeTerminalMainModel;
+        vi.spyOn(terminalTurnEvidence, "readClaudeTerminalMainModel").mockImplementationOnce(
+          async (...args) => {
+            reading.resolve();
+            await readModel.promise;
+            return actualRead(...args);
+          },
+        );
+        if (operation === "send") {
+          const cli = createFakeClaude("ak-claude-handover-reports-");
+          onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
+          cli.setPlan({ lifecycle: true, noResult: true });
+          installFixtureClaude(cli);
+        }
+        const attempt = rpc("claude.managed", {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: local,
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" ? { text: "First managed input" } : {}),
+        });
+        try {
+          await Promise.race([
+            reading.promise,
+            attempt.then(() => {
+              throw new Error("handover finished before reading the terminal model");
+            }),
+          ]);
+          expect(bridge.queueReport(sessionId, second, secondId)).toBe(true);
+          expect(bridge.queuedReports(sessionId)).toBe(1);
+        } finally {
+          readModel.resolve();
+        }
+        expect(await attempt).toMatchObject({ accepted: true });
+        expect(bridge.queuedReports(sessionId)).toBe(0);
+        const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+        expect(host.read(sessionId).work.filter(({ kind }) => kind === "report")).toMatchObject([
+          { input: `${first}\n\n${second}`, workerReportIds: [firstId, secondId] },
+        ]);
+      },
+    );
+
     it.each([true, false])(
       "reads only the proved main-thread model after terminal exit (proof: %s)",
       async (proved) => {
@@ -1300,24 +1373,26 @@ describe.skipIf(process.platform !== "darwin")(
 
           const cli = createFakeClaude("ak-claude-adopted-settings-");
           onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
-          cli.setPlan({
+          const modelOption = {
+            displayName: "Fable 5.2",
+            supportedEffortLevels: ["high", "max"],
+          };
+          const plan = {
             noResult: true,
             lifecycle: true,
-            controlResponses: {
-              initialize: {
-                current_permission_mode: "plan",
-                models: [
-                  {
-                    value: "fable",
-                    resolvedModel: model,
-                    displayName: "Fable 5.2",
-                    supportedEffortLevels: ["high", "max"],
-                  },
-                ],
-              },
-            },
             afterInitialize: [{ type: "system", subtype: "init", model, permissionMode: "plan" }],
-          });
+          };
+          const initializeWith = (choice: { value: string; resolvedModel?: string }) =>
+            cli.setPlan({
+              ...plan,
+              controlResponses: {
+                initialize: {
+                  current_permission_mode: "plan",
+                  models: [{ ...modelOption, ...choice }],
+                },
+              },
+            });
+          initializeWith({ value: "fable", resolvedModel: model });
           installFixtureClaude(cli);
           const control = async (operation: string, fields: Record<string, unknown> = {}) => {
             const current = await live();
@@ -1348,6 +1423,8 @@ describe.skipIf(process.platform !== "darwin")(
             status: 200,
             body: { selected: { modelId: "fable", effort: "max" } },
           });
+          // On resume this CLI lists the concrete ID alone, while the override is still an alias.
+          initializeWith({ value: model });
           expect(
             await control("send", { requestId: randomUUID(), text: "First managed input" }),
           ).toMatchObject({ accepted: true });
@@ -1365,8 +1442,12 @@ describe.skipIf(process.platform !== "darwin")(
           ).toEqual(["--effort", "max"]);
           expect(await settings()).toMatchObject({
             status: 200,
-            body: { current: { modelId: model, effort: "max" } },
+            body: {
+              current: { modelId: model, effort: "max" },
+              selected: { modelId: model, effort: "max" },
+            },
           });
+          expect(host.read(sessionId).settings.model).toBe("fable");
         } else {
           await expect(adopt()).rejects.toThrow("claude-terminal-handover-model-unconfirmed");
           expect(host.read(sessionId).settings.model).toBe(old.model);

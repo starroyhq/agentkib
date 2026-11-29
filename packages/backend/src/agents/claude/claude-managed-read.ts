@@ -50,7 +50,10 @@ import {
   supportsClaudeReconcile,
 } from "./claude-reconcile";
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
-import { readClaudeHandoverSettings } from "./claude-terminal-handover-settings";
+import {
+  currentClaudeHandoverSource,
+  readClaudeHandoverSettings,
+} from "./claude-terminal-handover-settings";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
@@ -1132,7 +1135,7 @@ export class ClaudeManagedReadOwner {
       ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
     };
     const prepareAdoption = terminalAdoption
-      ? await this.#prepareTerminalSend(record, terminalAdoption)
+      ? (await this.#prepareTerminalSend(record, terminalAdoption))()
       : undefined;
     const claimed = receipt.claim(id, value.deviceId, evidence);
     if (claimed) {
@@ -1145,6 +1148,7 @@ export class ClaudeManagedReadOwner {
     }
     if (prepareAdoption) {
       prepareAdoption();
+      this.#catalogChanged?.();
       notePersonSent();
     }
 
@@ -2202,15 +2206,19 @@ export class ClaudeManagedReadOwner {
         !(await this.#autoPermissionAvailable(record.workspace, model, true))
       )
         throw new Error("unsupported-permission-mode");
-      if (!stageSettings) claimExternalEffect();
       if (!stageSettings && (value.resetDefaults === true || value.effort === null)) {
+        claimExternalEffect();
         // Native effortLevel:null selects CLI defaults rather than inherited host settings.
         // Relaunch without only the cleared override so live and restarted behavior agree.
         await runner.shutdown();
         this.#runners.delete(id);
         runner = await this.#prepareRunner(this.#load(id)!, {}, nextSettings);
       } else if (!stageSettings) {
-        await runner.configure(readClaudeSettingsInput(requested), runner.snapshot().revision);
+        await runner.configure(
+          readClaudeSettingsInput(requested),
+          runner.snapshot().revision,
+          claimExternalEffect,
+        );
         this.#runnerSelections.set(runner, nextSettings);
       }
     }
@@ -3300,33 +3308,13 @@ export class ClaudeManagedReadOwner {
           if (previous.sendEnabled !== true)
             throw new Error(String(previous.reason ?? "session-busy"));
         }
-        // Check the native owner again under the same managed lock used by sends.
-        await this.#ensureNoExternalOwner(source.target.nativeId);
-        const current = bridge.terminalHandoverSource(id, remote ? requestId : undefined);
-        if (!current || current.bindingId !== source.bindingId)
-          throw new Error("unverified-session-identity");
-        if (current.reason) throw new Error(current.reason);
-        const target = {
-          ...current.target,
-          fingerprint: this.#transcriptProofs.resume(
-            current.target.nativeId,
-            current.target.workspace,
-          ).fingerprint,
-        };
-        this.#assertNativeAliasesConfirmed(id, target.nativeId, target.workspace);
-        const existing = this.#load(id);
-        const record = this.#adoptedRecord(
-          id,
-          existing,
-          target,
-          Math.max(localRevision, current.revision) - this.#hostState.read(id).revision,
-        );
-        const handoverSource = { ...current, model: current.model ?? modelAtAdmission };
+        const readSource = () => bridge.terminalHandoverSource(id, remote ? requestId : undefined);
+        const handoverSource = currentClaudeHandoverSource(source, readSource());
         let settings;
         try {
           settings = await this.#terminalHandoverSettings(
             handoverSource,
-            remote ? handoverSource.model : undefined,
+            remote ? (handoverSource.model ?? modelAtAdmission) : undefined,
           );
         } catch (error) {
           if (autoModelAtAdmission === undefined) throw error;
@@ -3335,10 +3323,7 @@ export class ClaudeManagedReadOwner {
           !settings ||
           (remote &&
             (autoModelAtAdmission !== undefined || settings.permissionMode === "auto") &&
-            (settings.permissionMode !== "auto" ||
-              settings.model !== autoModelAtAdmission ||
-              target.workspace !== source.target.workspace ||
-              target.nativeId !== source.target.nativeId))
+            (settings.permissionMode !== "auto" || settings.model !== autoModelAtAdmission))
         ) {
           const refused = result(
             "not-dispatched",
@@ -3347,11 +3332,25 @@ export class ClaudeManagedReadOwner {
           receipt.finish(refused);
           return refused;
         }
+        // Check the native owner again under the managed lock after reading the settings.
+        await this.#ensureNoExternalOwner(source.target.nativeId);
+        const current = currentClaudeHandoverSource(handoverSource, readSource());
+        const { nativeId, workspace } = current.target;
+        const { fingerprint } = this.#transcriptProofs.resume(nativeId, workspace);
+        this.#assertNativeAliasesConfirmed(id, nativeId, workspace);
+        const existing = this.#load(id);
+        const record = this.#adoptedRecord(
+          id,
+          existing,
+          { ...current.target, fingerprint },
+          Math.max(localRevision, current.revision) - this.#hostState.read(id).revision,
+        );
         const adoption = this.#prepareTerminalAdoption(
           record,
-          handoverSource,
+          current,
           reportOwner,
           settings,
+          (source) => bridge.finishTerminalHandover(source),
         );
         if (!remote) {
           if (automatic) {
@@ -3373,7 +3372,6 @@ export class ClaudeManagedReadOwner {
         adoption(
           continueId ? { id: continueId, deviceId, text: TERMINAL_CONTINUE_TEXT } : undefined,
         );
-        bridge.finishTerminalHandover(current);
         const accepted = result("accepted");
         receipt.finish(accepted);
         this.#catalogChanged?.();
@@ -3403,6 +3401,7 @@ export class ClaudeManagedReadOwner {
     source: ClaudeTerminalHandoverSource,
     reportOwner: (id: string) => string | undefined,
     settings: ClaudeSettings,
+    finish: TerminalHandoverBridge["finishTerminalHandover"],
   ) {
     const id = record.id;
     const reportDeviceId = reportOwner(id);
@@ -3422,6 +3421,7 @@ export class ClaudeManagedReadOwner {
         continuation,
       );
       this.#save(record, true);
+      finish(source);
     };
   }
 
@@ -3494,7 +3494,6 @@ export class ClaudeManagedReadOwner {
   }
 
   async #prepareTerminalSend(record: ClaudeRecord, { bridge, bindingId }: StagedTerminalAdoption) {
-    await this.#ensureNoExternalOwner(record.nativeId);
     const source = bridge.source(record.id);
     if (
       !source ||
@@ -3505,12 +3504,16 @@ export class ClaudeManagedReadOwner {
       throw new Error("claude-terminal-handover-unavailable");
     if (source.reason) throw new Error(source.reason);
     const settings = await this.#terminalHandoverSettings(source);
-    const adopt = this.#prepareTerminalAdoption(record, source, bridge.reportOwner, settings);
-    return () => {
-      adopt();
-      bridge.finish(source);
-      this.#catalogChanged?.();
-    };
+    await this.#ensureNoExternalOwner(record.nativeId);
+    // Re-read at receipt admission, after the caller has resumed from this await.
+    return () =>
+      this.#prepareTerminalAdoption(
+        record,
+        currentClaudeHandoverSource(source, bridge.source(record.id)),
+        bridge.reportOwner,
+        settings,
+        bridge.finish,
+      );
   }
 
   #adoptedRecord(
@@ -6923,8 +6926,10 @@ export class ClaudeManagedReadOwner {
             catalogResumeSession(record),
           ))
         : undefined;
+    const models = importedCatalog?.models ?? native?.models ?? [];
+    const model = state.settings.model;
     const selected = {
-      model: state.settings.model ?? null,
+      model: model ? (claudeModelOption(models, model)?.value ?? model) : null,
       effort: state.settings.effort ?? null,
       permissionMode: state.settings.permissionMode ?? null,
     };
@@ -6936,7 +6941,6 @@ export class ClaudeManagedReadOwner {
     const current = native?.settings ?? { model: null, effort: null, permissionMode: null };
     const historicalModel =
       !runner?.hasWorker && !current.model ? this.#savedTranscriptModel(id) : undefined;
-    const models = importedCatalog?.models ?? native?.models ?? [];
     const reportedDefault = importedCatalog?.settings.model;
     const defaultModel = reportedDefault ? claudeModelOption(models, reportedDefault) : undefined;
     const defaultEffort = importedCatalog?.settings.effort;

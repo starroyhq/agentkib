@@ -792,6 +792,23 @@ describe("Claude host control boundary", () => {
       expect(forwarded()).toEqual([expect.objectContaining({ model })]);
     });
 
+    it("validates an effort-only request for the selected alias against a concrete catalog ID", async () => {
+      const implementation = runtime.getMockImplementation()!;
+      runtime.mockImplementation(async (value) => {
+        const result = await implementation(value);
+        return (value as Record<string, unknown>).operation === "settings-state"
+          ? {
+              ...(result as Record<string, unknown>),
+              selected: { model: "fable" },
+              models: [{ id: "claude-fable-5-2", efforts: ["max"] }],
+            }
+          : result;
+      });
+      expect(await settings({ effort: "max" })).toMatchObject({ status: 200 });
+      expect(forwarded()).toEqual([expect.objectContaining({ effort: "max" })]);
+      expect(forwarded()[0]).not.toHaveProperty("model");
+    });
+
     it.each([
       [{ model: "no-such-model" }, "unsupported_model"],
       [{ model: "best" }, "unsupported_model"],

@@ -40,6 +40,12 @@ export function claudeModelOption<T extends ClaudeListedModel>(
   return family.length === 1 ? family[0] : undefined;
 }
 
+/** The catalog's concrete model identity, or the listed token when no full ID is reported. */
+export function claudeModelIdentity(models: readonly ClaudeListedModel[], name: string): string {
+  const option = claudeModelOption(models, name);
+  return (option?.resolvedModel ?? option?.value ?? name).trim().toLowerCase();
+}
+
 /** Display-only name for a Claude Code ID when the CLI doesn't provide a label. */
 export function claudeModelDisplayName(modelId: string): string | undefined {
   const base = modelId.replace(/\[\d+[km]\]$/i, "");

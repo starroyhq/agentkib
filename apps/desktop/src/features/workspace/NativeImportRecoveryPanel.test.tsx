@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/core/api";
@@ -81,6 +82,32 @@ it("ignores a previous workspace recovery list that resolves late", async () => 
   await act(async () => resolve([operation]));
   await waitFor(() => expect(api.nativeImportOperations).toHaveBeenCalledWith("other"));
   expect(screen.queryByRole("button", { name: "Check import and continue" })).toBeNull();
+});
+
+it("backs off and retries a temporarily full recovery-list read without resuming an import", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.mocked(api.nativeImportOperations)
+      .mockRejectedValueOnce(new Error("queue-full"))
+      .mockResolvedValueOnce([operation]);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <NativeImportRecoveryPanel workspaceId="workspace" />
+      </QueryClientProvider>,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(api.nativeImportOperations).toHaveBeenCalledExactlyOnceWith("workspace");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(150));
+    expect(vi.mocked(api.nativeImportOperations).mock.calls).toEqual([
+      ["workspace"],
+      ["workspace"],
+    ]);
+    expect(screen.getByRole("button", { name: "Check import and continue" })).toBeEnabled();
+    expect(api.launchSessionHandoff).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("reopens a fresh preview for a prepared operation without executing import recovery", async () => {

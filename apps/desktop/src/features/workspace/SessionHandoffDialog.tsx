@@ -1,5 +1,10 @@
 import { useI18n } from "@/core/useI18n";
-import { DelayedSpinner, LoadingSkeleton, useDelayedBusy } from "@agentkib/session-ui";
+import {
+  DelayedSpinner,
+  LoadingSkeleton,
+  retryBusyRead,
+  useDelayedBusy,
+} from "@agentkib/session-ui";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@agentkib/ui/textarea";
 import {
@@ -118,12 +123,14 @@ export function SessionHandoffDialog({
   const error = rawError === "" ? "" : localizeMessage(rawError);
   const activeRef = useRef(true);
   const busyRef = useRef(false);
+  const copyAbortRef = useRef<AbortController>(undefined);
   const requestGenerationRef = useRef(0);
   const identityRef = useRef({ workspaceId: workspace.id, sessionId: session.id });
   const autoPreparedRef = useRef(false);
 
   useEffect(() => {
     identityRef.current = { workspaceId: workspace.id, sessionId: session.id };
+    return () => copyAbortRef.current?.abort();
   }, [session.id, workspace.id]);
 
   useEffect(() => {
@@ -311,13 +318,17 @@ export function SessionHandoffDialog({
     if (busyRef.current) return;
     busyRef.current = true;
     const identity = captureIdentity();
+    const abort = (copyAbortRef.current = new AbortController());
     setBusy(true);
     setError("");
     await withAsyncCleanup(
       async () => {
         try {
-          const sanitized = await api.sanitizeSessionHandoff(format, content);
-          if (!isCurrent(identity)) return;
+          const sanitized = await retryBusyRead(
+            () => api.sanitizeSessionHandoff(format, content),
+            abort.signal,
+          );
+          if (abort.signal.aborted || !isCurrent(identity)) return;
           await navigator.clipboard?.writeText(sanitized);
           if (!isCurrent(identity)) return;
           setCopied(true);
@@ -325,10 +336,11 @@ export function SessionHandoffDialog({
             if (activeRef.current) setCopied(false);
           }, 1500);
         } catch (reason) {
-          if (isCurrent(identity)) setError(reason);
+          if (!abort.signal.aborted && isCurrent(identity)) setError(reason);
         }
       },
       () => {
+        if (copyAbortRef.current === abort) copyAbortRef.current = undefined;
         if (isLatest(identity)) {
           busyRef.current = false;
           setBusy(false);
@@ -345,6 +357,7 @@ export function SessionHandoffDialog({
   };
 
   const close = () => {
+    copyAbortRef.current?.abort();
     activeRef.current = false;
     requestGenerationRef.current += 1;
     onClose();

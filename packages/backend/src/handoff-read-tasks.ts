@@ -7,6 +7,7 @@ import {
   fingerprintSessionDocument,
   planSessionWindow,
   renderHandoff,
+  sanitizeHandoffExport,
   sessionImportStats,
 } from "./session-handoff";
 import { buildSessionArchive, validateSessionArchive } from "./session-archive";
@@ -28,6 +29,7 @@ import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
 import { readCatalogCheckoutFacts } from "./git-checkouts";
 import { executeMcpCatalogRead } from "./mcp-read-worker-task";
+import { listNativeImportsAt } from "./session-native-imports";
 
 type Profile = CursorBridgeContext["profile"];
 type Source = {
@@ -65,6 +67,11 @@ type DevinTasks = {
   ];
 };
 type Tasks = DevinTasks & {
+  "native-import-list": [
+    Parameters<typeof listNativeImportsAt>,
+    ReturnType<typeof listNativeImportsAt>,
+  ];
+  "sanitize-handoff": [Parameters<typeof sanitizeHandoffExport>, string];
   "mcp-catalog-read": [
     Parameters<typeof executeMcpCatalogRead>[0],
     ReturnType<typeof executeMcpCatalogRead>,
@@ -188,6 +195,12 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
 ): Promise<HandoffReadOutput<K>> {
   let value: unknown;
   switch (kind) {
+    case "native-import-list":
+      value = listNativeImportsAt(...(input as Tasks["native-import-list"][0]));
+      break;
+    case "sanitize-handoff":
+      value = sanitizeHandoffExport(...(input as Tasks["sanitize-handoff"][0]));
+      break;
     case "mcp-catalog-read":
       value = executeMcpCatalogRead(input as Tasks["mcp-catalog-read"][0], commands);
       break;

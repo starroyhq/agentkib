@@ -108,6 +108,144 @@ it("keeps delegation flags on whole-row catalog updates and clears them with the
 });
 
 describe("WebClient transport boundaries", () => {
+  it("honors Retry-After on a startup access read and returns the current pairing", async () => {
+    vi.useFakeTimers();
+    const ready = { ...access, bootId: "new-boot", device: { id: "paired-device", name: "Web" } };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: REMOTE_ERROR_CODES.runtimeUnavailable },
+          { status: 503, headers: { "Retry-After": "1" } },
+        ),
+      )
+      .mockResolvedValueOnce(json(ready));
+    const pending = new WebClient(transport).access();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(transport).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toMatchObject({
+      status: "approved",
+      bootId: ready.bootId,
+      device: ready.device,
+    });
+    expect(transport).toHaveBeenCalledTimes(2);
+    for (const [url, options] of transport.mock.calls) {
+      expect(url).toBe("/api/web/v1/access");
+      expect(options).toMatchObject({ method: "GET", credentials: "same-origin" });
+    }
+  });
+
+  it("uses bounded startup backoff without a Retry-After header", async () => {
+    vi.useFakeTimers();
+    const code = REMOTE_ERROR_CODES.runtimeUnavailable;
+    const transport = vi.fn().mockImplementation(() => json({ error: code }, 503));
+    const failed = expect(new WebClient(transport).access()).rejects.toMatchObject({
+      status: 503,
+      code,
+    });
+
+    for (const [attempt, delay] of [250, 500, 1000, 2000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(transport).toHaveBeenCalledTimes(attempt + 1);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    await failed;
+    expect(transport).toHaveBeenCalledTimes(5);
+  });
+
+  it("returns a runtime failure immediately during an established pairing's access check", async () => {
+    vi.useFakeTimers();
+    const code = REMOTE_ERROR_CODES.runtimeUnavailable;
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json(access))
+      .mockImplementation(() => json({ error: code }, 503));
+    const client = new WebClient(transport);
+    await client.access();
+
+    const failed = expect(client.access()).rejects.toMatchObject({ status: 503, code });
+    await vi.runAllTimersAsync();
+    await failed;
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops startup retries when Retry-After exceeds the wait budget", async () => {
+    vi.useFakeTimers();
+    const code = REMOTE_ERROR_CODES.runtimeUnavailable;
+    const transport = vi
+      .fn()
+      .mockImplementation(() =>
+        Response.json({ error: code }, { status: 503, headers: { "Retry-After": "7" } }),
+      );
+    const failed = expect(new WebClient(transport).access()).rejects.toMatchObject({
+      status: 503,
+      code,
+      retryAfterMs: 7000,
+    });
+
+    await vi.advanceTimersByTimeAsync(7000);
+    await failed;
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("cancels access backoff before another request is sent", async () => {
+    vi.useFakeTimers();
+    const abort = new AbortController();
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json({ error: REMOTE_ERROR_CODES.runtimeUnavailable }, 503));
+    const failed = expect(new WebClient(transport).access(abort.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    abort.abort();
+    await failed;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [401, REMOTE_ERROR_CODES.accessEnded],
+    [403, REMOTE_ERROR_CODES.accessEnded],
+    [500, REMOTE_ERROR_CODES.runtimeUnavailable],
+    [500, REMOTE_ERROR_CODES.requestFailed],
+    [503, REMOTE_ERROR_CODES.requestFailed],
+  ])("does not retry access when the host returns %s %s", async (status, code) => {
+    const transport = vi.fn().mockImplementation(() => json({ error: code }, status));
+    await expect(new WebClient(transport).access()).rejects.toMatchObject({ status, code });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("returns ended access when pairing is revoked during the startup wait", async () => {
+    vi.useFakeTimers();
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json({ error: REMOTE_ERROR_CODES.runtimeUnavailable }, 503))
+      .mockResolvedValueOnce(json({ ...access, status: "ended" }));
+    const pending = new WebClient(transport).access();
+
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(pending).resolves.toMatchObject({ status: "ended" });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a startup failure on other reads or writes", async () => {
+    const code = REMOTE_ERROR_CODES.runtimeUnavailable;
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json(access))
+      .mockImplementation(() => json({ error: code }, 503));
+    const client = new WebClient(transport);
+    await client.access();
+
+    await expect(client.catalog()).rejects.toMatchObject({ status: 503, code });
+    await expect(client.request("logout", {})).rejects.toMatchObject({ status: 503, code });
+    expect(transport).toHaveBeenCalledTimes(3);
+  });
+
   it("backs off a saturated catalog read and keeps the retry bounded", async () => {
     vi.useFakeTimers();
     const transport = vi

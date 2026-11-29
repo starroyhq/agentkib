@@ -9,7 +9,7 @@ import { createServer, request, ServerResponse } from "node:http";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
-import { RuntimeRequestError } from "../runtime-host";
+import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
   REMOTE_CAPABILITIES,
@@ -3899,6 +3899,103 @@ describe("WebAccessService loopback security boundary", () => {
     const live = await http("/api/web/v1/live?sessionId=s");
     expect(live.status).toBe(200);
     expect(live.json()).toMatchObject({ runtimeBootId: "runtime-two", revision: 5 });
+  });
+  describe("access while the replacement runtime is starting", () => {
+    let handshakeComplete: boolean;
+    let deviceId: string;
+    const workspaces = () => [{ id: "workspace", name: "Workspace", path: dir }];
+    const workspaceRequest = vi.fn(async () => {
+      if (!handshakeComplete)
+        throw new RuntimeUnavailableError(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+      return workspaces();
+    });
+
+    beforeEach(async () => {
+      await bootstrap();
+      deviceId = await pair(true);
+      await service.dispose();
+      handshakeComplete = false;
+      workspaceRequest.mockReset();
+      service = new WebAccessService({
+        dataDir: dir,
+        staticDir: dir,
+        ...indexedRuntime,
+        verifiedExperimental: true,
+        historyRequest: async () => ({}),
+        workspaceRequest,
+      });
+      await service.initialize();
+    });
+
+    it("tells a persisted pairing to retry until the runtime handshake completes", async () => {
+      const before = await http("/api/web/v1/access");
+      expect(before.status).toBe(503);
+      expect(before.json()).toEqual({ error: REMOTE_ERROR_CODES.runtimeUnavailable });
+      expect(before.headers["retry-after"]).toBe("1");
+
+      handshakeComplete = true;
+      const after = await http("/api/web/v1/access");
+      expect(after.status).toBe(200);
+      expect(after.json()).toMatchObject({
+        status: "approved",
+        device: { id: deviceId, send: true, approve: false, files: false, manage: false },
+        bootId: expect.any(String),
+        historySearchScope: expect.any(String),
+      });
+      expect(after.json().bootId).not.toBe(bootId);
+    });
+
+    it("bootstraps an anonymous browser without reading the registered workspaces", async () => {
+      workspaceRequest.mockClear();
+      const response = await http("/api/web/v1/access", { headers: { Cookie: "" } });
+      expect(response.status).toBe(200);
+      expect(response.json()).toMatchObject({ status: "unpaired" });
+      expect(response.headers["set-cookie"]).toHaveLength(1);
+      expect(workspaceRequest).not.toHaveBeenCalled();
+    });
+
+    it("keeps the ended status when the pairing is revoked during startup", async () => {
+      // Let the service rehydrate the persisted credential into this browser.
+      expect((await http("/api/web/v1/access")).status).toBe(503);
+      await service.request({ operation: "revoke", id: deviceId });
+      workspaceRequest.mockClear();
+
+      const response = await http("/api/web/v1/access");
+      expect(response.status).toBe(200);
+      expect(response.json()).toMatchObject({ status: "ended" });
+      expect(response.json()).not.toHaveProperty("device");
+      expect(workspaceRequest).not.toHaveBeenCalled();
+    });
+
+    it("rejects a pairing revoked before the workspace read reports runtime unavailability", async () => {
+      const reading = deferred<void>();
+      const registered = deferred<ReturnType<typeof workspaces>>();
+      workspaceRequest.mockImplementationOnce(() => {
+        reading.resolve(undefined);
+        return registered.promise;
+      });
+      const pending = http("/api/web/v1/access");
+      await reading.promise;
+      try {
+        await service.request({ operation: "revoke", id: deviceId });
+      } finally {
+        registered.reject(
+          new RuntimeUnavailableError(new Error(REMOTE_ERROR_CODES.runtimeUnavailable)),
+        );
+      }
+
+      const response = await pending;
+      expect(response.status).toBe(401);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.accessEnded });
+    });
+
+    it("keeps an unrelated internal error as a generic 500", async () => {
+      workspaceRequest.mockRejectedValueOnce(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+      const response = await http("/api/web/v1/access");
+      expect(response.status).toBe(500);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.requestFailed });
+      expect(response.headers["retry-after"]).toBeUndefined();
+    });
   });
   it("closes SSE immediately on revoke and never forwards subsequent snapshots", async () => {
     await bootstrap();

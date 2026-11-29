@@ -6647,6 +6647,9 @@ export const REMOTE_ERROR_CONTRACT = {
     retry: "after-backoff",
     http: {
       status: 500,
+      overrides: {
+        accessRuntimeStarting: 503,
+      },
     },
     ipc: {
       kind: "none",

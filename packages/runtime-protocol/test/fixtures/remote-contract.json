@@ -4570,6 +4570,9 @@
       }
     },
     "runtimeUnavailable": {
+      "httpStatusOverrides": {
+        "accessRuntimeStarting": 503
+      },
       "http": {
         "status": 500,
         "body": {

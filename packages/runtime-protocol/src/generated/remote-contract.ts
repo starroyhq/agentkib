@@ -1571,6 +1571,10 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
   },
 } as const;
 
+export const SESSION_HISTORY_LIMITS = {
+  pageBytes: 2097152,
+} as const;
+
 export const REMOTE_ROUTE_BASE = "/api/web/v1" as const;
 
 export const REMOTE_ROUTE = {

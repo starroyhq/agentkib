@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -64,6 +65,7 @@ import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
+import conversationBlockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
 
@@ -223,10 +225,10 @@ const append = row => {
 const emitCommentaryAndTools = async port => {
   let parentUuid = first;
   const stream = event => send({type:'stream_event',session_id:nativeId,parent_tool_use_id:null,event});
-  const assistant = (messageId, block) => {
+  const assistant = (messageId, block, apiBlockIndex) => {
     const uuid = crypto.randomUUID();
     const message = {id:messageId,role:'assistant',model:'fixture-model',content:[block]};
-    append({type:'assistant',uuid,parentUuid,entrypoint:'sdk-cli',message:{...message,stop_reason:'tool_use'}});
+    append({type:'assistant',uuid,parentUuid,entrypoint:'sdk-cli',apiBlockIndex,message:{...message,stop_reason:'tool_use'}});
     send({type:'assistant',uuid,session_id:nativeId,parent_tool_use_id:null,message});
     parentUuid = uuid;
   };
@@ -248,16 +250,16 @@ const emitCommentaryAndTools = async port => {
   stream({type:'message_start',message:{id:messageId,role:'assistant',model:'fixture-model',content:[]}});
   const thinking = {type:'thinking',thinking:'Fixture reasoning',signature:'fixture'};
   stream({type:'content_block_start',index:0,content_block:{type:'thinking',thinking:''}});
-  assistant(messageId,thinking);
+  assistant(messageId,thinking,0);
   stream({type:'content_block_stop',index:0});
-  const text = {type:'text',text:'Continue after the first tool.'};
+  const text = {type:'text',text:${JSON.stringify(conversationBlockReplay.native.text)}};
   stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
   stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:text.text}});
-  assistant(messageId,text);
+  assistant(messageId,text,1);
   stream({type:'content_block_stop',index:1});
   const after = 'toolu_fixture_after_commentary';
   stream({type:'content_block_start',index:2,content_block:{...tool(after),input:{}}});
-  assistant(messageId,tool(after));
+  assistant(messageId,tool(after),2);
   stream({type:'content_block_stop',index:2});
   stream({type:'message_stop'});
   result(after);
@@ -2250,7 +2252,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const turnId = randomUUID();
       const client = createConversationStore(sessionId);
-      const commentary = "Continue after the first tool.";
+      const commentary = conversationBlockReplay.native.text;
       const firstTool = "toolu_fixture_before_commentary";
       const secondTool = "toolu_fixture_after_commentary";
       const toolsFinished = Promise.withResolvers<void>();
@@ -2366,7 +2368,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it.skipIf(process.platform !== "darwin")(
       "keeps one managed Claude commentary item after taking over a 1.13 GB transcript",
       async () => {
-        const { sessionId, nativeId } = await terminalSession(1_130_000_000);
+        const { sessionId, nativeId, transcript } = await terminalSession(
+          conversationBlockReplay.native.sparseBytes,
+        );
+        expect(statSync(transcript).size).toBeGreaterThanOrEqual(
+          conversationBlockReplay.native.sparseBytes,
+        );
         const { post, snapshot } = await connectTerminal(sessionId, nativeId);
         await post("/v1/events", {
           events: [
@@ -2386,19 +2393,40 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
           ],
         });
-        await checkManagedCommentary(sessionId, async (requestId) => {
-          const state = await live(sessionId);
-          expect(state.sendEnabled).toBe(true);
-          expect(
-            await service.localRequest("/send", {
-              sessionId,
-              bootId,
-              expectedRevision: state.revision,
-              requestId,
-              text: "Read twice after terminal handover",
-            }),
-          ).toMatchObject({ status: 200, body: { accepted: true } });
-        });
+        const reads: TranscriptReads = {
+          file: transcript,
+          syncReads: 0,
+          syncBytes: 0,
+          largestSyncRead: 0,
+          asyncBytes: 0,
+          streams: [],
+          wholeFileReads: [],
+        };
+        transcriptReads.active = reads;
+        try {
+          await checkManagedCommentary(sessionId, async (requestId) => {
+            const state = await live(sessionId);
+            expect(state.sendEnabled).toBe(true);
+            expect(
+              await service.localRequest("/send", {
+                sessionId,
+                bootId,
+                expectedRevision: state.revision,
+                requestId,
+                text: "Read twice after terminal handover",
+              }),
+            ).toMatchObject({ status: 200, body: { accepted: true } });
+          });
+        } finally {
+          transcriptReads.active = undefined;
+        }
+        const streamedBytes = reads.streams.reduce((bytes, stream) => bytes + stream.bytesRead, 0);
+        const readBytes = reads.syncBytes + reads.asyncBytes + streamedBytes;
+        expect(readBytes).toBeGreaterThan(0);
+        expect(reads.wholeFileReads).toEqual([]);
+        // Include the running stream, paginated history and cold reopen, which
+        // may each read a bounded window of the same sparse transcript.
+        expect(readBytes).toBeLessThanOrEqual(32 * 1024 ** 2);
         expect(frames()).toContainEqual(
           expect.objectContaining({ args: expect.arrayContaining([`--resume=${nativeId}`]) }),
         );

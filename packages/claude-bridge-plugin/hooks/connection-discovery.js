@@ -1,3 +1,24 @@
+// The 250ms pump skips these ticks before retrying: about 1/2/4/8s.
+export const RECONNECT_BACKOFF_TICKS = [3, 7, 15, 31];
+const INITIAL_SNAPSHOT_TIMEOUT_MS = 2_000;
+const MAX_PENDING_SNAPSHOT_REQUESTS = 2;
+
+export function backOffReconnect(state) {
+  state.reconnectFailures = Math.min(state.reconnectFailures + 1, RECONNECT_BACKOFF_TICKS.length);
+  state.reconnectDelayTicks = RECONNECT_BACKOFF_TICKS[state.reconnectFailures - 1];
+}
+
+export async function fetchInitialSnapshot($, connection, fetch) {
+  // A native fetch can outlive the waiting deadline. Allow one overlapping retry.
+  if (connection.pendingSnapshotRequests >= MAX_PENDING_SNAPSHOT_REQUESTS)
+    throw new Error("bridge-unavailable");
+  connection.pendingSnapshotRequests++;
+  const pending = fetch().finally(() => {
+    connection.pendingSnapshotRequests--;
+  });
+  return Promise.race([pending, $.clock.sleep(INITIAL_SNAPSHOT_TIMEOUT_MS)]);
+}
+
 export function safeAbsolute(path) {
   return (
     typeof path === "string" &&

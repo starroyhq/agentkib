@@ -1,5 +1,7 @@
 import {
   isConversationReadStateMark,
+  isPeerResponseDeclaration,
+  peerResponseCapabilities,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
   REMOTE_ERROR_CODES,
@@ -674,6 +676,8 @@ export class RemoteAgent {
         throw new Error("invalid cursor");
       body = { op: "events", session_id: sessionId, cursor: value.cursor ?? null, limit };
     }
+    if ((body.op === "catalog" || body.op === "events") && isPeerResponseDeclaration(value.accepts))
+      body.accepts = value.accepts;
     const generation = this.#generation;
     let result;
     try {
@@ -797,6 +801,25 @@ export class RemoteAgent {
           : await this.#readState(request, op === "read-state-update", authorize);
     authorize();
     this.#touchDevice(peerId);
+    // Negotiate only the reply rows. Authorization and pagination use the same
+    // catalog and cursors regardless of a viewer's ability to render each row.
+    if ("sessions" in output) {
+      const { agents } = peerResponseCapabilities(request.accepts);
+      const incompleteSources = output.incompleteSources.filter(({ agent }) => agents.has(agent));
+      return {
+        ...output,
+        complete: incompleteSources.length === 0,
+        incompleteSources,
+        ...(output.sourceIssues && {
+          sourceIssues: output.sourceIssues.filter(({ agent }) => agents.has(agent)),
+        }),
+        sessions: output.sessions.filter(({ agent }) => agents.has(agent)),
+      };
+    }
+    if ("events" in output) {
+      const { eventKinds } = peerResponseCapabilities(request.accepts);
+      return { ...output, events: output.events.filter(({ kind }) => eventKinds.has(kind)) };
+    }
     return output;
   }
   #ensureIndex() {

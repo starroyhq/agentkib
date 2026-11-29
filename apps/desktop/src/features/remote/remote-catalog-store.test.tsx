@@ -274,6 +274,55 @@ describe("remote catalog and history isolation", () => {
     expect(useRemoteCatalogStore.getState().errors["host-a"]).toContain("REMOTE_INVALID_RESPONSE");
   });
 
+  it("refreshes valid directory rows without pruning their cached history on an unknown row", async () => {
+    await refreshRemoteCatalog("host-a", true);
+    request.mockResolvedValue(page);
+    await readRemoteHistory(session);
+    request.mockResolvedValue({
+      ...catalog,
+      sessions: [
+        { ...catalog.sessions[0], id: "unknown", agent: "future-agent" },
+        { ...catalog.sessions[0], title: "Updated known session" },
+      ],
+    });
+    await refreshRemoteCatalog("host-a", true);
+
+    expect(useRemoteCatalogStore.getState().catalogs["host-a"]?.sessions).toMatchObject([
+      { id: "session", title: "Updated known session" },
+    ]);
+    expect(useRemoteCatalogStore.getState().errors["host-a"]).toBeUndefined();
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    request.mockClear();
+    await expect(readRemoteHistory(session)).resolves.toEqual(page);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps the next cursor and cached page when every history row was skipped", async () => {
+    await refreshRemoteCatalog("host-a", true);
+    request.mockResolvedValueOnce({
+      events: [{ ...page.events[0], kind: "future-event" }],
+      next_cursor: "older",
+      warnings: ["fixture-warning"],
+    });
+    const filtered = await readRemoteHistory(session);
+    expect(filtered).toEqual({ events: [], next_cursor: "older", warnings: ["fixture-warning"] });
+
+    request.mockResolvedValueOnce(page);
+    await expect(readRemoteHistory(session, filtered.next_cursor)).resolves.toEqual(page);
+    expect(request).toHaveBeenLastCalledWith({
+      operation: "events",
+      id: "host-a",
+      sessionId: "session",
+      cursor: "older",
+      limit: 50,
+    });
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    request.mockClear();
+    await expect(readRemoteHistory(session)).resolves.toEqual(filtered);
+    await expect(readRemoteHistory(session, filtered.next_cursor)).resolves.toEqual(page);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("retains loaded history while offline and makes no offline network request", async () => {
     await refreshRemoteCatalog("host-a", true);
     request.mockResolvedValue(page);

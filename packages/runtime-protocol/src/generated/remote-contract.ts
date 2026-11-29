@@ -66,6 +66,7 @@ export const REMOTE_CAPABILITIES = {
     approve: "approve",
   },
   access: {
+    messageTextLimitBytes: "messageTextLimitBytes",
     readStateVersion: "readStateVersion",
     readStateMarkVersion: "readStateMarkVersion",
     sessionStateVersion: "sessionStateVersion",
@@ -123,6 +124,13 @@ export const REMOTE_CAPABILITIES = {
     "workspace-storage",
     "quota-collection",
   ],
+} as const;
+
+export const SESSION_MESSAGE_LIMITS = {
+  legacyCharacters: 16000,
+  legacyBytes: 16384,
+  bytes: 655360,
+  requestBodyBytes: 4194304,
 } as const;
 
 export const REMOTE_CONVERSATION_EVENTS = {

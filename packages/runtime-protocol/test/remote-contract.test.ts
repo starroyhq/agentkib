@@ -28,6 +28,7 @@ import {
   REMOTE_VERSIONS,
   REMOTE_WORKER_REPORT_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
+  SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
@@ -317,6 +318,15 @@ test("the shared info and access responses negotiate current and legacy hosts", 
   );
   assert.equal(fixture.access.approved[notesCapability], undefined);
   assert.equal(fixture.access.unpaired[notesCapability], undefined);
+});
+
+test("approved hosts may advertise the shared UTF-8 message budget", () => {
+  const key = REMOTE_CAPABILITIES.access.messageTextLimitBytes;
+  assert.equal(fixture.access.approvedWithMessageTextLimit[key], SESSION_MESSAGE_LIMITS.bytes);
+  assert.equal(fixture.access.unpaired[key], undefined);
+  assert.equal(fixture.access.approved[key], undefined);
+  assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
+  assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
 });
 
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {

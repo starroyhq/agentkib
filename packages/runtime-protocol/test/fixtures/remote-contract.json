@@ -67,6 +67,20 @@
       "pairingMode": "code",
       "experimentalEnabled": false
     },
+    "approvedWithMessageTextLimit": {
+      "status": "approved",
+      "protocolVersion": 2,
+      "messageTextLimitBytes": 655360,
+      "device": {
+        "send": true,
+        "approve": false,
+        "id": "example-device",
+        "name": "Example phone"
+      },
+      "csrfToken": "example-csrf",
+      "bootId": "example-boot",
+      "pairingMode": "code"
+    },
     "approvedWithAnswerNotes": {
       "status": "approved",
       "answerNotesVersion": 1,

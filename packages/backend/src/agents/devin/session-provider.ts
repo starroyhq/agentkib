@@ -1458,11 +1458,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     if (!executable) return { available: false, reason: "devin-cli-unavailable" };
     return {
       available: true,
+      messageTextLimitBytes: DEVIN_MAX_PROMPT_BYTES,
       permissionModes: DEVIN_PERMISSION_MODES.map((id) => ({ id })),
       ...devinModelOptions(await this.#catalog(executable, environment)),
     };
   }
-
   async #readCatalog() {
     const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
     const executable = devinExecutable(environment);

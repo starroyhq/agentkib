@@ -71,6 +71,7 @@ abstract final class AgentKibRemoteContract {
       "approve": "approve",
     },
     "access": {
+      "messageTextLimitBytes": "messageTextLimitBytes",
       "readStateVersion": "readStateVersion",
       "readStateMarkVersion": "readStateMarkVersion",
       "sessionStateVersion": "sessionStateVersion",
@@ -128,6 +129,13 @@ abstract final class AgentKibRemoteContract {
       "workspace-storage",
       "quota-collection",
     ],
+  };
+
+  static const sessionMessageLimits = {
+    "legacyCharacters": 16000,
+    "legacyBytes": 16384,
+    "bytes": 655360,
+    "requestBodyBytes": 4194304,
   };
 
   static const remoteConversationEvents = {
@@ -8866,7 +8874,9 @@ bool _matchesSessionStateSchema(
   final minimum = schema["minimum"];
   final maximum = schema["maximum"];
   if (value is int && ((minimum is int && value < minimum) ||
-      (maximum is int && value > maximum))) return false;
+      (maximum is int && value > maximum))) {
+    return false;
+  }
   final minLength = schema["minLength"];
   if (value is String && minLength is int && value.runes.length < minLength) return false;
   if (value is List<Object?>) {
@@ -8887,7 +8897,9 @@ bool _matchesSessionStateSchema(
     for (final entry in value.entries) {
       final property = properties is Map<String, Object?> ? properties[entry.key] : null;
       if (property != null ? !matches(property, entry.value) :
-          schema["additionalProperties"] == false) return false;
+          schema["additionalProperties"] == false) {
+        return false;
+      }
     }
   }
   return true;

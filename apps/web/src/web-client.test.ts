@@ -9,6 +9,7 @@ import {
   isRetryableReadStateUpdateError,
   isTemporaryReadStateError,
   REMOTE_ERROR_CODES,
+  SESSION_MESSAGE_LIMITS,
   SseParser,
   WebClient,
   type ConversationSessionSummary,
@@ -36,6 +37,33 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+it.each([false, true])(
+  "dispatches the complete long Chinese text only with host capability (%s)",
+  async (advertised) => {
+    const hostAccess = advertised
+      ? { ...access, messageTextLimitBytes: SESSION_MESSAGE_LIMITS.bytes }
+      : access;
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(json(hostAccess))
+      .mockResolvedValueOnce(json({ accepted: true }));
+    const client = new WebClient(transport);
+    await client.access();
+    const text = "长篇报告".repeat(50_000);
+    if (advertised) {
+      await expect(client.request("send", { text })).resolves.toEqual({ accepted: true });
+      const [, request] = transport.mock.calls[1]!;
+      expect(JSON.parse(request!.body as string)).toEqual({ text });
+    } else {
+      await expect(client.request("send", { text })).rejects.toMatchObject({
+        code: "invalid_text",
+        controlOutcome: "not-dispatched",
+      });
+      expect(transport).toHaveBeenCalledTimes(1);
+    }
+  },
+);
 
 it("keeps delegation flags on whole-row catalog updates and clears them with the role", () => {
   const workspaceId = "workspace";

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { SESSION_MESSAGE_LIMITS } from "@agentkib/web-client";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
@@ -119,6 +120,28 @@ describe("composer sending shortcuts", () => {
     localStorage.removeItem(followUpStorageKey);
     vi.unstubAllGlobals();
   });
+
+  it.each([false, true])(
+    "keeps a long Chinese draft and checks the host's message limit (%s)",
+    async (advertised) => {
+      doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
+      if (advertised)
+        doubles.session.access = {
+          ...doubles.session.access!,
+          messageTextLimitBytes: SESSION_MESSAGE_LIMITS.bytes,
+        };
+      const report = "长篇报告".repeat(50_000);
+      const { input } = renderComposer(report);
+      expect(input).not.toHaveAttribute("maxlength");
+      expect(input).toHaveValue(report);
+      const send = screen.getByRole("button", { name: "Send" });
+      if (advertised) expect(send).toBeEnabled();
+      else expect(send).toBeDisabled();
+      await act(async () => fireEvent.click(send));
+      expect(doubles.control).toHaveBeenCalledTimes(advertised ? 1 : 0);
+      expect(input).toHaveValue(advertised ? "" : report);
+    },
+  );
 
   it("submits Enter through the same form path as the send button", async () => {
     const { input, form } = renderComposer();

@@ -12,7 +12,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  RUNTIME_METHODS,
+  sessionRouteMessageLimit,
+} from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
@@ -257,6 +261,7 @@ function liveBody(
 ) {
   return {
     executionMode: "devin-print",
+    messageTextLimitBytes: sessionRouteMessageLimit("devin-print"),
     status: turn.running ? "running" : "idle",
     revision,
     turnId: turn.running ?? null,

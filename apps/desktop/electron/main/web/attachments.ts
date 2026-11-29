@@ -4,7 +4,9 @@ import {
   REMOTE_ERROR_CODES,
   SESSION_ATTACHMENT_LIMITS,
   SESSION_ATTACHMENT_RASTER_TYPES,
+  SESSION_MESSAGE_LIMITS,
   sessionAttachmentMarkdown,
+  sessionMessageFits,
   type ClaudeTerminalAttachmentInput,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
@@ -323,8 +325,9 @@ export class AttachmentStore {
     ids: unknown,
     text: string,
     format: AttachmentFormat = "codex",
+    limitBytes: number = SESSION_MESSAGE_LIMITS.bytes,
   ) {
-    return this.prepareInput(deviceId, sessionId, ids, text, format);
+    return this.prepareInput(deviceId, sessionId, ids, text, format, { limitBytes });
   }
   /** Persist references before dispatch; an unknown outcome must never be settled. */
   inputForAgent(
@@ -334,10 +337,11 @@ export class AttachmentStore {
     text: string,
     agent: AttachmentFormat,
     requestId: string,
+    limitBytes: number = SESSION_MESSAGE_LIMITS.bytes,
   ) {
     if (!requestId || requestId.length > 256)
       return Promise.reject(new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentRequest));
-    return this.prepareInput(deviceId, sessionId, ids, text, agent, requestId);
+    return this.prepareInput(deviceId, sessionId, ids, text, agent, { requestId, limitBytes });
   }
   /** The cwd comes from the Runtime's verified bridge binding, never from a client payload. */
   async inputForTerminal(
@@ -347,18 +351,15 @@ export class AttachmentStore {
     text: string,
     cwd: string,
     requestId: string,
+    limitBytes: number = SESSION_MESSAGE_LIMITS.bytes,
   ): Promise<ClaudeTerminalAttachmentInput> {
     if (!requestId || requestId.length > 256)
       throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentRequest);
-    const input = await this.prepareInput(
-      deviceId,
-      sessionId,
-      ids,
-      text,
-      "claude-terminal",
+    const input = await this.prepareInput(deviceId, sessionId, ids, text, "claude-terminal", {
       requestId,
-      cwd,
-    );
+      terminalCwd: cwd,
+      limitBytes,
+    });
     return { type: "claude-terminal-attachments", cwd, text: terminalMessage(input) };
   }
   /** Host-only recovery inventory; listing alone never releases references. */
@@ -425,8 +426,11 @@ export class AttachmentStore {
     ids: unknown,
     text: string,
     agent: AttachmentFormat,
-    requestId?: string,
-    terminalCwd?: string,
+    {
+      requestId,
+      terminalCwd,
+      limitBytes,
+    }: { requestId?: string; terminalCwd?: string; limitBytes: number },
   ) {
     return this.serialize(async () => {
       if (agent === "claude-terminal" && terminalCwd === undefined)
@@ -577,10 +581,16 @@ export class AttachmentStore {
               ...(agent === "codex" ? { text_elements: [] } : {}),
             });
         }
+        const expanded =
+          terminalCwd !== undefined
+            ? terminalMessage(input)
+            : input
+                .filter(({ type }) => type === "text")
+                .map(({ text }) => text)
+                .join("");
+        if (!sessionMessageFits(expanded, limitBytes))
+          throw new AttachmentError(413, REMOTE_ERROR_CODES.attachmentsTooLarge);
         if (terminalCwd !== undefined) {
-          const message = terminalMessage(input);
-          if (message.length > 16_000 || Buffer.byteLength(message) > 16_384)
-            throw new AttachmentError(413, REMOTE_ERROR_CODES.attachmentsTooLarge);
           // Record the workspace copies before the request pin. If pinning fails,
           // retry can safely reuse the already tracked copies.
           await this.save(

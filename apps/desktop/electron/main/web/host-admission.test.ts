@@ -300,6 +300,17 @@ async function fixture({
 }
 
 describe("host session-control admission by provider and device", () => {
+  it("accepts a 200,000-character Claude queue append with its original text", async () => {
+    const host = await fixture();
+    const device = await host.device("restricted");
+    const text = "始" + "中".repeat(199_998) + "终";
+    const append = await device.control(providers[1], "allowed", "queue-add", undefined, { text });
+    expect(append.status).toBe(200);
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({ operation: "queue-add", sessionId: "claude-code:allowed", text }),
+    ]);
+  });
+
   it.each([true, false])(
     "negotiates answer notes for paired clients when managed Claude is verified (%s)",
     async (verifiedClaudeManaged) => {

@@ -1,4 +1,4 @@
-import { MAX_MESSAGE_LENGTH } from "@agentkib/conversation-state";
+import { sessionMessageLimit } from "@agentkib/web-client";
 import {
   sessionProviderDeclaration,
   type Live,
@@ -563,7 +563,9 @@ export function SessionComposer({
   const attachmentIds = uploads.flatMap((item) => (item.result ? [item.result.id] : []));
   const resourceIds = resources.filter((item) => item.available).map((item) => item.id);
   const draft = composerValue;
-  const valid = ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0);
+  const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
+  const valid =
+    ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
   const queuePanel =
     current?.id === selected ? registeredSessionQueue(current.agent, provider) : undefined;
   const turnNotice = sessionTurnNotice({
@@ -875,7 +877,6 @@ export function SessionComposer({
           id: "message",
           "aria-label": t.message,
           value: composerValue,
-          maxLength: MAX_MESSAGE_LENGTH,
           onChange: (event) => setMessage(event.currentTarget.value),
           placeholder: planState.on
             ? copy.planPlaceholder

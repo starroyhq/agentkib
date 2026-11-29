@@ -103,7 +103,7 @@ import {
 } from "./rate-diagnostics";
 import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
 import { requestProjectAgent } from "./project-agent-request";
-import { HttpError } from "./http-error";
+import { HttpError, rejectAccessRead } from "./http-error";
 import { newPairingCode, tryPairingCode, type PairingCode } from "./pairing-code";
 import {
   continuationPreflightReason,
@@ -7096,7 +7096,9 @@ export class WebAccessService {
         );
       const historyAccess =
         device && !browser.ended && this.options.historyRequest
-          ? await this.historyAccessScope(hash)
+          ? await this.historyAccessScope(hash).catch((error: unknown) =>
+              rejectAccessRead(error, () => this.grant(hash)),
+            )
           : undefined;
       const directConnection =
         external && device && !browser.ended ? this.relay?.directConnection : undefined;

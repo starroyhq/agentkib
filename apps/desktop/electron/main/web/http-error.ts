@@ -1,4 +1,5 @@
-import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CONTRACT, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import { RuntimeUnavailableError } from "../runtime-host";
 
 export class HttpError extends Error {
   static fromContract(
@@ -16,4 +17,11 @@ export class HttpError extends Error {
   ) {
     super(code);
   }
+}
+
+export function rejectAccessRead(error: unknown, verifyGrant: () => void): never {
+  if (!(error instanceof RuntimeUnavailableError)) throw error;
+  verifyGrant();
+  const { code, http } = REMOTE_ERROR_CONTRACT.runtimeUnavailable;
+  throw new HttpError(http.overrides.accessRuntimeStarting, code, 1);
 }

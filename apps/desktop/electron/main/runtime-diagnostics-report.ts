@@ -13,15 +13,26 @@ const RECENT_STALLS = 50;
 const RECENT_FAILURES = 50;
 const RECENT_DELEGATION_PAUSES = 50;
 const RECENT_READ_DEADLINES = 50;
+const RECENT_EVENT_LOOP_DELAYS = 60;
 const REQUEST_GROUPS = 32;
 const REQUEST_OUTCOME_GROUPS = 128;
 
 type Stall = Extract<LocalRuntimeTraceRow, { kind: "stall" }>;
 type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
+type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
 type Sqlite = Extract<LocalRuntimeTraceRow, { kind: "sqlite" }>;
 type Push = Extract<LocalRuntimeTraceRow, { kind: "push" }>;
+type CatalogStage = Extract<LocalRuntimeTraceRow, { kind: "catalog-read-stage" }>["stage"];
+type CatalogInvalidation = Extract<LocalRuntimeTraceRow, { kind: "catalog-invalidation" }>;
+type CatalogRead = Extract<LocalRuntimeTraceRow, { kind: "catalog-read" }>;
+type CatalogStageSummary = {
+  stage: CatalogStage;
+  count: number;
+  totalDurationMs: number;
+  maxDurationMs: number;
+};
 type PushSummary = Pick<Push, "operation" | "outcome" | "count"> & {
   reason?: Extract<Push, { reason: string }>["reason"];
   retryAt?: number;
@@ -118,15 +129,23 @@ function keepRecent<T extends { at: number }>(samples: T[], sample: T, limit: nu
   }
 }
 
+function addCount<Key>(counts: Map<Key, number>, key: Key, count: number) {
+  counts.set(key, Math.min(Number.MAX_SAFE_INTEGER, (counts.get(key) ?? 0) + count));
+}
+
 export async function readRuntimeDiagnostics(dataDir: string) {
   const recentStalls: Stall[] = [];
   const recentFailures: FailureSample[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
+  const recentEventLoopDelays: EventLoopDelay[] = [];
   const requests = new Map<string, RequestSummary>();
   const requestOutcomes = new Map<string, RequestOutcomeSummary>();
   const sqlite = new Map<string, SqliteSummary>();
   const push = new Map<string, PushSummary>();
+  const catalogStages = new Map<CatalogStage, CatalogStageSummary>();
+  const catalogInvalidations = new Map<CatalogInvalidation["reason"], number>();
+  const catalogReads = new Map<CatalogRead["caller"], number>();
   const seenFiles = new Set<string>();
   const counts = {
     runtime: 0,
@@ -138,6 +157,10 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "delegation-pause": 0,
     "read-deadline": 0,
     "runtime-shell-environment": 0,
+    "catalog-read-stage": 0,
+    "catalog-invalidation": 0,
+    "catalog-read": 0,
+    "event-loop-delay": 0,
   };
   let ignoredLines = 0;
   let droppedRecords = 0;
@@ -173,6 +196,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentDelegationPauses, row, RECENT_DELEGATION_PAUSES);
         if (row.kind === "read-deadline")
           keepRecent(recentReadDeadlines, row, RECENT_READ_DEADLINES);
+        if (row.kind === "event-loop-delay")
+          keepRecent(recentEventLoopDelays, row, RECENT_EVENT_LOOP_DELAYS);
         if (row.kind === "dropped") droppedRecords += row.count;
         if (row.kind === "request") {
           const { method, operation, durationMs, stage, reason } = row;
@@ -207,6 +232,21 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           if (isGenericReason(reason)) genericReasonRequests++;
           if (isFailureOutcome(outcome))
             keepRecent(recentFailures, { at: row.at, ...dimensions, outcome }, RECENT_FAILURES);
+        } else if (row.kind === "catalog-read-stage") {
+          const summary = catalogStages.get(row.stage) ?? {
+            stage: row.stage,
+            count: 0,
+            totalDurationMs: 0,
+            maxDurationMs: 0,
+          };
+          summary.count++;
+          summary.totalDurationMs += row.durationMs;
+          summary.maxDurationMs = Math.max(summary.maxDurationMs, row.durationMs);
+          catalogStages.set(row.stage, summary);
+        } else if (row.kind === "catalog-invalidation") {
+          addCount(catalogInvalidations, row.reason, row.count);
+        } else if (row.kind === "catalog-read") {
+          addCount(catalogReads, row.caller, row.count);
         } else if (row.kind === "push") {
           const reason = row.outcome === "delivered" ? undefined : row.reason;
           const retryAt = row.outcome === "delivered" ? undefined : row.retryAt;
@@ -252,6 +292,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentFailures,
     recentDelegationPauses,
     recentReadDeadlines,
+    recentEventLoopDelays,
     trace: {
       filesRead: seenFiles.size,
       counts,
@@ -270,6 +311,11 @@ export async function readRuntimeDiagnostics(dataDir: string) {
       unclassifiedRequests,
       genericReasonRequests,
       partialRequests,
+      catalog: {
+        stages: [...catalogStages.values()],
+        invalidations: Object.fromEntries(catalogInvalidations),
+        reads: Object.fromEntries(catalogReads),
+      },
       sqlite: [...sqlite.values()],
       push: [...push.values()],
     },

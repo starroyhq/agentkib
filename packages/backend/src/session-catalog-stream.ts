@@ -1,6 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import {
+  catalogReadCaller,
+  finishCatalogReadStage,
+  recordCatalogInvalidation,
+  recordCatalogRead,
+  startCatalogReadStage,
+} from "./catalog-read-trace";
+import type { CatalogReadCaller } from "./catalog-read-trace";
+import type { ConversationReadStates } from "./conversation-read-state";
 import { parameters } from "./rpc";
 
 const CATALOG_SETTLE_MS = 2_500;
@@ -40,14 +49,29 @@ type CatalogPayload = typeof CATALOG_DOMAIN & { catalogPatch?: { updates: Catalo
 export function catalogRequestParams(params: RecordValue) {
   const assignmentScopeCheck =
     params.operation === "catalog" && params.assignmentScopeCheck === true;
-  if (params.operation !== "catalog" || (params.readerScope === undefined && !assignmentScopeCheck))
-    return { params, assignmentScopeCheck, readerScope: undefined };
+  if (
+    params.operation !== "catalog" ||
+    (params.readerScope === undefined &&
+      !assignmentScopeCheck &&
+      params.catalogCaller === undefined)
+  )
+    return { params, assignmentScopeCheck, readerScope: undefined, caller: undefined };
   const readerScope =
     params.readerScope === undefined
       ? undefined
       : parameters(z.object({ readerScope: z.string().min(1).max(512) }), params).readerScope;
-  const { readerScope: _scope, assignmentScopeCheck: _assignment, ...unscoped } = params;
-  return { params: unscoped, assignmentScopeCheck, readerScope };
+  const {
+    readerScope: _scope,
+    assignmentScopeCheck: _assignment,
+    catalogCaller,
+    ...unscoped
+  } = params;
+  return {
+    params: unscoped,
+    assignmentScopeCheck,
+    readerScope,
+    caller: catalogReadCaller(catalogCaller),
+  };
 }
 
 /** Only share overlapping projections. Readers arriving after a mutation wait for a fresh one. */
@@ -61,7 +85,8 @@ export class SessionCatalogRead {
     this.#revision += 1;
   }
 
-  read<T>(read: () => Promise<T>, fresh = false): Promise<T> {
+  read<T>(read: () => Promise<T>, fresh = false, caller?: CatalogReadCaller): Promise<T> {
+    recordCatalogRead(caller ?? (fresh ? "scope-fallback" : "ui-refresh"));
     // A new scope check needs a fresh projection, but does not change the underlying catalog.
     if (fresh) this.#generation += 1;
     return this.#read(read, fresh);
@@ -97,6 +122,18 @@ export class SessionCatalogRead {
 
 export function isCatalogRecord(value: unknown): value is RecordValue {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function projectCatalogReadState(
+  value: unknown,
+  readerScope: string | undefined,
+  readStates: ConversationReadStates,
+): unknown {
+  if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
+  const startedAt = startCatalogReadStage();
+  const result = { ...value, sessions: readStates.project(value.sessions, readerScope) };
+  finishCatalogReadStage("projection", startedAt);
+  return result;
 }
 
 export function afterCatalogMutation(
@@ -226,7 +263,12 @@ function patch(updates: CatalogUpdate[]): CatalogPayload {
   const payload = { ...CATALOG_DOMAIN, catalogPatch: { updates } };
   return Buffer.byteLength(JSON.stringify(payload)) <= MAX_CATALOG_PATCH_BYTES
     ? payload
-    : CATALOG_DOMAIN;
+    : patchLimit();
+}
+
+function patchLimit(): typeof CATALOG_DOMAIN {
+  recordCatalogInvalidation("patch-limit");
+  return CATALOG_DOMAIN;
 }
 
 /** Known runtime states change only their existing row. Discovery and scoped fields still reconcile. */
@@ -266,11 +308,14 @@ export class SessionCatalogStream {
     if (isDeepStrictEqual(previous, continuation)) return;
     // External activity also carries a verified native turn identity. Reconcile
     // before replacing it with a different owner or dropping the external turn.
-    if (
-      row.externalTurn ||
-      (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES)
-    ) {
-      this.invalidate(undefined, !row.externalTurn);
+    if (row.externalTurn) {
+      recordCatalogInvalidation("session-publish");
+      this.invalidate(undefined, false);
+      return;
+    }
+    if (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES) {
+      recordCatalogInvalidation("patch-limit");
+      this.invalidate();
       return;
     }
     if (isDeepStrictEqual(row.continuation, continuation)) this.#updates.delete(sessionId);
@@ -346,7 +391,7 @@ export class SessionCatalogStream {
       const update = rowUpdate(row, fields ?? { row });
       if (!update) return CATALOG_DOMAIN;
       updates.push(update);
-      if (updates.length > MAX_CATALOG_UPDATES) return CATALOG_DOMAIN;
+      if (updates.length > MAX_CATALOG_UPDATES) return patchLimit();
     }
     for (const row of byId.values()) {
       // Omitted rows in an incomplete projection cannot prove deletion.
@@ -363,7 +408,8 @@ export class SessionCatalogStream {
       )
         return CATALOG_DOMAIN;
       const update = rowUpdate(row, { removed: true } as const);
-      if (!update || updates.length === MAX_CATALOG_UPDATES) return CATALOG_DOMAIN;
+      if (!update) return CATALOG_DOMAIN;
+      if (updates.length === MAX_CATALOG_UPDATES) return patchLimit();
       updates.push(update);
     }
     if (updates.length) return patch(updates);

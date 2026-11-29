@@ -11,6 +11,11 @@ import {
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import { TypeScriptBackend } from "./index";
+import {
+  catalogReadTraceEnabled,
+  finishCatalogReadStage,
+  startCatalogReadStage,
+} from "./catalog-read-trace";
 import { startLocalRuntimeDiagnostics } from "./local-runtime-activity";
 import type { LocalRuntimeRequestObservation } from "./local-runtime-request-result";
 import {
@@ -117,9 +122,11 @@ async function assertNoLegacyRuntime(dataDir: string, environment: NodeJS.Proces
   });
 }
 
-function writeFrame(client: Client, message: unknown) {
+function writeFrame(client: Client, message: unknown, catalog = false) {
   if (client.socket.destroyed || client.socket.writableEnded) return;
+  const startedAt = catalog ? startCatalogReadStage() : undefined;
   const frame = `${JSON.stringify(message)}\n`;
+  if (catalog) finishCatalogReadStage("serialization", startedAt);
   if (client.socket.writableLength + Buffer.byteLength(frame) > MAX_FRAME_BYTES) {
     client.socket.destroy();
     return;
@@ -257,8 +264,8 @@ export async function serveLocalRuntime(
     observe: (observation: LocalRuntimeRequestObservation) => void,
   ) {
     const onAbort = () => observe("cancelled");
-    const respond = (reply: unknown) => {
-      writeFrame(client, reply);
+    const respond = (reply: unknown, catalog = false) => {
+      writeFrame(client, reply, catalog);
       return reply;
     };
     const incoming = record(value);
@@ -372,7 +379,13 @@ export async function serveLocalRuntime(
         subscriptions.set(subscriptionId, client);
       }
     }
-    return respond(reply);
+    const catalog =
+      !reply.error &&
+      catalogReadTraceEnabled() &&
+      (method === RUNTIME_METHODS.sessionRequest
+        ? record(record(params?.host)?.request)?.operation === "catalog"
+        : method === RUNTIME_METHODS.webRequest && params?.operation === "catalog");
+    return respond(reply, catalog);
   }
 
   function onClient(socket: Socket) {

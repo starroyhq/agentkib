@@ -149,7 +149,9 @@ import type { ConversationTaskSummary, ManagedActionResult } from "@agentkib/web
 import { projectTaskSummary } from "./task-summary";
 import {
   acceptsGzip,
+  canShareCatalogRequest,
   CatalogChanges,
+  catalogReadRequest,
   projectCatalogReadScope,
   projectRemoteCatalog,
   scopeCatalogPatch,
@@ -6607,10 +6609,7 @@ export class WebAccessService {
     const read = this.requestSession(
       catalog ? { ...(params as Record<string, unknown>), readerScope } : params,
     );
-    if (
-      snapshotField(params, "operation") === "catalog" &&
-      Object.keys(params as object).length === 1
-    ) {
+    if (catalog && canShareCatalogRequest(params as object)) {
       const flight = { boot: this.bootId, readerScope, read };
       this.catalogFlight = flight;
       const release = () => {
@@ -6638,7 +6637,7 @@ export class WebAccessService {
   private async scopeCatalog(reserved = false): Promise<unknown> {
     const flight = this.catalogFlight;
     if (!flight || flight.boot !== this.bootId || flight.readerScope !== this.readerScope())
-      return this.runtime({ operation: "catalog" }, undefined, reserved);
+      return this.runtime(catalogReadRequest("scope-fallback"), undefined, reserved);
     if (!reserved && this.admission)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     return this.runtime({ operation: "catalog" }, flight.read, reserved);
@@ -6651,7 +6650,7 @@ export class WebAccessService {
     const readerScope = this.readerScope();
     const device = this.grant(hash);
     // A stream invalidation must observe a read started after that notification.
-    const source = catalog ?? (await this.runtime({ operation: "catalog" }));
+    const source = catalog ?? (await this.runtime(catalogReadRequest("task-summary")));
     const access = await this.historyAccessScope(hash);
     const current = this.grant(hash);
     if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
@@ -6672,7 +6671,7 @@ export class WebAccessService {
     const device = this.grant(hash);
     const readerScope = this.readerScope();
     const boot = this.bootId;
-    const catalog = sessions ? undefined : await this.runtime({ operation: "catalog" });
+    const catalog = sessions ? undefined : await this.runtime(catalogReadRequest("task-summary"));
     const catalogRows = snapshotField(catalog, "sessions") as
       | NotificationActivitySession[]
       | undefined;
@@ -9286,7 +9285,8 @@ export class WebAccessService {
       return;
     }
     let params: Record<string, unknown>;
-    if (path === REMOTE_ROUTE.catalog) params = { operation: "catalog" };
+    if (path === REMOTE_ROUTE.catalog)
+      params = catalogReadRequest(hash === "desktop-local" ? "ui-refresh" : "remote");
     else if (path === REMOTE_ROUTE.events) {
       const limit = Number(url.searchParams.get("limit") || 50);
       if (!Number.isInteger(limit) || limit < 1 || limit > 50)

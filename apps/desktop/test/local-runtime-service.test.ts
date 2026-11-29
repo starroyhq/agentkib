@@ -507,6 +507,17 @@ describe("shared local runtime service", () => {
     const runtime = await fixture();
     const desktop = await runtime.attach("private-device-name");
     await desktop.request(RUNTIME_METHODS.listScanRoots);
+    await desktop.request(RUNTIME_METHODS.sessionRequest, {
+      host: {
+        request: {
+          operation: "catalog",
+          readerScope: "account:private-reader",
+          catalogCaller: "remote",
+        },
+      },
+    });
+    await desktop.request(RUNTIME_METHODS.sessionsSubscribe, { sessionId: "" });
+    await desktop.request(RUNTIME_METHODS.claudeManaged, { operation: "schedule-list" });
     await expect(
       desktop.request(RUNTIME_METHODS.sessionRequest, {
         operation: "live",
@@ -522,10 +533,33 @@ describe("shared local runtime service", () => {
     expect(rows).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ kind: "runtime", state: "started" }),
+        expect.objectContaining({ kind: "catalog-read", caller: "remote", count: 1 }),
+        expect.objectContaining({ kind: "catalog-read", caller: "stream-reconcile", count: 1 }),
+        ...[
+          "ledger",
+          "index-rows",
+          "aliases",
+          "external-turns",
+          "claude-records",
+          "projection",
+          "serialization",
+        ].map((stage) =>
+          expect.objectContaining({
+            kind: "catalog-read-stage",
+            stage,
+            durationMs: expect.any(Number),
+          }),
+        ),
         expect.objectContaining({
           kind: "request",
           method: RUNTIME_METHODS.listScanRoots,
           lane: "read",
+          outcome: "completed",
+        }),
+        expect.objectContaining({
+          kind: "request",
+          method: RUNTIME_METHODS.claudeManaged,
+          operation: "schedule-list",
           outcome: "completed",
         }),
         expect.objectContaining({
@@ -538,7 +572,12 @@ describe("shared local runtime service", () => {
         }),
       ]),
     );
-    for (const value of ["private-device-name", "synthetic-missing-session", runtime.dataDir])
+    for (const value of [
+      "private-device-name",
+      "private-reader",
+      "synthetic-missing-session",
+      runtime.dataDir,
+    ])
       expect(contents).not.toContain(value);
     expect(rows.filter((row) => row.kind === "request").every((row) => !row.session)).toBe(true);
   });

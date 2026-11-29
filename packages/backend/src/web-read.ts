@@ -25,6 +25,7 @@ import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
 import { CATALOG_CHECKOUT_TIMEOUT_MS } from "./catalog-checkout-work";
+import { finishCatalogReadStage, startCatalogReadStage } from "./catalog-read-trace";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
 import {
@@ -736,6 +737,7 @@ export class WebReadRequests {
       directories: catalogCheckoutDirectories(this.store, rows),
       codexHome: checkoutCodexHome(this.environment),
     };
+    const startedAt = startCatalogReadStage();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const expired = new Promise<undefined>((resolve) => {
@@ -757,6 +759,7 @@ export class WebReadRequests {
       throw error;
     } finally {
       clearTimeout(timer);
+      finishCatalogReadStage("git", startedAt);
     }
   }
 
@@ -851,10 +854,12 @@ export class WebReadRequests {
     const generation = this.indexGeneration();
     const enabled = indexEnabled(this.dataDir);
     if (request.operation === "catalog") {
+      const ledgerStartedAt = startCatalogReadStage();
       const catalog = readManagedCatalog(this.dataDir);
       const managed = catalog.records.filter((record) =>
         hasManagedCatalogWorkspace(this.store, record),
       );
+      finishCatalogReadStage("ledger", ledgerStartedAt);
       const allWorkspaces = this.store.listWorkspaces() as Array<{
         id: string;
         name: string;
@@ -883,6 +888,7 @@ export class WebReadRequests {
           taskSummarySourceCoverage: sourceCoverage(),
         };
       const sessionRows: unknown[] = [];
+      const indexStartedAt = startCatalogReadStage();
       if (enabled)
         for (const workspace of allWorkspaces) {
           sessionRows.push(
@@ -892,18 +898,22 @@ export class WebReadRequests {
           );
           if (sessionRows.length > 20_000) throw new Error("response-too-large");
         }
+      finishCatalogReadStage("index-rows", indexStartedAt);
       const registrations = catalogWorkspaceRegistrations(this.store);
       const registered = new Set(registrations.map(({ id }) => id));
       const managedWorkspaceIds = new Set(managed.map((record) => record.workspace_id));
       const workspaces = allWorkspaces.filter(
         (workspace) => enabled || managedWorkspaceIds.has(workspace.id),
       );
+      const aliasesStartedAt = startCatalogReadStage();
       const { aliases: aliasesByOwner, nativeByOwner } = await managedCatalogProjection(
         this.store,
         this.sessions,
         catalog,
       );
       const aliases = new Set([...aliasesByOwner.values()].flatMap((owned) => [...owned]));
+      finishCatalogReadStage("aliases", aliasesStartedAt);
+      const projectRowsStartedAt = startCatalogReadStage();
       const sessions = sessionRows.filter(
         (session): session is { id: string; workspace_id: string } => {
           if (!isSessionSummary(session)) return false;
@@ -922,12 +932,20 @@ export class WebReadRequests {
         taskSummarySourceCoverage.sources,
         registered,
       );
+      finishCatalogReadStage("projection", projectRowsStartedAt);
       if (this.indexGeneration() !== generation || indexEnabled(this.dataDir) !== enabled)
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      const turnsStartedAt = startCatalogReadStage();
+      const turnsPending = this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled);
+      if (turnsStartedAt !== undefined) {
+        const finish = () => finishCatalogReadStage("external-turns", turnsStartedAt);
+        void turnsPending.then(finish, finish);
+      }
       const [externalTurns, checkouts] = await Promise.all([
-        this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled),
+        turnsPending,
         this.#catalogCheckoutFacts(registrations, sessions, checkoutDeadline),
       ]);
+      const projectResponseStartedAt = startCatalogReadStage();
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
       const paths = new Map(registrations.map(({ id, path }) => [id, path]));
@@ -940,7 +958,7 @@ export class WebReadRequests {
         codexRuntime: runtime,
         codexExternalTurns: externalTurns,
       };
-      return {
+      const response = {
         codexRuntimeReason:
           runtime?.reason === REMOTE_ERROR_CODES.codexCliVersionTooOld ? runtime.reason : null,
         complete: catalog.complete && incompleteSources.length === 0,
@@ -967,6 +985,8 @@ export class WebReadRequests {
         }),
         indexEnabled: enabled || managed.length > 0,
       };
+      finishCatalogReadStage("projection", projectResponseStartedAt);
+      return response;
     }
 
     if (!enabled) throw new Error("index-disabled");

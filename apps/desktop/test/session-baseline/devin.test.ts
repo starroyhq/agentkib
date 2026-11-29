@@ -18,6 +18,7 @@ import {
   sessionRouteMessageLimit,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_ACP_PROMPT_BYTES } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import { DevinSessionSettings } from "../../../../packages/backend/src/agents/devin/devin-session-settings";
@@ -346,6 +347,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       status: 200,
       body: {
         available: true,
+        messageTextLimitBytes: MAX_ACP_PROMPT_BYTES,
         workspaces: [{ id: workspaceId, name: "Offline workspace" }],
         provider: {
           create: { mode: "with-first-message", catalogScope: "workspace" },

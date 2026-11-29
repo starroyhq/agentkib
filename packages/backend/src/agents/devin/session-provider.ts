@@ -55,6 +55,7 @@ import { devinLimitReset, readDevinUsage, type DevinUsageWindow } from "./devin-
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
 import {
   DEVIN_EXECUTION_MODE,
+  DEVIN_MAX_PROMPT_BYTES,
   DEVIN_MODEL_EFFORTS,
   DEVIN_PERMISSION_MODES,
   DevinManagedRunner,

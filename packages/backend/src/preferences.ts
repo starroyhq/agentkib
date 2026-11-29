@@ -20,12 +20,31 @@ export function readPreferences(dataDir: string): Record<string, unknown> {
   }
 }
 
+/** The indexed session scope is unavailable if its persisted preference cannot be verified. */
+export function indexedSessionScopeEnabled(dataDir: string): boolean {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path.join(dataDir, "preferences.json"), "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw new Error("index-disabled");
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error("index-disabled");
+  const enabled = (value as Record<string, unknown>).session_index_enabled;
+  return enabled === undefined || enabled === true;
+}
+
 /** Callers serialize updates to preferences.json through the TypeScript owner. */
 export function writePreference(dataDir: string, key: string, value: unknown): void {
   writePreferences(dataDir, { [key]: value });
 }
 
-export function writePreferences(dataDir: string, changes: Record<string, unknown>): void {
+export function writePreferences(
+  dataDir: string,
+  changes: Record<string, unknown>,
+  onReplaced?: () => void,
+): void {
   const preferences = { ...readPreferences(dataDir), ...changes };
   mkdirSync(dataDir, { recursive: true });
   const destination = path.join(dataDir, "preferences.json");
@@ -33,6 +52,7 @@ export function writePreferences(dataDir: string, changes: Record<string, unknow
   try {
     writeFileSync(temporary, `${JSON.stringify(preferences, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, destination);
+    onReplaced?.();
   } finally {
     rmSync(temporary, { force: true });
   }

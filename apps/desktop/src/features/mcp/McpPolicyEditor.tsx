@@ -2,6 +2,7 @@ import { McpChoice } from "@/features/mcp/McpControls";
 import { SelectItem } from "@agentkib/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type {
   McpAgent,
   McpToolPolicyRule,
@@ -13,6 +14,7 @@ import { MCP_MANAGED_AGENTS } from "./mcp-targets";
 import { useI18n } from "@/core/useI18n";
 import { Button } from "@agentkib/ui/button";
 import { McpRuntimeProbe } from "./McpRuntimeProbe";
+import { isMcpReadQueueFull, mcpReadQueryOptions } from "./mcp-read";
 
 export function McpPolicyEditor({
   project,
@@ -34,28 +36,30 @@ export function McpPolicyEditor({
   const dirty = useRef(false);
   const active = useRef(true),
     pending = useRef(false);
+  const policy = useQuery({
+    queryKey: ["mcp", "policy", project, revision],
+    queryFn: ({ signal }) => {
+      signal.throwIfAborted();
+      return api.getMcpPolicy({ project });
+    },
+    ...mcpReadQueryOptions,
+  });
   useEffect(() => {
     active.current = true;
-    let cancelled = false;
-
-    void api
-      .getMcpPolicy({ project })
-      .then((value) => {
-        if (!cancelled) {
-          setSnapshot((previous) =>
-            dirty.current && previous ? { ...value, revision: previous.revision } : value,
-          );
-          if (!dirty.current) setRules(value.rules);
-        }
-      })
-      .catch((reason) => {
-        if (!cancelled) setError(localizeMessage(reason));
-      });
     return () => {
-      cancelled = true;
       active.current = false;
     };
-  }, [project, revision, localizeMessage]);
+  }, []);
+  useEffect(() => {
+    const value = policy.data;
+    if (!value) return;
+    setSnapshot((previous) =>
+      dirty.current && previous ? { ...value, revision: previous.revision } : value,
+    );
+    if (!dirty.current) setRules(value.rules);
+  }, [policy.data]);
+  const readError = policy.isFetching ? undefined : policy.error;
+  const readBusy = isMcpReadQueueFull(readError);
   const entry = snapshot?.catalog.find((item) => item.server_id === serverId);
   const current = rules.find((rule) => rule.agent === agent && rule.server_id === serverId);
   const mode = current?.mode ?? "inherit";
@@ -97,6 +101,20 @@ export function McpPolicyEditor({
         <p role="alert" className="text-destructive-text">
           {error}
         </p>
+      )}
+      {readBusy ? (
+        <div role="status" className="grid justify-items-start gap-2 text-muted-foreground">
+          <p>{tr("mcp.manage.readBusy")}</p>
+          <Button variant="outline" onClick={() => void policy.refetch()}>
+            {tr("common.retry")}
+          </Button>
+        </div>
+      ) : (
+        readError != null && (
+          <p role="alert" className="text-destructive-text">
+            {localizeMessage(readError)}
+          </p>
+        )
       )}
       <div className="flex flex-wrap gap-3">
         <label>

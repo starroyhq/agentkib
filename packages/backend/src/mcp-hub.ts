@@ -139,13 +139,18 @@ export class McpHub {
     );
   }
 
+  connectionStatus() {
+    return { running: Boolean(this.#server?.listening), port: this.#settings.port };
+  }
+
   status() {
+    const { running, port } = this.connectionStatus();
     const statuses = this.manager.runtimes();
     const settings = this.#settings;
     return {
-      running: Boolean(this.#server?.listening),
+      running,
       bind_address: bindHost(settings),
-      port: settings.port,
+      port,
       lan_enabled: settings.lan_enabled,
       accessible_addresses: settings.lan_enabled
         ? accessibleAddresses(settings.port)

@@ -119,6 +119,7 @@ async function fixture() {
     (await sessions.list("claude-code", workspace)).sessions,
   );
   const id = store.sessions.id("claude-code", nativeId);
+  const attributionChanged = vi.fn();
   const owner = new ClaudeManagedReadOwner(
     store,
     sessions,
@@ -126,6 +127,7 @@ async function fixture() {
     root,
     environment,
     randomUUID(),
+    { publish: () => {}, alias: () => {}, attributionChanged },
   );
   cleanups.push(() => owner.shutdown());
   const live = () =>
@@ -172,6 +174,7 @@ async function fixture() {
     project,
     store,
     owner,
+    attributionChanged,
     id,
     nativeId,
     otherId,
@@ -199,6 +202,7 @@ describe.skipIf(process.platform === "win32")("Deleting a Claude Code session", 
     for (const file of f.artifacts) expect(existsSync(file), file).toBe(false);
     for (const file of f.kept) expect(existsSync(file), file).toBe(true);
     expect(f.store.sessions.get(f.id)).toBeNull();
+    expect(f.attributionChanged).not.toHaveBeenCalled();
   });
 
   it("deletes a continued session and AgentKib's record of it", async () => {
@@ -215,7 +219,9 @@ describe.skipIf(process.platform === "win32")("Deleting a Claude Code session", 
     });
     await expect.poll(async () => (await f.owner.live(f.id, true)).status).toBe("idle");
     expect(f.owner.hasManagedSession(f.id)).toBe(true);
+    expect(f.attributionChanged).toHaveBeenCalledOnce();
     expect(await f.remove()).toMatchObject({ accepted: true, deleted: true });
+    expect(f.attributionChanged).toHaveBeenCalledTimes(2);
     expect(f.owner.hasManagedSession(f.id)).toBe(false);
     expect(existsSync(path.join(f.root, "claude-managed", `${f.id}.json`))).toBe(false);
     expect(existsSync(f.transcript)).toBe(false);

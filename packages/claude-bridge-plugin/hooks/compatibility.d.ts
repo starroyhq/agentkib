@@ -6,6 +6,14 @@ export const CLAUDE_BRIDGE_COMPATIBILITY: Readonly<{
   capabilityVersion: 1;
 }>;
 export const CLAUDE_BRIDGE_REQUIRED_CAPABILITIES: readonly string[];
+export const CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE: "terminal-lease-refusals";
+export const CLAUDE_BRIDGE_LEASE_REFUSALS: readonly [
+  "held:writer-unconfirmed",
+  "held:lease-pending",
+  "held:input-pending",
+  "held:terminal-unverified",
+  "stale-instance",
+];
 export function claudeBridgeCompatibility(
   version: unknown,
 ): "verified" | "unverified" | "too-old" | "invalid";

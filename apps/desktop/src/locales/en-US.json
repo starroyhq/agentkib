@@ -2608,6 +2608,7 @@
   "mcp.manage.viewAllScopes": "View all scopes",
   "mcp.manage.targetScope": "Save to scope",
   "mcp.manage.chooseScope": "Choose a scope",
+  "mcp.manage.readBusy": "MCP busy",
   "mcp.manage.scopeReadFailed": "Could not read MCP services in {{scope}}",
   "mcp.manage.clearFilters": "Clear filters",
   "settings.integrationsTab": "Integrations",

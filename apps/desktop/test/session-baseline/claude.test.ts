@@ -439,12 +439,21 @@ describe.skipIf(process.platform === "win32")(
             completionObserved: false,
             ack: null,
           });
-          await expect(submit(request)).resolves.toEqual({
+          const retired = {
             accepted: false,
             completed: false,
             requestId: request.requestId,
+            sessionId,
             controlOutcome: "unknown",
             reason: "control-outcome-unconfirmed",
+            recovery: "orphaned-claude-command",
+          };
+          await expect(submit(request)).resolves.toEqual(retired);
+          await expect(submit(request)).resolves.toEqual(retired);
+          await expect(findReceipt(request.requestId)).resolves.toMatchObject({
+            status: "unknown",
+            completionObserved: false,
+            ack: retired,
           });
         } else {
           const ack = {

@@ -2608,6 +2608,7 @@
   "mcp.manage.viewAllScopes": "查看全部作用域",
   "mcp.manage.targetScope": "儲存至哪個作用域",
   "mcp.manage.chooseScope": "選擇作用域",
+  "mcp.manage.readBusy": "MCP 忙碌",
   "mcp.manage.scopeReadFailed": "暫時無法讀取{{scope}}的 MCP 服務",
   "mcp.manage.clearFilters": "清除篩選",
   "settings.integrationsTab": "整合",

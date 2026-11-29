@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +16,7 @@ import * as supervisor from "../../../packages/backend/src/agents/claude/claude-
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import {
   ClaudeManagedRunnerProcess,
+  ClaudeUndispatchedError,
   type ClaudeRunnerOptions,
   type ClaudeRunnerSnapshot,
   type ClaudeRunnerTerminalResult,
@@ -131,6 +141,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       if(batch && steers.length < 2) return;
       finishReply([first], firstReply, 'First reply');
       lifecycle(first, 'completed');
+      if(mode === 'steer-rollover-exit-before-start') {
+        closeForegroundStream(1);
+        return;
+      }
       if(mode.startsWith('steer-rollover-no-start')) {
         if(mode.endsWith('completed-only')) for(const uuid of steers) lifecycle(uuid, 'completed');
         // Prove the child and frame reader are still live after omitting the start events.
@@ -181,10 +195,20 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         closeForegroundStream(3);
         return;
       }
-      if(mode === 'foreground-limit') {
+      if(mode === 'foreground-limit' || mode.startsWith('foreground-limit-native-exit')) {
         send({type:'rate_limit_event',rate_limit_info:{status:'rejected',rateLimitType:'five_hour',resetsAt:1800000000}});
         send({type:'result',subtype:'success',is_error:true,api_error:'usage_limit_reached',
           api_error_status:429,result:'Synthetic 5-hour limit reached',user_message_uuid:frame.uuid});
+        if(mode.endsWith('-descendant')) {
+          const child = require('node:child_process').spawn(process.execPath, ['-e',
+            "const fs=require('node:fs'), file=process.argv[1];" +
+            "setInterval(()=>{if(fs.existsSync(file)){fs.writeFileSync(file+'.done','');process.exit(0)}},20);" +
+            "setTimeout(()=>process.exit(0),10000);", process.env.PARITY_DESCENDANT_STOP],
+            {detached:true,stdio:'ignore'});
+          child.unref();
+          log({descendantPid:child.pid});
+        }
+        if(mode.startsWith('foreground-limit-native-exit')) process.stdout.write('', () => process.exit(1));
         return;
       }
       if(mode === 'foreground-result-and-exit') {
@@ -251,6 +275,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       PARITY_MODE: mode,
       PARITY_REPLY_IDS: JSON.stringify(nativeReplyIds),
       PARITY_ROLLOVER_GATE: path.join(root, "continue-steer"),
+      PARITY_DESCENDANT_STOP: path.join(root, "stop-descendant"),
     },
     (snapshot) => {
       for (const listener of listeners) listener(snapshot);
@@ -267,7 +292,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       },
     },
   );
-  cleanups.push(() => runner.shutdown());
+  let permitUnconfirmedCleanup = false;
+  cleanups.push(async () => {
+    try {
+      await runner.shutdown();
+    } catch (error) {
+      if (!permitUnconfirmedCleanup || !runner.cleanupError) throw error;
+    }
+  });
   const frames = () =>
     readFileSync(log, "utf8")
       .trim()
@@ -292,6 +324,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     observations,
     events,
     nativeReplyIds,
+    expectUnconfirmedCleanup: () => (permitUnconfirmedCleanup = true),
+    async releaseDescendant() {
+      const file = path.join(root, "stop-descendant");
+      writeFileSync(file, "");
+      await expect.poll(() => existsSync(`${file}.done`)).toBe(true);
+    },
     releaseRollover: () => writeFileSync(path.join(root, "continue-steer"), ""),
     waitForSnapshot,
     waitForResult,
@@ -891,6 +929,146 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       });
       expect(idle).not.toHaveProperty("exitedForegroundTurnId");
       expect(f.results).toHaveLength(1);
+    });
+
+    it.skipIf(process.platform !== "darwin")(
+      "refuses a new send before changing turn identity while the previous writer closes",
+      async () => {
+        const f = fixture("foreground-result-and-exit");
+        const entered = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        const terminate = MacOwnedProcessTree.prototype.terminate;
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
+            entered.resolve();
+            await finish.promise;
+            return terminate.call(this, child);
+          });
+        const first = randomUUID();
+        const next = randomUUID();
+        const dispatch = vi.fn();
+        const completed = f.waitForResult(first);
+        try {
+          await f.runner.send(f.executable, "run a foreground tool", first, 0);
+          await completed;
+          await entered.promise;
+          const closing = f.runner.snapshot();
+          expect(closing).toMatchObject({
+            turnId: first,
+            sendEnabled: false,
+            lastOutcome: "failed",
+          });
+          await expect(
+            f.runner.send(f.executable, "must not be dispatched", next, closing.revision, dispatch),
+          ).rejects.toBeInstanceOf(ClaudeUndispatchedError);
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(f.runner.snapshot()).toMatchObject({
+            turnId: first,
+            terminalResult: { turnId: first, success: false },
+          });
+          const closed = f.waitForSnapshot((row) => row.sendEnabled && !f.runner.hasWorker);
+          finish.resolve();
+          expect(await closed).toMatchObject({
+            turnId: first,
+            lastOutcome: "failed",
+            terminalResult: { turnId: first, success: false },
+          });
+          expect(
+            f
+              .frames()
+              .filter((row) => row.type === "user")
+              .map(({ uuid }) => uuid),
+          ).toEqual([first]);
+          expect(f.results.map(({ turnId }) => turnId)).toEqual([first]);
+        } finally {
+          finish.resolve();
+          cleanup.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([false, true])(
+      "retains the quota result after real macOS process.exit while tree proof is absent (descendant: %s)",
+      async (descendant) => {
+        const f = fixture(
+          descendant ? "foreground-limit-native-exit-descendant" : "foreground-limit-native-exit",
+        );
+        f.expectUnconfirmedCleanup();
+        const terminate = MacOwnedProcessTree.prototype.terminate;
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
+            if (child.exitCode === null && child.signalCode === null) await once(child, "close");
+            return terminate.call(this, child);
+          });
+        const first = randomUUID();
+        const completed = f.waitForResult(first);
+        const unresolvedOwner = f.waitForSnapshot(
+          (row) => row.reason?.startsWith("Claude process cleanup unconfirmed") === true,
+        );
+        try {
+          await f.runner.send(f.executable, "run a foreground tool", first, 0);
+          await completed;
+          const snapshot = await unresolvedOwner;
+          expect(snapshot).toMatchObject({
+            turnId: first,
+            sendEnabled: false,
+            lastOutcome: "failed",
+            terminalResult: { turnId: first, success: false },
+          });
+          expect(f.runner.state.usageLimit).toMatchObject({
+            kind: "five-hour",
+            resetsAt: 1_800_000_000_000,
+          });
+          expect(f.runner.hasWorker).toBe(true);
+          expect(snapshot.steeringRecovery).toBeUndefined();
+          await expect(
+            f.runner.send(
+              f.executable,
+              "must not start a replacement",
+              randomUUID(),
+              snapshot.revision,
+            ),
+          ).rejects.toBeInstanceOf(ClaudeUndispatchedError);
+          expect(f.results).toHaveLength(1);
+          expect(f.frames().filter((row) => row.args)).toHaveLength(1);
+          if (descendant) {
+            const id = f.frames().find((row) => row.descendantPid)?.descendantPid;
+            expect(id).toBeTypeOf("number");
+            expect(() => process.kill(id, 0)).not.toThrow();
+          }
+        } finally {
+          cleanup.mockRestore();
+          if (descendant && f.frames().some((row) => row.descendantPid))
+            await f.releaseDescendant();
+        }
+      },
+      15_000,
+    );
+
+    it("keeps an unstarted steering input after the previous turn completed and the writer exited", async () => {
+      const f = fixture("steer-rollover-exit-before-start");
+      const first = randomUUID();
+      const next = randomUUID();
+      const ready = f.waitForSnapshot((snapshot) => snapshot.streamText === "First reply");
+      const completed = f.waitForResult(first);
+      await f.runner.send(f.executable, "opener", first, 0);
+      await ready;
+      const exited = f.waitForSnapshot((row) => row.steeringRecovery !== undefined);
+      await f.runner.steer("next input", next, first, f.runner.snapshot().revision);
+      await completed;
+      expect(await exited).toMatchObject({
+        turnId: first,
+        status: "outcome-unknown",
+        reason: "claude-steering-start-unconfirmed",
+        lastOutcome: "succeeded",
+        terminalResult: { turnId: first, success: true },
+        pendingSteeringIds: [next],
+        steeringRecovery: { version: 1, inputIds: [next] },
+      });
+      expect(f.results.map(({ turnId }) => turnId)).toEqual([first]);
+      expect(f.runner.hasWorker).toBe(false);
     });
 
     it("releases a foreground turn after verified process exit without confirming its receipt", async () => {

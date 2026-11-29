@@ -15,6 +15,7 @@ import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-executio
 import { terminationCodeOf } from "./claude-frame-policy";
 import { validClaudeDeviceId } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
+import type { ClaudeRunnerSnapshot } from "./claude-managed-runner";
 import { uuidPattern } from "./claude-quit-evidence";
 import {
   readClaudeManagedCompletion,
@@ -54,6 +55,14 @@ export function readClaudeReconcileRequest(value: Record<string, unknown>, bootI
 
 export const ORPHANED_CLAUDE_COMMAND = "orphaned-claude-command";
 
+/** An idle runner can still carry the previous request's result after a failed write. */
+export function completedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): boolean {
+  const { status, turnId, terminalResult, lastOutcome, exitedForegroundTurnId } = snapshot;
+  if (!turnId || exitedForegroundTurnId === turnId) return false;
+  if (terminalResult) return terminalResult.turnId === turnId;
+  return status === "idle" && lastOutcome === "cancelled";
+}
+
 const legacyForegroundResult =
   /^claude-protocol-violation: Claude result with unresolved foreground tasks(?: \(Claude Code [\d.]+, newer than the [\d.]+ AgentKib verified\))?$/;
 
@@ -87,7 +96,8 @@ function confirmedSteeringInputs(record: ClaudeRecord | null): string[] | undefi
   if (record?.snapshot.status !== "outcome-unknown") return;
   const { steeringRecovery, pendingSteeringIds, reason } = record.snapshot;
   if (
-    terminationCodeOf(reason) !== "claude-unrequested-turn" ||
+    (terminationCodeOf(reason) !== "claude-unrequested-turn" &&
+      reason !== "claude-steering-start-unconfirmed") ||
     !steeringRecovery ||
     typeof steeringRecovery !== "object" ||
     !("version" in steeringRecovery) ||
@@ -482,6 +492,7 @@ export async function reconcileColdClaudeSession(
     record.snapshot,
     proof ? (turnId ?? null) : null,
   );
+  delete settled.exitedForegroundTurnId;
   if (failure && failedTurnId) {
     settled.lastOutcome = "failed";
     options.onFailedTurn?.(failedTurnId, failure.usageLimit);
@@ -489,6 +500,19 @@ export async function reconcileColdClaudeSession(
   if (steeringIds) {
     delete settled.pendingSteeringIds;
     delete settled.steeringRecovery;
+    const opener = record.snapshot.turnId;
+    const result = record.snapshot.terminalResult;
+    if (
+      typeof opener === "string" &&
+      record.completedRequests.includes(opener) &&
+      result &&
+      typeof result === "object" &&
+      "turnId" in result &&
+      result.turnId === opener
+    ) {
+      settled.turnId = opener;
+      settled.lastOutcome = record.snapshot.lastOutcome;
+    }
   }
   record.snapshot =
     record.snapshot.status === "idle"

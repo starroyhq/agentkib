@@ -12,10 +12,12 @@ import {
 import {
   claudeHasColdRecovery,
   claudeReconcileBlockReason,
+  completedClaudeRunnerTurn,
   reconcileColdClaudeSession,
   retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
 } from "../../../packages/backend/src/agents/claude/claude-reconcile";
+import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import {
   writeClaudeRecord,
   type ClaudeRecord,
@@ -33,6 +35,25 @@ import {
 import { canonicalize } from "../../../packages/backend/src/paths";
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { startBackend, startHost } from "./session-baseline/harness";
+
+it("credits an existing terminal result only to its own request", () => {
+  const state = new ClaudeRunnerState(randomUUID());
+  const old = randomUUID();
+  state.turnId = randomUUID();
+  state.terminalResult = {
+    turnId: old,
+    success: true,
+    subtype: "success",
+    terminalReason: null,
+    usage: null,
+    modelUsage: null,
+    costUsd: null,
+  };
+  expect(completedClaudeRunnerTurn(state.snapshot())).toBe(false);
+  state.turnId = old;
+  state.status = "outcome-unknown";
+  expect(completedClaudeRunnerTurn(state.snapshot())).toBe(true);
+});
 
 it("claims the reconcile request before releasing either session's fence", async () => {
   const data = mkdtempSync(join(tmpdir(), "claude-reconcile-"));

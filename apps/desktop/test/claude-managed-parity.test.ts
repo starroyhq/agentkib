@@ -80,6 +80,19 @@ const result = (ids=[]) => send({type:'result',subtype:'success',
   ...(mode==='missing-usage'?{}:{usage:{input_tokens:10,output_tokens:5}}),modelUsage:{'fixture-model':{contextWindow:100}},
   ...(ids.length?{user_message_uuid:ids.at(-1),user_message_uuids:ids}:{}),
 });
+const afterInputGate = (uuid, ready) => {
+ const gate = process.env.PARITY_RESULT_GATE + '.' + uuid;
+ const release = () => {
+  if(!fs.existsSync(gate)) return;
+  watching.close();
+  ready();
+ };
+ const watching = fs.watch(require('node:path').dirname(gate),{persistent:false},release);
+ fs.writeFileSync(gate+'.ready','ready');
+ release();
+};
+// Close the stream with a live root so the host can capture and reap its whole process tree.
+const finishWithoutResult = uuid => afterInputGate(uuid, () => process.stdout.end());
 let firstSteerTurn;
 const args = process.argv.slice(2);
 const autoHandover = JSON.parse(process.env.PARITY_AUTO_HANDOVER || 'null');
@@ -119,11 +132,26 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
        ...(['effort-models','stage-next-settings'].includes(process.env.PARITY_MODE)?[{value:'fixture-low-model',displayName:'Low effort fixture',supportedEffortLevels:['low']}]:[])],commands:[{name:'fixture-skill',description:'Project fixture'},{name:'not-installed'}],
     current_permission_mode:startupPermission}:{}}}),frame.request.subtype==='initialize'?Number(process.env.PARITY_INIT_DELAY):0);
  } else if(frame.type==='user') {
+  if(mode==='steer-exit' && frame.priority) {
+   lifecycle(frame.uuid,'queued');
+   result([firstSteerTurn]);
+   lifecycle(firstSteerTurn,'completed');
+   finishWithoutResult(frame.uuid);
+   return;
+  }
   const assistant=crypto.randomUUID();
   const file=process.env.CLAUDE_CONFIG_DIR+'/'+frame.session_id+'.jsonl';
   const previous=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant').at(-1)?.uuid:undefined;
   fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
-  const steering = mode==='steer' || mode==='steer-rollover';
+  if(mode==='foreground-queue-exit' && frame.message.content==='Run a queued foreground tool') {
+   send({type:'assistant',parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',
+     content:[{type:'tool_use',id:'toolu_foreground',name:'Bash',input:{command:'echo fixture'}}]}});
+   send({type:'system',subtype:'task_started',task_type:'local_bash',task_id:'foreground-task',
+     tool_use_id:'toolu_foreground',is_backgrounded:false});
+   finishWithoutResult(frame.uuid);
+   return;
+  }
+  const steering = mode==='steer' || mode==='steer-rollover' || mode==='steer-exit';
   if(steering) {
    lifecycle(frame.uuid,'queued');
    if(!frame.priority) {
@@ -145,17 +173,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
-  if(mode==='steer-rollover' || mode==='queue-append') {
-   const gate = mode==='queue-append'
-    ? process.env.PARITY_RESULT_GATE+'.'+frame.uuid
-    : process.env.PARITY_RESULT_GATE;
+  if(mode==='queue-append') afterInputGate(frame.uuid, finish);
+  else if(mode==='steer-rollover') {
+   const gate = process.env.PARITY_RESULT_GATE;
    const release = () => {
     if(!fs.existsSync(gate)) return;
     watching.close();
     finish();
    };
    const watching = fs.watch(require('node:path').dirname(gate),{persistent:false},release);
-   if(mode==='queue-append') fs.writeFileSync(gate+'.ready','ready');
    release();
   } else if(['steer','stage-next-settings'].includes(mode)) { const timer=setInterval(()=>{if(fs.existsSync(process.env.PARITY_RESULT_GATE)){clearInterval(timer);finish();}},10).unref(); } else finish();
  }
@@ -3080,6 +3106,142 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       expect(f.frames()).toEqual(before);
     });
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps a dispatched queue item for reconciliation when the writer exits without a result",
+      async () => {
+        const exited = deferred<void>();
+        const f = fixture("2.1.332", 0, "foreground-queue-exit", (live) => {
+          if (live.exitedForegroundTurnId) exited.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", {
+          text: "Run a queued foreground tool",
+        });
+        const remaining = await control(f.owner, sessionId, "queue-add", { text: "Keep waiting" });
+        const permit = await prepare(f.owner, sessionId);
+        const { requestId, deviceId } = permit;
+        const read = () => readControlReceipt(f.root, { requestId, deviceId });
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const work = () => host.read(sessionId).work;
+        expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true, completed: false });
+        await f.waitForResultGate(requestId);
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId, status: "dispatched" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        f.releaseResult(requestId);
+        await exited.promise;
+        expect(await f.owner.receipt(read(), deviceId)).toMatchObject({
+          requestId,
+          status: "accepted",
+          completionObserved: false,
+        });
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId, status: "unknown" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        expect((await next(f.owner, sessionId)).next).toBeNull();
+
+        expect(
+          await f.owner.request({
+            operation: "reconcile",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId,
+          }),
+        ).toMatchObject({ reconciled: true });
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId, status: "cancelled" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        expect(
+          f
+            .frames()
+            .filter((frame) => frame.type === "user")
+            .map((frame) => frame.uuid),
+        ).toEqual([requestId]);
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each(["steer", "queue-steer"])(
+      "retains the accepted %s until reconciliation when its opener finishes before exit",
+      async (operation) => {
+        const exited = deferred<void>();
+        const f = fixture("2.1.332", 0, "steer-exit", (live) => {
+          if (live.reason === "control-outcome-unconfirmed") exited.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const openerId = randomUUID();
+        const requestId = randomUUID();
+        const deviceId = "browser-device-a";
+        const text = "Wait for the next turn";
+        await control(f.owner, sessionId, "send", { requestId: openerId, text: "Open a turn" });
+        const input =
+          operation === "steer"
+            ? { turnId: openerId, text }
+            : {
+                queuedSubmissionId: (await control(f.owner, sessionId, "queue-add", { text }))
+                  .queuedSubmission.id,
+              };
+        expect(await control(f.owner, sessionId, operation, { requestId, ...input })).toMatchObject(
+          {
+            accepted: true,
+            completed: false,
+          },
+        );
+        await f.waitForResultGate(requestId);
+        f.releaseResult(requestId);
+        await exited.promise;
+        const metadata = () =>
+          JSON.parse(
+            readFileSync(path.join(f.root, "claude-managed", `${sessionId}.json`), "utf8"),
+          );
+        const read = (id: string) => readControlReceipt(f.root, { requestId: id, deviceId });
+        expect(metadata()).toMatchObject({
+          completedRequests: [openerId],
+          snapshot: {
+            terminalResult: { turnId: openerId, success: true },
+            pendingSteeringIds: [requestId],
+            steeringRecovery: { version: 1, inputIds: [requestId] },
+          },
+        });
+        expect(await f.owner.receipt(read(openerId), deviceId)).toMatchObject({
+          status: "accepted",
+          completionObserved: true,
+        });
+        expect(read(requestId)).toMatchObject({
+          operation,
+          status: "accepted",
+          completionObserved: false,
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-b" })).toEqual({
+          found: false,
+          requestId,
+        });
+
+        expect(
+          await f.owner.request({
+            operation: "reconcile",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId,
+          }),
+        ).toMatchObject({ reconciled: true });
+        expect(read(requestId)).toMatchObject({
+          operation,
+          status: "unknown",
+          completionObserved: false,
+        });
+        expect(metadata().completedRequests).toEqual([openerId]);
+        expect(
+          f
+            .frames()
+            .filter((frame) => frame.type === "user")
+            .map((frame) => frame.uuid),
+        ).toEqual([openerId, requestId]);
+      },
+    );
 
     it("steers a pending queue entry into the current turn once and keeps the remaining order", async () => {
       const f = fixture("2.1.286", 0, "steer");

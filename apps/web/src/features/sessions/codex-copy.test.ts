@@ -11,12 +11,12 @@ import { CLAUDE_COMMAND_REFUSALS } from "@agentkib/web-client";
 
 describe("Codex capability reasons", () => {
   const locales: Locale[] = ["zh-CN", "zh-Hant", "en-US", "ja-JP"];
-  it.each(locales)("explains unconfirmed fork settings with recovery guidance in %s", (locale) => {
+  it.each(locales)("explains unconfirmed fork settings concisely in %s", (locale) => {
     for (const reason of ["native-model-unconfirmed", "native-effort-unconfirmed"]) {
       const explanation = sessionReason(locale, reason);
       expect(explanation.technical).toBeUndefined();
       expect(explanation.text).not.toBe(sessionReason(locale).text);
-      expect(explanation.text).toContain("Codex");
+      expect(explanation.text.length).toBeGreaterThan(0);
     }
   });
   it.each([
@@ -71,10 +71,10 @@ describe("Codex capability reasons", () => {
   });
 
   it.each([
-    ["zh-CN", "Codex 版本未确认，仅供查看", "Codex 占用状态未确认，仅供查看"],
-    ["zh-Hant", "Codex 版本未確認，僅供查看", "Codex 佔用狀態未確認，僅供查看"],
-    ["en-US", "Codex version unconfirmed, read-only", "Codex usage unconfirmed, read-only"],
-    ["ja-JP", "Codex バージョン未確認（閲覧のみ）", "Codex の使用状況未確認（閲覧のみ）"],
+    ["zh-CN", "无法确认 Codex 版本", "无法确认占用状态"],
+    ["zh-Hant", "無法確認 Codex 版本", "無法確認使用狀態"],
+    ["en-US", "Could not verify Codex version", "Could not verify session ownership"],
+    ["ja-JP", "Codex のバージョンを確認できません", "使用状況を確認できません"],
   ] as const)(
     "keeps failed version and owner checks view only with short status phrases in %s",
     (locale, version, ownership) => {

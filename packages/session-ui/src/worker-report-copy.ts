@@ -134,7 +134,7 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
     noReply: "未记录回复",
     openSession: "查看会话",
     handleNow: "去处理",
-    verifyNow: "去核对",
+    verifyNow: "查看会话",
     omittedDetails: "部分较长的汇报已省略细节，完整记录在对应的 Worker 会话里。",
     questionPreview: "问题预览",
     expandMoreQuestions: (count) => `展开其余 ${count} 题`,
@@ -158,8 +158,8 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartRateLimit: "重启次数达上限",
       restartAccepted: "已发起重启",
       restartRefused: "重启被拒",
-      restartUnknown: "重启待核对",
-      restartUnconfirmedControl: "控制待核对",
+      restartUnknown: "重启结果未确认",
+      restartUnconfirmedControl: "结果未确认",
       offlineUser: "离线 · 需处理",
       offlineTemp: "暂时离线",
       recovered: "已恢复连接",
@@ -167,9 +167,9 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       usageLimit: "达到使用上限",
       interruptedContinued: "中断后已自动继续",
       interruptedNotContinued: "中断后未继续",
-      interruptedUnknown: "继续情况待核对",
+      interruptedUnknown: "结果未确认",
       deferredSent: "延迟消息已送达",
-      deferredRefused: "延迟消息被拒",
+      deferredRefused: "未发送",
       userIntervention: "你已直接介入",
     },
     descriptions: {
@@ -184,12 +184,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartUserOnly: "请手动重连或重启该会话后再继续。",
       restartRateLimit: (retryAt) =>
         retryAt
-          ? `近 1 小时已达 3 次重启上限，请手动核对（最早重试：${retryAt}）。`
-          : "近 1 小时已达 3 次重启上限，请手动核对。",
-      restartAccepted: "已发起重启，派发新任务前建议先核对状态。",
-      restartRefused: (reason) => (reason ? `重启被拒：${reason}。` : "重启被拒。"),
-      restartUnknown: "重启结果未确认（不会自动重试），请先核对会话状态。",
-      restartUnconfirmedControl: "存在未确认的控制操作（不会自动重发），请先核对会话状态。",
+          ? `近 1 小时已达 3 次重启上限（最早重试：${retryAt}）`
+          : "近 1 小时已达 3 次重启上限",
+      restartAccepted: "",
+      restartRefused: (reason) => (reason ? `重启被拒：${reason}` : "重启被拒"),
+      restartUnknown: "重启结果未确认",
+      restartUnconfirmedControl: "结果未确认",
       offlineUser: (duration, reason) =>
         [
           duration ? `已离线 ${duration}` : "当前已离线",
@@ -223,17 +223,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       interruptedNotContinued: (byUpgrade) =>
         byUpgrade ? "因 AgentKib 升级中断，尚未自动继续。" : "因 AgentKib 退出中断，尚未自动继续。",
       interruptedUnknown: (byUpgrade) =>
-        byUpgrade
-          ? "因 AgentKib 升级中断，是否自动继续待核对（不会自动重发）。"
-          : "因 AgentKib 退出中断，是否自动继续待核对（不会自动重发）。",
+        byUpgrade ? "因 AgentKib 升级中断，结果未确认" : "因 AgentKib 退出中断，结果未确认",
       deferredSent: (intervening) =>
         intervening
           ? "ChatGPT 释放会话后已送达待发消息；等待期间外部有新轮次。"
           : "ChatGPT 释放会话后已送达待发消息。",
-      deferredRefused: (reason) =>
-        reason
-          ? `等待 ChatGPT 释放的延迟消息被拒（${reason}）。`
-          : "等待 ChatGPT 释放的延迟消息被拒。",
+      deferredRefused: (reason) => (reason ? `未发送 · ${reason}` : "未发送"),
       userInterventionSend: "你直接向该 Worker 发送了消息。",
       userInterventionStop: "你直接停止了该 Worker 的当前轮次。",
       userInterventionGeneric: "你直接操作了该 Worker 会话。",
@@ -244,10 +239,10 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       "worker-not-running": "Worker 当前未运行",
       "session-unavailable": "会话暂不可用",
       "reset-unknown": "重置时间未知",
-      "control-outcome-unconfirmed": "上次控制结果待核对",
+      "control-outcome-unconfirmed": "结果未确认",
       "worker-restart-user-only": "需手动重连或重启",
       "worker-restart-rate-limit": "重启次数达上限",
-      "worker-restart-outcome-unknown": "重启结果待核对",
+      "worker-restart-outcome-unknown": "重启结果未确认",
     },
   },
   "zh-Hant": {
@@ -267,7 +262,7 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
     noReply: "未記錄回覆",
     openSession: "檢視對話",
     handleNow: "去處理",
-    verifyNow: "去核對",
+    verifyNow: "檢視對話",
     omittedDetails: "部分較長的回報已省略細節，完整記錄在對應的 Worker 對話裡。",
     questionPreview: "問題預覽",
     expandMoreQuestions: (count) => `展開其餘 ${count} 題`,
@@ -291,8 +286,8 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartRateLimit: "重啟次數達上限",
       restartAccepted: "已發起重啟",
       restartRefused: "重啟被拒",
-      restartUnknown: "重啟待核對",
-      restartUnconfirmedControl: "控制待核對",
+      restartUnknown: "重啟結果未確認",
+      restartUnconfirmedControl: "結果未確認",
       offlineUser: "離線 · 需處理",
       offlineTemp: "暫時離線",
       recovered: "已恢復連線",
@@ -300,9 +295,9 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       usageLimit: "達到使用上限",
       interruptedContinued: "中斷後已自動繼續",
       interruptedNotContinued: "中斷後未繼續",
-      interruptedUnknown: "繼續情況待核對",
+      interruptedUnknown: "結果未確認",
       deferredSent: "延遲訊息已送達",
-      deferredRefused: "延遲訊息被拒",
+      deferredRefused: "未傳送",
       userIntervention: "你已直接介入",
     },
     descriptions: {
@@ -317,12 +312,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartUserOnly: "請手動重連或重啟此對話後再繼續。",
       restartRateLimit: (retryAt) =>
         retryAt
-          ? `近 1 小時已達 3 次重啟上限，請手動核對（最早重試：${retryAt}）。`
-          : "近 1 小時已達 3 次重啟上限，請手動核對。",
-      restartAccepted: "已發起重啟，派發新任務前建議先核對狀態。",
-      restartRefused: (reason) => (reason ? `重啟被拒：${reason}。` : "重啟被拒。"),
-      restartUnknown: "重啟結果未確認（不會自動重試），請先核對對話狀態。",
-      restartUnconfirmedControl: "存在未確認的控制操作（不會自動重傳），請先核對對話狀態。",
+          ? `近 1 小時已達 3 次重啟上限（最早重試：${retryAt}）`
+          : "近 1 小時已達 3 次重啟上限",
+      restartAccepted: "",
+      restartRefused: (reason) => (reason ? `重啟被拒：${reason}` : "重啟被拒"),
+      restartUnknown: "重啟結果未確認",
+      restartUnconfirmedControl: "結果未確認",
       offlineUser: (duration, reason) =>
         [
           duration ? `已離線 ${duration}` : "目前已離線",
@@ -356,17 +351,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       interruptedNotContinued: (byUpgrade) =>
         byUpgrade ? "因 AgentKib 升級中斷，尚未自動繼續。" : "因 AgentKib 結束中斷，尚未自動繼續。",
       interruptedUnknown: (byUpgrade) =>
-        byUpgrade
-          ? "因 AgentKib 升級中斷，是否自動繼續待核對（不會自動重傳）。"
-          : "因 AgentKib 結束中斷，是否自動繼續待核對（不會自動重傳）。",
+        byUpgrade ? "因 AgentKib 升級中斷，結果未確認" : "因 AgentKib 結束中斷，結果未確認",
       deferredSent: (intervening) =>
         intervening
           ? "ChatGPT 釋放對話後已送達待傳訊息；等待期間外部有新輪次。"
           : "ChatGPT 釋放對話後已送達待傳訊息。",
-      deferredRefused: (reason) =>
-        reason
-          ? `等待 ChatGPT 釋放的延遲訊息被拒（${reason}）。`
-          : "等待 ChatGPT 釋放的延遲訊息被拒。",
+      deferredRefused: (reason) => (reason ? `未傳送 · ${reason}` : "未傳送"),
       userInterventionSend: "你直接向該 Worker 傳送了訊息。",
       userInterventionStop: "你直接停止了該 Worker 的目前輪次。",
       userInterventionGeneric: "你直接操作了該 Worker 對話。",
@@ -377,10 +367,10 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       "worker-not-running": "Worker 目前未執行",
       "session-unavailable": "對話暫不可用",
       "reset-unknown": "重設時間未知",
-      "control-outcome-unconfirmed": "上次控制結果待核對",
+      "control-outcome-unconfirmed": "結果未確認",
       "worker-restart-user-only": "需手動重連或重啟",
       "worker-restart-rate-limit": "重啟次數達上限",
-      "worker-restart-outcome-unknown": "重啟結果待核對",
+      "worker-restart-outcome-unknown": "重啟結果未確認",
     },
   },
   "en-US": {
@@ -400,7 +390,7 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
     noReply: "No reply recorded",
     openSession: "View session",
     handleNow: "Handle",
-    verifyNow: "Verify",
+    verifyNow: "View session",
     omittedDetails:
       "Details were omitted from some long reports. The full record is in each Worker session.",
     questionPreview: "Question",
@@ -427,8 +417,8 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartRateLimit: "Restart limit reached",
       restartAccepted: "Restart started",
       restartRefused: "Restart refused",
-      restartUnknown: "Verify restart",
-      restartUnconfirmedControl: "Verify control",
+      restartUnknown: "Restart unconfirmed",
+      restartUnconfirmedControl: "Outcome unconfirmed",
       offlineUser: "Offline · Action needed",
       offlineTemp: "Temporarily offline",
       recovered: "Reconnected",
@@ -436,9 +426,9 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       usageLimit: "Usage limit reached",
       interruptedContinued: "Continued after interruption",
       interruptedNotContinued: "Stopped after interruption",
-      interruptedUnknown: "Verify continuation",
+      interruptedUnknown: "Outcome unconfirmed",
       deferredSent: "Queued message sent",
-      deferredRefused: "Queued message refused",
+      deferredRefused: "Not sent",
       userIntervention: "You intervened directly",
     },
     descriptions: {
@@ -461,14 +451,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartUserOnly: "Reconnect or restart this session manually to continue.",
       restartRateLimit: (retryAt) =>
         retryAt
-          ? `Reached 3 restarts in the last hour. Check manually (earliest retry: ${retryAt}).`
-          : "Reached 3 restarts in the last hour. Check manually.",
-      restartAccepted: "Restart started. Check the Worker state before sending new work.",
-      restartRefused: (reason) => (reason ? `Restart refused (${reason}).` : "Restart refused."),
-      restartUnknown:
-        "Restart outcome is unconfirmed and will not retry automatically. Check the session first.",
-      restartUnconfirmedControl:
-        "This Worker has an unconfirmed control outcome and will not resend automatically. Verify it first.",
+          ? `Reached 3 restarts in the last hour (earliest retry: ${retryAt})`
+          : "Reached 3 restarts in the last hour",
+      restartAccepted: "",
+      restartRefused: (reason) => (reason ? `Restart refused (${reason})` : "Restart refused"),
+      restartUnknown: "Restart unconfirmed",
+      restartUnconfirmedControl: "Outcome unconfirmed",
       offlineUser: (duration, reason) =>
         [
           duration ? `Offline for ${duration}` : "Offline",
@@ -509,16 +497,13 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
           : "Interrupted when AgentKib quit. Not automatically continued.",
       interruptedUnknown: (byUpgrade) =>
         byUpgrade
-          ? "Interrupted by an AgentKib upgrade. Continuation needs verification (will not resend automatically)."
-          : "Interrupted when AgentKib quit. Continuation needs verification (will not resend automatically).",
+          ? "Interrupted by an AgentKib upgrade · Outcome unconfirmed"
+          : "Interrupted when AgentKib quit · Outcome unconfirmed",
       deferredSent: (intervening) =>
         intervening
           ? "Sent the queued message after ChatGPT released the session; external turns ran while waiting."
           : "Sent the queued message after ChatGPT released the session.",
-      deferredRefused: (reason) =>
-        reason
-          ? `Queued message waiting for ChatGPT was refused (${reason}).`
-          : "Queued message waiting for ChatGPT was refused.",
+      deferredRefused: (reason) => (reason ? `Not sent · ${reason}` : "Not sent"),
       userInterventionSend: "You sent a message to this Worker directly.",
       userInterventionStop: "You stopped this Worker's turn directly.",
       userInterventionGeneric: "You interacted with this Worker directly.",
@@ -529,10 +514,10 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       "worker-not-running": "worker not running",
       "session-unavailable": "session unavailable",
       "reset-unknown": "reset time unknown",
-      "control-outcome-unconfirmed": "control outcome to verify",
+      "control-outcome-unconfirmed": "Outcome unconfirmed",
       "worker-restart-user-only": "manual reconnect or restart required",
       "worker-restart-rate-limit": "restart limit reached",
-      "worker-restart-outcome-unknown": "restart outcome to verify",
+      "worker-restart-outcome-unknown": "Restart unconfirmed",
     },
   },
   "ja-JP": {
@@ -552,7 +537,7 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
     noReply: "応答記録なし",
     openSession: "会話を開く",
     handleNow: "対応する",
-    verifyNow: "確認する",
+    verifyNow: "会話を開く",
     omittedDetails: "一部の長い報告は詳細を省略しています。全文は各ワーカーの会話で確認できます。",
     questionPreview: "質問プレビュー",
     expandMoreQuestions: (count) => `残り ${count} 件の質問を表示`,
@@ -576,8 +561,8 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartRateLimit: "再起動回数の上限",
       restartAccepted: "再起動を開始",
       restartRefused: "再起動を拒否",
-      restartUnknown: "再起動を要確認",
-      restartUnconfirmedControl: "操作結果を要確認",
+      restartUnknown: "再起動結果未確認",
+      restartUnconfirmedControl: "結果未確認",
       offlineUser: "オフライン · 要対応",
       offlineTemp: "一時オフライン",
       recovered: "接続が回復",
@@ -585,9 +570,9 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       usageLimit: "利用上限に到達",
       interruptedContinued: "中断後に自動再開",
       interruptedNotContinued: "中断後に未再開",
-      interruptedUnknown: "再開状況を要確認",
+      interruptedUnknown: "結果未確認",
       deferredSent: "保留メッセージを送信",
-      deferredRefused: "保留メッセージを拒否",
+      deferredRefused: "未送信",
       userIntervention: "直接操作しました",
     },
     descriptions: {
@@ -604,14 +589,13 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       restartUserOnly: "続行するには手動での再接続または再起動が必要です。",
       restartRateLimit: (retryAt) =>
         retryAt
-          ? `直近 1 時間で再起動上限（3 回）に達しました。手動で確認してください（次回目安：${retryAt}）。`
-          : "直近 1 時間で再起動上限（3 回）に達しました。手動で確認してください。",
-      restartAccepted: "再起動を開始しました。次の指示前に状態を確認してください。",
+          ? `直近 1 時間で再起動上限（3 回）に達しました（次回目安：${retryAt}）`
+          : "直近 1 時間で再起動上限（3 回）に達しました",
+      restartAccepted: "",
       restartRefused: (reason) =>
-        reason ? `再起動が拒否されました（${reason}）。` : "再起動が拒否されました。",
-      restartUnknown: "再起動結果が未確認です（自動再試行しません）。状態を確認してください。",
-      restartUnconfirmedControl:
-        "未確認の操作結果があります（自動再送しません）。先に会話状態を確認してください。",
+        reason ? `再起動が拒否されました（${reason}）` : "再起動が拒否されました",
+      restartUnknown: "再起動結果未確認",
+      restartUnconfirmedControl: "結果未確認",
       offlineUser: (duration, reason) =>
         [
           duration ? `${duration} オフライン` : "オフライン",
@@ -649,17 +633,12 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
           ? "AgentKib の更新で中断されました。自動再開は行われていません。"
           : "AgentKib の終了で中断されました。自動再開は行われていません。",
       interruptedUnknown: (byUpgrade) =>
-        byUpgrade
-          ? "AgentKib の更新で中断され、再開状況の確認が必要です（自動再送しません）。"
-          : "AgentKib の終了で中断され、再開状況の確認が必要です（自動再送しません）。",
+        byUpgrade ? "AgentKib の更新で中断 · 結果未確認" : "AgentKib の終了で中断 · 結果未確認",
       deferredSent: (intervening) =>
         intervening
           ? "ChatGPT の解放後に保留メッセージを送信しました（待機中に外部ターンあり）。"
           : "ChatGPT の解放後に保留メッセージを送信しました。",
-      deferredRefused: (reason) =>
-        reason
-          ? `ChatGPT 解放待ちのメッセージが拒否されました（${reason}）。`
-          : "ChatGPT 解放待ちのメッセージが拒否されました。",
+      deferredRefused: (reason) => (reason ? `未送信 · ${reason}` : "未送信"),
       userInterventionSend: "このワーカーへ直接メッセージを送信しました。",
       userInterventionStop: "このワーカーのターンを直接停止しました。",
       userInterventionGeneric: "このワーカーを直接操作しました。",
@@ -670,10 +649,10 @@ const copies: Record<WorkerReportLocale, WorkerReportCopy> = {
       "worker-not-running": "ワーカーは実行中ではありません",
       "session-unavailable": "会話は現在利用できません",
       "reset-unknown": "リセット時刻不明",
-      "control-outcome-unconfirmed": "前回の操作結果が未確認",
+      "control-outcome-unconfirmed": "結果未確認",
       "worker-restart-user-only": "手動での再接続/再起動が必要",
       "worker-restart-rate-limit": "再起動回数の上限に到達",
-      "worker-restart-outcome-unknown": "再起動結果が未確認",
+      "worker-restart-outcome-unknown": "再起動結果未確認",
     },
   },
 };
@@ -771,12 +750,12 @@ export function workerReportBadgeAndTone(
       if (part.outcome === "accepted")
         return { badge: copy.badges.restartAccepted, tone: "success", actionKind: "open" };
       if (part.outcome === "unknown")
-        return { badge: copy.badges.restartUnknown, tone: "warning", actionKind: "verify" };
+        return { badge: copy.badges.restartUnknown, tone: "warning", actionKind: "open" };
       if (part.outcome === "unconfirmed-control")
         return {
           badge: copy.badges.restartUnconfirmedControl,
           tone: "warning",
-          actionKind: "verify",
+          actionKind: "open",
         };
       return { badge: copy.badges.restartRefused, tone: "danger", actionKind: "open" };
     case "offline":
@@ -797,7 +776,7 @@ export function workerReportBadgeAndTone(
           actionKind: "open",
         };
       if (part.outcome === "unknown")
-        return { badge: copy.badges.interruptedUnknown, tone: "warning", actionKind: "verify" };
+        return { badge: copy.badges.interruptedUnknown, tone: "warning", actionKind: "open" };
       return {
         badge: copy.badges.interruptedNotContinued,
         tone: "warning",
@@ -847,7 +826,7 @@ export function workerReportSummaryText(
       return copy.descriptions.restartRateLimit(retryAt);
     }
     case "restart-result":
-      if (part.outcome === "accepted") return copy.descriptions.restartAccepted;
+      if (part.outcome === "accepted") return copy.descriptions.restartAccepted || undefined;
       if (part.outcome === "unknown") return copy.descriptions.restartUnknown;
       if (part.outcome === "unconfirmed-control")
         return copy.descriptions.restartUnconfirmedControl;

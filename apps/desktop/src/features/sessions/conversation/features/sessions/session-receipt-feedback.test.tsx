@@ -7,7 +7,7 @@ import { render } from "../../desktop-reader-test-utils";
 
 afterEach(cleanup);
 
-it("disables only the recovery action while busy and continues the stored operation by identity", () => {
+it("renders no manual continue or reconcile action while keeping surrounding controls enabled", () => {
   const receipt = {
     requestId: crypto.randomUUID(),
     sessionId: "session",
@@ -30,15 +30,12 @@ it("disables only the recovery action while busy and continues the stored operat
     );
   };
   const view = render(recovery(true));
-  const button = screen.getByRole("button", { name: "Continue" });
-  expect(button).toBeDisabled();
   expect(screen.getByRole("button", { name: "View session" })).toBeEnabled();
-  fireEvent.click(button);
-  expect(continueOutcome).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reconcile outcome" })).not.toBeInTheDocument();
 
   view.rerender(recovery(false));
-  expect(button).toBeEnabled();
-  fireEvent.click(button);
-  expect(continueOutcome).toHaveBeenCalledExactlyOnceWith(receipt.requestId);
+  expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Reconcile outcome" })).not.toBeInTheDocument();
+  expect(continueOutcome).not.toHaveBeenCalled();
 });

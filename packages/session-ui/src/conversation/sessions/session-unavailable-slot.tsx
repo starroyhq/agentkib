@@ -27,9 +27,9 @@ const slotCopy = {
     followUnavailable: "跟随不可用",
     refresh: "刷新",
     checking: "核对中",
-    unconfirmed: "未确认",
-    continueAction: "继续",
+    outcomeUnconfirmed: "结果未确认",
     notSent: "未发送",
+    notRun: "未执行",
   },
   "zh-Hant": {
     queueScope: "佇列",
@@ -41,9 +41,9 @@ const slotCopy = {
     followUnavailable: "跟隨不可用",
     refresh: "重新整理",
     checking: "核對中",
-    unconfirmed: "未確認",
-    continueAction: "繼續",
+    outcomeUnconfirmed: "結果未確認",
     notSent: "未傳送",
+    notRun: "未執行",
   },
   "en-US": {
     queueScope: "Queue",
@@ -55,9 +55,9 @@ const slotCopy = {
     followUnavailable: "Follow unavailable",
     refresh: "Refresh",
     checking: "Checking",
-    unconfirmed: "Unconfirmed",
-    continueAction: "Continue",
+    outcomeUnconfirmed: "Outcome unconfirmed",
     notSent: "Not sent",
+    notRun: "Not run",
   },
   "ja-JP": {
     queueScope: "キュー",
@@ -69,9 +69,9 @@ const slotCopy = {
     followUnavailable: "フォロー利用不可",
     refresh: "更新",
     checking: "確認中",
-    unconfirmed: "未確認",
-    continueAction: "続ける",
+    outcomeUnconfirmed: "結果未確認",
     notSent: "未送信",
+    notRun: "未実行",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
@@ -135,10 +135,11 @@ export function SessionUnavailableSlot({
   actionUnavailableReason,
   selectedOutcomes,
   canContinueOutcome,
-  continueOutcome,
   notDispatchedText,
+  notDispatchedActionKind = "send",
   showNotDispatched = false,
   showUncertain = false,
+  onRetrySend,
   blocksOutcome,
   revision,
   fork,
@@ -163,8 +164,10 @@ export function SessionUnavailableSlot({
   canContinueOutcome?: (entry: PendingControl) => boolean;
   continueOutcome?: (requestId: string) => void;
   notDispatchedText?: string;
+  notDispatchedActionKind?: "send" | "control";
   showNotDispatched?: boolean;
   showUncertain?: boolean;
+  onRetrySend?: () => Promise<unknown> | void;
   blocksOutcome?: (action: SessionAction) => boolean;
   revision?: number;
   fork?: () => Promise<unknown>;
@@ -332,41 +335,51 @@ export function SessionUnavailableSlot({
   }
 
   if (pendingSendOutcome) {
-    const canUnlock = canContinueOutcome?.(pendingSendOutcome) === true;
+    const settled = canContinueOutcome?.(pendingSendOutcome) === true;
     return (
       <SessionStatusSlot
         slot="B"
-        tone={canUnlock ? "muted" : "blue"}
-        label={canUnlock ? copy.unconfirmed : copy.checking}
-        busy={!canUnlock}
-        actions={[
-          {
-            id: "continue-outcome",
-            label: copy.continueAction,
-            variant: "outline",
-            disabled: !canUnlock || busy,
-            onClick: () => continueOutcome?.(pendingSendOutcome.requestId),
-          },
-        ]}
+        tone={settled ? "amber" : "blue"}
+        label={settled ? copy.outcomeUnconfirmed : copy.checking}
+        busy={!settled}
+        actions={[]}
       />
     );
   }
 
   if (showNotDispatched) {
+    const canRetrySlot = access.status === "approved" && online && !busy && !refreshing;
+    const runSlotRetry = async () => {
+      if (!canRetrySlot || pendingRefresh.current) return;
+      pendingRefresh.current = true;
+      setRefreshing(true);
+      try {
+        if (onRetrySend) await onRetrySend();
+        else await refresh();
+      } catch {
+        // The refreshed or retried state determines what shows next.
+      } finally {
+        pendingRefresh.current = false;
+        if (mounted.current) setRefreshing(false);
+      }
+    };
     return (
       <SessionStatusSlot
         slot="B"
         tone="muted"
-        label={notDispatchedText?.trim() || copy.notSent}
+        label={
+          notDispatchedText?.trim() ||
+          (notDispatchedActionKind === "control" ? copy.notRun : copy.notSent)
+        }
         busy={refreshing}
         actions={[
           {
-            id: "refresh",
-            label: copy.refresh,
+            id: "retry",
+            label: copy.retry,
             variant: "outline",
-            disabled: !canRefreshSlot,
+            disabled: !canRetrySlot,
             busy: refreshing,
-            onClick: () => void runSlotRefresh(),
+            onClick: () => void runSlotRetry(),
           },
         ]}
       />
@@ -374,24 +387,7 @@ export function SessionUnavailableSlot({
   }
 
   if (showUncertain) {
-    return (
-      <SessionStatusSlot
-        slot="B"
-        tone="blue"
-        label={copy.checking}
-        busy={refreshing}
-        actions={[
-          {
-            id: "refresh",
-            label: copy.refresh,
-            variant: "outline",
-            disabled: !canRefreshSlot,
-            busy: refreshing,
-            onClick: () => void runSlotRefresh(),
-          },
-        ]}
-      />
-    );
+    return <SessionStatusSlot slot="B" tone="amber" label={copy.outcomeUnconfirmed} actions={[]} />;
   }
 
   return null;

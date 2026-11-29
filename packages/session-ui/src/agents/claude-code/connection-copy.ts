@@ -258,7 +258,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
     identityMismatch:
       "The terminal does not match the selected session. Reconnect from that session’s terminal.",
     connectionUnconfirmed: "Outcome unconfirmed",
-    managedUnconfirmed: "Result unconfirmed",
+    managedUnconfirmed: "Outcome unconfirmed",
     reconcileOutcome: "Verify",
     connectionLimit:
       "The terminal connection limit was reached. Disconnect unused connections and retry.",
@@ -376,7 +376,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
     identityMismatch:
       "ターミナルが選択した会話と一致しません。その会話のターミナルから再接続してください。",
     connectionUnconfirmed: "結果未確認",
-    managedUnconfirmed: "結果は未確認",
+    managedUnconfirmed: "結果未確認",
     reconcileOutcome: "確認",
     connectionLimit:
       "ターミナルの接続数が上限に達しました。未使用の接続を切断して再試行してください。",

@@ -294,6 +294,11 @@ export function useSessionController<Words extends ControllerWords>(
       const id = selection.current;
       if (id && canRetainPage()) retention?.setDraft(id, text);
       publishMessage(text);
+      setConnectionNotice((prev) =>
+        prev.notice === "notDispatched" && (!prev.source || prev.source === "send")
+          ? { online: prev.online }
+          : prev,
+      );
     },
     [canRetainPage, retention],
   );
@@ -581,14 +586,12 @@ export function useSessionController<Words extends ControllerWords>(
     update();
     return subscribePending(update);
   }, [pendingScopeKey]);
-  const blocksOutcome = useCallback((id: string, action: PendingControl["kind"]) => {
-    const kind = action === "open-model-picker" ? "settings" : action;
-    return durablePending.current.some(
-      (entry) =>
-        entry.sessionId === id &&
-        (entry.kind === kind || (kind === "settings" && entry.kind === "open-model-picker")),
-    );
-  }, []);
+  // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
+  // for automatic host reconciliation and never auto-replay.
+  const blocksOutcome = useCallback(
+    (_id: string, _action: PendingControl["kind"]): boolean => false,
+    [],
+  );
   const selectedSettingsFeedback =
     settingsFeedback?.scope === durableScope.current &&
     settingsFeedback?.sessionId === selected &&

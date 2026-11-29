@@ -254,7 +254,7 @@ describe("catalog recovery across native command admission", () => {
             sendEnabled: false,
           });
         else expect(readPending(scope)).toEqual([{ ...pending, createdAt: expect.any(Number) }]);
-        expect(host.view.result.current.canSend).toBe(false);
+        expect(host.view.result.current.canSend).toBe(fence !== "host-unknown");
         expect(host.commandStarted).toHaveBeenCalledOnce();
       } finally {
         await host.dispose();
@@ -348,7 +348,7 @@ describe("full refresh recovery across native command admission", () => {
           });
           expect(readPending(scope)).toEqual([{ ...pending, createdAt: expect.any(Number) }]);
         }
-        expect(host.view.result.current.canSend).toBe(false);
+        expect(host.view.result.current.canSend).toBe(fence !== "host-unknown");
         expect(host.commandStarted).toHaveBeenCalledOnce();
       } finally {
         await host.dispose();

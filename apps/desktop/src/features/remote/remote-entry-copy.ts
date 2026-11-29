@@ -272,7 +272,7 @@ export const remoteEntryCopy = {
       identity: "Service identity check failed",
       unreachable: "Network unreachable or connection interrupted",
       unknown: "Connection failed",
-      integrity: "frpc verification failed; use a file identical to the bundled connector",
+      integrity: "frpc integrity check failed; use a file identical to the bundled connector",
       conflict: "Proxy name already in use",
     },
     retryAt: "Next retry:",

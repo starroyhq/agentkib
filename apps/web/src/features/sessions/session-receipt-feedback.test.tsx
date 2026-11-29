@@ -20,7 +20,7 @@ it.each([
   ["zh-Hant", "繼續"],
   ["ja-JP", "続ける"],
 ] as const)(
-  "shows the chosen recovery in the send slot in %s without submitting the form",
+  "keeps the fallback action in %s and never renders a manual Continue button",
   (locale, label) => {
     const submit = vi.fn();
     const continueOutcome = vi.fn();
@@ -36,24 +36,21 @@ it.each([
             continueOutcome,
           }}
           actions={["send"]}
-          fallback={<button disabled>Send</button>}
+          fallback={<button type="button">Send</button>}
         />
         <button type="button">Stop</button>
       </form>
     );
     const view = render(composer());
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
 
     eligible.mockReturnValue(true);
     view.rerender(composer());
-    const recovery = screen.getByRole("button", { name: label });
-    expect(recovery).not.toHaveAttribute("title");
-    expect(recovery).toHaveAttribute("type", "button");
-    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
-    fireEvent.click(recovery);
-    expect(continueOutcome).toHaveBeenCalledExactlyOnceWith(pending.requestId);
+    expect(continueOutcome).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
   },
 );

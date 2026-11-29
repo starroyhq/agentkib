@@ -490,7 +490,7 @@ describe("control outcome recovery", () => {
       ),
     );
     fireEvent.change(input, { target: { value: "next draft" } });
-    expect(send).toBeDisabled();
+    expect(send).toBeEnabled();
     expect(screen.getByText("Secret history")).toBeVisible();
 
     server.state.receipt = {
@@ -502,8 +502,8 @@ describe("control outcome recovery", () => {
     };
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     fireEvent(window, new Event("focus"));
-    await waitFor(() => expect(send).toBeEnabled());
-    expect(readPending(scope)).toEqual([]);
+    await waitFor(() => expect(readPending(scope)).toEqual([]));
+    expect(send).toBeEnabled();
     expect(input).toHaveValue("next draft");
     expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
       1,
@@ -731,7 +731,7 @@ describe("durable Codex control recovery", () => {
     await openSession();
     fireEvent.change(screen.getByLabelText("发送消息"), { target: { value: "keep this draft" } });
     expect(readPending(scope)).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     server.state.receipt = {
       found: true,
       requestId,
@@ -746,7 +746,7 @@ describe("durable Codex control recovery", () => {
       ).toBeGreaterThan(1),
     );
     expect(readPending(scope)).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     server.state.receipt = {
       found: true,
       requestId,
@@ -756,7 +756,7 @@ describe("durable Codex control recovery", () => {
     };
     refocusWindow();
     await waitFor(() => expect(readPending(scope)).toEqual([]));
-    await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     expect(screen.getByLabelText("发送消息")).toHaveValue("keep this draft");
     expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
       0,
@@ -782,7 +782,6 @@ describe("durable Codex control recovery", () => {
         true,
       ),
     );
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     cleanup();
     SessionConnection.instances = [];
     server.state.receipt = {
@@ -795,7 +794,7 @@ describe("durable Codex control recovery", () => {
     };
     await openSession();
     fireEvent.change(screen.getByLabelText("发送消息"), { target: { value: "new draft" } });
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     expect(readPending(scope)).toEqual([pending]);
     server.state.receipt = {
       found: true,
@@ -807,8 +806,8 @@ describe("durable Codex control recovery", () => {
       ack: { accepted: true, completed: false },
     };
     invalidateReceipts();
-    await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
-    expect(readPending(scope)).toEqual([]);
+    await waitFor(() => expect(readPending(scope)).toEqual([]));
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
       1,
     );
@@ -893,7 +892,7 @@ describe("advanced Codex receipt recovery", () => {
     const pending = readPending(scope)[0]!;
     expect(pending.kind).toBe("rename");
     expect(sessionStorage.getItem(scope)).not.toContain("private name");
-    await waitFor(() => expect(rename).toBeDisabled());
+    await waitFor(() => expect(rename).toBeEnabled());
     cleanup();
     await openSession();
     const writes = () =>
@@ -904,7 +903,7 @@ describe("advanced Codex receipt recovery", () => {
       );
     expect(writes()).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-    expect(screen.getByRole("button", { name: "重命名" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重命名" })).toBeEnabled();
     server.state.receipt = {
       ...pending,
       found: true,
@@ -914,7 +913,7 @@ describe("advanced Codex receipt recovery", () => {
     };
     invalidateReceipts();
     await waitFor(() => expect(readPending(scope)).toHaveLength(0));
-    await waitFor(() => expect(screen.getByRole("button", { name: "重命名" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "重命名" })).toBeEnabled();
     expect(writes()).toHaveLength(1);
   });
 });

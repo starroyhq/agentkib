@@ -254,31 +254,23 @@ describe("responsive composer behavior", () => {
       expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
       expect(
         within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
-      ).toBeDisabled();
+      ).toBeEnabled();
       fireEvent.click(model);
       expect(await screen.findByText(unknown)).toBeVisible();
       expect(state.runSessionAction).not.toHaveBeenCalled();
     },
   );
   it.each([
-    [
-      "zh-CN",
-      "当前模型不在运行 AgentKib 的电脑已验证的模型列表中，本次消息尚未发送。请更改模型后再发送。",
-      "更改模型",
-    ],
-    [
-      "zh-Hant",
-      "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中，本次訊息尚未傳送。請變更模型後再傳送。",
-      "變更模型",
-    ],
+    ["zh-CN", "当前模型不在运行 AgentKib 的电脑已验证的模型列表中", "更改模型"],
+    ["zh-Hant", "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中", "變更模型"],
     [
       "en-US",
-      "The current model is not in the model list verified on the computer running AgentKib. This message was not sent. Change the model before sending again.",
+      "The current model is not in the model list verified on the computer running AgentKib",
       "Change model",
     ],
     [
       "ja-JP",
-      "現在のモデルはAgentKib を実行しているコンピューターで検証済みのモデル一覧にありません。このメッセージは送信されていません。モデルを変更してから送信してください。",
+      "現在のモデルはAgentKib を実行しているコンピューターで検証済みのモデル一覧にありません",
       "モデルを変更",
     ],
   ] as const)(
@@ -322,11 +314,7 @@ describe("responsive composer behavior", () => {
   it("shows effort recovery only for a confirmed Codex rejection", async () => {
     state = { ...state, notice: "notDispatched", noticeReason: "unsupported-effort" };
     const view = render(<SessionComposer />);
-    expect(
-      await screen.findByText(
-        "当前模型不支持所选思考强度，本次消息尚未发送。请调整模型或思考强度后再发送。",
-      ),
-    ).toBeVisible();
+    expect(await screen.findByText("当前模型不支持所选思考强度")).toBeVisible();
     expect(screen.getByRole("button", { name: "更改模型" })).toBeVisible();
     state = { ...state, notice: "uncertain" };
     view.rerender(<SessionComposer />);

@@ -938,11 +938,9 @@ describe("DeepSeek Harness commands in the Web composer", () => {
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     expect(input).toBeInTheDocument();
     expect(reason("dsh-command-window-only")).toBe(
-      "This command only works in DeepSeek Harness's own window, so the message was not sent.",
+      "This command only works in DeepSeek Harness's own window",
     );
-    expect(reason("dsh-command-full-access")).toBe(
-      "This command needs full access, so the message was not sent. Reconnect with a new full-access code to use it.",
-    );
+    expect(reason("dsh-command-full-access")).toBe("This command needs full access");
   });
 
   it("offers no menu while DSH reports no commands", () => {

@@ -33,7 +33,7 @@ vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-sessio
   }) => {
     useEffect(() => {
       streamReady.current = !!selected;
-      setControlReady(!!selected && !refreshRequired.current && !hasDurablePending(selected));
+      setControlReady(!!selected && !refreshRequired.current);
     }, [selected, streamReady, refreshRequired, hasDurablePending, setControlReady]);
   },
 }));
@@ -207,9 +207,15 @@ describe("stable capability observation", () => {
     await act(async () => result.current.refresh());
     await act(async () => finish(caps("original")));
     await sending;
-    expect(result.current.notice).toBe("uncertain");
-    expect(host.request).not.toHaveBeenCalled();
-    expect(readPending(host.scope)).toHaveLength(1);
+    expect(result.current.notice).toBe("accepted");
+    expect(host.request).toHaveBeenCalledExactlyOnceWith(
+      "send",
+      expect.objectContaining({ sessionId: "original", attachmentIds: ["synthetic-file"] }),
+    );
+    expect(host.request).not.toHaveBeenCalledWith("send", expect.objectContaining({ requestId }));
+    expect(readPending(host.scope)).toEqual([
+      expect.objectContaining({ requestId, sessionId: "original", kind: "send" }),
+    ]);
   });
 
   it("keeps an unknown send fenced while an unrelated fork finishes its capability read", async () => {
@@ -239,7 +245,10 @@ describe("stable capability observation", () => {
       rememberPending(host.scope, { requestId, sessionId: "original", kind: "send" });
       publishSessionInvalidation(host.client, "original", ["receipts"]);
     });
-    expect(result.current.blocksOutcome("send")).toBe(true);
+    expect(result.current.selectedOutcomes).toEqual([
+      expect.objectContaining({ requestId, kind: "send" }),
+    ]);
+    expect(result.current.blocksOutcome("send")).toBe(false);
     expect(result.current.blocksOutcome("fork")).toBe(false);
     await act(async () =>
       finish({
@@ -599,9 +608,9 @@ describe("Codex next-turn settings recovery", () => {
       expect(result.current.selectedOutcomes).toEqual([
         expect.objectContaining({ requestId, kind: "send" }),
       ]);
-      expect(result.current.blocksOutcome("send")).toBe(true);
+      expect(result.current.blocksOutcome("send")).toBe(false);
       expect(result.current.noticeReason).toBeUndefined();
-      expect(result.current.canSend).toBe(false);
+      expect(result.current.canSend).toBe(true);
       expect(readPending(host.scope)).toEqual([expect.objectContaining({ requestId })]);
       expect(host.request).not.toHaveBeenCalled();
     },
@@ -619,7 +628,7 @@ describe("Codex next-turn settings recovery", () => {
       expect(result.current.noticeReason).toBeUndefined();
       expect(readPending(host.scope)).toHaveLength(1);
       expect(result.current.message).toBe("");
-      expect(result.current.blocksOutcome("send")).toBe(true);
+      expect(result.current.blocksOutcome("send")).toBe(false);
       const [pending] = readPending(host.scope);
       expect(result.current.canContinueOutcome(pending)).toBe(false);
       await act(async () => result.current.control("send"));
@@ -1200,7 +1209,10 @@ describe.each(["codex", "claude-code"] as const)(
 
       await act(async () => result.current.checkContinuation());
       expect(host.live).toHaveBeenCalledExactlyOnceWith("original");
-      expect(result.current.blocksOutcome("send")).toBe(true);
+      expect(result.current.selectedOutcomes).toEqual([
+        expect.objectContaining({ requestId, sessionId: "original", kind: "send" }),
+      ]);
+      expect(result.current.blocksOutcome("send")).toBe(false);
       expect(result.current.blocksOutcome("fork")).toBe(false);
       expect(host.request).not.toHaveBeenCalled();
       await act(async () => result.current.forkContinuation());

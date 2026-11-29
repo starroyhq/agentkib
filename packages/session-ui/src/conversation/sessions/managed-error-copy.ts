@@ -17,7 +17,7 @@ export const managedErrorCopy: Record<
     details: "錯誤詳細資料",
   },
   "en-US": {
-    failed: "Action incomplete",
+    failed: "Action not completed",
     connection: "Connection lost",
     unconfirmed: "Outcome unconfirmed",
     details: "Error details",

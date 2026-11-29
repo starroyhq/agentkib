@@ -122,6 +122,7 @@ export type SessionComposerProps = {
   display: ComposerDisplay;
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
+  retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
@@ -143,6 +144,7 @@ export function SessionComposer({
   display,
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
+  retryRef,
   Controls,
   TurnNotice,
   ContextUsage = SessionContextUsageGauge,
@@ -192,11 +194,8 @@ export function SessionComposer({
   );
   const canSend = sessionCanSend && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
-  const sendOutcomePending =
-    session.blocksOutcome?.("send") ||
-    session.blocksOutcome?.("steer") ||
-    session.blocksOutcome?.("queue-add") ||
-    (!session.blocksOutcome && notice === "uncertain");
+  // U118: Unknown outcomes never lock the composer input, send button, or attachments.
+  const sendOutcomePending = false;
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
   const isClaude = current?.agent === "claude-code";
@@ -227,6 +226,8 @@ export function SessionComposer({
   const setComposerText = setMessage;
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
+  const pendingAcceptedCleanup = useRef(false);
+  const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
   const [error, setError] = useState("");
   const [resources, setResources] = useState<SessionResource[]>([]);
@@ -298,10 +299,6 @@ export function SessionComposer({
     !busy &&
     !submitted &&
     !settingsTurnActive &&
-    !session.blocksOutcome?.("settings") &&
-    (session.blocksOutcome || notice !== "uncertain") &&
-    live.status !== "outcome-unknown" &&
-    session.settingsNotice?.status !== "uncertain" &&
     session.settingsNotice?.status !== "writing"
   );
   const changeLimitedPlan = () => {
@@ -346,11 +343,7 @@ export function SessionComposer({
     copy,
     onError: setError,
   });
-  const draftUnknown =
-    (!session.blocksOutcome && notice === "uncertain") ||
-    live?.status === "outcome-unknown" ||
-    live?.reason === "control-outcome-unconfirmed" ||
-    capabilities?.reason === "control-outcome-unconfirmed";
+  const draftUnknown = false;
   const draftReady =
     online &&
     !busy &&
@@ -444,6 +437,7 @@ export function SessionComposer({
     setSubmitted(false);
     firstMessage.current = undefined;
     submitPending.current = false;
+    pendingAcceptedCleanup.current = false;
     setError("");
     setCommandNotice(undefined);
     return () => {
@@ -459,15 +453,20 @@ export function SessionComposer({
     discardStartupGoal();
   }, [access?.device?.id, slotsGranted, discardStartupGoal]);
   useEffect(() => {
-    if (!submitted) return;
+    if (!submitted && !pendingAcceptedCleanup.current) return;
     if (notice === "accepted" && !session.blocksOutcome) {
+      pendingAcceptedCleanup.current = false;
       clearUploads();
       setResources([]);
       setHistoryReferences?.([]);
       setMessage("");
       setSubmitted(false);
-    } else if (notice === "notDispatched" || (notice === "uncertain" && session.blocksOutcome))
+    } else if (notice === "notDispatched") {
+      pendingAcceptedCleanup.current = false;
       setSubmitted(false);
+    } else if (notice === "uncertain") {
+      setSubmitted(false);
+    }
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
   const settledDraftId =
     session.settledOutcomeDraft?.sessionId === selected
@@ -678,6 +677,7 @@ export function SessionComposer({
     // `/plan <message>` keeps the message for the turn that runs in Plan mode.
     const keptDraft = mapped && "draft" in mapped ? mapped.draft : undefined;
     setCommandNotice(undefined);
+    lastSendAction.current = action;
     const requestGeneration = generation.current;
     submitPending.current = true;
     setSubmitted(true);
@@ -706,6 +706,7 @@ export function SessionComposer({
                   ...(action === "steer" ? { turnId: live?.turnId } : {}),
                 });
       if (result && requestGeneration === generation.current) {
+        pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
         clearUploads();
         setResources([]);
@@ -713,11 +714,13 @@ export function SessionComposer({
         setComposerText("");
         setMessage(keptDraft ?? "");
         setSubmitted(false);
+      } else if (!result && requestGeneration === generation.current) {
+        pendingAcceptedCleanup.current = true;
       }
     } finally {
       if (requestGeneration === generation.current) {
         submitPending.current = false;
-        if (session.blocksOutcome) setSubmitted(false);
+        setSubmitted(false);
       }
     }
   }
@@ -793,6 +796,21 @@ export function SessionComposer({
       sessionProviderDeclaration(current?.agent),
     );
   const sendTarget = followUp ? runningAction : "send";
+  const retrySendAction = useRef<() => Promise<unknown> | void>(() => undefined);
+  useEffect(() => {
+    retrySendAction.current = () => {
+      const target =
+        lastSendAction.current !== "send" && followUp ? lastSendAction.current : sendTarget;
+      return send(target);
+    };
+  });
+  useEffect(() => {
+    if (!retryRef) return;
+    retryRef.current = () => retrySendAction.current();
+    return () => {
+      retryRef.current = null;
+    };
+  }, [retryRef]);
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
   const standardPrimaryAction = stopping ? (

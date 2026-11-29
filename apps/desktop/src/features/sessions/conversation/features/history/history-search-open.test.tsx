@@ -196,7 +196,6 @@ describe("explicit history session opening", () => {
   it.each([
     ["codex", false, undefined, false, c.referenceSendPermission],
     ["claude-code", true, undefined, true, c.referenceBusy],
-    ["antigravity", false, "uncertain", true, c.referenceUncertain],
     ["devin", false, undefined, true, undefined],
     ["deepseek-harness", false, undefined, true, undefined],
   ] as const)(
@@ -244,6 +243,38 @@ describe("explicit history session opening", () => {
       expect(addHistoryReference).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps history references enabled when a previous outcome is unconfirmed", async () => {
+    const f = fixture("current");
+    const addHistoryReference = vi.fn();
+    f.grant.device = { id: "device", name: "Test", send: true, approve: true };
+    render(
+      <HistorySearchControls
+        session={{
+          access: f.grant,
+          historySearchOpen: true,
+          modal: undefined,
+          selected: "current",
+          current: { id: "current", agent: "antigravity" },
+          busy: false,
+          notice: "uncertain",
+          client: f.client,
+          locale: f.props.locale,
+          message: "",
+          historyReferences: [],
+          setHistorySearchOpen: vi.fn(),
+          setHistoryReferences: vi.fn(),
+          addHistoryReference,
+        }}
+        onOpenSession={f.props.onOpenSession}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: c.query }), {
+      target: { value: "needle" },
+    });
+    await openSource();
+    expect(screen.getByRole("button", { name: c.quote })).toBeEnabled();
+  });
 
   it.each(["read scope", "send permission", "session availability", "selected target"] as const)(
     "rejects a pending history reference if %s changes",

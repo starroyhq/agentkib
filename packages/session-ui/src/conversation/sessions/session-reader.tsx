@@ -8,7 +8,7 @@ import {
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
-import type { ComponentProps, ComponentType, ReactNode } from "react";
+import { useRef, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { SessionActivities } from "../../session-activities";
@@ -105,6 +105,7 @@ type SessionReaderProps = {
   Composer: ComponentType<{
     connectionStatusInBanner: boolean;
     connectionNoticeInToolbar?: boolean;
+    retryRef?: { current: (() => Promise<unknown> | void) | null };
   }>;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
 };
@@ -196,6 +197,7 @@ export function SessionReader({
       (notice === "notDispatched" && session.noticeSource === "send" && !noticeReason))
       ? selectedLive?.turnStartError
       : null;
+  const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
   if (!access || !selected) return null;
   const composerSurface = sessionComposerSurface(current, access);
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
@@ -221,10 +223,15 @@ export function SessionReader({
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
     !noticeExternallyHandled;
+  const slotNotDispatchedIsSend =
+    !session.noticeSource ||
+    session.noticeSource === "send" ||
+    session.noticeSource === "steer" ||
+    session.noticeSource === "queue-add";
   const slotNotDispatchedText =
     slotNotDispatched && (session.actionUnavailableReason || noticeReason)
       ? explainReason((session.actionUnavailableReason || noticeReason)!)
-      : slotNotDispatched
+      : slotNotDispatched && slotNotDispatchedIsSend
         ? t.notDispatched
         : undefined;
   const slotUncertain =
@@ -325,8 +332,18 @@ export function SessionReader({
                 canContinueOutcome={session.canContinueOutcome}
                 continueOutcome={session.continueOutcome}
                 notDispatchedText={slotNotDispatchedText}
+                notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
                 showNotDispatched={slotNotDispatched}
                 showUncertain={slotUncertain}
+                onRetrySend={
+                  slotNotDispatchedIsSend
+                    ? async () => {
+                        if (composerSurface === "managed") await retrySendRef.current?.();
+                        else if (composerSurface === "basic") await control("send");
+                        else await session.refresh(true, true);
+                      }
+                    : undefined
+                }
                 blocksOutcome={session.blocksOutcome}
                 revision={selectedLive?.revision}
                 fork={session.forkContinuation}
@@ -384,6 +401,7 @@ export function SessionReader({
                   !!banner && (!composerBanner || banner.reconcileOutcome === true)
                 }
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
+                retryRef={retrySendRef}
                 key={selected}
               />
             ) : composerSurface === "basic" ? (

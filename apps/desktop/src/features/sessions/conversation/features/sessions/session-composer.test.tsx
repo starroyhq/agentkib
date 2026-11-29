@@ -565,15 +565,14 @@ describe("composer sending shortcuts", () => {
     expect(input).toHaveValue("");
   });
 
-  it("preserves a draft while the outcome is unknown and retries only after not-dispatched", async () => {
+  it("preserves a draft without locking the composer when the outcome is unknown and never auto-resends", async () => {
     doubles.control.mockResolvedValueOnce(undefined);
     const { input, rerender } = renderComposer();
     fireEvent.keyDown(input, { key: "Enter" });
     await act(async () => {});
-    fireEvent.keyDown(input, { key: "Enter" });
     expect(doubles.control).toHaveBeenCalledTimes(1);
     expect(input).toHaveValue("Draft message");
-    expect(input).toBeDisabled();
+    expect(input).toBeEnabled();
     doubles.session.notice = "notDispatched";
     rerender(<SessionComposer />);
     expect(input).toBeEnabled();
@@ -1305,7 +1304,7 @@ describe("composer sending shortcuts", () => {
     await waitFor(() => expect(sendButton).not.toHaveAttribute("aria-busy", "true"));
   });
 
-  it("keeps the draft selectable and omits the yellow send outcome notice while send is fenced", () => {
+  it("never locks input or send and omits any send outcome notice when a pending receipt exists", () => {
     const receipt = {
       requestId: "req-unconfirmed",
       sessionId: "session",
@@ -1317,15 +1316,17 @@ describe("composer sending shortcuts", () => {
       send: "发送",
       stop: "停止",
     } as SessionController["t"];
+    doubles.session.message = "待发草稿";
     doubles.session.selectedOutcomes = [receipt];
-    doubles.session.blocksOutcome = (kind) => kind === "send";
+    doubles.session.blocksOutcome = () => false;
     doubles.session.canContinueOutcome = () => false;
 
     const { rerender } = render(<SessionComposer />);
     const input = screen.getByRole("textbox", { name: "输入消息" });
-    expect(input).toHaveAttribute("readonly");
-    expect(input).not.toBeDisabled();
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "待发草稿" } });
+    expect(input).not.toHaveAttribute("readonly");
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
     expect(screen.queryByText(/不会自动重发|上次发送结果尚未确认/)).not.toBeInTheDocument();
 
@@ -1333,11 +1334,7 @@ describe("composer sending shortcuts", () => {
     rerender(<SessionComposer />);
     expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-
-    doubles.session.selectedOutcomes = [];
-    doubles.session.blocksOutcome = () => false;
-    rerender(<SessionComposer />);
-    expect(input).not.toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   });
 });

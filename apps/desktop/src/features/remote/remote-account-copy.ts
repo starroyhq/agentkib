@@ -36,7 +36,7 @@ export const remoteAccountCopy = {
       "已在本机退出并暂停远程访问，但未能确认服务器上的登录会话已撤销。请在账号管理中检查并撤销该登录会话。",
     suspended: "账号当前不可用，请在账号管理中检查状态。",
     claimPending: "设备绑定结果待核对，远程访问保持暂停。请重新登录原账号进行核对。",
-    profileFailed: "账号状态暂未刷新，请重试核对设备配额。",
+    profileFailed: "账号状态暂未刷新",
   },
   "zh-Hant": {
     title: "帳號",
@@ -75,7 +75,7 @@ export const remoteAccountCopy = {
       "已在本機登出並暫停遠端存取，但無法確認伺服器上的登入工作階段已撤銷。請在帳號管理中檢查並撤銷該登入工作階段。",
     suspended: "帳號目前無法使用，請在帳號管理中檢查狀態。",
     claimPending: "裝置綁定結果待核對，遠端存取保持暫停。請重新登入原帳號核對。",
-    profileFailed: "帳號狀態尚未更新，請重試核對裝置配額。",
+    profileFailed: "帳號狀態尚未更新",
   },
   "en-US": {
     title: "Remote account",
@@ -118,7 +118,7 @@ export const remoteAccountCopy = {
     suspended: "This account is unavailable. Check its status in account management.",
     claimPending:
       "Computer linking needs verification. Public access remains paused. Sign in to the original account again to verify it.",
-    profileFailed: "Account status could not be refreshed. Retry to check the computer quota.",
+    profileFailed: "Account status unavailable",
   },
   "ja-JP": {
     title: "リモートアカウント",

@@ -350,7 +350,7 @@ describe("active control receipt ownership", () => {
         });
       else expect(view.result.current.settingsNotice).toBeUndefined();
       expect(view.result.current.controlReady).toBe(true);
-      expect(view.result.current.blocksOutcome("settings")).toBe(unconfirmed);
+      expect(view.result.current.blocksOutcome("settings")).toBe(false);
       expect(readPending(pendingScope("", "local")).map((entry) => entry.requestId)).toEqual(
         unconfirmed ? [own.requestId] : [],
       );
@@ -1044,7 +1044,7 @@ describe("history pagination refresh compatibility", () => {
       expect(view.result.current.page?.next_cursor).toBeUndefined();
       expect(view.result.current.live?.revision).toBe(2);
       expect(view.result.current.error).toBe(false);
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pendingControl);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -1093,7 +1093,8 @@ describe("history pagination refresh compatibility", () => {
     });
 
     await waitFor(() => expect(view.result.current.page?.events[0]?.id).toBe("first-history"));
-    expect(view.result.current.canSend).toBe(false);
+    expect(view.result.current.selectedOutcomes).toMatchObject([{ requestId }]);
+    expect(view.result.current.canSend).toBe(true);
     await act(async () => {
       pending.resolve({ found: false, requestId });
       await choosing;
@@ -2002,8 +2003,8 @@ describe("busy full-refresh recovery", () => {
         streams.get("")!.event("catalog-invalidated", "{}");
       });
       emitSession(streams.get("first")!, 1, "state", { revision: 2 });
-      await waitFor(() => expect(view.result.current.canSend).toBe(!durable));
-      expect(view.result.current.blocksOutcome("send")).toBe(durable);
+      await waitFor(() => expect(view.result.current.canSend).toBe(true));
+      expect(view.result.current.blocksOutcome("send")).toBe(false);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2169,7 +2170,8 @@ describe("event-driven refresh completion", () => {
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
       });
       await waitFor(() => expect(view.result.current.sessions[1].title).toBe("Updated elsewhere"));
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.notice).toBe("uncertain");
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2227,7 +2229,8 @@ describe("event-driven refresh completion", () => {
         revision: 2,
       });
       expect(view.result.current.error).toBe(false);
-      expect(view.result.current.canSend).toBe(false);
+      expect(view.result.current.notice).toBe("uncertain");
+      expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2311,7 +2314,8 @@ describe("event-driven refresh completion", () => {
       await refreshing;
     });
     emitSession(streams.get("first")!, 2, "state", { revision: 2 });
-    expect(view.result.current.canSend).toBe(false);
+    expect(view.result.current.notice).toBe("uncertain");
+    expect(view.result.current.canSend).toBe(true);
     expect(events).toHaveBeenCalledTimes(readsAfterAutomaticRecovery);
     expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
   });
@@ -2522,11 +2526,14 @@ describe("session refresh ownership", () => {
       await act(async () => view.result.current.choose("second"));
       expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.choose("first"));
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh());
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh(true));
-      expect(view.result.current.canSend).toBe(!durable);
+      expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       expect(readPending(scope)).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -2549,7 +2556,7 @@ describe("session refresh ownership", () => {
     await act(async () => view.result.current.choose("first"));
     expect(view.result.current.access?.bootId).toBe("restarted");
     expect(view.result.current.selectedOutcomes).toMatchObject([{ requestId }]);
-    expect(view.result.current.blocksOutcome("send")).toBe(true);
+    expect(view.result.current.blocksOutcome("send")).toBe(false);
     expect(view.result.current.blocksOutcome("stop")).toBe(false);
   });
 

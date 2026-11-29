@@ -516,12 +516,12 @@ describe("settings actions and their receipts", () => {
           { requestId, sessionId: "original", kind: "settings" },
         ]);
         expect(result.current.canSend).toBe(true);
-        expect(result.current.blocksOutcome("settings")).toBe(true);
+        expect(result.current.blocksOutcome("settings")).toBe(false);
       }
     },
   );
 
-  it("keeps a policy receipt scoped to settings until it settles", async () => {
+  it("keeps a policy receipt scoped to settings until it settles without blocking", async () => {
     const host = fixture("codex");
     const { result } = await open(host);
     act(() => result.current.setMessage("Keep this draft"));
@@ -535,7 +535,7 @@ describe("settings actions and their receipts", () => {
     expect(result.current.notice).toBeUndefined();
     expect(result.current.settingsNotice).toEqual({ group: "permissions", status: "uncertain" });
     expect(result.current.canSend).toBe(true);
-    expect(result.current.blocksOutcome("settings")).toBe(true);
+    expect(result.current.blocksOutcome("settings")).toBe(false);
     expect(readPending(host.scope)).toMatchObject([{ requestId, kind: "settings" }]);
 
     host.updated();
@@ -551,9 +551,8 @@ describe("settings actions and their receipts", () => {
       ack: ack(requestId),
     });
     act(() => publishSessionInvalidation(host.client, "original", ["receipts"]));
-    await waitFor(() => expect(result.current.blocksOutcome("settings")).toBe(false));
+    await waitFor(() => expect(result.current.settingsNotice).toBeUndefined());
     expect(result.current.notice).toBeUndefined();
-    expect(result.current.settingsNotice).toBeUndefined();
     expect(result.current.message).toBe("Keep this draft");
     expect(readPending(host.scope)).toEqual([]);
     expect(host.request).toHaveBeenCalledOnce();

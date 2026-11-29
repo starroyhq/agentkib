@@ -830,7 +830,7 @@ it("does not delete a staged attachment while its send outcome is unknown", asyn
   await waitFor(() => expect(state.control).toHaveBeenCalled());
   state = { ...state, notice: "uncertain" };
   view.rerender(<SessionComposer />);
-  expect(screen.getByRole("button", { name: "移除附件: image.png" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "移除附件: image.png" })).toBeEnabled();
   expect(state.client.request).not.toHaveBeenCalled();
   state = { ...state, notice: "accepted" };
   view.rerender(<SessionComposer />);

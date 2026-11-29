@@ -52,7 +52,9 @@ export function sessionSendStatusAllows(
 ): boolean {
   if (isCodexFollowerUnavailable(live, capabilities, selected ?? live.sessionId)) return false;
   return (
-    live.status === "idle" || registeredTurnControls(provider)?.allowsSendStatus(live) === true
+    live.status === "idle" ||
+    live.status === "outcome-unknown" ||
+    registeredTurnControls(provider)?.allowsSendStatus(live) === true
   );
 }
 

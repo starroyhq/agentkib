@@ -1157,13 +1157,7 @@ export function SessionComposerControls({
   const selectedGoalDetail = savedGoal
     ? `${term(savedGoal.status)} · ${savedGoal.objective}`
     : startupGoal && goalObjective;
-  const goalDraftLocked =
-    disabled ||
-    saving ||
-    (!session.blocksOutcome && notice === "uncertain") ||
-    live?.status === "outcome-unknown" ||
-    live?.reason === "control-outcome-unconfirmed" ||
-    capabilities?.reason === "control-outcome-unconfirmed";
+  const goalDraftLocked = disabled || saving;
   const resetGoalDraftEditor = () => {
     goalDraftRevision.current = undefined;
     setGoalDirty(false);

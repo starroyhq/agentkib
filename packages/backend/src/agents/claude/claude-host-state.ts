@@ -492,14 +492,17 @@ export function assertClaudeHostRevision(
   workspaceId: string,
   live: Record<string, unknown>,
 ): void {
-  const scope = request.expectedQueueWorkspaceId;
+  const scope = request.expectedQueueAppendScope;
   const scopedAppend =
     request.operation === "queue-add" &&
-    scope === workspaceId &&
-    scope === live.workspaceId &&
-    live.executionMode === "claude-managed";
-  if (scope !== undefined && !scopedAppend)
-    throw new Error(REMOTE_ERROR_CODES.workspaceUnavailable);
+    typeof scope === "string" &&
+    /^[0-9a-f]{64}$/.test(scope) &&
+    scope === live.queueAppendScope &&
+    live.workspaceId === workspaceId &&
+    live.executionMode === "claude-managed" &&
+    (live.executionLocation === "agentkib" || live.executionLocation === null) &&
+    live.ownershipReason === null;
+  if (scope !== undefined && !scopedAppend) throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
   const expected = request.expectedRevision;
   const current = live.revision;
   if (expected === current) return;

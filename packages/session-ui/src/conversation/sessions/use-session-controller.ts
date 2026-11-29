@@ -2543,8 +2543,10 @@ export function useSessionController<Words extends ControllerWords>(
         ...fields,
         sessionId: id,
         bootId: access.bootId,
-        expectedRevision:
-          refreshedRevision ?? (queueAppend ? liveValue.current?.revision : live.revision) ?? 0,
+        expectedRevision: refreshedRevision ?? live.revision ?? 0,
+        ...(queueAppend && live.queueAppendScope
+          ? { expectedQueueAppendScope: live.queueAppendScope }
+          : {}),
         requestId,
       });
     };

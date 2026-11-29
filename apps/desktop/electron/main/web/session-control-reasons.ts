@@ -19,6 +19,9 @@ export interface SessionActionSnapshot {
   workspaceId?: string;
   status?: string;
   executionMode?: string;
+  executionLocation?: string | null;
+  ownershipReason?: string | null;
+  queueAppendScope?: string | null;
 }
 
 export function validateSessionActionSnapshot(
@@ -35,19 +38,26 @@ export function validateSessionActionSnapshot(
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const queueWorkspaceId =
+  const suppliedScope = operation === "queue-add" ? body.expectedQueueAppendScope : undefined;
+  const queueAppendScope =
+    suppliedScope !== undefined &&
     append &&
-    executionMode !== undefined &&
+    typeof suppliedScope === "string" &&
+    /^[0-9a-f]{64}$/.test(suppliedScope) &&
+    suppliedScope === snapshot.queueAppendScope &&
     snapshot.workspaceId === workspaceId &&
-    snapshot.executionMode === executionMode
-      ? workspaceId
+    snapshot.executionMode === executionMode &&
+    (snapshot.executionLocation === "agentkib" || snapshot.executionLocation === null) &&
+    snapshot.ownershipReason === null
+      ? suppliedScope
       : undefined;
   const earlierQueueRevision =
-    queueWorkspaceId &&
+    queueAppendScope &&
     Number.isSafeInteger(snapshot.revision) &&
     Number(body.expectedRevision) < snapshot.revision;
   if (
     !snapshot.runtimeBootId ||
+    (suppliedScope !== undefined && !queueAppendScope) ||
     (operation !== "resume" &&
       snapshot.revision !== body.expectedRevision &&
       !earlierQueueRevision) ||
@@ -56,7 +66,7 @@ export function validateSessionActionSnapshot(
       (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-  return queueWorkspaceId;
+  return queueAppendScope;
 }
 
 export function stopRefusal(snapshot: { turnId?: string; status?: string }, turnId: unknown) {

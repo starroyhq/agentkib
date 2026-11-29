@@ -35,6 +35,14 @@ export function matchesQueueAppendState(previous: Live, next?: Live): next is Li
     next.runtimeBootId === previous.runtimeBootId &&
     next.executionMode === previous.executionMode &&
     next.connectionGeneration === previous.connectionGeneration &&
+    (previous.executionMode !== "claude-managed" ||
+      (previous.queueAppendScope
+        ? next.queueAppendScope === previous.queueAppendScope &&
+          (next.executionLocation === "agentkib" || next.executionLocation === null) &&
+          !next.ownershipReason
+        : !next.queueAppendScope &&
+          next.executionLocation === previous.executionLocation &&
+          next.ownershipReason === previous.ownershipReason)) &&
     !sessionActionOutcomeUnknown(next)
   );
 }
@@ -58,7 +66,14 @@ export async function refreshQueueAppendRevision(
   verifyAccess: () => Promise<unknown>,
   readLive: () => Promise<Live>,
 ) {
-  if (!live.runtimeBootId || !stillCurrent() || !(await verifyAccess()) || !stillCurrent()) return;
+  if (
+    !live.queueAppendScope ||
+    !live.runtimeBootId ||
+    !stillCurrent() ||
+    !(await verifyAccess()) ||
+    !stillCurrent()
+  )
+    return;
   const next = await retryBusyRead(() => {
     if (!stillCurrent()) throw new DOMException("Session scope changed", "AbortError");
     return readLive();

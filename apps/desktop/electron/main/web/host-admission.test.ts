@@ -26,6 +26,7 @@ const providers = [
   { agent: "antigravity", executionMode: "acp-managed", needsSend: true },
 ] as const;
 const lanAddress = "192.168.20.10";
+const claudeQueueAppendScope = "a".repeat(64);
 type ProviderCase = (typeof providers)[number];
 type ResponseBody = {
   bootId?: string;
@@ -49,6 +50,7 @@ async function fixture({
   elevatedCodexPolicy = false,
   codexFollowerMode = false,
   verifiedClaudeManaged = true,
+  claudeFollowerMode = false,
   claudeLive,
   claudeQueueRefusal,
 }: {
@@ -56,7 +58,14 @@ async function fixture({
   elevatedCodexPolicy?: boolean;
   codexFollowerMode?: boolean;
   verifiedClaudeManaged?: boolean;
-  claudeLive?: { workspaceId?: string; status?: string };
+  claudeFollowerMode?: boolean;
+  claudeLive?: {
+    workspaceId?: string;
+    status?: string;
+    executionLocation?: "agentkib" | "external" | null;
+    ownershipReason?: string | null;
+    queueAppendScope?: string;
+  };
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
@@ -73,7 +82,12 @@ async function fixture({
       id: `${agent}:${id}`,
       workspace_id: id,
       agent,
-      executionMode: codexFollowerMode && agent === "codex" ? "codex-follower" : executionMode,
+      executionMode:
+        codexFollowerMode && agent === "codex"
+          ? "codex-follower"
+          : claudeFollowerMode && executionMode === "claude-managed"
+            ? "claude-follower"
+            : executionMode,
     })),
   );
   const hostDispatches: HostSessionRequest["host"][] = [];
@@ -146,7 +160,12 @@ async function fixture({
           revision: 4,
           status: "idle",
           sendEnabled: true,
-          ...(session.executionMode === "claude-managed" ? claudeLive : undefined),
+          ...(session.executionMode === "claude-managed" && {
+            executionLocation: "agentkib",
+            ownershipReason: null,
+            queueAppendScope: claudeQueueAppendScope,
+            ...claudeLive,
+          }),
         };
       if (!["queue-add", "queue-delete", "send", "compact"].includes(String(input.operation)))
         throw new Error("unexpected-fixture-operation");
@@ -329,6 +348,11 @@ async function fixture({
     queues,
     queueReads,
     queueReceipts,
+    moveSession(sessionId: string, workspaceId: string) {
+      const session = sessions.find(({ id }) => id === sessionId);
+      if (!session) throw new Error("unknown-fixture-session");
+      session.workspace_id = workspaceId;
+    },
     get dispatched() {
       return hostDispatches.map(({ request }) => request);
     },
@@ -336,20 +360,24 @@ async function fixture({
 }
 
 describe("host session-control admission by provider and device", () => {
+  const stale = { status: 409, body: { error: "stale_state", controlOutcome: "not-dispatched" } };
+
   it("admits a scoped Claude queue append across live revisions without relaxing other controls", async () => {
     const host = await fixture({ claudeLive: { status: "running" } });
     const device = await host.device("restricted");
     const [codex, claude] = providers;
-    const stale = { status: 409, body: { error: "stale_state", controlOutcome: "not-dispatched" } };
-
     expect(
       await device.control(claude, "allowed", "queue-add", undefined, {
         expectedRevision: 3,
+        expectedQueueAppendScope: claudeQueueAppendScope,
         expectedQueueWorkspaceId: "other",
       }),
     ).toMatchObject({ status: 200 });
     expect(
-      await device.control(claude, "allowed", "queue-add", undefined, { expectedRevision: 5 }),
+      await device.control(claude, "allowed", "queue-add", undefined, {
+        expectedRevision: 5,
+        expectedQueueAppendScope: claudeQueueAppendScope,
+      }),
     ).toMatchObject(stale);
     expect(
       await device.control(claude, "allowed", "compact", undefined, { expectedRevision: 3 }),
@@ -362,10 +390,90 @@ describe("host session-control admission by provider and device", () => {
         operation: "queue-add",
         sessionId: "claude-code:allowed",
         expectedRevision: 3,
-        expectedQueueWorkspaceId: "allowed",
+        expectedQueueAppendScope: claudeQueueAppendScope,
         text: "A queued fixture message",
       }),
     ]);
+  });
+
+  it("requires an exact revision for a legacy Claude append without queue scope evidence", async () => {
+    const host = await fixture({ claudeLive: { status: "running" } });
+    const device = await host.device("restricted");
+    const claude = providers[1];
+    expect(
+      await device.control(claude, "allowed", "queue-add", undefined, { expectedRevision: 3 }),
+    ).toMatchObject(stale);
+    expect(host.dispatched).toHaveLength(0);
+
+    expect(await device.control(claude, "allowed")).toMatchObject({ status: 200 });
+    expect(host.dispatched).toHaveLength(1);
+    expect(host.dispatched[0]).not.toHaveProperty("expectedQueueAppendScope");
+    expect(host.dispatched[0]).not.toHaveProperty("expectedQueueWorkspaceId");
+  });
+
+  it("rejects an original queue scope after both current reads see a different workspace", async () => {
+    const claudeLive = { status: "running", queueAppendScope: claudeQueueAppendScope };
+    const host = await fixture({ claudeLive });
+    const device = await host.device("full");
+    const claude = providers[1];
+    const sessionId = "claude-code:allowed";
+    host.moveSession(sessionId, "other");
+    claudeLive.queueAppendScope = "b".repeat(64);
+
+    expect(
+      await device.control(claude, "allowed", "queue-add", undefined, {
+        expectedRevision: 3,
+        expectedQueueAppendScope: claudeQueueAppendScope,
+      }),
+    ).toMatchObject(stale);
+    expect(host.dispatched).toHaveLength(0);
+    expect(
+      await device.control(claude, "allowed", "queue-add", undefined, {
+        expectedRevision: 3,
+        expectedQueueAppendScope: claudeLive.queueAppendScope,
+      }),
+    ).toMatchObject({ status: 200 });
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        operation: "queue-add",
+        sessionId,
+        expectedQueueAppendScope: claudeLive.queueAppendScope,
+      }),
+    ]);
+  });
+
+  it.each([3, 4])(
+    "rejects an original queue scope with an external writer at revision %i",
+    async (expectedRevision) => {
+      const host = await fixture({
+        claudeLive: {
+          status: "running",
+          executionLocation: "external",
+          ownershipReason: "claude-owner-busy",
+          queueAppendScope: undefined,
+        },
+      });
+      const device = await host.device("restricted");
+      expect(
+        await device.control(providers[1], "allowed", "queue-add", undefined, {
+          expectedRevision,
+          expectedQueueAppendScope: claudeQueueAppendScope,
+        }),
+      ).toMatchObject(stale);
+      expect(host.dispatched).toHaveLength(0);
+    },
+  );
+
+  it("rejects an original managed queue scope when the current follower revision coincides", async () => {
+    const host = await fixture({ claudeFollowerMode: true });
+    const device = await host.device("restricted");
+    expect(
+      await device.control(providers[1], "allowed", "queue-add", undefined, {
+        expectedRevision: 4,
+        expectedQueueAppendScope: claudeQueueAppendScope,
+      }),
+    ).toMatchObject(stale);
+    expect(host.dispatched).toHaveLength(0);
   });
 
   it("provides no queue append when the current Claude workspace differs from admission", async () => {

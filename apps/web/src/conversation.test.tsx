@@ -501,11 +501,13 @@ describe("active control receipt ownership", () => {
 });
 
 describe("stale queue append", () => {
-  async function openRunningSession() {
+  async function openRunningSession(queueAppendScope: string | null = "a".repeat(64)) {
     const { client, host } = fixture(false, {
       status: "running",
       executionMode: "claude-managed",
       runtimeBootId: "runtime",
+      queueAppendScope,
+      executionLocation: "agentkib",
     });
     vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
       sessionId,
@@ -553,7 +555,12 @@ describe("stale queue append", () => {
     );
     expect(write.mock.calls).toHaveLength(2);
     const [first, second] = write.mock.calls.map(([, body]) => body);
-    expect(first).toMatchObject({ ...fields, sessionId: "first", expectedRevision: 1 });
+    expect(first).toMatchObject({
+      ...fields,
+      sessionId: "first",
+      expectedRevision: 1,
+      expectedQueueAppendScope: "a".repeat(64),
+    });
     expect(second).toEqual({ ...first, requestId: expect.any(String), expectedRevision: 2 });
     expect(second.requestId).not.toBe(first.requestId);
     expect(receipt).not.toHaveBeenCalled();
@@ -577,28 +584,45 @@ describe("stale queue append", () => {
     expect(view.result.current.notice).toBe("uncertain");
   });
 
-  it.each(["host", "device", "runtime", "unconfirmed"] as const)(
-    "does not retry after observing a changed %s binding",
-    async (change) => {
-      const { host, live, nativeLive, view, write } = await openRunningSession();
-      write.mockImplementationOnce(async () => {
-        if (change === "host") host.bootId = "new-host";
-        if (change === "device") host.deviceId = "new-device";
-        if (change === "runtime" || change === "unconfirmed")
-          live.mockImplementation(async (id) => ({
-            ...(await nativeLive(id)),
-            ...(change === "runtime"
-              ? { runtimeBootId: "new-runtime" }
-              : { status: "outcome-unknown" }),
-            revision: 2,
-          }));
-        throw new ApiError(409, "stale_state", "not-dispatched");
-      });
-      await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
-      expect(write).toHaveBeenCalledTimes(1);
-      expect(readPending(pendingScope("", "local"))).toEqual([]);
-    },
-  );
+  it("keeps one strict attempt when an older host provides no queue binding", async () => {
+    const { view, write } = await openRunningSession(null);
+    write.mockRejectedValueOnce(new ApiError(409, "stale_state", "not-dispatched"));
+    await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][1]).toMatchObject({ expectedRevision: 1 });
+    expect(write.mock.calls[0][1]).not.toHaveProperty("expectedQueueAppendScope");
+    expect(readPending(pendingScope("", "local"))).toEqual([]);
+  });
+
+  it.each([
+    "host",
+    "device",
+    "runtime",
+    "unconfirmed",
+    "changed-queue",
+    "missing-queue",
+    "external",
+  ] as const)("does not retry after observing a changed %s binding", async (change) => {
+    const { host, live, nativeLive, view, write } = await openRunningSession();
+    write.mockImplementationOnce(async () => {
+      if (change === "host") host.bootId = "new-host";
+      if (change === "device") host.deviceId = "new-device";
+      if (change !== "host" && change !== "device")
+        live.mockImplementation(async (id) => ({
+          ...(await nativeLive(id)),
+          ...(change === "runtime" && { runtimeBootId: "new-runtime" }),
+          ...(change === "unconfirmed" && { status: "outcome-unknown" }),
+          ...(change === "changed-queue" && { queueAppendScope: "b".repeat(64) }),
+          ...(change === "missing-queue" && { queueAppendScope: null }),
+          ...(change === "external" && { executionLocation: "external" }),
+          revision: 2,
+        }));
+      throw new ApiError(409, "stale_state", "not-dispatched");
+    });
+    await act(async () => view.result.current.runSessionAction("queue-add", { text: "Queued" }));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(readPending(pendingScope("", "local"))).toEqual([]);
+  });
 
   it("does not send the retry while the user is visiting another conversation", async () => {
     const { live, nativeLive, view, write } = await openRunningSession();

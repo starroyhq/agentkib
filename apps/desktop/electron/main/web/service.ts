@@ -221,6 +221,7 @@ function managedActionInputHash(operation: string, body: Record<string, unknown>
   const fields = [
     "sessionId",
     "expectedRevision",
+    ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
     "text",
     "attachmentIds",
     "resourceIds",
@@ -4818,7 +4819,7 @@ export class WebAccessService {
       true,
     )) as SessionActionSnapshot;
     dispatch.executionMode = snapshot.executionMode;
-    const expectedQueueWorkspaceId = validateSessionActionSnapshot(
+    const expectedQueueAppendScope = validateSessionActionSnapshot(
       admission,
       snapshot,
       policy,
@@ -4833,7 +4834,7 @@ export class WebAccessService {
       deviceId: device.id,
       expectedRevision: body.expectedRevision,
       runtimeBootId: snapshot.runtimeBootId,
-      ...(expectedQueueWorkspaceId ? { expectedQueueWorkspaceId } : {}),
+      ...(expectedQueueAppendScope ? { expectedQueueAppendScope } : {}),
       experimentalEnabled: true,
       ...(policy.publicReceipt ? { publicInputHash } : {}),
       ...(ownerWaitOnly ? { ownerWaitOnly: true } : {}),

@@ -502,6 +502,8 @@ export interface Live extends SessionStateLiveFields {
   activities?: readonly SessionActivity[];
   /** Backend incarnation captured by this state, distinct from the access boot id. */
   runtimeBootId?: string;
+  /** Opaque binding to the current AgentKib-owned queue. Null clears a previous binding. */
+  queueAppendScope?: string | null;
   status: string;
   revision: number;
   turnId?: string;
@@ -1072,6 +1074,7 @@ export interface SessionActionBody extends Omit<CodexActionBody, "effort"> {
   expectedSettingsScope?: string;
   permissionMode?: ClaudePermissionMode | DevinPermissionMode;
   handoffConfirmed?: true;
+  expectedQueueAppendScope?: string;
 }
 export {
   canDisplayCodexModelFallback,

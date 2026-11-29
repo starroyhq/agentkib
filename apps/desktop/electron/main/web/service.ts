@@ -1026,7 +1026,8 @@ export class WebAccessService {
               ["accepted", REMOTE_CONTROL_OUTCOMES.notDispatched].includes(String(value.status))));
         released = operation === "release" && dispatched && acknowledged && value.accepted === true;
         if (operation === "reconcile" && settledSession && value.reconciled === true) {
-          this.settleSessionOutcomes(settledSession);
+          // Windows reconciles only the proven steering receipts.
+          if (process.platform !== "win32") this.settleSessionOutcomes(settledSession);
         } else if (
           settledSession &&
           acknowledged &&
@@ -4163,17 +4164,15 @@ export class WebAccessService {
     const reserved = operation === "capabilities";
     const device = this.grant(hash, permission);
     const session = await this.catalogSession(sessionId, reserved);
-    if (!session || (codexOnly && session.agent !== "codex"))
+    const codex = session?.agent === "codex";
+    if (!session || (codexOnly && !codex))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const allowed = (device: WebDevice) =>
-      this.options.mode === "lan" && session.agent === "codex"
+      this.options.mode === "lan" && codex
         ? this.lanCodexScopeAllowed(sessionId, session.workspace_id, reserved)
         : this.workspaceAllowed(session.workspace_id, device, reserved);
     const currentDevice = this.grant(hash, permission);
-    if (
-      !(await allowed(currentDevice)) &&
-      (session.agent !== "codex" || this.isFullAccess(currentDevice))
-    )
+    if (!(await allowed(currentDevice)) && (!codex || this.isFullAccess(currentDevice)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const request = {
       operation,
@@ -4190,10 +4189,7 @@ export class WebAccessService {
     const stillAllowed = await allowed(latest);
     if (this.grant(hash, permission).id !== device.id)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    if (
-      !stillAllowed &&
-      (session.agent !== "codex" || operation === "inspect" || this.isFullAccess(latest))
-    )
+    if (!stillAllowed && (!codex || operation === "inspect" || this.isFullAccess(latest)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     if (stamp !== this.grantStamp(hash))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
@@ -4207,7 +4203,7 @@ export class WebAccessService {
     let lanOwnerWait: QueueEntry | undefined;
     if (
       this.options.mode === "lan" &&
-      session.agent === "codex" &&
+      codex &&
       stillAllowed &&
       latest.send &&
       this.controlsEnabled(sessionId, latest) &&
@@ -4223,10 +4219,9 @@ export class WebAccessService {
       if (stamp !== this.grantStamp(hash))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     }
-    const projected =
-      session.agent === "codex"
-        ? this.projectCapabilities(result, latest, stillAllowed, sessionId, lanOwnerWait)
-        : this.projectClaudeCapabilities(result, latest, sessionId, verified);
+    const projected = codex
+      ? this.projectCapabilities(result, latest, stillAllowed, sessionId, lanOwnerWait)
+      : this.projectClaudeCapabilities(result, latest, sessionId, verified);
     const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
     const mode = snapshotField(result, "executionMode");
     return this.json(res, 200, {
@@ -4353,7 +4348,8 @@ export class WebAccessService {
               "context",
               "resources",
             ].includes(operation) ||
-            (verified && this.controlsEnabled(sessionId, device));
+            ((verified || (operation === "reconcile" && data.executionMode === "claude-managed")) &&
+              this.controlsEnabled(sessionId, device));
           const allowed =
             permission &&
             device[permission] === true &&
@@ -5967,6 +5963,9 @@ export class WebAccessService {
     this.grant(hash, REMOTE_CAPABILITIES.device.manage);
     const agent = managedAgentOf(body.agent ?? "codex");
     if (!agent) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAgent);
+    const claude = agent === "claude-code";
+    const releasing = claude && operation === "release";
+    const ending = claude && operation === "reconcile" && body.endOwnedProcess === true;
     const provider = sessionProviderCapabilities(agent);
     const permissionField = sessionProviderDeclaration(agent)?.permissionField;
     // DeepSeek Harness only starts sessions here; its sessions are controlled through actions.
@@ -6008,7 +6007,7 @@ export class WebAccessService {
             return undefined;
         }
       })();
-    if (agent === "claude-code" && !this.options.verifiedClaudeManaged)
+    if (claude && !this.options.verifiedClaudeManaged && (operation !== "reconcile" || ending))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
     if (agent === "deepseek-harness" && this.options.verifiedDshFollower !== true)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
@@ -6109,44 +6108,42 @@ export class WebAccessService {
       params.sessionId = this.field(body.sessionId);
     }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const claude = agent === "claude-code";
-    const releasing = claude && operation === "release";
-    if (claude && (releasing || (operation === "reconcile" && body.endOwnedProcess === true))) {
-      if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
-      const live = (await this.runtime({
-        operation: "live",
-        sessionId: params.sessionId,
-        experimentalEnabled: true,
-      })) as { runtimeBootId?: string };
-      params.expectedRevision = body.expectedRevision;
-      params.runtimeBootId = this.field(live.runtimeBootId);
-      if (operation === "reconcile") params.endOwnedProcess = true;
-    }
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     if (agent !== "claude-code" && this.requests.has(requestId)) {
       control.priorUncertain = true;
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
     }
-    const catalog = (await this.scopeCatalog()) as {
-      sessions: { id: string; workspace_id: string; agent: string }[];
-    };
+    const stamp = this.grantStamp(hash);
+    const session = sessionId ? await this.catalogSession(sessionId) : undefined;
     const workspaceId =
       operation === "create"
         ? params.workspaceId
-        : catalog.sessions.find(
-            (s) => s.id === params.sessionId && (agent !== "claude-code" || s.agent === agent),
-          )?.workspace_id;
+        : session && (!claude || session.agent === agent)
+          ? session.workspace_id
+          : undefined;
     if (
       typeof workspaceId !== "string" ||
       !(await this.workspaceAllowed(workspaceId, this.grant(hash)))
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== this.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (releasing || ending) {
+      if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
+      const live = await this.runtime({ operation: "live", sessionId, experimentalEnabled: true });
+      params.expectedRevision = body.expectedRevision;
+      params.runtimeBootId = this.field(snapshotField(live, "runtimeBootId"));
+      if (ending) params.endOwnedProcess = true;
+    }
     this.grant(hash, REMOTE_CAPABILITIES.device.manage);
     if (creationNeedsFullAccess) this.fullAccess(hash);
     if (params.mode === "plan") this.grant(hash, REMOTE_CAPABILITIES.device.settings);
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== this.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     if (this.admission || (sessionId && this.active.has(sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     if (agent !== "claude-code" && this.requests.has(requestId)) {
@@ -6159,6 +6156,7 @@ export class WebAccessService {
     control.dispatched = true;
     this.requestTraces.get(res)?.markDispatched();
     const receipt = claude ? this.options.receiptRequest : undefined;
+    const canSettleAllOutcomes = !claude || process.platform !== "win32";
     const pending = Promise.resolve()
       .then(() =>
         receipt
@@ -6187,7 +6185,7 @@ export class WebAccessService {
     const result = (await observeLateClaudeReconcile(
       this.runtime(params, pending),
       pending,
-      operation === "reconcile" && sessionId && receipt
+      operation === "reconcile" && canSettleAllOutcomes && sessionId && receipt
         ? {
             sessionId,
             requestId,
@@ -6274,7 +6272,7 @@ export class WebAccessService {
         REMOTE_ERROR_CODES.outcomeUnknown,
       );
     }
-    if (operation === "reconcile" && result.reconciled === true)
+    if (operation === "reconcile" && canSettleAllOutcomes && result.reconciled === true)
       this.settleSessionOutcomes(String(params.sessionId));
     return this.json(res, 200, result);
   }

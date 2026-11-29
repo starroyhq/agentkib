@@ -1,0 +1,78 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { Lane, Lead } from "./orchestration-registry";
+
+export const REPORT_KEYS_TABLE = `
+  CREATE TABLE IF NOT EXISTS orchestration_report_keys (
+    lead_id TEXT NOT NULL REFERENCES orchestration_leads(session_id) ON DELETE CASCADE,
+    lane_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    PRIMARY KEY (lead_id, lane_id, event_key)
+  ) WITHOUT ROWID;
+`;
+
+export function reportKeyWriter(database: DatabaseSync, leadId: string) {
+  const exists = database.prepare(
+    "SELECT 1 FROM orchestration_report_keys WHERE lead_id=? AND lane_id=? AND event_key=?",
+  );
+  const insert = database.prepare(
+    "INSERT OR IGNORE INTO orchestration_report_keys(lead_id,lane_id,event_key) VALUES(?,?,?)",
+  );
+  const has = (lane: Lane, key: string | null) =>
+    key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
+  return {
+    has,
+    remember(lane: Lane, key: string) {
+      if (lane.reportedTurns.includes(key) || !insert.run(leadId, lane.id, key).changes)
+        return false;
+      lane.reportedTurns.push(key);
+      return true;
+    },
+  };
+}
+
+export function readReportKeys(
+  database: DatabaseSync,
+  lead: Lead,
+  lane: Lane,
+  candidates: readonly string[],
+): Set<string> {
+  const pending = new Set(candidates);
+  const known = new Set<string>();
+  const include = (key: string) => {
+    if (pending.delete(key)) known.add(key);
+  };
+  lane.reportedTurns.forEach(include);
+  if (!lead.reportKeysImported) for (const key of priorReportKeys(lead, lane)) include(key);
+  if (!pending.size) return known;
+  for (const { event_key: key } of database
+    .prepare(
+      `SELECT event_key FROM orchestration_report_keys
+       WHERE lead_id=? AND lane_id=? AND event_key IN (SELECT value FROM json_each(?))`,
+    )
+    .iterate(lead.sessionId, lane.id, JSON.stringify([...pending])))
+    if (typeof key === "string") known.add(key);
+  return known;
+}
+
+function* priorReportKeys(lead: Lead, lane: Lane) {
+  for (const record of lead.records) {
+    if (record.kind !== "report" || record.laneId !== lane.id || record.outcome === "notice")
+      continue;
+    yield record.outcome;
+    // A reported quit replaces the ordinary report of that same turn.
+    if (record.outcome.startsWith("quit:")) yield record.outcome.slice("quit:".length);
+  }
+}
+
+/** Import legacy report keys before the same transaction can trim either history. */
+export function importReportKeys(database: DatabaseSync, lead: Lead): void {
+  if (lead.reportKeysImported) return;
+  const insert = database.prepare(
+    "INSERT OR IGNORE INTO orchestration_report_keys(lead_id,lane_id,event_key) VALUES(?,?,?)",
+  );
+  for (const lane of lead.lanes) {
+    for (const key of new Set([...lane.reportedTurns, ...priorReportKeys(lead, lane)]))
+      insert.run(lead.sessionId, lane.id, key);
+  }
+  lead.reportKeysImported = true;
+}

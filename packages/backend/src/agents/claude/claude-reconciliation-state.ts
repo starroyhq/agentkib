@@ -13,7 +13,7 @@ export type ClaudeConversationPublisher = (
   live?: Live,
 ) => void;
 
-export function publishClaudeReconciliation(
+function publishClaudeReconciliation(
   publish: ClaudeConversationPublisher | undefined,
   sessionId: string,
   live: Live,
@@ -46,7 +46,7 @@ function turnId(live: Live): string | null {
   return typeof live.turnId === "string" ? live.turnId : null;
 }
 
-export function claudeReconcileFailure(
+function claudeReconcileFailure(
   record: ClaudeRecord,
   live: Live,
   reason: string,
@@ -91,6 +91,35 @@ export class ClaudeReconciliationState {
     } finally {
       this.#pending.delete(id);
     }
+  }
+
+  observe(
+    id: string,
+    publish: ClaudeConversationPublisher | undefined,
+    store: { load: () => ClaudeRecord | null; save: (record: ClaudeRecord) => void },
+  ) {
+    let observation: Live | undefined;
+    return {
+      started: (live: Live) => {
+        observation = live;
+        publishClaudeReconciliation(publish, id, this.start(id, live));
+      },
+      settled: (live: Live, failure: string | null) => {
+        const current = store.load();
+        if (current && (failure || current.reconcileFailure)) {
+          current.reconcileFailure = failure
+            ? claudeReconcileFailure(current, live, failure)
+            : undefined;
+          store.save(current);
+        }
+        this.finish(id);
+        live.reconciliation = this.project(id, current, live);
+        observation = live;
+      },
+      publishSettled: () => {
+        if (observation) publishClaudeReconciliation(publish, id, observation);
+      },
+    };
   }
 
   start(id: string, live: Live) {

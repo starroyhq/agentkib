@@ -481,20 +481,32 @@ describe("Claude host control boundary", () => {
     expect(managed).not.toHaveBeenCalled();
     expect(codexManaged).not.toHaveBeenCalled();
   });
-  it("keeps Claude release inside workspace authorization", async () => {
-    await configure([]);
-    bootId = String((await http("/access")).body.bootId);
-    expect(
-      await http("/managed/release", {
-        agent: "claude-code",
-        bootId,
-        sessionId: "claude-session",
-        requestId: randomUUID(),
-        expectedRevision: 4,
-      }),
-    ).toMatchObject({ status: 403 });
-    expect(managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "release" }));
-  });
+  it.each(["release", "reconcile"])(
+    "checks workspace authorization before Claude %s preflight reads live state",
+    async (operation) => {
+      await configure([]);
+      bootId = String((await http("/access")).body.bootId);
+      runtime.mockClear();
+      expect(
+        await http(`/managed/${operation}`, {
+          agent: "claude-code",
+          bootId,
+          sessionId: "claude-session",
+          requestId: randomUUID(),
+          expectedRevision: 4,
+          ...(operation === "reconcile" ? { endOwnedProcess: true } : {}),
+        }),
+      ).toMatchObject({
+        status: 403,
+        body: {
+          error: REMOTE_ERROR_CODES.workspaceNotAuthorized,
+          controlOutcome: "not-dispatched",
+        },
+      });
+      expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "live" }));
+      expect(managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation }));
+    },
+  );
   it("keeps Claude release behind manage permission", async () => {
     cookie = "";
     const access = await http("/access");

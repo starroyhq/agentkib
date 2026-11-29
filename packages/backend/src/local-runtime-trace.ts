@@ -167,6 +167,14 @@ export interface RuntimeReadDeadlineTrace {
   durationMs: number;
 }
 
+const shellEnvironmentFailures = [
+  "timeout",
+  "spawn-failed",
+  "shell-failed",
+  "invalid-output",
+] as const;
+export type RuntimeShellEnvironmentFailure = (typeof shellEnvironmentFailures)[number];
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -190,6 +198,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | { kind: "runtime"; state: "started" }
+  | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | RuntimeReadDeadlineTrace
   | LocalPushTraceEvent;
 
@@ -422,6 +431,11 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "runtime":
       if (value.state === "started") return { kind: "runtime", state: "started" };
       break;
+    case "runtime-shell-environment": {
+      const reason = shellEnvironmentFailures.find((entry) => entry === value.reason);
+      if (reason) return { kind: "runtime-shell-environment", reason };
+      break;
+    }
     case "push": {
       const operation = pushOperations.find((entry) => entry === value.operation);
       if (!operation || !counter(value.count) || !value.count) break;

@@ -532,6 +532,7 @@ export class RemoteAgent {
     const browser = instance.find({ type: "agentkib", protocol: "tcp" });
     browser.on("up", (service) => this.#serviceUp(service));
     browser.on("down", (service) => this.#discovered.delete(service.fqdn));
+    browser.on("srv-update", (service) => this.#serviceUp(service));
     browser.on("txt-update", (service) => this.#serviceUp(service));
     this.#mdns = { instance, browser, service: null };
     browser.start();
@@ -542,7 +543,14 @@ export class RemoteAgent {
     const properties = service.txt;
     const id = properties && typeof properties.id === "string" ? properties.id : "";
     if (!/^[a-fA-F0-9]{64}$/.test(id) || id === this.#identity.id) return;
-    const address = service.addresses?.find(isPrivateHost);
+    const listenIp: unknown = properties.listenIp;
+    // Legacy announcements omitted the listener IP.
+    const address =
+      typeof listenIp === "string" &&
+      isPrivateHost(listenIp) &&
+      service.addresses?.includes(listenIp)
+        ? listenIp
+        : service.addresses?.find(isPrivateHost);
     if (!address || !Number.isInteger(service.port) || service.port < 1 || service.port > 65535)
       return;
     let name = "AgentKib";
@@ -569,7 +577,13 @@ export class RemoteAgent {
         protocol: "tcp",
         host: `${name}.local.`,
         port: target.port,
-        txt: { id: this.#identity.id, name: this.#config.name, version: "1" },
+        // Bonjour publishes all interface addresses and only detects SRV and TXT changes.
+        txt: {
+          id: this.#identity.id,
+          name: this.#config.name,
+          version: "1",
+          listenIp: target.host,
+        },
         disableIPv6: true,
       });
       this.#mdns.service.on("error", () => undefined);

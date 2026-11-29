@@ -73,6 +73,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/remote-tls-native.test.ts` | `readLegacyPeerFrame` | 用 TLS v1 原始响应帧核对旧桌面消费的历史和目录错误字段。 | 仍需和 TLS v1 旧客户端互通的版本 | 不再支持 TLS v1 旧客户端时，随宿主的旧线码映射移除此夹具。 |
 | `packages/backend/src/remote-agent.ts` | `legacyCatalogResponse` | 对未声明 `ifCatalogVersion` 的目录请求保留完整的无版本回包。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 所有受支持的控制端均发送版本协商字段，且混合版本验收通过后移除此分支。 |
 | `apps/desktop/test/remote-read-state.test.ts` | `legacyReply` | 未协商目录版本时保留原目录形状，并由 0.37 控制端解析器验证。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 全部受支持的控制端均发送版本协商字段，混合版本验收通过后移除此夹具。 |
+| `packages/backend/src/remote-agent.ts` | `Legacy announcements omitted the listener IP.` | 对没标明监听地址的 mDNS 公告按原有方式选取第一个私网 A 记录。发现信息不改变 TLS 设备证书核验。 | 省略 `listenIp` 的受支持共享端，含旧版 0.37 桌面 | 所有受支持的共享端均发布监听地址，并在混合版本验收中确认无需回退后移除旧选择。 |
+| `apps/desktop/src/features/remote/RemoteConnectionPanel.tsx` | `Legacy backends omit local.listening.` | 旧后台省略 `local.listening` 时，用共享开关推断是否在监听。 | 仍可通过本地 IPC 连接、且省略该字段的后台，含旧版 0.37 后台 | 所有仍可连接的后台均返回该布尔值，且混合版本验证开关、绑定失败与恢复的状态一致后，移除此分支。 |
 | `packages/ui/src/button.tsx` | `legacyClasses` | 从桌面基础按钮迁入共用组件包时保留既有 className 语义标记映射（`ghost`/`reject`/`icon-button` 等）。 | 仍通过 className 传递旧按钮标记的桌面页面 | 核对所有桌面调用方全部改用显式 `variant` 与 `size` prop 后，连同 `button.test.tsx` 中的旧标记用例一并移除。 |
 | `packages/ui/src/button.tsx` | `legacyVariant` | 同上，按既有优先级将旧按钮 className 标记映射到按钮 `variant`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `variant` prop 后移除。 |
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |

@@ -3,6 +3,7 @@
 import { expect, it, vi } from "vitest";
 import {
   announcePeer,
+  announcePublishedPeer,
   holdReply,
   peerFixture,
   peerStatus,
@@ -37,41 +38,55 @@ function useHeartbeatClock() {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
 }
 
-it("uses a discovery hint for the same paired host only after its new TLS endpoint responds", async () => {
-  useHeartbeatClock();
-  const f = await peerFixture();
-  const controller = await connectController(f);
-  const grant = f.readHostConfig().authorized[f.viewer.id]?.grant_id;
-  expect(grant).toEqual(expect.any(String));
-  expect((await f.configureHost(true, movedAddress)).local).toMatchObject({
-    id: f.hostId,
-    address: movedAddress,
-  });
-  await expect(controller.request({ operation: "catalog", id: f.hostId })).rejects.toThrow(
-    "REMOTE_OFFLINE",
-  );
-  announcePeer(f.hostId, movedAddress);
-  expect(await controller.request({ operation: "discover" })).toMatchObject({
-    discovered: [{ id: f.hostId, address: movedAddress }],
-  });
-  const gate = holdReply("catalog");
-  const reply = controller.request({ operation: "catalog", id: f.hostId });
-  try {
-    expect(await Promise.race([gate.settled, reply])).toMatchObject({
-      result: { sessions: [{ id: f.sessionId }] },
+it.each([
+  ["IPv4", "192.168.20.12:39091"],
+  ["port", movedAddress],
+])(
+  "uses the published %s change only after the new TLS endpoint responds",
+  async (_, destination) => {
+    useHeartbeatClock();
+    peerWire.interfaceAddresses = ["192.168.20.10", "192.168.20.12"];
+    const f = await peerFixture();
+    const controller = await connectController(f);
+    await f.host.request({ operation: "discover" });
+    announcePublishedPeer(f.hostId);
+    expect(await controller.request({ operation: "discover" })).toMatchObject({
+      discovered: [{ id: f.hostId, address: f.address }],
     });
-    expect((await peerStatus(controller)).connections).toMatchObject([{ address: f.address }]);
-    expect(f.readViewerConfig().connections[f.hostId]?.address).toBe(f.address);
-  } finally {
-    gate.send();
-  }
-  await expect(reply).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
-  expect((await peerStatus(controller)).connections).toMatchObject([
-    { id: f.hostId, address: movedAddress, status: "online" },
-  ]);
-  expect(f.readViewerConfig().connections[f.hostId]?.address).toBe(movedAddress);
-  expect(f.readHostConfig().authorized[f.viewer.id]?.grant_id).toBe(grant);
-});
+    const grant = f.readHostConfig().authorized[f.viewer.id]?.grant_id;
+    expect(grant).toEqual(expect.any(String));
+    peerWire.interfaceAddresses.unshift("192.168.20.11");
+    expect((await f.configureHost(true, destination)).local).toMatchObject({
+      id: f.hostId,
+      address: destination,
+    });
+    await expect(controller.request({ operation: "catalog", id: f.hostId })).rejects.toThrow(
+      "REMOTE_OFFLINE",
+    );
+    // Announce the new binding without the old listener's goodbye.
+    announcePublishedPeer(f.hostId);
+    expect(await controller.request({ operation: "discover" })).toMatchObject({
+      discovered: [{ id: f.hostId, address: destination }],
+    });
+    const gate = holdReply("catalog");
+    const reply = controller.request({ operation: "catalog", id: f.hostId });
+    try {
+      expect(await Promise.race([gate.settled, reply])).toMatchObject({
+        result: { sessions: [{ id: f.sessionId }] },
+      });
+      expect((await peerStatus(controller)).connections).toMatchObject([{ address: f.address }]);
+      expect(f.readViewerConfig().connections[f.hostId]?.address).toBe(f.address);
+    } finally {
+      gate.send();
+    }
+    await expect(reply).resolves.toMatchObject({ sessions: [{ id: f.sessionId }] });
+    expect((await peerStatus(controller)).connections).toMatchObject([
+      { id: f.hostId, address: destination, status: "online" },
+    ]);
+    expect(f.readViewerConfig().connections[f.hostId]?.address).toBe(destination);
+    expect(f.readHostConfig().authorized[f.viewer.id]?.grant_id).toBe(grant);
+  },
+);
 
 it("recovers a paired connection on heartbeat after the host changes address", async () => {
   useHeartbeatClock();

@@ -296,6 +296,7 @@ function ComputerConnectionSettings({
   const listeningAddress = network.address ? `${network.address}:${port}` : "";
   const disabled = busy || networkBusy || starting;
   const enabled = snapshot?.local.enabled ?? false;
+  // Legacy backends omit local.listening.
   const listening = enabled && snapshot?.local.listening !== false;
   const liveCode =
     listening &&

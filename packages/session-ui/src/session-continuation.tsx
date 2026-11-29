@@ -41,6 +41,7 @@ export type SessionContinuationCopy = {
   codexConnected: string;
   /** Codex: the Codex app holds the thread; sending asks it to take the thread. */
   codexHandoff: string;
+  codexFollowUnavailable: string;
   codexHandleThere: string;
   dshConnected: string;
   dshTurnObservation: string;
@@ -93,6 +94,7 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
     claudeVersionTooOld: "Claude Code 版本过低，升级后可以在这里继续",
     codexConnected: "在 Codex 中运行 · 已连接",
     codexHandoff: "在 Codex 中打开 · 发送时连接",
+    codexFollowUnavailable: "跟随不可用",
     codexHandleThere: "这项请求请在 Codex 中处理",
     dshConnected: "DeepSeek Harness 已连接",
     dshTurnObservation: "来自会话记录",
@@ -145,6 +147,7 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
     claudeVersionTooOld: "Claude Code 版本過舊，升級後可以在這裡繼續",
     codexConnected: "在 Codex 中執行 · 已連線",
     codexHandoff: "在 Codex 中開啟 · 傳送時連線",
+    codexFollowUnavailable: "跟隨不可用",
     codexHandleThere: "這項請求請在 Codex 中處理",
     dshConnected: "DeepSeek Harness 已連線",
     dshTurnObservation: "來自對話記錄",
@@ -201,6 +204,7 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
     claudeVersionTooOld: "Claude Code のバージョンが古いため、更新するとここで続けられます。",
     codexConnected: "Codex で実行中 · 接続済み",
     codexHandoff: "Codex で開いています · 送信時に接続",
+    codexFollowUnavailable: "フォロー利用不可",
     codexHandleThere: "このリクエストは Codex で対応してください",
     dshConnected: "DeepSeek Harness に接続済み",
     dshTurnObservation: "会話履歴から確認",
@@ -260,6 +264,7 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
     claudeVersionTooOld: "Your Claude Code version is too old. Update it to continue here.",
     codexConnected: "Running in Codex · Connected",
     codexHandoff: "Open in Codex · Connects when you send",
+    codexFollowUnavailable: "Follow unavailable",
     codexHandleThere: "Handle this request in Codex",
     dshConnected: "Connected to DeepSeek Harness",
     dshTurnObservation: "From session history",

@@ -22,6 +22,13 @@ import {
 
 type Row = Record<string, unknown>;
 
+// Provider paths also accept manifest IDs. An exact registration must not
+// certify a path that the existing provider lookup could resolve elsewhere.
+const unambiguousRegistration = `NOT EXISTS (
+  SELECT 1 FROM workspaces AS alias
+  WHERE alias.manifest_workspace_id = registered.id AND alias.id <> registered.id
+)`;
+
 /** Own workspace/discovery writes while the remaining modules continue to share schema 15. */
 export class WorkspaceStore {
   constructor(
@@ -29,10 +36,20 @@ export class WorkspaceStore {
     private readonly onRegistryChanged?: (removed: boolean) => void,
   ) {}
 
-  registrations(): ScopeWorkspace[] {
-    return this.#rows("SELECT id, name, canonical_path AS path FROM workspaces ORDER BY id").map(
-      ({ id, name, path }) => ({ id: String(id), name: String(name), path: String(path) }),
-    );
+  registrations({ unambiguous = false } = {}): ScopeWorkspace[] {
+    return this.#rows(
+      `SELECT id, name, canonical_path AS path FROM workspaces AS registered
+       ${unambiguous ? `WHERE ${unambiguousRegistration}` : ""} ORDER BY id`,
+    ).map(({ id, name, path }) => ({ id: String(id), name: String(name), path: String(path) }));
+  }
+
+  registrationPath(id: string): string | undefined {
+    const row = this.#rows(
+      `SELECT canonical_path FROM workspaces AS registered
+       WHERE id = ? AND ${unambiguousRegistration}`,
+      id,
+    )[0];
+    return typeof row?.canonical_path === "string" ? row.canonical_path : undefined;
   }
 
   prepareWorkspace(

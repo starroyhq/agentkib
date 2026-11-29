@@ -3,6 +3,9 @@ import {
   CLAUDE_FOLLOWER_TOOL_PREFIX,
   CONVERSATION_PROTOCOL_VERSION,
   nativeIdOfClaudeFollowerTool,
+  REMOTE_ERROR_CODES,
+  RUNTIME_METHODS,
+  SESSION_EVENT_NOTIFICATION,
   type ScopeStamp,
   type SessionStreamEvent,
   type SessionSubscription,
@@ -24,6 +27,7 @@ const MAX_REMOVED_IDENTITIES = 4096;
 const MAX_REMOVED_BYTES = 256 * 1024;
 const TEXT_BATCH_DELAY_MS = 20;
 const SNAPSHOT_INTERVAL_MS = 250;
+const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
 
 interface Snapshot {
@@ -43,7 +47,34 @@ interface CompleteHistoryCoverage {
   retained: Map<string | Record<string, unknown>, HistoryPrefix>;
 }
 
+type SourceKey = string | symbol;
+
+export interface SessionSubscriptionScope {
+  workspaceId: string;
+  check(): Promise<boolean>;
+  /** Captures any change to the admitted binding, even when it later changes back. */
+  current(): boolean;
+  release?(): void;
+}
+
+interface PendingScope {
+  guard: SessionSubscriptionScope;
+  moved?: boolean;
+}
+
+interface ScopedSource {
+  readonly guard: SessionSubscriptionScope;
+  revision: number;
+  nextCheck: number;
+  checking?: boolean;
+  needsSnapshot?: boolean;
+}
+
 interface Source {
+  key: SourceKey;
+  sessionId: string;
+  scope?: ScopedSource;
+  subscribers: Set<string>;
   epoch: string;
   seq: number;
   historyRevision: number;
@@ -67,20 +98,70 @@ interface Source {
 }
 
 interface Subscription {
-  id: string;
-  sessionId: string;
+  source: Source;
   delivered: number;
+}
+
+export function scopeTerminated(event: unknown): boolean {
+  return (
+    isRecord(event) &&
+    event.type === "invalidate" &&
+    isRecord(event.payload) &&
+    event.payload.terminal === true &&
+    event.payload.reason === REMOTE_ERROR_CODES.sessionScopeChanged
+  );
+}
+
+export function isScopedSubscriptionRequest(value: unknown): boolean {
+  if (!isRecord(value) || value.method !== RUNTIME_METHODS.sessionRequest) return false;
+  const params = value.params;
+  if (!isRecord(params) || !isRecord(params.host)) return false;
+  const { scope, request } = params.host;
+  return scope !== undefined && isRecord(request) && request.operation === "subscribe";
+}
+
+/** Catch scope changes after RPC fulfillment but before the transport can send its first frame. */
+export function finalizeScopedSubscriptionReply(
+  value: unknown,
+  finalize: (result: SessionSubscription) => { result: SessionSubscription; stamp: ScopeStamp },
+): unknown {
+  if (!isRecord(value) || !isRecord(value.scope) || !isRecord(value.result)) return value;
+  const { scope, result } = value;
+  if (
+    !isRecord(scope.session) ||
+    typeof result.subscriptionId !== "string" ||
+    typeof result.cursor !== "string" ||
+    !Array.isArray(result.events) ||
+    !result.events.length
+  )
+    return value;
+  const { result: settled, stamp } = finalize(result as unknown as SessionSubscription);
+  const changed = scopeTerminated(settled.events[0]);
+  if (
+    !changed &&
+    stamp.boot === scope.boot &&
+    stamp.registry === scope.registry &&
+    stamp.attribution === scope.attribution
+  )
+    return value;
+  return {
+    ...value,
+    scope: { ...scope, ...stamp, ...(changed && { session: { ...scope.session, changed: true } }) },
+    result: settled,
+  };
 }
 
 /** Bounded runtime event stream for native sessions; native history remains authoritative. */
 export class SessionStreamHub {
-  #sources = new Map<string, Source>();
+  #sources = new Map<SourceKey, Source>();
   #subscriptions = new Map<string, Subscription>();
   #snapshotReads = new Map<
-    string,
+    SourceKey,
     { source: Source | undefined; historyRevision: number | undefined; promise: Promise<Snapshot> }
   >();
   #pendingSubscriptions = 0;
+  #pendingScopes = new Map<string, Set<PendingScope>>();
+  #scopeRevision = 0;
   #timer: ReturnType<typeof setInterval>;
   #closed = false;
 
@@ -99,36 +180,85 @@ export class SessionStreamHub {
     this.#timer.unref();
   }
 
-  async subscribe(sessionId: string, afterCursor?: string): Promise<SessionSubscription> {
-    if (this.#closed) throw new Error("session-stream-unavailable");
-    if (sessionId.length > 256) throw new Error("invalid-session-id");
-    if (this.#subscriptions.size + this.#pendingSubscriptions >= MAX_SUBSCRIPTIONS)
-      throw new Error("session-subscription-limit");
-
-    this.#pendingSubscriptions += 1;
+  async subscribe(
+    sessionId: string,
+    afterCursor?: string,
+    scope?: SessionSubscriptionScope,
+  ): Promise<SessionSubscription> {
+    let retained = false;
     try {
-      return await this.#subscribe(sessionId, afterCursor);
+      if (this.#closed) throw new Error("session-stream-unavailable");
+      if (sessionId.length > 256 || (scope && !sessionId)) throw new Error("invalid-session-id");
+      if (this.#subscriptions.size + this.#pendingSubscriptions >= MAX_SUBSCRIPTIONS)
+        throw new Error("session-subscription-limit");
+
+      this.#pendingSubscriptions += 1;
+      const pending = scope ? { guard: scope } : undefined;
+      const seeds = pending && (this.#pendingScopes.get(sessionId) ?? new Set<PendingScope>());
+      if (seeds && pending) {
+        seeds.add(pending);
+        this.#pendingScopes.set(sessionId, seeds);
+      }
+      try {
+        const result = await this.#subscribe(sessionId, afterCursor, pending);
+        retained = !scopeTerminated(result.events[0]);
+        return result;
+      } finally {
+        this.#pendingSubscriptions -= 1;
+        if (seeds && pending) {
+          seeds.delete(pending);
+          if (!seeds.size) this.#pendingScopes.delete(sessionId);
+        }
+      }
     } finally {
-      this.#pendingSubscriptions -= 1;
+      if (!retained) scope?.release?.();
     }
   }
 
-  async #subscribe(sessionId: string, afterCursor?: string): Promise<SessionSubscription> {
-    const previousSource = this.#sources.get(sessionId);
+  async #subscribe(
+    sessionId: string,
+    afterCursor: string | undefined,
+    pending: PendingScope | undefined,
+  ): Promise<SessionSubscription> {
+    // A newly authorized stream cannot replay or reconcile a snapshot from an
+    // earlier workspace binding, or reuse an unscoped subscriber's pending read.
+    const guard = pending?.guard;
+    const key = guard ? Symbol(sessionId) : sessionId;
+    const previousSource = this.#sources.get(key);
     const previousHistoryRevision = previousSource?.historyRevision;
     const scope = sessionId ? undefined : this.catalogScope?.();
+    let seedError: unknown;
     // A running catalog subscription maintains one baseline for all observers.
-    const snapshot =
-      previousSource && !sessionId
+    const snapshot = guard
+      ? await this.readSnapshot(sessionId).catch((error: unknown) => {
+          seedError = error;
+          return undefined;
+        })
+      : previousSource && !sessionId
         ? previousSource.snapshot
         : await this.#readSnapshot(sessionId, previousSource);
+    const valid =
+      !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
     if (this.#closed) throw new Error("session-stream-unavailable");
-    let source = this.#sources.get(sessionId);
+    if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
+      return this.#terminatedSeed(sessionId);
+    if (!snapshot) throw seedError;
+    let source = this.#sources.get(key);
     if (!source) {
       const initialItems = [...snapshot.items];
       const retainedAll = this.#retainItems(initialItems);
       const completeItems = snapshot.completeItems && retainedAll;
       source = {
+        key,
+        sessionId,
+        ...(guard && {
+          scope: {
+            guard,
+            revision: this.#scopeRevision,
+            nextCheck: Date.now() + SCOPE_RECHECK_INTERVAL_MS,
+          },
+        }),
+        subscribers: new Set(),
         epoch: randomUUID(),
         seq: 0,
         historyRevision: 0,
@@ -151,7 +281,7 @@ export class SessionStreamHub {
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
       };
       this.#recordCompleteCoverage(source, snapshot.items, snapshot.completeItems, initialItems);
-      this.#sources.set(sessionId, source);
+      this.#sources.set(key, source);
     } else if (sessionId) {
       this.#flushProgress(sessionId, source);
       const previousCacheEpoch = source.historyCacheEpoch;
@@ -168,7 +298,7 @@ export class SessionStreamHub {
       } else {
         source.snapshot = reconciled;
         this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-        this.#broadcastLatest(sessionId, source);
+        this.#broadcastLatest(source);
       }
       // A completed read replaces the history projection even when its JSON
       // happens to match. In-flight older reads must not be allowed to commit.
@@ -192,10 +322,10 @@ export class SessionStreamHub {
           }),
         ];
     this.#subscriptions.set(subscriptionId, {
-      id: subscriptionId,
-      sessionId,
+      source,
       delivered: source.seq,
     });
+    source.subscribers.add(subscriptionId);
     if (sessionId) this.onSubscribed?.(sessionId);
     const last = events.at(-1);
     return {
@@ -207,21 +337,139 @@ export class SessionStreamHub {
 
   unsubscribe(subscriptionId: string): { removed: boolean } {
     const subscription = this.#subscriptions.get(subscriptionId);
-    const removed = this.#subscriptions.delete(subscriptionId);
-    if (
-      subscription &&
-      ![...this.#subscriptions.values()].some((item) => item.sessionId === subscription.sessionId)
-    ) {
-      const source = this.#sources.get(subscription.sessionId);
-      if (source?.pendingProgress) clearTimeout(source.pendingProgress.timer);
-      if (source?.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
-      this.#sources.delete(subscription.sessionId);
+    if (!subscription) return { removed: false };
+    this.#subscriptions.delete(subscriptionId);
+    const { source } = subscription;
+    source.subscribers.delete(subscriptionId);
+    if (!source.subscribers.size) {
+      if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
+      if (source.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
+      this.#sources.delete(source.key);
+      source.scope?.guard.release?.();
     }
-    return { removed };
+    return { removed: true };
   }
 
   hasSubscribers(sessionId: string): boolean {
-    return [...this.#subscriptions.values()].some((item) => item.sessionId === sessionId);
+    return [...this.#sources.values()].some((source) => source.sessionId === sessionId);
+  }
+
+  scopeChanged(): void {
+    this.#scopeRevision += 1;
+    for (const source of this.#sources.values()) this.#recheckScope(source);
+  }
+
+  /** The local transport calls this synchronously immediately before returning the seed. */
+  finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
+    if (scopeTerminated(result.events[0])) return result;
+    const source = this.#subscriptions.get(result.subscriptionId)?.source;
+    if (source?.scope && this.#currentScope(source.scope.guard)) return result;
+    this.unsubscribe(result.subscriptionId);
+    const seed = result.events[0]!;
+    const event = this.#terminalEvent(seed);
+    return { subscriptionId: result.subscriptionId, events: [event], cursor: event.cursor };
+  }
+
+  #available(source: Source): boolean {
+    return (
+      !source.scope || (!source.scope.checking && source.scope.revision === this.#scopeRevision)
+    );
+  }
+
+  #acceptPublication(
+    source: Source,
+    live?: Record<string, unknown>,
+    payloadLive?: Record<string, unknown>,
+  ): boolean {
+    const scope = source.scope;
+    if (!scope) return true;
+    // A provider can announce a move before the next indexed attribution update.
+    if (outsideWorkspace(scope.guard, live) || outsideWorkspace(scope.guard, payloadLive)) {
+      this.#terminateSource(source);
+      return false;
+    }
+    if (this.#available(source)) return true;
+    scope.needsSnapshot = true;
+    return false;
+  }
+
+  async #checkScope(guard: SessionSubscriptionScope): Promise<boolean> {
+    try {
+      return guard.current() && (await guard.check()) && guard.current();
+    } catch {
+      return false;
+    }
+  }
+
+  #currentScope(guard: SessionSubscriptionScope): boolean {
+    try {
+      return guard.current();
+    } catch {
+      return false;
+    }
+  }
+
+  #recheckScope(source: Source): void {
+    const scope = source.scope;
+    if (!scope) return;
+    if (!this.#currentScope(scope.guard)) {
+      this.#terminateSource(source);
+      return;
+    }
+    if (scope.checking) return;
+    const revision = this.#scopeRevision;
+    scope.checking = true;
+    // Drop queued frames and reject in-flight reads while attribution is uncertain.
+    if (source.pendingProgress) {
+      clearTimeout(source.pendingProgress.timer);
+      source.pendingProgress = undefined;
+      scope.needsSnapshot = true;
+    }
+    source.historyRevision++;
+    void this.#checkScope(scope.guard).then((valid) => {
+      if (this.#sources.get(source.key) !== source) return;
+      scope.checking = false;
+      if (!valid) {
+        this.#terminateSource(source);
+        return;
+      }
+      if (revision !== this.#scopeRevision) {
+        this.#recheckScope(source);
+        return;
+      }
+      scope.revision = revision;
+      scope.nextCheck = Date.now() + SCOPE_RECHECK_INTERVAL_MS;
+      source.nextPollAt = 0;
+    });
+  }
+
+  #terminateSource(source: Source): void {
+    for (const id of source.subscribers) {
+      this.unsubscribe(id);
+      this.notify(this.#terminate(source.sessionId, id, source.epoch, source.seq + 1));
+    }
+  }
+
+  #terminalEvent(seed: SessionStreamEvent): SessionStreamEvent {
+    return this.#terminate(seed.sessionId, seed.subscriptionId, seed.epoch, seed.seq);
+  }
+
+  #terminate(
+    sessionId: string,
+    subscriptionId: string,
+    epoch: string,
+    seq: number,
+  ): SessionStreamEvent {
+    return this.#event(sessionId, subscriptionId, { epoch, seq }, "invalidate", {
+      reason: REMOTE_ERROR_CODES.sessionScopeChanged,
+      terminal: true,
+    });
+  }
+
+  #terminatedSeed(sessionId: string): SessionSubscription {
+    const subscriptionId = randomUUID();
+    const event = this.#terminate(sessionId, subscriptionId, randomUUID(), 0);
+    return { subscriptionId, events: [event], cursor: event.cursor };
   }
 
   invalidateCatalog(full = true): void {
@@ -264,9 +512,31 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
-    const source = this.#sources.get(sessionId);
-    if (!source || ![...this.#subscriptions.values()].some((item) => item.sessionId === sessionId))
-      return;
+    const payloadLive =
+      type === "state"
+        ? payload
+        : type === "snapshot" && isRecord(payload.live)
+          ? payload.live
+          : undefined;
+    for (const pending of this.#pendingScopes.get(sessionId) ?? []) {
+      if (outsideWorkspace(pending.guard, live) || outsideWorkspace(pending.guard, payloadLive))
+        pending.moved = true;
+    }
+    for (const source of this.#sources.values()) {
+      if (source.sessionId !== sessionId) continue;
+      if (!this.#acceptPublication(source, live, payloadLive)) continue;
+      this.#publishSource(sessionId, source, type, payload, live, textItem);
+    }
+  }
+
+  #publishSource(
+    sessionId: string,
+    source: Source,
+    type: SessionStreamEvent["type"],
+    payload: Record<string, unknown>,
+    live?: Record<string, unknown>,
+    textItem?: Record<string, unknown>,
+  ): void {
     if (type === "text-delta") {
       this.#queueText(sessionId, source, payload, live, textItem);
       return;
@@ -324,7 +594,7 @@ export class SessionStreamHub {
       this.#recordCompleteCoverage(source, complete ? incoming : beforeRetention, complete, items);
       this.#boundRemoved(source);
       this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-      this.#broadcastLatest(sessionId, source);
+      this.#broadcastLatest(source);
       return;
     }
     if (live) {
@@ -348,13 +618,7 @@ export class SessionStreamHub {
       if (typeof payload.turn_id === "string") source.removedTurnIds.delete(payload.turn_id);
     }
     this.#append(sessionId, source, type, payload);
-    const event = source.replay.at(-1);
-    if (!event) return;
-    for (const subscription of this.#subscriptions.values()) {
-      if (subscription.sessionId !== sessionId) continue;
-      this.notify({ ...event, subscriptionId: subscription.id });
-      subscription.delivered = event.seq;
-    }
+    this.#broadcastLatest(source);
   }
 
   aliasItem(
@@ -363,9 +627,20 @@ export class SessionStreamHub {
     itemId: string,
     live: Record<string, unknown>,
   ): void {
-    const source = this.#sources.get(sessionId);
-    if (!source || ![...this.#subscriptions.values()].some((item) => item.sessionId === sessionId))
-      return;
+    for (const source of this.#sources.values()) {
+      if (source.sessionId !== sessionId) continue;
+      if (!this.#acceptPublication(source, live)) continue;
+      this.#aliasSource(sessionId, source, previousId, itemId, live);
+    }
+  }
+
+  #aliasSource(
+    sessionId: string,
+    source: Source,
+    previousId: string,
+    itemId: string,
+    live: Record<string, unknown>,
+  ): void {
     if (previousId === itemId) return;
     const previous = source.snapshot.items.find((item) => item.id === previousId);
     if (!previous) return;
@@ -390,7 +665,7 @@ export class SessionStreamHub {
     if (typeof replacement.turn_id === "string") source.removedTurnIds.delete(replacement.turn_id);
     this.#boundRemoved(source);
     this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-    this.#broadcastLatest(sessionId, source);
+    this.#broadcastLatest(source);
   }
 
   close(): void {
@@ -399,6 +674,7 @@ export class SessionStreamHub {
     for (const source of this.#sources.values()) {
       if (source.pendingProgress) clearTimeout(source.pendingProgress.timer);
       if (source.catalogActivityTimer) clearTimeout(source.catalogActivityTimer);
+      source.scope?.guard.release?.();
     }
     this.#subscriptions.clear();
     this.#sources.clear();
@@ -406,17 +682,18 @@ export class SessionStreamHub {
   }
 
   #readSnapshot(sessionId: string, source: Source | undefined): Promise<Snapshot> {
+    const key = source?.key ?? sessionId;
     const historyRevision = source?.historyRevision;
-    const pending = this.#snapshotReads.get(sessionId);
+    const pending = this.#snapshotReads.get(key);
     if (pending && pending.source === source && pending.historyRevision === historyRevision)
       return pending.promise;
 
     // Share overlapping reads only. A published update or retired source must
     // start a fresh read; reusing its older result could undo a newer event.
     const read = { source, historyRevision, promise: this.readSnapshot(sessionId) };
-    this.#snapshotReads.set(sessionId, read);
+    this.#snapshotReads.set(key, read);
     const release = () => {
-      if (this.#snapshotReads.get(sessionId) === read) this.#snapshotReads.delete(sessionId);
+      if (this.#snapshotReads.get(key) === read) this.#snapshotReads.delete(key);
     };
     void read.promise.then(release, release);
     return read.promise;
@@ -425,8 +702,10 @@ export class SessionStreamHub {
   #poll(): void {
     if (this.#closed) return;
     const now = Date.now();
-    for (const [sessionId, source] of this.#sources) {
-      if (source.polling) continue;
+    for (const source of this.#sources.values()) {
+      const { sessionId, scope } = source;
+      if (scope && scope.nextCheck <= now) this.#recheckScope(source);
+      if (source.polling || !this.#available(source)) continue;
       const pending = source.catalog?.take(source.snapshot.live, now, this.catalogScope?.());
       if (pending && typeof pending === "object") this.#publishCatalogChange(source, pending);
       if (typeof pending !== "string" && source.nextPollAt > now) continue;
@@ -446,7 +725,7 @@ export class SessionStreamHub {
     if (!change.payload) return;
     source.historyRevision += 1;
     this.#append("", source, "invalidate", change.payload);
-    this.#broadcastLatest("", source, continuationOnly);
+    this.#broadcastLatest(source, continuationOnly);
   }
 
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
@@ -455,7 +734,7 @@ export class SessionStreamHub {
     try {
       const historyRevision = source.historyRevision;
       const read = await this.#readSnapshot(sessionId, source);
-      if (this.#sources.get(sessionId) !== source) return;
+      if (this.#sources.get(source.key) !== source || !this.#available(source)) return;
       source.pollFailures = 0;
       if (source.catalog) {
         const live = source.catalog.finishRead(
@@ -472,7 +751,7 @@ export class SessionStreamHub {
         source.historyRevision += 1;
         if (payload) {
           this.#append(sessionId, source, "invalidate", payload);
-          this.#broadcastLatest(sessionId, source);
+          this.#broadcastLatest(source);
         }
         return;
       }
@@ -480,24 +759,21 @@ export class SessionStreamHub {
         source.nextPollAt = Date.now();
         return;
       }
+      if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
       if (
+        !source.scope?.needsSnapshot &&
         previousCacheEpoch === source.historyCacheEpoch &&
         JSON.stringify(source.snapshot) === JSON.stringify(snapshot)
       )
         return;
+      if (source.scope) source.scope.needsSnapshot = false;
       this.#flushProgress(sessionId, source);
       source.snapshot = snapshot;
       source.historyRevision += 1;
       this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
-      for (const subscription of this.#subscriptions.values()) {
-        if (subscription.sessionId !== sessionId) continue;
-        const event = source.replay.at(-1);
-        if (!event || event.seq <= subscription.delivered) continue;
-        this.notify({ ...event, subscriptionId: subscription.id });
-        subscription.delivered = event.seq;
-      }
+      this.#broadcastLatest(source);
     } catch {
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
@@ -586,7 +862,7 @@ export class SessionStreamHub {
         items: source.snapshot.items,
         replaceItems: true,
       });
-      this.#broadcastLatest(sessionId, source);
+      this.#broadcastLatest(source);
       return;
     }
 
@@ -628,7 +904,7 @@ export class SessionStreamHub {
       };
       source.historyRevision += 1;
       this.#append(sessionId, source, "item-upsert", replacement);
-      this.#broadcastLatest(sessionId, source);
+      this.#broadcastLatest(source);
       return;
     }
 
@@ -686,20 +962,21 @@ export class SessionStreamHub {
     source.pendingProgress = undefined;
     if (pending.followerState) {
       this.#append(sessionId, source, "state", pending.followerState);
-      this.#broadcastLatest(sessionId, source);
+      this.#broadcastLatest(source);
     }
     if (pending.text) {
       this.#append(sessionId, source, "text-delta", pending.text);
-      this.#broadcastLatest(sessionId, source);
+      this.#broadcastLatest(source);
     }
   }
 
-  #broadcastLatest(sessionId: string, source: Source, continuationOnly?: true): void {
+  #broadcastLatest(source: Source, continuationOnly?: true): void {
     const event = source.replay.at(-1);
-    if (!event) return;
-    for (const subscription of this.#subscriptions.values()) {
-      if (subscription.sessionId !== sessionId) continue;
-      const update = { ...event, subscriptionId: subscription.id };
+    if (!event || !this.#available(source)) return;
+    for (const subscriptionId of source.subscribers) {
+      const subscription = this.#subscriptions.get(subscriptionId);
+      if (!subscription || event.seq <= subscription.delivered) continue;
+      const update = { ...event, subscriptionId };
       if (continuationOnly) this.notify(update, true);
       else this.notify(update);
       subscription.delivered = event.seq;
@@ -909,7 +1186,7 @@ export class SessionStreamHub {
   #event(
     sessionId: string,
     subscriptionId: string,
-    source: Source,
+    source: Pick<Source, "epoch" | "seq">,
     type: SessionStreamEvent["type"],
     payload: Record<string, unknown>,
   ): SessionStreamEvent {
@@ -937,6 +1214,23 @@ export class SessionStreamHub {
     const sequence = Number(cursor.slice(prefix.length));
     return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : undefined;
   }
+}
+
+export function sessionStreamNotifier(
+  notify: (method: string, event: SessionStreamEvent) => void,
+  refreshHistory: (sessionId: string) => void,
+) {
+  return (event: SessionStreamEvent, continuationOnly?: true) => {
+    notify(SESSION_EVENT_NOTIFICATION, event);
+    if (!continuationOnly && event.type === "invalidate") refreshHistory(event.sessionId);
+  };
+}
+
+function outsideWorkspace(
+  scope: SessionSubscriptionScope,
+  live: Record<string, unknown> | undefined,
+): boolean {
+  return live?.workspaceId !== undefined && live.workspaceId !== scope.workspaceId;
 }
 
 function isNativeTool(item: Record<string, unknown>): boolean {

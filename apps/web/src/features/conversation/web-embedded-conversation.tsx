@@ -26,7 +26,11 @@ import {
   RouterProvider,
   useParams,
 } from "@tanstack/react-router";
-import { PendingCenter, SessionPlatformProvider } from "@agentkib/session-ui";
+import {
+  PendingCenter,
+  presentHistoryFailure,
+  SessionPlatformProvider,
+} from "@agentkib/session-ui";
 import type { WebClient } from "@agentkib/web-client";
 import type { Locale } from "./i18n";
 import { SessionProvider, useSession } from "./web-session-context";
@@ -158,14 +162,28 @@ function EmbeddedShell() {
           </>
         )}
       </div>
-      {session.error && (
-        <p role="alert" className="px-4 py-2 text-sm text-destructive-text">
-          {session.incompatible ? session.t.lanIncompatible : session.t.error}{" "}
-          <Button variant="outline" onClick={() => void session.refresh(true)}>
-            {session.t.retry}
-          </Button>
-        </p>
-      )}
+      {session.error &&
+        (() => {
+          const protocolMismatch = session.incompatible;
+          const failure = protocolMismatch
+            ? undefined
+            : presentHistoryFailure(session.historyFailure, session.locale);
+          const phrase = protocolMismatch
+            ? session.t.lanIncompatible
+            : (failure?.phrase ?? session.t.error);
+          const showAction = !failure || failure.action !== "none";
+          const actionLabel = failure?.actionLabel ?? session.t.retry;
+          return (
+            <p role="alert" className="px-4 py-2 text-sm text-destructive-text">
+              {phrase}{" "}
+              {showAction && (
+                <Button variant="outline" onClick={() => void session.refresh(true)}>
+                  {actionLabel}
+                </Button>
+              )}
+            </p>
+          );
+        })()}
       {session.catalogNotice && (
         <p role="status" className="px-4 py-2 text-sm text-muted-foreground">
           {session.c.excludedSession}

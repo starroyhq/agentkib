@@ -146,34 +146,41 @@ async function fixture(worker?: (root: string, plan: string) => string) {
   };
 }
 
-function blockedWorker() {
+function blockedWorker(failDirectoryRead = false) {
   const channel = new BroadcastChannel(randomUUID());
   cleanups.push(() => channel.close());
-  const entered = Promise.withResolvers<{ threadId: number; buffer: SharedArrayBuffer }>();
+  const entered = Promise.withResolvers<{
+    threadId: number;
+    buffer: SharedArrayBuffer;
+    file: string;
+  }>();
   channel.onmessage = ({ data }) => entered.resolve(data);
   return {
     entered: entered.promise,
     worker(root: string, plan: string) {
       const filename = path.join(root, "transfer-read.cjs");
+      const method = failDirectoryRead ? "readdirSync" : "openSync";
+      const tracked = failDirectoryRead ? path.resolve(plan, "../../..") : plan;
       writeFileSync(
         filename,
         `
 const fs = require("node:fs");
 const { syncBuiltinESMExports } = require("node:module");
 const { BroadcastChannel, threadId } = require("node:worker_threads");
-const trackedPlan = ${JSON.stringify(plan)};
+const tracked = ${JSON.stringify(tracked)};
 const marker = ${JSON.stringify(path.join(root, "plan-read-entered"))};
-const openSync = fs.openSync;
-fs.openSync = function(file, ...args) {
-  if (file === trackedPlan && !fs.existsSync(marker)) {
+const read = fs.${method};
+fs.${method} = function(file, ...args) {
+  if (file === tracked && !fs.existsSync(marker)) {
     fs.writeFileSync(marker, "entered");
     const buffer = new SharedArrayBuffer(4);
     const channel = new BroadcastChannel(${JSON.stringify(channel.name)});
-    channel.postMessage({ threadId, buffer });
+    channel.postMessage({ threadId, buffer, file });
     channel.close();
     Atomics.wait(new Int32Array(buffer), 0, 0, 60_000);
+    ${failDirectoryRead ? 'throw new Error("fixture archive read failed: " + file);' : ""}
   }
-  return openSync.call(this, file, ...args);
+  return read.call(this, file, ...args);
 };
 syncBuiltinESMExports();
 require(${JSON.stringify(workerFilename)});
@@ -187,6 +194,17 @@ require(${JSON.stringify(workerFilename)});
 function unblock(gate: Int32Array) {
   Atomics.store(gate, 0, 1);
   Atomics.notify(gate, 0);
+}
+
+function rebindArchive(database: string) {
+  const writer = new DatabaseSync(database);
+  try {
+    writer
+      .prepare("UPDATE workspaces SET manifest_workspace_id = ? WHERE id = ?")
+      .run("changed-archive", registeredWorkspace);
+  } finally {
+    writer.close();
+  }
 }
 
 it("registers the transfer reads and keeps success and error frames byte-for-byte identical", async () => {
@@ -290,14 +308,7 @@ it("rechecks native receipts' archive ownership after the worker read", async ()
   const { buffer } = await blocked.entered;
   const gate = new Int32Array(buffer);
   try {
-    const writer = new DatabaseSync(runtime.database);
-    try {
-      writer
-        .prepare("UPDATE workspaces SET manifest_workspace_id = ? WHERE id = ?")
-        .run("changed-archive", registeredWorkspace);
-    } finally {
-      writer.close();
-    }
+    rebindArchive(runtime.database);
   } finally {
     unblock(gate);
   }
@@ -306,3 +317,27 @@ it("rechecks native receipts' archive ownership after the worker read", async ()
   });
   expect((await runtime.request(listNativeImports, listParams)).result).toEqual([]);
 }, 15_000);
+
+it.each([
+  { rebound: true, description: "rejects an old archive error after a workspace rebind" },
+  { rebound: false, description: "preserves the archive error while workspace identity is stable" },
+])(
+  "$description",
+  async ({ rebound }) => {
+    const blocked = blockedWorker(true);
+    const runtime = await fixture(blocked.worker);
+    const reading = runtime.request(listNativeImports, listParams);
+    const { buffer, file } = await blocked.entered;
+    try {
+      if (rebound) rebindArchive(runtime.database);
+    } finally {
+      unblock(new Int32Array(buffer));
+    }
+    expect((await reading).error?.data).toEqual({
+      detail: rebound
+        ? "Continuation workspace identity changed"
+        : `fixture archive read failed: ${file}`,
+    });
+  },
+  15_000,
+);

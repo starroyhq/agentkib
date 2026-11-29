@@ -6,6 +6,7 @@ import { handoffFormat, sanitizeHandoffExport } from "./session-handoff";
 import { listNativeImportsAt } from "./session-native-imports";
 import type { SessionTransferReadWork } from "./session-transfer-read-work";
 import type { BackendStore } from "./store";
+import { isTaskCancellation, TaskAdmissionError } from "./task-executor";
 import {
   assertContinuationWorkspaceIdentity,
   requireUniqueContinuationWorkspace,
@@ -31,10 +32,18 @@ export function sessionTransferReadMethods({
       const input = [dataDir(), scope.archiveWorkspaceId] as const;
       const worker = work();
       if (!worker) return listNativeImportsAt(...input);
-      return worker.read("native-import-list", [...input]).then((result) => {
-        assertContinuationWorkspaceIdentity(owner, workspaceId, scope);
-        return result;
-      });
+      const verifyScope = () => assertContinuationWorkspaceIdentity(owner, workspaceId, scope);
+      return worker.read("native-import-list", [...input]).then(
+        (result) => {
+          verifyScope();
+          return result;
+        },
+        (error: unknown) => {
+          // Worker errors can carry a path from the old archive.
+          if (!(error instanceof TaskAdmissionError) && !isTaskCancellation(error)) verifyScope();
+          throw error;
+        },
+      );
     }),
     [RUNTIME_METHODS.sanitizeSessionHandoff]: readMethod((params) => {
       const { editedContent, format } = parameters(sanitizeRequest, params);

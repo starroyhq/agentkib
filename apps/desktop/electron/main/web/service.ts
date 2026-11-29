@@ -150,7 +150,7 @@ import { projectTaskSummary } from "./task-summary";
 import {
   catalogDeadline,
   CatalogHttpReads,
-  waitForRuntime,
+  waitForSessionRequest,
   type ReadCatalogRegistry,
   type ReadCatalogWorkspaces,
   type CatalogHttpProjection,
@@ -726,6 +726,7 @@ export class WebAccessService {
   private readonly requestTraces: WebRequestTraces;
   constructor(
     private readonly options: {
+      catalogRegistry?: () => ReadCatalogRegistry | undefined;
       conversationHub?: ConversationHub;
       desktopOrigin?: string;
       dataDir: string;
@@ -764,7 +765,6 @@ export class WebAccessService {
        */
       computerName?: () => Promise<string | undefined>;
       workspaceRequest?: () => Promise<{ id: string; name: string; path: string }[]>;
-      catalogRegistry?: () => ReadCatalogRegistry | undefined;
       supportsCatalogScope?: boolean;
       notificationPolicy?: NotificationPolicyStore;
       onNotificationRead?: (sessionId: string, resultId: string) => void;
@@ -6599,13 +6599,9 @@ export class WebAccessService {
   private async runtime(params: unknown, existing?: Promise<unknown>, reserved = false) {
     if (!existing && !reserved && this.admission)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-    const { status, error, reason } = readRequestErrors.runtimeRequestDeadline(
-      snapshotField(params, "operation"),
-      REMOTE_ERROR_CODES.outcomeUnknown,
-    );
-    return waitForRuntime(
+    return waitForSessionRequest(
       existing ?? this.runtimeCall(params),
-      new HttpError(status, error, undefined, reason),
+      snapshotField(params, "operation"),
     );
   }
   private verifyReadAccess(hash: string, boot: string, readerScope: string): void {

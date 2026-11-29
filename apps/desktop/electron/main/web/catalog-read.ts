@@ -1,14 +1,16 @@
 import {
   REMOTE_ERROR_CONTRACT,
+  REMOTE_ERROR_CODES,
   type ScopeRegistry,
   type CatalogScopeProof,
 } from "@agentkib/runtime-protocol";
 import { HttpError } from "./http-error";
+import { runtimeRequestDeadline } from "./read-request-errors";
 
 const RUNTIME_TIMEOUT_MS = 20_000;
 
 // The HTTP deadline does not cancel execution or settle the raw request.
-export async function waitForRuntime<T>(
+async function waitForRuntime<T>(
   read: Promise<T>,
   timeout: HttpError,
   ms = RUNTIME_TIMEOUT_MS,
@@ -24,6 +26,14 @@ export async function waitForRuntime<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function waitForSessionRequest(read: Promise<unknown>, operation: unknown) {
+  const { status, error, reason } = runtimeRequestDeadline(
+    operation,
+    REMOTE_ERROR_CODES.outcomeUnknown,
+  );
+  return waitForRuntime(read, new HttpError(status, error, undefined, reason));
 }
 
 export function catalogDeadline(verifyReadAccess: () => void) {

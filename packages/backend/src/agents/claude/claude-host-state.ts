@@ -111,6 +111,7 @@ export type ClaudeHostWork = {
   deviceId: string;
   originDeviceId: string;
   originRequestId?: string;
+  outcomeUnconfirmed?: true;
   /**
    * `report`: what a lead's lanes did, delivered to the lead (`orchestration-service.ts`).
    * `continue`: AgentKib continuing the session after a usage limit reset (`usage-limit.ts`).
@@ -201,7 +202,6 @@ export function claudeScheduleView(state: ClaudeHostState): SessionSchedule {
     paused: state.paused,
     reason: state.reason,
     revision: state.revision,
-    ...(scheduleRequiresReconcile(state) && { requiresReconcile: true }),
   };
 }
 
@@ -291,9 +291,25 @@ function resetScheduleWork(
     );
 }
 
+const unconfirmedQueuePause = "scheduled-input-unconfirmed";
+
 function retireScheduleWork(state: ClaudeHostState, work: ClaudeHostWork, completed: boolean) {
-  // Cancellation here retires the queued copy. The original command retains its actual outcome.
   work.status = completed ? "succeeded" : "cancelled";
+  if (!completed) {
+    work.outcomeUnconfirmed = true;
+    if (!state.paused || isSchedulePaused(state)) {
+      const previous = state.reason;
+      state.paused = true;
+      state.reason = unconfirmedQueuePause;
+      if (
+        state.goal?.status === "active" ||
+        (state.goal?.status === "paused" && state.goal.reason === previous)
+      ) {
+        state.goal.status = "paused";
+        state.goal.reason = unconfirmedQueuePause;
+      }
+    }
+  }
   work.input = "";
   if (work.originRequestId && !state.settledRequests.includes(work.originRequestId))
     state.settledRequests.push(work.originRequestId);
@@ -304,8 +320,8 @@ function normalizeSchedulePause(
   sessionId: string,
   state: ClaudeHostState,
 ): void {
-  if (!isSchedulePaused(state)) return;
   for (const work of state.work) {
+    if (work.status !== "unknown" && !isSchedulePaused(state)) continue;
     if (work.status === "claimed" || !active(work)) continue;
     const row = scheduleReceipt(database, work.requestId);
     if (row?.phase !== "resolved") continue;
@@ -319,6 +335,13 @@ function normalizeSchedulePause(
       result.recovery === "orphaned-claude-command"
     ) {
       retireScheduleWork(state, work, false);
+    } else if (
+      work.status === "unknown" &&
+      result?.accepted === true &&
+      result.reconciled === true &&
+      result.controlOutcome === "accepted"
+    ) {
+      retireScheduleWork(state, work, true);
     } else if (work.status === "pending") {
       // A settled send receipt cannot make a possibly dispatched item safe to retry.
       work.status = "unknown";
@@ -327,7 +350,7 @@ function normalizeSchedulePause(
     }
     state.revision++;
   }
-  if (state.work.some(unsettledWork)) return;
+  if (!isSchedulePaused(state) || state.work.some(unsettledWork)) return;
   const unresolved = database
     .prepare(
       "SELECT 1 FROM managed_commands WHERE session_id=? AND phase IN ('prepared','dispatched') LIMIT 1",
@@ -576,7 +599,7 @@ export class ClaudeHostStateStore {
           if (item.status === "claimed") item.status = "pending";
           if (item.status === "dispatched") item.status = "unknown";
         }
-        if (unfinished) {
+        if (unfinished && !state.work.some((item) => item.status === "unknown")) {
           if (!state.paused) {
             state.paused = true;
             state.reason = "restart-confirmation-required";
@@ -1060,15 +1083,6 @@ export class ClaudeHostStateStore {
         work.status = "unknown";
         state.revision++;
       }
-      if (!state.paused) {
-        state.paused = true;
-        state.reason = "scheduled-outcome-unknown";
-        if (state.goal?.status === "active") {
-          state.goal.status = "paused";
-          state.goal.reason = state.reason;
-        }
-        state.revision++;
-      }
       return "unknown";
     });
   }
@@ -1096,7 +1110,12 @@ export class ClaudeHostStateStore {
         if (row && !result) continue;
         if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
           resetScheduleWork(database, sessionId, work, true);
-        else retireScheduleWork(state, work, completedRequestIds.includes(work.requestId));
+        else
+          retireScheduleWork(
+            state,
+            work,
+            result?.accepted === true || completedRequestIds.includes(work.requestId),
+          );
         state.revision++;
       }
       normalizeSchedulePause(database, sessionId, state);

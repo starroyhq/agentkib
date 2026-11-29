@@ -492,90 +492,93 @@ describe("active control receipt ownership", () => {
     expect(sending.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
   });
 
-  it("accepts fresh input while a visible Claude reply still has an unknown transport receipt", async () => {
-    const { client, streams } = fixture();
-    const scope = pendingScope("", "local");
-    const originalText = "First user message";
-    const reply = "Native Claude reply";
-    let delivered = false;
-    let confirmed: string | undefined;
-    const request = client.request.bind(client);
-    const sending = vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
-      if (path !== "send") return request(path, body, signal);
-      if (delivered) return { status: "running" };
-      delivered = true;
-      throw new ApiError(504, "outcome_unknown", "unknown");
-    });
-    const events = client.events.bind(client);
-    vi.spyOn(client, "events").mockImplementation(async (id, ...args) => {
-      const result = await events(id, ...args);
-      if (id !== "first" || !delivered) return result;
-      return {
-        ...result,
-        events: [
-          ...result.events,
-          {
-            id: "user-event",
-            kind: "user-message",
-            content: originalText,
-            attachment_count: 0,
-            truncated: false,
-          },
-          {
-            id: "reply-event",
-            kind: "agent-message",
-            content: reply,
-            attachment_count: 0,
-            truncated: false,
-          },
-        ],
-      };
-    });
-    const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
-      found: true,
-      requestId,
-      sessionId: "first",
-      operation: "send",
-      status: requestId === confirmed ? "accepted" : "unknown",
-      completionObserved: requestId === confirmed,
-      executionMode: "claude-managed",
-      ...(requestId === confirmed
-        ? {}
-        : { ack: { recovery: "orphaned-claude-command", accepted: false, completed: false } }),
-    }));
-    const view = renderHook(() => useSessionController({ client, embedded: true }));
-    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
-    await act(async () => view.result.current.choose("first"));
-    act(() => view.result.current.setMessage(originalText));
-    await act(async () => view.result.current.control("send"));
-    const original = readPending(scope)[0];
-    expect(original).toBeDefined();
-    expect(view.result.current.notice).toBe("uncertain");
-    expect(view.result.current.page?.events.map((event) => event.content)).toContain(reply);
-    expect(view.result.current.canSend).toBe(true);
-    expect(view.result.current.message).toBe("");
+  it.each(["accepted", "retired"] as const)(
+    "accepts fresh input while an old transport receipt is unresolved, then %s",
+    async (settlement) => {
+      const { client, streams } = fixture();
+      const scope = pendingScope("", "local");
+      const originalText = "First user message";
+      const reply = "Native Claude reply";
+      let delivered = false;
+      let confirmed: string | undefined;
+      const request = client.request.bind(client);
+      const sending = vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
+        if (path !== "send") return request(path, body, signal);
+        if (delivered) return { status: "running" };
+        delivered = true;
+        throw new ApiError(504, "outcome_unknown", "unknown");
+      });
+      const events = client.events.bind(client);
+      vi.spyOn(client, "events").mockImplementation(async (id, ...args) => {
+        const result = await events(id, ...args);
+        if (id !== "first" || !delivered) return result;
+        return {
+          ...result,
+          events: [
+            ...result.events,
+            {
+              id: "user-event",
+              kind: "user-message",
+              content: originalText,
+              attachment_count: 0,
+              truncated: false,
+            },
+            {
+              id: "reply-event",
+              kind: "agent-message",
+              content: reply,
+              attachment_count: 0,
+              truncated: false,
+            },
+          ],
+        };
+      });
+      const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+        found: true,
+        requestId,
+        sessionId: "first",
+        operation: "send",
+        status: requestId === confirmed && settlement === "accepted" ? "accepted" : "unknown",
+        completionObserved: requestId === confirmed && settlement === "accepted",
+        executionMode: "claude-managed",
+        ...(requestId === confirmed && settlement === "retired"
+          ? { ack: { recovery: "orphaned-claude-command", accepted: false, completed: false } }
+          : {}),
+      }));
+      const view = renderHook(() => useSessionController({ client, embedded: true }));
+      await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+      await act(async () => view.result.current.choose("first"));
+      act(() => view.result.current.setMessage(originalText));
+      await act(async () => view.result.current.control("send"));
+      const original = readPending(scope)[0];
+      expect(original).toBeDefined();
+      expect(view.result.current.notice).toBe("uncertain");
+      expect(view.result.current.page?.events.map((event) => event.content)).toContain(reply);
+      expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.message).toBe("");
 
-    act(() => view.result.current.setMessage("New user message"));
-    await act(async () => view.result.current.control("send"));
-    expect(view.result.current.selectedOutcomes).toEqual([original]);
-    act(() => view.result.current.setMessage(originalText));
-    confirmed = original.requestId;
-    act(() =>
-      streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" })),
-    );
-    await waitFor(() => expect(view.result.current.selectedOutcomes).toEqual([]));
-    expect(view.result.current.canSend).toBe(true);
-    expect(view.result.current.message).toBe(originalText);
-    expect(receipts).toHaveBeenCalledWith(original.requestId);
-    const inputs = sending.mock.calls.filter(([path]) => path === "send").map(([, body]) => body);
-    expect(inputs).toEqual([
-      expect.objectContaining({ requestId: original.requestId, text: originalText }),
-      expect.objectContaining({
-        requestId: expect.not.stringContaining(original.requestId),
-        text: "New user message",
-      }),
-    ]);
-  });
+      act(() => view.result.current.setMessage("New user message"));
+      await act(async () => view.result.current.control("send"));
+      expect(view.result.current.selectedOutcomes).toEqual([original]);
+      act(() => view.result.current.setMessage(originalText));
+      confirmed = original.requestId;
+      act(() =>
+        streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" })),
+      );
+      await waitFor(() => expect(view.result.current.selectedOutcomes).toEqual([]));
+      expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.message).toBe(originalText);
+      expect(receipts).toHaveBeenCalledWith(original.requestId);
+      const inputs = sending.mock.calls.filter(([path]) => path === "send").map(([, body]) => body);
+      expect(inputs).toEqual([
+        expect.objectContaining({ requestId: original.requestId, text: originalText }),
+        expect.objectContaining({
+          requestId: expect.not.stringContaining(original.requestId),
+          text: "New user message",
+        }),
+      ]);
+    },
+  );
 
   it.each([
     { action: "settings", fields: { effort: "high" } },

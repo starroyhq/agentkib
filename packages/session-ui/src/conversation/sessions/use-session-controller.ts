@@ -1044,8 +1044,6 @@ export function useSessionController<Words extends ControllerWords>(
             const result = await readPendingControlReceipt(client, entry);
             if (scope !== durableScope.current || !result) return;
             const orphaned = result.status === "unknown";
-            // Retirement proves the old writer is gone, without proving its request's outcome.
-            if (orphaned && tracksReceiptWithoutBlocking(entry.kind)) return;
             // Continue or a late original response may have settled the entry during the read.
             if (!readPending(scope).some((item) => item.requestId === entry.requestId)) return;
             const settings = isSessionSettingsAction(entry.kind);

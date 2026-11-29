@@ -1373,7 +1373,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it.each(["queue-add", "settings"] as const)(
-      "retains an unresolved %s receipt and fences settings preparation only for a settings receipt",
+      "retains an unresolved %s receipt without fencing independent settings preparation",
       async (operation) => {
         const f = fixture();
         const created = await create(f.owner);
@@ -1407,9 +1407,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         } finally {
           finishCatalog.resolve();
         }
-        if (operation === "settings")
-          expect(await result).toMatchObject({ message: "control-outcome-unconfirmed" });
-        else expect(await result).toMatchObject({ available: true });
+        expect(await result).toMatchObject({ available: true });
         expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
           status: "unknown",
           ack: null,
@@ -1906,7 +1904,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("keeps external local drafts fenced by an unresolved message receipt", async () => {
+    it("keeps external drafts usable while an unrelated receipt remains unknown", async () => {
       const f = fixture();
       const id = f.indexNative();
       f.setExternalOwner(id);
@@ -1917,24 +1915,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       dispatchManagedCommand(f.root, unknown);
       expect(await f.owner.capabilities(id, true)).toMatchObject({
         features: {
-          settings: { available: false },
-          resources: { available: false },
-          attachments: { available: false },
-          "goal-draft": { available: false },
+          settings: { available: true },
+          resources: { available: true },
+          attachments: { available: true },
+          "goal-draft": { available: true },
           send: { available: false },
         },
       });
       expect(await f.owner.settingsState(id)).toMatchObject({
-        writable: { permissionMode: { available: false } },
+        writable: { permissionMode: { available: true } },
       });
-      await expect(prepareSettings(f.owner, id)).rejects.toThrow("control-outcome-unconfirmed");
-      await expect(control(f.owner, id, "settings", { permissionMode: "plan" })).rejects.toThrow(
-        "control-outcome-unconfirmed",
-      );
-      await expect(f.owner.request({ operation: "resources", sessionId: id })).rejects.toThrow(
-        "control-outcome-unconfirmed",
-      );
-      expect(f.frames()).toEqual([]);
+      await expect(prepareSettings(f.owner, id)).resolves.toMatchObject({ available: true });
+      await expect(
+        f.owner.request({ operation: "resources", sessionId: id }),
+      ).resolves.toMatchObject({ available: true });
+      expect(f.frames().filter((row) => row.type === "user")).toEqual([]);
     });
 
     it("reads live usage and resource context from a sparse 1 GiB native transcript", async () => {
@@ -3006,10 +3001,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         paused: true,
         data: [{ id: remaining.queuedSubmission.id, status: "pending" }],
       });
-      await expect(control(restarted, id, "queue-resume")).rejects.toThrow(
-        "control-outcome-unconfirmed",
-      );
-      expect((await next(restarted, id)).next).toBeNull();
+      await expect(control(restarted, id, "queue-resume")).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect((await next(restarted, id)).next).toMatchObject({
+        itemId: remaining.queuedSubmission.id,
+      });
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
 
@@ -3606,17 +3603,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             sessionId,
             experimentalEnabled: true,
           }),
-        ).resolves.toMatchObject({ schedule: { paused: false } });
+        ).resolves.toMatchObject({ schedule: { paused: phase === "dispatched" } });
+        if (phase === "dispatched")
+          await expect(
+            control(restarted, sessionId, "send", { text: "Independent next input" }),
+          ).resolves.toMatchObject({ accepted: true });
         const schedule = await next(restarted, sessionId);
-        expect(schedule.paused).toBe(false);
+        expect(schedule.paused).toBe(phase === "dispatched");
         expect(
           readControlReceipt(f.root, { requestId: work.requestId, deviceId: work.deviceId }),
         ).toMatchObject({ status: phase === "prepared" ? "not-dispatched" : "unknown" });
         if (phase === "prepared") {
           expect(schedule.next).toMatchObject({ itemId: work.id });
           expect(schedule.next.requestId).not.toBe(work.requestId);
-        } else expect(schedule.next).toBeNull();
-        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(0);
+        } else {
+          expect(schedule.next).toBeNull();
+          expect(new ClaudeHostStateStore(f.root, restarted.bootId).read(sessionId)).toMatchObject({
+            reason: "scheduled-input-unconfirmed",
+            work: [{ id: work.id, outcomeUnconfirmed: true }],
+          });
+        }
+        const frames = f.frames().filter((frame) => frame.type === "user");
+        expect(frames.map(({ uuid }) => uuid)).not.toContain(work.requestId);
       },
     );
 
@@ -3651,7 +3659,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
 
-    it("keeps a persisted unknown outcome above cached external ownership in the read-only catalog", async () => {
+    it("keeps actual external ownership separate from historical receipt uncertainty", async () => {
       const f = fixture();
       const created = await create(f.owner);
       const file = path.join(f.root, "claude-managed", `${created.sessionId}.json`);
@@ -3661,7 +3669,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
       f.setExternalOwner(created.sourceSessionId);
       expect(await f.owner.live(created.sessionId, true)).toMatchObject({
-        status: "outcome-unknown",
+        status: "idle",
         ownershipReason: "claude-owner-busy",
       });
       const { features } = await f.owner.capabilities(created.sessionId, true);
@@ -3670,9 +3678,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(
         f.owner.catalog().find((row) => row.id === created.sessionId)?.continuation,
       ).toMatchObject({
-        status: "outcome-unknown",
-        reason: "control-outcome-unconfirmed",
-        ownershipReason: null,
+        status: "idle",
+        reason: "claude-owner-busy",
+        ownershipReason: "claude-owner-busy",
       });
       expect(f.frames()).toEqual([]);
     });

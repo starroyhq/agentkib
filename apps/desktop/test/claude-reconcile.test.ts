@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
 import {
-  claudeCommandFences,
-  claudeCommandUnconfirmed,
-} from "../../../packages/backend/src/agents/claude/claude-command-fences";
+  claudeHasPendingOwnership,
+  claudeOwnershipPending,
+} from "../../../packages/backend/src/agents/claude/claude-receipt-scope";
 import {
   claudeReconcileBlockReason,
   reconcileColdClaudeSession,
@@ -162,7 +162,7 @@ it("explicitly retires only interrupted steering receipts and leaves the origina
     ).rejects.toThrow("claude-owner-busy");
     expect(lookup(inputIds[0]!)).toMatchObject({ status: "accepted", completionObserved: false });
     expect(await reconcileColdClaudeSession(record, explicit)).toBe(true);
-    expect(options.transcript).not.toHaveBeenCalled();
+    expect(options.transcript).toHaveBeenCalled();
     expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
     expect(record.snapshot).not.toHaveProperty("steeringRecovery");
     expect(record.snapshot).not.toHaveProperty("pendingSteeringIds");
@@ -244,7 +244,7 @@ it("Windows reconciles proven steering without settling unrelated ledger entries
       verifyNoOwner: vi.fn(async () => {}),
     };
     expect(await reconcileColdClaudeSession(record, options)).toBe(true);
-    expect(options.transcript).not.toHaveBeenCalled();
+    expect(options.transcript).toHaveBeenCalled();
     expect(await reconcileColdClaudeSession(before, options)).toBe(true);
     expect(before).toEqual(record);
     const lookup = (requestId: string) =>
@@ -577,12 +577,12 @@ it.skipIf(process.platform !== "win32")(
         operation: "stop",
         deviceId: owner,
       };
-      host.outcomeFences.record(unrelatedFence);
+      host.receiptObservation.observe(unrelatedFence, async () => false);
       const result = await host.http("/managed/reconcile", request);
       expect(result).toMatchObject({ status: 200, body: { reconciled: true } });
       expect(await host.http("/managed/reconcile", request)).toEqual(result);
       expect(readFileSync(transcript, "utf8")).toBe(originalHistory);
-      expect(host.outcomeFences.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
+      expect(host.receiptObservation.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
       expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
         completedRequests: [original],
         snapshot: { status: "idle" },
@@ -691,9 +691,9 @@ it.skipIf(process.platform !== "win32")(
   },
 );
 
-it("checks one unresolved session at a time and stops after the retry window", async () => {
+it("checks one unresolved session at a time and allows retirement on the third check", async () => {
   const pending = new ClaudeAutomaticReconciliation();
-  const check = vi.fn(async (id: string) => id === "settled");
+  const check = vi.fn(async (id: string, finalize: boolean) => id === "settled" || finalize);
   pending.remember("old", 0);
   pending.remember("settled", 0);
   await pending.retry(check, 4_999);
@@ -701,10 +701,19 @@ it("checks one unresolved session at a time and stops after the retry window", a
   await pending.retry(check, 5_000);
   await pending.retry(check, 5_000);
   await pending.retry(check, 14_999);
-  expect(check.mock.calls).toEqual([["old"], ["settled"]]);
+  expect(check.mock.calls).toEqual([
+    ["old", false],
+    ["settled", false],
+  ]);
   await pending.retry(check, 15_000);
+  await pending.retry(check, 60_000);
   await pending.retry(check, 120_000);
-  expect(check.mock.calls).toEqual([["old"], ["settled"], ["old"]]);
+  expect(check.mock.calls).toEqual([
+    ["old", false],
+    ["settled", false],
+    ["old", false],
+    ["old", true],
+  ]);
 });
 
 it.each(["released-result", "owned-process-exit"] as const)(
@@ -736,7 +745,7 @@ it.each(["released-result", "owned-process-exit"] as const)(
       await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
       expect(record.snapshot).toMatchObject({
         status: "idle",
-        lastOutcome: null,
+        lastOutcome: "cancelled",
         sendEnabled: true,
       });
       expect(record.snapshot).not.toHaveProperty("exitedForegroundTurnId");
@@ -751,6 +760,42 @@ it.each(["released-result", "owned-process-exit"] as const)(
     }
   },
 );
+
+it("accepts the original SDK input before a later turn even without a completed reply", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-prior-delivery-"));
+  try {
+    const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+    const before = add("send", {}, true);
+    writeFileSync(
+      file,
+      bytes +
+        [before, randomUUID()]
+          .map((uuid) =>
+            JSON.stringify({
+              type: "user",
+              sessionId: record.nativeId,
+              uuid,
+              entrypoint: "sdk-cli",
+              message: { role: "user", content: "same fixture text" },
+            }),
+          )
+          .join("\n") +
+        "\n",
+    );
+    record.snapshot.turnId = before;
+    await expect(
+      reconcileColdClaudeSession(record, { ...options, holdUnproven: true }),
+    ).resolves.toBe(true);
+    expect(lookup(before)).toMatchObject({
+      status: "accepted",
+      completionObserved: false,
+      ack: { accepted: true, reconciled: true },
+    });
+    expect(record.completedRequests).not.toContain(before);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("retires old settings without claiming completion when terminal history has superseded the SDK turn", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "claude-terminal-history-"));
@@ -785,7 +830,11 @@ it("retires old settings without claiming completion when terminal history has s
     writeFileSync(file, transcript);
     await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
     expect(options.verifyNoOwner).toHaveBeenCalledOnce();
-    expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
+    expect(record.snapshot).toMatchObject({
+      status: "idle",
+      lastOutcome: "cancelled",
+      sendEnabled: true,
+    });
     expect(record.completedRequests).toEqual([]);
     expect(lookup(request)).toMatchObject({
       status: "unknown",
@@ -797,12 +846,7 @@ it("retires old settings without claiming completion when terminal history has s
   }
 });
 
-it.each([
-  { workspaceId: "another-workspace" },
-  { runtimeBootId: "current-boot" },
-  { operation: "steer" },
-  { operation: "release" },
-])(
+it.each([{ workspaceId: "another-workspace" }, { operation: "release" }])(
   "leaves the entire cold batch fenced if it contains an unresolved receipt with %j",
   async (scope) => {
     const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
@@ -821,20 +865,42 @@ it.each([
   },
 );
 
-it("retirement during handback leaves the terminal and current release receipts alone", () => {
+it("handback confirms delivered input, withholds uncertain old input and preserves the other writer", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "claude-handback-commands-"));
   try {
-    const { record, add, lookup } = createOrphanFixture(dataDir);
+    const { record, add, lookup, file, bytes } = createOrphanFixture(dataDir);
     const settings = add("settings", {}, true);
+    const originalSend = add("send", {}, true);
+    writeFileSync(
+      file,
+      bytes +
+        JSON.stringify({
+          type: "user",
+          sessionId: record.nativeId,
+          uuid: originalSend,
+          entrypoint: "sdk-cli",
+          message: { role: "user", content: "delivered before handback" },
+        }) +
+        "\n",
+    );
     const terminal = add("queue-add", { executionMode: "claude-follower" }, true);
     const release = add("release", {}, false);
-    expect(claudeCommandUnconfirmed(dataDir, record.id, "handback")).toBe(true);
-    expect(retireClaudeManagedReceiptsForHandback(dataDir, record)).toBe(false);
+    expect(claudeHasPendingOwnership(dataDir, record.id, true)).toBe(true);
+    const retire = (releaseId?: string) =>
+      retireClaudeManagedReceiptsForHandback(
+        dataDir,
+        record,
+        () => file,
+        () => {},
+        releaseId,
+      );
+    await expect(retire()).resolves.toBe(false);
     expect(
       readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
-    ).toEqual([settings, terminal, release]);
+    ).toEqual([settings, originalSend, terminal, release]);
     dispatchManagedCommand(dataDir, release);
-    expect(retireClaudeManagedReceiptsForHandback(dataDir, record, release)).toBe(true);
+    await expect(retire(release)).resolves.toBe(true);
+    expect(lookup(originalSend)).toMatchObject({ status: "accepted", completionObserved: false });
     expect(lookup(settings)).toMatchObject({
       status: "unknown",
       ack: { recovery: "orphaned-claude-command" },
@@ -847,36 +913,24 @@ it("retirement during handback leaves the terminal and current release receipts 
   }
 });
 
-it("applies independent fences for settings, controls, lease, and exact report identities", () => {
-  const settings = claudeCommandFences([
-    { requestId: "settings", evidence: { operation: "settings" } },
-  ]);
-  expect(settings("settings")).toBe(true);
-  for (const control of [
+it("keeps ownership receipts separate from every kind of input result", () => {
+  for (const operation of [
     "send",
-    "assign",
-    "steer",
     "stop",
-    "handback",
-    "interaction",
-    "takeover",
-  ] as const)
-    expect(settings(control)).toBe(false);
-  const steer = claudeCommandFences([
-    { requestId: "steer", evidence: { operation: "queue-add", executionMode: "claude-follower" } },
-  ]);
-  expect(steer("send")).toBe(true);
-  expect(steer("send", { activeTurn: true })).toBe(false);
-  expect(steer("assign")).toBe(true);
-  expect(steer("stop")).toBe(false);
-  const report = claudeCommandFences([
-    { requestId: "report", evidence: { operation: "send", workKind: "report" } },
-  ]);
-  expect(report("report", { requestId: "report" })).toBe(true);
-  expect(report("report", { requestId: "other" })).toBe(false);
-  expect(report("send")).toBe(false);
-  expect(report("takeover")).toBe(true);
-  const legacyOrMissing = claudeCommandFences([{ requestId: "unknown", evidence: null }]);
-  expect(legacyOrMissing("send")).toBe(true);
-  expect(legacyOrMissing("handback")).toBe(true);
+    "settings",
+    "steer",
+    "queue-add",
+    "approve",
+    "answer",
+    "report",
+  ])
+    expect(claudeOwnershipPending([{ requestId: operation, evidence: { operation } }], true)).toBe(
+      false,
+    );
+  expect(
+    claudeOwnershipPending([{ requestId: "takeover", evidence: { operation: "adopt-terminal" } }]),
+  ).toBe(true);
+  const legacyOrMissing = [{ requestId: "unknown", evidence: null }];
+  expect(claudeOwnershipPending(legacyOrMissing)).toBe(false);
+  expect(claudeOwnershipPending(legacyOrMissing, true)).toBe(true);
 });

@@ -868,17 +868,23 @@ describe("Claude scheduler pause recovery", () => {
     expect(store.recoverScheduleDispatch(sessionId, identity(work))).toBe("unknown");
     const restarted = new ClaudeHostStateStore(directory, randomUUID());
     const paused = restarted.read(sessionId);
-    expect(paused).toMatchObject({ paused: true, reason: "scheduled-outcome-unknown" });
+    expect(paused).toMatchObject({ paused: false });
     expect(scheduleRequiresReconcile(paused)).toBe(true);
     expect(restarted.next(sessionId)).toBeNull();
 
     restarted.retireScheduleDispatchAfterReconcile(sessionId);
-    expect(restarted.next(sessionId)).toEqual(later);
+    expect(restarted.next(sessionId)).toBeNull();
     expect(restarted.read(sessionId)).toMatchObject({
-      paused: false,
+      paused: true,
+      reason: "scheduled-input-unconfirmed",
       settledRequests: [work.originRequestId],
-      work: [{ id: work.id, status: "cancelled", input: "" }, later],
+      work: [{ id: work.id, status: "cancelled", input: "", outcomeUnconfirmed: true }, later],
     });
+    restarted.update(sessionId, (state) => {
+      state.paused = false;
+      state.reason = null;
+    });
+    expect(restarted.next(sessionId)).toEqual(later);
   });
 
   it("requeues a proved undispatched attempt after explicit reconciliation", async () => {
@@ -949,8 +955,12 @@ describe("Claude scheduler pause recovery", () => {
       recovery: "orphaned-claude-command",
     });
 
-    expect(store.next(sessionId)).toEqual(later);
-    expect(store.read(sessionId).work[0]).toMatchObject({ id: work.id, status: "cancelled" });
+    expect(store.next(sessionId)).toBeNull();
+    expect(store.read(sessionId)).toMatchObject({
+      paused: true,
+      reason: "scheduled-input-unconfirmed",
+      work: [{ id: work.id, status: "cancelled", outcomeUnconfirmed: true }, later],
+    });
     expect(replayManagedCommand(directory, work.requestId, work.requestId)).toMatchObject({
       controlOutcome: "unknown",
     });

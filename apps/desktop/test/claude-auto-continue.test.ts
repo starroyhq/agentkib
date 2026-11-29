@@ -718,10 +718,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual([]);
       expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({
         status: "unknown",
-        ack: { controlOutcome: "unknown" },
+        ack: null,
       });
       await orchestration.catchUp();
-      expect(native).toHaveBeenCalledTimes(1);
+      expect(native).toHaveBeenCalledTimes(2);
 
       const next = await orchestration.call(leadId, "worker_send", {
         worker: "worker-1",
@@ -757,12 +757,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         message: { role: "assistant", content: [{ type: "text", text: "Already answered" }] },
       });
       await expect(readOriginal()).resolves.toMatchObject({
-        status: "accepted",
+        status: "unknown",
         requestId: previous,
-        ack: { accepted: true, reconciled: true },
-      });
-      expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({
-        status: "accepted",
+        ack: { recovery: "orphaned-claude-command" },
       });
       expect(
         f

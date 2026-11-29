@@ -79,6 +79,13 @@ const CATALOG_INCOMPLETE_PHRASE: LocalizedText = {
   "ja-JP": "会話一覧を完全に読み取れませんでした",
 };
 
+const CATALOG_NOT_UPDATED_PHRASE: LocalizedText = {
+  "zh-CN": "目录未更新",
+  "zh-Hant": "目錄未更新",
+  "en-US": "Catalog not updated",
+  "ja-JP": "一覧未更新",
+};
+
 const CATALOG_UNAVAILABLE_PHRASE: LocalizedText = {
   "zh-CN": "暂时读不到会话目录",
   "zh-Hant": "暫時讀不到對話目錄",
@@ -677,6 +684,10 @@ export function dshCachedHistoryPhrase(locale: Locale): string {
 
 export function catalogIncompletePhrase(locale: Locale): string {
   return CATALOG_INCOMPLETE_PHRASE[locale];
+}
+
+export function presentCatalogNotUpdated(locale: Locale): ReasonCodePresentation {
+  return buildPresentation(CATALOG_NOT_UPDATED_PHRASE[locale], "retry", locale);
 }
 
 export function lookupRegisteredReasonPhrase(

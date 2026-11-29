@@ -1,5 +1,6 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CONTRACT,
   REMOTE_ERROR_CODES,
   REMOTE_LEGACY_CODEX,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
@@ -10,10 +11,62 @@ import {
   REMOTE_ROUTE_SPECS,
 } from "@agentkib/runtime-protocol";
 import { EventEmitter } from "node:events";
-import type { IncomingHttpHeaders } from "node:http";
+import { ServerResponse, type IncomingHttpHeaders } from "node:http";
+import { gzipSync } from "node:zlib";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import type { ConversationDispatchControl } from "./managed-websocket";
+import { HttpError } from "./http-error";
+
+const COMPRESSED_REPLY_MIN_BYTES = 16 * 1024;
+
+/**
+ * Only callers that have screened their response for credentials opt into compression.
+ * The trusted desktop and WebSocket adapters still receive the original JSON text.
+ */
+export function writeConversationJson(
+  res: ConversationResponse,
+  status: number,
+  data: unknown,
+  compress = false,
+  maxBytes = 4 * 1024 * 1024,
+): void {
+  const body = JSON.stringify(data);
+  if (Buffer.byteLength(body) > maxBytes)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
+    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
+    res.end(gzipSync(body));
+  } else {
+    res.writeHead(status, headers);
+    res.end(body);
+  }
+}
+
+export async function readConversationJson(
+  req: ConversationRequest,
+): Promise<Record<string, unknown>> {
+  if (req.headers["content-type"]?.split(";")[0] !== "application/json")
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.jsonRequired);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 64 * 1024) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.bodyTooLarge);
+    chunks.push(Buffer.from(chunk));
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!value || Array.isArray(value) || typeof value !== "object") throw 0;
+    return value;
+  } catch {
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidJson);
+  }
+}
 
 export function unavailableLive(sessionId: string) {
   // A compatibility projection, with no values from the inaccessible session.

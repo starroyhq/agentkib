@@ -11,6 +11,7 @@ import {
   type LocalRuntimeTraceEvent,
 } from "./local-runtime-trace";
 import { BACKEND_INITIALIZE } from "./migration";
+import { LOCAL_RUNTIME_SCOPE_SHADOW } from "./local-runtime-ipc";
 import {
   localRuntimeRequestResult,
   type LocalRuntimeRequestObservation,
@@ -71,7 +72,7 @@ export class LocalRuntimeActivity {
     if (this.#closed || typeof method !== "string") return;
     const started = performance.now();
     this.#checkStall(started);
-    const params = record(input);
+    const params = method === LOCAL_RUNTIME_SCOPE_SHADOW ? undefined : record(input);
     const request =
       method === RUNTIME_METHODS.sessionRequest && params && Object.hasOwn(params, "host")
         ? record(record(params.host)?.request)

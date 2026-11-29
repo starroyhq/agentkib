@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { homedir } from "node:os";
 import { WebAccessService, createWebControlState } from "./web/service";
+import { SessionScopeShadow } from "./web/session-scope-shadow";
 import {
   ANTIGRAVITY_ACP_DISABLED,
   antigravityAcpEnabled,
@@ -354,6 +355,12 @@ async function startApplication(): Promise<void> {
     sharedControl.claudeScheduler?.authorizationChanged();
     conversationHub?.scopesChanged();
   });
+  const scopeShadow = new SessionScopeShadow({
+    runtime: () => runtimeHandshake,
+    watermark: () => scopeReplica()?.watermark(),
+    request: (params) => typescriptHost.requestScopeShadow(params),
+    record: (event) => webRequestTrace?.record(event),
+  });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
     startupBenchmark.setRuntimePid(handshake.pid);
@@ -430,6 +437,7 @@ async function startApplication(): Promise<void> {
   };
   const sharedWebOptions = {
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
+    scopeShadow,
     notificationPolicy,
     onNotificationRead: (sessionId, resultId) =>
       sessionNotifications?.desktop.acknowledge(sessionId, resultId),

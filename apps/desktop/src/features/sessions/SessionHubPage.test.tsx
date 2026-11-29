@@ -93,6 +93,7 @@ function defaultHub(): ReturnType<typeof useSessionHub> {
     errors: {},
     loading: false,
     refreshing: false,
+    catalogRefreshing: false,
     ready: true,
     usable: true,
     historyRevision: 0,
@@ -107,6 +108,7 @@ function defaultHub(): ReturnType<typeof useSessionHub> {
     select: vi.fn(),
     selectionVersion: () => 0,
     refresh: vi.fn().mockResolvedValue(undefined),
+    retryCatalogRead: vi.fn().mockResolvedValue(undefined),
     retryWorkspaces: vi.fn(),
   };
 }

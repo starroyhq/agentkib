@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { fileURLToPath } from "node:url";
 import { groupConversationEvents, turnFileActivity } from "@agentkib/conversation-state";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import blockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 
 // Synthetic Claude Code transcript rows shaped like CLI 2.1.310 JSONL; no
 // real session content is used.
@@ -89,13 +90,13 @@ describe("Claude Code history tool details", () => {
     const file = transcript([]);
     truncateSync(file, prefix);
     const prompt = user("Café prompt");
-    const optionalText = "One persisted assistant reply";
+    const { text: optionalText, messageId } = blockReplay.native;
     const content = [
       { type: "tool_use", id: "toolu_before", name: "Read", input: { file_path: "before" } },
       { type: "text", text: optionalText },
       { type: "tool_use", id: "toolu_after", name: "Read", input: { file_path: "after" } },
     ];
-    const reply = { type: "assistant", message: { id: "msg_shared", role: "assistant", content } };
+    const reply = { type: "assistant", message: { id: messageId, role: "assistant", content } };
     const buffer = (value: unknown) => JSON.stringify(value) + "\n";
     const promptLine = buffer(prompt);
     const replyOffset = prefix + 1 + Buffer.byteLength(promptLine);

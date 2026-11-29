@@ -4,6 +4,7 @@ import {
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import { EventEmitter } from "node:events";
+import { LOCAL_RUNTIME_SCOPE_SHADOW } from "@agentkib/backend/local-runtime-ipc";
 import {
   createStdioTransport,
   type RuntimeProcessFactory,
@@ -20,6 +21,7 @@ import {
 const HEALTHY_RUNTIME_RESET_MS = 30_000;
 const FORCE_KILL_GRACE_MS = 500;
 const QUIT_WORK_SHUTDOWN_TIMEOUT_MS = 8_000;
+const SHADOW_REPLY_TIMEOUT_MS = 4_000;
 
 export type RuntimeHostState = "starting" | "ready" | "restarting" | "failed" | "stopping";
 export type RuntimeStopReason = "application-update" | "user-quit";
@@ -192,6 +194,12 @@ export class DesktopRuntimeHost extends EventEmitter {
     return result;
   }
 
+  /** Diagnostics should never queue for a restarting or busy runtime. */
+  async requestScopeShadow(params: unknown): Promise<unknown> {
+    if (this.#state !== "ready" || this.#pending.size > 0) return null;
+    return this.#requestNow(LOCAL_RUNTIME_SCOPE_SHADOW, params, true);
+  }
+
   async stop(disposition?: RuntimeStop): Promise<void> {
     if (this.#state === "stopping") return;
     this.#setState("stopping");
@@ -329,7 +337,7 @@ export class DesktopRuntimeHost extends EventEmitter {
     this.#scheduleRestart(error);
   }
 
-  #requestNow<TResult>(method: string, params: unknown): Promise<TResult> {
+  #requestNow<TResult>(method: string, params: unknown, bestEffort = false): Promise<TResult> {
     const child = this.#child;
     if (!child || child.hasExited)
       throw new RuntimeUnavailableError(new Error("AgentKib runtime is not running"));
@@ -338,15 +346,30 @@ export class DesktopRuntimeHost extends EventEmitter {
     const payload = { jsonrpc: "2.0", id, method, params };
 
     return new Promise<TResult>((resolve, reject) => {
-      this.#pending.set(id, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      });
-      void child.send(payload).catch((error: unknown) => {
+      const pending: PendingRequest = { resolve: resolve as (value: unknown) => void, reject };
+      if (bestEffort) {
+        const timeout = setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new RuntimeUnavailableError(new Error("Local runtime shadow reply timed out")));
+        }, SHADOW_REPLY_TIMEOUT_MS).unref();
+        pending.resolve = (value) => {
+          clearTimeout(timeout);
+          resolve(value as TResult);
+        };
+        pending.reject = (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        };
+      }
+      this.#pending.set(id, pending);
+      const sent = bestEffort
+        ? Promise.resolve().then(() => child.send(payload))
+        : child.send(payload);
+      void sent.catch((error: unknown) => {
         this.#pending.delete(id);
         const runtimeError = toError(error);
-        reject(new RuntimeUnavailableError(runtimeError));
-        this.#handleProcessFailure(child, runtimeError);
+        pending.reject(new RuntimeUnavailableError(runtimeError));
+        if (!bestEffort) this.#handleProcessFailure(child, runtimeError);
       });
     });
   }

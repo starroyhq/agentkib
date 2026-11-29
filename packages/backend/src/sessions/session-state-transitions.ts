@@ -1,4 +1,7 @@
-import type { SessionControlReason } from "@agentkib/runtime-protocol";
+import type {
+  SessionControlReason,
+  SessionReconciliationFailureReason,
+} from "@agentkib/runtime-protocol";
 import {
   automaticSessionHandbackBlocker,
   deriveSessionState,
@@ -41,6 +44,8 @@ type TerminalResumeEvidence =
 
 type SessionStateEventKind =
   | ({ kind: "terminal-resumed" } & TerminalResumeEvidence)
+  | { kind: "reconcile-started"; intent: "manual" | "automatic" }
+  | { kind: "reconcile-failed"; reason: SessionReconciliationFailureReason }
   | {
       kind: "reconcile";
       intent: "manual" | "automatic";
@@ -110,6 +115,10 @@ function refused(facts: SessionStateFacts, reason: Refusal): SessionStateTransit
   return { state: "refused", facts, reason };
 }
 
+function clearReconciliation(facts: SessionStateFacts): Partial<SessionStateFacts> {
+  return facts.reconciliation == null ? {} : { reconciliation: null };
+}
+
 function observedTerminal(observation: TerminalObservation): Partial<SessionStateFacts> {
   return {
     execution: { owner: observation.owner, evidence: "live" },
@@ -145,7 +154,7 @@ function observeResume(
       terminalResumeVerified: true,
       projectAgentToolsReady: null,
     });
-  return applied(facts, observedTerminal(event.observation));
+  return applied(facts, { ...observedTerminal(event.observation), ...clearReconciliation(facts) });
 }
 
 function settleReceipts(
@@ -201,7 +210,12 @@ function reconcile(
   if (!sessionStateWritersAbsent(facts)) return refused(facts, writerRefusal(facts));
   if (facts.unknownCommands.knowledge !== "known") return refused(facts, "state-unknown");
   const observedQueue = observeQueueCause(facts.queue, event.queueCause);
-  const state = deriveSessionState({ ...facts, queue: observedQueue });
+  // For the operation already admitted, recheck the evidence without its own busy fence.
+  const state = deriveSessionState({
+    ...facts,
+    ...clearReconciliation(facts),
+    queue: observedQueue,
+  });
   if (event.intent === "automatic") {
     if (!facts.recovery.automaticReconcile) return refused(facts, "not-applicable");
   } else {
@@ -219,6 +233,7 @@ function reconcile(
       turn: state.turn.phase === "outcome-unknown" ? idle : facts.turn,
       unknownCommands: { knowledge: "known", entries: [] },
       queue,
+      ...clearReconciliation(facts),
     },
     settleReceipts(entries, event.completedRequests),
   );
@@ -265,6 +280,7 @@ function handback(
     facts,
     {
       ...observedTerminal(confirmation.observation),
+      ...clearReconciliation(facts),
       managedRecord: "returned",
       managedWriter: "absent",
       unknownCommands: {
@@ -286,6 +302,21 @@ export function transitionSessionState(
   switch (event.kind) {
     case "terminal-resumed":
       return observeResume(facts, event);
+    case "reconcile-started": {
+      if (facts.reconciliation?.phase === "reconciling") return refused(facts, "reconciling");
+      if (event.intent === "automatic") {
+        if (!facts.recovery.automaticReconcile) return refused(facts, "not-applicable");
+      } else {
+        const availability = deriveSessionState(facts).controls.reconcile;
+        if (availability.state === "hidden") return refused(facts, "not-applicable");
+        if (availability.state === "disabled") return refused(facts, availability.reason);
+      }
+      return applied(facts, { reconciliation: { phase: "reconciling" } });
+    }
+    case "reconcile-failed":
+      return facts.reconciliation?.phase === "reconciling"
+        ? applied(facts, { reconciliation: { phase: "reconcile-failed", reason: event.reason } })
+        : refused(facts, "not-applicable");
     case "reconcile":
       return reconcile(facts, event);
     case "handback":

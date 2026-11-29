@@ -21,6 +21,7 @@ import {
   readClaudeManagedFailure,
 } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
+import { restrictClaudeLiveControls } from "./claude-reconciliation-state";
 
 export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
   const { requestId, deviceId, expectedRevision } = value;
@@ -203,6 +204,10 @@ export function hasOtherPendingClaudeReceipts(
   sessionId: string,
   reconcileId: string,
 ): boolean {
+  if (process.platform !== "win32")
+    return readPendingManagedCommands(dataDir, sessionId).some(
+      (row) => row.requestId !== reconcileId,
+    );
   return (
     withManagedLedgerReader(dataDir, (database) =>
       Boolean(
@@ -511,7 +516,9 @@ export async function runClaudeReconcile(
   },
   readLive: () => Promise<Record<string, unknown>>,
   recover: (live: Record<string, unknown>) => Promise<boolean>,
-  hasPending: () => boolean = () => false,
+  hasPending: () => boolean,
+  started: (live: Record<string, unknown>) => void,
+  settled: (live: Record<string, unknown>, reason: string | null) => void,
 ) {
   let live = await readLive();
   const prior = receipt.claim(sessionId, deviceId, {
@@ -523,7 +530,9 @@ export async function runClaudeReconcile(
   });
   if (prior) return prior;
   const identity = { requestId, sessionId, runtimeBootId };
+  let settling = false;
   try {
+    started(live);
     let reason: string | undefined;
     if (live.status === "outcome-unknown" || hasPending()) {
       const recovered = await recover(live).catch((error: unknown) => {
@@ -542,24 +551,36 @@ export async function runClaudeReconcile(
       if (recovered) live = await readLive();
     }
     const reconciled = live.status === "idle" && !hasPending();
+    const failure = reconciled ? null : (reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    settling = true;
+    settled(live, failure);
     const result = {
       ...identity,
       accepted: true,
       completed: true,
       controlOutcome: "accepted",
       reconciled,
-      ...(reconciled ? {} : { reason: reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-      live,
+      ...(failure ? { reason: failure } : {}),
+      live: restrictClaudeLiveControls(live),
     };
     receipt.finish(result);
     return result;
   } catch (error) {
-    receipt.finish({
-      ...identity,
-      accepted: false,
-      completed: false,
-      controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
-    });
+    try {
+      receipt.finish({
+        ...identity,
+        accepted: false,
+        completed: false,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+      });
+    } finally {
+      // An interrupted observation still ends the active check. Keep the original
+      // error and receipt outcome if the failure observation cannot be written.
+      if (!settling)
+        try {
+          settled(live, REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable);
+        } catch {}
+    }
     throw error;
   }
 }

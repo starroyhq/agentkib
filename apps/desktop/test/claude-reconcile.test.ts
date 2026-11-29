@@ -55,6 +55,11 @@ it("claims the reconcile request before releasing either session's fence", async
       return settled.promise;
     });
     const secondRecovery = vi.fn(async () => true);
+    const hasPending = () => false;
+    const firstStarted = vi.fn();
+    const firstSettled = vi.fn();
+    const secondStarted = vi.fn();
+    const secondSettled = vi.fn();
     const read = vi
       .fn()
       .mockResolvedValueOnce({ status: "outcome-unknown" })
@@ -64,22 +69,38 @@ it("claims the reconcile request before releasing either session's fence", async
       { ...scope, sessionId: "first" },
       read,
       firstRecovery,
+      hasPending,
+      firstStarted,
+      firstSettled,
     );
-    await entered.promise;
     try {
+      await Promise.race([
+        entered.promise,
+        original.then(() => {
+          throw new Error("reconcile ended before reaching the recovery fence");
+        }),
+      ]);
+      expect(firstStarted).toHaveBeenCalledExactlyOnceWith({ status: "outcome-unknown" });
+      expect(firstSettled).not.toHaveBeenCalled();
       await expect(
         runClaudeReconcile(
           second,
           { ...scope, sessionId: "second" },
           async () => ({ status: "outcome-unknown" }),
           secondRecovery,
+          hasPending,
+          secondStarted,
+          secondSettled,
         ),
       ).rejects.toThrow("request-id-reused-with-different-input");
       expect(secondRecovery).not.toHaveBeenCalled();
+      expect(secondStarted).not.toHaveBeenCalled();
+      expect(secondSettled).not.toHaveBeenCalled();
     } finally {
       settled.resolve(true);
       await expect(original).resolves.toMatchObject({ sessionId: "first", reconciled: true });
     }
+    expect(firstSettled).toHaveBeenCalledExactlyOnceWith({ status: "idle" }, null);
   } finally {
     rmSync(data, { recursive: true, force: true });
   }

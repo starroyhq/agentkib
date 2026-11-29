@@ -1,6 +1,8 @@
-// Event helpers that import nothing. conversation-tools uses them, and Web tests load that module
-// through ManagedCodexState, so it must not reach the history readers and their node:sqlite.
-export const MAX_MESSAGE_BYTES = 256 * 1024;
+import { SESSION_HISTORY_LIMITS } from "@agentkib/runtime-protocol";
+
+// Keep these helpers independent of history readers and their node:sqlite.
+// Web tests load them through conversation-tools and ManagedCodexState.
+export const MAX_MESSAGE_BYTES: number = SESSION_HISTORY_LIMITS.messageBytes;
 
 export function truncateUtf8(content: string, maximum = MAX_MESSAGE_BYTES) {
   const bytes = Buffer.from(content);

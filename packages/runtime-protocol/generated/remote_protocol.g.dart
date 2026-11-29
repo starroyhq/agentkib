@@ -1708,6 +1708,11 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const sessionHistoryLimits = {
+    "messageBytes": 262144,
+    "pageBytes": 2097152,
+  };
+
   static const remoteRouteBase = "/api/web/v1";
 
   static const remoteRoute = {

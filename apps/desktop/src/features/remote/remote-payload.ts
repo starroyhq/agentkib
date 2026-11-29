@@ -4,50 +4,88 @@ import {
   PEER_HISTORY_EVENT_KINDS,
   REMOTE_CONVERSATION_EVENTS,
   REMOTE_FEATURE_VERSIONS,
+  SESSION_HISTORY_LIMITS,
 } from "@agentkib/runtime-protocol";
 import type { RemoteCatalog } from "@/core/remote-types";
 import type { ConversationEventPage } from "@/core/types";
 
-const id = z.string().min(1).max(4096);
-const optionalText = z
-  .string()
-  .nullish()
-  .transform((value) => value ?? undefined);
+const textEncoder = new TextEncoder();
+const labelBytes = 512;
+const warningBytes = 4096;
+const maxWarnings = 16;
+const controlCharacter = /[\p{Cc}\p{Bidi_Control}]/u;
+const displayControls = /[\p{Cc}\p{Bidi_Control}]/gu;
+
+function cleanDisplayText(value: string, multiline = false): string {
+  if (!multiline) return value.replace(displayControls, "");
+  return value.replace(displayControls, (character) =>
+    character === "\n" || character === "\r" || character === "\t" ? character : "",
+  );
+}
+
+function clipUtf8(text: string, maxBytes: number): string {
+  if (text.length * 3 <= maxBytes) return text;
+  // Limit the input as well as the output. TextEncoder never writes a partial code point.
+  const { read } = textEncoder.encodeInto(text.slice(0, maxBytes + 1), new Uint8Array(maxBytes));
+  return text.slice(0, read);
+}
+
+function displayText(maxBytes: number) {
+  return z.string().transform((value) => {
+    const clean = cleanDisplayText(value);
+    const prefix = clipUtf8(clean, maxBytes);
+    return prefix.length === clean.length ? clean : clipUtf8(prefix, maxBytes - 3) + "…";
+  });
+}
+
+const opaqueText = (maximum: number) =>
+  z
+    .string()
+    .min(1)
+    .max(maximum)
+    .refine((value) => !controlCharacter.test(value));
+const id = opaqueText(256);
+const versionToken = opaqueText(4096);
+const pathText = opaqueText(4096);
+const displayLabel = displayText(labelBytes);
+const optionalLabel = displayLabel.nullish().transform((value) => value ?? undefined);
+const checkoutLabel = z.string().min(1).pipe(displayLabel);
 // Rust emits RFC 3339 timestamps. Reject malformed dates at the remote boundary
 // before any view passes them to Intl.DateTimeFormat.
-const optionalTimestamp = z.iso
-  .datetime({ offset: true })
-  .refine((value) => Number.isFinite(Date.parse(value)))
-  .nullish()
-  .transform((value) => value ?? undefined);
+const timestamp = z
+  .string()
+  .max(64)
+  .pipe(z.iso.datetime({ offset: true }))
+  .refine((value) => Number.isFinite(Date.parse(value)));
+const optionalTimestamp = timestamp.nullish().transform((value) => value ?? undefined);
 const count = z.number().int().nonnegative();
 const relationshipId = id.nullish().transform((value) => value ?? undefined);
 const origin = z
   .string()
+  .max(64)
   .nullish()
   .transform((value) =>
     value === "interactive" || value === "auxiliary" || value === "execution" ? value : "unknown",
   );
 // Checkout facts only group and label rows; an invalid value drops the fact, not the record.
-const checkoutText = z.string().min(1).max(4096);
 const checkoutStatus = z.enum(["present", "deleted", "unknown"]);
 const checkout = z
   .object({
-    repository_group_id: checkoutText,
+    repository_group_id: id,
     kind: z.enum(["primary", "worktree"]),
-    primary_path: checkoutText.nullable(),
-    name: checkoutText.nullable(),
-    branch: checkoutText.nullable(),
+    primary_path: pathText.nullable(),
+    name: checkoutLabel.nullable(),
+    branch: checkoutLabel.nullable(),
     status: checkoutStatus,
   })
   .optional()
   .catch(undefined);
 const worktree = z
   .object({
-    repository_group_id: checkoutText.nullable(),
-    name: checkoutText,
-    path: checkoutText,
-    branch: checkoutText.nullable(),
+    repository_group_id: id.nullable(),
+    name: checkoutLabel,
+    path: pathText,
+    branch: checkoutLabel.nullable(),
     status: checkoutStatus,
   })
   .nullish()
@@ -60,10 +98,23 @@ const orchestration = z
       role: z.literal("lead"),
       workers: z.number().int().nonnegative().max(1000),
       paused: z.boolean(),
-      reason: z.string().max(128).nullish().catch(undefined),
+      reason: z
+        .string()
+        .max(128)
+        .transform((value) => cleanDisplayText(value))
+        .nullish()
+        .catch(undefined),
       reports: z.number().int().nonnegative().max(1000).optional().catch(undefined),
     }),
-    z.object({ role: z.literal("worker"), leadId: id, name: z.string().min(1).max(256) }),
+    z.object({
+      role: z.literal("worker"),
+      leadId: id,
+      name: z
+        .string()
+        .min(1)
+        .max(256)
+        .transform((value) => cleanDisplayText(value)),
+    }),
   ])
   .optional()
   .catch(undefined);
@@ -78,8 +129,8 @@ const readState = z.object({
   source: z.enum(["codex-native", "agentkib"]),
   status: z.enum(["read", "unread", "unknown"]),
   freshness: z.enum(["current", "stale"]),
-  version: id.nullable(),
-  manualVersion: id.optional(),
+  version: versionToken.nullable(),
+  manualVersion: versionToken.optional(),
   canAcknowledge: z.boolean().optional(),
   firstUnread: z
     .discriminatedUnion("type", [
@@ -93,7 +144,7 @@ const readState = z.object({
       turnId: id.nullable(),
       itemId: id.nullable(),
       outcome: z.enum(["completed", "failed", "cancelled", "ended"]),
-      completedAt: z.iso.datetime({ offset: true }).nullable(),
+      completedAt: timestamp.nullable(),
     })
     .nullable(),
 });
@@ -104,8 +155,8 @@ export function parseRemoteReadState(input: unknown) {
 }
 const workspaceRow = z.object({
   id,
-  name: z.string(),
-  path: z.string(),
+  name: displayLabel,
+  path: pathText,
   status: z.enum(["healthy", "attention"]).default("healthy"),
   asset_count: count.default(0),
   warning_count: count.default(0),
@@ -117,10 +168,10 @@ const sessionRow = z.object({
   id,
   workspace_id: id,
   agent: z.enum(PEER_CATALOG_AGENTS),
-  title: optionalText,
+  title: optionalLabel,
   created_at: optionalTimestamp,
   updated_at: optionalTimestamp,
-  git_branch: optionalText,
+  git_branch: optionalLabel,
   message_count: count.nullish(),
   archived: z.boolean(),
   sidechain: z.boolean(),
@@ -140,8 +191,12 @@ const catalog = z.object({
   workspaces: z.array(z.unknown()).max(20_000),
   sessions: z.array(z.unknown()).max(20_000),
 });
-const label = z.string().min(1).max(1025);
-const questionDetail = z.string().max(8193);
+// The selected answers use option labels as lookup keys.
+const label = opaqueText(1025);
+const questionDetail = z
+  .string()
+  .max(8193)
+  .transform((value) => cleanDisplayText(value, true));
 const maxQuestionOptions = 20;
 const questionnaire = z
   .object({
@@ -149,8 +204,12 @@ const questionnaire = z
     questions: z
       .array(
         z.object({
-          id: id.max(256),
-          question: z.string().min(1).max(4097),
+          id,
+          question: z
+            .string()
+            .min(1)
+            .max(4097)
+            .transform((value) => cleanDisplayText(value, true)),
           header: questionDetail.optional(),
           multiSelect: z.boolean(),
           options: z
@@ -174,7 +233,7 @@ const questionnaire = z
       )
       .min(1)
       .max(8),
-    imageQuestionId: id.max(256).optional(),
+    imageQuestionId: id.optional(),
   })
   .optional()
   .catch(undefined);
@@ -186,12 +245,15 @@ const eventRow = z.object({
     .enum(REMOTE_CONVERSATION_EVENTS.compactionBoundary.triggers)
     .optional()
     .catch(undefined),
-  content: optionalText,
+  content: z
+    .string()
+    .nullish()
+    .transform((value) => value ?? undefined),
   turn_id: z
     .string()
-    .trim()
-    .min(1)
-    .max(256)
+    .refine((value) => !controlCharacter.test(value))
+    .transform((value) => value.trim())
+    .pipe(id)
     .nullish()
     .transform((value) => value ?? undefined),
   message_phase: z
@@ -200,8 +262,8 @@ const eventRow = z.object({
     .transform((value) => (value === "commentary" || value === "final_answer" ? value : undefined)),
   turn_meta: turnMeta,
   cli_output: z.literal(true).optional().catch(undefined),
-  tool_name: optionalText,
-  tool_status: optionalText,
+  tool_name: optionalLabel,
+  tool_status: optionalLabel,
   duration_ms: z.number().nonnegative().nullish(),
   attachment_count: count,
   truncated: z.boolean(),
@@ -209,8 +271,13 @@ const eventRow = z.object({
 });
 const eventPage = z.object({
   events: z.array(z.unknown()).max(100),
-  next_cursor: optionalText,
-  warnings: z.array(z.string()).max(1000),
+  next_cursor: opaqueText(1024)
+    .nullish()
+    .transform((value) => value ?? undefined),
+  warnings: z.preprocess(
+    (input) => (Array.isArray(input) ? input.slice(0, maxWarnings) : input),
+    z.array(displayText(warningBytes)),
+  ),
 });
 
 function parseRows<Row>(schema: z.ZodType<Row>, input: readonly unknown[]): Row[] {
@@ -257,5 +324,23 @@ export function parseRemoteEvents(input: unknown): ConversationEventPage {
   if (!result.success) throw new Error("REMOTE_INVALID_RESPONSE");
   const events = parseRows(eventRow, result.data.events);
   if (hasDuplicateIds(events)) throw new Error("REMOTE_INVALID_RESPONSE");
+  // Charge the retained text and structured details, just as backend paging charges event data.
+  // IDs and the envelope have separate bounds. Dropped fields cannot consume the display budget.
+  let bytes = result.data.warnings.reduce(
+    (sum, warning) => sum + textEncoder.encode(warning).byteLength,
+    0,
+  );
+  for (const event of events) {
+    if (event.content !== undefined) {
+      const prefix = clipUtf8(event.content, SESSION_HISTORY_LIMITS.messageBytes);
+      event.truncated ||= prefix.length < event.content.length;
+      event.content = cleanDisplayText(prefix, true);
+    }
+    for (const value of [event.content, event.tool_name, event.tool_status])
+      if (value !== undefined) bytes += textEncoder.encode(value).byteLength;
+    for (const value of [event.questionnaire, event.turn_meta])
+      if (value !== undefined) bytes += textEncoder.encode(JSON.stringify(value)).byteLength;
+    if (bytes > SESSION_HISTORY_LIMITS.pageBytes) throw new Error("REMOTE_INVALID_RESPONSE");
+  }
   return { ...result.data, events };
 }

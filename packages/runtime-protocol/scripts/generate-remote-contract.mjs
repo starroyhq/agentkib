@@ -90,6 +90,7 @@ const constants = {
   REMOTE_SESSION_QUESTION_CONTRACT: contract.sessionQuestion,
   REMOTE_READ_STATE_UPDATE_CONTRACT: contract.readStateUpdate,
   REMOTE_SESSION_STATE_CONTRACT: contract.sessionState,
+  SESSION_HISTORY_LIMITS: contract.sessionHistoryLimits,
   REMOTE_ROUTE_BASE: routes.basePath,
   REMOTE_ROUTE: paths,
   REMOTE_REQUEST_PATH: Object.fromEntries(

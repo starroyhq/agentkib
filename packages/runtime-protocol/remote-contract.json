@@ -300,6 +300,10 @@
       }
     }
   },
+  "sessionHistoryLimits": {
+    "messageBytes": 262144,
+    "pageBytes": 2097152
+  },
   "sessionQuestion": {
     "option": {
       "type": "object",

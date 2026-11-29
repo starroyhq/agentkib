@@ -204,10 +204,9 @@ export function lateTerminalClaim(
       evidence?.commandId === commandId &&
       evidence.bindingId === row.bindingId &&
       evidence.nativeId === row.target.nativeId &&
-      (!pending ||
-        evidence.operation === "open-model-picker" ||
-        (isClaudeTerminalInputReceipt(evidence) &&
-          evidence.workspaceId === row.target.workspaceId)),
+      evidence.workspaceId === row.target.workspaceId &&
+      evidence.executionMode === "claude-follower" &&
+      (!pending || isClaudeTerminalInputReceipt(evidence)),
   );
 }
 

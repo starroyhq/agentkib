@@ -483,9 +483,11 @@ describe("history references through the real Backend and native protocol", () =
       body: { status: "unknown", historyInputHash: expect.any(String) },
     });
     const fresh = await f.input();
+    // This writer exited after receiving the previous input. The missing transport,
+    // rather than the old receipt, makes an independent native write unavailable.
     expect(await f.local("/send", fresh)).toMatchObject({
       status: 409,
-      body: { error: "outcome_unknown", controlOutcome: "not-dispatched" },
+      body: { error: "control_unavailable", controlOutcome: "not-dispatched" },
     });
     expect(await f.receipt(fresh.requestId)).toMatchObject({
       status: 200,

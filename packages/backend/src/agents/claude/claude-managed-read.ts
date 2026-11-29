@@ -17,6 +17,11 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
+import {
+  claudeStartupWriterUnconfirmed,
+  startupFailureCodes,
+  supportedStartupCleanupKind,
+} from "./claude-startup-ownership";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { readClaudeTerminalHandoverSettings } from "./claude-terminal-model-settings";
 import {
@@ -285,16 +290,6 @@ type StagedTerminalAdoption = {
 };
 const isObject = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
-const startupFailureCodes = new Set([
-  "initialize-timeout",
-  "initialize-write-failed",
-  "process-start-failed",
-  "process-exited",
-  "stream-closed",
-]);
-const supportedStartupCleanupKind = (kind: unknown) =>
-  kind === "not-started" || (kind === "mac-owned-process-tree" && process.platform === "darwin");
-
 const supportsClaudeManagedRunner = () =>
   process.platform === "darwin" || process.platform === "linux";
 type ClaudeConversationAliaser = (
@@ -3485,7 +3480,7 @@ export class ClaudeManagedReadOwner {
   ): Promise<{ record: ClaudeRecord; terminalAdoption?: StagedTerminalAdoption }> {
     const previous = await this.#live(id, true);
     if (previous.activity === "compacting") throw new Error("session-compacting");
-    if (claudeHasPendingOwnership(this.dataDir, id, true))
+    if (previous.status === "outcome-unknown" || claudeHasPendingOwnership(this.dataDir, id, true))
       throw new Error("control-outcome-unconfirmed");
     if (previous.revision !== expectedRevision) throw new Error("stale-Claude-revision");
     if (previous.sendEnabled !== true)
@@ -4514,9 +4509,11 @@ export class ClaudeManagedReadOwner {
         this.#requestLocked("live", () => undefined, id),
       ).catch(() => undefined);
     if (this.#starting.has(id)) return "session-busy";
+    const record = this.#load(id);
     if (
       claudeHasPendingOwnership(this.dataDir, id) ||
-      claudeReconcileBlockReason(this.#load(id)) === "claude-owner-check-unavailable"
+      claudeReconcileBlockReason(record) === "claude-owner-check-unavailable" ||
+      (record && claudeStartupWriterUnconfirmed(this.dataDir, record))
     )
       return "control-outcome-unconfirmed";
   }
@@ -4570,9 +4567,11 @@ export class ClaudeManagedReadOwner {
     holdUnproven = false,
     forWrite = false,
   ): Promise<boolean> {
-    const record = this.#load(id);
+    let record = this.#load(id);
     const steeringOnly = process.platform === "win32";
     if (!record || !supportsClaudeReconcile(record)) return false;
+    record = this.#recoverStartupCleanup(record);
+    if (claudeStartupWriterUnconfirmed(this.dataDir, record)) return false;
     const runner = this.#runners.get(id);
     const pendingLease = !steeringOnly && hasClaudeLeaseReceipts(this.dataDir, id);
     const busy = () =>
@@ -5043,7 +5042,8 @@ export class ClaudeManagedReadOwner {
     this.#setCatalogUnconfirmed(id, unconfirmed);
     let live: Record<string, unknown>;
     const cleanupUnconfirmed =
-      claudeReconcileBlockReason(record) === "claude-owner-check-unavailable";
+      claudeReconcileBlockReason(record) === "claude-owner-check-unavailable" ||
+      (!runner?.hasWorker && claudeStartupWriterUnconfirmed(this.dataDir, record));
     if (unconfirmed || cleanupUnconfirmed) {
       // A session AgentKib stopped for a stated reason keeps that reason across a restart, unless a
       // command is also unresolved: then the generic "outcome unconfirmed" matters more.

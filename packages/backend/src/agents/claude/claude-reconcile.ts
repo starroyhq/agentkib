@@ -372,7 +372,12 @@ function retireOrphanedCommands(
       const identity = { requestId, sessionId: record.id };
       const completed = kind === "send" && requestId === completedTurnId;
       const accepted = completed || delivered?.has(requestId);
-      if (phase === "dispatched" && !accepted && (holdUnproven || incompleteRanges?.has(requestId)))
+      // An exited writer cannot report its applied settings, and the transcript cannot prove them.
+      if (
+        phase === "dispatched" &&
+        !accepted &&
+        ((holdUnproven && kind !== "settings") || incompleteRanges?.has(requestId))
+      )
         continue;
       const outcome =
         phase === "prepared"

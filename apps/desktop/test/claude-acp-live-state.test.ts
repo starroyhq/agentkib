@@ -12,6 +12,7 @@ import {
 import {
   claimManagedCommand,
   dispatchManagedCommand,
+  readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -83,14 +84,20 @@ describe("Claude native context and lifecycle", () => {
     expect(initial.commands).toEqual([]);
     state.frame({
       type: "stream_event",
-      event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "private" } },
+      event: {
+        type: "content_block_delta",
+        delta: { type: "thinking_delta", thinking: "private" },
+      },
     });
     expect(state.workerObservation().workerProgress).not.toEqual(initial.workerProgress);
     expect(JSON.stringify(state.workerObservation())).not.toContain("private");
 
     const call = { type: "tool_use", id: "shell", name: "Bash" };
     state.foregroundBashContract = true;
-    state.frame({ type: "stream_event", event: { type: "content_block_start", content_block: call } });
+    state.frame({
+      type: "stream_event",
+      event: { type: "content_block_start", content_block: call },
+    });
     expect(state.workerObservation().commands).toEqual([{ id: "shell" }]);
     state.frame({
       type: "system",
@@ -561,69 +568,82 @@ function claudeOwnerFixture(status = "idle") {
   return { owner, id, boot, directory, run, request, readOnlyProbes };
 }
 
-describe.skipIf(!["darwin", "linux"].includes(process.platform))("Claude offline owner fences", () => {
-  it.each(["send", "release"])(
-    "returns a correlated compaction rejection before revision checking for %s",
-    async (operation) => {
-      const f = claudeOwnerFixture();
-      const request = f.request(operation);
-      if (operation === "release") {
-        delete (request as Record<string, unknown>).experimentalEnabled;
-      }
-      await expect(f.owner.request(request)).resolves.toMatchObject({
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        requestId: request.requestId,
-        sessionId: f.id,
-        runtimeBootId: f.boot,
-        reason: "session-compacting",
-      });
-      for (const [command, args] of f.run.mock.calls)
-        expect(f.readOnlyProbes).toContainEqual([command, args]);
-    },
-  );
-  it.each(["send", "release"])(
-    "keeps a prior unknown command fence ahead of compaction rejection for %s",
-    async (operation) => {
-      const f = claudeOwnerFixture();
-      const prior = randomUUID();
-      claimManagedCommand(
-        f.directory,
-        prior,
-        f.id,
-        "synthetic-fingerprint",
-        "agentkib-local-owner",
-        { operation: "send" },
-      );
-      dispatchManagedCommand(f.directory, prior);
-      const request = f.request(operation);
-      if (operation === "release") delete (request as Record<string, unknown>).experimentalEnabled;
-      await expect(f.owner.request(request)).rejects.toThrow("control-outcome-unconfirmed");
-    },
-  );
-  it("does not relabel an unknown native state as definitely undispatched", async () => {
-    const f = claudeOwnerFixture("outcome-unknown");
-    await expect(f.owner.request(f.request("send"))).rejects.toThrow("control-outcome-unconfirmed");
-  });
-  it("keeps usage independent of control grants and marks a disconnected saved report stale", async () => {
-    const f = claudeOwnerFixture();
-    const capabilities = (await f.owner.request({
-      operation: "capabilities",
-      sessionId: f.id,
-    })) as { features: Record<string, unknown> };
-    expect(capabilities.features.usage).toEqual({ available: true });
-    const usage = await f.owner.request({ operation: "usage", sessionId: f.id });
-    expect(usage).toMatchObject({
-      available: true,
-      state: "stale",
-      usedTokens: 100,
-      contextWindow: 1000,
+describe.skipIf(!["darwin", "linux"].includes(process.platform))(
+  "Claude offline owner fences",
+  () => {
+    it.each(["send", "release"])(
+      "returns a correlated compaction rejection before revision checking for %s",
+      async (operation) => {
+        const f = claudeOwnerFixture();
+        const request = f.request(operation);
+        if (operation === "release") {
+          delete (request as Record<string, unknown>).experimentalEnabled;
+        }
+        await expect(f.owner.request(request)).resolves.toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          requestId: request.requestId,
+          sessionId: f.id,
+          runtimeBootId: f.boot,
+          reason: "session-compacting",
+        });
+        for (const [command, args] of f.run.mock.calls)
+          expect(f.readOnlyProbes).toContainEqual([command, args]);
+      },
+    );
+    it.each(["send", "release"])(
+      "preserves compaction rejection and the original receipt for %s",
+      async (operation) => {
+        const f = claudeOwnerFixture();
+        const prior = randomUUID();
+        claimManagedCommand(
+          f.directory,
+          prior,
+          f.id,
+          "synthetic-fingerprint",
+          "agentkib-local-owner",
+          { operation: "send" },
+        );
+        dispatchManagedCommand(f.directory, prior);
+        const request = f.request(operation);
+        if (operation === "release")
+          delete (request as Record<string, unknown>).experimentalEnabled;
+        await expect(f.owner.request(request)).resolves.toMatchObject({
+          controlOutcome: "not-dispatched",
+          requestId: request.requestId,
+          reason: "session-compacting",
+        });
+        expect(readPendingManagedCommands(f.directory, f.id)).toContainEqual({
+          requestId: prior,
+          phase: "dispatched",
+          evidence: { operation: "send" },
+        });
+      },
+    );
+    it("still validates the revision for a fresh request after an unknown result", async () => {
+      const f = claudeOwnerFixture("outcome-unknown");
+      await expect(f.owner.request(f.request("send"))).rejects.toThrow("stale-Claude-revision");
     });
-    expect((usage as Record<string, unknown>).percent).toBeUndefined();
-    expect((usage as Record<string, unknown>).reportGeneration).toBeUndefined();
-  });
-});
+    it("keeps usage independent of control grants and marks a disconnected saved report stale", async () => {
+      const f = claudeOwnerFixture();
+      const capabilities = (await f.owner.request({
+        operation: "capabilities",
+        sessionId: f.id,
+      })) as { features: Record<string, unknown> };
+      expect(capabilities.features.usage).toEqual({ available: true });
+      const usage = await f.owner.request({ operation: "usage", sessionId: f.id });
+      expect(usage).toMatchObject({
+        available: true,
+        state: "stale",
+        usedTokens: 100,
+        contextWindow: 1000,
+      });
+      expect((usage as Record<string, unknown>).percent).toBeUndefined();
+      expect((usage as Record<string, unknown>).reportGeneration).toBeUndefined();
+    });
+  },
+);
 
 describe("ACP native compatibility and compaction", () => {
   it.each(["agy_acp_server_1.1.1", "agy_acp_server_1.1.10", "agy_acp_server_2.0.0"])(
@@ -792,11 +812,20 @@ describe("ACP offline managed stream", () => {
       expect(runner.workerObservation().workerProgress).not.toEqual(initial.workerProgress),
     );
     expect(JSON.stringify(runner.workerObservation())).not.toContain("private");
-    f.update({ sessionUpdate: "tool_call", toolCallId: "shell", status: "pending", kind: "execute" });
-    await vi.waitFor(() => expect(runner.workerObservation().commands).toMatchObject([{ id: "shell" }]));
+    f.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "shell",
+      status: "pending",
+      kind: "execute",
+    });
+    await vi.waitFor(() =>
+      expect(runner.workerObservation().commands).toMatchObject([{ id: "shell" }]),
+    );
     f.update({ sessionUpdate: "tool_call_update", toolCallId: "shell", status: "in_progress" });
     await vi.waitFor(() =>
-      expect(runner.workerObservation().commands).toEqual([{ id: "shell", startedAt: expect.any(Number) }]),
+      expect(runner.workerObservation().commands).toEqual([
+        { id: "shell", startedAt: expect.any(Number) },
+      ]),
     );
     f.update({ sessionUpdate: "tool_call_update", toolCallId: "shell", status: "completed" });
     await vi.waitFor(() => expect(runner.workerObservation().commands).toEqual([]));

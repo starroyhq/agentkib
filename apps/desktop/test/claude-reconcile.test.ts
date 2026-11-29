@@ -490,6 +490,7 @@ it("retires an orphaned settings receipt without treating a pending lease as set
     await reconcileColdClaudeSession(record, {
       dataDir,
       runtimeBootId: "current-boot",
+      holdUnproven: true,
       current: () => true,
       transcript: () => join(dataDir, "unused.jsonl"),
       verifyNoOwner,

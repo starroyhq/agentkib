@@ -13,7 +13,11 @@ import {
 import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { ClaudeContinuationOptions } from "./claude-continuation-options";
+import type {
+  ClaudeContinuationOptions,
+  StagedTerminalAdoption,
+  TerminalHandoverBridge,
+} from "./claude-continuation-options";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   claudeStartupWriterUnconfirmed,
@@ -68,6 +72,7 @@ import {
 import { claudeHasPendingOwnership, claudeOwnershipPending } from "./claude-receipt-scope";
 import {
   claudeHasColdRecovery,
+  completedClaudeRunnerTurn,
   claudeReconcileBlockReason,
   claudeReconcileUnavailableReason,
   hasOtherPendingClaudeReceipts,
@@ -77,6 +82,7 @@ import {
   retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
   supportsClaudeReconcile,
+  unresolvedClaudeRunnerTurn,
 } from "./claude-reconcile";
 import {
   ClaudeReconciliationState,
@@ -225,11 +231,7 @@ import {
   reconcileClaudeManagedInputReceipt,
 } from "./claude-managed-input-receipts";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
-import type {
-  ClaudeBridge,
-  ClaudeTerminalExitSource,
-  ClaudeTerminalHandoverSource,
-} from "./claude-bridge";
+import type { ClaudeTerminalExitSource, ClaudeTerminalHandoverSource } from "./claude-bridge";
 
 // Defined in claude-version.ts (imported above for this file's own checks); still exported from here.
 export { supportsClaudeVersion } from "./claude-version";
@@ -275,18 +277,6 @@ export class ClaudeHostControlPreflightError extends Error {
 const EXPLAINED_SETTINGS_REASONS = new Set(["unsupported-model", "unsupported-effort"]);
 const TERMINAL_CONTINUE_TEXT =
   "Continue the unfinished turn from this same session. If you were waiting for an answer or approval, ask for it again without assuming any decision.";
-type TerminalHandoverBridge = Pick<
-  ClaudeBridge,
-  | "terminalHandoverSource"
-  | "remoteTerminalExitSource"
-  | "requestTerminalExit"
-  | "confirmRemoteTerminalExit"
-  | "finishTerminalHandover"
->;
-type StagedTerminalAdoption = {
-  bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>;
-  bindingId: string;
-};
 const isObject = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const catalogResumeSession = (record: ClaudeRecord | null) =>
@@ -436,6 +426,7 @@ export class ClaudeManagedReadOwner {
             !this.#automaticReconciliation.has(id) &&
             (this.#load(id) !== null ||
               this.continuation.terminalHandover?.source(id) !== undefined),
+          bootId,
           this.continuation.terminalHandover?.inflightInputSessions?.(),
         ),
     );
@@ -794,7 +785,7 @@ export class ClaudeManagedReadOwner {
       if (recover) {
         this.#automaticReconciliation.begin(id);
         await this.#recoverOwnershipReceipts(id, write || finalize === true).catch(() => false);
-        if (claudeHasColdRecovery(this.dataDir, this.#load(id), this.bootId))
+        if (this.#hasColdRecovery(id))
           await this.#reconciliation
             .automatic(
               id,
@@ -1597,13 +1588,7 @@ export class ClaudeManagedReadOwner {
         const turnId = snapshot.turnId;
         const quitting = this.#quitInterruptions.get(id) === turnId;
         let completed = false;
-        if (
-          (snapshot.status === "idle" ||
-            (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
-          typeof turnId === "string" &&
-          turnId.length > 0 &&
-          !current.completedRequests.includes(turnId)
-        ) {
+        if (completedClaudeRunnerTurn(snapshot) && !current.completedRequests.includes(turnId)) {
           try {
             current.fingerprint = this.#targetFingerprint(current.nativeId, current.workspace);
             const { title, localTitle } = this.#hostState.read(id);
@@ -1628,9 +1613,7 @@ export class ClaudeManagedReadOwner {
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
-        const unresolvedTurn =
-          snapshot.exitedForegroundTurnId ||
-          (snapshot.status === "outcome-unknown" ? snapshot.turnId : undefined);
+        const unresolvedTurn = unresolvedClaudeRunnerTurn(snapshot);
         if (unresolvedTurn)
           this.#hostState.complete(id, unresolvedTurn, {
             success: false,
@@ -4514,10 +4497,21 @@ export class ClaudeManagedReadOwner {
 
   automaticReconciliationNeeded(id: string): boolean {
     return (
-      claudeHasColdRecovery(this.dataDir, this.#load(id), this.bootId) ||
+      this.#hasColdRecovery(id) ||
       (supportsClaudeManagedRunner() &&
         (this.continuation.terminalHandover?.hasInflightInput?.(id) ||
           hasClaudeOwnershipRecoveryReceipts(this.dataDir, id)))
+    );
+  }
+
+  #hasColdRecovery(id: string) {
+    const record = this.#load(id);
+    return (
+      claudeHasColdRecovery(this.dataDir, record, this.bootId) ||
+      (supportsClaudeManagedRunner() &&
+        !!record &&
+        !record.released &&
+        this.#hostState.unknownScheduleRequestIds(id).size > 0)
     );
   }
 
@@ -4568,7 +4562,8 @@ export class ClaudeManagedReadOwner {
     if (claudeStartupWriterUnconfirmed(this.dataDir, record)) return false;
     const runner = this.#runners.get(id);
     const pendingLease = !steeringOnly && hasClaudeLeaseReceipts(this.dataDir, id);
-    const busy = () =>
+    const pendingSchedule = () => this.#hostState.peek(id);
+    const busy = (schedule = pendingSchedule()) =>
       this.#shuttingDown ||
       !this.#ownerLocks.has(id) ||
       this.#starting.has(id) ||
@@ -4577,15 +4572,21 @@ export class ClaudeManagedReadOwner {
       runner?.cleanupError ||
       this.#activeHostClaims.has(id) ||
       (!pendingLease && this.#isSessionBridged(record, true)) ||
-      this.#hostState
-        .peek(id)
-        ?.work.some((item) => item.status === "claimed" || item.status === "dispatched");
+      (schedule?.bootId === this.bootId &&
+        schedule.work.some((item) => item.status === "claimed" || item.status === "dispatched"));
     const preparedScheduleIds = steeringOnly
       ? undefined
       : this.#hostState.unknownScheduleRequestIds(id);
-    if (busy() || (!reconcileId && !claudeHasColdRecovery(this.dataDir, record, this.bootId)))
+    if (
+      busy() ||
+      (!reconcileId &&
+        !preparedScheduleIds?.size &&
+        !claudeHasColdRecovery(this.dataDir, record, this.bootId))
+    )
       return false;
     this.#validate(record);
+    let delivered: ReadonlySet<string> | undefined;
+    let incompleteDelivery = false;
     const settled = await reconcileColdClaudeSession(record, {
       dataDir: this.dataDir,
       reconcileId,
@@ -4594,6 +4595,10 @@ export class ClaudeManagedReadOwner {
       forWrite,
       runtimeBootId: this.bootId,
       preparedScheduleIds,
+      observeDelivery: (ids, incomplete) => {
+        delivered = ids;
+        incompleteDelivery = incomplete;
+      },
       current: () =>
         !busy() &&
         this.#runners.get(id) === runner &&
@@ -4611,7 +4616,12 @@ export class ClaudeManagedReadOwner {
     delete record.reconcileFailure;
     this.#save(record);
     if (!steeringOnly && (reconcileId || preparedScheduleIds?.size))
-      this.#hostState.retireScheduleDispatchAfterReconcile(id, record.completedRequests);
+      this.#hostState.retireScheduleDispatchAfterReconcile(
+        id,
+        record.completedRequests,
+        delivered,
+        holdUnproven || incompleteDelivery,
+      );
     if (runner) {
       this.#runners.delete(id);
       if (!reconcileId) {
@@ -5012,13 +5022,7 @@ export class ClaudeManagedReadOwner {
       const snapshot = runner.snapshot();
       if (runner.hasWorker) observations = snapshot.subagents;
       const turnId = snapshot.turnId;
-      if (
-        (snapshot.status === "idle" ||
-          (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
-        typeof turnId === "string" &&
-        turnId.length > 0 &&
-        !record.completedRequests.includes(turnId)
-      ) {
+      if (completedClaudeRunnerTurn(snapshot) && !record.completedRequests.includes(turnId)) {
         // The runner records the content fingerprint on completion. Replaying its
         // snapshot here must not hash the transcript again or grant write authority.
         record.completedRequests.push(turnId, ...(snapshot.terminalResult?.steeringIds ?? []));

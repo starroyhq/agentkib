@@ -58,6 +58,14 @@ import {
   unsuccessfulClaudeResult,
 } from "./claude-runner-result";
 import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
+import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
+import {
+  effortLevels,
+  normalizeObservedPermissionMode,
+  projectCommands,
+  shortString,
+  validateRunnerSettings,
+} from "./claude-runner-options";
 import {
   ClaudeSteeringDeadline,
   ClaudeSteeringInputs,
@@ -78,6 +86,8 @@ import {
 import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
 
 export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
+export { normalizeObservedPermissionMode } from "./claude-runner-options";
+export { ClaudeUndispatchedError } from "./claude-runner-errors";
 
 const MAX_INTERACTIONS = 1024 * 1024;
 // Stable texts that tests and logs match on.
@@ -222,11 +232,6 @@ export type ClaudeStartupCleanupProof = {
   failedRevision: number;
   checkpoint: { revision: number; turnId: string };
 };
-export class ClaudeUndispatchedError extends Error {
-  constructor(message = "session-compacting") {
-    super(message);
-  }
-}
 /** The text blocks of an assistant message, joined. */
 const claudeText = (content: unknown): string =>
   Array.isArray(content)
@@ -654,7 +659,7 @@ export class ClaudeRunnerState {
   }
 
   /** Clears what only a living worker has. Called whenever the worker is gone. */
-  workerEnded(): void {
+  workerEnded(preserveSteering = false): void {
     this.bashToolIds.clear();
     this.foregroundTasks.clear();
     this.subagentBashToolIds.clear();
@@ -667,7 +672,11 @@ export class ClaudeRunnerState {
     this.workerToolsComplete = false;
     this.pendingWakes = 0;
     this.hostTurnPhase = null;
-    if (this.status !== "outcome-unknown") this.#steering.clear();
+    if (!preserveSteering && this.status !== "outcome-unknown") this.#steering.clear();
+  }
+
+  get hasUnsettledSteering(): boolean {
+    return this.#steering.pending.size > 0 || this.#steering.started.size > 0;
   }
 
   get waitingForSteering(): boolean {
@@ -789,10 +798,10 @@ export class ClaudeRunnerState {
    * The worker was ended while a turn ran, so nothing of the turn or the process is left. Also
    * after an interrupt that did not end the turn, when the revision has moved on since.
    */
-  processStopped(): void {
+  processStopped(preserveSteering = false): void {
     this.interrupting = null;
     this.subagentObservation.unavailable(true);
-    this.workerEnded();
+    this.workerEnded(preserveSteering);
     this.unknownRequests = 0;
     this.status = "idle";
     this.lastOutcome = "cancelled";
@@ -1901,6 +1910,7 @@ export class ClaudeManagedRunnerProcess {
   #terminating?: Promise<void>;
   #retiring = false;
   #closed = false;
+  #closing?: ChildProcess;
   #initializing?: Promise<void>;
   #resolveInitialization?: () => void;
   #rejectInitialization?: (error: Error) => void;
@@ -2037,7 +2047,8 @@ export class ClaudeManagedRunnerProcess {
   }
 
   snapshot(): ClaudeRunnerSnapshot {
-    return this.state.snapshot();
+    const snapshot = this.state.snapshot();
+    return this.#closing ? { ...snapshot, sendEnabled: false, stopEnabled: false } : snapshot;
   }
 
   /** Read-only child transcript observed in this worker; never shares the parent's reducer. */
@@ -2079,14 +2090,14 @@ export class ClaudeManagedRunnerProcess {
 
   /** Discover capabilities with initialize only: never enqueue a user/model turn. */
   async prepare(executable: string): Promise<ClaudeRunnerOptionsSnapshot> {
-    if (this.#retiring || this.state.status !== "idle" || this.#configuring)
+    if (this.isRetiring || this.state.status !== "idle" || this.#configuring)
       throw new Error("Claude runner cannot prepare while busy");
     if (this.#child) {
       await this.#initializing;
       return this.optionsSnapshot;
     }
     if (this.options.beforeStart) await this.options.beforeStart();
-    if (this.#retiring || this.state.status !== "idle" || this.#configuring)
+    if (this.isRetiring || this.state.status !== "idle" || this.#configuring)
       throw new Error("Claude runner cannot prepare while busy");
     if (this.#child) {
       await this.#initializing;
@@ -2145,7 +2156,7 @@ export class ClaudeManagedRunnerProcess {
       this.state.status !== "idle" ||
       this.state.activity === "compacting" ||
       this.#configuring ||
-      this.#retiring
+      this.isRetiring
     )
       throw new Error("Claude settings require an idle prepared session");
     if (Object.keys(settings).some((key) => !["model", "effort", "permissionMode"].includes(key)))
@@ -2223,7 +2234,8 @@ export class ClaudeManagedRunnerProcess {
     revision: number,
     beforeDispatch?: () => void,
   ): Promise<void> {
-    if (!this.#child || this.#retiring || this.#configuring || this.#steeringIds.has(requestId))
+    this.#assertUserWriteAvailable();
+    if (!this.#child || this.isRetiring || this.#configuring || this.#steeringIds.has(requestId))
       throw new Error("Claude steering unavailable or already dispatched");
     const user = this.state.steer(content, requestId, turnId, revision);
     // The serialized write guard rechecks the turn after any preceding writes/frames.
@@ -2277,7 +2289,7 @@ export class ClaudeManagedRunnerProcess {
   }
 
   get isRetiring(): boolean {
-    return this.#retiring;
+    return this.#retiring || this.#closing !== undefined;
   }
 
   /** Background work the worker still does; it keeps the worker from being retired. */
@@ -2323,7 +2335,7 @@ export class ClaudeManagedRunnerProcess {
   retireIfInactive(): Promise<boolean> | null {
     if (
       !this.#child ||
-      this.#retiring ||
+      this.isRetiring ||
       this.#configuring ||
       this.state.status !== "idle" ||
       this.state.waitingForSteering ||
@@ -2365,6 +2377,7 @@ export class ClaudeManagedRunnerProcess {
     beforeDispatch?: () => void,
     verifyDispatch?: () => Promise<void>,
   ): Promise<void> {
+    this.#assertUserWriteAvailable();
     if (this.options.catalogOnly) throw new Error("Claude catalog worker cannot send a turn");
     if (!this.#wroteUserMessage && this.#settings.permissionMode === "auto") {
       if (this.state.revision !== revision) throw new Error("stale Claude revision");
@@ -2385,6 +2398,7 @@ export class ClaudeManagedRunnerProcess {
     if (this.#retiring || this.#configuring)
       throw new Error("Claude runner is being retired or configured");
     if (!this.#child && this.options.beforeStart) await this.options.beforeStart();
+    this.#assertUserWriteAvailable();
     if (this.#retiring || this.#configuring)
       throw new Error("Claude runner is being retired or configured");
     const checkpoint = this.state.checkpoint();
@@ -2404,7 +2418,8 @@ export class ClaudeManagedRunnerProcess {
       dispatched = true;
       this.#startupDispatched = true;
     };
-    if (this.#child) {
+    const child = this.#child;
+    if (child) {
       try {
         await this.#write(user);
         this.#fresh = false;
@@ -2412,8 +2427,10 @@ export class ClaudeManagedRunnerProcess {
         if (error instanceof ClaudeUndispatchedError) {
           this.#pendingDispatch = undefined;
           this.#verifyPendingDispatch = undefined;
-          this.state.restoreUndispatched(checkpoint);
-          this.#notify();
+          if (this.#child === child && !this.#closed && !this.#closing && !this.#cleanupError) {
+            this.state.restoreUndispatched(checkpoint);
+            this.#notify();
+          }
           throw error;
         }
         this.#fail(`Claude user write failed: ${errorMessage(error)}`);
@@ -2483,12 +2500,18 @@ export class ClaudeManagedRunnerProcess {
     }
   }
 
+  #assertUserWriteAvailable(): void {
+    if (this.#closing || this.#closed || this.#cleanupError)
+      throw new ClaudeUndispatchedError("session-busy");
+  }
+
   async approve(
     requestId: unknown,
     turnId: string,
     decision: string,
     revision: number,
   ): Promise<void> {
+    this.#assertUserWriteAvailable();
     const response = this.state.approve(requestId, turnId, decision, revision);
     await this.#writeInteraction(response);
   }
@@ -2500,11 +2523,13 @@ export class ClaudeManagedRunnerProcess {
     revision: number,
     answerNotes?: unknown,
   ): Promise<void> {
+    this.#assertUserWriteAvailable();
     const response = this.state.answer(requestId, turnId, answers, revision, answerNotes);
     await this.#writeInteraction(response);
   }
 
   async stop(turnId: string, revision: number): Promise<boolean> {
+    this.#assertUserWriteAvailable();
     this.state.assertCanStop(turnId, revision);
     if (!this.#child) throw new Error("Claude session has not started");
     // Where background work may outlive the turn, only the turn is ended, as Esc does in the
@@ -2525,7 +2550,7 @@ export class ClaudeManagedRunnerProcess {
     return Boolean(
       this.#child &&
       this.state.initialized &&
-      !this.#retiring &&
+      !this.isRetiring &&
       !this.#configuring &&
       !this.#startupAttempt &&
       !this.#terminating &&
@@ -2731,8 +2756,15 @@ export class ClaudeManagedRunnerProcess {
     });
     // A process can fail while stdin's first write is still pending.
     void this.#initializing.catch(() => undefined);
-    const afterFrames = (reason: string, code: ClaudeStartupFailureCode) =>
-      void this.#frameChain.then(() => this.#workerClosed(child, reason, code));
+    const afterFrames = (reason: string, code: ClaudeStartupFailureCode) => {
+      if (!this.#acceptsFrames(child) || this.#closing === child) return;
+      this.#closing = child;
+      void this.#frameChain
+        .then(() => this.#workerClosed(child, reason, code))
+        .finally(() => {
+          if (this.#closing === child) this.#closing = undefined;
+        });
+    };
     child.stdout?.on("data", (chunk: Buffer) => this.#data(child, chunk));
     child.stdout?.on("end", () => {
       if (!this.#acceptsFrames(child)) return;
@@ -2745,7 +2777,7 @@ export class ClaudeManagedRunnerProcess {
       afterFrames("Claude stream closed", "stream-closed");
     });
     child.stdin?.on("error", (error) => {
-      if (!this.#acceptsFrames(child)) return;
+      if (!this.#acceptsFrames(child) || this.#closing === child) return;
       this.#fail("Claude stdin write failed", undefined, "initialize-write-failed");
       this.#rejectInitialization?.(error instanceof Error ? error : new Error(String(error)));
     });
@@ -2764,22 +2796,31 @@ export class ClaudeManagedRunnerProcess {
     if (!this.#acceptsFrames(child)) return;
     const { status, turnId, terminalResult, lastOutcome, reason: resultReason } = this.state;
     const finished = status === "idle" && terminalResult?.turnId === turnId;
-    if (!finished && (!this.state.foregroundTasks.size || this.#tree instanceof UnixProcessGroup))
-      return this.#fail(reason, undefined, code);
+    const ownedTree = !(this.#tree instanceof UnixProcessGroup);
+    const foreground = this.state.foregroundTasks.size > 0 && ownedTree;
+    const steering = this.state.hasUnsettledSteering;
+    if (!finished && !foreground && !steering) return this.#fail(reason, undefined, code);
     try {
       await this.#terminate();
     } catch {
       // Cleanup preserves the lost writer's fence if the owned tree could not be confirmed exited.
       return;
     }
-    this.state.processStopped();
+    if (this.#child || this.#closing !== child || this.state.turnId !== turnId) return;
+    this.state.processStopped(steering);
     this.state.terminalResult = finished ? terminalResult : null;
     this.state.lastOutcome = finished ? lastOutcome : null;
     this.state.reason = finished ? resultReason : null;
     if (!finished) {
-      this.state.exitedForegroundTurnId = turnId;
+      if (foreground) this.state.exitedForegroundTurnId = turnId;
       this.state.turnId = "";
     }
+    if (steering) {
+      this.state.status = "outcome-unknown";
+      this.state.reason = "claude-steering-start-unconfirmed";
+      if (ownedTree) this.state.confirmSteeringCleanup();
+    }
+    this.#closing = undefined;
     this.#notify();
   }
 
@@ -3350,11 +3391,14 @@ export class ClaudeManagedRunnerProcess {
         this.#verifyPendingDispatch = undefined;
         await verify();
       }
-      if (child !== this.#child || this.#closed)
+      const submitsUserMessage = frame.type === "user";
+      if (submitsUserMessage && !this.#startupAttempt) {
+        if (child !== this.#child) throw new ClaudeUndispatchedError("session-busy");
+        this.#assertUserWriteAvailable();
+      } else if (child !== this.#child || this.#closed)
         throw new Error("Claude worker changed before write");
       if (frame.type === "user" && this.state.activity === "compacting")
         throw new ClaudeUndispatchedError();
-      const submitsUserMessage = frame.type === "user";
       const firstTurn = this.#fresh && !this.options.forkSourceNativeId && submitsUserMessage;
       const resumeTerminal = this.options.terminalHandover && !this.#wroteUserMessage;
       const auto = this.#settings.permissionMode === "auto" && !this.#wroteUserMessage;
@@ -3534,7 +3578,7 @@ export class ClaudeManagedRunnerProcess {
       this.#fail("claude-steering-start-unconfirmed"),
     );
     try {
-      this.onSnapshot(this.state.snapshot());
+      this.onSnapshot(this.snapshot());
     } catch (error) {
       if (this.state.status !== "outcome-unknown") {
         this.state.fail(errorMessage(error));
@@ -3659,7 +3703,9 @@ export class ClaudeManagedRunnerProcess {
       }
     } catch (error) {
       this.#cleanupError = errorMessage(error);
+      const { terminalResult, turnId, lastOutcome } = this.state;
       this.state.fail(`Claude process cleanup unconfirmed: ${this.#cleanupError}`);
+      if (terminalResult?.turnId === turnId) this.state.lastOutcome = lastOutcome;
       this.#notify();
       this.#intentional.delete(child);
       this.#closed = false;
@@ -3667,80 +3713,4 @@ export class ClaudeManagedRunnerProcess {
       throw new Error(`Claude process cleanup unconfirmed: ${this.#cleanupError}`);
     }
   }
-}
-
-/**
- * Runs the part of frame handling that reads what the CLI sent. Anything it throws that is not
- * already classified is a protocol violation, so a new `throw` added later fails closed with the
- * generic explanation instead of an unexplained stop. Outbound writes and host callbacks are not
- * wrapped: their failures are not the CLI's fault.
- */
-function inbound<T>(read: () => T): T {
-  try {
-    return read();
-  } catch (error) {
-    if (
-      error instanceof ClaudeProtocolError ||
-      error instanceof ClaudeTurnFailure ||
-      error instanceof ClaudeUndispatchedError
-    )
-      throw error;
-    throw new ClaudeProtocolError("claude-protocol-violation", errorMessage(error));
-  }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-const effortLevels: ClaudeEffort[] = ["low", "medium", "high", "xhigh", "max"];
-const shortString = (value: unknown, max: number): value is string =>
-  typeof value === "string" &&
-  value.length > 0 &&
-  Buffer.byteLength(value) <= max &&
-  !Array.from(value).some(
-    (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-  );
-
-/**
- * Maps a `permissionMode` the CLI reported to the closed set AgentKib can show. The CLI's
- * `--permission-mode manual` spelling means `default`; anything else, including values a newer
- * CLI might add, is unknown (null) rather than guessed.
- */
-export function normalizeObservedPermissionMode(
-  value: unknown,
-): ClaudeObservedPermissionMode | null {
-  if (value === "manual") return "default";
-  if (isClaudePermissionMode(value) || value === "dontAsk" || value === "bypassPermissions")
-    return value;
-  return null;
-}
-
-function validateRunnerSettings(value: ClaudeRunnerEffectiveSettings): void {
-  if (value.model !== null && !shortString(value.model, 256))
-    throw new Error("invalid Claude model");
-  if (value.effort !== null && !effortLevels.includes(value.effort))
-    throw new Error("invalid Claude effort");
-  if (value.permissionMode !== null && !isClaudePermissionMode(value.permissionMode))
-    throw new Error("unsupported Claude permission mode");
-}
-
-function projectCommands(value: unknown): ClaudeRunnerOptionsSnapshot["commands"] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 2048)
-    throw new Error("invalid Claude command catalog");
-  return value.map((entry: unknown) => {
-    if (!object(entry) || !shortString(entry.name, 256)) throw new Error("invalid Claude command");
-    // `builtin` and `aliases` decide which commands a remote device may run (claude-commands).
-    const aliases = Array.isArray(entry.aliases)
-      ? entry.aliases.filter((alias: unknown) => shortString(alias, 256)).slice(0, 16)
-      : [];
-    return {
-      name: entry.name,
-      ...(shortString(entry.description, 4096) ? { description: entry.description } : {}),
-      ...(shortString(entry.argumentHint, 1024) ? { argumentHint: entry.argumentHint } : {}),
-      ...(entry.builtin === true ? { builtin: true } : {}),
-      ...(aliases.length ? { aliases } : {}),
-    };
-  });
 }

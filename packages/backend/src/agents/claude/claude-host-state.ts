@@ -295,6 +295,14 @@ function resetScheduleWork(
 
 const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
+function receiptProvesScheduleDelivery(result: Record<string, unknown> | null): boolean {
+  return (
+    result?.completed === true ||
+    result?.completionObserved === true ||
+    (result?.accepted === true && result.reconciled === true)
+  );
+}
+
 function retireScheduleWork(state: ClaudeHostState, work: ClaudeHostWork, completed: boolean) {
   work.status = completed ? "succeeded" : "cancelled";
   if (!completed) {
@@ -337,12 +345,7 @@ function normalizeSchedulePause(
       result.recovery === "orphaned-claude-command"
     ) {
       retireScheduleWork(state, work, false);
-    } else if (
-      work.status === "unknown" &&
-      result?.accepted === true &&
-      result.reconciled === true &&
-      result.controlOutcome === "accepted"
-    ) {
+    } else if (work.status === "unknown" && receiptProvesScheduleDelivery(result)) {
       retireScheduleWork(state, work, true);
     } else if (work.status === "pending") {
       // A settled send receipt cannot make a possibly dispatched item safe to retry.
@@ -1122,9 +1125,12 @@ export class ClaudeHostStateStore {
   }
 
   unknownScheduleRequestIds(sessionId: string): ReadonlySet<string> {
+    const state = this.peek(sessionId);
     return new Set(
-      this.peek(sessionId)?.work.flatMap((work) =>
-        work.status === "unknown" ? [work.requestId] : [],
+      state?.work.flatMap((work) =>
+        work.status === "unknown" || (state.bootId !== this.bootId && work.status === "dispatched")
+          ? [work.requestId]
+          : [],
       ),
     );
   }
@@ -1133,6 +1139,8 @@ export class ClaudeHostStateStore {
   retireScheduleDispatchAfterReconcile(
     sessionId: string,
     completedRequestIds: readonly string[] = [],
+    deliveredRequestIds?: ReadonlySet<string>,
+    holdUnproven = false,
   ): void {
     this.#transaction(sessionId, (state, database) => {
       for (const work of state.work) {
@@ -1144,12 +1152,14 @@ export class ClaudeHostStateStore {
         if (row && !result) continue;
         if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
           resetScheduleWork(database, sessionId, work, true);
-        else
-          retireScheduleWork(
-            state,
-            work,
-            result?.accepted === true || completedRequestIds.includes(work.requestId),
-          );
+        else {
+          const delivered =
+            receiptProvesScheduleDelivery(result) ||
+            completedRequestIds.includes(work.requestId) ||
+            deliveredRequestIds?.has(work.requestId) === true;
+          if (!delivered && holdUnproven) continue;
+          retireScheduleWork(state, work, delivered);
+        }
         state.revision++;
       }
       normalizeSchedulePause(database, sessionId, state);

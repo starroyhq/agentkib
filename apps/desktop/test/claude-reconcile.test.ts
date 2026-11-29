@@ -583,7 +583,7 @@ it.skipIf(process.platform !== "win32")(
       const available = {
         status: 200,
         body: {
-          status: "outcome-unknown",
+          status: "idle",
           features: { reconcile: { available: true }, send: { available: false } },
         },
       };
@@ -594,14 +594,14 @@ it.skipIf(process.platform !== "win32")(
       expect(live).toMatchObject({
         status: 200,
         body: {
-          status: "outcome-unknown",
+          status: "idle",
           runtimeBootId: expect.any(String),
           revision: expect.any(Number),
         },
       });
       expect(await host.http(livePath)).toMatchObject({
         status: 200,
-        body: { status: "outcome-unknown" },
+        body: { status: "idle" },
       });
 
       const request = {
@@ -694,7 +694,7 @@ it.skipIf(process.platform !== "win32")(
       expect(await host.desktop(capabilities)).toMatchObject(available);
       expect(await host.http(livePath)).toMatchObject({
         status: 200,
-        body: { status: "outcome-unknown" },
+        body: { status: "idle" },
       });
       expect(schedule.peek(record.id)).toEqual(queueBefore);
       expect(ledgerPhases(dataDir, pending)).toEqual(["prepared", "dispatched"]);

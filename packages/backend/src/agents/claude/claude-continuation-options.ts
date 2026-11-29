@@ -1,3 +1,4 @@
+import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -28,4 +29,17 @@ export type ClaudeContinuationOptions = {
     readEarlier?: () => ClaudeTranscriptObservation,
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
+};
+
+export type TerminalHandoverBridge = Pick<
+  ClaudeBridge,
+  | "terminalHandoverSource"
+  | "remoteTerminalExitSource"
+  | "requestTerminalExit"
+  | "confirmRemoteTerminalExit"
+  | "finishTerminalHandover"
+>;
+export type StagedTerminalAdoption = {
+  bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>;
+  bindingId: string;
 };

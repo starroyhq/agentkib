@@ -1,14 +1,39 @@
-import { readUnknownManagedCommandsBySession } from "../../managed-ledger";
+import { readUnknownManagedCommandsBySession, withManagedLedgerReader } from "../../managed-ledger";
 import { isClaudeOwnershipRecoveryReceipt } from "./claude-lease-recovery";
 import type { ClaudeRecord } from "./claude-managed-record";
 
-/** Discover only commands whose durable receipt is still prepared or dispatched. */
+function unconfirmedScheduledSessionIds(dataDir: string, bootId: string): string[] {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
+        return [];
+      const rows = database
+        .prepare(`
+      SELECT session_id FROM claude_host_states AS host
+      WHERE CASE WHEN json_valid(host.record) THEN EXISTS (
+        SELECT 1 FROM json_each(host.record, '$.work') AS item
+        WHERE CASE WHEN item.type = 'object' THEN
+          json_extract(item.value, '$.status') = 'unknown'
+          OR (json_extract(host.record, '$.bootId') <> ?
+              AND json_extract(item.value, '$.status') = 'dispatched')
+        END
+      ) END
+    `)
+        .all(bootId);
+      return rows.flatMap(({ session_id }) => (typeof session_id === "string" ? [session_id] : []));
+    }) ?? []
+  );
+}
+
+/** Discover durable commands in flight and queued work still awaiting delivery evidence. */
 export function* claudePendingReceiptSessions(
   dataDir: string,
   track: (sessionId: string) => boolean,
+  bootId: string,
   inflightInputSessions?: Iterable<string>,
 ): Iterable<string> {
   for (const id of inflightInputSessions ?? []) if (track(id)) yield id;
+  for (const id of unconfirmedScheduledSessionIds(dataDir, bootId)) if (track(id)) yield id;
   for (const [id, commands] of readUnknownManagedCommandsBySession(dataDir, true) ?? [])
     if (
       commands.some(

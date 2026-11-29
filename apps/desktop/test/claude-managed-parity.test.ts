@@ -3880,6 +3880,85 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
+    it("finds an accepted queued input on cold startup and proves delivery from the transcript", async () => {
+      const f = fixture();
+      const { sessionId, sourceSessionId } = await create(f.owner);
+      const deviceId = "browser-device-a";
+      const requestId = randomUUID();
+      const id = randomUUID();
+      const current = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      current.update(sessionId, (state) =>
+        state.work.push({
+          id,
+          requestId,
+          deviceId,
+          originDeviceId: deviceId,
+          kind: "queue",
+          status: "dispatched",
+          input: "A synthetic queued input",
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+        }),
+      );
+      claimManagedCommand(f.root, requestId, sessionId, "original-input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: f.owner.bootId,
+      });
+      dispatchManagedCommand(f.root, requestId);
+      finishManagedCommand(f.root, requestId, {
+        requestId,
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+      });
+      writeFileSync(
+        f.transcript(sourceSessionId),
+        JSON.stringify({
+          type: "user",
+          uuid: requestId,
+          entrypoint: "sdk-cli",
+          sessionId: sourceSessionId,
+          message: { role: "user", content: "A synthetic queued input" },
+        }) + "\n",
+      );
+      await f.owner.shutdown();
+      const settled = deferred<void>();
+      const retire = ClaudeHostStateStore.prototype.retireScheduleDispatchAfterReconcile;
+      vi.spyOn(
+        ClaudeHostStateStore.prototype,
+        "retireScheduleDispatchAfterReconcile",
+      ).mockImplementation(function (
+        this: ClaudeHostStateStore,
+        ...args: Parameters<typeof retire>
+      ) {
+        retire.apply(this, args);
+        if (args[0] === sessionId) settled.resolve();
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const restarted = f.makeOwner(undefined, undefined, 60_000);
+      try {
+        await vi.advanceTimersByTimeAsync(6_000);
+        await settled.promise;
+        const host = new ClaudeHostStateStore(f.root, restarted.bootId);
+        expect(host.peek(sessionId)).toMatchObject({
+          paused: false,
+          work: [{ id, requestId, status: "succeeded" }],
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "accepted",
+          completionObserved: false,
+        });
+        expect(f.frames()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+        await restarted.shutdown();
+      }
+    });
+
     it("holds a current-boot lease while another writer exists and restores sending after the automatic probe", async () => {
       const f = handoverFixture();
       const deviceId = "agentkib-local-owner";

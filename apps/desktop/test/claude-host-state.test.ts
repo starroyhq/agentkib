@@ -921,6 +921,89 @@ describe("Claude scheduler pause recovery", () => {
     expect(recovered.work[0]!.requestId).not.toBe(work.requestId);
   });
 
+  it.each([
+    "bare",
+    "delivered",
+    "completed",
+    "completed-receipt",
+    "observed-receipt",
+    "reconciled-receipt",
+  ])("distinguishes acceptance from actual delivery after the writer exits (%s)", async (proof) => {
+    const { directory, sessionId, store } = await fixture();
+    const work = queued();
+    const later = queued();
+    store.update(sessionId, (state) => state.work.push(work, later));
+    originalReceipt(directory, sessionId, work);
+    dispatch(store, sessionId);
+    dispatchManagedCommand(directory, work.requestId);
+    const receipt = {
+      accepted: true,
+      controlOutcome: "accepted",
+      completed: proof === "completed-receipt",
+      ...(proof === "observed-receipt" && { completionObserved: true }),
+      ...(proof === "reconciled-receipt" && { reconciled: true }),
+    };
+    finishManagedCommand(directory, work.requestId, receipt);
+
+    const restarted = new ClaudeHostStateStore(directory, randomUUID());
+    if (proof === "bare") {
+      expect(store.unknownScheduleRequestIds(sessionId)).toEqual(new Set());
+      expect(restarted.unknownScheduleRequestIds(sessionId)).toEqual(new Set([work.requestId]));
+      expect(restarted.peek(sessionId)).toMatchObject({
+        bootId: store.bootId,
+        work: [{ requestId: work.requestId, status: "dispatched" }, later],
+      });
+      restarted.retireScheduleDispatchAfterReconcile(
+        sessionId,
+        [],
+        new Set([later.requestId]),
+        true,
+      );
+      expect(restarted.read(sessionId)).toMatchObject({
+        paused: false,
+        work: [
+          { id: work.id, requestId: work.requestId, status: "unknown", input: work.input },
+          later,
+        ],
+      });
+      expect(restarted.next(sessionId)).toBeNull();
+    }
+    restarted.retireScheduleDispatchAfterReconcile(
+      sessionId,
+      proof === "completed" ? [work.requestId] : [],
+      new Set([proof === "delivered" ? work.requestId : later.requestId]),
+      proof !== "bare",
+    );
+    if (proof === "bare") {
+      expect(restarted.next(sessionId)).toBeNull();
+      expect(restarted.read(sessionId)).toMatchObject({
+        paused: true,
+        reason: "scheduled-input-unconfirmed",
+        work: [
+          {
+            id: work.id,
+            requestId: work.requestId,
+            status: "cancelled",
+            input: "",
+            outcomeUnconfirmed: true,
+          },
+          later,
+        ],
+      });
+      restarted.update(sessionId, (state) => {
+        state.paused = false;
+        state.reason = null;
+      });
+    } else {
+      expect(restarted.read(sessionId)).toMatchObject({
+        paused: false,
+        work: [{ id: work.id, requestId: work.requestId, status: "succeeded", input: "" }, later],
+      });
+    }
+    expect(restarted.next(sessionId)).toEqual(later);
+    expect(replayManagedCommand(directory, work.requestId, work.requestId)).toEqual(receipt);
+  });
+
   it("reconciles an unknown item without lifting a deliberate user pause", async () => {
     const { sessionId, store } = await fixture();
     const work = queued();

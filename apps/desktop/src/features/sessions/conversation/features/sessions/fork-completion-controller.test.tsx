@@ -472,7 +472,7 @@ describe("settings actions and their receipts", () => {
   );
 
   it.each(["matching", "other revision", "other acknowledgement"] as const)(
-    "checks a %s receipt when the settings response is lost",
+    "checks the %s receipt when the settings response is lost",
     async (receiptKind) => {
       const host = fixture("codex");
       const { result } = await open(host);
@@ -516,12 +516,12 @@ describe("settings actions and their receipts", () => {
           { requestId, sessionId: "original", kind: "settings" },
         ]);
         expect(result.current.canSend).toBe(true);
-        expect(result.current.blocksOutcome("settings")).toBe(true);
+        expect(result.current.blocksOutcome("settings")).toBe(false);
       }
     },
   );
 
-  it("keeps a policy receipt scoped to settings until it settles", async () => {
+  it("keeps policy uncertainty visible without blocking settings and settles the original receipt", async () => {
     const host = fixture("codex");
     const { result } = await open(host);
     act(() => result.current.setMessage("Keep this draft"));
@@ -532,13 +532,26 @@ describe("settings actions and their receipts", () => {
       result.current.runSessionAction("settings", { policyId: "full-access-on-request" }),
     );
     const { requestId } = host.request.mock.calls[0]![1] as SessionActionBody;
+    expect(host.request).toHaveBeenCalledExactlyOnceWith(
+      "managed/action",
+      expect.objectContaining({
+        operation: "settings",
+        requestId,
+        sessionId: "original",
+        expectedRevision: 1,
+        policyId: "full-access-on-request",
+      }),
+    );
     expect(result.current.notice).toBeUndefined();
     expect(result.current.settingsNotice).toEqual({ group: "permissions", status: "uncertain" });
     expect(result.current.canSend).toBe(true);
-    expect(result.current.blocksOutcome("settings")).toBe(true);
-    expect(readPending(host.scope)).toMatchObject([{ requestId, kind: "settings" }]);
+    expect(result.current.blocksOutcome("settings")).toBe(false);
+    expect(readPending(host.scope)).toMatchObject([
+      { requestId, sessionId: "original", kind: "settings" },
+    ]);
 
     host.updated();
+    host.receipt.mockClear();
     host.receipt.mockResolvedValueOnce({
       found: true,
       requestId,
@@ -551,11 +564,13 @@ describe("settings actions and their receipts", () => {
       ack: ack(requestId),
     });
     act(() => publishSessionInvalidation(host.client, "original", ["receipts"]));
-    await waitFor(() => expect(result.current.blocksOutcome("settings")).toBe(false));
+    await waitFor(() => {
+      expect(readPending(host.scope)).toEqual([]);
+      expect(result.current.settingsNotice).toBeUndefined();
+    });
     expect(result.current.notice).toBeUndefined();
-    expect(result.current.settingsNotice).toBeUndefined();
     expect(result.current.message).toBe("Keep this draft");
-    expect(readPending(host.scope)).toEqual([]);
+    expect(host.receipt).toHaveBeenCalledExactlyOnceWith(requestId);
     expect(host.request).toHaveBeenCalledOnce();
     expect(host.events).not.toHaveBeenCalled();
     expect(host.client.catalog).not.toHaveBeenCalled();

@@ -20,6 +20,7 @@ import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-executio
 import { terminationCodeOf } from "./claude-frame-policy";
 import { validClaudeDeviceId } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
+import type { ClaudeRunnerSnapshot } from "./claude-managed-runner";
 import { uuidPattern } from "./claude-quit-evidence";
 import { readClaudeManagedCompletion } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
@@ -57,6 +58,20 @@ export function readClaudeReconcileRequest(value: Record<string, unknown>, bootI
 }
 
 export const ORPHANED_CLAUDE_COMMAND = "orphaned-claude-command";
+/** An idle runner can still carry the previous request's result after a failed write. */
+export function completedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): boolean {
+  const { status, turnId, terminalResult, lastOutcome, exitedForegroundTurnId } = snapshot;
+  if (!turnId || exitedForegroundTurnId === turnId) return false;
+  if (terminalResult) return terminalResult.turnId === turnId;
+  return status === "idle" && lastOutcome === "cancelled";
+}
+
+export function unresolvedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): string | undefined {
+  if (snapshot.exitedForegroundTurnId) return snapshot.exitedForegroundTurnId;
+  if (snapshot.status === "outcome-unknown" && snapshot.terminalResult?.turnId !== snapshot.turnId)
+    return snapshot.turnId;
+}
+
 const legacyForegroundResult =
   /^claude-protocol-violation: Claude result with unresolved foreground tasks(?: \(Claude Code [\d.]+, newer than the [\d.]+ AgentKib verified\))?$/;
 
@@ -96,7 +111,8 @@ function confirmedSteeringInputs(record: ClaudeRecord | null): string[] | undefi
   if (record?.snapshot.status !== "outcome-unknown") return;
   const { steeringRecovery, pendingSteeringIds, reason } = record.snapshot;
   if (
-    terminationCodeOf(reason) !== "claude-unrequested-turn" ||
+    (terminationCodeOf(reason) !== "claude-unrequested-turn" &&
+      reason !== "claude-steering-start-unconfirmed") ||
     !steeringRecovery ||
     typeof steeringRecovery !== "object" ||
     !("version" in steeringRecovery) ||
@@ -441,14 +457,27 @@ async function readReceiptDeliveries(
   transcript: () => string,
   steeringIds: readonly string[] = [],
   steeringOnly = false,
+  scheduleIds?: ReadonlySet<string>,
 ) {
   const requests: Array<{ requestId: string; kind: "send" | "steer" }> = steeringIds.map(
     (requestId) => ({ requestId, kind: "steer" }),
   );
   const marked: Array<{ requestId: string; kind: "send" | "steer"; mark: unknown }> = [];
-  for (const { requestId, evidence } of steeringOnly
-    ? []
-    : readPendingManagedCommands(dataDir, record.id)) {
+  const pending = steeringOnly ? [] : readPendingManagedCommands(dataDir, record.id);
+  const candidates = new Map(pending.map(({ requestId, evidence }) => [requestId, evidence]));
+  if (!steeringOnly && scheduleIds?.size)
+    withManagedLedgerReader(dataDir, (database) => {
+      const read = database.prepare(
+        "SELECT evidence FROM managed_commands WHERE request_id=? AND session_id=? AND phase='resolved'",
+      );
+      for (const id of scheduleIds) {
+        if (candidates.has(id)) continue;
+        const row = read.get(id, record.id) as { evidence: string | null } | undefined;
+        const evidence = claudeReceiptScope(row?.evidence ?? null);
+        if (evidence?.operation === "send") candidates.set(id, evidence);
+      }
+    });
+  for (const [requestId, evidence] of candidates) {
     if (evidence?.executionMode !== "claude-managed" || evidence.workspaceId !== record.workspaceId)
       continue;
     const operation = evidence.operation;
@@ -535,6 +564,7 @@ export async function reconcileColdClaudeSession(
     steeringOnly?: boolean;
     holdUnproven?: boolean;
     forWrite?: boolean;
+    observeDelivery?: (delivered: ReadonlySet<string> | undefined, incomplete: boolean) => void;
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
@@ -566,6 +596,7 @@ export async function reconcileColdClaudeSession(
   const retire =
     (steeringOnly && !!steeringIds) ||
     orphaned.length > 0 ||
+    (!steeringOnly && !!options.preparedScheduleIds?.size) ||
     expiredForegroundTurn !== undefined ||
     (runtimeBootId !== undefined && record.snapshot.status !== "idle" && !record.fresh);
   if (
@@ -586,6 +617,7 @@ export async function reconcileColdClaudeSession(
     transcript,
     steeringIds,
     steeringOnly,
+    options.preparedScheduleIds,
   );
   const proof =
     file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null;
@@ -621,6 +653,7 @@ export async function reconcileColdClaudeSession(
   )
     return false;
 
+  options.observeDelivery?.(delivered, !options.forWrite && !!delivery?.incompleteRanges.size);
   if (!proof && options.holdUnproven && turnId && record.snapshot.status !== "idle") return true;
   if (proof && turnId && !record.completedRequests.includes(turnId))
     record.completedRequests.push(turnId);

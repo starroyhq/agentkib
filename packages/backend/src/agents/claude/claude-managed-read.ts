@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { ClaudeContinuationOptions } from "./claude-continuation-options";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   claudeStartupWriterUnconfirmed,
@@ -26,7 +27,6 @@ import {
   reconcileClaudeWorkerRestart,
   recoverClaudeLeaseReceipts,
   verifyPreviousManagedWriterExited,
-  type ClaudeTerminalHandoverCallbacks,
 } from "./claude-lease-recovery";
 import {
   prepareClaudeSettingsRevision,
@@ -189,11 +189,7 @@ import { claudeScheduleListEntry, fenceClaudeSchedulePermit } from "./claude-sch
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { projectClaudeManagedActivities, publicBackgroundTasks } from "./claude-managed-activities";
-import {
-  readClaudeTranscriptModel,
-  readClaudeTranscriptObservation,
-  type ClaudeTranscriptObservation,
-} from "./claude-context-usage";
+import { readClaudeTranscriptModel, readClaudeTranscriptObservation } from "./claude-context-usage";
 import { type SubagentObservation, type SubagentParent } from "../../session-subagents";
 import {
   ClaudeManagedRunnerProcess,
@@ -314,33 +310,7 @@ type ClaudePermissionView = {
 const toolKey = (tools: Record<string, unknown> | null | undefined): string | undefined =>
   tools ? JSON.stringify(tools) : undefined;
 
-export type ClaudeContinuationOptions = {
-  idleTimeoutMs?: number;
-  maintenanceIntervalMs?: number;
-  /** Ownership checks still need to run after the backend's ordinary commands are stopped. */
-  quitCommands?: () => Commands;
-  /** Whether the person lets managed sessions do background work; read when a worker starts. */
-  backgroundTasks?: () => boolean;
-  /**
-   * The `--mcp-config` content of a lead's delegation tools (see `orchestration-service.ts`),
-   * or null when the session directs no lanes. Read when a worker starts.
-   */
-  leadTools?: (sessionId: string) => Promise<Record<string, unknown> | null>;
-  /** The person sent a message to this session themselves, not a queued or automatic one. */
-  userSent?: (sessionId: string) => void;
-  /** The CLI started a turn by itself; false stops it (a Project Agent past its turn limit). */
-  selfTurn?: (sessionId: string) => boolean;
-  isSessionObserved?: (sessionId: string) => boolean;
-  isSessionBridged?: (sessionId: string, ignoreManagedReceipts?: boolean) => boolean;
-  terminalHandover?: ClaudeTerminalHandoverCallbacks;
-  retainedTerminalUsage?: (
-    sessionId: string,
-    source: { nativeId: string; workspace: string; workspaceId: string },
-    observation: ClaudeTranscriptObservation,
-    readEarlier?: () => ClaudeTranscriptObservation,
-  ) => ClaudeTranscriptObservation["usage"] | undefined;
-  isCatalogObserved?: () => boolean;
-};
+export type { ClaudeContinuationOptions } from "./claude-continuation-options";
 
 export type ClaudeManagedSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
 type ClaudeManagedOperation = (value: Record<string, unknown>, sessionId?: string) => unknown;

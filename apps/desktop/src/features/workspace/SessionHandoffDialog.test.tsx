@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -111,6 +111,84 @@ describe("SessionHandoffDialog", () => {
       });
   });
   afterEach(cleanup);
+
+  describe("copying a preview", () => {
+    const writeText = vi.fn<(value: string) => Promise<void>>();
+    let clipboard: PropertyDescriptor | undefined;
+
+    beforeEach(() => {
+      clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      writeText.mockReset().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      vi.mocked(api.prepareSessionHandoff).mockResolvedValue({ status: "ready", draft });
+      vi.mocked(api.sanitizeSessionHandoff).mockReset().mockResolvedValue("sanitized preview");
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    });
+
+    async function prepareCopy() {
+      const onClose = vi.fn();
+      const view = (sessionId: string) => (
+        <SessionHandoffDialog
+          workspace={workspace}
+          session={{ ...session, id: sessionId }}
+          targetAgents={["claude-code"]}
+          onClose={onClose}
+          onPlanned={vi.fn()}
+          onMcpConnectionPlanned={vi.fn()}
+        />
+      );
+      const { rerender } = render(view(session.id));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Inspect transferable content" })).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Inspect transferable content" }));
+      const copy = await screen.findByRole("button", { name: "Copy" });
+      vi.useFakeTimers();
+      return { copy, onClose, changeSession: () => rerender(view("other-session")) };
+    }
+
+    it("backs off on a full sanitizer queue and writes the clipboard once", async () => {
+      vi.mocked(api.sanitizeSessionHandoff).mockRejectedValueOnce(new Error("queue-full"));
+      const { copy } = await prepareCopy();
+      await act(async () => fireEvent.click(copy));
+      expect(api.sanitizeSessionHandoff).toHaveBeenCalledExactlyOnceWith("markdown", draft.content);
+      expect(writeText).not.toHaveBeenCalled();
+      await act(async () => vi.advanceTimersByTimeAsync(150));
+      expect(api.sanitizeSessionHandoff).toHaveBeenCalledTimes(2);
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("sanitized preview");
+    });
+
+    it.each(["closing", "changing sessions"] as const)(
+      "cancels the queued sanitizer retry on %s",
+      async (action) => {
+        vi.mocked(api.sanitizeSessionHandoff).mockRejectedValueOnce(new Error("queue-full"));
+        const { copy, onClose, changeSession } = await prepareCopy();
+        await act(async () => fireEvent.click(copy));
+        expect(copy).toBeDisabled();
+        if (action === "closing") {
+          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+          expect(onClose).toHaveBeenCalledOnce();
+        } else changeSession();
+        await act(async () => vi.advanceTimersByTimeAsync(150));
+        expect(api.sanitizeSessionHandoff).toHaveBeenCalledOnce();
+        expect(writeText).not.toHaveBeenCalled();
+      },
+    );
+
+    it("leaves a failed clipboard write at one attempt", async () => {
+      writeText.mockRejectedValueOnce(new Error("queue-full"));
+      const { copy } = await prepareCopy();
+      await act(async () => fireEvent.click(copy));
+      await act(async () => vi.advanceTimersByTimeAsync(150));
+      expect(api.sanitizeSessionHandoff).toHaveBeenCalledOnce();
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("sanitized preview");
+    });
+  });
 
   it.each(["codex", "claude-code", "deepseek-harness", "devin", "antigravity"] as const)(
     "does not prepare a same-Agent import for a %s conversation that can continue in its composer",

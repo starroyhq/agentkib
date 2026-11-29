@@ -278,6 +278,8 @@ export function codexSessionHome(environment: NodeJS.ProcessEnv): string {
 
 export class CodexSessions {
   #state: CodexStateReader;
+  // Opaque IDs cannot be reversed. Remember only the native key, never workspace or file.
+  #indexedRefs = new Map<string, string>();
   #pinSnapshots = new WeakMap<Sql, { version: unknown; pins?: Map<string, ThreadPin> }>();
   #historicalFields = new Map<
     string,
@@ -293,6 +295,7 @@ export class CodexSessions {
   close(): void {
     this.#state.close();
     this.#historicalFields.clear();
+    this.clearIndexedRefs();
   }
   home(): string {
     return codexSessionHome(this.environment);
@@ -313,6 +316,56 @@ export class CodexSessions {
     const databases = current.length ? current : this.databases(path.join(home, "sqlite"));
     this.#state.keep(databases);
     return databases;
+  }
+
+  knownIndexedRef(id: string): string | undefined {
+    return this.#indexedRefs.get(id);
+  }
+
+  clearIndexedRefs(): void {
+    this.#indexedRefs.clear();
+  }
+
+  rememberIndexedRef(id: string, nativeRef: string): void {
+    this.#indexedRefs.delete(id);
+    this.#indexedRefs.set(id, nativeRef);
+    if (this.#indexedRefs.size > 1_024)
+      this.#indexedRefs.delete(this.#indexedRefs.keys().next().value!);
+  }
+
+  findIndexedRef(
+    id: string,
+    claimedRefs: () => readonly string[],
+    matches: (nativeRef: string) => boolean,
+  ): string | undefined {
+    const known = this.knownIndexedRef(id);
+    if (known && matches(known)) return known;
+    const claims = claimedRefs();
+    for (const ref of claims) {
+      // Usually the persisted UUID or its upper/lowercase spelling identifies
+      // the target without touching Codex's state directory.
+      const match = [ref, ref.toLowerCase(), ref.toUpperCase()].find(matches);
+      if (match) {
+        this.rememberIndexedRef(id, match);
+        return match;
+      }
+    }
+    const ids = [...normalizedIds(claims)];
+    if (!ids.length) return;
+    for (const file of this.#stateDatabases(this.home())) {
+      const found = this.#state.read(file, 50, (database) =>
+        database
+          .rows("SELECT id FROM threads", ids, true)
+          .map(({ id: nativeRef }) => nativeRef)
+          .find(
+            (nativeRef): nativeRef is string => typeof nativeRef === "string" && matches(nativeRef),
+          ),
+      );
+      if (found) {
+        this.rememberIndexedRef(id, found);
+        return found;
+      }
+    }
   }
 
   /** Reads only section metadata. A retained reader's data_version includes WAL-only commits. */

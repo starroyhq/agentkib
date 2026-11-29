@@ -291,6 +291,14 @@ export class SessionReaders {
   verifiedCodexControlIds(nativeRefs: Iterable<string>): Set<string> {
     return this.#codex.verifiedControlIds(nativeRefs);
   }
+  indexedCodexNativeRef(id: string, claimedRefs: () => readonly string[]): string | undefined {
+    const salt = this.store.identitySalt();
+    return this.#codex.findIndexedRef(
+      id,
+      claimedRefs,
+      (nativeRef) => sessionIdentity(salt, "codex", nativeRef) === id,
+    );
+  }
   managedCodexCandidates(
     nativeRefs: Iterable<string>,
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,

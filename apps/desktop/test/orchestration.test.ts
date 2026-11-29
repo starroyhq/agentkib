@@ -2099,6 +2099,130 @@ describe("Project Agent supervision", () => {
   });
 });
 
+describe("Worker completion report identities", () => {
+  function completion(turnId: string, start: number) {
+    return {
+      turnId,
+      outcome: "completed",
+      startedAt: new Date(start).toISOString(),
+      endedAt: new Date(start + 1_000).toISOString(),
+      replyText: "Identical result from separate turns.",
+    };
+  }
+
+  it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {
+    const root = directory();
+    const delivered: Array<{ text: string; id: string | undefined }> = [];
+    const send: OrchestrationService["sendReport"] = (_lead, _device, text, _canSend, id) => {
+      delivered.push({ text, id });
+      return false;
+    };
+    let ended: ReturnType<typeof completion>[] = [];
+    const { lanes } = host({ endedTurns: async (id) => (id === WORKER ? ended : []) });
+    const before = service(lanes, root, "before-restart", send);
+    await assignWorker(before);
+    const previous = before.status(LEAD)!.lanes[0]!;
+    const joined = Date.parse(previous.createdAt);
+    const original = completion("native-turn-already-delivered", joined + 1_000);
+    await before.laneTurnEnded(
+      WORKER,
+      original.turnId,
+      original.outcome,
+      1_000,
+      undefined,
+      original.replyText,
+    );
+    expect(delivered).toEqual([
+      { text: expect.stringContaining(original.replyText), id: expect.any(String) },
+    ]);
+
+    before.registry.update(LEAD, (lead) => {
+      const lane = lead.lanes[0]!;
+      // Age the completion out of both bounded caches.
+      for (let index = 0; index < 65; index++)
+        lane.reportedTurns.push(
+          index % 2 ? `rollout-${index}` : `rollout-${index}:awaiting-approval`,
+        );
+      for (let index = 0; index < 200; index++)
+        lead.records.push({
+          at: new Date(joined + index).toISOString(),
+          kind: "send",
+          laneId: lane.id,
+          requestId: `send-${index}`,
+          outcome: "accepted",
+        });
+    });
+    expect(before.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(original.turnId);
+    expect(before.status(LEAD)!.records.some(({ kind }) => kind === "report")).toBe(false);
+    await before.close();
+
+    const after = service(lanes, root, "after-restart", send);
+    await assignWorker(after, "codex-branch");
+    expect(after.status(LEAD)!.lanes.map(({ sessionId }) => sessionId)).toEqual([
+      WORKER,
+      "codex-branch",
+    ]);
+    ended = [original];
+    await after.catchUp(joined + 120_000);
+    expect(delivered).toHaveLength(1);
+
+    ended = [original, completion("genuinely-missed-turn", joined + 130_000)];
+    await after.catchUp(joined + 220_000);
+    await after.catchUp(joined + 240_000);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]?.text).toBe(delivered[0]?.text);
+    expect(delivered[1]?.id).toEqual(expect.any(String));
+    expect(delivered[1]?.id).not.toBe(delivered[0]?.id);
+  });
+
+  it("imports an older report key from the orchestration journal when its recent key was evicted", async () => {
+    const fixture = service(host().lanes);
+    await assignWorker(fixture);
+    const lead = fixture.status(LEAD)!;
+    const lane = lead.lanes[0]!;
+    const joined = Date.parse(lane.createdAt);
+    const seen = completion("native-seen-before-upgrade", joined + 1_000);
+    const missed = completion("native-unseen-before-upgrade", joined + 5_000);
+    // Seed the released database shape directly, before starting the new registry.
+    delete lead.reportKeysImported;
+    const root = directory();
+    const database = openManagedLedger(root, true)!;
+    try {
+      database.exec(
+        "CREATE TABLE IF NOT EXISTS orchestration_leads(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+      );
+      lead.records.push({
+        at: seen.endedAt,
+        kind: "report",
+        laneId: lane.id,
+        requestId: randomUUID(),
+        outcome: seen.turnId,
+      });
+      database
+        .prepare("INSERT INTO orchestration_leads(session_id, record) VALUES(?, ?)")
+        .run(lead.sessionId, JSON.stringify(lead));
+    } finally {
+      database.close();
+    }
+
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes } = host({ endedTurns: async () => [seen, missed] });
+    const upgraded = service(lanes, root, "after-upgrade", send);
+    await upgraded.catchUp(joined + 120_000);
+    await upgraded.catchUp(joined + 140_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2].match(/turn ended: completed/g)).toEqual([
+      "turn ended: completed",
+    ]);
+    expect(
+      upgraded
+        .status(LEAD)!
+        .records.filter(({ kind }) => kind === "report")
+        .map(({ outcome }) => outcome),
+    ).toEqual([seen.turnId, missed.turnId]);
+  });
+});
+
 describe("Worker interruptions during app quit", () => {
   it.each([
     ["continued", "AgentKib has started a continuation in the same session"],

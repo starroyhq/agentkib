@@ -70,12 +70,29 @@ export type RemoteTlsIdentity = {
 };
 
 export type RemoteExchange = { result: unknown; peerId: string; verification: string };
+/** Registers a synchronous guard and replaces it if the handler retries a read. */
+export type RemoteTlsWriteGuard = (validate: () => void) => void;
 export type RemoteTlsRequestHandler = (
   peerId: string,
   verification: string,
   request: Record<string, unknown>,
   signal: AbortSignal,
+  guardWrite?: RemoteTlsWriteGuard,
 ) => Promise<unknown>;
+type RemotePeerScopeFailure =
+  | "request-failed"
+  | "index-disabled"
+  | "revoked"
+  | typeof REMOTE_ERROR_CODES.historyReadFailed
+  | typeof REMOTE_ERROR_CODES.readStateUnsupportedDetail
+  | typeof REMOTE_ERROR_CODES.readStateUnavailableDetail
+  | typeof REMOTE_ERROR_CODES.readStateConflictDetail;
+
+export class RemotePeerScopeError extends Error {
+  constructor(readonly code: RemotePeerScopeFailure) {
+    super(code);
+  }
+}
 export type RemoteTlsListener = {
   address: string;
   close(): Promise<void>;
@@ -226,22 +243,37 @@ export async function listenRemoteAgent(
       active.delete(socket);
     });
     void (async () => {
-      let response: Record<string, unknown>;
+      let result: unknown;
+      let failure: { error: unknown } | undefined;
+      let validateBeforeWrite: (() => void) | undefined;
       let historyRequest = false;
       try {
         const frame = await readFrame(socket, MAX_REQUEST);
         if (!isObject(frame) || frame.version !== PROTOCOL_VERSION || !isObject(frame.request))
           throw new Error("unsupported protocol");
         historyRequest = frame.request.op === "events";
-        const result = await handle(peerId, verification, frame.request, abort.signal);
-        response = { version: PROTOCOL_VERSION, result };
+        result = await handle(peerId, verification, frame.request, abort.signal, (validate) => {
+          validateBeforeWrite = validate;
+        });
       } catch (error) {
-        response = {
-          version: PROTOCOL_VERSION,
-          ...(historyRequest ? historyErrorFrame(error) : { error: wireError(error) }),
-        };
+        failure = { error };
       }
       try {
+        // An index or registration change can run after the handler settles. Check again
+        // before projecting any failure or writing the result, with no intervening await.
+        try {
+          validateBeforeWrite?.();
+        } catch (error) {
+          failure = { error };
+        }
+        const response = failure
+          ? {
+              version: PROTOCOL_VERSION,
+              ...(historyRequest
+                ? historyErrorFrame(failure.error)
+                : { error: wireError(failure.error) }),
+            }
+          : { version: PROTOCOL_VERSION, result };
         await writeFrame(socket, response, MAX_FRAME);
         socket.end();
       } catch {
@@ -654,7 +686,11 @@ function historyErrorFrame(error: unknown) {
   const primary = wireError(error);
   if (!(error instanceof Error)) return { error: primary };
   const reason = sessionHistoryReadReason(
-    error instanceof TranscriptPathChangedError ? error.reason : error.message,
+    error instanceof RemotePeerScopeError
+      ? error.code
+      : error instanceof TranscriptPathChangedError
+        ? error.reason
+        : error.message,
   );
   if (!reason) return { error: primary };
   // The same limit already has a primary wire code when scanning a plain transcript.
@@ -670,6 +706,8 @@ function historyErrorFrame(error: unknown) {
 }
 
 function wireError(error: unknown): string {
+  if (error instanceof RemotePeerScopeError)
+    return error.code === REMOTE_ERROR_CODES.historyReadFailed ? "request-failed" : error.code;
   const message = error instanceof Error ? error.message : "";
   if (
     [

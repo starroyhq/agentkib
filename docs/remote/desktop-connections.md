@@ -25,6 +25,8 @@ AgentKib 可以连接另一台 AgentKib，也可以允许其他设备查看本�
 
 当前历史沿用已有 Codex / Claude Code 会话读取能力，不声称所有 Agent 都有可读取历史。网络只开放白名单配对和只读目录/分页接口，不转发任意桌面 RPC 或接受文件路径。目录与历史读取受体积、分页和并发上限约束。
 
+共享端按控制端支持的 Agent 和事件类型返回目录与历史。0.37 控制端仍能查看它支持的会话和事件。两台电脑都更新后，可查看新增的会话来源和上下文压缩分界。
+
 ## English
 
 This guide covers native desktop-to-desktop connections. [Phone access](phone-access.md) and [browser LAN access](hosted-web-lan.md) use separate configuration and pairing.
@@ -51,6 +53,8 @@ Remote directories and loaded transcripts remain in controller process memory on
 Only private LAN IPv4 is supported. AgentKib listens on the selected interface, does not bind every interface, configure port forwarding or change firewall rules. Try a manual address if mDNS is unavailable. Guest-network isolation, firewall rules and OS local-network permissions may prevent connection; the app never disables these protections automatically.
 
 History currently uses the existing Codex / Claude Code readers, not universal Agent support. Network operations are allowlisted pairing and read-only catalog/pagination capabilities, not arbitrary desktop RPC forwarding or file-path input. Size, pagination and concurrency limits apply.
+
+The sharing desktop sends catalog rows and history events the controller supports. A 0.37 controller can still browse its supported sessions and events. Update both desktops to see the added session sources and context compaction boundaries.
 
 ## Validation boundary / 验证边界
 

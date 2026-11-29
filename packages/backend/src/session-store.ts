@@ -29,6 +29,11 @@ export interface SessionOwner {
 }
 const columns =
   "id,workspace_id,agent,title,created_at,updated_at,message_count,git_branch,archived,sidechain,availability,origin,spawned_by_session_id,forked_from_session_id";
+function visibleClassification(table: string) {
+  return `(${table}.agent!='codex' OR NOT EXISTS (
+    SELECT 1 FROM schema_meta WHERE key='codex_session_classification_stale:' || ${table}.id
+  ))`;
+}
 const supported = [
   "codex",
   "claude-code",
@@ -129,15 +134,40 @@ export class SessionStore {
       : this.status(workspaceId);
   }
   list(id: string) {
+    const table = sessionTable(id);
     return this.sql
       .rows(
-        `SELECT ${columns} FROM ${sessionTable(id)} WHERE workspace_id=?
-         AND (agent!='codex' OR NOT EXISTS (
-           SELECT 1 FROM schema_meta WHERE key='codex_session_classification_stale:' || ${sessionTable(id)}.id
-         )) ORDER BY COALESCE(updated_at,created_at) DESC,id DESC`,
+        `SELECT ${columns} FROM ${table} WHERE workspace_id=? AND ${visibleClassification(table)}
+         ORDER BY COALESCE(updated_at,created_at) DESC,id DESC`,
         id,
       )
       .map(sessionRow);
+  }
+  registeredCatalogScope(id: string) {
+    const row = this.sql.one(
+      `SELECT s.workspace_id,w.canonical_path,s.agent,s.availability
+       FROM conversation_sessions s JOIN workspaces w ON w.id=s.workspace_id
+       WHERE s.id=? AND ${visibleClassification("s")}`,
+      id,
+    );
+    if (row)
+      return {
+        workspaceId: String(row.workspace_id),
+        path: String(row.canonical_path),
+        agent: String(row.agent),
+        availability: String(row.availability),
+      };
+  }
+  preferredCatalogAlias(workspace: string, ids: Iterable<string>): string | undefined {
+    const row = this.sql.one(
+      `SELECT s.id FROM json_each(?) AS alias CROSS JOIN conversation_sessions AS s
+       ON s.id=alias.value WHERE s.workspace_id=? AND s.origin IS NOT 'auxiliary'
+       AND ${visibleClassification("s")}
+       ORDER BY COALESCE(s.updated_at,s.created_at) DESC,s.id DESC LIMIT 1`,
+      JSON.stringify([...ids]),
+      workspace,
+    );
+    if (typeof row?.id === "string") return row.id;
   }
   catalogCollections(agent: Agent): SessionCollection[] {
     return this.sql

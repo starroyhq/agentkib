@@ -57,7 +57,10 @@ import {
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
 import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
-import { claudeTerminalModelSettings } from "./claude-terminal-model-settings";
+import {
+  claudeTerminalSettings,
+  unobservedClaudeTerminalSettings,
+} from "./claude-terminal-model-settings";
 import type { ClaudeLocalTitleScope } from "./claude-host-state";
 import type { ClaudeBridgePluginUpdater } from "./claude-bridge-plugin-update";
 import {
@@ -1293,6 +1296,7 @@ export class ClaudeBridge {
     const connection = this.#connections.get(id);
     const online = valid && !row.revoked && this.#online(id);
     const snapshot = online ? connection!.snapshot! : null;
+    const settingsUnobserved = valid && !row.revoked && connection?.snapshot === null;
     const observation =
       valid &&
       !row.revoked &&
@@ -1455,7 +1459,11 @@ export class ClaudeBridge {
             ),
           }
         : {}),
-      permission: { mode: valid && !row.revoked ? this.#permission(row, observation) : null },
+      ...(settingsUnobserved ? { settings: unobservedClaudeTerminalSettings } : {}),
+      permission: {
+        mode:
+          valid && !row.revoked && !settingsUnobserved ? this.#permission(row, observation) : null,
+      },
       streamText: sanitizeSessionText(snapshot?.streamText ?? "", { value: 0 }),
       usage: this.#usage(
         snapshot,
@@ -1622,44 +1630,22 @@ export class ClaudeBridge {
       "settings-state",
       this.#sessionOperation(({ id, row }) => {
         if (!this.#sourceReadable(row)) throw new Error("session-unavailable");
-        const snapshot = this.#online(id) ? this.#connections.get(id)?.snapshot : null;
-        const observation =
-          !snapshot?.compacting && (!snapshot?.model || snapshot.usage?.tokens == null)
-            ? this.#observation(row, snapshot ?? null)
-            : undefined;
-        const model = snapshot?.model ?? null;
-        const readonly = { available: false, reason: "claude-follower-settings-unavailable" };
-        return {
-          available: true,
+        const connection = this.#connections.get(id);
+        const snapshot = this.#online(id) ? (connection?.snapshot ?? null) : null;
+        const scope = {
           sessionId: id,
           executionMode: "claude-follower",
-          revision: this.#connections.get(id)?.revision ?? this.#revision,
-          current: {
-            model,
-            effort: null,
-            permissionMode: this.#permission(row, observation),
-            ...(snapshot?.usage?.window && snapshot.usage.window > 0
-              ? { maxContextTokens: snapshot.usage.window }
-              : {}),
-          },
-          ...claudeTerminalModelSettings(model),
-          ...(observation?.model ? { historicalSettings: { model: observation.model } } : {}),
-          ...(observation?.usage.available ? { historicalUsage: observation.usage } : {}),
-          defaults: {},
-          permissionModes: [],
-          policies: [],
-          serviceTiers: [],
-          writable: Object.fromEntries(
-            [
-              "model",
-              "effort",
-              "mode",
-              "policy",
-              "serviceTier",
-              "permissionMode",
-              "restoreDefaults",
-            ].map((key) => [key, readonly]),
-          ),
+          revision: connection?.revision ?? this.#revision,
+        };
+        // A lease claims the session before its first snapshot describes the terminal settings.
+        if (connection?.snapshot === null) return { ...scope, ...unobservedClaudeTerminalSettings };
+        const observation =
+          !snapshot?.compacting && (!snapshot?.model || snapshot.usage?.tokens == null)
+            ? this.#observation(row, snapshot)
+            : undefined;
+        return {
+          ...scope,
+          ...claudeTerminalSettings(snapshot, observation, this.#permission(row, observation)),
         };
       }),
     ],

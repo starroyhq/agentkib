@@ -115,11 +115,15 @@ type ScopeRow = {
   nativeId?: string;
 };
 
+type BindingRefusal = "alias" | "binding-conflict";
+type ScopeRefusalReason = BindingRefusal | "ambiguous-registration" | "outside-claim";
+type ScopeLookup = { session: ScopeRow | null; refusal?: BindingRefusal };
+
 export function checkedCatalogScope(
-  scope: { session: ScopeRow | null },
+  scope: ScopeLookup,
   indexed: Pick<ScopeRow, "agent" | "workspace_id"> | null,
   ...bound: ({ agent: string; workspace_id: string | null } | null | undefined)[]
-): { session: ScopeRow | null } {
+): ScopeLookup {
   const { session } = scope;
   // Some dispatches select the provider from the exact indexed ID. Conflicting
   // managed and indexed records can't prove that the handler will use this binding.
@@ -135,7 +139,7 @@ export function checkedCatalogScope(
           (session.agent !== source.agent || session.workspace_id !== source.workspace_id),
       ))
   )
-    return { session: null };
+    return { session: null, refusal: "binding-conflict" };
   return scope;
 }
 
@@ -147,10 +151,12 @@ type Evidence = {
   nativeId?: string;
 };
 
+type Refusal = { stamp: ScopeStamp; reason: ScopeRefusalReason };
+
 interface ScopeRequestOwner {
   stamp(): ScopeStamp;
-  registeredPath(id: string): string | undefined;
-  session(id: string, captureNative: boolean): Promise<{ session: ScopeRow | null }>;
+  registration(id: string): string | false | undefined;
+  session(id: string, captureNative: boolean): Promise<ScopeLookup>;
   watch(evidence: Evidence): ScopeWatch;
   catalog(claim: SessionScopeClaim): Promise<ScopedSessionReply>;
   subscribe(
@@ -171,24 +177,29 @@ export function withScopeDispatch<T>(invoke: () => T, check?: ScopeDispatchCheck
     : invoke;
 }
 
-function unauthorized() {
+function unauthorized(scope?: ScopeStamp, scopeReason?: ScopeRefusalReason) {
   const denial = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
   return new RpcFault(denial.rpcCode, "AgentKib command failed", {
     detail: denial.detail,
     stage: "not-dispatched",
+    ...(scope && { scope }),
+    ...(scopeReason && { scopeReason }),
   });
 }
 
-function accessChanged() {
+function accessChanged(scope: ScopeStamp) {
   const denial = REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc;
-  return new RpcFault(denial.rpcCode, "AgentKib command failed", { detail: denial.detail });
+  return new RpcFault(denial.rpcCode, "AgentKib command failed", { detail: denial.detail, scope });
 }
 
-export function sessionScopeTarget({ target, request }: HostSessionRequest): Target {
+export function sessionScopeTarget(
+  { target, request }: HostSessionRequest,
+  stamp?: ScopeStamp,
+): Target {
   const { operation } = request;
-  if (typeof operation !== "string") throw unauthorized();
+  if (typeof operation !== "string") throw unauthorized(stamp);
   const id = identifier.safeParse(request.workspaceId);
-  if (request.workspaceId !== undefined && !id.success) throw unauthorized();
+  if (request.workspaceId !== undefined && !id.success) throw unauthorized(stamp);
   const workspaceId = id.data;
   const read = sessionReads.has(operation);
   const write = sessionWrites.has(operation);
@@ -200,11 +211,11 @@ export function sessionScopeTarget({ target, request }: HostSessionRequest): Tar
         ? (call as Record<string, unknown>).sessionId
         : request.sessionId;
     const sessionId = identifier.safeParse(requested);
-    if (!sessionId.success || (sub && target)) throw unauthorized();
+    if (!sessionId.success || (sub && target)) throw unauthorized(stamp);
     // The Claude target also routes explicit Codex and serial scheduling.
     const scheduledAgent = operation.startsWith("schedule-") ? request.agent : undefined;
     if (scheduledAgent !== undefined && !identifier.safeParse(scheduledAgent).success)
-      throw unauthorized();
+      throw unauthorized(stamp);
     return {
       mode: sub ? "subscribe" : read ? "read" : "write",
       sessionId: sessionId.data,
@@ -224,7 +235,7 @@ export function sessionScopeTarget({ target, request }: HostSessionRequest): Tar
     operation === "dsh-create" ||
     operation === "devin-create" ||
     (operation === "devin-terminal" && request.action === "trust");
-  if (!workspaceId || (!workspaceRead && !workspaceWrite)) throw unauthorized();
+  if (!workspaceId || (!workspaceRead && !workspaceWrite)) throw unauthorized(stamp);
   const agent =
     target ??
     (operation.startsWith("dsh-")
@@ -275,18 +286,25 @@ async function prove(
   claim: SessionScopeClaim,
   target: Target,
   watch?: ScopeWatch,
-): Promise<Evidence | undefined> {
+): Promise<Evidence | Refusal | undefined> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const stamp = owner.stamp();
     const requested = target.sessionId;
-    const row = requested ? (await owner.session(requested, !watch)).session : undefined;
+    const binding = requested ? await owner.session(requested, !watch) : undefined;
     if (watch ? !watch.current() : !sameStamp(stamp, owner.stamp())) {
       if (watch) return;
       continue;
     }
     // The existing scope resolver may suppress a native alias. Never dispatch
     // against one ID with a proof for a differently routed ID.
-    if (requested && (!row || row.id !== requested || row.workspaceRegistered !== true)) return;
+    if (binding?.refusal) return { stamp, reason: binding.refusal };
+    const row = binding?.session;
+    if (requested) {
+      // Missing evidence (for example, an incomplete native index) proves no stable refusal.
+      if (!row) return;
+      if (row.id !== requested) return { stamp, reason: "alias" };
+      if (row.workspaceRegistered !== true) return { stamp, reason: "outside-claim" };
+    }
     const workspaceId = row?.workspace_id ?? target.workspaceId;
     const agent = row?.agent ?? target.agent;
     if (
@@ -297,8 +315,9 @@ async function prove(
       (target.agent !== undefined && agent !== target.agent) ||
       (claim.agents && (!agent || !claim.agents.includes(agent)))
     )
-      return;
-    const path = owner.registeredPath(workspaceId);
+      return { stamp, reason: "outside-claim" };
+    const path = owner.registration(workspaceId);
+    if (path === false) return { stamp, reason: "ambiguous-registration" };
     if (path === undefined) return;
     const session: SessionScopeBinding | undefined =
       requested && row
@@ -309,10 +328,14 @@ async function prove(
 }
 
 function evidenceCurrent(owner: ScopeRequestOwner, evidence: Evidence): boolean {
-  return (
-    sameStamp(evidence.stamp, owner.stamp()) &&
-    owner.registeredPath(evidence.workspaceId) === evidence.path
-  );
+  try {
+    return (
+      sameStamp(evidence.stamp, owner.stamp()) &&
+      owner.registration(evidence.workspaceId) === evidence.path
+    );
+  } catch {
+    return false;
+  }
 }
 
 function proof(owner: ScopeRequestOwner, evidence: Evidence, changed = false): SessionScopeProof {
@@ -331,17 +354,21 @@ export async function runScopedSession(
 ): Promise<ScopedSessionReply> {
   const { scope: claim, request } = host;
   if (request.operation === "catalog") {
-    if (claim.expect || host.target) throw unauthorized();
+    if (claim.expect || host.target) throw unauthorized(owner.stamp());
     return owner.catalog(claim);
   }
-  const target = sessionScopeTarget(host);
+  const target = sessionScopeTarget(host, owner.stamp());
   const before = await prove(owner, claim, target).catch(() => undefined);
-  if (!before || !evidenceCurrent(owner, before)) throw unauthorized();
+  const stamp = owner.stamp();
+  if (!before) throw unauthorized(stamp);
+  if ("reason" in before)
+    throw unauthorized(stamp, sameStamp(before.stamp, stamp) ? before.reason : undefined);
+  if (!evidenceCurrent(owner, before)) throw unauthorized(owner.stamp());
   const watch = owner.watch(before);
   const unchanged = async () => {
     if (!watch.current()) return false;
     const after = await prove(owner, claim, target, watch).catch(() => undefined);
-    return !!after && sameBinding(before, after) && watch.current();
+    return !!after && !("reason" in after) && sameBinding(before, after) && watch.current();
   };
 
   let ownsWatch = true;
@@ -381,10 +408,10 @@ async function runScopedOperation(
 ): Promise<ScopedSessionReply> {
   let blocked: RpcFault | undefined;
   const assertCurrent = () => {
-    if (!watch.current()) throw (blocked ??= unauthorized());
+    if (!watch.current()) throw (blocked ??= unauthorized(owner.stamp()));
   };
   const beforeDispatch = async () => {
-    if (!(await unchanged())) throw (blocked ??= unauthorized());
+    if (!(await unchanged())) throw (blocked ??= unauthorized(owner.stamp()));
     return assertCurrent;
   };
   assertCurrent();
@@ -401,7 +428,7 @@ async function runScopedOperation(
     outcome = { ok: false, error };
   }
   if (!(await unchanged()) || !watch.current()) {
-    if (target.mode === "read" || !outcome.ok) throw accessChanged();
+    if (target.mode === "read" || !outcome.ok) throw accessChanged(owner.stamp());
     return { scope: proof(owner, before, true), result: outcome.result };
   }
   if (!outcome.ok) throw outcome.error;

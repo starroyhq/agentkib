@@ -1206,6 +1206,98 @@ describe.skipIf(process.platform !== "darwin")(
     }
 
     it.each(["adopt-terminal", "send"])(
+      "refuses stale model and permissions when the transcript changes in the last ownership check (%s)",
+      async (operation) => {
+        await connect({ handover: true });
+        await disconnectTerminalForAdoption();
+        const before = await live();
+        const cli = createFakeClaude("ak-claude-stale-handover-");
+        onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
+        cli.setPlan({ lifecycle: true, noResult: true });
+        installFixtureClaude(cli);
+
+        let appendAtOwnerCheck = false;
+        let transcriptChanged = false;
+        const readModel = terminalTurnEvidence.readClaudeTerminalMainModel;
+        vi.spyOn(terminalTurnEvidence, "readClaudeTerminalMainModel").mockImplementationOnce(
+          async (...args) => {
+            const model = await readModel(...args);
+            expect(model).toBe("loopback-model");
+            appendAtOwnerCheck = true;
+            return model;
+          },
+        );
+        const check = ClaudeSessionOwnerProbe.prototype.check;
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(async function (
+          this: ClaudeSessionOwnerProbe,
+          ...args
+        ) {
+          if (!appendAtOwnerCheck || transcriptChanged) return check.apply(this, args);
+          expect(args[0]).toBe(nativeId);
+          const previousReply = JSON.parse(sourceBytes.trim().split("\n")[1]!).uuid as string;
+          const prompt = randomUUID();
+          sourceBytes += [
+            {
+              type: "user",
+              uuid: prompt,
+              parentUuid: previousReply,
+              message: { role: "user", content: "Synthetic native turn during takeover" },
+            },
+            {
+              type: "assistant",
+              uuid: randomUUID(),
+              parentUuid: prompt,
+              message: {
+                role: "assistant",
+                model: "claude-fable-5-2",
+                stop_reason: "end_turn",
+                content: [{ type: "text", text: "Synthetic native reply during takeover" }],
+              },
+            },
+            { type: "permission-mode", permissionMode: "default" },
+          ]
+            .map(
+              (row) =>
+                JSON.stringify({
+                  ...row,
+                  sessionId: nativeId,
+                  cwd: workspace,
+                  timestamp: "2026-10-16T00:02:00Z",
+                }) + "\n",
+            )
+            .join("");
+          writeFileSync(source, sourceBytes);
+          transcriptChanged = true;
+          return { kind: "idle" };
+        });
+
+        const attempt = rpc("claude.managed", {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" ? { text: "First managed input" } : {}),
+        });
+        if (operation === "send")
+          await expect(attempt).resolves.toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "claude-session-fingerprint-changed",
+          });
+        else await expect(attempt).rejects.toThrow("claude-session-fingerprint-changed");
+        expect(transcriptChanged).toBe(true);
+        expect(existsSync(join(directory, "data", "claude-managed", `${sessionId}.json`))).toBe(
+          false,
+        );
+        expect(await live()).toMatchObject({ executionMode: before.executionMode });
+        expect(cli.frames().filter((frame) => frame.type === "user")).toEqual([]);
+      },
+    );
+
+    it.each(["adopt-terminal", "send"])(
       "imports reports merged while the handover reads the terminal model (%s)",
       async (operation) => {
         const local = "agentkib-local-owner";

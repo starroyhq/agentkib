@@ -883,6 +883,7 @@ export class ClaudeManagedReadOwner {
           "claude-terminal-handover-workspace-unavailable",
           "claude-terminal-handover-model-unconfirmed",
           "claude-terminal-handover-permission-unconfirmed",
+          "claude-session-fingerprint-changed",
           "claude-terminal-report-unconfirmed",
           "claude-terminal-report-owner-unavailable",
           ...CLAUDE_COMMAND_REFUSALS,
@@ -3107,6 +3108,20 @@ export class ClaudeManagedReadOwner {
     );
   }
 
+  async #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, liveModel?: string) {
+    const { nativeId, workspace } = source.target;
+    const before = this.#transcriptProofs.resume(nativeId, workspace);
+    const settings = await this.#terminalHandoverSettings(source, liveModel);
+    return {
+      settings,
+      confirm: () => {
+        const after = this.#transcriptProofs.resume(nativeId, workspace);
+        if (after.version !== before.version) throw new Error("claude-session-fingerprint-changed");
+        return after.fingerprint;
+      },
+    };
+  }
+
   async autoAdoptTerminalLead(
     id: string,
     bridge: TerminalHandoverBridge,
@@ -3316,9 +3331,9 @@ export class ClaudeManagedReadOwner {
         }
         const readSource = () => bridge.terminalHandoverSource(id, remote ? requestId : undefined);
         const handoverSource = currentClaudeHandoverSource(source, readSource());
-        let settings;
+        let settingsProof;
         try {
-          settings = await this.#terminalHandoverSettings(
+          settingsProof = await this.#terminalHandoverSettingsProof(
             handoverSource,
             remote ? (handoverSource.model ?? modelAtAdmission) : undefined,
           );
@@ -3326,10 +3341,12 @@ export class ClaudeManagedReadOwner {
           if (autoModelAtAdmission === undefined) throw error;
         }
         if (
-          !settings ||
+          !settingsProof ||
           (remote &&
-            (autoModelAtAdmission !== undefined || settings.permissionMode === "auto") &&
-            (settings.permissionMode !== "auto" || settings.model !== autoModelAtAdmission))
+            (autoModelAtAdmission !== undefined ||
+              settingsProof.settings.permissionMode === "auto") &&
+            (settingsProof.settings.permissionMode !== "auto" ||
+              settingsProof.settings.model !== autoModelAtAdmission))
         ) {
           const refused = result(
             "not-dispatched",
@@ -3342,7 +3359,7 @@ export class ClaudeManagedReadOwner {
         await this.#ensureNoExternalOwner(source.target.nativeId);
         const current = currentClaudeHandoverSource(handoverSource, readSource());
         const { nativeId, workspace } = current.target;
-        const { fingerprint } = this.#transcriptProofs.resume(nativeId, workspace);
+        const fingerprint = settingsProof.confirm();
         this.#assertNativeAliasesConfirmed(id, nativeId, workspace);
         const existing = this.#load(id);
         const record = this.#adoptedRecord(
@@ -3355,7 +3372,7 @@ export class ClaudeManagedReadOwner {
           record,
           current,
           reportOwner,
-          settings,
+          settingsProof.settings,
           (source) => bridge.finishTerminalHandover(source),
         );
         if (!remote) {
@@ -3509,17 +3526,20 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("claude-terminal-handover-unavailable");
     if (source.reason) throw new Error(source.reason);
-    const settings = await this.#terminalHandoverSettings(source);
+    const settingsProof = await this.#terminalHandoverSettingsProof(source);
     await this.#ensureNoExternalOwner(record.nativeId);
-    // Re-read at receipt admission, after the caller has resumed from this await.
-    return () =>
-      this.#prepareTerminalAdoption(
+    // Verify settings and take the final bridge report snapshot at receipt admission.
+    return () => {
+      const current = currentClaudeHandoverSource(source, bridge.source(record.id));
+      record.fingerprint = settingsProof.confirm();
+      return this.#prepareTerminalAdoption(
         record,
-        currentClaudeHandoverSource(source, bridge.source(record.id)),
+        current,
         bridge.reportOwner,
-        settings,
+        settingsProof.settings,
         (current) => bridge.finish(current),
       );
+    };
   }
 
   #adoptedRecord(

@@ -4,6 +4,7 @@ import {
   sessionHistoryReadReason,
   REMOTE_ERROR_CODES,
   REMOTE_FEATURE_VERSIONS,
+  type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { randomBytes, randomUUID } from "node:crypto";
 import { networkInterfaces } from "node:os";
@@ -26,15 +27,18 @@ import {
   exchangeRemotePeer,
   listenRemoteAgent,
   loadRemoteTlsIdentity,
+  RemotePeerScopeError,
   restrictRemotePath,
   type RemoteTlsIdentity,
   type RemoteTlsListener,
+  type RemoteTlsWriteGuard,
 } from "./remote-tls";
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
 import type { SessionIndex } from "./session-index";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
+import { peerSessionScope } from "./remote-peer-session-scope";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
 import { catalogCheckouts } from "./git-checkouts";
 import type { ConversationReadStates } from "./conversation-read-state";
@@ -201,7 +205,8 @@ export class RemoteAgent {
     readonly store: BackendStore,
     readonly readers: SessionReaders,
     readonly index: SessionIndex,
-    readonly readStates?: Pick<ConversationReadStates, "get" | "update" | "project">,
+    readonly readStates: Pick<ConversationReadStates, "get" | "update" | "project"> | undefined,
+    readonly scopeStamp: () => ScopeStamp,
   ) {
     const remoteDirectory = path.join(directory, "remote");
     mkdirSync(remoteDirectory, { recursive: true, mode: 0o700 });
@@ -357,8 +362,11 @@ export class RemoteAgent {
     const nextListener =
       same || !target
         ? null
-        : await listenRemoteAgent(this.#identity, target.address, (peer, verify, request, signal) =>
-            this.#serveRequest(peer, verify, request, signal),
+        : await listenRemoteAgent(
+            this.#identity,
+            target.address,
+            (peer, verify, request, signal, guardWrite) =>
+              this.#serveRequest(peer, verify, request, signal, guardWrite),
           );
     const next = {
       ...current,
@@ -717,6 +725,7 @@ export class RemoteAgent {
     verification: string,
     request: Record<string, unknown>,
     signal: AbortSignal,
+    guardWrite?: RemoteTlsWriteGuard,
   ): Promise<unknown> {
     if (!this.#config.enabled) throw new Error("sharing-disabled");
     const op = validText(request.op, "op");
@@ -785,19 +794,94 @@ export class RemoteAgent {
     const authorize = () => {
       if (signal.aborted) throw new Error("REMOTE_DISCONNECTED");
       this.#ensureIndex();
-      if (this.index.generation() !== epoch) throw new Error("index-disabled");
+      if (this.index.generation() !== epoch) throw new RemotePeerScopeError("index-disabled");
       if (!this.#config.enabled || this.#config.authorized[peerId]?.grant_id !== device.grant_id)
-        throw new Error("revoked");
+        throw new RemotePeerScopeError("revoked");
     };
-    const output =
-      op === "catalog"
-        ? await this.#catalog()
-        : op === "events"
-          ? await this.#events(request, authorize)
-          : await this.#readState(request, op === "read-state-update", authorize);
-    authorize();
+    guardWrite?.(authorize);
+    if (op === "catalog") {
+      // A directory assembled across ownership changes may carry an old workspace ID.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const stamp = this.scopeStamp();
+        const current = () => {
+          authorize();
+          return this.#sameScope(stamp);
+        };
+        guardWrite?.(() => {
+          if (!current()) throw new RemotePeerScopeError("request-failed");
+        });
+        let catalog: unknown;
+        try {
+          catalog = await this.#catalog();
+        } catch (error) {
+          if (current()) throw error;
+          continue;
+        }
+        if (!current()) continue;
+        this.#touchDevice(peerId);
+        return catalog;
+      }
+      throw new RemotePeerScopeError("request-failed");
+    }
+    const sessionId = validText(request.session_id, "session_id");
+    const history = op === "events";
+    const update = op === "read-state-update";
+    const read = history
+      ? this.#prepareEvents(request, sessionId)
+      : this.#prepareReadState(request, sessionId, update);
+    const unavailable = history
+      ? REMOTE_ERROR_CODES.historyReadFailed
+      : REMOTE_ERROR_CODES.readStateUnsupportedDetail;
+    const changed = history
+      ? REMOTE_ERROR_CODES.historyReadFailed
+      : update
+        ? REMOTE_ERROR_CODES.readStateConflictDetail
+        : REMOTE_ERROR_CODES.readStateUnavailableDetail;
+    const stamp = this.scopeStamp();
+    const session = this.#sessionScope(sessionId, history);
+    if (!session) throw new RemotePeerScopeError(unavailable);
+    const checkScope = () => {
+      authorize();
+      if (!this.#sameScope(stamp)) throw new RemotePeerScopeError(changed);
+      const current = this.#sessionScope(sessionId, history);
+      if (
+        !current ||
+        current.workspaceId !== session.workspaceId ||
+        current.path !== session.path ||
+        current.agent !== session.agent ||
+        current.availability !== session.availability
+      )
+        throw new RemotePeerScopeError(changed);
+    };
+    guardWrite?.(checkScope);
+    let output: unknown;
+    try {
+      if (
+        !peerSessionScope(
+          this.store,
+          this.readers,
+          path.dirname(path.dirname(this.#file)),
+          sessionId,
+        )
+      )
+        throw new RemotePeerScopeError(unavailable);
+      checkScope();
+      output = await read();
+    } catch (error) {
+      checkScope();
+      throw history ? sessionHistoryError(error) : error;
+    }
+    checkScope();
     this.#touchDevice(peerId);
     return output;
+  }
+  #sameScope(stamp: ScopeStamp): boolean {
+    const current = this.scopeStamp();
+    return (
+      current.boot === stamp.boot &&
+      current.registry === stamp.registry &&
+      current.attribution === stamp.attribution
+    );
   }
   #ensureIndex() {
     const enabled = this.indexEnabled();
@@ -817,11 +901,14 @@ export class RemoteAgent {
       return (error as NodeJS.ErrnoException).code === "ENOENT";
     }
   }
-  async #catalog() {
-    const workspaces = this.store.listWorkspaces() as Array<Record<string, unknown>>;
+  #sessionScope(id: string, history: boolean) {
+    const scope = this.store.sessions.registeredCatalogScope(id);
+    return history && scope?.availability !== "readable" ? undefined : scope;
+  }
+  async #indexedSessions(workspaceIds: string[]) {
     let sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
-    for (const workspace of workspaces) {
-      sessions.push(...(await this.index.read(String(workspace.id))));
+    for (const id of workspaceIds) {
+      sessions.push(...(await this.index.read(id)));
       if (sessions.length > 20_000) throw new Error("response-too-large");
     }
     try {
@@ -836,11 +923,15 @@ export class RemoteAgent {
       // and retain the untouched native catalog when ownership cannot be proved.
       console.warn("Managed session catalog projection unavailable");
     }
-    const registered = new Set(
-      (this.store.listWorkspaces() as Array<Record<string, unknown>>).map((workspace) =>
-        String(workspace.id),
-      ),
+    return sessions;
+  }
+  async #catalog() {
+    const workspaces = this.store.listWorkspaces() as Array<Record<string, unknown>>;
+    const indexed = await this.#indexedSessions(
+      workspaces.map((workspace) => String(workspace.id)),
     );
+    const registered = new Set(this.store.workspaces.registrations().map(({ id }) => id));
+    const sessions = indexed.filter((session) => registered.has(session.workspace_id));
     const checkouts = catalogCheckouts(this.store, this.readers.env);
     const sources = this.index.catalogSources(
       workspaces.map((workspace) => String(workspace.id)).filter((id) => registered.has(id)),
@@ -870,16 +961,12 @@ export class RemoteAgent {
             last_scanned_at: workspace.last_scanned_at,
           })),
       ),
-      sessions: checkouts.sessions(
-        this.readStates?.project(
-          sessions.filter((session) => registered.has(session.workspace_id)),
-          "local",
-        ) ?? sessions.filter((session) => registered.has(session.workspace_id)),
-      ),
+      sessions: checkouts.sessions(this.readStates?.project(sessions, "local") ?? sessions),
     };
   }
-  async #readState(request: Record<string, unknown>, update: boolean, authorized: () => void) {
-    if (!this.readStates) throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
+  #prepareReadState(request: Record<string, unknown>, sessionId: string, update: boolean) {
+    const states = this.readStates;
+    if (!states) throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
     const allowed = update
       ? ["op", "session_id", "expectedVersion", "seenResultId", "mark"]
       : ["op", "session_id"];
@@ -889,29 +976,16 @@ export class RemoteAgent {
       (mark !== undefined && !isConversationReadStateMark(mark))
     )
       throw new Error("invalid read-state request");
-    const sessionId = validText(request.session_id, "session_id");
-    const catalog = await this.#catalog();
-    authorized();
-    if (!catalog.sessions.some((session) => session.id === sessionId))
-      throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
-    if (update && !(request.seenResultId === null || typeof request.seenResultId === "string"))
-      throw new Error("invalid seenResultId");
-    const readState = update
-      ? await this.readStates.update(
-          sessionId,
-          "local",
-          validText(request.expectedVersion, "expectedVersion"),
-          request.seenResultId === null ? null : validText(request.seenResultId, "seenResultId"),
-          mark,
-        )
-      : await this.readStates.get(sessionId, "local");
-    authorized();
-    if (!(await this.#catalog()).sessions.some((session) => session.id === sessionId))
-      throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
-    return { readState };
+    if (!update) return async () => ({ readState: await states.get(sessionId, "local") });
+    const seen = request.seenResultId;
+    if (seen !== null && typeof seen !== "string") throw new Error("invalid seenResultId");
+    const expectedVersion = validText(request.expectedVersion, "expectedVersion");
+    const seenResultId = seen === null ? null : validText(seen, "seenResultId");
+    return async () => ({
+      readState: await states.update(sessionId, "local", expectedVersion, seenResultId, mark),
+    });
   }
-  async #events(request: Record<string, unknown>, authorize: () => void) {
-    const sessionId = validText(request.session_id, "session_id");
+  #prepareEvents(request: Record<string, unknown>, sessionId: string) {
     if (
       !Number.isInteger(request.limit) ||
       Number(request.limit) < 1 ||
@@ -923,12 +997,8 @@ export class RemoteAgent {
       (typeof request.cursor !== "string" || request.cursor.length > 1024)
     )
       throw new Error("limit");
-    return this.readers
-      .events({ sessionId, cursor: request.cursor ?? null, limit: request.limit })
-      .catch((error) => {
-        authorize();
-        throw sessionHistoryError(error);
-      });
+    const params = { sessionId, cursor: request.cursor ?? null, limit: request.limit };
+    return () => this.readers.events(params);
   }
   #touchDevice(id: string) {
     const next = structuredClone(this.#config);

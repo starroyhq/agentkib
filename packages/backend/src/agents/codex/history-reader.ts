@@ -31,20 +31,12 @@ export function createCodexHistoryReader({
   verifiedCodexControlDirectory,
   verifiedCodexSubagentParent,
 }: SessionHistoryContext): SessionHistoryProvider {
-  // Opaque IDs cannot be reversed. Remember the native lookup key, never the workspace or file.
-  const nativeRefs = new Map<string, string>();
-  const remember = (id: string, nativeRef: string) => {
-    nativeRefs.delete(id);
-    nativeRefs.set(id, nativeRef);
-    if (nativeRefs.size > 1_024) nativeRefs.delete(nativeRefs.keys().next().value!);
-  };
-
   function indexedSource(id: string, workspace: string | null, collection?: SessionCollection) {
     const matches = (nativeRef: string) => store.id("codex", nativeRef) === id;
     const source = codex
       .list(workspace, {
         ...(collection === undefined ? {} : { collection }),
-        nativeRef: nativeRefs.get(id),
+        nativeRef: codex.knownIndexedRef(id),
         matches,
       })
       .sessions.find(
@@ -52,7 +44,7 @@ export function createCodexHistoryReader({
           (collection === undefined || candidate.collection === collection) &&
           matches(candidate.session.native_ref),
       );
-    if (source) remember(id, source.session.native_ref);
+    if (source) codex.rememberIndexedRef(id, source.session.native_ref);
     return source;
   }
 
@@ -178,6 +170,6 @@ export function createCodexHistoryReader({
         parents = next;
       }
     },
-    clear: () => nativeRefs.clear(),
+    clear: () => codex.clearIndexedRefs(),
   };
 }

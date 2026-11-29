@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mergeNativeCoverage, type ConversationEvent } from "@agentkib/conversation-state";
+import {
+  createConversationStore,
+  mergeNativeCoverage,
+  type ConversationEvent,
+  type SessionStreamEvent,
+} from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import {
@@ -47,6 +52,61 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it("keeps an unproved delta relative to its original wire item for older clients", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "running", turnId: "fixture-turn" };
+    const native = { id: "previous-reply", kind: "agent-message", content: "Prior native answer." };
+    const preview = {
+      id: "preview",
+      kind: "agent-message",
+      turn_id: live.turnId,
+      content: "New",
+      ephemeral: true,
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text",
+      },
+    };
+    const { hub, notify } = createHub(async () => ({
+      live,
+      items: [native, preview],
+      completeItems: false,
+    }));
+    const subscription = await hub.subscribe(sessionId);
+    const delta = {
+      itemId: preview.id,
+      turnId: live.turnId,
+      offset: preview.content.length,
+      text: " text",
+      ephemeral: true,
+      block_identity: null,
+    };
+    const aggregate = { ...live, streamText: "Prior native answer. New text" };
+    hub.publish(sessionId, "text-delta", delta, aggregate);
+    await vi.advanceTimersByTimeAsync(20);
+
+    const client = createConversationStore(sessionId);
+    const withoutIdentity = (event: unknown): SessionStreamEvent =>
+      JSON.parse(
+        JSON.stringify(event, (key, value) => (key === "block_identity" ? undefined : value)),
+      );
+    for (const event of [...subscription.events, ...notify.mock.calls.map(([event]) => event)])
+      client.dispatch(withoutIdentity(event));
+    expect(client.getSnapshot().items.map(({ content }) => content)).toEqual([
+      "Prior native answer.",
+      "New text",
+    ]);
+
+    hub.publish(sessionId, "snapshot", { live, items: [native], completeItems: true });
+    notify.mockClear();
+    hub.publish(sessionId, "text-delta", delta, aggregate);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
     vi.useFakeTimers();
     const live = {

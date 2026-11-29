@@ -825,7 +825,11 @@ export class SessionStreamHub {
     const identity =
       payload.block_identity === undefined ? textItem?.block_identity : payload.block_identity;
     const block = conversationBlockKey({ kind: "agent-message", block_identity: identity });
-    if (source.blocks.hasConfirmed(block)) return;
+    if (
+      source.blocks.hasConfirmed(block) ||
+      (identity === null && typeof itemId === "string" && source.removedItemIds.has(itemId))
+    )
+      return;
     if (typeof itemId === "string") source.removedItemIds.delete(itemId);
     if (typeof payload.turnId === "string") source.removedTurnIds.delete(payload.turnId);
     if (
@@ -851,7 +855,10 @@ export class SessionStreamHub {
       (item) => item.id === itemId || (block !== undefined && conversationBlockKey(item) === block),
     );
     const prior = existingIndex >= 0 ? items[existingIndex] : undefined;
-    const existing = prior && conversationBlockKey(prior) === block ? prior : undefined;
+    const priorBlock = prior && conversationBlockKey(prior);
+    if (identity === null && priorBlock && prior?.ephemeral !== true) return;
+    const sameItem = prior && (priorBlock === block || (identity === null && prior.id === itemId));
+    const existing = sameItem ? prior : undefined;
     const content = typeof existing?.content === "string" ? existing.content : "";
     if (content.length !== offset) {
       // A history read can already contain bytes that arrived on the native
@@ -862,6 +869,18 @@ export class SessionStreamHub {
         content.startsWith(textItem.content)
       )
         return;
+      if (identity !== undefined && textItem?.id !== itemId) {
+        // A scoped block's offset cannot be recovered from the turn's aggregate text.
+        if (identity === null && existing?.ephemeral === true)
+          this.#publishSource(
+            sessionId,
+            source,
+            "item-upsert",
+            { ...existing, block_identity: null },
+            live,
+          );
+        return;
+      }
       this.#flushProgress(sessionId, source);
       const replacement =
         textItem?.id === itemId

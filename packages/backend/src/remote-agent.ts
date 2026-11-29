@@ -1,6 +1,7 @@
 import {
   isConversationReadStateMark,
   isPeerResponseDeclaration,
+  isPeerCatalogVersion,
   peerResponseCapabilities,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
@@ -8,7 +9,7 @@ import {
   REMOTE_FEATURE_VERSIONS,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -42,7 +43,9 @@ import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
-import { catalogCheckouts } from "./git-checkouts";
+import { catalogCheckoutFacts, type CatalogCheckoutWork } from "./catalog-checkout-work";
+import { readCatalogCheckoutFacts, type CheckoutWorkspace } from "./git-checkouts";
+import { CATALOG_RECONCILE_MS } from "./session-catalog-stream";
 import { projectCatalog } from "./sessions/scoped-catalog";
 import type { ConversationReadStates } from "./conversation-read-state";
 
@@ -210,6 +213,8 @@ export class RemoteAgent {
     readonly index: SessionIndex,
     readonly readStates: Pick<ConversationReadStates, "get" | "update" | "project"> | undefined,
     readonly scopeStamp: () => ScopeStamp,
+    readonly catalogRevision: () => number = () => 0,
+    readonly checkoutWork?: Pick<CatalogCheckoutWork, "read">,
   ) {
     const remoteDirectory = path.join(directory, "remote");
     mkdirSync(remoteDirectory, { recursive: true, mode: 0o700 });
@@ -687,6 +692,11 @@ export class RemoteAgent {
     }
     if ((body.op === "catalog" || body.op === "events") && isPeerResponseDeclaration(value.accepts))
       body.accepts = value.accepts;
+    if (
+      body.op === "catalog" &&
+      (value.ifCatalogVersion === null || isPeerCatalogVersion(value.ifCatalogVersion))
+    )
+      body.ifCatalogVersion = value.ifCatalogVersion;
     const generation = this.#generation;
     let result;
     try {
@@ -696,7 +706,10 @@ export class RemoteAgent {
       if (
         error instanceof Error &&
         (/^REMOTE_READ_STATE_(CONFLICT|UNAVAILABLE|UNSUPPORTED)$/.test(error.message) ||
-          (value.operation === "events" && sessionHistoryReadReason(error.message)))
+          (value.operation === "events" && sessionHistoryReadReason(error.message)) ||
+          (value.operation === "catalog" &&
+            (error.message === "REMOTE_CATALOG_TOO_LARGE" ||
+              error.message === REMOTE_ERROR_CODES.catalogStaleDetail)))
       )
         throw error;
       const status = this.#errorStatus(error);
@@ -806,9 +819,22 @@ export class RemoteAgent {
     guardWrite?.(authorize);
     if (op === "catalog") {
       const { agents } = peerResponseCapabilities(request.accepts);
+      const previous = request.ifCatalogVersion;
+      const versioned = previous === null || isPeerCatalogVersion(previous);
+      const catalogVersion = () => this.#catalogVersion(peerId, device.grant_id, agents);
+      if (isPeerCatalogVersion(previous) && previous === catalogVersion()) {
+        guardWrite?.(() => {
+          authorize();
+          if (previous !== catalogVersion())
+            throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
+        });
+        this.#touchDevice(peerId);
+        return { notModified: true, catalogVersion: previous };
+      }
       // A directory assembled across ownership changes may carry an old workspace ID.
       for (let attempt = 0; attempt < 2; attempt++) {
         const stamp = this.scopeStamp();
+        const version = versioned ? catalogVersion() : undefined;
         const current = () => {
           authorize();
           return this.#sameScope(stamp);
@@ -816,15 +842,16 @@ export class RemoteAgent {
         guardWrite?.(() => {
           if (!current()) throw new RemotePeerScopeError("request-failed");
         });
-        let catalog;
+        let assembled;
         try {
-          catalog = await this.#catalog();
+          assembled = await this.#catalog();
         } catch (error) {
           if (current()) throw error;
           continue;
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
+        const { catalog, checkoutAvailable } = assembled;
         const registrations = this.store.workspaces.registrations();
         const workspaces = new Set(registrations.map(({ id }) => id));
         const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
@@ -832,6 +859,9 @@ export class RemoteAgent {
           ...projected,
           complete: !projected.incompleteSources?.length,
           ...(catalog.sourceIssues && { sourceIssues: projected.sourceIssues ?? [] }),
+          ...(checkoutAvailable &&
+            version &&
+            version === catalogVersion() && { catalogVersion: version }),
         };
       }
       throw new RemotePeerScopeError("request-failed");
@@ -888,6 +918,22 @@ export class RemoteAgent {
     this.#touchDevice(peerId);
     return output;
   }
+  #catalogVersion(peerId: string, grant: string, agents: ReadonlySet<string>) {
+    const slice = Math.floor(performance.now() / CATALOG_RECONCILE_MS);
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          this.scopeStamp(),
+          this.index.generation().toString(),
+          this.catalogRevision(),
+          peerId,
+          grant,
+          [...agents].sort(),
+          slice,
+        ]),
+      )
+      .digest("hex");
+  }
   #sameScope(stamp: ScopeStamp): boolean {
     const current = this.scopeStamp();
     return (
@@ -939,43 +985,52 @@ export class RemoteAgent {
     return sessions;
   }
   async #catalog() {
-    const workspaces = this.store.listWorkspaces() as Array<Record<string, unknown>>;
-    const indexed = await this.#indexedSessions(
-      workspaces.map((workspace) => String(workspace.id)),
-    );
+    const pendingWorkspaces = this.store.listWorkspaces() as Array<
+      CheckoutWorkspace & Record<string, unknown>
+    >;
+    const indexed = await this.#indexedSessions(pendingWorkspaces.map(({ id }) => id));
     const registered = new Set(this.store.workspaces.registrations().map(({ id }) => id));
+    const workspaces = pendingWorkspaces.filter(({ id }) => registered.has(id));
     const sessions = indexed.filter((session) => registered.has(session.workspace_id));
-    const checkouts = catalogCheckouts(this.store, this.readers.env);
-    const sources = this.index.catalogSources(
-      workspaces.map((workspace) => String(workspace.id)).filter((id) => registered.has(id)),
+    const facts = await catalogCheckoutFacts(
+      this.store,
+      this.readers.env,
+      workspaces,
+      sessions,
+      this.checkoutWork?.read.bind(this.checkoutWork) ?? readCatalogCheckoutFacts,
     );
+    const sources = this.index.catalogSources(workspaces.map(({ id }) => id));
     const incompleteSources = sources.flatMap(({ reasons, workspaceId, agent }) =>
       reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
     );
     const sourceIssues = projectCatalogSourceIssues(sources, registered);
-    return {
+    const catalog = {
       complete: incompleteSources.length === 0,
       incompleteSources,
       ...(this.readStates
         ? { readStateMarkVersion: REMOTE_FEATURE_VERSIONS.readStateMarkVersion }
         : {}),
       ...(sourceIssues.length ? { sourceIssues } : {}),
-      workspaces: checkouts.workspaces(
-        workspaces
-          .filter((workspace) => registered.has(String(workspace.id)))
-          .map((workspace) => ({
-            id: workspace.id,
-            path: workspace.path,
-            name: workspace.name,
-            status: workspace.status,
-            asset_count: workspace.asset_count,
-            warning_count: workspace.warning_count,
-            last_active_at: workspace.last_active_at,
-            last_scanned_at: workspace.last_scanned_at,
-          })),
-      ),
-      sessions: checkouts.sessions(this.readStates?.project(sessions, "local") ?? sessions),
+      workspaces: workspaces.map((workspace) => {
+        const checkout = facts?.workspaces.get(workspace.id);
+        return {
+          id: workspace.id,
+          path: workspace.path,
+          name: workspace.name,
+          status: workspace.status,
+          asset_count: workspace.asset_count,
+          warning_count: workspace.warning_count,
+          last_active_at: workspace.last_active_at,
+          last_scanned_at: workspace.last_scanned_at,
+          ...(checkout && { checkout }),
+        };
+      }),
+      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
+        const worktree = facts?.sessions[index];
+        return worktree ? { ...row, worktree } : row;
+      }),
     };
+    return { catalog, checkoutAvailable: facts !== undefined };
   }
   #prepareReadState(request: Record<string, unknown>, sessionId: string, update: boolean) {
     const states = this.readStates;

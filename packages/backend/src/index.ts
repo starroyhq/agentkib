@@ -362,11 +362,9 @@ export class TypeScriptBackend {
       return undefined;
     }
   }
-
   close(): Promise<void> {
     return this.closeAsync();
   }
-
   #reset(): void {
     this.#quitWork = undefined;
     this.#instructionImports.clear();
@@ -1431,6 +1429,8 @@ export class TypeScriptBackend {
           this.#sessionIndex,
           this.#readStates,
           () => this.#scope.stamp(),
+          () => this.#catalogRead.revision(),
+          this.#catalogCheckoutWork,
         );
         this.#historySearch.refresh();
         return Promise.all([

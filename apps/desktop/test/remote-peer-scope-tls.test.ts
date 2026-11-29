@@ -277,6 +277,28 @@ it("rechecks catalog scope at the TLS boundary after the service has returned th
   expect(await response).toMatchObject({ message: "REMOTE_REQUEST_FAILED" });
 });
 
+it("rechecks an unchanged catalog version before the TLS reply", async () => {
+  vi.spyOn(performance, "now").mockReturnValue(1_000);
+  const f = await fixture();
+  const { catalogVersion } = (await f.exchange({ op: "catalog", ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(catalogVersion).toMatch(/^[a-f0-9]{64}$/);
+  const gate = holdReply("catalog");
+  const response = f.exchange({ op: "catalog", ifCatalogVersion: catalogVersion });
+  // Install the rejection observation before releasing the reply.
+  const checked = expect(response).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+  try {
+    expect(await Promise.race([gate.settled, response])).toEqual({
+      result: { notModified: true, catalogVersion },
+    });
+    f.versions.attributionChanged();
+  } finally {
+    gate.send();
+  }
+  await checked;
+});
+
 it("returns a read-state conflict if scope changes after an applied update and before TLS writes", async () => {
   const state = {
     source: "agentkib" as const,

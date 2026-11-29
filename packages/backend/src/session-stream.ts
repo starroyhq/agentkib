@@ -489,23 +489,30 @@ export class SessionStreamHub {
       this.catalogScope?.(),
     );
     if (transition) this.#publishCatalogChange(source, transition, true);
+    const pending = this.#scheduleCatalogActivity(source);
+    return !!transition || pending;
+  }
+
+  #scheduleCatalogActivity(source: Source): boolean {
     const dueAt = source.catalog?.fastDueAt;
-    if (dueAt !== undefined && !source.catalogActivityTimer) {
-      source.catalogActivityTimer = setTimeout(
-        () => {
-          source.catalogActivityTimer = undefined;
-          const ready = source.catalog?.takeFast(
-            source.snapshot.live,
-            Math.max(Date.now(), dueAt),
-            this.catalogScope?.(),
-          );
-          if (ready) this.#publishCatalogChange(source, ready, true);
-        },
-        Math.max(0, dueAt - Date.now()),
-      );
-      source.catalogActivityTimer.unref();
-    }
-    return !!transition || dueAt !== undefined;
+    if (dueAt === undefined) return false;
+    if (source.catalogActivityTimer) return true;
+    source.catalogActivityTimer = setTimeout(
+      () => {
+        source.catalogActivityTimer = undefined;
+        if (this.#sources.get("") !== source) return;
+        const ready = source.catalog?.takeFast(
+          source.snapshot.live,
+          Math.max(Date.now(), dueAt),
+          this.catalogScope?.(),
+        );
+        if (ready) this.#publishCatalogChange(source, ready, true);
+        this.#scheduleCatalogActivity(source);
+      },
+      Math.max(0, dueAt - Date.now()),
+    );
+    source.catalogActivityTimer.unref();
+    return true;
   }
 
   publish(

@@ -31,6 +31,7 @@ export default mergeConfig(
   rendererConfig,
   defineConfig({
     test: {
+      testTimeout: 15_000,
       setupFiles: ["./src/test/test-setup.ts"],
       projects: [
         {

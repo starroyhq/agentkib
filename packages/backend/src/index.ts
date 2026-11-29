@@ -1426,6 +1426,7 @@ export class TypeScriptBackend {
           this.#sessions,
           this.#sessionIndex,
           this.#readStates,
+          () => this.#scope.stamp(),
         );
         this.#historySearch.refresh();
         return Promise.all([
@@ -2956,7 +2957,6 @@ export class TypeScriptBackend {
       dispatch,
     );
   }
-  /** These reads are limited to the host's authorized workspace snapshot. */
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
     const params =

@@ -118,7 +118,7 @@ afterEach(async () => {
 function fixture(
   symlinkedHome = false,
   readCheckouts?: CatalogCheckoutRead,
-  scope?: ScopeVersions,
+  scope = new ScopeVersions(() => {}),
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-managed-catalog-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -127,7 +127,8 @@ function fixture(
   mkdirSync(home);
   mkdirSync(workspace);
   const store = new BackendStore(path.join(root, "agentkib.db"), {
-    onSessionAttributionChanged: scope?.attributionChanged,
+    onWorkspaceRegistryChanged: scope.registryChanged,
+    onSessionAttributionChanged: scope.attributionChanged,
   });
   cleanups.push(() => store.close());
   store.sql.run(
@@ -272,7 +273,7 @@ function fixture(
         },
       }),
     );
-    const agent = new RemoteAgent(root, store, readers, index);
+    const agent = new RemoteAgent(root, store, readers, index, undefined, () => scope.stamp());
     cleanups.push(() => agent.close());
     await agent.request({
       operation: "configure",
@@ -1391,6 +1392,78 @@ describe("managed directory ownership", () => {
         .every((record) => record.origin === "execution"),
     ).toBe(true);
     expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("checks only the requested Codex identity for peer history and rejects ambiguous aliases", async () => {
+    const f = fixture();
+    const native = f.owner.native_id!;
+    const aliases = [native, native.slice(0, 4).toUpperCase() + native.slice(4)];
+    const files = aliases.map((id) => f.addNative(id));
+    for (const file of files) {
+      appendFileSync(
+        file,
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "agent_message", message: "Indexed answer" },
+        }) + "\n",
+      );
+    }
+    const other = path.join(f.root, "other");
+    mkdirSync(other);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "other",
+      other,
+      "Other",
+      "healthy",
+      f.owner.created_at,
+    );
+    const otherOwner = {
+      ...f.owner,
+      id: "other-managed",
+      workspace_id: "other",
+      workspace: other,
+      native_id: "11111111-2222-4333-8444-555555555555",
+    };
+    f.addNative(otherOwner.native_id, "exec", null, other);
+    f.sync();
+    f.sync("other");
+    f.saveOwners([f.owner, otherOwner]);
+    const ids = aliases.map((id) => f.store.sessions.id("codex", id));
+    const displayed = (await f.pairedCatalog()).filter(({ id }) => ids.includes(id));
+    expect(displayed).toHaveLength(1);
+    const [visible] = displayed;
+    const hidden = ids.find((id) => id !== visible.id)!;
+
+    await f.startRemote();
+    const readIndex = vi.spyOn(f.index, "read");
+    const listIndex = vi.spyOn(f.store.sessions, "list");
+    const readEvents = vi.spyOn(f.readers, "events");
+    const nativeProbes: string[] = [];
+    const readCandidates = f.readers.managedCodexCandidates.bind(f.readers);
+    vi.spyOn(f.readers, "managedCodexCandidates").mockImplementation((refs, matchesScope) => {
+      const requested = [...refs];
+      nativeProbes.push(...requested);
+      return readCandidates(requested, matchesScope);
+    });
+    const history = (sessionId: string) =>
+      remote.serve!(
+        "synthetic-peer",
+        "verification",
+        { op: "events", session_id: sessionId, cursor: null, limit: 20 },
+        new AbortController().signal,
+      );
+
+    await expect(history(visible.id)).resolves.toMatchObject({
+      events: expect.arrayContaining([expect.objectContaining({ content: "Indexed answer" })]),
+    });
+    await expect(history(hidden)).rejects.toThrow(REMOTE_ERROR_CODES.historyReadFailed);
+    f.saveOwners([{ ...otherOwner, native_id: native.toUpperCase() }]);
+    await expect(history(visible.id)).rejects.toThrow(REMOTE_ERROR_CODES.historyReadFailed);
+    expect(readEvents).toHaveBeenCalledOnce();
+    expect(readIndex).not.toHaveBeenCalled();
+    expect(listIndex).not.toHaveBeenCalled();
+    expect(new Set(nativeProbes.map((id) => id.toLowerCase()))).toEqual(new Set([native]));
   });
 
   it.each(["registered", "unregistered"])(

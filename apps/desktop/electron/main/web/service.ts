@@ -789,11 +789,12 @@ export class WebAccessService {
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
   ): Promise<unknown> => {
-    const { terminalDisplay, ...request } = params as Record<string, unknown>;
+    const { terminalDisplay, catalogDisplay, ...request } = params as Record<string, unknown>;
     if (this.options.sessionRequest)
       return requestSessionWithTerminalDisplay(this.options.sessionRequest, terminalDisplay, {
         host: {
           request,
+          ...(catalogDisplay === true && { catalogDisplay: true }),
           ...(target ? { target } : {}),
           ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
           ...(approvalAudit ? { approvalAudit } : {}),
@@ -6533,17 +6534,13 @@ export class WebAccessService {
       clearTimeout(timer!);
     }
   }
-  /** 发出 runtime 请求；整份目录的读取登记为进行中，供权限检查共用。 */
   private runtimeCall(params: unknown): Promise<unknown> {
     const catalog = snapshotField(params, "operation") === "catalog";
     const readerScope = this.readerScope();
     const read = this.requestSession(
       catalog ? { ...(params as Record<string, unknown>), readerScope } : params,
     );
-    if (
-      snapshotField(params, "operation") === "catalog" &&
-      Object.keys(params as object).length === 1
-    ) {
+    if (catalog && Object.keys(params as object).length === 1) {
       const flight = { boot: this.bootId, readerScope, read };
       this.catalogFlight = flight;
       const release = () => {
@@ -6567,7 +6564,7 @@ export class WebAccessService {
     const row = catalog.sessions?.find((row) => row.id === sessionId);
     return row && { ...row, workspaceRegistered: undefined };
   }
-  /** 权限查找可共用在途目录读取，/catalog 自己始终发起新读取。 */
+  /** 权限查找只能共用不允许命中展示缓存的读取。 */
   private async scopeCatalog(reserved = false): Promise<unknown> {
     const flight = this.catalogFlight;
     if (!flight || flight.boot !== this.bootId || flight.readerScope !== this.readerScope())
@@ -9270,6 +9267,8 @@ export class WebAccessService {
     const boot = this.bootId;
     const readerScope = this.readerScope();
     let result: unknown;
+    const wantsTaskSummary =
+      path === REMOTE_ROUTE.catalog && url.searchParams.get("taskSummary") === "1";
     let historyFailure: { error: unknown } | undefined;
     try {
       if (localEvents) {
@@ -9292,6 +9291,7 @@ export class WebAccessService {
       } else {
         const readTimeout =
           path === REMOTE_ROUTE.catalog ? REMOTE_ERROR_CODES.catalogReadTimeout : undefined;
+        if (readTimeout && !wantsTaskSummary) params.catalogDisplay = true;
         result = await this.runtime(params, undefined, liveRead, readTimeout);
       }
     } catch (error) {
@@ -9306,8 +9306,6 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.catalogStale);
       else throw error;
     }
-    const wantsTaskSummary =
-      path === REMOTE_ROUTE.catalog && url.searchParams.get("taskSummary") === "1";
     if (!historyFailure) this.requestTraces.get(res)?.markDispatched();
     const device = this.grant(hash);
     if (path === REMOTE_ROUTE.catalog && !wantsTaskSummary) {

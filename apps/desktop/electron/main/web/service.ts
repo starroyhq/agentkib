@@ -663,7 +663,6 @@ export class WebAccessService {
   private previewOrigin = "";
   private previewServer?: Server;
   private desktopPreviewServer?: Server;
-  private desktopPreviewPinned = false;
   /** Remote browsers' web preview, on the same isolated origin as artifact previews. */
   private livePreview?: LivePreviewService;
   private relay?: RelayManager;
@@ -2784,7 +2783,8 @@ export class WebAccessService {
     this.artifacts?.clear();
     this.desktopArtifacts?.clear();
     this.livePreview?.close();
-    const keepDesktopPreview = this.desktopPreviewPinned && invalidation !== "application-quit";
+    const keepDesktopPreview =
+      this.options.desktopOrigin === "app://bundle" && invalidation !== "application-quit";
     const previews = [
       this.previewServer,
       keepDesktopPreview ? undefined : this.desktopPreviewServer,
@@ -2978,9 +2978,7 @@ export class WebAccessService {
     this.artifacts?.setOrigins(appOrigin, previewOrigin, [`http://127.0.0.1:${this.config.port}`]);
     await saved;
   }
-  async prepareArtifactOrigin() {
-    this.desktopPreviewPinned = true;
-    await this.startPreview(true);
+  desktopArtifactOrigin() {
     return this.desktopArtifacts?.previewOrigin;
   }
   previewPorts() {

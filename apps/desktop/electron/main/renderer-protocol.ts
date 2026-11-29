@@ -1,12 +1,10 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { app, protocol } from "electron";
+import { DESKTOP_ARTIFACT_ORIGIN } from "./desktop-artifact-protocol";
 import { DESKTOP_LIVE_PREVIEW_ORIGIN, type DesktopLivePreview } from "./desktop-live-preview";
 
-export async function registerRendererProtocol(
-  livePreview: DesktopLivePreview,
-  artifactOrigin: () => Promise<string | undefined>,
-): Promise<void> {
+export async function registerRendererProtocol(livePreview: DesktopLivePreview): Promise<void> {
   const rendererRoot = path.resolve(app.getAppPath(), "dist");
   await protocol.handle("app", async (request) => {
     const url = new URL(request.url);
@@ -28,31 +26,23 @@ export async function registerRendererProtocol(
       contents = await readFile(assetPath);
     }
 
-    const origin =
-      path.extname(assetPath) === ".html"
-        ? await artifactOrigin().catch(() => undefined)
-        : undefined;
     return new Response(contents as unknown as BodyInit, {
       headers: {
         "content-type": contentType(assetPath),
-        "content-security-policy": rendererContentSecurityPolicy(origin),
+        "content-security-policy": rendererContentSecurityPolicy(),
       },
     });
   });
 }
 
-export function rendererContentSecurityPolicy(artifactOrigin?: string): string {
-  const artifact =
-    artifactOrigin && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(artifactOrigin)
-      ? ` ${artifactOrigin}`
-      : "";
+export function rendererContentSecurityPolicy(): string {
   return [
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob:${artifact}`,
-    `media-src blob:${artifact}`,
-    `frame-src ${DESKTOP_LIVE_PREVIEW_ORIGIN}${artifact}`,
+    `img-src 'self' data: blob: ${DESKTOP_ARTIFACT_ORIGIN}`,
+    `media-src blob: ${DESKTOP_ARTIFACT_ORIGIN}`,
+    `frame-src ${DESKTOP_LIVE_PREVIEW_ORIGIN} ${DESKTOP_ARTIFACT_ORIGIN}`,
     "font-src 'self' data:",
     "connect-src 'self'",
     "object-src 'none'",

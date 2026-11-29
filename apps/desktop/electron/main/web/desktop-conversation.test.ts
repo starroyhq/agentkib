@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer, request } from "node:http";
+import { createServer, request, Server } from "node:http";
 import { sessionProviderCapabilities } from "@agentkib/runtime-protocol";
+import { DESKTOP_ARTIFACT_ORIGIN, desktopArtifactResponse } from "../desktop-artifact-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, createWebControlState } from "./service";
 
@@ -691,23 +692,32 @@ describe("trusted desktop conversation routes", () => {
     const artifactId = (files.body as { entries: { id: string; name: string }[] }).entries.find(
       (entry) => entry.name === "report.html",
     )!.id;
-    const issue = () => service.localRequest("/artifact-tickets", { workspaceId: "w", artifactId });
+    const issue = (download = false) =>
+      service.localRequest("/artifact-tickets", { workspaceId: "w", artifactId, download });
+    const read = (url: string, origin: string) =>
+      desktopArtifactResponse(
+        new Request(url, { headers: { Origin: origin } }),
+        service.desktopArtifactOrigin(),
+      );
     const before = await issue();
     const originalUrl = (before.body as { url: string }).url;
     const targets = service.relayTargets();
-    expect(new URL(originalUrl).hostname).toBe("127.0.0.1");
-    expect(new URL(originalUrl).port).not.toBe(String(targets.preview.port));
+    expect(originalUrl.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    expect(new URL(service.desktopArtifactOrigin()!).port).not.toBe(String(targets.preview.port));
     await service.setRelayOrigins("https://control.example", "https://preview.example");
     const after = await issue();
     expect(after.status).toBe(200);
     const nextUrl = (after.body as { url: string }).url;
-    expect(new URL(nextUrl).origin).toBe(new URL(originalUrl).origin);
-    expect(service.canDownloadDesktopArtifact(nextUrl)).toBe(true);
+    expect(nextUrl.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    const download = (await issue(true)).body as { url: string };
+    expect(new URL(download.url).hostname).toBe("127.0.0.1");
+    expect(service.canDownloadDesktopArtifact(download.url)).toBe(true);
     for (const url of [originalUrl, nextUrl]) {
-      const response = await fetch(url, { headers: { Origin: "app://bundle" } });
+      const response = await read(url, "app://bundle");
       expect(response.status).toBe(200);
       expect(response.headers.get("content-security-policy")).toContain("frame-ancestors");
       expect(response.headers.get("content-security-policy")).toContain("app://bundle");
+      expect(response.headers.get("content-security-policy")).toContain(DESKTOP_ARTIFACT_ORIGIN);
       expect(response.headers.get("content-security-policy")).not.toContain("preview.example");
       expect(await response.text()).toContain("Local report");
     }
@@ -728,20 +738,37 @@ describe("trusted desktop conversation routes", () => {
       req.end();
     });
     expect(tunneled).toBe(410);
-    const denied = await fetch(nextUrl, { headers: { Origin: "https://untrusted.example" } });
+    const denied = await read(nextUrl, "https://untrusted.example");
     expect(denied.status).toBe(403);
     await denied.arrayBuffer();
     workspaceRegistered = false;
-    const revoked = await fetch(nextUrl, { headers: { Origin: "app://bundle" } });
+    const revoked = await read(nextUrl, "app://bundle");
     expect(revoked.status).toBe(403);
     await revoked.arrayBuffer();
   });
 
-  it("keeps the renderer's allowed artifact origin stable while rotating desktop tickets", async () => {
-    const origin = await service.prepareArtifactOrigin();
-    expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    expect(service.previewPorts()).toContain(Number(new URL(origin!).port));
+  it("serves previews at the renderer's original CSP origin after the first listener fails", async () => {
+    // The origin is already in the loaded renderer's policy while the service is down.
+    const read = (url: string, headers?: HeadersInit) =>
+      desktopArtifactResponse(new Request(url, { headers }), service.desktopArtifactOrigin());
+    const unavailable = await read(`${DESKTOP_ARTIFACT_ORIGIN}/p/${"A".repeat(32)}/report.html`);
+    expect(unavailable.status).toBe(503);
+    const listen = vi
+      .spyOn(Server.prototype, "listen")
+      .mockImplementationOnce(function (this: Server) {
+        const error = Object.assign(new Error("synthetic first bind failure"), {
+          code: "EADDRINUSE",
+        });
+        queueMicrotask(() => this.emit("error", error));
+        return this;
+      });
     await writeFile(join(directory, "report.html"), "<h1>Desktop report</h1>");
+    const failed = await service.localRequest("/files/list?workspaceId=w");
+    expect(failed.status).toBe(500);
+    expect(listen).toHaveBeenCalledOnce();
+    expect(service.desktopArtifactOrigin()).toBeUndefined();
+    listen.mockRestore();
+
     async function issueReport() {
       const files = await service.localRequest("/files/list?workspaceId=w");
       const artifactId = (files.body as { entries: { id: string; name: string }[] }).entries.find(
@@ -755,11 +782,18 @@ describe("trusted desktop conversation routes", () => {
       return (result.body as { url: string }).url;
     }
     const previous = await issueReport();
+    const ready = service.desktopArtifactOrigin()!;
+    expect(service.previewPorts()).toContain(Number(new URL(ready).port));
+    expect(previous.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    const first = await read(previous, { Range: "bytes=0-3" });
+    expect(first.status).toBe(206);
+    expect(await first.text()).toBe("<h1>");
     await service.shutdown();
     const current = await issueReport();
-    expect(new URL(current).origin).toBe(origin);
-    expect((await fetch(previous, { headers: { Origin: "app://bundle" } })).status).toBe(410);
-    const response = await fetch(current, { headers: { Origin: "app://bundle" } });
+    expect(service.desktopArtifactOrigin()).toBe(ready);
+    expect(current.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    expect((await read(previous)).status).toBe(410);
+    const response = await read(current);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("Desktop report");
   });

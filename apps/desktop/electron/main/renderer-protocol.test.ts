@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { DesktopLivePreview } from "./desktop-live-preview";
-import { registerRendererProtocol, rendererContentSecurityPolicy } from "./renderer-protocol";
+import { registerRendererProtocol } from "./renderer-protocol";
 
 const electron = vi.hoisted(() => ({ getAppPath: vi.fn(), handle: vi.fn() }));
 vi.mock("electron", () => ({
@@ -12,7 +12,7 @@ vi.mock("electron", () => ({
   protocol: { handle: electron.handle },
 }));
 
-it("serves a locked-down bundle, one active artifact origin and an opaque preview ticket", async () => {
+it("serves the initial bundle with a stable artifact origin and an opaque preview ticket", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agentkib-renderer-protocol-"));
   try {
     const dist = join(directory, "dist");
@@ -21,8 +21,7 @@ it("serves a locked-down bundle, one active artifact origin and an opaque previe
     await writeFile(join(dist, "main.js"), "void 0;");
     electron.getAppPath.mockReturnValue(directory);
     const preview = new DesktopLivePreview();
-    const artifactOrigin = vi.fn(async () => "http://127.0.0.1:52143");
-    await registerRendererProtocol(preview, artifactOrigin);
+    await registerRendererProtocol(preview);
     const [scheme, handle] = electron.handle.mock.lastCall!;
     expect(scheme).toBe("app");
     const response = (url: string) => handle(new Request(url)) as Promise<Response>;
@@ -36,15 +35,15 @@ it("serves a locked-down bundle, one active artifact origin and an opaque previe
         "object-src 'none'",
         "script-src 'self'",
         "connect-src 'self'",
-        "frame-src app://live-preview http://127.0.0.1:52143",
-        "img-src 'self' data: blob: http://127.0.0.1:52143",
-        "media-src blob: http://127.0.0.1:52143",
+        "frame-src app://live-preview agentkib-artifact://preview",
+        "img-src 'self' data: blob: agentkib-artifact://preview",
+        "media-src blob: agentkib-artifact://preview",
       ]),
     );
     expect(csp.join(" ")).not.toContain("*");
     expect(await document.text()).toContain("Renderer");
     expect((await response("app://bundle/main.js")).status).toBe(200);
-    expect(artifactOrigin).toHaveBeenCalledOnce();
+    expect(csp.join(" ")).not.toContain("http:");
 
     expect(() => preview.open("https://example.com", () => true)).toThrow();
     expect(() => preview.open("52143", () => false)).toThrow();
@@ -64,9 +63,4 @@ it("serves a locked-down bundle, one active artifact origin and an opaque previe
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-});
-
-it("keeps the renderer accessible if the artifact service could not start", () => {
-  expect(rendererContentSecurityPolicy()).toContain("frame-src app://live-preview;");
-  expect(rendererContentSecurityPolicy("http://localhost:*")).toBe(rendererContentSecurityPolicy());
 });

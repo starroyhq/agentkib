@@ -84,6 +84,10 @@ import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
 import { DesktopLivePreview } from "./desktop-live-preview";
 import {
+  desktopArtifactScheme,
+  registerDesktopArtifactProtocol,
+} from "./desktop-artifact-protocol";
+import {
   optionalCloseBehavior,
   optionalPositiveInteger,
   optionalString,
@@ -104,6 +108,7 @@ protocol.registerSchemesAsPrivileged([
     scheme: "app",
     privileges: { standard: true, secure: true, supportFetchAPI: true },
   },
+  desktopArtifactScheme,
 ]);
 
 const isDevelopmentApp = process.env.AGENTKIB_DEV === "1" || !app.isPackaged;
@@ -315,9 +320,8 @@ async function startStoreRuntime(): Promise<void> {
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
   const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
-  await registerRendererProtocol(desktopLivePreview, async () =>
-    webAccess?.prepareArtifactOrigin(),
-  );
+  await registerRendererProtocol(desktopLivePreview);
+  registerDesktopArtifactProtocol(protocol, () => webAccess?.desktopArtifactOrigin());
   allowLocalPreviewFraming(
     session.defaultSession,
     (contents) => !!mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents,

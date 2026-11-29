@@ -881,7 +881,8 @@ describe("desktop embedded conversation", () => {
       expect(action).toBeDisabled();
       await act(async () => completeFirst(false));
       expect(action).toBeEnabled();
-      expect(screen.getByText("退出 Claude Code 后再核对")).toBeVisible();
+      expect(screen.getByText("Claude Code 仍在运行")).toBeVisible();
+      expect(screen.queryByText("退出 Claude Code 后再核对")).toBeNull();
       expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
       expect(readPending(scope)).toContainEqual(expect.objectContaining({ requestId }));
 
@@ -969,18 +970,27 @@ describe("desktop embedded conversation", () => {
         expect(
           screen.getAllByText(label).some((item) => item.getAttribute("role") === "status"),
         ).toBe(true);
-        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-        const refresh = screen.getByRole("button", { name: "刷新状态" });
-        await act(async () => fireEvent.click(refresh));
-        expect(refresh).toBeEnabled();
-        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+        const registered = reason !== undefined || !manage;
+        if (registered) {
+          const disabledVerify = screen.getByRole("button", { name: "核对" });
+          expect(disabledVerify).toBeDisabled();
+          expect(disabledVerify).not.toHaveAttribute("title");
+          expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+        } else {
+          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+          const refresh = screen.getByRole("button", { name: "刷新状态" });
+          await act(async () => fireEvent.click(refresh));
+          expect(refresh).toBeEnabled();
+          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
 
-        available = true;
-        await act(async () => fireEvent.click(refresh));
-        const verify = screen.queryByRole("button", { name: "核对" });
-        if (manage) expect(verify).toBeEnabled();
-        else expect(verify).not.toBeInTheDocument();
+          available = true;
+          await act(async () => fireEvent.click(refresh));
+          const verify = screen.queryByRole("button", { name: "核对" });
+          if (manage) expect(verify).toBeEnabled();
+          else expect(verify).not.toBeInTheDocument();
+        }
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);

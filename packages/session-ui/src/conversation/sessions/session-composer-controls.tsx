@@ -318,7 +318,7 @@ export function SessionComposerControls({
   const settingsApplicationUnknown =
     settingsChangedHere && scopedSettings?.applicationStatus === "unknown";
   const settingsUnknown = settingsReceiptUncertain || settingsApplicationUnknown;
-  const legacyNoticeUnknown = !session.blocksOutcome && notice === "uncertain";
+  const standaloneNoticeUnknown = !session.blocksOutcome && notice === "uncertain";
   const settingsAdmissionUnknown =
     settingsApplicationUnknown || (!session.blocksOutcome && settingsReceiptUncertain);
   const provider =
@@ -381,7 +381,7 @@ export function SessionComposerControls({
       settingsReadable &&
       feature("settings")?.available === true &&
       !settingsAdmissionUnknown &&
-      !legacyNoticeUnknown &&
+      !standaloneNoticeUnknown &&
       live?.status !== "outcome-unknown" &&
       live?.reason !== "control-outcome-unconfirmed" &&
       capabilities?.reason !== "control-outcome-unconfirmed",
@@ -1163,7 +1163,7 @@ export function SessionComposerControls({
   const goalDraftLocked =
     disabled ||
     saving ||
-    legacyNoticeUnknown ||
+    standaloneNoticeUnknown ||
     live?.status === "outcome-unknown" ||
     live?.reason === "control-outcome-unconfirmed" ||
     capabilities?.reason === "control-outcome-unconfirmed";
@@ -1223,7 +1223,7 @@ export function SessionComposerControls({
     busy: disabled || busy || saving || preparingSettings || turnActive,
     stale: settingsReadStale,
     uncertain:
-      settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || legacyNoticeUnknown,
+      settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || standaloneNoticeUnknown,
     live,
     capabilities,
     feature: feature("settings"),
@@ -1335,7 +1335,7 @@ export function SessionComposerControls({
       compacting ||
       editingGoalDraft ||
       goalDirty ||
-      legacyNoticeUnknown ||
+      standaloneNoticeUnknown ||
       live?.sessionId !== selected ||
       live.status !== "idle" ||
       live.revision == null ||

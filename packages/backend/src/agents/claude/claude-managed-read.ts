@@ -2081,7 +2081,7 @@ export class ClaudeManagedReadOwner {
       live.status === "outcome-unknown" &&
       !this.#starting.has(id) &&
       live.activity !== "compacting" &&
-      !!this.#runners.get(id)?.cleanupError;
+      claudeReconcileBlockReason(record) === "claude-owner-check-unavailable";
     if (
       !recoveryFork &&
       (live.status === "outcome-unknown" ||
@@ -6095,7 +6095,7 @@ export class ClaudeManagedReadOwner {
       controls &&
       record !== null &&
       live.status === "outcome-unknown" &&
-      !!this.#runners.get(id)?.cleanupError &&
+      reconcileBlock === "claude-owner-check-unavailable" &&
       live.activity !== "compacting" &&
       (await this.#canForkRecovery(record));
     const inactiveDraft =

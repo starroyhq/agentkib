@@ -3671,6 +3671,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         status: "outcome-unknown",
         ownershipReason: "claude-owner-busy",
       });
+      const { features } = await f.owner.capabilities(created.sessionId, true);
+      expect(features).not.toHaveProperty("end-process");
+      expect(features).not.toHaveProperty("recovery-fork");
       expect(
         f.owner.catalog().find((row) => row.id === created.sessionId)?.continuation,
       ).toMatchObject({

@@ -1,7 +1,12 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
+  PROTOCOL_VERSION,
+  RUNTIME_METHODS,
+  type ScopeVersion,
+} from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { startBackend } from "./session-baseline/harness";
@@ -90,5 +95,57 @@ describe("session RPC host envelope", () => {
         code: -32602,
       });
     expect(queue).not.toHaveBeenCalled();
+  });
+
+  it("negotiates the catalog stamp without changing claimed, unmarked or assignment reads", async () => {
+    const rpc = await fixture();
+    const handshake = await rpc(RUNTIME_METHODS.handshake, {
+      protocolVersion: PROTOCOL_VERSION,
+      client: { name: "fixture", version: "1.0.0" },
+    });
+    expect(handshake).toMatchObject({
+      capabilities: expect.arrayContaining([CATALOG_SCOPE_PROOF_CAPABILITY]),
+    });
+    const version = (await rpc(RUNTIME_METHODS.scopeVersion, {})) as ScopeVersion;
+    const { boot, registry, attribution } = version;
+    expect(version).toMatchObject({
+      boot: expect.any(String),
+      registry: expect.any(Number),
+      attribution: expect.any(Number),
+    });
+
+    const read = vi.spyOn(WebReadRequests.prototype, "request");
+    const request = { operation: "catalog", readerScope: "local" };
+    const result = await rpc(RUNTIME_METHODS.sessionRequest, { host: { request } });
+    expect(result).toMatchObject({ sessions: [] });
+    await expect(
+      rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request, catalogDisplay: true, catalogProof: true },
+      }),
+    ).resolves.toEqual({
+      result,
+      scope: { boot, registry, attribution },
+    });
+    expect(read).toHaveBeenCalledOnce();
+
+    await expect(
+      rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request: { ...request, assignmentScopeCheck: true }, catalogProof: true },
+      }),
+    ).resolves.toEqual(result);
+    expect(read).toHaveBeenCalledTimes(2);
+
+    await expect(
+      rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { request, catalogDisplay: true, catalogProof: true, scope: { workspaces: [] } },
+      }),
+    ).resolves.toMatchObject({
+      scope: { boot, registry, attribution, workspaces: [] },
+      result: { sessions: [] },
+    });
+    expect(read).toHaveBeenCalledTimes(3);
+    await expect(
+      rpc(RUNTIME_METHODS.sessionRequest, { host: { request, catalogProof: false } }),
+    ).rejects.toMatchObject({ code: -32602 });
   });
 });

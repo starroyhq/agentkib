@@ -172,10 +172,19 @@ import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-tra
 import type { ConversationTaskSummary, ManagedActionResult } from "@agentkib/web-client";
 import { projectTaskSummary } from "./task-summary";
 import {
+  catalogDeadline,
+  CatalogHttpReads,
+  waitForSessionRequest,
+  type ReadCatalogRegistry,
+  type ReadCatalogWorkspaces,
+  type CatalogHttpProjection,
+} from "./catalog-read";
+import {
   acceptsGzip,
   CatalogChanges,
   projectCatalogReadScope,
-  projectRemoteCatalog,
+  catalogNeedsRegistration,
+  projectCatalogForClient,
   scopeCatalogPatch,
   snapshotField,
 } from "./catalog-stream";
@@ -644,6 +653,13 @@ export class WebAccessService {
   private readonly pushApprovalActions = new PushApprovalActions();
   // 正在进行的目录读取（按 runtime 启动区分）；同时到达的权限检查共用它。
   private catalogFlight?: { boot: string; readerScope: string; read: Promise<unknown> };
+  private readonly catalogHttpReads = new CatalogHttpReads(
+    (params) => {
+      if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+      return this.runtimeCall(params, false);
+    },
+    (hash) => this.grantStamp(hash),
+  );
   private pendingControlNotifications = new Set<string>();
   private rates = new Map<string, RequestRateWindow>();
   private readonly rateDiagnostics = new RemoteRateDiagnostics();
@@ -682,6 +698,7 @@ export class WebAccessService {
   private readonly requestTraces: WebRequestTraces;
   constructor(
     private readonly options: {
+      catalogRegistry?: () => ReadCatalogRegistry | undefined;
       conversationHub?: ConversationHub;
       desktopOrigin?: string;
       dataDir: string;
@@ -789,12 +806,16 @@ export class WebAccessService {
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
   ): Promise<unknown> => {
-    const { terminalDisplay, catalogDisplay, ...request } = params as Record<string, unknown>;
+    const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
+      string,
+      unknown
+    >;
     if (this.options.sessionRequest)
       return requestSessionWithTerminalDisplay(this.options.sessionRequest, terminalDisplay, {
         host: {
           request,
           ...(catalogDisplay === true && { catalogDisplay: true }),
+          ...(catalogProof === true && { catalogProof: true }),
           ...(target ? { target } : {}),
           ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
           ...(approvalAudit ? { approvalAudit } : {}),
@@ -5309,13 +5330,18 @@ export class WebAccessService {
       this.config.allowedWorkspaceIds?.includes(id) === true
     );
   }
-  private async historyAccessScope(hash: string, reserved = false) {
+  private async historyAccessScope(
+    hash: string,
+    reserved = false,
+    catalogWorkspaces?: ReadCatalogWorkspaces,
+  ) {
     const device = this.grant(hash);
     const identity = JSON.stringify(device);
     const boot = this.bootId;
     // Registration can change while a catalog snapshot awaits aliases, without changing device grants.
     // LAN already grants reads over registered workspaces; its config has no workspace list.
-    const workspaces = (await this.registeredWorkspaces(reserved))
+    const registrations = await (catalogWorkspaces?.() ?? this.registeredWorkspaces(reserved));
+    const workspaces = registrations
       .filter(({ id }) => this.historyWorkspaceAllowed(id, device))
       .map(({ id }) => id)
       .sort();
@@ -6503,44 +6529,27 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
     return value;
   }
-  private async runtime(
-    params: unknown,
-    existing?: Promise<unknown>,
-    reserved = false,
-    timeoutError:
-      | typeof REMOTE_ERROR_CODES.outcomeUnknown
-      | typeof REMOTE_ERROR_CODES.catalogReadTimeout = REMOTE_ERROR_CODES.outcomeUnknown,
-  ) {
+  private async runtime(params: unknown, existing?: Promise<unknown>, reserved = false) {
     if (!existing && !reserved && this.admission)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-    const deadline = readRequestErrors.runtimeRequestDeadline(
+    return waitForSessionRequest(
+      existing ?? this.runtimeCall(params),
       snapshotField(params, "operation"),
-      timeoutError,
     );
-    // Timeout does not cancel owner execution. Callers never automatically retry mutations.
-    let timer: ReturnType<typeof setTimeout>;
-    try {
-      return await Promise.race([
-        existing ?? this.runtimeCall(params),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () =>
-              reject(new HttpError(deadline.status, deadline.error, undefined, deadline.reason)),
-            20_000,
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer!);
-    }
   }
-  private runtimeCall(params: unknown): Promise<unknown> {
+  private verifyReadAccess(hash: string, boot: string, readerScope: string): void {
+    this.grant(hash);
+    if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (readerScope !== this.readerScope())
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+  }
+  private runtimeCall(params: unknown, shareForScope = true): Promise<unknown> {
     const catalog = snapshotField(params, "operation") === "catalog";
     const readerScope = this.readerScope();
     const read = this.requestSession(
       catalog ? { ...(params as Record<string, unknown>), readerScope } : params,
     );
-    if (catalog && Object.keys(params as object).length === 1) {
+    if (shareForScope && catalog && Object.keys(params as object).length === 1) {
       const flight = { boot: this.bootId, readerScope, read };
       this.catalogFlight = flight;
       const release = () => {
@@ -6564,7 +6573,6 @@ export class WebAccessService {
     const row = catalog.sessions?.find((row) => row.id === sessionId);
     return row && { ...row, workspaceRegistered: undefined };
   }
-  /** 权限查找只能共用不允许命中展示缓存的读取。 */
   private async scopeCatalog(reserved = false): Promise<unknown> {
     const flight = this.catalogFlight;
     if (!flight || flight.boot !== this.bootId || flight.readerScope !== this.readerScope())
@@ -6575,14 +6583,14 @@ export class WebAccessService {
   }
   private async taskSummary(
     hash: string,
-    catalog?: unknown,
+    catalog?: Omit<CatalogHttpProjection, "shared">,
   ): Promise<ConversationTaskSummary | undefined> {
     const boot = this.bootId;
     const readerScope = this.readerScope();
     const device = this.grant(hash);
     // A stream invalidation must observe a read started after that notification.
-    const source = catalog ?? (await this.runtime({ operation: "catalog" }));
-    const access = await this.historyAccessScope(hash);
+    const source = catalog ? catalog.result : await this.runtime({ operation: "catalog" });
+    const access = await this.historyAccessScope(hash, false, catalog?.workspaces);
     const current = this.grant(hash);
     if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
     if (readerScope !== this.readerScope() || current !== device)
@@ -9267,8 +9275,13 @@ export class WebAccessService {
     const boot = this.bootId;
     const readerScope = this.readerScope();
     let result: unknown;
-    const wantsTaskSummary =
-      path === REMOTE_ROUTE.catalog && url.searchParams.get("taskSummary") === "1";
+    const readCatalog =
+      path === REMOTE_ROUTE.catalog
+        ? catalogDeadline(() => this.verifyReadAccess(hash, boot, readerScope))
+        : undefined;
+    const wantsTaskSummary = !!readCatalog && url.searchParams.get("taskSummary") === "1";
+    const registry = readCatalog && !trustedLocal ? this.options.catalogRegistry?.() : undefined;
+    let catalogProjection: CatalogHttpProjection | undefined;
     let historyFailure: { error: unknown } | undefined;
     try {
       if (localEvents) {
@@ -9288,19 +9301,20 @@ export class WebAccessService {
           await this.codexScope(sessionId!, hash, false, false);
           result = await this.runtime(params);
         }
-      } else {
-        const readTimeout =
-          path === REMOTE_ROUTE.catalog ? REMOTE_ERROR_CODES.catalogReadTimeout : undefined;
-        if (readTimeout && !wantsTaskSummary) params.catalogDisplay = true;
-        result = await this.runtime(params, undefined, liveRead, readTimeout);
-      }
+      } else if (readCatalog) {
+        catalogProjection = await this.catalogHttpReads.read(
+          hash,
+          !wantsTaskSummary,
+          trustedLocal,
+          registry,
+          readCatalog,
+        );
+        result = catalogProjection.result;
+      } else result = await this.runtime(params, undefined, liveRead);
     } catch (error) {
-      if (path !== REMOTE_ROUTE.catalog && !eventsRead) throw error;
+      if (!readCatalog && !eventsRead) throw error;
       if (error instanceof RuntimeRequestError) this.requestTraces.get(res)?.markDispatched();
-      this.grant(hash);
-      if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      if (readerScope !== this.readerScope())
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+      if (!readCatalog) this.verifyReadAccess(hash, boot, readerScope);
       if (eventsRead) historyFailure = { error };
       else if (readRequestErrors.runtimeReadDetail(error) === REMOTE_ERROR_CODES.catalogStaleDetail)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.catalogStale);
@@ -9308,19 +9322,19 @@ export class WebAccessService {
     }
     if (!historyFailure) this.requestTraces.get(res)?.markDispatched();
     const device = this.grant(hash);
-    if (path === REMOTE_ROUTE.catalog && !wantsTaskSummary) {
-      const incomplete = snapshotField(result, "incompleteSources");
-      if (
-        !lan ||
-        snapshotField(result, "sourceIssues") !== undefined ||
-        (Array.isArray(incomplete) && incomplete.length)
-      ) {
-        const { workspaces } = await this.historyAccessScope(
+    if (
+      readCatalog &&
+      !wantsTaskSummary &&
+      catalogNeedsRegistration(result, lan, catalogProjection?.shared)
+    ) {
+      const { workspaces } = await readCatalog(() =>
+        this.historyAccessScope(
           hash,
           !lan && !this.isFullAccess(device),
-        );
-        result = projectCatalogReadScope(result, workspaces, !lan);
-      }
+          catalogProjection?.workspaces,
+        ),
+      );
+      result = projectCatalogReadScope(result, workspaces, !lan);
     }
     if (liveRead) {
       result = await this.projectLive(sessionId, result, device, true);
@@ -9330,7 +9344,10 @@ export class WebAccessService {
           REMOTE_ERROR_CODES.accessChanged,
         );
     }
-    const taskSummary = wantsTaskSummary ? await this.taskSummary(hash, result) : undefined;
+    const taskSummary =
+      readCatalog && wantsTaskSummary
+        ? await readCatalog(() => this.taskSummary(hash, catalogProjection ?? { result }))
+        : undefined;
     if (recheckReadScope && (await recheckReadScope(!!historyFailure).catch(scopedDenial)) === null)
       return this.json(res, 200, unavailableLive(sessionId!));
     const current = this.grant(hash);
@@ -9351,8 +9368,6 @@ export class WebAccessService {
       const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor);
       throw new HttpError(failure.status, failure.code, undefined, failure.reason);
     }
-    // 桌面内嵌会话页走可信本地桥，仍拿完整目录；远程（中继、局域网）客户端从不列出
-    // 子代理会话，去掉它们并压缩，目录回复从约 800 KiB 降到几十 KiB。
     const remoteCatalog = path === REMOTE_ROUTE.catalog && !trustedLocal;
     const gzip = remoteCatalog && acceptsGzip(req.headers["accept-encoding"]);
     // Large task snapshots remain readable independently of the legacy directory size.
@@ -9360,19 +9375,7 @@ export class WebAccessService {
       const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
       return this.json(res, 200, { taskSummary }, options);
     }
-    if (remoteCatalog) result = projectRemoteCatalog(result);
-    if (
-      path === REMOTE_ROUTE.catalog &&
-      result &&
-      typeof result === "object" &&
-      !Array.isArray(result)
-    ) {
-      const catalog = { ...result } as Record<string, unknown>;
-      // Runtime completeness spans every registered workspace. Only the authorized projection is public.
-      delete catalog.taskSummarySourceCoverage;
-      if (remoteCatalog) delete catalog.orchestrationUnavailable;
-      result = catalog;
-    }
+    if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
     return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {

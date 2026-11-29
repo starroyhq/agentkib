@@ -2956,7 +2956,7 @@ export class TypeScriptBackend {
     );
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
-    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay, catalogDisplay } = options;
+    const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);
@@ -3005,7 +3005,7 @@ export class TypeScriptBackend {
       const handled = this.#dshSessionProvider.legacy(params.operation, params);
       if (handled !== undefined) return handled;
     }
-    return this.#requestWebSession(params, restrictCodexNativePolicy, catalogDisplay);
+    return this.#requestWebSession(params, options);
   }
 
   #approvalAuditTarget(sessionId: string): ApprovalAuditTarget | undefined {
@@ -3228,7 +3228,8 @@ export class TypeScriptBackend {
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
   }
 
-  #requestWebSession(params: Record<string, unknown>, restrictPolicy = false, display = false) {
+  #requestWebSession(params: Record<string, unknown>, host?: Omit<HostSessionRequest, "request">) {
+    const { restrictCodexNativePolicy: restrictPolicy, scope, ...catalog } = host ?? {};
     if (params.operation === "session-pin") {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
@@ -3348,12 +3349,11 @@ export class TypeScriptBackend {
       return this.#codexControl(params, restrictPolicy);
     if (params.operation !== "catalog" || Object.keys(params).length !== 1)
       return this.#withWebRead((owner) => owner.request(params));
-    return this.#catalogRead
-      .read(() => this.#readCatalog(params), { fresh: assignmentScopeCheck, display })
-      .then((value) => {
-        if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
-        return { ...value, sessions: this.#readStates!.project(value.sessions, readerScope) };
-      });
+    return this.#catalogRead.readProjection(
+      () => this.#readCatalog(params),
+      { ...(!scope && catalog), assignmentScopeCheck, readerScope },
+      (rows, scope) => this.#readStates!.project(rows, scope),
+    );
   }
 
   #readCatalog(params: Record<string, unknown>, selection?: CatalogSelection) {

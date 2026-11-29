@@ -13,6 +13,7 @@ import { readResultAnchor, readStateCopy, type useVisibleReadState } from "./rea
 import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
+import { presentHistoryPageWarnings } from "./reason-code-presentation";
 import { dshNativeStatusDisplay, sessionContinuationCopy } from "./session-continuation";
 import {
   runningTurnLabel,
@@ -50,6 +51,7 @@ export interface SessionDetailProps {
     detailTurnId?: string;
     loadingEarlier?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
+    onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
     readObservation?: ReturnType<typeof useVisibleReadState>;
   };
@@ -251,6 +253,12 @@ export function SessionDetail({
   const resultAnchor = page && result && readResultAnchor(page.events, result, turn?.turnId);
   const threadStart =
     currentReadState && !result && currentReadState.firstUnread?.type === "threadStart";
+  const pageWarnings = page
+    ? presentHistoryPageWarnings(page.warnings, page.events.length > 0, locale)
+    : undefined;
+  const warningAction = pageWarnings?.items.find(
+    (item) => (item.action === "retry" || item.action === "refresh") && item.actionLabel,
+  );
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
@@ -278,9 +286,24 @@ export function SessionDetail({
         ) : (
           <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
             {beforeTranscript}
-            {page.warnings.length > 0 && (
-              <aside className="mx-auto mb-5 max-w-3xl rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-xs leading-6 text-amber-600">
-                {labels.warnings}: {page.warnings.join(" · ")}
+            {pageWarnings && pageWarnings.items.length > 0 && (
+              <aside
+                role={pageWarnings.suppressEmptyState ? "alert" : "status"}
+                data-history-warnings="true"
+                className="mx-auto mb-5 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300"
+              >
+                <span className="min-w-0 flex-1">
+                  {pageWarnings.items.map((item) => item.phrase).join(" · ")}
+                </span>
+                {warningAction?.actionLabel && history.onRetryHistory && (
+                  <button
+                    type="button"
+                    className="inline-flex h-6 shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-200"
+                    onClick={history.onRetryHistory}
+                  >
+                    {warningAction.actionLabel}
+                  </button>
+                )}
               </aside>
             )}
             <Transcript
@@ -321,14 +344,17 @@ export function SessionDetail({
                 })
               }
             />
-            {currentReadState && !result && (threadStart || (!page.events.length && !turn)) && (
-              <p
-                data-read-result="threadStart"
-                className="mx-auto mt-4 w-full max-w-3xl text-xs text-muted-foreground"
-              >
-                {!page.events.length ? readCopy.empty : readCopy.manualUnread}
-              </p>
-            )}
+            {currentReadState &&
+              !result &&
+              !pageWarnings?.suppressEmptyState &&
+              (threadStart || (!page.events.length && !turn)) && (
+                <p
+                  data-read-result="threadStart"
+                  className="mx-auto mt-4 w-full max-w-3xl text-xs text-muted-foreground"
+                >
+                  {!page.events.length ? readCopy.empty : readCopy.manualUnread}
+                </p>
+              )}
             {activeLabel && (
               <p
                 role="status"

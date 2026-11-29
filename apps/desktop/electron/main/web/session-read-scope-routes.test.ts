@@ -585,6 +585,7 @@ it.each([
       host: {
         request: expect.objectContaining({ operation }),
         scope: { workspaces: "registered" },
+        ...(operation === "live" && { terminalDisplay: true }),
       },
     });
 
@@ -601,6 +602,7 @@ it.each([
       host: {
         request: expect.objectContaining({ operation }),
         scope: { workspaces: "registered" },
+        ...(operation === "live" && { terminalDisplay: true }),
       },
     });
   }
@@ -660,6 +662,7 @@ it.each([
             host: {
               request: expect.objectContaining({ operation }),
               scope: { workspaces: [allowed, alsoAllowed] },
+              ...(operation === "live" && { terminalDisplay: true }),
             },
           },
         ],
@@ -680,6 +683,7 @@ it("keeps the LAN live in-flight refusal distinct from the stable 500", async ()
         host: {
           request: expect.objectContaining({ operation: "live" }),
           scope: { workspaces: "registered" },
+          terminalDisplay: true,
         },
       },
     ],
@@ -706,6 +710,7 @@ it("discards a restricted live proof superseded by the host watermark", async ()
     host: {
       request: expect.objectContaining({ operation: "live" }),
       scope: { workspaces: [allowed] },
+      terminalDisplay: true,
     },
   });
 });

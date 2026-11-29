@@ -244,6 +244,7 @@ export function SessionReader({
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,
           loadEarlier: earlier,
+          onRetryHistory: () => void session.refresh(true, true),
           imageLoader,
           readObservation,
         }}

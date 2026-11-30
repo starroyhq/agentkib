@@ -24,6 +24,7 @@ import {
   frameOrigin,
   isClaudeToolItemId,
   MAX_UNKNOWN_REQUESTS_PER_TURN,
+  PERMISSION_KEYS,
   REFUSED_QUESTION_TEXT,
   type ClaudeTerminationCode,
   type FrameOrigin,
@@ -105,25 +106,6 @@ const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
 const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
-const PERMISSION_KEYS: ReadonlySet<string> = new Set([
-  "subtype",
-  "tool_name",
-  "input",
-  "tool_use_id",
-  "permission_suggestions",
-  "blocked_path",
-  "decision_reason",
-  "agent_id",
-  "title",
-  "display_name",
-  "description",
-  "decision_reason_type",
-  "matched_ask_rule",
-  "classifier_approvable",
-  "suppress_always_allow_rule",
-  "default_to_no",
-  "requires_user_interaction",
-]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function* todoWriteSteps(todos: unknown[]) {

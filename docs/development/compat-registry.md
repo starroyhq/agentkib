@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Older hosts acknowledged a report when taking it over.` | 0.37.2 接管时给待发汇报写过终端回执。交还先保存原批次，再删这些回执，恢复终端可领取。 | 0.37.2 与更新宿主轮流读取同一目录。 | 按 U45 保留至 0.38.0（含），并确认受支持的回退目标和保留记录均不会留下接管回执。 |
 | `packages/backend/src/agents/claude/claude-terminal-return-evidence.ts` | `Compatibility: Released records predating terminalReturn need durable evidence.` | 旧托管记录没有终端接回标记。读取同一会话的持久回执判断交还途径或交还后的终端派发，证据不足时保留已交还。 | v0.37.2 及以前写出的托管记录。 | 按 U45 保留至 0.38.0（含），确认仍支持的升级起点不会留下无标记的交还记录后移除。 |
 | `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
 | `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
@@ -97,7 +98,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/orchestration-worker-restart-recovery.ts` | `Compatibility: Bind old Devin stop receipts to the exact restart reservation.` | 旧 Devin 重启的回执以停止操作入账。仅按同一设备、会话和请求号关联重启登记。缺少原写入进程证据的回执保留待核验。 | 从 0.37.1 及以前升级的主机，保留至 0.38.0（含） | 受支持的升级起点都记录重启操作和原写入进程证据，且已处理旧登记后移除。 |
 | `packages/backend/src/agents/claude/claude-steering-receipts.ts` | `Recover the legacy receipt` | 为只记录主轮 UUID 的旧插话回执重建完成证据。只凭已接受的回执和原生回复的父链确认。 | 从 0.36.5 及以前升级的桌面数据，保留至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点已持久化各插话的完成证据，或不再需要回填旧记录。 |
 | `packages/backend/src/agents/claude/claude-steering-receipts.ts` | `A legacy fork cutoff` | 旧快照仅有主轮 UUID 时，保留由原生父链和已接受插话证明的分叉锚点。 | 从 0.36.5 及以前升级的桌面数据，保留至 0.38.0（含） | 0.38.0 之后，确认受支持的旧数据已包含等价的分叉证据，或升级起点已不产生这种快照。 |
-| `packages/backend/src/agents/claude/claude-host-state.ts` | `legacy` | `terminalReportReplay` 识别旧交接中工作项 ID 和请求 ID 相同的已导入汇报，核对设备归属并防止把同一汇报再次入队。 | 桌面至 0.38.0（含） | 0.38.0 之后，用受支持的升级起点核对 `terminalReportImports` 已能识别仍可能重放的汇报，重试不会重复入队。 |
+| `packages/backend/src/agents/claude/claude-terminal-handback.ts` | `legacy` | `terminalReportReplay` 识别旧交接中工作项 ID 和请求 ID 相同的已导入汇报，核对设备归属并防止把同一汇报再次入队。 | 桌面至 0.38.0（含） | 0.38.0 之后，用受支持的升级起点核对 `terminalReportImports` 已能识别仍可能重放的汇报，重试不会重复入队。 |
 | `packages/backend/src/orchestration-report-keys.ts` | `Import legacy report keys` | 将近期轮次键和编排记录里可核实的汇报键导入持久去重表，防止升级后把已汇报的轮次当成新轮次。 | 支持从 0.37.0 及以前版本升级的桌面数据，保留至 0.38.0（含） | 0.38.0 以后，核对所有受支持的升级起点及留存的项目都已导入去重键，再删除旧记录的导入和读时识别。 |
 | `apps/desktop/electron/main/web/service.ts` | `Legacy hosted clients check this` | `GET /info` 的 `protocolVersion: 1` 供旧版托管 Web 在鉴权前探测主机。早期客户端只接受 `1`，现网托管构建接受 `1` 或 `2`，仍要求该字段。会话协议由 `conversationProtocolVersion` 协商。 | 保留仍支持的托管 Web 构建和已加载的旧页面 | 确认所有受支持的托管 Web 构建仅用新字段完成探测和协商。用候选主机验证配对、历史读取和回执查询，再下一版移除旧字段。 |
 | `apps/desktop/electron/main/push/policy.ts` | `legacyVersion` | 未显式请求版本 2 的客户端继续收到 `pushPolicyVersion: 1`。旧手机和桌面设置面板用精确版本判断，仍能读取和局部更新原有字段。 | 仍受支持的只接受通知策略版本 1 的客户端 | 核对支持范围内的客户端均能读取版本 2，并验证旧式局部更新保留 Worker 结果设置后，移除版本 1 降级。 |

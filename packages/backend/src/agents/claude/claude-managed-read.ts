@@ -134,7 +134,7 @@ import {
   ClaudeSessionOwnerProbe,
   type ClaudeOwnerObservationShare,
 } from "./claude-session-owner";
-import { assertNewClaudeForeground, claudeReportsForTerminal } from "./claude-terminal-handback";
+import { assertNewClaudeForeground } from "./claude-terminal-handback";
 import type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import { validHistoryControl } from "../../history-control-schema";
@@ -5938,21 +5938,14 @@ export class ClaudeManagedReadOwner {
     });
   }
 
+  ownedTerminalReportIds(id: string): ReadonlySet<string> {
+    return this.#hostState.ownedTerminalReportIds(id);
+  }
+
   drainReturnedReports(id: string, save: StoreReturnedTerminalReports): boolean {
     const record = this.#load(id);
-    if (!record?.released || !record.terminalHandover) return false;
-    const pending = claudeReportsForTerminal(this.#hostState.peek(id)?.work ?? []);
-    if (!pending.length) return false;
-    const { moved, remaining } = save(pending.map(({ report }) => report));
-    if (moved.size) {
-      const workIds = new Set(
-        pending.filter(({ report }) => moved.has(report)).map(({ workId }) => workId),
-      );
-      this.#hostState.update(id, (state) => {
-        state.work = state.work.filter((work) => !workIds.has(work.id));
-      });
-    }
-    return remaining;
+    if (record && !record.released) return false;
+    return this.#hostState.drainReturnedTerminalReports(id, save);
   }
 
   async #returnToForeground(

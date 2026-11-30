@@ -1,3 +1,4 @@
+import { readManagedClaudeReportReplay } from "./agents/claude/claude-terminal-handback";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
@@ -989,7 +990,11 @@ export class TypeScriptBackend {
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true
             ) {
               checkAdmission();
-              return this.#claudeBridge.queueReport(sessionId, text, admission[1]);
+              const reportId = admission[1];
+              const prior = reportId
+                ? readManagedClaudeReportReplay(dataDir, sessionId, deviceId, reportId)
+                : undefined;
+              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
             }
             // A quit report can arrive before the session catalog initializes the providers.
             if (
@@ -1008,7 +1013,11 @@ export class TypeScriptBackend {
             if (!leadOwner.hasManagedSession(sessionId))
               throw new LeadReportNotDispatched("session-unavailable");
             checkAdmission();
-            return leadOwner.queueReport(sessionId, deviceId, text, admission[1]);
+            const reportId = admission[1];
+            const prior = reportId
+              ? this.#claudeBridge?.reportReceipt(sessionId, reportId)
+              : undefined;
+            return prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId);
           },
           (sessionId) =>
             leadOwner.queuedReports(sessionId) +
@@ -1139,6 +1148,7 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
             drainReturnedReports: (sessionId, save) =>
               claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {

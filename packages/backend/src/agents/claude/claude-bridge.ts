@@ -115,7 +115,6 @@ import type { WorkerObserver } from "../../orchestration-service";
 import {
   canOfferTerminalReport,
   ClaudeBridgeReportStore,
-  MAX_QUEUED_REPORTS,
   NATIVE_REPORT_RETRY_MS,
   recordTerminalReportMessages,
   type QueuedReport,
@@ -271,6 +270,7 @@ export interface BridgeLead {
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  ownedReportIds?(sessionId: string): ReadonlySet<string>;
   drainReturnedReports?(sessionId: string, save: StoreReturnedTerminalReports): boolean;
 }
 interface BridgeOptions {
@@ -677,7 +677,10 @@ export class ClaudeBridge {
     const row = this.#bindings.get(source.target.sessionId);
     if (!row || row.bindingId !== source.bindingId || source.reports.length === 0) return;
     const imported = new Set(source.reports.map((report) => report.id));
-    this.#retireReports(row, (report) => imported.has(report.id));
+    this.#reportStore.saveQueue(
+      row.bindingId,
+      this.#reportStore.queue(row.bindingId).filter(({ id }) => !imported.has(id)),
+    );
   }
   #save(): void {
     privateJson(path.join(this.root, "bindings-v1.json"), {
@@ -697,7 +700,13 @@ export class ClaudeBridge {
 
   #reportQueue(sessionId: string): QueuedReport[] {
     const row = this.#bindings.get(sessionId);
-    return row && !row.revoked ? this.#reportStore.queue(row.bindingId) : [];
+    return row && !row.revoked
+      ? this.#reportStore.queue(row.bindingId, () => this.#ownedReports(sessionId))
+      : [];
+  }
+
+  #ownedReports(sessionId: string): ReadonlySet<string> {
+    return this.options.lead?.ownedReportIds?.(sessionId) ?? new Set();
   }
 
   #retireReports(
@@ -2037,7 +2046,7 @@ export class ClaudeBridge {
     else this.#declined.delete(target.nativeId);
     this.#saveAuto();
     this.#connectionAttempts.delete(target.sessionId);
-    const connection = this.#newConnection(row, hello, returned);
+    const connection = this.#newConnection(row, hello);
     return {
       protocol: 1,
       bindingId: row.bindingId,
@@ -2141,6 +2150,11 @@ export class ClaudeBridge {
     return this.#reportQueue(sessionId).length;
   }
 
+  reportReceipt(sessionId: string, reportId: string): boolean | undefined {
+    const binding = this.#bindings.get(sessionId);
+    return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
+  }
+
   /**
    * Queues a report for a terminal Project Agent; its plugin takes it on its next poll and
    * submits it as a turn once the terminal is idle. True when it joined one still waiting.
@@ -2148,7 +2162,9 @@ export class ClaudeBridge {
   queueReport(sessionId: string, text: string, reportId?: string): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(row.bindingId, text, reportId);
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, () =>
+      this.#ownedReports(sessionId),
+    );
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2527,13 +2543,13 @@ export class ClaudeBridge {
               if (row.revoked || this.#bindings.get(row.target.sessionId) !== row)
                 throw new Error("stale-bridge-lease");
             },
-            (returned) => {
+            () => {
               this.#disconnect(row.target.sessionId);
               row.cliVersion = hello.cliVersion;
               this.#save();
               this.#writeCredential(row);
               this.#connectionAttempts.delete(row.target.sessionId);
-              const connection = this.#newConnection(row, hello, returned);
+              const connection = this.#newConnection(row, hello);
               return {
                 protocol: 1,
                 bindingId: row.bindingId,
@@ -2632,14 +2648,13 @@ export class ClaudeBridge {
           );
           for (const id of nativeTaken) nativeOffers?.delete(id);
         }
-        if (
-          connection.leadTools &&
-          connection.returnedReports &&
-          this.#reportQueue(sessionId).length < MAX_QUEUED_REPORTS
-        )
+        if (connection.returnedReports)
           connection.returnedReports = this.options.lead?.drainReturnedReports?.(
             sessionId,
-            (reports) => this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts),
+            (reports) =>
+              this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts, () =>
+                this.#ownedReports(sessionId),
+              ),
           );
         const reportCandidates = () =>
           (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
@@ -2888,11 +2903,7 @@ export class ClaudeBridge {
     }
   }
 
-  #newConnection(
-    row: Binding,
-    identity: ClaudeBridgeIdentity,
-    returnedReports?: boolean,
-  ): Connection {
+  #newConnection(row: Binding, identity: ClaudeBridgeIdentity): Connection {
     if (this.#terminalExitModels.delete(row.bindingId)) this.#saveTerminalExitModels();
     const connection: Connection = {
       leaseId: randomUUID(),
@@ -2905,7 +2916,7 @@ export class ClaudeBridge {
       terminalSubagentsObserved: false,
       gap: false,
       pending: null,
-      returnedReports,
+      returnedReports: true,
       pollActive: false,
       completed: new Map(),
       workerStarts: new ClaudeBridgeWorkerStarts(identity),

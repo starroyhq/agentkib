@@ -7,7 +7,6 @@ export const MAX_DOCUMENT_INLINE_DELIMITERS = 2_000;
 export const MAX_MARKDOWN_AST_NODES = 10_000;
 
 const UNICODE_PUNCTUATION = /\p{P}|\p{S}/u;
-const ENCODED_LINE_BREAK = /%(?:0[abcd]|85|c2%85|e2%80%a[89])/i;
 
 function isWhitespaceChar(ch: string | undefined): boolean {
   return (
@@ -69,33 +68,100 @@ export function sanitizeLocalPathForCopy(value: string): string {
   return out;
 }
 
+function parseHexByte(value: string, index: number): number {
+  if (index + 2 >= value.length || value[index] !== "%") return -1;
+  const hi = value.charCodeAt(index + 1);
+  const lo = value.charCodeAt(index + 2);
+  const hiVal =
+    hi >= 48 && hi <= 57
+      ? hi - 48
+      : hi >= 65 && hi <= 70
+        ? hi - 55
+        : hi >= 97 && hi <= 102
+          ? hi - 87
+          : -1;
+  const loVal =
+    lo >= 48 && lo <= 57
+      ? lo - 48
+      : lo >= 65 && lo <= 70
+        ? lo - 55
+        : lo >= 97 && lo <= 102
+          ? lo - 87
+          : -1;
+  return hiVal === -1 || loVal === -1 ? -1 : (hiVal << 4) | loVal;
+}
+
 /**
- * Extracts a safe local path from a Markdown link target. Any target containing literal or encoded
- * line breaks is rejected so it is rendered as plain text rather than a path chip.
+ * Decodes valid UTF-8 percent-encoded sequences into actual Unicode characters so line-break and
+ * control checks operate on decoded characters instead of raw URI bytes (for example `久` =
+ * `%E4%B9%85` ends with `%85` and is not U+0085 NEL). Malformed `%` escapes are left literal
+ * without skipping valid percent sequences elsewhere in the path.
+ */
+function decodePercentEncoded(raw: string): string {
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    let out = "";
+    for (let i = 0; i < raw.length;) {
+      const b0 = parseHexByte(raw, i);
+      if (b0 === -1) {
+        out += raw[i];
+        i += 1;
+        continue;
+      }
+      if (b0 <= 0x7f) {
+        out += String.fromCharCode(b0);
+        i += 3;
+        continue;
+      }
+      const seqBytes =
+        b0 >= 0xc2 && b0 <= 0xdf
+          ? 2
+          : b0 >= 0xe0 && b0 <= 0xef
+            ? 3
+            : b0 >= 0xf0 && b0 <= 0xf4
+              ? 4
+              : 0;
+      if (seqBytes > 0 && i + seqBytes * 3 <= raw.length) {
+        try {
+          out += decodeURIComponent(raw.slice(i, i + seqBytes * 3));
+          i += seqBytes * 3;
+          continue;
+        } catch {
+          // Malformed multi-byte sequence; fall through and keep literal '%'.
+        }
+      }
+      out += raw[i];
+      i += 1;
+    }
+    return out;
+  }
+}
+
+/**
+ * Extracts a safe local path from a Markdown link target. Line breaks are checked on actual
+ * decoded Unicode characters so valid UTF-8 paths (such as `久.md` -> `%E4%B9%85.md`) stay intact
+ * while literal or encoded line breaks are rejected and rendered as plain text.
  */
 export function extractSafeLocalPath(href: string | undefined): string | null {
   if (!href) return null;
   if (containsLineBreak(href)) return null;
-  const trimmed = href.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
-  if (ENCODED_LINE_BREAK.test(trimmed)) return null;
+  const leadingTrimmed = href.trimStart();
+  if (!leadingTrimmed || leadingTrimmed.startsWith("#")) return null;
 
-  let candidate: string;
-  if (/^file:\/\//i.test(trimmed)) {
-    const raw = trimmed.replace(/^file:\/\//i, "");
-    try {
-      candidate = decodeURIComponent(raw);
-    } catch {
-      candidate = raw;
-    }
+  let rawPath: string;
+  if (/^file:\/\//i.test(leadingTrimmed)) {
+    rawPath = leadingTrimmed.replace(/^file:\/\//i, "");
   } else {
     // Reject all other URI schemes (http, https, mailto, javascript, data, vbscript, etc.).
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(leadingTrimmed) && !/^[A-Za-z]:[\\/]/.test(leadingTrimmed)) {
       return null;
     }
-    candidate = trimmed;
+    rawPath = href;
   }
 
+  const candidate = decodePercentEncoded(rawPath);
   if (containsLineBreak(candidate)) return null;
   const cleaned = sanitizeLocalPathForCopy(candidate);
   return cleaned.trim() ? cleaned : null;

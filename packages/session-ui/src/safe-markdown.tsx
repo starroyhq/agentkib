@@ -238,9 +238,9 @@ const remarkPlugins = [remarkGfm, remarkAstBudgetGuard];
 const literalRemarkPlugins = [remarkGfm, remarkAstBudgetGuard, remarkLiteral];
 
 function safeUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (extractSafeLocalPath(trimmed)) return trimmed;
+  const leadingTrimmed = url.trimStart();
+  if (/^https?:\/\//i.test(leadingTrimmed)) return url.trim();
+  if (extractSafeLocalPath(url)) return url;
   return "";
 }
 

@@ -405,7 +405,7 @@ describe("ConversationTranscript", () => {
         {},
         {
           content:
-            "Open [guide](file:///Users/demo/docs/guide.md), [meeting notes](file:///tmp/meeting%20notes%20), and [README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
+            "Open [guide](file:///Users/demo/docs/guide.md), [meeting notes](file:///tmp/meeting%20notes%20), [久.md](久.md), and [README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
         },
       ),
     ];
@@ -455,6 +455,13 @@ describe("ConversationTranscript", () => {
     expect(trailingSpaceBtn).toHaveAttribute("data-local-path", "/tmp/meeting notes ");
     fireEvent.click(trailingSpaceBtn);
     await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("/tmp/meeting notes "));
+
+    const unicodeBtn = within(localBody as HTMLElement).getByRole("button", {
+      name: "Copy path: 久.md",
+    });
+    expect(unicodeBtn).toHaveAttribute("data-local-path", "久.md");
+    fireEvent.click(unicodeBtn);
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("久.md"));
     localView.unmount();
     writeText.mockClear();
 

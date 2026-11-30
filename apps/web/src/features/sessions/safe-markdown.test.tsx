@@ -302,15 +302,20 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     expect(tableView.container.querySelectorAll("tbody tr")).toHaveLength(65);
     cleanup();
 
-    // 4. Flat sibling list items pop before counting and stay depth 1 even at maxDepth=1.
+    // 4. Flat sibling list items and sibling nested items pop before counting.
     const siblingList = "- a\n- b\n- c";
     expect(exceedsMarkdownLimits(siblingList, MAX_MARKDOWN_LENGTH, 1)).toBe(false);
+    expect(exceedsMarkdownLimits("- p\n  - a\n  - b", MAX_MARKDOWN_LENGTH, 2)).toBe(false);
     const listView = render(<SafeMarkdown text={siblingList} locale="zh-CN" />);
     expect(listView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(listView.container.querySelectorAll("li")).toHaveLength(3);
     cleanup();
 
-    // Paired pathological counterexamples at maxDepth=1 must all be caught:
+    // Paired pathological counterexamples must all be caught:
+    // - Nested blockquote and sublist inside a list item (depth 3 > maxDepth 2)
+    expect(exceedsMarkdownLimits("- a\n  > - b", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
+    // - Indented code showing triple backticks does NOT open a fenced code block (depth 3 > maxDepth 2)
+    expect(exceedsMarkdownLimits("    ```\n> > > hi", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
     // - Lone CR nested list
     expect(exceedsMarkdownLimits("- a\r  - b", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
     // - Standalone unclosed backtick does not mask following emphasis nesting
@@ -318,6 +323,7 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     // - Properly closed code span IS skipped
     expect(exceedsMarkdownLimits("foo `**__bar__**` baz", MAX_MARKDOWN_LENGTH, 1)).toBe(false);
     // - Fenced code block inside a blockquote closes when the blockquote ends
+    expect(exceedsMarkdownLimits("> ```\n> code\n\n> > > deep", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
     expect(exceedsMarkdownLimits("> ```\n> code\n\n**__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(
       true,
     );
@@ -386,13 +392,17 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
     const text = [
       "[README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
       "[cr.md](file:///tmp/x%0Dwhoami)",
+      "[nel.md](file:///tmp/x%C2%85whoami)",
+      "[rel-nel.md](src/x%C2%85whoami)",
       "[ls.md](file:///tmp/x%E2%80%A8whoami)",
+      "[ps.md](file:///tmp/x%E2%80%A9whoami)",
       "[entity.md](src/x&#10;whoami)",
       "[rel.md](src/x%0Awhoami)",
       "[vt.md](file:///tmp/x%0Bwhoami)",
       "[ff.md](file:///tmp/x%0Cwhoami)",
       "[blank.md](file://%20%20)",
       "[malformed.md](file:///tmp/%ZZ%0Awhoami)",
+      "[malformed-nel.md](file:///tmp/%ZZ%C2%85whoami)",
     ].join(" ");
 
     try {
@@ -411,7 +421,7 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
     }
   });
 
-  it("strips control and bidi characters while preserving trailing spaces on valid POSIX paths", async () => {
+  it("strips control and bidi characters while preserving trailing spaces on valid POSIX paths and UTF-8 filenames like 久.md", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -423,7 +433,7 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
       render(
         <SessionPlatformProvider platform={desktopPlatform}>
           <SafeMarkdown
-            text="[notes](file:///tmp/a%1B[201~%07%E2%80%AEb.md) [meeting notes](file:///tmp/meeting%20notes%20)"
+            text="[notes](file:///tmp/a%1B[201~%07%E2%80%AEb.md) [meeting notes](file:///tmp/meeting%20notes%20) [久.md](久.md) [abs-jiu](/tmp/久.md) [file-jiu](file:///tmp/久.md) [关于.md](关于.md)"
             locale="zh-CN"
             allowLocalPathCopy
           />
@@ -440,6 +450,23 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
       expect(trailingSpaceButton).toHaveAttribute("title", "/tmp/meeting notes ");
       fireEvent.click(trailingSpaceButton);
       expect(writeText).toHaveBeenLastCalledWith("/tmp/meeting notes ");
+
+      // Standard UTF-8 for `久` is `%E4%B9%85` (trailing byte `%85`); must NOT be misclassified as NEL.
+      const relJiuButton = screen.getByRole("button", { name: "复制路径：久.md" });
+      expect(relJiuButton).toHaveAttribute("data-local-path", "久.md");
+      fireEvent.click(relJiuButton);
+      expect(writeText).toHaveBeenLastCalledWith("久.md");
+
+      const absJiuButtons = screen.getAllByRole("button", { name: "复制路径：/tmp/久.md" });
+      expect(absJiuButtons).toHaveLength(2);
+      fireEvent.click(absJiuButtons[0]);
+      expect(writeText).toHaveBeenLastCalledWith("/tmp/久.md");
+      fireEvent.click(absJiuButtons[1]);
+      expect(writeText).toHaveBeenLastCalledWith("/tmp/久.md");
+
+      const guanYuButton = screen.getByRole("button", { name: "复制路径：关于.md" });
+      fireEvent.click(guanYuButton);
+      expect(writeText).toHaveBeenLastCalledWith("关于.md");
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import type {
   DesktopNotificationSettings,
@@ -184,7 +184,7 @@ function NotificationSettingsEditor({
   const [pendingCount, setPendingCount] = useState(0);
   const [requestingPermission, setRequestingPermission] = useState(false);
   const confirmedRef = useRef(initialSettings);
-  const permissionVersion = useRef(0);
+  const permissionVersion = useRef({ requested: 0, confirmed: 0 });
   const policyVersion = useRef(0);
   const pendingRef = useRef(0);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
@@ -203,18 +203,31 @@ function NotificationSettingsEditor({
   const hasInvalidHoursRef = useRef(invalidHours);
   hasInvalidHoursRef.current = invalidHours;
 
+  const confirmSettings = useCallback((updated: DesktopNotificationSettings, version: number) => {
+    // A newer request can fail before observing permission. Only a reply can supersede evidence.
+    if (version < permissionVersion.current.confirmed) {
+      confirmedRef.current = { ...updated, permission: confirmedRef.current.permission };
+    } else {
+      permissionVersion.current.confirmed = version;
+      confirmedRef.current = updated;
+    }
+    return confirmedRef.current;
+  }, []);
+
   useEffect(() => {
     let active = true;
     let reading = false;
     const refreshPermission = () => {
-      const version = ++permissionVersion.current;
+      const version = ++permissionVersion.current.requested;
       void bridge
         .status()
         .then(({ permission }) => {
-          if (!active || version !== permissionVersion.current) return;
-          confirmedRef.current = { ...confirmedRef.current, permission };
+          if (!active) return;
+          const confirmed = confirmSettings({ ...confirmedRef.current, permission }, version);
           setSettings((current) =>
-            current.permission === permission ? current : { ...current, permission },
+            current.permission === confirmed.permission
+              ? current
+              : { ...current, permission: confirmed.permission },
           );
         })
         .catch(() => undefined);
@@ -227,17 +240,13 @@ function NotificationSettingsEditor({
     const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
-      const version = ++permissionVersion.current;
+      const version = ++permissionVersion.current.requested;
       const policyReadVersion = policyVersion.current;
       void Promise.all([bridge.status().catch(() => undefined), readPhoneAvailable()])
         .then(([latest, latestPhoneAvailable]) => {
           if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
           if (latest && policyReadVersion === policyVersion.current) {
-            const current =
-              version === permissionVersion.current
-                ? latest
-                : { ...latest, permission: confirmedRef.current.permission };
-            confirmedRef.current = current;
+            const current = confirmSettings(latest, version);
             setSettings(current);
             setHoursDraft(current.policy.quietHours);
           }
@@ -254,7 +263,7 @@ function NotificationSettingsEditor({
       stopForeground();
       stopPermission?.();
     };
-  }, [bridge, initialSettings.permission]);
+  }, [bridge, confirmSettings, initialSettings.permission]);
 
   const enqueue = (task: () => Promise<void>) => {
     policyVersion.current += 1;
@@ -272,14 +281,6 @@ function NotificationSettingsEditor({
       .catch(() => undefined);
   };
 
-  const confirmSettings = (updated: DesktopNotificationSettings, version: number) => {
-    confirmedRef.current =
-      version === permissionVersion.current
-        ? updated
-        : { ...updated, permission: confirmedRef.current.permission };
-    return confirmedRef.current;
-  };
-
   const commitPatch = (row: RowKey, patch: DesktopNotificationSettingsPatch) => {
     setFailedRow(null);
     setSettings((current) => applyOptimisticPatch(current, patch));
@@ -288,7 +289,7 @@ function NotificationSettingsEditor({
     }
     enqueue(async () => {
       try {
-        const version = ++permissionVersion.current;
+        const version = ++permissionVersion.current.requested;
         const updated = confirmSettings(await bridge.update(patch), version);
         if (!mountedRef.current) return;
         if (pendingRef.current === 1) {
@@ -319,9 +320,9 @@ function NotificationSettingsEditor({
       setRequestingPermission(true);
       enqueue(async () => {
         try {
-          const saveVersion = ++permissionVersion.current;
+          const saveVersion = ++permissionVersion.current.requested;
           confirmSettings(await bridge.update({ desktopEnabled: true }), saveVersion);
-          const promptVersion = ++permissionVersion.current;
+          const promptVersion = ++permissionVersion.current.requested;
           const prompted = confirmSettings(await bridge.requestPermission(), promptVersion);
           if (!mountedRef.current) return;
           if (pendingRef.current === 1) {

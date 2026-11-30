@@ -372,6 +372,32 @@ describe("desktop notification settings", () => {
     expect(screen.getByRole("button", { name: "Open System Settings" })).toBeTruthy();
   });
 
+  it("applies an in-flight authorization when an unrelated policy save fails", async () => {
+    const { emitPermissionChanged, status, update } = fixture({
+      permission: "not-determined",
+      desktopEnabled: true,
+      failWrite: true,
+    });
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    const awaySwitch = screen.getByRole("switch", { name: "Push only when away" });
+    const before = await status.mock.results[0]!.value;
+    const permissionRead = deferred<DesktopNotificationSettings>();
+    status.mockReturnValueOnce(permissionRead.promise);
+    act(emitPermissionChanged);
+
+    fireEvent.click(awaySwitch);
+    await screen.findByText("Save failed");
+    expect(update).toHaveBeenCalledExactlyOnceWith({ onlyAway: false });
+    expect(awaySwitch.getAttribute("aria-checked")).toBe("true");
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => permissionRead.resolve({ ...before, permission: "authorized" }));
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(awaySwitch.getAttribute("aria-checked")).toBe("true");
+  });
+
   it("keeps explicit permission when an earlier event finishes during the save", async () => {
     const { emitPermissionChanged, requestPermission, status, update } = fixture({
       permission: "not-determined",

@@ -177,20 +177,46 @@ describe("Worker review state", () => {
   it("matches the awaited role and distinguishes separate exchanges on one Worker", () => {
     const left = started(open({}, "x-8855ade1"));
     const right = started(open({}, "x-8855ade2"));
-    const reply = verdict(left, { result: "approve", head: "head-one" });
-    expect(closeTurn(right, reply, { requestIds: [left.delivery.requestId] })).toMatchObject({
+    const leftReply = verdict(left, { result: "approve", head: "head-one" });
+    const rightReply = verdict(right, { result: "approve", head: "head-one" });
+    expect(left.delivery.requestId).not.toBe(right.delivery.requestId);
+    expect(closeTurn(right, leftReply, { requestIds: [left.delivery.requestId] })).toMatchObject({
       observation: "unrelated",
       review: right,
     });
-    expect(closeTurn(left, reply, { laneId: author.laneId })).toMatchObject({
+    expect(closeTurn(left, rightReply, { requestIds: [right.delivery.requestId] })).toMatchObject({
       observation: "unrelated",
       review: left,
     });
-    expect(closeTurn(left, reply, { requestIds: [], alsoDirectTask: true })).toMatchObject({
+    expect(closeTurn(left, leftReply, { laneId: author.laneId })).toMatchObject({
+      observation: "unrelated",
+      review: left,
+    });
+    const leftTurn = closeTurn(left, leftReply, {
+      turnKey: "left-native-turn",
+      requestIds: [],
+      alsoDirectTask: true,
+    });
+    const rightTurn = closeTurn(right, rightReply, { turnKey: "right-native-turn" });
+    expect(leftTurn).toMatchObject({
       observation: "finished",
       report: "ordinary",
-      review: { outcome: "approved" },
+      review: {
+        exchange: left.exchange,
+        outcome: "approved",
+        conclusions: [{ turnKey: "left-native-turn" }],
+      },
     });
+    expect(rightTurn).toMatchObject({
+      observation: "finished",
+      report: "suppress",
+      review: {
+        exchange: right.exchange,
+        outcome: "approved",
+        conclusions: [{ turnKey: "right-native-turn" }],
+      },
+    });
+    expect(leftTurn.review.terminalReport?.id).not.toBe(rightTurn.review.terminalReport?.id);
   });
 
   it("ends on a mismatching head, escalates immediately, and stays quiet on cancellation", () => {

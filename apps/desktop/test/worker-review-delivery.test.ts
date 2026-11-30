@@ -12,6 +12,7 @@ import {
 import {
   createWorkerReview,
   finishWorkerReview,
+  observeWorkerReviewEnd,
   observeWorkerReviewStart,
   reviewRequestId,
 } from "../../../packages/backend/src/worker-review/state";
@@ -60,9 +61,27 @@ function fixture(initial = firstReview()) {
     report: vi.fn<ReviewDeliveryOptions["report"]>().mockResolvedValue(undefined),
     now: () => time,
   };
+  const complete = (turnKey: string, verdict: Record<string, unknown>) => {
+    const current = structuredClone(latest);
+    const block = JSON.stringify({ exchange: current.exchange, round: current.round, ...verdict });
+    const result = observeWorkerReviewEnd(
+      current,
+      {
+        laneId: current.participants[current.waitingFor].laneId,
+        turnKey,
+        requestIds: [current.delivery.requestId],
+        status: "completed",
+        reply: `Review reply\n\n\`\`\`agentkib\n${block}\n\`\`\``,
+      },
+      time,
+    );
+    expect(store.replace(current, result.review)).toBe(true);
+    return result;
+  };
   return {
     store,
     options,
+    complete,
     start: () => new WorkerReviewDeliveryPump(store, options),
     advance: (ms: number) => (time += ms),
     current: () => structuredClone(latest),
@@ -95,24 +114,74 @@ describe("Worker review delivery", () => {
     expect(f.options.dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it("holds manual pause and authorization changes but keeps working through the lead usage limit", async () => {
-    const f = fixture();
-    const pump = f.start();
-    for (const pause of ["user-paused", "authorization-changed"] as const) {
+  it.each(["user-paused", "authorization-changed"] as const)(
+    "records an in-flight verdict while %s and dispatches the saved follow-up once after resuming",
+    async (pause) => {
+      const f = fixture();
+      const pump = f.start();
+      await pump.run();
+      const queued = f.current();
+      const running = observeWorkerReviewStart(queued, reviewer.laneId, queued.delivery.id, now);
+      expect(f.store.replace(queued, running)).toBe(true);
+
       f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause });
       await pump.run();
       expect(f.current().hold).toBe(pause);
-      expect(f.options.dispatch).not.toHaveBeenCalled();
-    }
-    f.options.preflight.mockResolvedValue({
-      state: "ready",
-      busy: false,
-      pause: "lead-usage-limit",
-    });
-    await pump.run();
-    expect(f.current().hold).toBeUndefined();
-    expect(f.options.dispatch).toHaveBeenCalledExactlyOnceWith(expect.anything(), reviewer, "send");
-  });
+      const result = f.complete("review-during-pause", {
+        result: "changes",
+        count: 1,
+        head: "original-head",
+      });
+      expect(result).toMatchObject({ observation: "advanced", report: "suppress" });
+      await pump.run();
+      expect(f.current()).toMatchObject({
+        hold: pause,
+        waitingFor: "author",
+        conclusions: [{ result: "changes", count: 1 }],
+        delivery: { requestId: result.review.delivery.id, status: "pending" },
+      });
+      expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+      expect(f.options.report).not.toHaveBeenCalled();
+
+      f.options.preflight.mockResolvedValue({
+        state: "ready",
+        busy: false,
+        pause: "lead-usage-limit",
+      });
+      await pump.run();
+      await pump.run();
+      expect(f.current().hold).toBeUndefined();
+      expect(
+        f.options.dispatch.mock.calls.map(([review, participant, placement]) => [
+          review.delivery.requestId,
+          participant.laneId,
+          placement,
+        ]),
+      ).toEqual([
+        [queued.delivery.id, reviewer.laneId, "send"],
+        [result.review.delivery.id, author.laneId, "send"],
+      ]);
+
+      expect(f.complete("author-fix", { result: "fixed", head: "fixed-head" }).report).toBe(
+        "suppress",
+      );
+      await pump.run();
+      expect(f.options.dispatch.mock.calls[2]).toEqual([
+        expect.objectContaining({ waitingFor: "reviewer", round: 2, head: "fixed-head" }),
+        reviewer,
+        "send",
+      ]);
+      expect(f.options.report).not.toHaveBeenCalled();
+      f.complete("review-approval", { result: "approve", head: "fixed-head" });
+      await pump.run();
+      await pump.run();
+      expect(f.options.report).toHaveBeenCalledTimes(1);
+      expect(f.current()).toMatchObject({
+        outcome: "approved",
+        terminalReport: { delivered: true },
+      });
+    },
+  );
 
   it("does not record an acceptance over a native start that occurred during dispatch", async () => {
     const f = fixture();
@@ -148,6 +217,33 @@ describe("Worker review delivery", () => {
       requestId: initial.delivery.id,
       status: "queued",
     });
+  });
+
+  it("continues an unknown delivery upon observing the original native start without resending", async () => {
+    const f = fixture();
+    const pump = f.start();
+    f.options.dispatch.mockResolvedValue({ outcome: "unknown" });
+    await pump.run();
+    f.advance(20_000);
+    await pump.run();
+    const unknown = f.current();
+    const requestId = unknown.delivery.requestId;
+    expect(unknown.delivery.status).toBe("unknown");
+    expect(f.options.readReceipt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ delivery: expect.objectContaining({ requestId }) }),
+      reviewer,
+    );
+    expect(observeWorkerReviewStart(unknown, reviewer.laneId, "unrelated", now + 20_000)).toBe(
+      unknown,
+    );
+    const running = observeWorkerReviewStart(unknown, reviewer.laneId, requestId, now + 20_000);
+    expect(f.store.replace(unknown, running)).toBe(true);
+    f.complete("review-started-after-timeout", { result: "approve" });
+    await pump.run();
+    await pump.run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.options.report).toHaveBeenCalledTimes(1);
+    expect(f.current()).toMatchObject({ outcome: "approved", terminalReport: { delivered: true } });
   });
 
   it("waits for a pending receipt even when the dispatch response said not dispatched", async () => {

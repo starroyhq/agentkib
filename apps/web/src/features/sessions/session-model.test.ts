@@ -2,12 +2,38 @@ import { describe, expect, it } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
 
 import {
+  createHistoryPagination,
   isValidMessage,
   mergeLatestPage,
   mergePersistedHistory,
   mergeOrderedPersistedHistory,
   mergeNativeCoverage,
+  recordLatestHistoryPage,
 } from "@agentkib/conversation-state";
+
+it("protects a proved HTTP row while allowing a matching confirmed update", () => {
+  const current = {
+    id: "native-reply",
+    kind: "agent-message" as const,
+    turn_id: "turn",
+    content: "Verified current history",
+    attachment_count: 0,
+    truncated: false,
+    block_identity: {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text" as const,
+    },
+  };
+  const historyPagination = createHistoryPagination();
+  recordLatestHistoryPage(historyPagination, { events: [current], warnings: [] });
+  const unproved = { ...current, block_identity: undefined, content: "Earlier stream overlay" };
+  const coverage = { authoritativeTurnIds: ["turn"], removedTurnIds: [], historyPagination };
+  expect(mergeNativeCoverage([current], { ...coverage, items: [unproved] })).toEqual([current]);
+  const update = { ...current, content: "Confirmed amendment in the same generation" };
+  expect(mergeNativeCoverage([current], { ...coverage, items: [update] })).toEqual([update]);
+});
 
 describe("ordered persisted history", () => {
   const row = (id: string): ConversationEvent => ({

@@ -1034,6 +1034,112 @@ describe("desktop embedded conversation", () => {
       return fixture;
     }
 
+    it.each(["answer", "approve"] as const)(
+      "keeps a missing approval receipt on its card after a second %s receipt goes missing",
+      async (secondKind) => {
+        const approval = (requestId: string | number): Live["approvals"][number] => ({
+          requestId,
+          turnId: "shared-turn",
+          method: "claude/can_use_tool",
+          toolName: "Bash",
+          input: { command: "echo fixture" },
+          availableDecisions: ["allow", "deny"],
+          supported: true,
+        });
+        const data: Live = {
+          ...live(),
+          executionLocation: "agentkib",
+          status: "awaiting-approval",
+          turnId: "shared-turn",
+          approvals: secondKind === "approve" ? [approval(17), approval("17")] : [approval(17)],
+          questions:
+            secondKind === "answer"
+              ? [
+                  {
+                    requestId: 17,
+                    turnId: "shared-turn",
+                    supported: true,
+                    questions: [
+                      {
+                        id: "question",
+                        question: "Which fixture option?",
+                        options: [{ label: "Option B" }],
+                        multiSelect: false,
+                        allowCustom: false,
+                      },
+                    ],
+                  },
+                ]
+              : [],
+        };
+        const writes: { kind: string; body: Record<string, unknown> }[] = [];
+        const reads: string[] = [];
+        const posted = [deferred<void>(), deferred<void>()];
+        const reading = [deferred<void>(), deferred<void>()];
+        const replies = [
+          deferred<DesktopConversationResponse>(),
+          deferred<DesktopConversationResponse>(),
+        ];
+        const fixture = await open(data, "en-US", false, ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path === "approve" || path === "answer") {
+              const index = writes.length;
+              writes.push({ kind: path, body: body as Record<string, unknown> });
+              posted[index]?.resolve();
+              return { status: 504, body: { error: "outcome_unknown", controlOutcome: "unknown" } };
+            }
+            if (path.startsWith("requests/")) {
+              const requestId = path.slice("requests/".length);
+              reads.push(requestId);
+              const index = writes.findIndex((entry) => entry.body.requestId === requestId);
+              if (index >= 0) {
+                reading[index]?.resolve();
+                return replies[index]!.promise;
+              }
+            }
+            return original(path, body);
+          });
+        });
+        const card = () => screen.getByRole("region");
+        const action = (label: string) => within(card()).getByRole("button", { name: label });
+        async function missingReceipt(index: number, label: string) {
+          expect(action(label)).toBeEnabled();
+          await act(async () => {
+            fireEvent.click(action(label));
+            await posted[index]!.promise;
+          });
+          await act(async () => {
+            fixture.controlChanged();
+            await reading[index]!.promise;
+            replies[index]!.resolve({
+              status: 200,
+              body: { found: false, requestId: writes[index]!.body.requestId },
+            });
+          });
+          expect(within(card()).getByText("Outcome unconfirmed")).toBeVisible();
+          expect(
+            within(card())
+              .queryAllByRole("button", { name: label })
+              .every((button) => button.hasAttribute("disabled")),
+          ).toBe(true);
+        }
+        await missingReceipt(0, "Allow");
+        fireEvent.click(action("Next"));
+        await missingReceipt(1, secondKind === "answer" ? "Option B" : "Allow");
+        fireEvent.click(action("Previous"));
+        expect(within(card()).getByText("Outcome unconfirmed")).toBeVisible();
+        expect(within(card()).queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+        expect(writes.map(({ kind, body }) => [kind, body.approvalId ?? body.questionId])).toEqual([
+          ["approve", 17],
+          [secondKind, secondKind === "answer" ? 17 : "17"],
+        ]);
+        const originalIds = writes.map(({ body }) => body.requestId);
+        expect(new Set(originalIds).size).toBe(2);
+        expect(new Set(reads)).toEqual(new Set(originalIds));
+      },
+    );
+
     async function returnToTerminal(
       available: boolean | undefined,
       release: (body: ManagedActionBody) => Promise<DesktopConversationResponse>,

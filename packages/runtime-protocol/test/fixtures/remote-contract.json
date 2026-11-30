@@ -2065,6 +2065,7 @@
         }
       }
     },
+    "workerQueuePaused": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,

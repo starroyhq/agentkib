@@ -103,4 +103,37 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(dot?.className).toContain("bg-destructive-icon");
     expect(screen.getByRole("button", { name: "已断线" })).toBeInTheDocument();
   });
+
+  it("renders the quota status next to the connection dot and clears it on session change", () => {
+    doubles.session.live = {
+      ...doubles.session.live!,
+      status: "idle",
+      usageLimit: {
+        agent: "claude-code",
+        resetsAt: null,
+        kind: "weekly",
+        scope: null,
+        message: "private detail",
+        continueAt: null,
+        manual: "off",
+        autoContinues: 0,
+      },
+    };
+    const tools = () => (
+      <ConversationWindowTools
+        filesOpen={false}
+        onFilesOpenChange={vi.fn()}
+        onStatusInToolbarChange={vi.fn()}
+      />
+    );
+    const view = render(tools());
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(/^额度已用完$/);
+    expect(status.closest("[data-session-window-status-slot]")).not.toBeNull();
+    expect(host.querySelector("[data-connection-tone]")).toBeInTheDocument();
+
+    doubles.session.live = { ...doubles.session.live!, sessionId: "previous-session" };
+    view.rerender(tools());
+    expect(screen.queryByText("额度已用完")).not.toBeInTheDocument();
+  });
 });

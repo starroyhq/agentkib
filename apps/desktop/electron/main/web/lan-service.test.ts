@@ -4,7 +4,7 @@ import { ConversationHub } from "../conversation-hub";
 import { RuntimeRequestError } from "../runtime-host";
 import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request, Server } from "node:http";
@@ -628,6 +628,64 @@ describe("hosted LAN transport", () => {
       deviceId,
       authorizationSource: "lan-pairing-reset",
     });
+  });
+  it("ends LAN access and in-flight reads when disabling cannot save the damaged snapshot", async () => {
+    await bootstrap();
+    const deviceId = await pair();
+    const { config } = await service.request({ operation: "status" });
+    const configuration = join(dir, "web-access.json");
+    const broken = Buffer.from('{"credentials":');
+    let startRead!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      startRead = resolve;
+    });
+    let finishRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      finishRead = resolve;
+    });
+
+    const stream = await changeDuringStream(async () => {
+      runtime.mockImplementationOnce(async () => {
+        startRead();
+        await readGate;
+        return { events: [] };
+      });
+      const read = http("/catalog");
+      let duringShutdown: Awaited<typeof read> | undefined;
+      managed.mockImplementationOnce(async () => {
+        finishRead();
+        duringShutdown = await read;
+        return {};
+      });
+      try {
+        await readStarted;
+        await writeFile(configuration, broken);
+        await expect(
+          service.request({ operation: "configure", ...config, enabled: false }),
+        ).rejects.toThrow(REMOTE_ERROR_CODES.invalidSavedConfiguration);
+        expect(duringShutdown).toMatchObject({
+          status: 401,
+          data: { error: REMOTE_ERROR_CODES.accessEnded },
+        });
+      } finally {
+        finishRead();
+        await read.catch(() => undefined);
+      }
+    });
+    expect(stream).toContain("event: access-ended");
+    expect(await service.request({ operation: "status" })).toMatchObject({
+      running: false,
+      devices: [],
+      config: { enabled: false },
+      error: REMOTE_ERROR_CODES.invalidSavedConfiguration,
+    });
+    expect(managed).toHaveBeenCalledExactlyOnceWith({
+      operation: "schedule-invalidate",
+      deviceId,
+      authorizationSource: "lan-pairing-reset",
+    });
+    await expect(http("/access")).rejects.toMatchObject({ code: "ECONNREFUSED" });
+    expect(await readFile(configuration)).toEqual(broken);
   });
   it("restores only its own persisted backend-bound bearer credentials", async () => {
     await bootstrap();

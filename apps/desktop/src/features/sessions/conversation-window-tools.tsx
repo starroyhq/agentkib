@@ -9,6 +9,7 @@ import {
   resolveSessionProvider,
   SessionActivityButton,
   sessionConnectionPanels,
+  sessionTurnStatusLabel,
   useSessionPlatform,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -89,6 +90,10 @@ export function ConversationWindowTools({
   }, [selected]);
   const status = sessionDisplayState(session);
   const reconnecting = session.streamReconnecting && !session.error;
+  const turnLabel =
+    session.online && !reconnecting && session.live?.sessionId === selected
+      ? sessionTurnStatusLabel(locale, session.live)
+      : null;
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const banner = sessionConnectionBanner(session);
   const connectionBanner = banner?.connection ? banner : null;
@@ -128,6 +133,14 @@ export function ConversationWindowTools({
         : "bg-[var(--green)]";
   return (
     <>
+      {slots.status &&
+        turnLabel &&
+        createPortal(
+          <span role="status" className="min-w-0 truncate text-xs text-muted-foreground">
+            {turnLabel}
+          </span>,
+          slots.status,
+        )}
       {slots.files && access?.status === "approved" && access.device?.files
         ? createPortal(
             <Button

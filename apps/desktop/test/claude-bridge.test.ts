@@ -188,7 +188,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         accept: (returned: boolean) => void,
       ) => {
         claim.assertAuthorized();
-        accept(true);
+        accept(false);
       },
     });
     await f.reconnect();
@@ -429,23 +429,17 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(await f.manage("bridge-status")).toMatchObject({ hasBinding: true, connected: true });
   });
 
-  it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
+  it("preserves a whole returned batch and respects the native report size", () => {
     const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
-    const receipts = new Map([
-      [report.id, false],
-      [report.mergedIds[0]!, true],
-    ]);
     const overlapping = { ...report, id: randomUUID() };
     const long = { id: randomUUID(), text: "字".repeat(17_000) };
-    expect(appendReturnedTerminalReports([], receipts, [report, overlapping, long], false)).toEqual(
-      {
-        queue: [],
-        moved: new Set([report]),
-        remaining: false,
-      },
-    );
-    expect(appendReturnedTerminalReports([], receipts, [overlapping, long], true)).toEqual({
-      queue: [long],
+    expect(appendReturnedTerminalReports([], [report, overlapping, long], false)).toEqual({
+      queue: [report],
+      moved: new Set([report]),
+      remaining: false,
+    });
+    expect(appendReturnedTerminalReports([report], [overlapping, long], true)).toEqual({
+      queue: [report, long],
       moved: new Set([long]),
       remaining: false,
     });

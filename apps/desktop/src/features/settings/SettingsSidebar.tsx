@@ -129,7 +129,7 @@ const searchEntries: Array<{
     section: "sessions",
     target: "sessions-continuation",
     label: "settings.usageLimitAutoContinue",
-    keywords: ["settings.sessionContinuation", "settings.usageLimitAutoContinueHint"],
+    keywords: ["settings.sessionContinuation"],
   },
   {
     section: "sessions",

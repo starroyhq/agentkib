@@ -65,48 +65,32 @@ const notices = () =>
     .join("\n");
 
 describe("Devin composer notices", () => {
-  it("explains a usage limit Devin met, with no continue to choose", () => {
-    state.session.live = live({
-      usageLimit: {
+  it.each([false, true])(
+    "keeps Devin's composer usable without quota controls (%s)",
+    (scheduled) => {
+      const resetsAt = scheduled ? Date.now() + 3_600_000 : null;
+      const usageLimit = {
         agent: "devin",
-        resetsAt: null,
-        kind: null,
+        resetsAt,
+        kind: "weekly",
         scope: null,
-        message: "Your daily usage quota has been exhausted.",
-        continueAt: null,
-        manual: "reset-unknown",
+        message: "Your weekly usage quota has been exhausted.",
+        continueAt: resetsAt,
+        manual: scheduled ? null : "reset-unknown",
         autoContinues: 0,
-      },
-    });
-    render(<SessionReader />);
-    expect(notices()).toContain("You've hit your usage limit. Try again later.");
-    expect(screen.queryByRole("button", { name: /continue automatically/i })).toBeNull();
-  });
-
-  it("offers to turn off the continue armed for Devin's reset, and to arm it again", () => {
-    const resetsAt = Date.now() + 3_600_000;
-    const limit = {
-      agent: "devin",
-      resetsAt,
-      kind: "weekly",
-      scope: null,
-      message: "Your weekly usage quota has been exhausted.",
-      continueAt: resetsAt + 30_000,
-      manual: null,
-      autoContinues: 0,
-    };
-    state.session.live = live({ usageLimit: limit });
-    const view = render(<SessionReader />);
-    expect(notices()).toContain("continues automatically after the reset");
-    fireEvent.click(screen.getByRole("button", { name: "Don't continue automatically" }));
-    expect(state.session.runSessionAction).toHaveBeenCalledWith("usage-limit-cancel");
-    view.unmount();
-    // After a restart of AgentKib the person continues, or arms it again.
-    state.session.live = live({ usageLimit: { ...limit, continueAt: null, manual: "restarted" } });
-    render(<SessionReader />);
-    fireEvent.click(screen.getByRole("button", { name: "Continue automatically after the reset" }));
-    expect(state.session.runSessionAction).toHaveBeenCalledWith("usage-limit-continue");
-  });
+      };
+      state.session.live = live({ usageLimit });
+      render(<SessionReader />);
+      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+        target: { value: "A new message" },
+      });
+      expect(screen.queryByText(/limit|continue.*reset/i)).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /continue automatically/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Send$/ })).toBeEnabled();
+    },
+  );
 
   it("uses feedback for the current turn without carrying recovery across sessions or providers", () => {
     state.session.live = live({

@@ -10,12 +10,14 @@ import {
   rmSync,
   statSync,
   truncateSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -58,6 +60,8 @@ function fixture(
     isSessionObserved?: (id: string) => boolean;
     registerWorkers?: boolean;
     quitSettings?: boolean;
+    quitContinuationPending?: (sessionId: string) => boolean;
+    onState?: (sessionId: string, live: Record<string, unknown>) => void;
     quitTranscript?: "long" | "invalid" | "steered";
     quitProbeUnavailable?: () => boolean;
     changeHistoryDuringResume?: boolean;
@@ -170,9 +174,14 @@ if (process.env.AUTO_EXTERNAL === "1") {
           modelUsage: { "synthetic-model": { contextWindow: 100 } } });
       };
       if (["hold result", "Continue the interrupted task."].includes(frame.message.content)) {
-        const timer = setInterval(() => {
-          if (fs.existsSync(process.env.AUTO_RESULT_GATE)) { clearInterval(timer); finish(); }
-        }, 10).unref();
+        const gate = process.env.AUTO_RESULT_GATE;
+        const release = () => {
+          if (!fs.existsSync(gate)) return;
+          watcher.close();
+          finish();
+        };
+        const watcher = fs.watch(require("node:path").dirname(gate), { persistent: false }, release);
+        release();
       } else finish();
     }
   });
@@ -254,7 +263,10 @@ child.on("exit", (code) => process.exit(code ?? 1));
       {
         publish: (id, type, _payload, live) => {
           events.push({ id, type, live });
-          if (type === "state") for (const listener of stateListeners) listener(id, live);
+          if (type === "state") {
+            options.onState?.(id, live);
+            for (const listener of stateListeners) listener(id, live);
+          }
         },
         alias: () => undefined,
       },
@@ -878,7 +890,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     });
 
     it("keeps the accepted quit continuation when reopening the paused queue fails", async () => {
-      const f = fixture({ quitSettings: true });
+      const f = fixture({ quitSettings: true, quitContinuationPending: () => true });
       const { id, nativeId } = f.create();
       const turnId = await running(f, id);
       await expect(f.control(id, "queue-add", { text: "Already queued" })).resolves.toMatchObject({
@@ -920,13 +932,45 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toEqual([turnId, requestId]);
     });
 
-    it("resumes the same native session only once, with its model and permissions, ahead of the original queue", async () => {
-      const f = fixture({ quitSettings: true });
+    it("holds the scheduler behind an automatic quit ticket and resumes the same native session once", async () => {
+      let pendingTicketSession: string | undefined;
+      const results = new Map<string, ReturnType<typeof deferred>>();
+      const f = fixture({
+        quitSettings: true,
+        quitContinuationPending: (sessionId) => sessionId === pendingTicketSession,
+        onState: (_sessionId, state) => {
+          if (state.status === "idle" && state.lastOutcome === "succeeded")
+            results.get(String(state.turnId))?.resolve();
+        },
+      });
       const { id, nativeId } = f.create();
-      const turnId = await running(f, id);
-      await expect(f.control(id, "queue-add", { text: "already waiting" })).resolves.toMatchObject({
+      const turnId = randomUUID();
+      const config = path.join(f.root, "home", ".claude");
+      const transcriptPath = path.join(config, `${nativeId}.jsonl`);
+      const recorded = deferred();
+      const checkNativeInput = () => {
+        if (existsSync(transcriptPath) && readFileSync(transcriptPath, "utf8").includes(turnId))
+          recorded.resolve();
+      };
+      const watchNativeInput = watch(config, { persistent: false }, checkNativeInput);
+      try {
+        await expect(
+          f.control(id, "send", { requestId: turnId, text: "hold result" }),
+        ).resolves.toMatchObject({ accepted: true });
+        checkNativeInput();
+        await recorded.promise;
+      } finally {
+        watchNativeInput.close();
+      }
+      await expect(f.owner.quitCandidate(id)).resolves.toEqual({ turnId });
+      const queued = (await f.control(id, "queue-add", { text: "already waiting" })) as {
+        accepted: boolean;
+        queuedSubmission: { requestId: string };
+      };
+      expect(queued).toMatchObject({
         accepted: true,
       });
+      const queueRequestId = queued.queuedSubmission.requestId;
       const turnEnded = vi.fn();
       f.owner.observeWorkers({ isWorker: () => true, waiting: vi.fn(), turnEnded });
       const transcript = updateNativeHistoryAtStop(f, nativeId, {
@@ -936,62 +980,75 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const allowOrdinaryCommands = f.closeCommands();
       const evidence = await f.owner.interruptForQuit(id, turnId);
       allowOrdinaryCommands();
-      expect(evidence).toBeDefined();
+      expect(evidence).toMatchObject({ resumeQueue: true });
       expect(f.runner(nativeId).hasWorker).toBe(false);
       expect(turnEnded).not.toHaveBeenCalled();
       expect(readFileSync(transcript, "utf8")).toContain("Last progress before exit");
+      pendingTicketSession = id;
       await expect(f.owner.request({ operation: "schedule-list" })).resolves.toMatchObject({
         sessions: [expect.objectContaining({ sessionId: id, paused: true, next: null })],
       });
       const owner = await f.reopen();
       await expect(owner.checkAfterQuit(id, evidence!)).resolves.toBe(true);
       const requestId = randomUUID();
-      await expect(owner.resumeAfterQuit(id, evidence!, requestId, continuation)).resolves.toBe(
-        "continued",
-      );
-      await expect(owner.resumeAfterQuit(id, evidence!, requestId, continuation)).resolves.toBe(
-        "skipped",
-      );
-      const candidate = () => owner.request({ operation: "schedule-list" });
-      await expect(candidate()).resolves.toMatchObject({
-        sessions: [expect.objectContaining({ sessionId: id, paused: false, next: null })],
+      const continued = deferred();
+      results.set(requestId, continued);
+      const queuedFinished = deferred();
+      results.set(queueRequestId, queuedFinished);
+      const invoke = vi.fn((input: unknown) => owner.request(input));
+      const scheduler = new ClaudeHostScheduler(invoke);
+      const unregister = scheduler.register({
+        owns: (deviceId) => deviceId === "agentkib-local-owner",
+        authorize: async () => undefined,
+        reserve: () => true,
+        release: () => undefined,
+        settled: async () => undefined,
       });
-      expect(f.frames().findLast((frame) => frame.started)).toMatchObject({
-        args: expect.arrayContaining([
-          `--resume=${nativeId}`,
-          "--model",
-          "synthetic-model",
-          "--permission-mode",
-          "default",
-        ]),
-      });
+      clearInterval((scheduler as unknown as { timer?: ReturnType<typeof setInterval> }).timer);
       const prompts = () => f.frames().filter((frame) => frame.type === "user");
-      await expect.poll(() => prompts().map((frame) => frame.uuid)).toEqual([turnId, requestId]);
-      writeFileSync(f.resultGate, "");
-      const nextCandidate = async () => {
-        const result = (await candidate()) as {
-          sessions: Array<{ next: { itemId: string; requestId: string } | null }>;
-        };
-        return result.sessions[0]?.next;
-      };
-      await expect.poll(nextCandidate).toMatchObject({
-        kind: "queue",
-      });
-      const next = (await nextCandidate())!;
-      const prepared = (await f.control(id, "schedule-prepare", next)) as {
-        permitId: string;
-        expectedRevision: number;
-      };
-      await expect(
-        f.control(id, "schedule-dispatch", {
-          ...next,
-          permitId: prepared.permitId,
-          expectedRevision: prepared.expectedRevision,
-        }),
-      ).resolves.toMatchObject({ accepted: true });
-      await expect
-        .poll(() => prompts().map((frame) => frame.uuid))
-        .toEqual([turnId, requestId, next.requestId]);
+      try {
+        const ticketWaiting = deferred();
+        const allowContinuation = deferred();
+        const attempt = (async () => {
+          ticketWaiting.resolve();
+          await allowContinuation.promise;
+          try {
+            return await owner.resumeAfterQuit(id, evidence!, requestId, continuation);
+          } finally {
+            pendingTicketSession = undefined;
+          }
+        })();
+        await ticketWaiting.promise;
+        try {
+          await scheduler.tick();
+          expect(invoke.mock.calls).toEqual([[{ operation: "schedule-list" }]]);
+          expect(prompts().map((frame) => frame.uuid)).toEqual([turnId]);
+        } finally {
+          allowContinuation.resolve();
+          await attempt;
+        }
+        await expect(attempt).resolves.toBe("continued");
+        await expect(owner.resumeAfterQuit(id, evidence!, requestId, continuation)).resolves.toBe(
+          "skipped",
+        );
+        expect(f.frames().findLast((frame) => frame.started)).toMatchObject({
+          args: expect.arrayContaining([
+            `--resume=${nativeId}`,
+            "--model",
+            "synthetic-model",
+            "--permission-mode",
+            "default",
+          ]),
+        });
+        writeFileSync(f.resultGate, "");
+        await continued.promise;
+        await scheduler.tick();
+        await queuedFinished.promise;
+        await scheduler.tick();
+        expect(prompts().map((frame) => frame.uuid)).toEqual([turnId, requestId, queueRequestId]);
+      } finally {
+        unregister();
+      }
     });
 
     it("skips a turn that already ended, even if the quit preview saw it running", async () => {

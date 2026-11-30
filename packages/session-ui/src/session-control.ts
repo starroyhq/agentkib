@@ -24,6 +24,11 @@ import { sessionMessageLimit } from "@agentkib/web-client";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
+import type {
+  InteractionIdentity,
+  InteractionOperation,
+  InteractionOutcome,
+} from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
 
@@ -197,6 +202,14 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
+  interactionOutcome: (
+    kind: InteractionOperation,
+    item: InteractionIdentity,
+  ) => InteractionOutcome | undefined;
+  recordInteractionOutcome: (
+    entry: SessionControlPending & { interaction?: InteractionIdentity },
+    status: "accepted",
+  ) => void;
   inputPreviews: (
     entries: readonly Pending[],
     scope: string | undefined,
@@ -224,7 +237,13 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   forgetPending: (scope: string, requestId: string) => void;
   rememberPending: (
     scope: string,
-    pending: { requestId: string; sessionId: string; kind: ControlKind },
+    pending: {
+      requestId: string;
+      sessionId: string;
+      kind: ControlKind;
+      runtimeBootId?: string;
+      interaction?: InteractionIdentity;
+    },
   ) => void;
   readPending: (scope: string) => Pending[];
 }
@@ -257,6 +276,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
   receipt,
   verifyCapabilities,
   blocksOutcome,
+  interactionOutcome,
+  recordInteractionOutcome,
   inputPreviews,
   keepOutcomeDraft,
   detachOutcomeDraft,
@@ -393,6 +414,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !live.approvals.some((current) => JSON.stringify(current) === JSON.stringify(approval)))
     )
       return;
+    const card =
+      kind === "approve" || kind === "answer"
+        ? { kind, item: kind === "approve" ? approval! : question! }
+        : undefined;
+    if (card && interactionOutcome(card.kind, card.item)) return;
     mutating.current = true;
     setBusy(true);
     setNotice(undefined);
@@ -412,6 +438,17 @@ export function createSessionControl<Pending extends SessionControlPending>({
       live.executionMode,
     );
     const scope = durableReceipt ? durableScope.current : undefined;
+    const pending = {
+      requestId,
+      sessionId: id,
+      kind,
+      ...(card
+        ? {
+            interaction: { requestId: card.item.requestId, turnId: card.item.turnId },
+            ...(live.runtimeBootId ? { runtimeBootId: live.runtimeBootId } : {}),
+          }
+        : {}),
+    };
     const identifiedPreview =
       preview && live.executionMode === "claude-managed" && command === undefined
         ? {
@@ -457,7 +494,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         try {
           if (!scope) throw new Error("missing_device_scope");
           activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-          rememberPending(scope, { requestId, sessionId: id, kind });
+          rememberPending(scope, pending);
           if (kind === "send")
             keepOutcomeDraft(
               id,
@@ -509,6 +546,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 )),
       });
       if (scope) {
+        if (card && scope === durableScope.current && accessRef.current?.bootId === access.bootId)
+          recordInteractionOutcome(pending, "accepted");
         forgetPending(scope, requestId);
         if (durableScope.current === scope) durablePending.current = readPending(scope);
       }
@@ -569,7 +608,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             );
             await refresh();
           } else {
-            setNotice("uncertain", undefined, kind);
+            if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (scope && kind === "send" && command === undefined)
               detachOutcomeDraft(id, requestId);
             await refresh();

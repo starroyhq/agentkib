@@ -556,6 +556,7 @@ export class ClaudeManagedReadOwner {
 
   async shutdown(): Promise<void> {
     this.#shuttingDown = true;
+    this.#handoverModel.close();
     clearInterval(this.#maintenanceTimer);
     await Promise.all([this.#maintenance, this.#automaticReconciliation.stop()]);
     // Pending guards must finish before their metadata lease is released.
@@ -1834,9 +1835,8 @@ export class ClaudeManagedReadOwner {
     const selection = !reset && this.#hostState.read(id).settings;
     if (selection && !this.#runnerSelectionPending(runner, selection)) return false;
     if (runner.hasWorker) {
-      if (this.#goalEndpoints.has(id) || (reset && runner.state.pendingWakes > 0))
-        throw new Error("session-busy");
-      const release = runner.retireIfInactive();
+      if (this.#goalEndpoints.has(id)) throw new Error("session-busy");
+      const release = runner.retireIfInactive(reset);
       if (!release || !(await release)) throw new Error("session-busy");
     }
     await this.#retireGoalRunner(id);
@@ -6908,13 +6908,7 @@ export class ClaudeManagedReadOwner {
   }
 
   async settingsState(id: string, prepared?: ClaudeRunnerOptionsSnapshot | "refresh") {
-    let live = await this.#live(id, true);
-    const handover = this.#load(id);
-    const observation =
-      handover?.terminalHandover && !live.ownershipReason
-        ? this.#handoverModel.observe(handover, this.#observedHostState(id))
-        : undefined;
-    if (await observation) live = await this.#live(id, true);
+    const live = await this.#live(id, true);
     if (isObject(live.settings) && live.settings.applicationStatus === "unknown")
       return { ...live.settings, revision: live.revision, executionMode: "claude-managed" };
     const record = this.#load(id);
@@ -6959,14 +6953,14 @@ export class ClaudeManagedReadOwner {
         ? this.#savedTranscriptModel(id)
         : undefined;
     const defaults = missingHandoverModel ? undefined : importedCatalog?.settings;
+    const idle = live.status === "idle" && live.activity !== "compacting";
     const mutable =
       inactiveDraft ||
       (!settingsBlocked &&
         this.#runners.get(id)?.hasWorker === true &&
         record?.released === false &&
         !live.ownershipReason &&
-        ((live.status === "idle" && live.activity !== "compacting") ||
-          this.#canStageRunningSettings(id, live)));
+        (idle || this.#canStageRunningSettings(id, live)));
     const autoModel = selected.model ?? current.model ?? historicalModel ?? defaults?.model;
     const autoOption = claudeModelOption(models, autoModel ?? "default");
     const autoAvailable =
@@ -6998,7 +6992,13 @@ export class ClaudeManagedReadOwner {
         model: { available: mutable && models.length > 0 },
         effort: projectClaudeWritableEffort(mutable, models, state),
         permissionMode: { available: mutable },
-        restoreDefaults: { available: mutable },
+        restoreDefaults: {
+          available:
+            mutable &&
+            (!state.nativeHandoverModel ||
+              inactiveDraft ||
+              (idle && !this.#goalEndpoints.has(id) && runner?.canRetireInactive(true) === true)),
+        },
       },
       skills: [],
       plugins: [],

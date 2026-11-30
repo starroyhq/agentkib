@@ -1982,6 +1982,37 @@ describe.skipIf(process.platform !== "darwin")(
               }
             };
 
+            const displayAfterProof = async (
+              input: { uuid: string; message: unknown },
+              model: string,
+            ) => {
+              const subscription = await rpc<SessionSubscription>(
+                RUNTIME_METHODS.sessionsSubscribe,
+                { sessionId },
+              );
+              const changed = Promise.withResolvers<void>();
+              onSessionEvent = (event) => {
+                if (
+                  event.subscriptionId === subscription.subscriptionId &&
+                  event.type === "invalidate" &&
+                  Array.isArray(event.payload.domains) &&
+                  event.payload.domains.includes("settings")
+                )
+                  changed.resolve();
+              };
+              try {
+                appendProof(input, model);
+                await readSettings();
+                await changed.promise;
+                return await readSettings();
+              } finally {
+                onSessionEvent = undefined;
+                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+                  subscriptionId: subscription.subscriptionId,
+                });
+              }
+            };
+
             // Change the otherwise stable transcript so model evidence tries a new read.
             const title = JSON.stringify({ type: "custom-title", sessionId: nativeId }) + "\n";
             appendFileSync(source, title);
@@ -2006,15 +2037,14 @@ describe.skipIf(process.platform !== "darwin")(
             const reading = claude("settings-state", { sessionId });
             try {
               expect(await headerReading.promise).toBe(64 * 1024);
-              // The real model-evidence deadline must settle this read while the header is held.
+              // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
             } finally {
               releaseHeader.resolve();
               held.mockRestore();
             }
 
-            appendProof(input, resumedModel);
-            const settings = await readSettings();
+            const settings = await displayAfterProof(input, resumedModel);
             expect(settings).toMatchObject({
               status: 200,
               body: {
@@ -2100,12 +2130,30 @@ describe.skipIf(process.platform !== "darwin")(
 
             const pid = runner.processId;
             expect(pid).not.toBeNull();
+            expect(await readSettings()).toMatchObject({
+              body: { writable: { restoreDefaults: { available: true } } },
+            });
             if (nativeWakePending) {
               // The native scheduler can wake before AgentKib sends another input.
               runner.state.backgroundTasksEnabled = true;
+              runner.state.pendingWakes = 1;
+              expect(await readSettings()).toMatchObject({
+                body: { writable: { restoreDefaults: { available: false } } },
+              });
+              runner.state.pendingWakes = 0;
               runner.state.durableJobs = () => true;
               const observed = runner.optionsSnapshot.settings;
               expect(observed.effort).toBe("max");
+              expect(await readSettings()).toMatchObject({
+                body: {
+                  writable: {
+                    model: { available: true },
+                    effort: { available: true },
+                    permissionMode: { available: true },
+                    restoreDefaults: { available: false },
+                  },
+                },
+              });
               expect(await changeSettings({ resetDefaults: true })).toMatchObject({
                 accepted: false,
                 controlOutcome: "not-dispatched",
@@ -2182,8 +2230,7 @@ describe.skipIf(process.platform !== "darwin")(
               resumedProcesses[0].args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
             ).toBe(false);
             await expectUnknownModel();
-            appendProof(finalInput, finalNativeModel);
-            expect(await readSettings()).toMatchObject({
+            expect(await displayAfterProof(finalInput, finalNativeModel)).toMatchObject({
               body: { current: { modelId: finalNativeModel } },
             });
             expect(host.read(sessionId).settings.model).toBeUndefined();

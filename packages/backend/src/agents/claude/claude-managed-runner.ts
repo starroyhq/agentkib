@@ -598,8 +598,8 @@ export class ClaudeRunnerState {
 
   /** Whether a prompt scheduled in this session may still make the CLI begin a turn by itself. */
   hasScheduledWork(now = Date.now()): boolean {
-    for (const [key, job] of this.scheduled) if (job.until <= now) this.scheduled.delete(key);
-    return this.scheduled.size > 0 || this.durableJobs();
+    for (const job of this.scheduled.values()) if (job.until > now) return true;
+    return this.durableJobs();
   }
 
   /** A main-thread call of a scheduling tool, whose result says whether it scheduled. */
@@ -656,6 +656,8 @@ export class ClaudeRunnerState {
         WAKEUP_SLACK_MS;
     }
     this.scheduled.delete(key);
+    for (const [expired, job] of this.scheduled)
+      if (job.until <= now) this.scheduled.delete(expired);
     if (this.scheduled.size >= MAX_SCHEDULED)
       this.scheduled.delete(this.scheduled.keys().next().value!);
     this.scheduled.set(key, { until, text });
@@ -2343,20 +2345,24 @@ export class ClaudeManagedRunnerProcess {
     return this.state.retireRequested && this.state.status === "idle";
   }
 
-  retireIfInactive(): Promise<boolean> | null {
-    if (
-      !this.#child ||
-      this.isRetiring ||
-      this.#configuring ||
-      this.state.status !== "idle" ||
-      this.state.waitingForSteering ||
-      this.state.activity === "compacting" ||
+  canRetireInactive(preservePendingWakes = false): boolean {
+    return (
+      this.hasWorker &&
+      !this.isRetiring &&
+      !this.#configuring &&
+      this.state.status === "idle" &&
+      !this.state.waitingForSteering &&
+      this.state.activity !== "compacting" &&
+      (!preservePendingWakes || this.state.pendingWakes === 0) &&
       // The worker is still doing something for the session, or about to report on it.
-      this.state.backgroundTasks.size > 0 ||
+      this.state.backgroundTasks.size === 0 &&
       // A prompt scheduled here fires only while the worker runs (`/loop`, reminders).
-      this.state.hasScheduledWork()
-    )
-      return null;
+      !this.state.hasScheduledWork()
+    );
+  }
+
+  retireIfInactive(preservePendingWakes = false): Promise<boolean> | null {
+    if (!this.canRetireInactive(preservePendingWakes)) return null;
     this.#retiring = true;
     return (async () => {
       try {

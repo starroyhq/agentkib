@@ -2,10 +2,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ArtifactPreview,
   MAX_MARKDOWN_LENGTH,
   MessageBodyErrorBoundary,
   SafeMarkdown,
   SessionPlatformProvider,
+  SessionTranscript,
+  WorkerReportCard,
+  exceedsMarkdownLimits,
   sanitizeLocalPathForCopy,
   type SessionPlatform,
 } from "@agentkib/session-ui";
@@ -116,7 +120,7 @@ describe("conversation code blocks", () => {
       const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
       render(
         <SessionPlatformProvider platform={desktopPlatform}>
-          <SafeMarkdown text={text} locale="zh-CN" />
+          <SafeMarkdown text={text} locale="zh-CN" allowLocalPathCopy />
         </SessionPlatformProvider>,
       );
       const copyButton = screen.getByRole("button", { name: "复制路径：src/notes.md#L12" });
@@ -240,7 +244,7 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     const pathological = [
       Array.from({ length: 80 }, (_, i) => `${"  ".repeat(i)}- x`).join("\n"),
       "1. ".repeat(80) + "x",
-      "*".repeat(80) + "x" + "*".repeat(80),
+      "*".repeat(130) + "x" + "*".repeat(130),
       "[".repeat(80) + "x" + "](https://example.test)".repeat(80),
     ];
     for (const payload of pathological) {
@@ -266,6 +270,78 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     expect(normalView.container.querySelectorAll("strong")).toHaveLength(50);
     expect(normalView.container.querySelectorAll("li")).toHaveLength(100);
     expect(normalView.container.querySelector("pre")).not.toBeNull();
+  });
+
+  it("matches parser line endings, container ownership, code spans, indented code, tables, and sibling lists", () => {
+    // 1. Spaced horizontal rule (70 spaced hyphens) with heading and bold summary stays rich Markdown.
+    const spacedRule = `# Meeting notes\n\n${"- ".repeat(70).trimEnd()}\n\n**Summary**`;
+    expect(exceedsMarkdownLimits(spacedRule)).toBe(false);
+    const ruleView = render(<SafeMarkdown text={spacedRule} locale="zh-CN" />);
+    expect(ruleView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+    expect(ruleView.container.querySelector("h1")?.textContent).toBe("Meeting notes");
+    expect(ruleView.container.querySelector("hr")).not.toBeNull();
+    expect(ruleView.container.querySelector("strong")?.textContent).toBe("Summary");
+    cleanup();
+
+    // 2. Indented code block containing > prompt markers stays rich Markdown.
+    const indentedCode = `# Prompt example\n\n    ${">".repeat(70)} prompt\n\n**Summary**`;
+    expect(exceedsMarkdownLimits(indentedCode)).toBe(false);
+    const codeView = render(<SafeMarkdown text={indentedCode} locale="zh-CN" />);
+    expect(codeView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+    expect(codeView.container.querySelector("h1")?.textContent).toBe("Prompt example");
+    expect(codeView.container.querySelector("pre code")?.textContent).toContain(">>>");
+    expect(codeView.container.querySelector("strong")?.textContent).toBe("Summary");
+    cleanup();
+
+    // 3. 65-row GFM keybinding table with unclosed [ inside cells does not accumulate brackets across rows.
+    const keyRows = Array.from({ length: 65 }, (_, idx) => `| [ | Row ${idx + 1} |`).join("\n");
+    const gfmTable = `| Key | Action |\n| --- | --- |\n${keyRows}`;
+    expect(exceedsMarkdownLimits(gfmTable)).toBe(false);
+    const tableView = render(<SafeMarkdown text={gfmTable} locale="zh-CN" />);
+    expect(tableView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+    expect(tableView.container.querySelectorAll("tbody tr")).toHaveLength(65);
+    cleanup();
+
+    // 4. Flat sibling list items pop before counting and stay depth 1 even at maxDepth=1.
+    const siblingList = "- a\n- b\n- c";
+    expect(exceedsMarkdownLimits(siblingList, MAX_MARKDOWN_LENGTH, 1)).toBe(false);
+    const listView = render(<SafeMarkdown text={siblingList} locale="zh-CN" />);
+    expect(listView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+    expect(listView.container.querySelectorAll("li")).toHaveLength(3);
+    cleanup();
+
+    // Paired pathological counterexamples at maxDepth=1 must all be caught:
+    // - Lone CR nested list
+    expect(exceedsMarkdownLimits("- a\r  - b", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
+    // - Standalone unclosed backtick does not mask following emphasis nesting
+    expect(exceedsMarkdownLimits("foo ` **__bar__**", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
+    // - Properly closed code span IS skipped
+    expect(exceedsMarkdownLimits("foo `**__bar__**` baz", MAX_MARKDOWN_LENGTH, 1)).toBe(false);
+    // - Fenced code block inside a blockquote closes when the blockquote ends
+    expect(exceedsMarkdownLimits("> ```\n> code\n\n**__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(
+      true,
+    );
+    expect(exceedsMarkdownLimits("> ```\n> code\n**__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(
+      true,
+    );
+    // - Indented continuation of an open paragraph is NOT an indented code block
+    expect(exceedsMarkdownLimits("hello\n    **__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
+
+    // Hard workload budget bounds quadratic emphasis/bracket backtracking payloads.
+    const backtrackingPayloads = [
+      "a*".repeat(10_000),
+      "a**a*".repeat(5_000),
+      "*a ".repeat(5_000) + "a*".repeat(5_000),
+      "[a](".repeat(5_000),
+      "`a ".repeat(5_000),
+      Array.from({ length: 80 }, (_, idx) => `${"  ".repeat(idx)}- x`).join("\r"),
+    ];
+    for (const payload of backtrackingPayloads) {
+      expect(exceedsMarkdownLimits(payload)).toBe(true);
+      const { container, unmount } = render(<SafeMarkdown text={payload} locale="zh-CN" />);
+      expect(container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(payload);
+      unmount();
+    }
   });
 
   it("isolates a render exception to plain text without explanatory notices and recovers when text changes", () => {
@@ -313,13 +389,16 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
       "[ls.md](file:///tmp/x%E2%80%A8whoami)",
       "[entity.md](src/x&#10;whoami)",
       "[rel.md](src/x%0Awhoami)",
+      "[vt.md](file:///tmp/x%0Bwhoami)",
+      "[ff.md](file:///tmp/x%0Cwhoami)",
+      "[blank.md](file://%20%20)",
       "[malformed.md](file:///tmp/%ZZ%0Awhoami)",
     ].join(" ");
 
     try {
       const { container } = render(
         <SessionPlatformProvider platform={desktopPlatform}>
-          <SafeMarkdown text={text} locale="zh-CN" />
+          <SafeMarkdown text={text} locale="zh-CN" allowLocalPathCopy />
         </SessionPlatformProvider>,
       );
       expect(container.querySelectorAll("button")).toHaveLength(0);
@@ -332,7 +411,7 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
     }
   });
 
-  it("strips control and bidi characters before display and clipboard copy", async () => {
+  it("strips control and bidi characters while preserving trailing spaces on valid POSIX paths", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -340,44 +419,132 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
 
     try {
       expect(sanitizeLocalPathForCopy("/tmp/a\n\r\x1b[201~\x07\u202Eb.md")).toBe("/tmp/a[201~b.md");
+      expect(sanitizeLocalPathForCopy("/tmp/meeting notes ")).toBe("/tmp/meeting notes ");
       render(
         <SessionPlatformProvider platform={desktopPlatform}>
-          <SafeMarkdown text="[notes](file:///tmp/a%1B[201~%07%E2%80%AEb.md)" locale="zh-CN" />
+          <SafeMarkdown
+            text="[notes](file:///tmp/a%1B[201~%07%E2%80%AEb.md) [meeting notes](file:///tmp/meeting%20notes%20)"
+            locale="zh-CN"
+            allowLocalPathCopy
+          />
         </SessionPlatformProvider>,
       );
-      const button = screen.getByRole("button", { name: "复制路径：/tmp/a[201~b.md" });
-      fireEvent.click(button);
+      fireEvent.click(screen.getByRole("button", { name: "复制路径：/tmp/a[201~b.md" }));
       await screen.findByRole("button", { name: "已复制路径" });
-      expect(writeText).toHaveBeenCalledExactlyOnceWith("/tmp/a[201~b.md");
+      expect(writeText).toHaveBeenCalledWith("/tmp/a[201~b.md");
+
+      const trailingSpaceButton = screen.getByRole("button", {
+        name: "复制路径：/tmp/meeting notes",
+      });
+      expect(trailingSpaceButton).toHaveAttribute("data-local-path", "/tmp/meeting notes ");
+      expect(trailingSpaceButton).toHaveAttribute("title", "/tmp/meeting notes ");
+      fireEvent.click(trailingSpaceButton);
+      expect(writeText).toHaveBeenLastCalledWith("/tmp/meeting notes ");
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
     }
   });
 
-  it("renders local path chips as non-copyable text when allowLocalPathCopy is false even on desktop", () => {
+  it("defaults local path copy to disabled across SafeMarkdown, SessionTranscript, WorkerReportCard, and ArtifactPreview", () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
 
     try {
-      const { container } = render(
+      const mdView = render(
         <SessionPlatformProvider platform={desktopPlatform}>
           <SafeMarkdown
             text="See [guide](file:///Users/demo/docs/guide.md) and [notes](src/notes.md)"
             locale="zh-CN"
-            allowLocalPathCopy={false}
           />
         </SessionPlatformProvider>,
       );
-      expect(container.querySelectorAll("button")).toHaveLength(0);
-      const chips = container.querySelectorAll("[data-local-path]");
+      expect(mdView.container.querySelectorAll("button")).toHaveLength(0);
+      const chips = mdView.container.querySelectorAll("[data-local-path]");
       expect(chips).toHaveLength(2);
       expect(chips[0].tagName).toBe("SPAN");
       expect(chips[1].tagName).toBe("SPAN");
       fireEvent.click(chips[0]);
       expect(writeText).not.toHaveBeenCalled();
+      cleanup();
+
+      const transcriptView = render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <SessionTranscript
+            events={[
+              {
+                id: "m1",
+                kind: "agent-message",
+                content: "Check [notes](docs/notes.md)",
+                attachment_count: 0,
+                truncated: false,
+              },
+            ]}
+            labels={{
+              process: "执行过程",
+              tools: "次工具调用",
+              failed: "失败",
+              attachments: "附件",
+              truncated: "已截断",
+              unknownTool: "工具",
+            }}
+            locale="zh-CN"
+            earlierLabel="更早"
+          />
+        </SessionPlatformProvider>,
+      );
+      expect(
+        transcriptView.container.querySelector('[data-local-path="docs/notes.md"]')?.tagName,
+      ).toBe("SPAN");
+      cleanup();
+
+      const workerView = render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <WorkerReportCard
+            entry={{
+              key: "rep:0",
+              eventId: "e1",
+              reportId: "rep",
+              part: {
+                kind: "turn-ended",
+                outcome: "completed",
+                workerSessionId: "w1",
+                workerName: "Worker",
+                agent: "claude-code",
+                occurredAt: "2026-09-07T03:04:05Z",
+                requiresUser: false,
+                reply: "Read [notes](docs/notes.md)",
+              },
+            }}
+            locale="zh-CN"
+          />
+        </SessionPlatformProvider>,
+      );
+      expect(workerView.container.querySelector('[data-local-path="docs/notes.md"]')?.tagName).toBe(
+        "SPAN",
+      );
+      cleanup();
+
+      const artifactView = render(
+        <SessionPlatformProvider platform={desktopPlatform}>
+          <ArtifactPreview
+            entry={{
+              name: "notes.md",
+              path: "notes.md",
+              kind: "file",
+              mime: "text/markdown",
+              previewKind: "text",
+              size: 32,
+            }}
+            text="See [notes](docs/notes.md)"
+          />
+        </SessionPlatformProvider>,
+      );
+      expect(
+        artifactView.container.querySelector('[data-local-path="docs/notes.md"]')?.tagName,
+      ).toBe("SPAN");
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");

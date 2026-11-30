@@ -87,8 +87,14 @@ export function SessionActivityHistory({
   childId,
   title,
   locale,
+  allowLocalPathCopy = false,
   onClose,
-}: HistoryScope & { title: string; locale: InteractionLocale; onClose: () => void }) {
+}: HistoryScope & {
+  title: string;
+  locale: InteractionLocale;
+  allowLocalPathCopy?: boolean;
+  onClose: () => void;
+}) {
   const copy = historyCopy[locale];
   const back = useRef<HTMLButtonElement>(null);
   const pending = useRef<AbortController | undefined>(undefined);
@@ -209,6 +215,7 @@ export function SessionActivityHistory({
             events={page.events}
             labels={copy}
             locale={locale}
+            allowLocalPathCopy={allowLocalPathCopy}
             incomplete={!!page.next_cursor || page.warnings?.includes("SUBAGENT_LIVE_WINDOW")}
             hasEarlier={!!page.next_cursor}
             loadingEarlier={loading}

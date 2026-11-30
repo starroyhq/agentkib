@@ -59,6 +59,7 @@ export interface SessionDetailProps {
   beforeTranscript?: ReactNode;
   activityPanel?: ReactNode;
   composer: ReactNode;
+  allowLocalPathCopy?: boolean;
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
@@ -103,6 +104,7 @@ export function SessionDetail({
   beforeTranscript,
   activityPanel,
   composer,
+  allowLocalPathCopy = false,
   agentMark,
   onOpenSession,
   Transcript = SessionTranscript,
@@ -319,6 +321,7 @@ export function SessionDetail({
               incomplete={page.warnings.length > 0}
               labels={labels}
               locale={locale}
+              allowLocalPathCopy={allowLocalPathCopy}
               imageLoader={history.imageLoader}
               resultMarker={
                 result && resultAnchor && !resultAnchor.terminal

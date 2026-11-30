@@ -5,6 +5,8 @@ import remarkGfm from "remark-gfm";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
 import {
+  MAX_MARKDOWN_AST_NODES,
+  MAX_MARKDOWN_NESTING_DEPTH,
   exceedsMarkdownLimits,
   extractSafeLocalPath,
   sanitizeLocalPathForCopy,
@@ -19,7 +21,7 @@ interface SafeMarkdownContextValue {
 }
 
 const SafeMarkdownContext = createContext<SafeMarkdownContextValue>({
-  allowLocalPathCopy: true,
+  allowLocalPathCopy: false,
 });
 
 const localPathCopy = {
@@ -72,7 +74,7 @@ function LocalPathChip({ path, children }: { path: string; children: ReactNode }
         aria-label={feedback === "copied" ? words.copied : words.copy(path)}
         onClick={() => {
           const safePath = sanitizeLocalPathForCopy(path);
-          if (safePath) void copyText(safePath);
+          if (safePath.trim()) void copyText(safePath);
         }}
       >
         <span>{children}</span>
@@ -159,7 +161,7 @@ const markdownComponents: Components = {
   },
 };
 
-/** A Markdown tree node, as far as `remarkLiteral` reads it. */
+/** A Markdown tree node, as far as `remarkLiteral` and the AST budget guard read it. */
 interface MarkdownNode {
   type: string;
   value?: string;
@@ -167,6 +169,30 @@ interface MarkdownNode {
 }
 // Nodes whose children are blocks: an HTML block there becomes a paragraph of its text.
 const FLOW_PARENTS = new Set(["root", "blockquote", "listItem", "footnoteDefinition"]);
+const MAX_MARKDOWN_AST_DEPTH = MAX_MARKDOWN_NESTING_DEPTH * 2 + 16;
+
+/**
+ * Iterative second-line AST guard before recursive rehype-sanitize / React rendering runs.
+ * Aborts cleanly into MessageBodyErrorBoundary's plain-text view if depth or node count spikes.
+ */
+function remarkAstBudgetGuard() {
+  return (tree: MarkdownNode) => {
+    const stack: Array<{ node: MarkdownNode; depth: number }> = [{ node: tree, depth: 0 }];
+    let visited = 0;
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      visited += 1;
+      if (current.depth > MAX_MARKDOWN_AST_DEPTH || visited > MAX_MARKDOWN_AST_NODES) {
+        throw new RangeError("Markdown AST budget exceeded");
+      }
+      const children = current.node.children;
+      if (!children) continue;
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: children[i], depth: current.depth + 1 });
+      }
+    }
+  };
+}
 
 /**
  * For text Claude Code wrote itself: HTML shows as written, so a usage line keeps `<name>`
@@ -208,8 +234,8 @@ function keepAsWritten(root: MarkdownNode): void {
   }
 }
 
-const remarkPlugins = [remarkGfm];
-const literalRemarkPlugins = [remarkGfm, remarkLiteral];
+const remarkPlugins = [remarkGfm, remarkAstBudgetGuard];
+const literalRemarkPlugins = [remarkGfm, remarkAstBudgetGuard, remarkLiteral];
 
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -233,7 +259,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   text,
   literal = false,
   locale,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
 }: SafeMarkdownProps) {
   const contextValue = useMemo(
     () => ({ locale, allowLocalPathCopy }),

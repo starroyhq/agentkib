@@ -204,7 +204,7 @@ function WorkerReplyBody({
   reply,
   truncated,
   locale,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
   expanded,
   onToggleExpand,
 }: {
@@ -388,7 +388,7 @@ export function WorkerReportCard({
   entry,
   omittedDetails = false,
   locale,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
   agentMark,
   onOpenSession,
 }: {
@@ -516,7 +516,7 @@ export function WorkerReportGroup({
   entries,
   omittedDetails = false,
   locale,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
   agentMark,
   onOpenSession,
 }: {

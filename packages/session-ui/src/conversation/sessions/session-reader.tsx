@@ -98,6 +98,7 @@ type SessionReaderProps = {
   localAuthority?: ReadState["localAuthority"];
   imageLoader?: History["imageLoader"];
   queue: { list?: ReactNode; action?: ReactNode };
+  allowLocalPathCopy?: boolean;
   agentMark?: SessionTranscriptProps["agentMark"];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
@@ -121,6 +122,7 @@ export function SessionReader({
   localAuthority,
   imageLoader,
   queue,
+  allowLocalPathCopy = false,
   agentMark,
   Transcript,
   Operations,
@@ -214,6 +216,7 @@ export function SessionReader({
           open={panels?.filesOpen ?? false}
           onOpenChange={(open) => panels?.setFilesOpen(open)}
           showTrigger={false}
+          allowLocalPathCopy={allowLocalPathCopy}
         />
       }
     >
@@ -224,6 +227,7 @@ export function SessionReader({
         labels={t}
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
+        allowLocalPathCopy={allowLocalPathCopy}
         agentMark={agentMark}
         onOpenSession={session.choose}
         Transcript={Transcript}
@@ -259,6 +263,7 @@ export function SessionReader({
           <SessionActivities
             sessionId={selected}
             locale={locale}
+            allowLocalPathCopy={allowLocalPathCopy}
             capabilities={
               sessionProviderDeclaration(current?.id === selected ? current.agent : undefined)
                 ?.activities

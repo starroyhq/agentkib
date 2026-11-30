@@ -63,6 +63,7 @@ export function SessionReader() {
       }}
       imageLoader={imageLoader}
       queue={queue}
+      allowLocalPathCopy
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       Transcript={SessionTranscript}
       Operations={DesktopSessionOperations}

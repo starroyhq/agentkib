@@ -6,6 +6,7 @@ export interface ArtifactViewerProps {
   entry?: ArtifactEntry;
   ticket?: ArtifactTicket;
   text?: string;
+  allowLocalPathCopy?: boolean;
   onMediaRef?: (node: HTMLMediaElement | null) => void;
   onLoadedMetadata?: () => void;
   onMediaError?: () => void;
@@ -30,10 +31,10 @@ const Download: ComponentType<ArtifactViewerProps> = ({ ticket, openLabel = "打
     </a>
   ) : null;
 const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> = {
-  text: ({ entry, text }) =>
+  text: ({ entry, text, allowLocalPathCopy = false }) =>
     text === undefined ? null : /\.(?:md|markdown|mdown)$/i.test(entry?.name ?? "") ? (
       <div className="max-h-[50dvh] overflow-auto">
-        <SafeMarkdown text={text} />
+        <SafeMarkdown text={text} allowLocalPathCopy={allowLocalPathCopy} />
       </div>
     ) : (
       <pre className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs">

@@ -69,6 +69,7 @@ export interface ArtifactBrowserControls {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   showTrigger?: boolean;
+  allowLocalPathCopy?: boolean;
 }
 
 export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
@@ -125,6 +126,7 @@ export function ArtifactBrowser({
   open: controlledOpen,
   onOpenChange,
   showTrigger = true,
+  allowLocalPathCopy = false,
   session,
   surface,
   components,
@@ -755,6 +757,7 @@ export function ArtifactBrowser({
                     entry={entry}
                     ticket={ticket}
                     text={text}
+                    allowLocalPathCopy={allowLocalPathCopy}
                     onMediaRef={setMedia}
                     onLoadedMetadata={restorePlayback}
                     onMediaError={() => setError({ text: copy.mediaError })}

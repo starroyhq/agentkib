@@ -372,7 +372,7 @@ describe("ConversationTranscript", () => {
       ];
       const { container, unmount } = render(
         <TopLevelBoundary>
-          <ConversationTranscript events={events} sessionKey={`deep-${depth}`} remote />
+          <ConversationTranscript events={events} sessionKey={`deep-${depth}`} />
         </TopLevelBoundary>,
       );
       expect(container.querySelector("[data-top-error]")).toBeNull();
@@ -394,7 +394,7 @@ describe("ConversationTranscript", () => {
     }
   });
 
-  it("sanitizes path links on local sessions and disables path chip copying on remote sessions", async () => {
+  it("defaults path chip copy to disabled, preserves POSIX trailing spaces when opted in, and rejects newline links", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
@@ -405,14 +405,31 @@ describe("ConversationTranscript", () => {
         {},
         {
           content:
-            "Open [guide](file:///Users/demo/docs/guide.md) and [README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
+            "Open [guide](file:///Users/demo/docs/guide.md), [meeting notes](file:///tmp/meeting%20notes%20), and [README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
         },
       ),
     ];
 
+    // Omitting allowLocalPathCopy disables copying even under desktop platform.
+    const defaultView = render(
+      <SessionPlatformProvider platform={desktopPlatform}>
+        <ConversationTranscript events={events} sessionKey="default-paths" />
+      </SessionPlatformProvider>,
+    );
+    const defaultBody = defaultView.container.querySelector(
+      '[data-event-id="paths"] [data-message-body]',
+    )!;
+    expect(defaultBody.querySelectorAll("button")).toHaveLength(0);
+    const defaultChip = defaultBody.querySelector('[data-local-path="/Users/demo/docs/guide.md"]');
+    expect(defaultChip?.tagName).toBe("SPAN");
+    fireEvent.click(defaultChip!);
+    expect(writeText).not.toHaveBeenCalled();
+    defaultView.unmount();
+
+    // Confirmed local session explicitly opts in via allowLocalPathCopy.
     const localView = render(
       <SessionPlatformProvider platform={desktopPlatform}>
-        <ConversationTranscript events={events} sessionKey="local-paths" />
+        <ConversationTranscript events={events} sessionKey="local-paths" allowLocalPathCopy />
       </SessionPlatformProvider>,
     );
     const localBody = localView.container.querySelector(
@@ -430,15 +447,24 @@ describe("ConversationTranscript", () => {
       name: "Copy path: /Users/demo/docs/guide.md",
     });
     fireEvent.click(copyBtn);
-    await waitFor(() =>
-      expect(writeText).toHaveBeenCalledExactlyOnceWith("/Users/demo/docs/guide.md"),
-    );
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("/Users/demo/docs/guide.md"));
+
+    const trailingSpaceBtn = within(localBody as HTMLElement).getByRole("button", {
+      name: "Copy path: /tmp/meeting notes",
+    });
+    expect(trailingSpaceBtn).toHaveAttribute("data-local-path", "/tmp/meeting notes ");
+    fireEvent.click(trailingSpaceBtn);
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("/tmp/meeting notes "));
     localView.unmount();
     writeText.mockClear();
 
     const remoteView = render(
       <SessionPlatformProvider platform={desktopPlatform}>
-        <ConversationTranscript events={events} sessionKey="remote-paths" remote />
+        <ConversationTranscript
+          events={events}
+          sessionKey="remote-paths"
+          allowLocalPathCopy={false}
+        />
       </SessionPlatformProvider>,
     );
     const remoteBody = remoteView.container.querySelector(

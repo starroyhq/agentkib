@@ -240,7 +240,7 @@ function EventRow({
   labels,
   locale,
   imageLoader,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
 }: {
   event: ConversationEvent;
   labels: ReaderLabels;
@@ -432,7 +432,7 @@ function MessageBlock({
   labels,
   locale,
   imageLoader,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
   openProcesses,
   onToggleProcess,
   earlierProcessKey,
@@ -706,7 +706,7 @@ export function SessionTranscript({
   labels,
   locale,
   imageLoader,
-  allowLocalPathCopy = true,
+  allowLocalPathCopy = false,
   hasEarlier = false,
   loadingEarlier = false,
   earlierLabel,

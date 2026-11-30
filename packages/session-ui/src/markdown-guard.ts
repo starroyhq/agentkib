@@ -10,7 +10,9 @@ const UNICODE_PUNCTUATION = /\p{P}|\p{S}/u;
 const ENCODED_LINE_BREAK = /%(?:0[abcd]|85|c2%85|e2%80%a[89])/i;
 
 function isWhitespaceChar(ch: string | undefined): boolean {
-  return !ch || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+  return (
+    !ch || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v"
+  );
 }
 
 function isPunctuationChar(ch: string | undefined): boolean {
@@ -20,11 +22,7 @@ function isPunctuationChar(ch: string | undefined): boolean {
 function isAsciiWordChar(ch: string | undefined): boolean {
   if (!ch) return false;
   const code = ch.charCodeAt(0);
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122)
-  );
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
 function isLineBreakCode(code: number): boolean {
@@ -103,9 +101,7 @@ export function extractSafeLocalPath(href: string | undefined): string | null {
   return cleaned.trim() ? cleaned : null;
 }
 
-type BlockContainer =
-  | { kind: "blockquote" }
-  | { kind: "list"; contentIndent: number };
+type BlockContainer = { kind: "blockquote" } | { kind: "list"; contentIndent: number };
 
 interface InlineBudget {
   documentDelimiters: number;
@@ -448,7 +444,9 @@ function scanParagraphLines(
 
   if (tableHeaderIndex !== -1) {
     if (tableHeaderIndex > 0) {
-      if (scanInlineBlock(lines.slice(0, tableHeaderIndex).join("\n"), baseDepth, maxDepth, budget)) {
+      if (
+        scanInlineBlock(lines.slice(0, tableHeaderIndex).join("\n"), baseDepth, maxDepth, budget)
+      ) {
         return true;
       }
     }

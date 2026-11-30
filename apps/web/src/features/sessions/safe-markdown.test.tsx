@@ -531,12 +531,14 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
         <SessionPlatformProvider platform={desktopPlatform}>
           <ArtifactPreview
             entry={{
+              id: "art-1",
               name: "notes.md",
-              path: "notes.md",
               kind: "file",
               mime: "text/markdown",
               previewKind: "text",
               size: 32,
+              modifiedAt: "2026-09-07T03:04:05Z",
+              revision: "rev-1",
             }}
             text="See [notes](docs/notes.md)"
           />

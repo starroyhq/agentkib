@@ -4,12 +4,13 @@
 
 本文仅描述桌面「连接其他电脑」的原生局域网协议，与 [手机访问](phone-access.md) 及 [浏览器 LAN 直连](hosted-web-lan.md) 分开配置和配对。
 
-用「连接其他电脑」在自己的多台电脑之间查看会话历史。连接后可同步已读状态。发送消息、审批、停止 Agent、远程桌面和 Shell 不可用。这项连接只走局域网。
+通过电脑间的局域网连接，可以查看自己其他电脑的会话历史，并同步已读状态。发送消息、审批、停止 Agent、远程桌面和 Shell 不可用。
 
 1. 在“设置 → 远程连接 → 其他电脑”打开“共享这台电脑”。还没选过网卡时，在原处选择要共享的私有 IPv4 接口并点“开始共享”；这个选择与手机局域网直连共用，以后在“高级设置”里改。共享开关立即生效，默认关闭；连接其他电脑不要求开启自己的共享。电脑名称在配对码旁点铅笔修改，失去焦点或按回车时保存。
-2. 主机生成一次性配对码。控制端在“其他电脑”点“添加电脑”（会话页的“连接其他电脑”打开同一个窗口），附近开了共享的电脑会自动列出，点“配对”；找不到时用“输入地址”填主机显示的 IPv4 地址和端口。
-3. 输入 8 位配对码（从附近的电脑进入时输满即提交）。应用自动完成两轮交换，再在两台电脑上显示 6 位校验数字。核对数字一致后，在共享电脑上批准。数字不一致时拒绝。
-4. 控制端在「会话」中按电脑、工作区查看会话目录。目录定期更新，打开会话时分页读取历史。远程记录没有本地续接操作。
+2. 在共享电脑上生成一次性配对码。在控制端点左侧栏的「远程连接」，打开「添加电脑」。也可以从设置里的「其他电脑」点「添加电脑」。
+3. 如果共享电脑出现在附近列表中，点它旁边的「配对」，输满 8 位配对码后会自动提交。找不到时，点「找不到？输入地址」或「输入地址」，填入共享电脑显示的 IPv4 地址、端口和 8 位配对码，再点「配对电脑」。
+4. 应用自动完成两轮交换，在两端显示 6 位校验数字。在共享电脑的「配对申请」中比对两端数字，一致时点「数字一致，批准」，否则点「拒绝」。
+5. 控制端显示「已连接」后，点「完成」。在「会话」中按电脑、工作区查看会话目录。目录定期更新，打开会话时分页读取历史。远程记录没有本地续接操作。
 
 ### 授权与隐私
 
@@ -24,7 +25,7 @@
 
 目录包含已登记工作区的名称、路径和状态，以及会话标题、Agent、时间、消息条数、已读状态和可用的 Git 分支及工作树信息。主检出路径和工作树信息只在登记范围内共享。父会话或分叉来源不在当前目录内时，不显示对应的关联。
 
-连接在线且会话支持已读同步时，在控制端的前台窗口读到当前历史底部，应用会核对这段历史覆盖的结果。核对成功后，共享电脑上的同一条会话会标为已读。支持手动标记时，从控制端标记已读或未读也会同步到共享电脑。由 Codex 提供原生已读状态的会话，会同步更新共享电脑上 Codex 的标记。
+连接在线且会话支持已读同步时，在控制端的前台窗口读到当前历史底部，应用会核对这段历史覆盖的结果，核对成功后标为已读。支持手动标记时，也可以从控制端标记已读或未读。自动确认和手动标记都更新共享电脑的本机读者状态，登录账号视图中的未读点可能不变。由 Codex 提供原生已读状态的会话会更新共享电脑上同一 Codex 线程的标记。
 
 ### 网络与限制
 
@@ -36,12 +37,13 @@
 
 This guide covers native desktop-to-desktop connections. [Phone access](phone-access.md) and [browser LAN access](hosted-web-lan.md) use separate configuration and pairing.
 
-Use **Connect other computers** to browse session history across your own computers on a local network. Read status syncs across the connection. Sending messages, approving requests, stopping agents, remote desktop, and shell access are unavailable.
+Connect your computers over a local network to browse session history and sync read status. Sending messages, approving requests, stopping agents, remote desktop, and shell access are unavailable.
 
 1. In **Settings → Remote connections → Other computers**, turn on **Share this computer**. If no interface was chosen yet, choose the private IPv4 interface to share on right there and select **Start sharing**; phone LAN direct connection uses the same choice, which you can change later in **Advanced settings**. Sharing takes effect immediately and is off by default; outgoing connections do not require it. Rename the computer with the pencil next to the pairing code; the name saves on blur or Enter.
-2. Generate a one-time code. On the controller, select **Add computer** under **Other computers** (the session page's **Connect other computers** opens the same window). Nearby sharing computers are listed automatically; select **Pair**, or use **Enter address** with the host's displayed IPv4 address and port.
-3. Enter the eight-digit pairing code. When pairing from the nearby list, all eight digits trigger submission. The app makes two exchanges automatically and shows a six-digit verification number on each computer. Compare the numbers before approving on the sharing computer. Reject the request if they differ.
-4. Browse the session catalog in **Sessions**, grouped by computer and workspace. The catalog refreshes periodically. History loads in pages when you open a session. Remote records cannot be continued in a local workspace.
+2. Generate a one-time pairing code on the sharing computer. On the controller, select **Remote connections** in the left sidebar to open **Add computer**. You can also select **Add computer** under **Other computers** in Settings.
+3. If the sharing computer appears in the nearby list, select **Pair** next to it. Entering all eight digits submits the pairing code automatically. Otherwise, select **Can't find it? Enter an address** or **Enter address**, fill in the sharing computer's displayed IPv4 address, port, and eight-digit pairing code, then select **Pair a computer**.
+4. The app makes two exchanges automatically and shows a six-digit verification number on each computer. Compare the numbers in **Pairing requests** on the sharing computer. Select **Digits match — approve** if they match, or **Reject** if they differ.
+5. When the controller shows **Connected**, select **Done**. Browse the session catalog in **Sessions**, grouped by computer and workspace. The catalog refreshes periodically. History loads in pages when you open a session. Remote records cannot be continued in a local workspace.
 
 ### Authorization and privacy
 
@@ -61,7 +63,7 @@ Remote catalogs and loaded transcripts remain in the viewing app's process memor
 
 The catalog includes registered workspace names, paths, and status, along with session titles, agents, timestamps, message counts, read status, and available Git branch and worktree details. Primary checkout paths and worktree details are shared only within registered workspaces. Links to parent sessions or fork sources are omitted when those sessions are absent from the catalog.
 
-When the connection is online and the session supports read-status sync, reaching the bottom of the history in the active window prompts the viewing app to check which result is covered. Once confirmed, it marks that session read on the sharing computer. Manual read or unread marks also sync when supported. For sessions whose read status comes from Codex, the update also changes the native Codex mark on the sharing computer.
+When the connection is online and the session supports read-status sync, reaching the bottom of the history in the active window prompts the viewing app to check which result is covered and mark it read once confirmed. You can also mark the session read or unread manually when supported. Both automatic confirmations and manual marks update the local reader's status on the sharing computer. The unread dot in the signed-in account view may stay unchanged. For sessions whose read status comes from Codex, the update changes the native mark on the same Codex thread on the sharing computer.
 
 ### Network and limits
 

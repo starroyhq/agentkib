@@ -23,8 +23,10 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
+  observeNativeHistorySource,
   rememberNativeBlockScopes,
   removeSupersededHistoryRows,
+  retainHistoryForSource,
   verifiedHistoryPrecedesOverlay,
 } from "@agentkib/conversation-state";
 import { checkLiveSession, retryBusyRead } from "../../session-read-retry";
@@ -230,10 +232,14 @@ export function useSessionLive({
           // Snapshot raw identities before registering this response. Rollback
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
+          observeNativeHistorySource(nativeCoverage.current, page);
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
           store.rememberNativeBlocks(page.events);
           const previousItems = store.getSnapshot().items;
-          const { items } = store.reconcileNativeBlockScopes(pagination.nativeBlockScopes);
+          const { items } = store.reconcileNativeBlockScopes(
+            pagination.nativeBlockScopes,
+            pagination.blockSourceScope,
+          );
           if (items !== previousItems) {
             sourceItems = items;
             nativeCoverage.current.items = items;
@@ -241,7 +247,11 @@ export function useSessionLive({
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
-            const previous = removeSupersededHistoryRows(old?.events ?? [], page.events);
+            const previous = retainHistoryForSource(
+              removeSupersededHistoryRows(old?.events ?? [], page.events),
+              pagination,
+              page.events,
+            );
             const retained = removePersistedOverlays(
               previous,
               page.events,
@@ -591,7 +601,11 @@ export function useSessionLive({
             if (event.sessionId !== id) return false;
             const previous = store.getSnapshot();
             const pagination = nativeCoverage.current.historyPagination;
-            const next = store.dispatch(event, pagination?.nativeBlockScopes);
+            const next = store.dispatch(
+              event,
+              pagination?.nativeBlockScopes,
+              pagination?.blockSourceScope,
+            );
             if (next.resyncRequired) {
               resync();
               return false;
@@ -599,13 +613,17 @@ export function useSessionLive({
             if (next === previous) return next.cursor ?? false;
             // Opaque block scopes are issued by one runtime boot.
             if (
-              pagination?.nativeBlockScopes &&
+              pagination &&
               previous.runtimeBootId !== undefined &&
               previous.runtimeBootId !== next.runtimeBootId
-            )
+            ) {
               delete pagination.nativeBlockScopes;
-            const historyCacheEpoch =
+              delete pagination.blockSourceScope;
+              delete pagination.rawHistoryIds;
+            }
+            const advertisedHistoryEpoch =
               event.type === "snapshot" ? event.payload.historyCacheEpoch : undefined;
+            const historyCacheEpoch = advertisedHistoryEpoch && next.blockHistoryEpoch;
             const resetHistory =
               historyCacheEpoch !== undefined &&
               historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch;
@@ -690,7 +708,7 @@ export function useSessionLive({
                   !verifiedHistoryPrecedesOverlay(
                     item,
                     overlay,
-                    nativeCoverage.current.historyPagination?.nativeBlockScopes,
+                    nativeCoverage.current.historyPagination,
                   )
                 );
               };
@@ -733,6 +751,7 @@ export function useSessionLive({
               };
               if (next.items.length || replace || withdrawn)
                 setPage((page) => ({
+                  ...page,
                   events: mergeNativeCoverage(
                     (page?.events ?? []).filter(
                       (item) =>
@@ -749,7 +768,11 @@ export function useSessionLive({
                   warnings: page?.warnings ?? [],
                 }));
             }
-            if (resetHistory) readHistory();
+            if (
+              resetHistory ||
+              (advertisedHistoryEpoch && advertisedHistoryEpoch !== historyCacheEpoch)
+            )
+              readHistory();
             if (event.type === "invalidate") {
               publishSessionInvalidation(client, id, event.payload.domains);
               // History is fetched only when its authoritative index reports a

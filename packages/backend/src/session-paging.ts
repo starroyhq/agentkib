@@ -391,8 +391,9 @@ export class SessionPaging {
           }
           throw error;
         });
-        if (blockSource) await verifyBlockSource();
-        return page;
+        if (!blockSource) return page;
+        await verifyBlockSource();
+        return { ...page, block_source_scope: blockSource.scope };
       };
       // Only background snapshots have no cursor or image-scan budget to update.
       if (cursor !== null || retain || imageScanBudget) return await readPage();

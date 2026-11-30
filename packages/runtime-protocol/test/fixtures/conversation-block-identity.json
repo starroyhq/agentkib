@@ -46,6 +46,7 @@
       "block_identity": null
     },
     "history": {
+      "block_source_scope": "aaaaaaaaaaaaaaaaaaaaaa",
       "events": [
         {
           "id": "native-answer",

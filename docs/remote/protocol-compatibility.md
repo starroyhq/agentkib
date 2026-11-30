@@ -65,6 +65,8 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 历史事件、快照行、`item-upsert` 和 `text-delta` 可带 `block_identity`。对象由当前运行时的转录代别名、这一代内的消息别名、从零开始的内容块位置和块种类组成。同一身份的原生行替换预览，已确认的行以原生历史为准。缺字段时沿用旧对账；实时预览的显式 `null` 表示证据不足，识别此字段的客户端撤回对应预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-block-identity.json)
 
+历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

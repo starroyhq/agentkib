@@ -179,6 +179,12 @@ abstract final class AgentKibRemoteContract {
     ],
     "nullMeaning": "Unverified preview. Identity-aware readers withdraw the matching preview.",
     "absentMeaning": "Use legacy reconciliation for this item or delta.",
+    "sourceScope": {
+      "field": "block_source_scope",
+      "optional": true,
+      "location": "history",
+      "description": "Verified primary transcript generation, even when no history event has a block identity.",
+    },
     "projection": {
       "value": true,
       "executionMode": "claude-managed",

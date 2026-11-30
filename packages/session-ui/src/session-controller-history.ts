@@ -22,9 +22,13 @@ import {
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   oldestIncompleteHistoryTurn,
+  observeNativeHistorySource,
   rebaseHistoryPagination,
+  reconcileHistoryCoverage,
   recordLatestHistoryPage,
   removePersistedOverlays,
+  removeSupersededHistoryRows,
+  retainHistoryForSource,
   type NativeCoverage,
   type HistoryReadAttempt,
 } from "@agentkib/conversation-state";
@@ -35,6 +39,36 @@ export type EarlierHistoryFlight = {
   pagination: NonNullable<NativeCoverage["historyPagination"]>;
   cacheEpoch: string | undefined;
 };
+
+export function historyBeforeRefresh(
+  coverage: NativeCoverage,
+  previous: ConversationEventPage | undefined,
+  incoming: ConversationEventPage,
+  sameDelivery: boolean,
+) {
+  const changedSource = observeNativeHistorySource(coverage, incoming);
+  const items = removeSupersededHistoryRows(
+    previous?.events ?? [],
+    sameDelivery ? incoming.events : [],
+  );
+  return {
+    changedSource,
+    previousItems: retainHistoryForSource(items, coverage.historyPagination, incoming.events),
+  };
+}
+
+export function isOlderSourcePage(
+  pagination: NonNullable<NativeCoverage["historyPagination"]>,
+  incoming: ConversationEventPage,
+  attempt: HistoryReadAttempt,
+): boolean {
+  return (
+    (pagination.latestReadOrder ?? 0) > attempt.id &&
+    !!incoming.block_source_scope &&
+    !!pagination.blockSourceScope &&
+    incoming.block_source_scope !== pagination.blockSourceScope
+  );
+}
 
 export function recordRefreshedHistory(
   coverage: NativeCoverage,
@@ -54,6 +88,8 @@ export function recordRefreshedHistory(
     coverage.historyPagination = {
       ...createHistoryPagination(),
       nativeBlockScopes: coverage.historyPagination?.nativeBlockScopes,
+      blockSourceScope: coverage.historyPagination?.blockSourceScope,
+      rawHistoryIds: coverage.historyPagination?.rawHistoryIds,
     };
   const pagination = (coverage.historyPagination ??= createHistoryPagination());
   return recordLatestHistoryPage(pagination, raw, readOrder, observeScope);
@@ -123,13 +159,16 @@ export function useSessionHistoryRead({
     async (id: string, g: number, historyCacheEpoch: string | undefined, cursor?: string) => {
       if (excludedIds.current.has(id)) return undefined;
       const attempt = beginHistoryRead(nativeCoverage.current);
+      const sourceAtDispatch = nativeCoverage.current.historyPagination?.blockSourceScope;
       try {
         return { type: "page" as const, page: await client.events(id, cursor), attempt };
       } catch (error) {
         if (
           g === generation.current &&
           selection.current === id &&
-          historyCacheEpoch === nativeCoverage.current.historyCacheEpoch
+          historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
+          (!cursor ||
+            sourceAtDispatch === nativeCoverage.current.historyPagination?.blockSourceScope)
         ) {
           // Handle history separately from the concurrent live read, including
           // a late history failure after Promise.all has already rejected.
@@ -262,6 +301,7 @@ export function createEarlierSessionHistory({
             rebased = true;
             const delivered = liveDelivery.current;
             const latest = await history.read(id, g, historyCacheEpoch);
+            const sourceBeforeRebase = pagination.blockSourceScope;
             if (stillCurrent() && latest?.type === "busy")
               history.failed(latest.error, latest.attempt, g);
             if (
@@ -271,6 +311,7 @@ export function createEarlierSessionHistory({
             )
               return;
             const coverage = nativeCoverage.current;
+            reconcileHistoryCoverage(coverage, sourceBeforeRebase);
             const hadHistoryError = coverage.historyRecoveryFailed;
             history.complete(coverage, latest.attempt);
             if (hadHistoryError) setError(!!coverage.historyRecoveryFailed);
@@ -278,18 +319,21 @@ export function createEarlierSessionHistory({
             rangeId = beginHistoryPagination(pagination, nextCursor)?.rangeId;
             preserveScroll();
             setPage((previous) => ({
+              ...latest.page,
               events: mergeNativeCoverage(
                 mergeConversationItems(
                   mergeOrderedPersistedHistory(
-                    previous?.events ?? [],
+                    retainHistoryForSource(previous?.events ?? [], pagination, latest.page.events),
                     latest.page.events,
                     "latest",
                     coverage.preserveItemsOutsideCoverage,
                   ),
                   removePersistedOverlays(
-                    previous?.events.filter(
-                      (item) => delivered !== liveDelivery.current || item.ephemeral,
-                    ) ?? [],
+                    retainHistoryForSource(
+                      previous?.events ?? [],
+                      pagination,
+                      latest.page.events,
+                    ).filter((item) => delivered !== liveDelivery.current || item.ephemeral),
                     latest.page.events,
                     coverage.preserveItemsOutsideCoverage,
                   ),
@@ -323,6 +367,7 @@ export function createEarlierSessionHistory({
           setPage((latest) =>
             latest
               ? {
+                  ...latest,
                   events: mergeNativeCoverage(
                     mergeConversationItems(
                       mergeOrderedPersistedHistory(

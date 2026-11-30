@@ -6498,6 +6498,7 @@ export class ClaudeManagedReadOwner {
               ...pending.filter((item) => item.kind === "agent-message"),
             ].slice(-count),
             warnings: history.warnings,
+            ...(history.block_source_scope && { block_source_scope: history.block_source_scope }),
           };
         runner?.forgetFirstTurnItems();
       }

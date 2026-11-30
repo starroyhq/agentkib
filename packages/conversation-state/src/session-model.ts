@@ -6,6 +6,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
+  foreignConversationSnapshot,
   mergeConversationItems,
   removeForeignConversationPreviews,
   removeForeignConversationStreamRows,
@@ -13,7 +14,11 @@ import {
   type NativeBlockScopes,
 } from "./block-overlays";
 import type { ConversationItem } from "./index";
-import type { HistoryPagination } from "./history-pagination";
+import {
+  createHistoryPagination,
+  observeHistorySource,
+  type HistoryPagination,
+} from "./history-pagination";
 
 export interface ConversationEvent extends ConversationItem {}
 
@@ -21,6 +26,7 @@ export interface ConversationEventPage {
   events: ConversationEvent[];
   next_cursor?: string;
   warnings: string[];
+  block_source_scope?: string;
 }
 
 function eventKey(item: ConversationEvent): string {
@@ -80,15 +86,35 @@ export function removeSupersededHistoryRows(
 export function verifiedHistoryPrecedesOverlay(
   history: ConversationEvent,
   overlay: ConversationEvent,
-  scopes: NativeBlockScopes | undefined,
+  pagination: HistoryPagination | undefined,
 ): boolean {
-  if (history.ephemeral || !history.turn_id) return false;
-  const scope = scopes?.get(history.turn_id);
+  if (history.ephemeral) return false;
+  const source = pagination?.blockSourceScope;
+  if (source && pagination.rawHistoryIds?.has(history.id))
+    return conversationBlockIdentity(overlay.block_identity)?.scope !== source;
+  if (!history.turn_id) return false;
+  const scope = pagination?.nativeBlockScopes?.get(history.turn_id);
   return (
     scope !== undefined &&
     conversationBlockIdentity(history.block_identity)?.scope === scope &&
     conversationBlockIdentity(overlay.block_identity)?.scope !== scope
   );
+}
+
+/** Only stream rows are evicted by a new source witness outside the returned window. */
+export function retainHistoryForSource(
+  previous: ConversationEvent[],
+  pagination: HistoryPagination | undefined,
+  incoming: readonly ConversationEvent[] = [],
+): ConversationEvent[] {
+  const source = pagination?.blockSourceScope;
+  if (!source) return previous;
+  const incomingIds = new Set(incoming.map((item) => item.id));
+  return previous.filter((item) => {
+    const identity = conversationBlockIdentity(item.block_identity);
+    if (!identity || identity.scope === source) return true;
+    return !item.ephemeral && pagination.rawHistoryIds?.has(item.id) && !incomingIds.has(item.id);
+  });
 }
 
 export interface NativeCoverage {
@@ -104,6 +130,29 @@ export interface NativeCoverage {
   historyRecoveryFailed?: boolean;
   historyReads?: { issued: number; applied: number; failed: number };
   historyPagination?: HistoryPagination;
+}
+
+/** Accept the source of a verified latest read without carrying old snapshot deletions across files. */
+export function observeNativeHistorySource(
+  coverage: NativeCoverage,
+  page: ConversationEventPage,
+): boolean {
+  const pagination = (coverage.historyPagination ??= createHistoryPagination());
+  const previous = pagination.blockSourceScope;
+  observeHistorySource(pagination, page);
+  return reconcileHistoryCoverage(coverage, previous);
+}
+
+export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: string): boolean {
+  const current = coverage.historyPagination?.blockSourceScope;
+  if (current === previous) return false;
+  if (current && (previous || foreignConversationSnapshot(coverage.items, current))) {
+    coverage.authoritativeTurnIds = [];
+    coverage.authoritativeBlockScopes = undefined;
+    coverage.removedTurnIds = [];
+    coverage.removedItemIds = undefined;
+  }
+  return true;
 }
 export interface HistoryReadAttempt {
   state: NonNullable<NativeCoverage["historyReads"]>;
@@ -137,10 +186,13 @@ export function hasAppliedNewerHistory(
   );
 }
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
-  const scope = coverage.historyPagination?.nativeBlockScopes;
+  const pagination = coverage.historyPagination;
+  const scope = pagination?.nativeBlockScopes;
+  const source = pagination?.blockSourceScope;
+  history = retainHistoryForSource(history, pagination);
   // A later item upsert cannot add proof to an earlier complete-turn assertion.
   const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
-    const current = scope?.get(turn);
+    const current = source ?? scope?.get(turn);
     return current === undefined || coverage.authoritativeBlockScopes?.get(turn) === current;
   });
   const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
@@ -152,14 +204,14 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   let visibleIds: Set<string> | undefined;
   const loaded = historyLookup(history);
   const native = removePersistedOverlays(
-    removeForeignConversationStreamRows(coverage.items, scope),
+    removeForeignConversationStreamRows(coverage.items, scope, source),
     visible,
     coverage.preserveItemsOutsideCoverage,
   ).flatMap((item) => {
     if (removedItems.has(item.id) || (item.turn_id && removed.has(item.turn_id))) return [];
     // A replacement transcript can reuse a row ID while assigning it a different turn.
-    const atWireId = scope?.size ? loaded.byId.get(item.id) : undefined;
-    if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, scope)) {
+    const atWireId = source || scope?.size ? loaded.byId.get(item.id) : undefined;
+    if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, pagination)) {
       visibleIds ??= new Set(visible.map(({ id }) => id));
       if (visibleIds.has(item.id)) return [];
     }
@@ -396,6 +448,7 @@ export function mergeLatestPage(
       : item;
   });
   return {
+    ...latest,
     events: historyResult([...previous.events.slice(0, first), ...rows]),
     next_cursor: previous.next_cursor,
     warnings: mergeLatestHistoryWarnings(previous.warnings, latest.warnings),

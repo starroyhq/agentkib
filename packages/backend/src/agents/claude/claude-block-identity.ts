@@ -218,7 +218,10 @@ type StreamResponse = {
   turn: string;
   proof?: ClaudeBlockScopeProof;
   blocks: Map<number, string>;
+  preview?: { itemId: string; identity: ConversationBlockIdentity };
 };
+
+type StreamTextItem = { id: string; text: string; turnId: string };
 
 /** Only positions named by the API, never the local order of singleton confirmations. */
 export class ClaudeStreamBlocks {
@@ -236,7 +239,11 @@ export class ClaudeStreamBlocks {
     if (frameOrigin(frame).kind !== "main") return;
     if (this.#response?.turn !== turn || frame.type === "result") this.#response = undefined;
     const proof = this.#response?.proof;
-    if (frame.type === "assistant" && frame.message?.id === this.#response?.id && proof)
+    if (
+      frame.type === "assistant" &&
+      proof &&
+      (frame.message?.id === this.#response?.id || this.#response?.preview)
+    )
       return proof.revalidate().then(() => undefined);
     if (frame.type !== "stream_event") return;
     const { event } = frame;
@@ -296,20 +303,39 @@ export class ClaudeStreamBlocks {
       : null;
   }
 
-  textDeltaPayload(
-    frame: JsonObject,
-    item: { id: string; text: string; turnId: string },
-    offset: number,
-    withIdentity: boolean,
-  ) {
+  textDeltaPayload(frame: JsonObject, item: StreamTextItem, offset: number, withIdentity: boolean) {
     const ephemeral = item.id.startsWith("live:");
+    const identity = withIdentity && ephemeral ? this.textDelta(frame, item.turnId) : undefined;
+    if (identity !== undefined && this.#response)
+      this.#response.preview = identity ? { itemId: item.id, identity } : undefined;
     return {
       itemId: item.id,
       turnId: item.turnId,
       text: item.text.slice(offset),
       offset,
       ephemeral,
-      ...(withIdentity && ephemeral && { block_identity: this.textDelta(frame, item.turnId) }),
+      ...(identity !== undefined && { block_identity: identity }),
+    };
+  }
+
+  textUpsertPayload(item: StreamTextItem, withIdentity: boolean) {
+    const ephemeral = item.id.startsWith("live:");
+    const response = this.#response;
+    const preview = response?.preview;
+    // A sibling confirmation can re-send the current preview without confirming its block.
+    const identity =
+      preview?.itemId === item.id && response?.turn === item.turnId && response.proof?.isCurrent()
+        ? preview.identity
+        : null;
+    return {
+      id: item.id,
+      kind: "agent-message",
+      turn_id: item.turnId,
+      content: item.text,
+      attachment_count: 0,
+      truncated: false,
+      ephemeral,
+      ...(withIdentity && ephemeral && { block_identity: identity }),
     };
   }
 

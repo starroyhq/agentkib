@@ -1,11 +1,16 @@
 import {
   createConversationStore,
   createHistoryPagination,
+  applyHistoryPagination,
+  beginHistoryPagination,
+  historyPaginationCursor,
   groupConversationEvents,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   recordLatestHistoryPage,
   rememberNativeBlockScopes,
+  retainHistoryForSource,
+  type HistoryPaginationTicket,
   type ConversationEvent,
   type ConversationEventPage,
   type NativeCoverage,
@@ -19,13 +24,15 @@ import replay from "../../../packages/runtime-protocol/test/fixtures/conversatio
 type Frame = Pick<SessionStreamEvent, "type" | "payload"> & { sessionId?: string };
 type Step =
   | { kind: "frame"; frame: Frame }
-  | { kind: "history"; page: ConversationEventPage }
+  | { kind: "history"; page: ConversationEventPage; older?: boolean; read?: number }
+  | { kind: "page-read"; cursor: string; read: number }
   | { kind: "resume"; after: number }
   | { kind: "select"; sessionId: string }
   | {
       kind: "check";
       items: Partial<ConversationEvent>[];
       segments?: Array<{ kind: string; ids: string[] }>;
+      cursor?: string;
     };
 type Scenario = { name: string; sessionId: string; steps: Step[] };
 type ReadSnapshot = {
@@ -64,6 +71,7 @@ it.each(replay.cases as Scenario[])(
     let coverage = emptyCoverage();
     let history: ConversationEvent[] = [];
     let pagination = createHistoryPagination();
+    const pageReads = new Map<number, HistoryPaginationTicket>();
     let subscription: string | undefined;
     const detachedEvents: SessionStreamEvent[] = [];
     let delivered: SessionStreamEvent[] = [];
@@ -83,9 +91,9 @@ it.each(replay.cases as Scenario[])(
         expect(duplicateConversationBlocks(event.payload.items)).toBe(0);
       const previous = store.getSnapshot();
       delivered.push(raw);
-      const next = store.dispatch(event, pagination.nativeBlockScopes);
+      const next = store.dispatch(event, pagination.nativeBlockScopes, pagination.blockSourceScope);
       expect(next.resyncRequired).toBeUndefined();
-      if (next !== previous && event.type === "snapshot") {
+      if (next.items !== previous.items && event.type === "snapshot") {
         const updated = coverageOf(event);
         if (updated.historyCacheEpoch && updated.historyCacheEpoch !== coverage.historyCacheEpoch) {
           history = [];
@@ -166,12 +174,41 @@ it.each(replay.cases as Scenario[])(
             checkpoints.push({ state: store.getSnapshot(), coverage, delivered: delivered.length });
             break;
           }
-          case "history":
-            history = mergeOrderedPersistedHistory(history, step.page.events, "latest");
-            recordLatestHistoryPage(pagination, step.page);
-            store.rememberNativeBlocks(step.page.events);
-            store.reconcileNativeBlockScopes(pagination.nativeBlockScopes);
+          case "page-read": {
+            const ticket = beginHistoryPagination(pagination, step.cursor);
+            expect(ticket).toBeDefined();
+            pageReads.set(step.read, ticket!);
             break;
+          }
+          case "history": {
+            if (step.older) {
+              const ticket = pageReads.get(step.read!);
+              expect(ticket).toBeDefined();
+              pageReads.delete(step.read!);
+              if (applyHistoryPagination(pagination, ticket!, step.page))
+                history = mergeOrderedPersistedHistory(
+                  history,
+                  step.page.events,
+                  "older",
+                  false,
+                  ticket!.beforeItemIds,
+                  ticket!.afterItemIds,
+                );
+              break;
+            }
+            recordLatestHistoryPage(pagination, step.page);
+            history = mergeOrderedPersistedHistory(
+              retainHistoryForSource(history, pagination, step.page.events),
+              step.page.events,
+              "latest",
+            );
+            store.rememberNativeBlocks(step.page.events);
+            store.reconcileNativeBlockScopes(
+              pagination.nativeBlockScopes,
+              pagination.blockSourceScope,
+            );
+            break;
+          }
           case "resume": {
             const checkpoint = checkpoints[step.after - 1];
             expect(checkpoint?.state.cursor).toEqual(expect.any(String));
@@ -197,6 +234,7 @@ it.each(replay.cases as Scenario[])(
             coverage = emptyCoverage();
             history = [];
             pagination = createHistoryPagination();
+            pageReads.clear();
             delivered = [];
             checkpoints.length = 0;
             break;
@@ -208,6 +246,8 @@ it.each(replay.cases as Scenario[])(
             });
             expect(duplicateConversationBlocks(items)).toBe(0);
             expect(items).toEqual(step.items.map((item) => expect.objectContaining(item)));
+            if (step.cursor !== undefined)
+              expect(historyPaginationCursor(pagination)).toBe(step.cursor);
             if (step.segments)
               expect(
                 groupConversationEvents(items).flatMap(({ segments }) =>

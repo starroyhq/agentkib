@@ -223,7 +223,7 @@ const append = row => {
   if (mode() !== 'no-history')
     fs.appendFileSync(transcript,JSON.stringify({sessionId:nativeId,cwd:process.cwd(),timestamp:new Date().toISOString(),...row})+'\n');
 };
-const emitCommentaryAndTools = async port => {
+const emitCommentaryAndTools = async (port, toolFirst) => {
   let parentUuid = first;
   const stream = event => send({type:'stream_event',session_id:nativeId,parent_tool_use_id:null,event});
   const assistant = (messageId, block, apiBlockIndex) => {
@@ -256,12 +256,17 @@ const emitCommentaryAndTools = async port => {
   const text = {type:'text',text:${JSON.stringify(conversationBlockReplay.native.text)}};
   stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
   stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:text.text}});
-  assistant(messageId,text,1);
-  stream({type:'content_block_stop',index:1});
+  const confirmText = () => {
+    assistant(messageId,text,1);
+    stream({type:'content_block_stop',index:1});
+  };
+  if (!toolFirst) confirmText();
   const after = 'toolu_fixture_after_commentary';
   stream({type:'content_block_start',index:2,content_block:{...tool(after),input:{}}});
   assistant(messageId,tool(after),2);
   stream({type:'content_block_stop',index:2});
+  // The neighboring tool can confirm before the text's own singleton.
+  if (toolFirst) confirmText();
   stream({type:'message_stop'});
   result(after);
   fs.appendFileSync(transcript, JSON.stringify({
@@ -300,7 +305,7 @@ const finish = async () => {
     }
   }
   const uuid=crypto.randomUUID();
-  const commentaryParent = m.startsWith('commentary-tools:') ? await emitCommentaryAndTools(m.split(':')[1]) : undefined;
+  const commentaryParent = m.startsWith('commentary-tools:') ? await emitCommentaryAndTools(...m.split(':').slice(1)) : undefined;
   if (m === 'tool-details') {
     const call = {role:'assistant',content:[
       {type:'tool_use',id:'toolu_bash',name:'Bash',input:{command:'printf fixture-output'}},
@@ -2349,12 +2354,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const turnEnded = Promise.withResolvers<void>();
       let sawPreview = false;
       let previewIdentity: unknown;
+      let previewAfterTool: ConversationItem | undefined;
       let subscriptionId: string | undefined;
       try {
         await new Promise<void>((resolve) => gateServer.listen(0, "127.0.0.1", resolve));
         writeFileSync(
           modeFile,
-          `commentary-tools:${(gateServer.address() as { port: number }).port}`,
+          `commentary-tools:${(gateServer.address() as { port: number }).port}${expectVerifiedPreview ? ":tool-first" : ""}`,
         );
         const subscription = await rpc("sessions.subscribe", { sessionId });
         subscriptionId = subscription.subscriptionId;
@@ -2373,6 +2379,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             sawPreview = true;
             previewIdentity = event.payload.block_identity;
           }
+          if (
+            event.type === "item-upsert" &&
+            event.payload.ephemeral === true &&
+            event.payload.content === commentary
+          )
+            previewAfterTool = snapshot.items.find((item) => item.id === event.payload.id);
           if (
             event.type === "item-upsert" &&
             event.payload.id === secondTool &&
@@ -2422,8 +2434,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
         expect(
           nativeItems.map((item) => (item.kind === "agent-message" ? item.content : item.id)),
-        ).toEqual([firstTool, commentary, secondTool]);
-        expect(nativeItems[1]).toMatchObject({
+        ).toEqual(
+          expectVerifiedPreview
+            ? [firstTool, secondTool, commentary]
+            : [firstTool, commentary, secondTool],
+        );
+        const nativeText = nativeItems.find((item) => item.kind === "agent-message")!;
+        expect(nativeText).toMatchObject({
           content: commentary,
           message_phase: "commentary",
           block_identity: {
@@ -2433,7 +2450,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             message: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
           },
         });
-        if (expectVerifiedPreview) expect(previewIdentity).toEqual(nativeItems[1]?.block_identity);
+        expect(tail.body.block_source_scope).toBe(nativeText.block_identity?.scope);
+        expect(older.body.block_source_scope).toBe(nativeText.block_identity?.scope);
+        if (expectVerifiedPreview) {
+          expect(previewIdentity).toEqual(nativeText.block_identity);
+          expect(previewAfterTool).toMatchObject({
+            content: commentary,
+            ephemeral: true,
+            block_identity: previewIdentity,
+          });
+        }
         expect(nativeItems.every((item) => item.turn_id === turnId)).toBe(true);
         const commentaryIds = (items: ConversationItem[]) =>
           items.filter(({ content }) => content === commentary).map(({ id }) => id);
@@ -2443,8 +2469,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           reopened: commentaryIds(reopenedClient.getSnapshot().items),
         }).toEqual({
           running: nativeItems.map(({ id }) => id),
-          settled: [nativeItems[1]?.id],
-          reopened: [nativeItems[1]?.id],
+          settled: [nativeText.id],
+          reopened: [nativeText.id],
         });
         const completed = groupConversationEvents(reopenedClient.getSnapshot().items).find(
           (group) => group.turnId === turnId,

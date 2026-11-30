@@ -1,6 +1,7 @@
 import type { ConversationEventPage } from "./session-model";
 import type { ConversationItem } from "./index";
 import { rememberNativeBlockScopes, type NativeBlockScopes } from "./block-overlays";
+import { conversationBlockSourceScope } from "@agentkib/runtime-protocol";
 
 type HistoryBatchEvent = ConversationItem & { turn_meta?: { outcome?: string } };
 
@@ -81,6 +82,9 @@ export interface HistoryPagination {
   latestVersion: number;
   tailItemIds: string[];
   nativeBlockScopes?: NativeBlockScopes;
+  blockSourceScope?: string;
+  /** Raw HTTP rows retained in the view, including windows from before a rebase. */
+  rawHistoryIds?: Set<string>;
 }
 
 export interface HistoryPaginationTicket {
@@ -132,8 +136,29 @@ export function oldestIncompleteHistoryTurn(
 }
 
 function registerIds(state: HistoryPagination, page: ConversationEventPage): void {
-  for (const item of page.events)
+  for (const item of page.events) {
+    if (!item.ephemeral) state.rawHistoryIds?.add(item.id);
     if (!state.persisted.has(item.id)) state.persisted.set(item.id, ++state.ordinal);
+  }
+}
+
+function resetRanges(state: HistoryPagination): void {
+  state.ranges.length = 0;
+  state.persisted.clear();
+  state.initialized = false;
+  state.ordinal = 0;
+  state.tailItemIds = [];
+}
+
+export function observeHistorySource(state: HistoryPagination, page: ConversationEventPage): void {
+  const source = conversationBlockSourceScope(page.block_source_scope);
+  if (source === undefined || source === state.blockSourceScope) return;
+  state.rawHistoryIds ??= new Set(state.persisted.keys());
+  state.blockSourceScope = source;
+  state.nativeBlockScopes = undefined;
+  // Existing range IDs belong to the previous witness. Keep their loaded
+  // rows, but establish new continuations before accepting an older page.
+  resetRanges(state);
 }
 
 /** Register only the raw persisted response, never a page merged with native items. */
@@ -148,6 +173,7 @@ export function recordLatestHistoryPage(
       return historyPaginationCursor(state);
     state.latestReadOrder = readOrder;
   }
+  observeHistorySource(state, page);
   if (observeScope) {
     const nativeBlockScopes = rememberNativeBlockScopes(state.nativeBlockScopes, page.events);
     if (nativeBlockScopes !== state.nativeBlockScopes) state.nativeBlockScopes = nativeBlockScopes;
@@ -222,11 +248,8 @@ export function rebaseHistoryPagination(
     (state.latestReadOrder !== undefined && readOrder <= state.latestReadOrder)
   )
     return false;
-  state.ranges.length = 0;
-  state.persisted.clear();
-  state.initialized = false;
-  state.ordinal = 0;
-  state.tailItemIds = [];
+  observeHistorySource(state, latest);
+  resetRanges(state);
   recordLatestHistoryPage(state, latest, readOrder, false);
   return true;
 }
@@ -237,7 +260,12 @@ export function applyHistoryPagination(
   ticket: HistoryPaginationTicket,
   page: ConversationEventPage,
 ): boolean {
-  if (ticket.scope !== state.scope) return false;
+  const source = conversationBlockSourceScope(page.block_source_scope);
+  if (
+    ticket.scope !== state.scope ||
+    (source && state.blockSourceScope && source !== state.blockSourceScope)
+  )
+    return false;
   const index = state.ranges.findIndex((range) => range.id === ticket.rangeId);
   const range = state.ranges[index];
   if (!range || range.cursor !== ticket.cursor || range.version !== ticket.version) return false;

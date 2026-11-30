@@ -139,12 +139,15 @@ it("keeps ordinary appends and continued pages in one scope, and rotates on repl
   const initial = await read("fixture", file, 1);
   const identity = initial.events[0]?.block_identity;
   expect(identity?.scope).toEqual(expect.any(String));
+  expect(initial.block_source_scope).toBe(identity?.scope);
   expect(initial.next_cursor).toEqual(expect.any(String));
 
   const appended = assistant(uuid(4), text, 2);
   appendFileSync(file, encode(appended));
   const continued = await read("fixture", file, 1, initial.next_cursor);
   const afterAppend = await read();
+  expect(continued.block_source_scope).toBe(initial.block_source_scope);
+  expect(afterAppend.block_source_scope).toBe(initial.block_source_scope);
   expect(continued.events[0]?.block_identity?.scope).toBe(identity?.scope);
   expect(afterAppend.events[1]?.block_identity).toEqual(identity);
   expect(afterAppend.events[2]?.block_identity?.scope).toBe(identity?.scope);
@@ -153,6 +156,7 @@ it("keeps ordinary appends and continued pages in one scope, and rotates on repl
   const fork = join(dir, "fork.jsonl");
   writeFileSync(fork, encode(appended));
   const forked = await read("fork", fork);
+  expect(forked.block_source_scope).not.toBe(initial.block_source_scope);
   expect(forked.events[0]?.block_identity?.scope).not.toBe(identity?.scope);
   expect(forked.events[0]?.block_identity?.message).not.toBe(identity?.message);
 
@@ -161,12 +165,46 @@ it("keeps ordinary appends and continued pages in one scope, and rotates on repl
   expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
   const replaced = await read();
   expect(replaced.events[0]?.id).toBe(uuid(3));
+  expect(replaced.block_source_scope).toBe(replaced.events[0]?.block_identity?.scope);
+  expect(replaced.block_source_scope).not.toBe(initial.block_source_scope);
   expect(replaced.events[0]?.block_identity?.scope).not.toBe(identity?.scope);
   expect(replaced.events[0]?.block_identity?.message).not.toBe(identity?.message);
   const replacedScope = replaced.events[0]?.block_identity?.scope;
   paging.clear();
   expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
   expect((await read()).events[0]?.block_identity?.scope).not.toBe(replacedScope);
+});
+
+it("proves the replaced transcript scope without block identity or even a history row", async () => {
+  const { dir, file, paging, read } = setup([
+    assistant(uuid(2), text, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const initial = await read("fixture", file, 1);
+  expect(initial.block_source_scope).toBe(initial.events[0]?.block_identity?.scope);
+  expect(initial.next_cursor).toEqual(expect.any(String));
+
+  renameSync(file, join(dir, "previous.jsonl"));
+  writeFileSync(file, encode(assistant(uuid(3), { ...text, text: "Replaced text" }, undefined)));
+  await expect(read("fixture", file, 1, initial.next_cursor)).rejects.toThrow(
+    REMOTE_ERROR_CODES.transcriptCursorStale,
+  );
+  const current = await read();
+  expect(current.events).toMatchObject([{ id: uuid(3), content: "Replaced text" }]);
+  expect(current.events[0]).not.toHaveProperty("block_identity");
+  expect(current.block_source_scope).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(current.block_source_scope).not.toBe(initial.block_source_scope);
+  expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(current.block_source_scope);
+
+  renameSync(file, join(dir, "without-index.jsonl"));
+  writeFileSync(file, "");
+  const empty = await read();
+  expect(empty.events).toEqual([]);
+  expect(empty.block_source_scope).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(empty.block_source_scope).not.toBe(current.block_source_scope);
+  expect(
+    await paging.readTranscript(file, null, 1, "claude-code", {}, true, "unverified-source"),
+  ).not.toHaveProperty("block_source_scope");
 });
 
 it("keeps older and ambiguous source rows readable without taking an API identity", async () => {
@@ -205,13 +243,20 @@ it("retires an active proof when a known same-length rewrite keeps the inode and
     () => paging.claudeBlocks.prove("fixture"),
   );
   preview.observe(stream({ type: "content_block_start", index: 1, content_block: text }), turn);
+  const item = { id: "live:fixture-turn:assistant:1", text: text.text, turnId: turn };
   const delta = stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta" } });
-  expect(preview.textDelta(delta, turn)).toEqual(old);
+  expect(preview.textDeltaPayload(delta, item, 0, true).block_identity).toEqual(old);
+  const neighbor = assistant(uuid(3), tool, 2);
+  const unrelated = { ...neighbor, message: { ...neighbor.message, id: "msg_other_tool" } };
+  await preview.observe(unrelated, turn);
+  expect(preview.textUpsertPayload(item, true).block_identity).toEqual(old);
+  expect(preview.textUpsertPayload(item, false)).not.toHaveProperty("block_identity");
   expect(preview.confirm(first, turn, 0, "text")).toEqual(old);
   expect(Buffer.byteLength(encode(first))).toBe(Buffer.byteLength(encode(second)));
   writeFileSync(file, encode(second));
   utimesSync(file, 0, 1);
-  await preview.observe(delta, turn);
+  await preview.observe(unrelated, turn);
+  expect(preview.textUpsertPayload(item, true).block_identity).toBeNull();
   expect(preview.textDelta(delta, turn)).toBeNull();
   expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
   const replaced = (await read()).events[0];

@@ -19,12 +19,18 @@ import { ApiError } from "@agentkib/web-client";
 import {
   subscribeSessionInvalidation,
   createHistoryPagination,
+  applyHistoryPagination,
+  beginHistoryPagination,
+  historyPaginationCursor,
+  mergeNativeCoverage,
+  mergeOrderedPersistedHistory,
   recordLatestHistoryPage,
   beginHistoryRead,
   completeHistoryRead,
   failHistoryRead,
   duplicateConversationBlocks,
   groupConversationEvents,
+  type HistoryPaginationTicket,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
 import conversationBlockReplay from "../../../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
@@ -186,7 +192,8 @@ afterEach(() => {
 
 type BlockReplayStep =
   | { kind: "frame"; frame: { type: string; payload: unknown; sessionId?: string } }
-  | { kind: "history"; page: ConversationEventPage; read?: number }
+  | { kind: "history"; page: ConversationEventPage; read?: number; older?: boolean }
+  | { kind: "page-read"; cursor: string; read: number }
   | { kind: "resume"; after: number }
   | { kind: "select"; sessionId: string }
   | {
@@ -218,6 +225,7 @@ describe("conversation block wire replay", () => {
     let sessionId = fixture.sessionId;
     let frames: ReturnType<typeof envelope>[] = [];
     let cursor: string | undefined;
+    const pageReads = new Map<number, HistoryPaginationTicket>();
     const emitFrame = (frame: ReturnType<typeof envelope>) =>
       view.handlers.at(-1)!.event("session-event", JSON.stringify(frame));
 
@@ -236,7 +244,42 @@ describe("conversation block wire replay", () => {
           });
           break;
         }
+        case "page-read": {
+          const pagination = view.result.current.nativeCoverage.current.historyPagination!;
+          const ticket = beginHistoryPagination(pagination, step.cursor);
+          expect(ticket).toBeDefined();
+          pageReads.set(step.read, ticket!);
+          break;
+        }
         case "history": {
+          if (step.older) {
+            const coverage = view.result.current.nativeCoverage.current;
+            const pagination = coverage.historyPagination!;
+            const ticket = pageReads.get(step.read!);
+            expect(ticket).toBeDefined();
+            pageReads.delete(step.read!);
+            if (applyHistoryPagination(pagination, ticket!, step.page)) {
+              await act(async () =>
+                view.result.current.setPage((previous) => ({
+                  ...previous,
+                  warnings: previous?.warnings ?? [],
+                  next_cursor: historyPaginationCursor(pagination),
+                  events: mergeNativeCoverage(
+                    mergeOrderedPersistedHistory(
+                      previous?.events ?? [],
+                      step.page.events,
+                      "older",
+                      coverage.preserveItemsOutsideCoverage,
+                      ticket!.beforeItemIds,
+                      ticket!.afterItemIds,
+                    ),
+                    coverage,
+                  ),
+                })),
+              );
+            }
+            break;
+          }
           const read =
             step.read === undefined
               ? reads.find(({ resolved }) => !resolved)
@@ -263,6 +306,7 @@ describe("conversation block wire replay", () => {
           sessionId = step.sessionId;
           frames = [];
           cursor = undefined;
+          pageReads.clear();
           // The owning conversation controller gives a newly selected session
           // independent history and coverage before opening its stream.
           await act(async () => {

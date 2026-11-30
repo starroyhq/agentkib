@@ -11,6 +11,8 @@ import { warmSessionAuthority } from "../../warm-session-stream";
 import {
   createEarlierSessionHistory,
   recordRefreshedHistory,
+  historyBeforeRefresh,
+  isOlderSourcePage,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -67,7 +69,8 @@ import {
   mergeOpeningHistory,
   mergeOrderedPersistedHistory,
   removePersistedOverlays,
-  removeSupersededHistoryRows,
+  retainHistoryForSource,
+  observeNativeHistorySource,
   mergeNativeCoverage,
   hasAppliedNewerHistory,
   type NativeCoverage,
@@ -1322,25 +1325,28 @@ export function useSessionController<Words extends ControllerWords>(
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
               const sameDelivery = delivered === liveDelivery.current;
-              const previousItems = removeSupersededHistoryRows(
-                previous?.events ?? [],
-                sameDelivery ? history.events : [],
+              const { changedSource, previousItems } = historyBeforeRefresh(
+                coverage,
+                previous,
+                history,
+                sameDelivery,
               );
               // Admission contention does not invalidate loaded history. A
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
-              const merged = preserveHistory
-                ? {
-                    ...history,
-                    events: mergeOrderedPersistedHistory(
-                      previousItems,
-                      history.events,
-                      coverage.historyPagination?.persisted.size ? "latest" : "older",
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
-                    warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),
-                  }
-                : mergeLatestPage(previous, history);
+              const merged =
+                preserveHistory || changedSource
+                  ? {
+                      ...history,
+                      events: mergeOrderedPersistedHistory(
+                        previousItems,
+                        history.events,
+                        coverage.historyPagination?.persisted.size ? "latest" : "older",
+                        nativeCoverage.current.preserveItemsOutsideCoverage,
+                      ),
+                      warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),
+                    }
+                  : mergeLatestPage(previous && { ...previous, events: previousItems }, history);
               // A read started before a native update must not replace its newer
               // item content or drop a reply appended while that read was pending.
               const result = {
@@ -1971,6 +1977,8 @@ export function useSessionController<Words extends ControllerWords>(
               const pagination = (nativeCoverage.current.historyPagination ??=
                 createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
+              if (isOlderSourcePage(pagination, history, attempt)) return historyRead;
+              if (!newerHistory) observeNativeHistorySource(nativeCoverage.current, history);
               const nextCursor = recordLatestHistoryPage(
                 pagination,
                 history,
@@ -1985,7 +1993,7 @@ export function useSessionController<Words extends ControllerWords>(
                 next_cursor: nextCursor,
                 events: mergeNativeCoverage(
                   mergeOpeningHistory(
-                    previous?.events ?? [],
+                    retainHistoryForSource(previous?.events ?? [], pagination, history.events),
                     history.events,
                     !newerHistory && delivered === liveDelivery.current,
                     nativeCoverage.current.preserveItemsOutsideCoverage,

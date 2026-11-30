@@ -40,9 +40,9 @@ export function foreignConversationBlock(
   scopes: NativeBlockScopes | undefined,
   turn: string | null | undefined,
   identity: unknown,
+  sourceScope?: string,
 ): boolean {
-  if (!turn || !scopes?.size) return false;
-  const current = scopes.get(turn);
+  const current = sourceScope ?? (turn ? scopes?.get(turn) : undefined);
   if (current === undefined) return false;
   const block = conversationBlockIdentity(identity);
   return block !== undefined && block.scope !== current;
@@ -64,12 +64,28 @@ export function removeForeignConversationPreviews(
 export function removeForeignConversationStreamRows(
   items: ConversationItem[],
   scopes: NativeBlockScopes | undefined,
+  sourceScope?: string,
 ): ConversationItem[] {
-  if (!scopes?.size) return items;
+  if (!sourceScope && !scopes?.size) return items;
   const current = items.filter(
-    (item) => !foreignConversationBlock(scopes, item.turn_id, item.block_identity),
+    (item) => !foreignConversationBlock(scopes, item.turn_id, item.block_identity, sourceScope),
   );
   return current.length === items.length ? items : current;
+}
+
+/** A complete snapshot from only an older source cannot replace current rows or coverage. */
+export function foreignConversationSnapshot(
+  items: readonly ConversationItem[],
+  scope?: string,
+): boolean {
+  if (!scope) return false;
+  let foreign = false;
+  for (const item of items) {
+    const source = conversationBlockIdentity(item.block_identity)?.scope;
+    if (source === scope) return false;
+    if (source !== undefined) foreign = true;
+  }
+  return foreign;
 }
 
 export function visibleConversationBlock(item: ConversationItem): boolean {

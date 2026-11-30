@@ -3050,15 +3050,10 @@ export class ClaudeManagedRunnerProcess {
           this.#emit(
             "item-upsert",
             {
-              id: itemId,
-              kind: "agent-message",
-              turn_id: this.state.turnId,
-              content: itemText,
-              attachment_count: 0,
-              truncated: false,
-              ephemeral: itemId.startsWith("live:"),
-              ...(this.options.blockScope &&
-                itemId.startsWith("live:") && { block_identity: null }),
+              ...this.#blockEvidence.textUpsertPayload(
+                { id: itemId, text: itemText, turnId: this.state.turnId },
+                !!blockScope,
+              ),
               ...cliOutput,
             },
             live,

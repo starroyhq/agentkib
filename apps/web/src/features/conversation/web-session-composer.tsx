@@ -12,7 +12,11 @@ import { useSessionPanels } from "@agentkib/session-ui";
 export function SessionComposer({
   connectionStatusInBanner,
   connectionNoticeInToolbar,
-}: Pick<SessionComposerProps, "connectionStatusInBanner" | "connectionNoticeInToolbar">) {
+  retryRef,
+}: Pick<
+  SessionComposerProps,
+  "connectionStatusInBanner" | "connectionNoticeInToolbar" | "retryRef"
+>) {
   const session = useSession();
   const panels = useSessionPanels();
   return (
@@ -22,6 +26,7 @@ export function SessionComposer({
       display={sessionDisplayState(session, "web")}
       connectionStatusInBanner={connectionStatusInBanner}
       connectionNoticeInToolbar={connectionNoticeInToolbar}
+      retryRef={retryRef}
       Controls={SessionComposerControls}
       ContextUsage={SessionContextUsageGauge}
       TurnNotice={ManagedTurnNotice}

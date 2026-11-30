@@ -26,6 +26,13 @@ import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
+import { historyReferenceKey } from "./conversation/history/history-reference-model";
+
+export interface OutcomeDraftPayload {
+  attachmentIds: readonly string[];
+  resourceIds: readonly string[];
+  historyReferenceKeys: readonly string[];
+}
 
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
@@ -120,7 +127,7 @@ export function isWaitingForOwnerAcknowledgement(
 }
 
 export function clearNoticeOnHealthyRefresh<
-  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: ControlKind },
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
 >(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
   const clear =
     previous.notice === "uncertain" ||
@@ -179,7 +186,13 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
-  keepOutcomeDraft: (sessionId: string, requestId: string, scope: string, text?: string) => void;
+  keepOutcomeDraft: (
+    sessionId: string,
+    requestId: string,
+    scope: string,
+    text?: string,
+    payload?: OutcomeDraftPayload,
+  ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
@@ -390,12 +403,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           (extra.resourceIds?.length && !checked?.features.context?.available) ||
           (extra.requiresGoal && !canSubmitGoalDraft(checked))
         ) {
-          if (
-            blocksOutcome(id, kind) ||
-            liveValue.current?.status === "outcome-unknown" ||
-            liveValue.current?.reason === "control-outcome-unconfirmed" ||
-            checked?.reason === "control-outcome-unconfirmed"
-          ) {
+          if (blocksOutcome(id, kind)) {
             if (g === generation.current && selection.current === id) {
               refreshRequired.current = true;
               setControlReady(false);
@@ -417,6 +425,16 @@ export function createSessionControl<Pending extends SessionControlPending>({
               requestId,
               scope,
               command === undefined ? message || text : undefined,
+              {
+                attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
+                resourceIds: extra?.resourceIds ? [...extra.resourceIds] : [],
+                historyReferenceKeys:
+                  command === undefined && prompt === undefined
+                    ? historyReferencesValue.current.map((item) =>
+                        historyReferenceKey(item.reference),
+                      )
+                    : [],
+              },
             );
           durablePending.current = readPending(scope);
         } catch {

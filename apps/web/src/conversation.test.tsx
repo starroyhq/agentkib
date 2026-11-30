@@ -1449,6 +1449,7 @@ describe("history pagination refresh compatibility", () => {
     });
 
     await waitFor(() => expect(view.result.current.page?.events[0]?.id).toBe("first-history"));
+    expect(view.result.current.selectedOutcomes).toMatchObject([{ requestId }]);
     expect(view.result.current.canSend).toBe(true);
     await act(async () => {
       pending.resolve({ found: false, requestId });
@@ -2525,6 +2526,7 @@ describe("event-driven refresh completion", () => {
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
       });
       await waitFor(() => expect(view.result.current.sessions[1].title).toBe("Updated elsewhere"));
+      expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2583,6 +2585,7 @@ describe("event-driven refresh completion", () => {
         revision: 2,
       });
       expect(view.result.current.error).toBe(false);
+      expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2667,6 +2670,7 @@ describe("event-driven refresh completion", () => {
       await refreshing;
     });
     emitSession(streams.get("first")!, 2, "state", { revision: 2 });
+    expect(view.result.current.notice).toBe("uncertain");
     expect(view.result.current.canSend).toBe(true);
     expect(events).toHaveBeenCalledTimes(readsAfterAutomaticRecovery);
     expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2879,10 +2883,13 @@ describe("session refresh ownership", () => {
       expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.choose("first"));
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh());
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh(true));
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       expect(readPending(scope)).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },

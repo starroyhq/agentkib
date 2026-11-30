@@ -56,12 +56,34 @@ export function useComposerAttachments({
     return releaseFiles;
   }, [sessionId, authority, granted, releaseFiles]);
 
-  function releasePreview(key: string) {
+  const releasePreview = useCallback((key: string) => {
     const url = previewUrls.current.get(key);
     if (url) URL.revokeObjectURL(url);
     previewUrls.current.delete(key);
     setPreviewKey((current) => (current === key ? undefined : current));
-  }
+  }, []);
+
+  const removeByIds = useCallback(
+    (attachmentIds: readonly string[]) => {
+      if (!attachmentIds.length) return;
+      const ids = new Set(attachmentIds);
+      setUploads((items) => {
+        let removed = 0;
+        const next = items.filter((item) => {
+          const matched = item.result?.id !== undefined && ids.has(item.result.id);
+          if (!matched) return true;
+          removed++;
+          active.current.get(item.key)?.abort();
+          active.current.delete(item.key);
+          releasePreview(item.key);
+          return false;
+        });
+        if (removed > 0) count.current = Math.max(0, count.current - removed);
+        return removed > 0 ? next : items;
+      });
+    },
+    [releasePreview],
+  );
 
   function unavailablePreview(key: string) {
     releasePreview(key);
@@ -174,6 +196,7 @@ export function useComposerAttachments({
     uploads,
     add,
     remove,
+    removeByIds,
     retry,
     keepUnavailable,
     clear,

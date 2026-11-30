@@ -180,15 +180,16 @@ import { restoreClaudeQuitQueue } from "../../sessions/quit-work-trace";
 import { stableJson } from "../../sessions/control-admission";
 import { quitEvidence, uuidPattern, type QuitEvidence } from "./claude-quit-evidence";
 import {
+  inspectClaudeQuitCandidate,
+  interruptClaudeForQuit,
+  type ClaudeQuitObservation,
+} from "./claude-quit-interruption";
+import {
   quitWorkBlocked,
   quitWorkReason,
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
-import {
-  claudeWorkerHistoryHasOpenTurn,
-  claudeWorkerHistoryTurns,
-  claudeWorkerUnobservedTurns,
-} from "./claude-worker-turns";
+import { claudeWorkerHistoryTurns, claudeWorkerUnobservedTurns } from "./claude-worker-turns";
 import {
   assertClaudeConfigWritable,
   isClaudeConfigDirSet,
@@ -5355,104 +5356,55 @@ export class ClaudeManagedReadOwner {
     };
   }
 
-  #quitHistoryOpen(record: ClaudeRecord, turnId: string): boolean {
-    const transcript = this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-    return claudeWorkerHistoryHasOpenTurn(transcript, record.nativeId, turnId);
+  #quitObservation(id: string): ClaudeQuitObservation {
+    return {
+      current: () => this.#runningForQuit(id),
+      verifyOwner: ({ record, pid }, probe) =>
+        this.#ensureNoExternalOwner(record.nativeId, pid, probe),
+      transcript: (record) =>
+        this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+    };
   }
 
   async quitCandidate(
     sessionId: string,
     note?: NoteQuitWorkReason,
   ): Promise<{ turnId: string } | undefined> {
-    try {
-      const candidate = this.#runningForQuit(sessionId);
-      if (!candidate) return;
-      await this.#ensureNoExternalOwner(candidate.record.nativeId, candidate.pid);
-      const current = this.#runningForQuit(sessionId);
-      if (
-        !current ||
-        current.runner !== candidate.runner ||
-        current.pid !== candidate.pid ||
-        current.snapshot.turnId !== candidate.snapshot.turnId ||
-        !this.#quitHistoryOpen(current.record, current.snapshot.turnId)
-      )
-        return;
-      return { turnId: current.snapshot.turnId };
-    } catch (error) {
-      return quitWorkBlocked(
-        undefined,
-        note,
-        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkCandidateUnavailable,
-      );
-    }
+    return inspectClaudeQuitCandidate(this.#quitObservation(sessionId), note);
   }
 
   interruptForQuit(
     sessionId: string,
     turnId: string,
   ): Promise<Record<string, unknown> | undefined> {
-    return this.#serializeSession(sessionId, async () => {
-      try {
-        const candidate = this.#runningForQuit(sessionId);
-        if (!candidate || candidate.snapshot.turnId !== turnId) return;
-        // Shutdown already closed the shared command supervisor as it drained pending RPCs.
-        const commands = this.continuation.quitCommands?.() ?? new Commands();
-        try {
-          const probe = new ClaudeSessionOwnerProbe(commands, this.environment);
-          await this.#ensureNoExternalOwner(candidate.record.nativeId, candidate.pid, probe);
-        } finally {
-          commands.close();
-        }
-        const current = this.#runningForQuit(sessionId);
-        if (
-          !current ||
-          current.runner !== candidate.runner ||
-          current.pid !== candidate.pid ||
-          current.snapshot.turnId !== turnId
-        )
-          return;
-        const { record, runner, snapshot, launch, settingsKey } = current;
-        if (!this.#quitHistoryOpen(record, turnId)) return;
-        // Reuse the owned-process retirement, including its guards against native-only work.
-        // The quit journal will report this interruption once, with the continuation outcome.
-        let resumeQueue = false;
-        await runner.restartForDelegation(snapshot.revision, () => {
-          resumeQueue = this.#hostState.pauseQueueForQuit(sessionId);
-          this.#quitInterruptions.set(sessionId, turnId);
-        });
-        if (runner.hasWorker) return;
-        const stopped = runner.snapshot();
-        if (stopped.turnId !== turnId || stopped.lastOutcome !== "cancelled") return;
-        this.#hostState.complete(sessionId, turnId, {
-          success: false,
-          usage: null,
-          cancelled: true,
-        });
-        this.invalidateSchedulePermits(sessionId);
-        await this.#goalEndpoints.get(sessionId)?.close();
-        this.#goalEndpoints.delete(sessionId);
-        await this.#retireGoalRunner(sessionId);
-        // Claude can flush progress while stopping. The post-stop transcript must still prove
-        // the same open turn, and its final fingerprint anchors the next boot's revalidation.
-        const fingerprint = this.#targetFingerprint(record.nativeId, record.workspace);
-        if (!this.#quitHistoryOpen(record, turnId)) return;
-        return {
-          turnId,
-          nativeId: record.nativeId,
-          workspaceId: record.workspaceId,
-          createdAt: record.createdAt,
-          fingerprint,
-          settingsKey,
-          resumeQueue,
-          launch,
-        } satisfies QuitEvidence;
-      } catch {
-        // Ambiguous retirement, completion or identity can never authorize a new prompt.
-        return undefined;
-      } finally {
-        this.#quitInterruptions.delete(sessionId);
-      }
-    });
+    return this.#serializeSession(sessionId, () =>
+      interruptClaudeForQuit(
+        {
+          ...this.#quitObservation(sessionId),
+          environment: this.environment,
+          quitCommands: () => this.continuation.quitCommands?.(),
+          prepareStop: () => {
+            const resumeQueue = this.#hostState.pauseQueueForQuit(sessionId);
+            this.#quitInterruptions.set(sessionId, turnId);
+            return resumeQueue;
+          },
+          recordStop: async () => {
+            this.#hostState.complete(sessionId, turnId, {
+              success: false,
+              usage: null,
+              cancelled: true,
+            });
+            this.invalidateSchedulePermits(sessionId);
+            await this.#goalEndpoints.get(sessionId)?.close();
+            this.#goalEndpoints.delete(sessionId);
+            await this.#retireGoalRunner(sessionId);
+          },
+          fingerprint: (record) => this.#targetFingerprint(record.nativeId, record.workspace),
+          clearInterruption: () => this.#quitInterruptions.delete(sessionId),
+        },
+        turnId,
+      ),
+    );
   }
 
   #matchingQuitRecord(id: string, evidence: QuitEvidence): ClaudeRecord | undefined {

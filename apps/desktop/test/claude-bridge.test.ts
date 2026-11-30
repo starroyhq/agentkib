@@ -9,6 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { Server, request } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -30,6 +31,7 @@ import {
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -294,6 +296,134 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     }
     expect((await request).body).toEqual({ error: "bridge-lease-expired" });
     expect(accepted).not.toHaveBeenCalled();
+  });
+
+  it("keeps the binding when an authorized automatic pairing disconnects before handback", async () => {
+    const f = await fixture();
+    const discoveryFile = path.join(f.root, "bridge-discovery.json");
+    Object.assign(f.options, { discoveryFile, autoTarget: async () => f.target });
+
+    // Observe the actual server response closing. ClientRequest.close alone does not
+    // say whether the broker has seen the disconnect while the handback is waiting.
+    const responseClosed = Promise.withResolvers<boolean>();
+    const listen = Server.prototype.listen;
+    vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+      this: Server,
+      ...args: unknown[]
+    ) {
+      this.prependListener("request", (incoming, response) => {
+        if (incoming.url === CLAUDE_BRIDGE_PATHS.autoPair)
+          response.once("close", () => responseClosed.resolve(response.destroyed));
+      });
+      return Reflect.apply(listen, this, args);
+    } as typeof listen);
+    await f.restart();
+    await f.events({ type: "snapshot", snapshot: f.snapshot });
+    const original = f.connection;
+    const credential = readFileSync(original.credentialPath, "utf8");
+    const { socketPath, autoKey } = JSON.parse(readFileSync(discoveryFile, "utf8")) as {
+      socketPath: string;
+      autoKey: string;
+    };
+
+    const entered = Promise.withResolvers<void>();
+    const allowCommit = Promise.withResolvers<void>();
+    const refusal = Promise.withResolvers<string | undefined>();
+    let handbackCommitted = false;
+    Object.assign(f.options, {
+      acquireTerminal: async (
+        _target: unknown,
+        claim: ClaudeTerminalResumeClaim,
+        accept: (returned: boolean) => void,
+      ) => {
+        claim.assertAuthorized();
+        if (claim.source !== "auto-pair") {
+          accept(true);
+          return;
+        }
+        entered.resolve();
+        await allowCommit.promise;
+        try {
+          // The verified foreground terminal can own the session without a plugin lease.
+          claim.assertAuthorized();
+          handbackCommitted = true;
+          accept(true);
+          refusal.resolve(undefined);
+        } catch (error) {
+          refusal.resolve(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      },
+    });
+
+    const prematureReply = Promise.withResolvers<never>();
+    const abandoned = request(
+      {
+        socketPath,
+        path: CLAUDE_BRIDGE_PATHS.autoPair,
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+      },
+      (response) => {
+        response.resume();
+        prematureReply.reject(new Error("automatic pairing replied before its commit gate"));
+      },
+    );
+    abandoned.once("error", prematureReply.reject);
+    abandoned.end(JSON.stringify({ ...f.hello, autoKey, instanceId: randomUUID() }));
+    try {
+      await Promise.race([entered.promise, prematureReply.promise]);
+      abandoned.destroy();
+      expect(await responseClosed.promise).toBe(true);
+    } finally {
+      abandoned.destroy();
+      allowCommit.resolve();
+    }
+    const reason = await refusal.promise;
+    const source = f.bridge.terminalHandoverSource(f.target.sessionId);
+    expect({
+      reason,
+      handbackCommitted,
+      bindingRetained: source?.bindingId === original.bindingId,
+      leaseRetained: source?.lastLeaseId === original.leaseId,
+      credentialRetained:
+        existsSync(original.credentialPath) &&
+        readFileSync(original.credentialPath, "utf8") === credential,
+    }).toEqual({
+      reason: "bridge-claim-disconnected",
+      handbackCommitted: true,
+      bindingRetained: true,
+      leaseRetained: true,
+      credentialRetained: true,
+    });
+
+    const terminal = { ...f.hello, instanceId: randomUUID(), bindingId: original.bindingId };
+    const reconnected = await f.http(CLAUDE_BRIDGE_PATHS.reconnect, terminal, original.token);
+    expect(reconnected.status).toBe(200);
+    expect(reconnected.body.bindingId === original.bindingId).toBe(true);
+    expect(reconnected.body.leaseId === original.leaseId).toBe(false);
+    const snapshot = await f.http(
+      CLAUDE_BRIDGE_PATHS.events,
+      {
+        bindingId: original.bindingId,
+        leaseId: reconnected.body.leaseId,
+        nativeId: terminal.nativeId,
+        cwd: terminal.cwd,
+        instanceId: terminal.instanceId,
+        events: [
+          {
+            seq: 1,
+            event: {
+              type: "snapshot",
+              snapshot: { ...f.snapshot, instanceId: terminal.instanceId },
+            },
+          },
+        ],
+      },
+      original.token,
+    );
+    expect(snapshot.status).toBe(200);
+    expect(await f.manage("bridge-status")).toMatchObject({ hasBinding: true, connected: true });
   });
 
   it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {

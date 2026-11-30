@@ -155,18 +155,20 @@ export class CodexFollowerState {
     return active;
   }
 
-  activeTaskRequestIds(): string[] {
-    if (this.#status !== "running" && this.#status !== "awaiting-approval") return [];
+  activeTaskRequests(): { turnId: string; requestIds: string[] } | null {
+    if (this.#status !== "running" && this.#status !== "awaiting-approval") return null;
     const active = this.activeTurn();
-    if (!active) return [];
+    if (!active) return null;
     const turns = this.#conversationTurns()?.filter((turn) => turn.turnId === active);
     const items = turns?.length === 1 ? turns[0]?.items : undefined;
-    return Array.isArray(items)
-      ? items.flatMap((item) => {
-          const requestId = codexUserTaskRequestId(item);
-          return requestId ? [requestId] : [];
-        })
-      : [];
+    if (!Array.isArray(items)) return null;
+    return {
+      turnId: active,
+      requestIds: items.flatMap((item) => {
+        const requestId = codexUserTaskRequestId(item);
+        return requestId ? [requestId] : [];
+      }),
+    };
   }
 
   hasPendingRequest(requestId: unknown, turnId: string): boolean {

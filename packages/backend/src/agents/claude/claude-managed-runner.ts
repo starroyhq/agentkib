@@ -198,7 +198,7 @@ export type ClaudeRunnerOptions = {
     result: ClaudeRunnerTerminalResult,
     observation: { durationMs: number | null; itemId?: string; replyText?: string },
   ) => void;
-  onTaskStarted?: (requestId: string) => void;
+  onTaskStarted?: (requestId: string, turnId?: string) => void;
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
@@ -1549,6 +1549,13 @@ export class ClaudeRunnerState {
 
   #turnActive(): boolean {
     return ["running", "waiting-approval", "waiting-input"].includes(this.status);
+  }
+
+  startedTaskTurn(requestId: string): string | undefined {
+    if (!this.#turnActive()) return;
+    if (this.#steering.started.has(requestId)) return this.turnId;
+    if (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
+      return this.turnId;
   }
 
   /**
@@ -2992,7 +2999,10 @@ export class ClaudeManagedRunnerProcess {
           frame.state === "started" &&
           typeof frame.command_uuid === "string"
         )
-          this.options.onTaskStarted?.(frame.command_uuid);
+          this.options.onTaskStarted?.(
+            frame.command_uuid,
+            this.state.startedTaskTurn(frame.command_uuid),
+          );
         if (
           this.state.turnOrigin === "self" &&
           this.state.status !== "idle" &&

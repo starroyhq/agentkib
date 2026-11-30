@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LeadTurnOrigin } from "../../lead-turn-origin";
 import type { LeadRegistry } from "../../orchestration-registry";
+import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import type { DshBridge } from "./dsh-bridge";
 
 /**
@@ -107,13 +108,22 @@ export type DshLaneWatchOptions = {
 export function dshTaskStarts(
   bridge: Pick<DshBridge, "events" | "nativeId" | "request">,
   registry: () => LeadRegistry | undefined,
-  notify?: (sessionId: string, requestId: string) => void,
+  notify?: (sessionId: string, requestId: string, turnId?: string) => void,
 ) {
-  const pending = (id: string) => registry()?.leadOfLane(id)?.lane.pendingTaskTitles ?? [];
+  const pending = (id: string) => {
+    let requests: string[] = [];
+    preserveWorkerOutcome(() => {
+      const current = registry();
+      const owner = current?.leadOfLane(id);
+      if (current && owner)
+        requests = current.pendingWorkerTaskRequestIds(owner.lead.sessionId, owner.lane.id);
+    });
+    return requests;
+  };
   return {
     pending,
-    async read(id: string): Promise<string[]> {
-      const requests = new Set(pending(id).map(({ requestId }) => requestId));
+    async read(id: string): Promise<Array<{ requestId: string; turnId?: string }>> {
+      const requests = new Set(pending(id));
       const nativeId = bridge.nativeId(id);
       if (!requests.size || !nativeId) return [];
       const queue = await bridge.request({ operation: "queue-list", sessionId: id });
@@ -124,9 +134,14 @@ export function dshTaskStarts(
       if (!requests.size) return [];
       const { events } = await bridge.events(nativeId, null, 100);
       // Processed user records carry the native rpcId. An inbox entry does not.
-      return events.flatMap(({ kind, worker_report_request_id: requestId }) =>
-        kind === "user-message" && requestId && requests.has(requestId) ? [requestId] : [],
-      );
+      const starts = new Map<string, string | undefined>();
+      for (const { kind, worker_report_request_id: requestId, turn_id } of events) {
+        if (kind !== "user-message" || !requestId || !requests.has(requestId)) continue;
+        const turnId = turn_id ?? undefined;
+        if (!starts.has(requestId)) starts.set(requestId, turnId);
+        else if (starts.get(requestId) !== turnId) starts.set(requestId, undefined);
+      }
+      return [...starts].map(([requestId, turnId]) => ({ requestId, turnId }));
     },
     notify,
   };
@@ -141,38 +156,41 @@ export function dshTaskStarts(
 export class DshLaneWatch {
   #last = new Map<string, { status: string; turnId: string | null }>();
   #timers = new Set<ReturnType<typeof setTimeout>>();
-  #taskReads = new Map<string, { dirty: boolean }>();
+  #taskReads = new Map<string, { dirty: boolean; done: Promise<void> }>();
   #closed = false;
 
   constructor(private readonly options: DshLaneWatchOptions) {}
 
   observeTasks(sessionId: string, domains: unknown): void {
+    if (Array.isArray(domains) && (domains.includes("history") || domains.includes("queue")))
+      void this.#readTaskStarts(sessionId, true);
+  }
+
+  #readTaskStarts(sessionId: string, invalidated = false): Promise<void> | undefined {
     const tasks = this.options.taskStarts;
-    if (
-      this.#closed ||
-      !Array.isArray(domains) ||
-      (!domains.includes("history") && !domains.includes("queue")) ||
-      !tasks?.pending(sessionId).length
-    )
-      return;
+    if (this.#closed || !tasks?.pending(sessionId).length) return;
     const active = this.#taskReads.get(sessionId);
     if (active) {
-      active.dirty = true;
-      return;
+      if (invalidated) active.dirty = true;
+      return invalidated
+        ? active.done
+        : active.done.then(() => this.#readTaskStarts(sessionId, true));
     }
-    const read = { dirty: true };
-    this.#taskReads.set(sessionId, read);
-    void (async () => {
-      try {
-        while (read.dirty && !this.#closed) {
-          read.dirty = false;
+    const read: { dirty: boolean; done: Promise<void> } = {
+      dirty: false,
+      done: Promise.resolve()
+        .then(async () => {
           const started = await tasks.read(sessionId).catch(() => []);
-          for (const requestId of started) if (!this.#closed) tasks.notify?.(sessionId, requestId);
-        }
-      } finally {
-        this.#taskReads.delete(sessionId);
-      }
-    })();
+          for (const { requestId, turnId } of started)
+            if (!this.#closed) tasks.notify?.(sessionId, requestId, turnId);
+        })
+        .finally(() => {
+          this.#taskReads.delete(sessionId);
+          if (read.dirty) void this.#readTaskStarts(sessionId, true);
+        }),
+    };
+    this.#taskReads.set(sessionId, read);
+    return read.done;
   }
 
   observe(sessionId: string, live: Record<string, unknown>): void {
@@ -202,7 +220,7 @@ export class DshLaneWatch {
       .endedTurns(sessionId)
       // A read failure leaves the exact turn unverified, just like a delayed history write.
       .catch(() => [])
-      .then((turns) => {
+      .then(async (turns) => {
         const turn = turns.find((item) => item.turnId === turnId);
         if (!turn) {
           if (attempt < (this.options.retries ?? 2)) {
@@ -215,6 +233,9 @@ export class DshLaneWatch {
           }
           return;
         }
+        // A short turn can end before DSH publishes its history invalidation.
+        await this.#readTaskStarts(sessionId)?.catch(() => undefined);
+        if (this.#closed) return;
         const started = turn.startedAt === null ? Number.NaN : Date.parse(turn.startedAt);
         const ended = turn.endedAt === null ? Number.NaN : Date.parse(turn.endedAt);
         return this.options.turnEnded(

@@ -2073,6 +2073,14 @@
         }
       }
     },
+    "workerTaskRegistrationFailed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "worker-task-registration-failed"
+        }
+      }
+    },
     "workerControlRecordFailed": {
       "http": {
         "status": 409,

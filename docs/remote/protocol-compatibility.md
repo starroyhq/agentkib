@@ -84,6 +84,14 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+## 会话活动
+
+详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史，按进行中优先、组内按可核验的活动时间倒序投影。客户端沿用主机给的顺序。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时表示没有活动投影，旧主机仍可提供原有 `live.subagents`。
+
+子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略。
+
+`childId` 仅用于读取当前父会话下可读的子代理记录。`actions.stop.available` 表示该项当前可请求停止，执行时仍由主机核权。终端事件沿用既有形状，产物继续走原有的产物读取接口。会话协议版本、旧子代理接口和活动字段形状均沿用原值。 [Claude Code、Codex 与 DeepSeek Harness 样例](../../packages/runtime-protocol/test/fixtures/session-activities.json)
+
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。

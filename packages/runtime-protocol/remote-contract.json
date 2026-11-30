@@ -372,6 +372,16 @@
       }
     }
   },
+  "sessionActivities": {
+    "container": "live",
+    "field": "activities",
+    "optional": true,
+    "kinds": ["background-task", "subagent", "terminal"],
+    "activeStatuses": ["starting", "running", "waiting-input", "waiting-approval"],
+    "finishedStatuses": ["completed", "failed", "stopped"],
+    "unprovenStatus": "unknown",
+    "unnamedTitle": ""
+  },
   "sessionState": {
     "container": "live",
     "field": "state",

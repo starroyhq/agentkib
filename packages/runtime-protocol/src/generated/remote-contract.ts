@@ -547,6 +547,17 @@ export const REMOTE_READ_STATE_UPDATE_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_SESSION_ACTIVITIES_CONTRACT = {
+  container: "live",
+  field: "activities",
+  optional: true,
+  kinds: ["background-task", "subagent", "terminal"],
+  activeStatuses: ["starting", "running", "waiting-input", "waiting-approval"],
+  finishedStatuses: ["completed", "failed", "stopped"],
+  unprovenStatus: "unknown",
+  unnamedTitle: "",
+} as const;
+
 export const REMOTE_SESSION_STATE_CONTRACT = {
   container: "live",
   field: "state",

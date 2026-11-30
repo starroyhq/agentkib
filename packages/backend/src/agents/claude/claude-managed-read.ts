@@ -1302,10 +1302,11 @@ export class ClaudeManagedReadOwner {
       }
       const unknown =
         nativeAccepted ||
-        (operation === "send" || turnControl
+        (turnControl
           ? dispatched
-          : (dispatched || !(error instanceof ClaudeUndispatchedError)) &&
-            current?.snapshot.status === "outcome-unknown");
+          : (operation === "send" && dispatched) ||
+            ((dispatched || !(error instanceof ClaudeUndispatchedError)) &&
+              current?.snapshot.status === "outcome-unknown"));
       const result = {
         accepted: false,
         completed: false,

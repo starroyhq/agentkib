@@ -29,6 +29,7 @@ const auxiliary: ConversationSessionSummary = {
 describe("session view source visibility", () => {
   beforeEach(() => {
     localStorage.removeItem("agentkib.session-directory-order");
+    localStorage.removeItem("agentkib.session-directory-collapsed-leads");
     useSessionViewStore.setState({
       agent: "all",
       host: "all",
@@ -193,6 +194,40 @@ describe("session view source visibility", () => {
       sessionOrder: { workspace: ["saved-session", "new-session"] },
     });
   });
+  it("scrubs remote records from both stored preferences when the store loads", async () => {
+    const orderKey = "agentkib.session-directory-order";
+    const collapseKey = "agentkib.session-directory-collapsed-leads";
+    const peerFolder = 'remote:["peer","folder"]';
+    const peerRow = 'remote:["peer","lead"]';
+    const peerRepo = 'repository:["peer","repo"]';
+    const localRepo = 'repository:["","repo"]';
+    localStorage.setItem(
+      orderKey,
+      JSON.stringify({
+        workspaceOrder: [peerFolder, localRepo, peerRepo, "local-workspace"],
+        sessionOrder: {
+          [peerFolder]: [peerRow],
+          [peerRepo]: [peerRow],
+          [localRepo]: [peerRow, "local-session"],
+        },
+      }),
+    );
+    localStorage.setItem(collapseKey, JSON.stringify({ "local-lead": true, [peerRow]: true }));
+    vi.resetModules();
+    const { useSessionViewStore: restoredView } = await import("./session-view-store");
+    const localOrder = {
+      workspaceOrder: [localRepo, "local-workspace"],
+      sessionOrder: { [localRepo]: ["local-session"] },
+    };
+    expect(restoredView.getState()).toMatchObject({
+      ...localOrder,
+      collapsedLeads: { "local-lead": true },
+    });
+    expect(JSON.parse(localStorage.getItem(orderKey)!)).toEqual(localOrder);
+    expect(JSON.parse(localStorage.getItem(collapseKey)!)).toEqual({ "local-lead": true });
+    expect(JSON.stringify(Object.entries(localStorage))).not.toContain('"peer"');
+  });
+
   it("keeps a requested terminal panel in memory and never clears a newer destination from a stale consumer", () => {
     const view = useSessionViewStore.getState();
     view.requestPanel("first", "terminal");

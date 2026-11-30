@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
+import { remoteRecordId } from "@/features/remote/remote-catalog-store";
 import { readStateCopy, requestReadReview, sessionContinuationCopy } from "@agentkib/session-ui";
 import { SessionOverview } from "./SessionOverview";
 import { SessionDirectory } from "./SessionDirectory";
@@ -1564,6 +1565,104 @@ describe("SessionDirectory", () => {
       workspaces[1].path,
       "/remote/workspace",
     ]);
+  });
+
+  it("keeps real remote directory order and collapse in memory when opening a peer session", () => {
+    const host = "fixture-peer-host";
+    const peerWorkspace = (id: string) => ({
+      host_id: host,
+      host_name: "Fixture peer",
+      online: true,
+      original_id: id,
+      last_synced_at: "",
+    });
+    const remoteWorkspace: WorkspaceSummary = {
+      ...workspaces[0],
+      id: remoteRecordId(host, "peer-folder"),
+      name: "Peer folder",
+      path: "/peer/folder",
+      remote: peerWorkspace("peer-folder"),
+    };
+    const remoteWorktree: WorkspaceSummary = {
+      ...remoteWorkspace,
+      id: remoteRecordId(host, "peer-checkout"),
+      name: "Peer checkout",
+      path: "/peer/checkout",
+      remote: peerWorkspace("peer-checkout"),
+      checkout: {
+        repository_group_id: "peer-repo",
+        kind: "worktree",
+        primary_path: null,
+        name: "checkout",
+        branch: null,
+        status: "present",
+      },
+    };
+    const remoteSession = (id: string, workspace: WorkspaceSummary): NamedSession => ({
+      ...first,
+      id: remoteRecordId(host, id),
+      workspace_id: workspace.id,
+      title: id,
+      remote: peerWorkspace(id),
+    });
+    const lead: NamedSession = {
+      ...remoteSession("Peer lead", remoteWorktree),
+      orchestration: { role: "lead", workers: 1, paused: false },
+    };
+    const worker: NamedSession = {
+      ...remoteSession("Peer worker", remoteWorktree),
+      orchestration: { role: "worker", leadId: lead.id, name: "worker" },
+    };
+    const other = remoteSession("Peer chat", remoteWorktree);
+    hub = {
+      ...hub,
+      workspaces: [...workspaces, remoteWorkspace, remoteWorktree],
+      sessions: [
+        ...hub.sessions,
+        remoteSession("Peer folder chat", remoteWorkspace),
+        lead,
+        worker,
+        other,
+      ],
+    };
+
+    const local = useSessionViewStore.getState();
+    local.setSessionOrder(workspaces[0].id, [first.id]);
+    local.toggleLead("local-lead");
+    const { container } = render(<SessionDirectory />);
+    const repositoryId = `repository:${JSON.stringify([host, "peer-repo"])}`;
+    const repositoryHeading = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("[data-directory-anchor]"),
+    ).find(({ dataset }) => dataset.directoryAnchor === `workspace:${repositoryId}`)!;
+    fireEvent.keyDown(repositoryHeading, { altKey: true, key: "ArrowUp" });
+    const leadButton = screen.getByRole("button", { name: /Peer lead/ });
+    dragEntry(leadButton, screen.getByRole("button", { name: /Peer chat/ }));
+    const foldLead = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("[data-lead-workers-toggle]"),
+    ).find(({ dataset }) => dataset.leadWorkersToggle === lead.id)!;
+    fireEvent.click(foldLead);
+    expect(foldLead).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(leadButton);
+    expect(hub.select).toHaveBeenCalledWith(lead.id);
+    fireEvent.click(repositoryHeading);
+
+    const view = useSessionViewStore.getState();
+    expect(view.workspaceOrder.indexOf(repositoryId)).toBeLessThan(
+      view.workspaceOrder.indexOf(remoteWorkspace.id),
+    );
+    expect(view.sessionOrder[repositoryId]).toContain(lead.id);
+    expect(view.collapsedLeads[lead.id]).toBe(true);
+    expect(view.collapsed[repositoryId]).toBe(true);
+    expect(JSON.parse(localStorage.getItem("agentkib.session-directory-order")!)).toEqual({
+      workspaceOrder: workspaces.map(({ id }) => id),
+      sessionOrder: { [workspaces[0].id]: [first.id] },
+    });
+    expect(JSON.parse(localStorage.getItem("agentkib.session-directory-collapsed-leads")!)).toEqual(
+      {
+        "local-lead": true,
+      },
+    );
+    expect(JSON.stringify(Object.entries(localStorage))).not.toContain(host);
   });
 
   it("keeps newly discovered sessions ahead of manually ordered sessions", () => {

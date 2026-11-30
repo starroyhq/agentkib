@@ -307,8 +307,9 @@
     }
   },
   "sessionHistoryLimits": {
-    "description": "Sender-side UTF-8 limits for peer history: a message body uses sessionMessageLimits.bytes and a page uses pageBytes. The receiver counts the same retained fields and must accept these limits. A sender may increase either limit only when the peer advertises a higher limit in accepts.",
-    "pageBytes": 2097152
+    "description": "UTF-8 limits for peer history. A message body uses sessionMessageLimits.bytes and a transmitted page uses pageBytes. The receiver counts the same retained fields and must accept these limits. A sender may increase either limit only when the peer advertises a higher limit in accepts. cacheBytes bounds the total serialized keys and pages in the controller's offline history cache.",
+    "pageBytes": 2097152,
+    "cacheBytes": 33554432
   },
   "sessionQuestion": {
     "option": {

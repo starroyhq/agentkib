@@ -52,10 +52,9 @@ import {
   pendingScope,
   readPending,
   rememberPending,
-  subscribePending,
   type PendingControl,
-  type PendingInteractionSettlement,
 } from "./pending-controls";
+import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
@@ -569,17 +568,11 @@ export function useSessionController<Words extends ControllerWords>(
   }, [cancelForkNavigation]);
   useEffect(observeForkNavigation, [live?.runtimeBootId, observeForkNavigation]);
   useEffect(() => cancelForkNavigation, [cancelForkNavigation]);
-  const durableScope = useRef<string | undefined>(undefined);
-  const durablePending = useRef<PendingControl[]>([]);
-  const [pendingOutcomes, setPendingOutcomes] = useState<PendingControl[]>([]);
   const {
     read: readInteractionOutcome,
     record: recordInteractionOutcome,
     reset: resetInteractionOutcomes,
   } = useInteractionOutcomes();
-  const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
-    readInteractionOutcome(durablePending.current, selected, kind, item);
-  const outcomeReads = useRef(new Set<string>());
   const outcomeAbandonments = useRef(new Set<string>());
   const restoredDrafts = useRef(new Map<string, string>());
   const pendingScopeKey =
@@ -607,24 +600,10 @@ export function useSessionController<Words extends ControllerWords>(
     setHistoryReferences,
     settleResources,
   );
-  useEffect(() => {
-    const update = (settled?: PendingInteractionSettlement) => {
-      if (pendingScopeKey !== durableScope.current) return;
-      if (settled && settled.scope === pendingScopeKey)
-        recordInteractionOutcome(settled.entry, settled.outcome);
-      try {
-        const pending = pendingScopeKey ? readPending(pendingScopeKey) : [];
-        durablePending.current = pending;
-        setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
-        pruneOutcomeDrafts(pendingScopeKey, pending, outcomeReads.current);
-      } catch {
-        // A broken store still fails closed when a command attempts to record its identity.
-        setPendingOutcomes([]);
-      }
-    };
-    update();
-    return subscribePending(update);
-  }, [pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome]);
+  const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
+    usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
+  const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
+    readInteractionOutcome(durablePending.current, selected, kind, item);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
   // for automatic host reconciliation and never auto-replay.
   const blocksOutcome = useCallback(

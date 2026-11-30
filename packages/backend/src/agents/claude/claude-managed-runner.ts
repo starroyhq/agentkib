@@ -182,6 +182,8 @@ export type ClaudeRunnerOptions = {
   permissionMode?: ClaudePermissionMode;
   /** A resumed terminal's known mode must not be replaced with a contradictory startup mode. */
   terminalHandover?: true;
+  /** A display-only native resume model cannot authorize an effort override. */
+  requireExplicitEffortModel?: true;
   forkSourceNativeId?: string;
   forkCutoff?: string;
   mcpConfig?: Record<string, unknown>;
@@ -2021,7 +2023,7 @@ export class ClaudeManagedRunnerProcess {
       effort: options.effort ?? null,
       permissionMode: options.permissionMode ?? null,
     };
-    validateRunnerSettings(this.#settings);
+    validateRunnerSettings(this.#settings, options.requireExplicitEffortModel);
     if (
       options.forkSourceNativeId !== undefined &&
       (!uuidPattern.test(options.forkSourceNativeId) ||
@@ -2169,7 +2171,11 @@ export class ClaudeManagedRunnerProcess {
     if (settings.permissionMode !== undefined && !isClaudePermissionMode(settings.permissionMode))
       throw new Error("unsupported Claude permission mode");
     const next = { ...this.#settings, ...settings };
-    validateRunnerSettings(next);
+    validateRunnerSettings(
+      next,
+      this.options.requireExplicitEffortModel,
+      settings.effort !== undefined,
+    );
     const modelId = next.model ?? this.#effectiveSettings.model;
     const model = modelId ? claudeModelOption(this.#models, modelId) : undefined;
     if (next.model !== null && settings.model !== undefined) {

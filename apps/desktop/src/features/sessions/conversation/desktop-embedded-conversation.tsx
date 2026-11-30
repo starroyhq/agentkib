@@ -396,6 +396,7 @@ function EmbeddedReader() {
         labels={t}
         jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
         viewportRef={session.scroll}
+        allowLocalPathCopy
         history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
         composer={
           <ReturningConversationComposer

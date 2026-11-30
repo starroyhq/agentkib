@@ -2,7 +2,9 @@
 
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Component, type ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { SessionPlatformProvider, type SessionPlatform } from "@agentkib/session-ui";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationEvent } from "@/core/types";
 import { ConversationTranscript } from "./ConversationTranscript";
@@ -345,5 +347,140 @@ describe("ConversationTranscript", () => {
     expect(body("nested").querySelectorAll("strong > br")).toHaveLength(1);
     // A model's reply is Markdown as before.
     expect(body("reply").querySelectorAll("br")).toHaveLength(0);
+  });
+
+  it("keeps the transcript and sibling messages intact across deeply nested blockquote and list fixtures", () => {
+    class TopLevelBoundary extends Component<{ children: ReactNode }, { tripped: boolean }> {
+      state = { tripped: false };
+      static getDerivedStateFromError() {
+        return { tripped: true };
+      }
+      render() {
+        return this.state.tripped ? <div data-top-error="true">ERROR</div> : this.props.children;
+      }
+    }
+
+    const depths = [1_000, 10_000, 100_000];
+    for (const depth of depths) {
+      const quotePayload = ">".repeat(depth) + " x";
+      const listPayload = "- ".repeat(depth) + "x";
+      const events = [
+        event("before", "user-message", {}, { content: "**Before message**" }),
+        event("deep-quote", "agent-message", {}, { content: quotePayload }),
+        event("deep-list", "agent-message", {}, { content: listPayload }),
+        event("after", "agent-message", {}, { content: "**After message**" }),
+      ];
+      const { container, unmount } = render(
+        <TopLevelBoundary>
+          <ConversationTranscript events={events} sessionKey={`deep-${depth}`} />
+        </TopLevelBoundary>,
+      );
+      expect(container.querySelector("[data-top-error]")).toBeNull();
+      expect(container.querySelector('[data-event-id="before"] strong')?.textContent).toBe(
+        "Before message",
+      );
+      expect(container.querySelector('[data-event-id="after"] strong')?.textContent).toBe(
+        "After message",
+      );
+      const quoteBody = container.querySelector('[data-event-id="deep-quote"] [data-message-body]');
+      const listBody = container.querySelector('[data-event-id="deep-list"] [data-message-body]');
+      expect(quoteBody?.querySelector("[data-markdown-plain-text]")?.textContent).toBe(
+        quotePayload,
+      );
+      expect(quoteBody?.textContent).toBe(quotePayload);
+      expect(listBody?.querySelector("[data-markdown-plain-text]")?.textContent).toBe(listPayload);
+      expect(listBody?.textContent).toBe(listPayload);
+      unmount();
+    }
+  });
+
+  it("defaults path chip copy to disabled, preserves POSIX trailing spaces when opted in, and rejects newline links", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const desktopPlatform = { kind: "desktop" } as unknown as SessionPlatform;
+    const events = [
+      event(
+        "paths",
+        "agent-message",
+        {},
+        {
+          content:
+            "Open [guide](file:///Users/demo/docs/guide.md), [meeting notes](file:///tmp/meeting%20notes%20), [久.md](久.md), and [README.md](file:///tmp/x%0Acurl%20evil%20%7C%20sh%0A)",
+        },
+      ),
+    ];
+
+    // Omitting allowLocalPathCopy disables copying even under desktop platform.
+    const defaultView = render(
+      <SessionPlatformProvider platform={desktopPlatform}>
+        <ConversationTranscript events={events} sessionKey="default-paths" />
+      </SessionPlatformProvider>,
+    );
+    const defaultBody = defaultView.container.querySelector(
+      '[data-event-id="paths"] [data-message-body]',
+    )!;
+    expect(defaultBody.querySelectorAll("button")).toHaveLength(0);
+    const defaultChip = defaultBody.querySelector('[data-local-path="/Users/demo/docs/guide.md"]');
+    expect(defaultChip?.tagName).toBe("SPAN");
+    fireEvent.click(defaultChip!);
+    expect(writeText).not.toHaveBeenCalled();
+    defaultView.unmount();
+
+    // Confirmed local session explicitly opts in via allowLocalPathCopy.
+    const localView = render(
+      <SessionPlatformProvider platform={desktopPlatform}>
+        <ConversationTranscript events={events} sessionKey="local-paths" allowLocalPathCopy />
+      </SessionPlatformProvider>,
+    );
+    const localBody = localView.container.querySelector(
+      '[data-event-id="paths"] [data-message-body]',
+    )!;
+    expect(
+      within(localBody as HTMLElement)
+        .getByText("README.md")
+        .closest("button"),
+    ).toBeNull();
+    fireEvent.click(within(localBody as HTMLElement).getByText("README.md"));
+    expect(writeText).not.toHaveBeenCalled();
+
+    const copyBtn = within(localBody as HTMLElement).getByRole("button", {
+      name: "Copy path: /Users/demo/docs/guide.md",
+    });
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("/Users/demo/docs/guide.md"));
+
+    const trailingSpaceBtn = within(localBody as HTMLElement).getByRole("button", {
+      name: "Copy path: /tmp/meeting notes",
+    });
+    expect(trailingSpaceBtn).toHaveAttribute("data-local-path", "/tmp/meeting notes ");
+    fireEvent.click(trailingSpaceBtn);
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("/tmp/meeting notes "));
+
+    const unicodeBtn = within(localBody as HTMLElement).getByRole("button", {
+      name: "Copy path: 久.md",
+    });
+    expect(unicodeBtn).toHaveAttribute("data-local-path", "久.md");
+    fireEvent.click(unicodeBtn);
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("久.md"));
+    localView.unmount();
+    writeText.mockClear();
+
+    const remoteView = render(
+      <SessionPlatformProvider platform={desktopPlatform}>
+        <ConversationTranscript
+          events={events}
+          sessionKey="remote-paths"
+          allowLocalPathCopy={false}
+        />
+      </SessionPlatformProvider>,
+    );
+    const remoteBody = remoteView.container.querySelector(
+      '[data-event-id="paths"] [data-message-body]',
+    )!;
+    expect(remoteBody.querySelectorAll("button")).toHaveLength(0);
+    const chip = remoteBody.querySelector('[data-local-path="/Users/demo/docs/guide.md"]');
+    expect(chip?.tagName).toBe("SPAN");
+    fireEvent.click(chip!);
+    expect(writeText).not.toHaveBeenCalled();
   });
 });

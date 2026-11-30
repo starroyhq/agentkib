@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { SafeMarkdown } from "./safe-markdown";
+import { MessageBodyErrorBoundary } from "./message-body-error-boundary";
 import {
   formatWorkerReportClock,
   formatWorkerReportDuration,
@@ -203,12 +204,14 @@ function WorkerReplyBody({
   reply,
   truncated,
   locale,
+  allowLocalPathCopy = false,
   expanded,
   onToggleExpand,
 }: {
   reply: string;
   truncated?: boolean;
   locale: string;
+  allowLocalPathCopy?: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
 }) {
@@ -226,7 +229,9 @@ function WorkerReplyBody({
         }
       >
         <div className="select-text">
-          <SafeMarkdown text={reply} locale={locale} />
+          <MessageBodyErrorBoundary text={reply}>
+            <SafeMarkdown text={reply} locale={locale} allowLocalPathCopy={allowLocalPathCopy} />
+          </MessageBodyErrorBoundary>
         </div>
         {collapsed && (
           <div
@@ -383,12 +388,14 @@ export function WorkerReportCard({
   entry,
   omittedDetails = false,
   locale,
+  allowLocalPathCopy = false,
   agentMark,
   onOpenSession,
 }: {
   entry: WorkerReportEntry;
   omittedDetails?: boolean;
   locale: string;
+  allowLocalPathCopy?: boolean;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
 }) {
@@ -474,6 +481,7 @@ export function WorkerReportCard({
             reply={part.reply}
             truncated={part.replyTruncated}
             locale={locale}
+            allowLocalPathCopy={allowLocalPathCopy}
             expanded={replyExpanded}
             onToggleExpand={() => setReplyExpanded((open) => !open)}
           />
@@ -508,12 +516,14 @@ export function WorkerReportGroup({
   entries,
   omittedDetails = false,
   locale,
+  allowLocalPathCopy = false,
   agentMark,
   onOpenSession,
 }: {
   entries: readonly WorkerReportEntry[];
   omittedDetails?: boolean;
   locale: string;
+  allowLocalPathCopy?: boolean;
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
 }) {
@@ -528,6 +538,7 @@ export function WorkerReportGroup({
         entry={sorted[0]}
         omittedDetails={omittedDetails}
         locale={locale}
+        allowLocalPathCopy={allowLocalPathCopy}
         agentMark={agentMark}
         onOpenSession={onOpenSession}
       />
@@ -690,6 +701,7 @@ export function WorkerReportGroup({
                       reply={part.reply}
                       truncated={part.replyTruncated}
                       locale={locale}
+                      allowLocalPathCopy={allowLocalPathCopy}
                       expanded={expandedReplies[entry.key] === true}
                       onToggleExpand={() =>
                         setExpandedReplies((current) => ({

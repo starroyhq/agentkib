@@ -190,6 +190,7 @@ type ActivitySource = {
 
 type SessionActivitiesProps = ActivitySource & {
   client: WebClient;
+  allowLocalPathCopy?: boolean;
   onStop?: (activityId: string) => void;
 };
 
@@ -281,6 +282,7 @@ function ActivityPanel({
   capabilities,
   live,
   client,
+  allowLocalPathCopy = false,
   onStop,
 }: SessionActivitiesProps & { capabilities: SessionActivityCapabilities }) {
   const copy = activityCopy[locale];
@@ -347,6 +349,7 @@ function ActivityPanel({
             childId={selection.childId}
             title={selectedActivity.title.trim() || copy.kinds[selectedActivity.kind]}
             locale={locale}
+            allowLocalPathCopy={allowLocalPathCopy}
             onClose={() => {
               setSelection(undefined);
               close.current?.focus();

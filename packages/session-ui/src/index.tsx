@@ -425,7 +425,19 @@ export {
 } from "./tool-details";
 
 export { toolStatusLabel } from "./tool-status";
-export { SafeMarkdown } from "./safe-markdown";
+export {
+  MAX_MARKDOWN_AST_NODES,
+  MAX_MARKDOWN_LENGTH,
+  MAX_MARKDOWN_NESTING_DEPTH,
+  extractSafeLocalPath,
+  sanitizeLocalPathForCopy,
+} from "./markdown-guard";
+export {
+  MessageBodyErrorBoundary,
+  PlainTextMessageBody,
+  type MessageBodyErrorBoundaryProps,
+} from "./message-body-error-boundary";
+export { SafeMarkdown, type SafeMarkdownProps } from "./safe-markdown";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
   WorkerReportCard,

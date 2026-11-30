@@ -1,13 +1,29 @@
 import { Check, Copy } from "lucide-react";
-import { createContext, useContext, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import Markdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
+import { getMarkdownTree } from "./markdown-content";
+import { extractSafeLocalPath, sanitizeLocalPathForCopy } from "./markdown-guard";
+import { reuseParsedMarkdownTree } from "./markdown-parse";
+import { MessageBodyErrorBoundary, PlainTextMessageBody } from "./message-body-error-boundary";
 import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
 
-const TranscriptLocale = createContext<string | undefined>(undefined);
+interface SafeMarkdownContextValue {
+  locale?: string;
+  allowLocalPathCopy: boolean;
+}
+
+const SafeMarkdownContext = createContext<SafeMarkdownContextValue>({
+  allowLocalPathCopy: false,
+});
 
 const localPathCopy = {
   "zh-CN": {
@@ -28,14 +44,6 @@ const localPathCopy = {
   },
 } as const;
 
-const sanitizeSchema = {
-  ...defaultSchema,
-  protocols: {
-    ...defaultSchema.protocols,
-    href: [...(defaultSchema.protocols?.href ?? []), "file"],
-  },
-};
-
 function normalizeLocale(locale?: string): keyof typeof localPathCopy {
   if (locale === "zh-Hant") return "zh-Hant";
   if (locale?.startsWith("zh")) return "zh-CN";
@@ -43,32 +51,13 @@ function normalizeLocale(locale?: string): keyof typeof localPathCopy {
   return "en-US";
 }
 
-function extractLocalPath(href: string | undefined): string | null {
-  if (!href) return null;
-  const trimmed = href.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
-  if (/^file:\/\//i.test(trimmed)) {
-    const raw = trimmed.replace(/^file:\/\//i, "");
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-  // Reject all other URI schemes (http, https, mailto, javascript, data, vbscript, etc.).
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
-}
-
 function LocalPathChip({ path, children }: { path: string; children: ReactNode }) {
-  const locale = useContext(TranscriptLocale);
+  const { locale, allowLocalPathCopy } = useContext(SafeMarkdownContext);
   const platform = useOptionalSessionPlatform();
   const { feedback, copyText } = useClipboardFeedback();
   const words = localPathCopy[normalizeLocale(locale)];
 
-  if (platform?.kind === "desktop") {
+  if (platform?.kind === "desktop" && allowLocalPathCopy) {
     return (
       <button
         type="button"
@@ -76,7 +65,10 @@ function LocalPathChip({ path, children }: { path: string; children: ReactNode }
         data-local-path={path}
         title={path}
         aria-label={feedback === "copied" ? words.copied : words.copy(path)}
-        onClick={() => void copyText(path)}
+        onClick={() => {
+          const safePath = sanitizeLocalPathForCopy(path);
+          if (safePath.trim()) void copyText(safePath);
+        }}
       >
         <span>{children}</span>
         {feedback === "copied" ? (
@@ -99,7 +91,7 @@ function LocalPathChip({ path, children }: { path: string; children: ReactNode }
 }
 
 const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props }) => {
-  const locale = useContext(TranscriptLocale);
+  const { locale } = useContext(SafeMarkdownContext);
   const code = node?.children[0];
   if (
     locale === undefined ||
@@ -154,7 +146,7 @@ const markdownComponents: Components = {
         </a>
       );
     }
-    const localPath = extractLocalPath(href);
+    const localPath = extractSafeLocalPath(href);
     if (localPath) {
       return <LocalPathChip path={localPath}>{children}</LocalPathChip>;
     }
@@ -162,76 +154,51 @@ const markdownComponents: Components = {
   },
 };
 
-/** A Markdown tree node, as far as `remarkLiteral` reads it. */
-interface MarkdownNode {
-  type: string;
-  value?: string;
-  children?: MarkdownNode[];
-}
-// Nodes whose children are blocks: an HTML block there becomes a paragraph of its text.
-const FLOW_PARENTS = new Set(["root", "blockquote", "listItem", "footnoteDefinition"]);
-
-/**
- * For text Claude Code wrote itself: HTML shows as written, so a usage line keeps `<name>`
- * rather than losing it to the sanitizer, and each line break stays one. Code, tables and
- * headings still render.
- */
-function remarkLiteral() {
-  return (tree: MarkdownNode) => keepAsWritten(tree);
-}
-function keepAsWritten(node: MarkdownNode): void {
-  if (!node.children) return;
-  node.children = node.children.map((child) => {
-    if (child.type !== "html") return child;
-    const text = { type: "text", value: child.value ?? "" };
-    return FLOW_PARENTS.has(node.type) ? { type: "paragraph", children: [text] } : text;
-  });
-  for (const child of node.children) keepAsWritten(child);
-  node.children = node.children.flatMap((child) =>
-    child.type === "text" && child.value?.includes("\n")
-      ? child.value
-          .split("\n")
-          .flatMap((line, index) => [
-            ...(index ? [{ type: "break" }] : []),
-            { type: "text", value: line },
-          ])
-      : [child],
-  );
-}
-
-const remarkPlugins = [remarkGfm];
-const literalRemarkPlugins = [remarkGfm, remarkLiteral];
-
 function safeUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (extractLocalPath(trimmed)) return trimmed;
+  const leadingTrimmed = url.trimStart();
+  if (/^https?:\/\//i.test(leadingTrimmed)) return url.trim();
+  if (extractSafeLocalPath(url)) return url;
   return "";
+}
+
+export interface SafeMarkdownProps {
+  text: string;
+  literal?: boolean;
+  locale?: string;
+  allowLocalPathCopy?: boolean;
 }
 
 /**
  * Markdown with raw HTML, scripts and remote images removed. `literal` is for text Claude Code
  * wrote itself (`cli_output`), such as a local command's output.
  */
-export function SafeMarkdown({
+export const SafeMarkdown = memo(function SafeMarkdown({
   text,
   literal = false,
   locale,
-}: {
-  text: string;
-  literal?: boolean;
-  locale?: string;
-}) {
-  return (
-    <TranscriptLocale.Provider value={locale}>
-      <Markdown
-        remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
-        rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
-        urlTransform={safeUrlTransform}
-        components={markdownComponents}
-      >
-        {text}
-      </Markdown>
-    </TranscriptLocale.Provider>
+  allowLocalPathCopy = false,
+}: SafeMarkdownProps) {
+  const contextValue = useMemo(
+    () => ({ locale, allowLocalPathCopy }),
+    [locale, allowLocalPathCopy],
   );
-}
+  const source = useMemo(() => getMarkdownTree(text, literal), [text, literal]);
+  const parsed = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const rich = useMemo(
+    () =>
+      parsed ? (
+        <Markdown
+          rehypePlugins={reuseParsedMarkdownTree(parsed.tree)}
+          urlTransform={safeUrlTransform}
+          components={markdownComponents}
+        />
+      ) : null,
+    [parsed],
+  );
+  if (!rich) return <PlainTextMessageBody text={text} />;
+  return (
+    <MessageBodyErrorBoundary text={text} resetKey={literal ? "literal" : "markdown"}>
+      <SafeMarkdownContext.Provider value={contextValue}>{rich}</SafeMarkdownContext.Provider>
+    </MessageBodyErrorBoundary>
+  );
+});

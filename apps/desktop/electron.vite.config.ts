@@ -4,16 +4,22 @@ import { defineConfig, type RendererViteConfig, type UserConfig } from "electron
 import react from "@vitejs/plugin-react";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import tailwindcss from "@tailwindcss/vite";
+import {
+  markdownWorkerBuild,
+  markdownWorkerDevelopmentDecoder,
+} from "../../scripts/markdown-worker-vite.mts";
 
 const require = createRequire(import.meta.url);
 
 export const rendererConfig: RendererViteConfig = {
   root: import.meta.dirname,
   plugins: [
+    markdownWorkerDevelopmentDecoder(),
     tanstackRouter({ target: "react", autoCodeSplitting: true }),
     react({ compiler: true }),
     tailwindcss(),
   ],
+  worker: markdownWorkerBuild,
   resolve: {
     alias: { "@": path.resolve(import.meta.dirname, "src") },
   },

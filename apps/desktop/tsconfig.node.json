@@ -12,6 +12,7 @@
     "noEmit": true
   },
   "include": [
+    "../../scripts/markdown-worker-vite.mts",
     "electron.vite.config.ts",
     "vite*.config.ts",
     "electron/**/*.ts",

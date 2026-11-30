@@ -42,7 +42,14 @@ export interface RemoteConnection {
 }
 
 export interface RemoteStatus {
-  local: { id: string; name: string; enabled: boolean; address: string | null };
+  local: {
+    id: string;
+    name: string;
+    enabled: boolean;
+    address: string | null;
+    /** Whether sharing currently accepts connections. Older runtimes omit this field. */
+    listening?: boolean;
+  };
   interfaces: Array<{ address: string; name: string }>;
   discovered: Array<{ id: string; name: string; address: string }>;
   pending: Array<{

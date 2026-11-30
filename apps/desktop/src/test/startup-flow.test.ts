@@ -55,6 +55,14 @@ describe("desktop startup flow", () => {
     expect(failureHandler).toContain("app.exit(1)");
   });
 
+  it("replays the main window's current Worker observation after the Runtime handshake", () => {
+    const source = readFileSync(path.join(desktopRoot, "electron/main/index.ts"), "utf8");
+
+    expect(source).toMatch(
+      /selectedRuntimeHost\.on\("ready", \(handshake: RuntimeHandshakeResult\) => \{\s*runtimeHandshake = handshake;\s*observeVisibleWorker\(\);/,
+    );
+  });
+
   it("shows the main window after the Renderer first commits", () => {
     const mainSource = readFileSync(path.join(desktopRoot, "electron/main/index.ts"), "utf8");
     const benchmark = readFileSync(

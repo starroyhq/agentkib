@@ -144,7 +144,7 @@ export function useComposerModelDisplay({
     !!id ||
     !!cached;
   return {
-    unconfirmedManagedModel,
+    canShowDefaultModel: !denied && !unconfirmedManagedModel,
     displayFallback: unconfirmedManagedModel
       ? undefined
       : sessionModelDisplayFallback(historicalDisplay, cached, defaults, holdCache),

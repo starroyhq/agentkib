@@ -1073,7 +1073,7 @@ export function SessionComposerControls({
     displayFallback: displayModelFallback,
     retainedEffortOptions,
     canBrowseModelSettings,
-    unconfirmedManagedModel,
+    canShowDefaultModel,
   } = useComposerModelDisplay({
     client,
     access,
@@ -1581,8 +1581,7 @@ export function SessionComposerControls({
                   ? (provider?.models.effortDefault ?? managedAgent !== null)
                   : undefined,
                 modelDefault:
-                  !settingsUnavailable &&
-                  !unconfirmedManagedModel &&
+                  canShowDefaultModel &&
                   provider?.models.modelDefault &&
                   (desktop ? !preparesSettings : !reservesModelSlot || settingsReadable),
                 clearEffort: desktop

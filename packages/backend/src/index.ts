@@ -219,7 +219,11 @@ import {
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
-import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  MessageLeadReports,
+  leadReportReceiptReader,
+} from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
@@ -2536,10 +2540,7 @@ export class TypeScriptBackend {
   /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
@@ -2557,10 +2558,7 @@ export class TypeScriptBackend {
   /** Reports for DeepSeek Harness Project Agents, sent through the DSH bridge's own controls. */
   #dshLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: async (sessionId) => {
       if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
       return this.#dshBridge.live(sessionId, true);

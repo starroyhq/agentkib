@@ -1669,7 +1669,7 @@ describe("native conversation event delivery", () => {
         });
       await act(async () => finishes[1](current));
       expect(view.client.live).toHaveBeenCalledTimes(2);
-      expect(view.result.current.ready).toBe(boundary !== "native-fence");
+      expect(view.result.current.ready).toBe(true);
       expect(view.result.current.live).toMatchObject({
         ...current,
         revision: boundary === "native-fence" ? null : 20,
@@ -1946,7 +1946,7 @@ describe("native conversation event delivery", () => {
     expect(view.result.current.page?.events).toEqual([restored, current]);
     expect(view.result.current.page?.next_cursor).toBe("older");
     expect(view.client.events).toHaveBeenCalledOnce();
-    expect(view.result.current.ready).toBe(false);
+    expect(view.result.current.ready).toBe(true);
     expect(view.result.current.live?.sendEnabled).toBe(false);
     expect(view.client.live).not.toHaveBeenCalled();
     const nextHistory = { ...restored, id: "next-cache" };
@@ -2164,7 +2164,7 @@ describe("native conversation event delivery", () => {
         view.handlers[0].event("control-changed", JSON.stringify({ sessionId: "s" }));
       });
       expect(view.setError).not.toHaveBeenCalledWith(false);
-      expect(view.result.current.ready).toBe(false);
+      expect(view.result.current.ready).toBe(true);
       expect(view.result.current.live).toMatchObject(fenced);
       await act(() => vi.advanceTimersByTimeAsync(30_000));
       expect(view.client.events).toHaveBeenCalledOnce();
@@ -2175,7 +2175,7 @@ describe("native conversation event delivery", () => {
       expect(view.result.current.historyFailure).toBeUndefined();
       expect(view.result.current.page?.events).toEqual(history.events);
       expect(view.client.events).toHaveBeenCalledTimes(2);
-      expect(view.result.current.ready).toBe(false);
+      expect(view.result.current.ready).toBe(true);
       expect(view.result.current.live).toMatchObject(fenced);
     },
   );
@@ -2403,7 +2403,7 @@ describe("native conversation event delivery", () => {
         ),
       ).toEqual(["older-baseline", "latest-gap"]);
       expect(view.result.current.live?.status).toBe("outcome-unknown");
-      expect(view.result.current.ready).toBe(false);
+      expect(view.result.current.ready).toBe(true);
       expect(view.client.live).not.toHaveBeenCalled();
     },
   );

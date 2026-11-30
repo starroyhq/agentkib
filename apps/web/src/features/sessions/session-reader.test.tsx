@@ -301,12 +301,21 @@ describe("conversation reading position", () => {
     },
   );
   it("does not repeat the generic rejection beside Codex settings recovery", () => {
-    state = { ...state, notice: "notDispatched", noticeReason: "unsupported-model" };
+    state = {
+      ...state,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "unsupported-model",
+    };
     const view = render(<SessionReader />);
     expect(screen.queryByText(dictionaries["zh-CN"].notDispatched)).not.toBeInTheDocument();
     state = { ...state, noticeReason: undefined };
     view.rerender(<SessionReader />);
     expect(screen.getByText(dictionaries["zh-CN"].notDispatched)).toBeVisible();
+    state = { ...state, noticeSource: "queue-delete" };
+    view.rerender(<SessionReader />);
+    expect(screen.getByText("未执行")).toBeVisible();
+    expect(screen.queryByText(dictionaries["zh-CN"].notDispatched)).not.toBeInTheDocument();
   });
   it.each(["claude-model-unsupported", "claude-effort-unsupported"] as const)(
     "leaves %s to the composer's controls on a full-access device and explains it otherwise",

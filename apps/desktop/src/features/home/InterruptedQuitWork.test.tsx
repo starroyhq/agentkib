@@ -149,7 +149,7 @@ it("keeps a task with a lost continuation reply disabled across a stale list rea
     </QueryClientProvider>,
   );
   fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
-  expect(await screen.findByText("Result unconfirmed")).toBeVisible();
+  expect(await screen.findByText("Outcome unconfirmed")).toBeVisible();
   await waitFor(() => expect(api.interruptedQuitWorkResults).toHaveBeenCalledTimes(2));
   const button = screen.getByRole("button", { name: "Continue" });
   expect(button).toBeDisabled();
@@ -268,13 +268,13 @@ it("opens the original session after a late receipt confirms continuation but no
     </QueryClientProvider>,
   );
 
-  expect(await screen.findByText("Result unconfirmed")).toBeVisible();
+  expect(await screen.findByText("Outcome unconfirmed")).toBeVisible();
   expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
   await act(async () => {
     for (const notify of quitWorkEvents) notify();
   });
   expect(await screen.findByText("Task continued · Queue still paused")).toBeVisible();
-  expect(screen.queryByText("Result unconfirmed")).toBeNull();
+  expect(screen.queryByText("Outcome unconfirmed")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open session" }));
   expect(open).toHaveBeenCalledExactlyOnceWith("original");
   expect(api.resumeInterruptedQuitWork).not.toHaveBeenCalled();

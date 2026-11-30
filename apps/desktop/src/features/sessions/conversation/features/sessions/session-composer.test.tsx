@@ -626,15 +626,14 @@ describe("composer sending shortcuts", () => {
     expect(input).toHaveValue("");
   });
 
-  it("preserves a draft while the outcome is unknown and retries only after not-dispatched", async () => {
+  it("preserves a draft without locking the composer when the outcome is unknown and never auto-resends", async () => {
     doubles.control.mockResolvedValueOnce(undefined);
     const { input, rerender } = renderComposer();
     fireEvent.keyDown(input, { key: "Enter" });
     await act(async () => {});
-    fireEvent.keyDown(input, { key: "Enter" });
     expect(doubles.control).toHaveBeenCalledTimes(1);
     expect(input).toHaveValue("Draft message");
-    expect(input).toBeDisabled();
+    expect(input).toBeEnabled();
     doubles.session.notice = "notDispatched";
     rerender(<SessionComposer />);
     expect(input).toBeEnabled();
@@ -1366,37 +1365,37 @@ describe("composer sending shortcuts", () => {
     await waitFor(() => expect(sendButton).not.toHaveAttribute("aria-busy", "true"));
   });
 
-  it("shows an unconfirmed floating notice with an explicit unlock action while keeping the draft selectable", () => {
+  it("never locks input or send and omits any send outcome notice when a pending receipt exists", () => {
     const receipt = {
       requestId: "req-unconfirmed",
       sessionId: "session",
       kind: "send",
     } as const;
-    const continueOutcome = vi.fn();
-    let canContinue = false;
     doubles.session.locale = "zh-CN";
     doubles.session.t = {
       message: "输入消息",
       send: "发送",
       stop: "停止",
     } as SessionController["t"];
+    doubles.session.message = "待发草稿";
     doubles.session.selectedOutcomes = [receipt];
-    doubles.session.blocksOutcome = (kind) => kind === "send";
-    doubles.session.canContinueOutcome = () => canContinue;
-    doubles.session.continueOutcome = continueOutcome;
+    doubles.session.blocksOutcome = () => false;
+    doubles.session.canContinueOutcome = () => false;
 
     const { rerender } = render(<SessionComposer />);
     const input = screen.getByRole("textbox", { name: "输入消息" });
-    expect(input).toHaveAttribute("readonly");
-    expect(input).not.toBeDisabled();
-    expect(screen.getByText(/上次发送结果尚未确认.*正在核对状态/)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "待发草稿" } });
+    expect(input).not.toHaveAttribute("readonly");
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
+    expect(screen.queryByText(/不会自动重发|上次发送结果尚未确认/)).not.toBeInTheDocument();
 
-    canContinue = true;
+    doubles.session.canContinueOutcome = () => true;
     rerender(<SessionComposer />);
-    const unlock = screen.getByRole("button", { name: "已核对，解锁输入" });
-    expect(unlock).toBeEnabled();
-    fireEvent.click(unlock);
-    expect(continueOutcome).toHaveBeenCalledExactlyOnceWith("req-unconfirmed");
+    expect(document.querySelector('[data-slot="send-outcome-notice"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "已核对，解锁输入" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   });
 });

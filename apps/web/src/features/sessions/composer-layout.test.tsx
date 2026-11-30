@@ -8,8 +8,17 @@ import { dictionaries, type Locale } from "@/features/conversation/i18n";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { sessionCopyForSurface } from "@/features/conversation/session-copy";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
-import type { SessionGoalState, SessionSettings } from "@agentkib/web-client";
-import { composerAddCopy, composerModelCopy, planModeCopy } from "@agentkib/session-ui";
+import type {
+  ResolvedHistoryReference,
+  SessionGoalState,
+  SessionSettings,
+} from "@agentkib/web-client";
+import {
+  composerAddCopy,
+  composerModelCopy,
+  historyReferenceKey,
+  planModeCopy,
+} from "@agentkib/session-ui";
 
 const modelReset = () => screen.getByRole("button", { name: "恢复默认模型" });
 vi.mock("@/features/conversation/web-session-context", () => ({
@@ -254,31 +263,23 @@ describe("responsive composer behavior", () => {
       expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
       expect(
         within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
-      ).toBeDisabled();
+      ).toBeEnabled();
       fireEvent.click(model);
       expect(await screen.findByText(unknown)).toBeVisible();
       expect(state.runSessionAction).not.toHaveBeenCalled();
     },
   );
   it.each([
-    [
-      "zh-CN",
-      "当前模型不在运行 AgentKib 的电脑已验证的模型列表中，本次消息尚未发送。请更改模型后再发送。",
-      "更改模型",
-    ],
-    [
-      "zh-Hant",
-      "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中，本次訊息尚未傳送。請變更模型後再傳送。",
-      "變更模型",
-    ],
+    ["zh-CN", "当前模型不在运行 AgentKib 的电脑已验证的模型列表中", "更改模型"],
+    ["zh-Hant", "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中", "變更模型"],
     [
       "en-US",
-      "The current model is not in the model list verified on the computer running AgentKib. This message was not sent. Change the model before sending again.",
+      "The current model is not in the model list verified on the computer running AgentKib",
       "Change model",
     ],
     [
       "ja-JP",
-      "現在のモデルはAgentKib を実行しているコンピューターで検証済みのモデル一覧にありません。このメッセージは送信されていません。モデルを変更してから送信してください。",
+      "現在のモデルはAgentKib を実行しているコンピューターで検証済みのモデル一覧にありません",
       "モデルを変更",
     ],
   ] as const)(
@@ -322,11 +323,7 @@ describe("responsive composer behavior", () => {
   it("shows effort recovery only for a confirmed Codex rejection", async () => {
     state = { ...state, notice: "notDispatched", noticeReason: "unsupported-effort" };
     const view = render(<SessionComposer />);
-    expect(
-      await screen.findByText(
-        "当前模型不支持所选思考强度，本次消息尚未发送。请调整模型或思考强度后再发送。",
-      ),
-    ).toBeVisible();
+    expect(await screen.findByText("当前模型不支持所选思考强度")).toBeVisible();
     expect(screen.getByRole("button", { name: "更改模型" })).toBeVisible();
     state = { ...state, notice: "uncertain" };
     view.rerender(<SessionComposer />);
@@ -1096,5 +1093,238 @@ describe("idle conversation revision calibration", () => {
     );
     expect(state.client.codexContextOptions).toHaveBeenCalledOnce();
     expect(state.runSessionAction).not.toHaveBeenCalled();
+  });
+
+  it("shows status only without a reload button when restricted Web Plan settings outcome is unknown, and keeps retry only for confirmed not-dispatched", async () => {
+    const refresh = vi.fn(async () => undefined);
+    const runSessionAction = vi.fn(async () => ({ accepted: true }));
+    state = {
+      ...state,
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: {
+          accessMode: "selected",
+          send: true,
+          attachments: true,
+          settings: true,
+          advancedControl: false,
+        },
+      },
+      live: {
+        sessionId: "s",
+        status: "idle",
+        revision: 1,
+        settings: {
+          sessionId: "s",
+          current: { mode: "default" },
+          options: {
+            collaborationModes: [
+              { id: "default", name: "Default" },
+              { id: "plan", name: "Plan" },
+            ],
+          },
+        },
+      },
+      blocksOutcome: () => false,
+      refresh,
+      runSessionAction,
+      settingsNotice: { target: "permissions", status: "uncertain" },
+    } as unknown as ReturnType<typeof useSession>;
+
+    const view = render(<SessionComposer />);
+
+    expect(screen.getByText(composerLayoutCopy["zh-CN"].settingsUnknown)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: composerLayoutCopy["zh-CN"].reloadDraft }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    expect(refresh).not.toHaveBeenCalled();
+
+    // New Plan toggle remains open according to current capabilities.
+    const addLabel = sessionCopyForSurface("zh-CN", "web").addContext;
+    fireEvent.click(screen.getByRole("button", { name: addLabel }));
+    const addDialog = within(await screen.findByRole("dialog", { name: addLabel }));
+    const planButton = addDialog.getByRole("button", {
+      name: planModeCopy("zh-CN").title,
+    });
+    expect(planButton).toBeEnabled();
+    fireEvent.click(planButton);
+    await waitFor(() =>
+      expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", { mode: "plan" }),
+    );
+    expect(refresh).not.toHaveBeenCalled();
+
+    // Confirmed not-dispatched keeps the item-scoped retry action.
+    runSessionAction.mockClear();
+    state = {
+      ...state,
+      settingsNotice: {
+        target: "permissions",
+        status: "notDispatched",
+        reason: "session-busy",
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    view.rerender(<SessionComposer />);
+    const retry = screen.getByRole("button", { name: "重试" });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", { mode: "plan" }),
+    );
+  });
+
+  it("preserves draft B text, screenshot attachment, resource, history reference, and in-flight submission when delayed receipt A settles", async () => {
+    const createObjectURL = vi.fn((file: Blob) => `blob:${(file as File).name}`);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+    try {
+      const refA: ResolvedHistoryReference = {
+        reference: {
+          sessionId: "hist-a",
+          recordId: "ev-a",
+          chunkId: "chunk-a",
+          sourceRevision: "rev-a",
+          start: 0,
+          end: 9,
+          contentHash: "hash-a",
+        },
+        title: "History A",
+        agent: "codex",
+        kind: "assistant",
+        toolName: null,
+        content: "Excerpt A",
+      };
+      const refB: ResolvedHistoryReference = {
+        reference: {
+          sessionId: "hist-b",
+          recordId: "ev-b",
+          chunkId: "chunk-b",
+          sourceRevision: "rev-b",
+          start: 0,
+          end: 9,
+          contentHash: "hash-b",
+        },
+        title: "History B",
+        agent: "codex",
+        kind: "assistant",
+        toolName: null,
+        content: "Excerpt B",
+      };
+      const setHistoryReferences = vi.fn((next) => {
+        state = { ...state, historyReferences: next };
+      });
+      let finishSendB!: (value: boolean) => void;
+      const control = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishSendB = resolve;
+          }),
+      );
+      const uploadAttachment = vi.fn(async (_sessionId: string, file: File) => ({
+        id: file.name === "a.png" ? "att-a" : "att-b",
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "v1",
+      }));
+      state = {
+        ...state,
+        message: "Draft B",
+        historyReferences: [refA, refB],
+        setHistoryReferences,
+        blocksOutcome: () => false,
+        control,
+        client: {
+          ...state.client,
+          uploadAttachment,
+          codexContextOptions: vi.fn(async () => ({
+            sessionId: "s",
+            revision: 1,
+            resources: [
+              { id: "res-a", kind: "file", name: "a.md", available: true },
+              { id: "res-b", kind: "file", name: "b.md", available: true },
+            ],
+          })),
+        },
+      } as unknown as ReturnType<typeof useSession>;
+
+      const view = render(<SessionComposer />);
+
+      // Attach both A's and B's screenshots, plus both resources.
+      const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+      const fileA = new File(["aaa"], "a.png", { type: "image/png" });
+      const fileB = new File(["bbb"], "b.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [fileA, fileB] } });
+      await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(2));
+      expect(await screen.findByRole("button", { name: "预览附件: a.png" })).toBeVisible();
+      expect(await screen.findByRole("button", { name: "预览附件: b.png" })).toBeVisible();
+
+      const addLabel = sessionCopyForSurface("zh-CN", "web").addContext;
+      fireEvent.click(screen.getByRole("button", { name: addLabel }));
+      const addDialog = within(await screen.findByRole("dialog", { name: addLabel }));
+      fireEvent.click(
+        await addDialog.findByRole("button", { name: composerAddCopy("zh-CN").filesAndFolders }),
+      );
+      fireEvent.click(await addDialog.findByRole("checkbox", { name: /a\.md/ }));
+      fireEvent.click(await addDialog.findByRole("checkbox", { name: /b\.md/ }));
+      fireEvent.click(screen.getByRole("button", { name: "完成" }));
+      expect(await screen.findByRole("button", { name: "移除附件: a.md" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "移除附件: b.md" })).toBeVisible();
+
+      // Start submitting B so B is actively in-flight.
+      const sendButton = screen.getByRole("button", { name: "发送" });
+      fireEvent.click(sendButton);
+      await waitFor(() => expect(control).toHaveBeenCalledOnce());
+      expect(sendButton).toBeDisabled();
+
+      // Detached outcome draft for A arrives while B is in-flight.
+      state = {
+        ...state,
+        notice: "accepted",
+        detachedOutcomeDraft: {
+          sessionId: "s",
+          requestId: "req-a",
+          attachmentIds: ["att-a"],
+          resourceIds: ["res-a"],
+          historyReferenceKeys: [historyReferenceKey(refA.reference)],
+        },
+      };
+      view.rerender(<SessionComposer />);
+
+      // Only A's items are cleared; B's text, screenshot preview, resource, history ref, and in-flight submit stay intact.
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "预览附件: a.png" })).not.toBeInTheDocument(),
+      );
+      const previewB = screen.getByRole("button", { name: "预览附件: b.png" });
+      expect(previewB).toBeVisible();
+      expect(previewB.querySelector("img")).toHaveAttribute("src", "blob:b.png");
+      expect(screen.queryByRole("button", { name: "移除附件: a.md" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "移除附件: b.md" })).toBeVisible();
+      expect(setHistoryReferences).toHaveBeenCalledWith([refB]);
+      expect(screen.getByRole("textbox")).toHaveValue("Draft B");
+      expect(sendButton).toBeDisabled();
+
+      // Detaching another attachment-less request also never wipes B.
+      state = {
+        ...state,
+        detachedOutcomeDraft: {
+          sessionId: "s",
+          requestId: "req-plain",
+          attachmentIds: [],
+          resourceIds: [],
+          historyReferenceKeys: [],
+        },
+      };
+      view.rerender(<SessionComposer />);
+      expect(screen.getByRole("button", { name: "预览附件: b.png" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "移除附件: b.md" })).toBeVisible();
+      expect(sendButton).toBeDisabled();
+
+      await act(async () => finishSendB(true));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -84,11 +84,9 @@ export function HistorySearchControls({
   const c = historyCopy[session.locale];
   const referenceDisabledReason = !session.access?.device?.send
     ? c.referenceSendPermission
-    : session.notice === "uncertain"
-      ? c.referenceUncertain
-      : session.busy
-        ? c.referenceBusy
-        : undefined;
+    : session.busy
+      ? c.referenceBusy
+      : undefined;
   return (
     <HistorySearchDialog
       key={`${scope}:${targetId}`}
@@ -97,7 +95,7 @@ export function HistorySearchControls({
       scope={scope}
       currentSessionId={targetId}
       navigationContext={JSON.stringify([targetId, session.message, session.historyReferences])}
-      openDisabled={session.busy || session.notice === "uncertain"}
+      openDisabled={session.busy}
       onOpenSession={async (source) => {
         await onOpenSession(source);
         session.setHistorySearchOpen(false);

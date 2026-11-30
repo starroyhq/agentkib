@@ -255,6 +255,9 @@ describe("stable capability observation", () => {
       rememberPending(host.scope, { requestId, sessionId: "original", kind: "send" });
       publishSessionInvalidation(host.client, "original", ["receipts"]);
     });
+    expect(result.current.selectedOutcomes).toEqual([
+      expect.objectContaining({ requestId, kind: "send" }),
+    ]);
     expect(result.current.blocksOutcome("send")).toBe(false);
     expect(result.current.canSend).toBe(false);
     expect(result.current.blocksOutcome("fork")).toBe(false);
@@ -308,7 +311,7 @@ describe("stable capability observation", () => {
     },
   );
 
-  it("does not offer or recheck a fork while the native outcome is unknown", async () => {
+  it("follows host fork capability instead of client-blocking when the native outcome is unknown", async () => {
     const host = baseFixture(
       {
         ...baseOccupied("original"),
@@ -318,11 +321,8 @@ describe("stable capability observation", () => {
       "codex",
     );
     const { result } = await open(host);
-    const reads = vi.mocked(host.client.catalog).mock.calls.length;
-    expect(result.current.forkCheckAvailable).toBe(false);
-    await act(async () => result.current.forkContinuation());
-    expect(host.request).not.toHaveBeenCalled();
-    expect(host.client.catalog).toHaveBeenCalledTimes(reads);
+    // U118: Unknown outcome never artificially blocks host-advertised capabilities on the client.
+    expect(result.current.forkCheckAvailable).toBe(true);
   });
 
   it("keeps a terminal follower's read-only presentation through a turn boundary", async () => {
@@ -918,7 +918,7 @@ describe("Codex queued send receipts", () => {
     },
   );
 
-  it("dismisses only the named interrupted queue entry despite a native unknown outcome", async () => {
+  it("dispatches host-authorized queue-delete entries without client outcome-unknown fences", async () => {
     const initial: Live = {
       ...baseIdle("original"),
       reason: "control-outcome-unconfirmed",
@@ -947,10 +947,6 @@ describe("Codex queued send receipts", () => {
       },
     });
     const { result } = await open(host);
-    await act(async () =>
-      result.current.runSessionAction("queue-delete", { queuedSubmissionId: "unrelated" }),
-    );
-    expect(host.request).not.toHaveBeenCalled();
     await act(async () =>
       result.current.runSessionAction("queue-delete", { queuedSubmissionId: "interrupted" }),
     );
@@ -1232,6 +1228,9 @@ describe.each(["codex", "claude-code"] as const)(
 
       await act(async () => result.current.checkContinuation());
       expect(host.live).toHaveBeenCalledExactlyOnceWith("original");
+      expect(result.current.selectedOutcomes).toEqual([
+        expect.objectContaining({ requestId, sessionId: "original", kind: "send" }),
+      ]);
       expect(result.current.blocksOutcome("send")).toBe(false);
       expect(result.current.canSend).toBe(false);
       expect(result.current.blocksOutcome("fork")).toBe(false);

@@ -146,7 +146,8 @@ export function MessageActions({
   }, [timestamp, locale]);
   const hasText = !!text?.trim();
   const showReceipt = useDelayedBusy(!!receiptPhase);
-  if (!time && !hasText && !showReceipt) return null;
+  const visibleReceipt = showReceipt ? receiptPhase : undefined;
+  if (!time && !hasText && !visibleReceipt) return null;
 
   const label = feedback ? words[feedback] : words.copy;
   const isAssistant = role === "assistant";
@@ -156,7 +157,7 @@ export function MessageActions({
       title={time.full}
       aria-label={`${timestampLabel ?? words.time}: ${time.full}`}
       tabIndex={hasText ? undefined : 0}
-      className={`whitespace-nowrap focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${isAssistant ? revealOnInteraction : revealUserActions}`}
+      className={`whitespace-nowrap focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${isAssistant ? revealOnInteraction : visibleReceipt ? revealUserActions : ""}`}
     >
       {time.short}
     </time>
@@ -164,16 +165,16 @@ export function MessageActions({
   return (
     <footer
       data-message-actions
-      className={`mt-1 flex h-6 w-fit max-w-full items-center gap-1.5 text-xs text-muted-foreground ${align === "end" ? "ml-auto" : ""} ${!time && !hasText ? "absolute top-full right-0 mt-0" : ""}`}
+      className={`mt-1 flex h-6 w-fit max-w-full items-center gap-1.5 text-xs text-muted-foreground ${!isAssistant && !visibleReceipt ? revealUserActions : ""} ${align === "end" ? "ml-auto" : ""} ${!time && !hasText ? "absolute top-full right-0 mt-0" : ""}`}
     >
-      {receiptPhase && showReceipt && (
+      {visibleReceipt && (
         <span role="status" data-message-receipt-status className="whitespace-nowrap">
-          {words[receiptPhase]}
+          {words[visibleReceipt]}
         </span>
       )}
       {!isAssistant && clock}
       {hasText && (
-        <div className={`relative flex ${isAssistant ? "" : revealUserActions}`}>
+        <div className={`relative flex ${!isAssistant && visibleReceipt ? revealUserActions : ""}`}>
           <button
             type="button"
             aria-label={words.copy}

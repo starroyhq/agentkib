@@ -18,6 +18,10 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+### Claude queues when upgrading from 0.37.2 or earlier
+
+When the upgraded host first opens a Claude queue that was paused by the system, Worker reports can proceed once the host can safely send them. User-queued messages less than 24 hours old can proceed too. Messages queued 24 hours ago or longer, or with an unverified queue time, stay paused and keep their original text. Choose **Resume** next to **Queue paused** when you are ready to send them. AgentKib checks the queue age only during this migration. Existing manual pauses still apply.
+
 ### macOS signing and historical packages
 
 macOS releases starting with v0.3.2 are signed with the AgentKib Developer ID Application certificate and notarized by Apple. After verifying the checksum, drag AgentKib to Applications and open it normally.
@@ -56,6 +60,10 @@ If an update fails, record the installed version, target version, operating syst
 AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更早版本升级时，请先手动安装较新的官方包；之后受支持的版本可以使用上述更新方式。
 
 项目只主动支持最新正式版本。跨越多个版本或测试 Preview 包前，请备份 AgentKib 应用数据目录。不要把隔离的 `ai.agentkib.dev` 开发数据复制或合并到正式版 `ai.agentkib` 目录。
+
+### 从 0.37.2 或更早版本升级时的 Claude 队列
+
+升级后的宿主首次打开因系统原因暂停的 Claude 队列时，确认可以安全派发后，Worker 汇报和入队不满 24 小时的用户消息会继续发送。入队已满 24 小时或入队时间无法核实的消息保留原文并维持暂停。准备好后，在「排队已暂停」旁选择「恢复」即可发送。队列年龄仅在这次迁移时检查，已有的手动暂停继续有效。
 
 ### macOS 签名与历史包
 

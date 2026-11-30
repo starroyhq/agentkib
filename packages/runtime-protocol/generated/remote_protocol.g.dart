@@ -2464,6 +2464,7 @@ abstract final class AgentKibRemoteContract {
     "devinSourceUnsupported": "devin-source-unsupported",
     "backendClosing": "backend-closing",
     "workerBusy": "worker-busy",
+    "workerQueuePaused": "worker-queue-paused",
     "workerCommandUnsupported": "worker-command-unsupported",
     "workerTaskRegistrationFailed": "worker-task-registration-failed",
     "workerControlRecordFailed": "worker-control-record-failed",
@@ -4636,6 +4637,13 @@ abstract final class AgentKibRemoteContract {
       "http": {
         "status": 409,
       },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerQueuePaused": {
+      "code": "worker-queue-paused",
+      "retry": "after-user-action",
       "ipc": {
         "kind": "none",
       },

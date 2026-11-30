@@ -48,6 +48,10 @@ import {
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  assertClaudeHostControlInput,
+  claudeWorkerQueueBlocked,
+} from "./claude-host-control-input";
+import {
   claudePendingReceiptSessions,
   hasUnconfirmedClaudeSnapshot,
 } from "./claude-pending-receipt-sessions";
@@ -178,15 +182,16 @@ import { restoreClaudeQuitQueue } from "../../sessions/quit-work-trace";
 import { stableJson } from "../../sessions/control-admission";
 import { quitEvidence, uuidPattern, type QuitEvidence } from "./claude-quit-evidence";
 import {
+  inspectClaudeQuitCandidate,
+  interruptClaudeForQuit,
+  type ClaudeQuitObservation,
+} from "./claude-quit-interruption";
+import {
   quitWorkBlocked,
   quitWorkReason,
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
-import {
-  claudeWorkerHistoryHasOpenTurn,
-  claudeWorkerHistoryTurns,
-  claudeWorkerUnobservedTurns,
-} from "./claude-worker-turns";
+import { claudeWorkerHistoryTurns, claudeWorkerUnobservedTurns } from "./claude-worker-turns";
 import {
   assertClaudeConfigWritable,
   isClaudeConfigDirSet,
@@ -213,7 +218,9 @@ import {
 } from "../../usage-limit";
 import {
   armClaudeScheduleUsageLimit,
+  claudeScheduleBlocksWork,
   claudeScheduleListEntry,
+  claudeScheduleNeedsUser,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
 } from "./claude-schedule-recovery";
@@ -417,7 +424,9 @@ export class ClaudeManagedReadOwner {
     },
     readonly continuation: ClaudeContinuationOptions = {},
   ) {
-    this.#hostState = new ClaudeHostStateStore(dataDir, bootId);
+    this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
+      quitContinuationPending: continuation.quitContinuationPending,
+    });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
     this.#aliasConversationItem = publishers?.alias;
@@ -1268,8 +1277,8 @@ export class ClaudeManagedReadOwner {
             usage: null,
             cancelled: true,
           });
-          this.#hostState.pause(id, "cancelled");
           this.invalidateSchedulePermits(id);
+          this.#hostState.stopUserSchedule(id);
           break;
         case "approve":
           if (typeof value.turnId !== "string") throw new Error("missing-turn");
@@ -2038,47 +2047,7 @@ export class ClaudeManagedReadOwner {
     onExternalClaim: () => void,
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
-    const allowed = new Set([
-      "operation",
-      "sessionId",
-      "requestId",
-      "deviceId",
-      "runtimeBootId",
-      "expectedRevision",
-      "experimentalEnabled",
-      "name",
-      "model",
-      "effort",
-      "permissionMode",
-      "resetDefaults",
-      "goal",
-      "text",
-      "input",
-      "resourceRefs",
-      "historyReferences",
-      "historyInputHash",
-      "queuedSubmissionId",
-      "queuedSubmissionIds",
-      "expectedQueueAppendScope",
-      "turnId",
-      "publicInputHash",
-    ]);
-    if (
-      !validClaudeDeviceId(value.deviceId) ||
-      typeof value.requestId !== "string" ||
-      !uuidPattern.test(value.requestId) ||
-      value.runtimeBootId !== this.bootId ||
-      value.experimentalEnabled !== true ||
-      !Number.isSafeInteger(value.expectedRevision) ||
-      Object.keys(value).some((key) => !allowed.has(key))
-    )
-      throw new Error("invalid-managed-control");
-    if (!validHistoryControl({ ...value, operation })) throw new Error("invalid-history-reference");
-    if (
-      value.publicInputHash !== undefined &&
-      (typeof value.publicInputHash !== "string" || !/^[a-f0-9]{64}$/.test(value.publicInputHash))
-    )
-      throw new Error("invalid-public-input-hash");
+    assertClaudeHostControlInput(value, this.bootId);
     const receipt = admitControlReceipt(
       this.dataDir,
       value.requestId,
@@ -2373,6 +2342,13 @@ export class ClaudeManagedReadOwner {
               forkSourceSessionId: record.nativeId,
             };
           case "queue-add": {
+            if (claudeWorkerQueueBlocked(value, host))
+              return {
+                accepted: false,
+                completed: false,
+                controlOutcome: "not-dispatched",
+                reason: REMOTE_ERROR_CODES.workerQueuePaused,
+              };
             if (
               host.work.filter((work) =>
                 ["pending", "claimed", "dispatched", "unknown"].includes(work.status),
@@ -2604,9 +2580,25 @@ export class ClaudeManagedReadOwner {
           if (!release) continue;
           this.#ownerLocks.set(record.id, release);
         }
-        const before = await this.#live(record.id, true);
+        let before = await this.#live(record.id, true);
+        if (
+          before.sendEnabled === true &&
+          this.#hostState.needsSchedulePauseObservation(record.id)
+        ) {
+          before = await this.#live(record.id, true, 0, true);
+          if (
+            before.sendEnabled === true &&
+            this.#ownerLocks.has(record.id) &&
+            this.#load(record.id)?.released === false &&
+            !this.#isSessionBridged(record, true)
+          )
+            this.#hostState.recoverObservedPause(record.id);
+        }
         const next =
-          before.status === "idle" && before.activity !== "compacting" && !before.ownershipReason
+          before.status === "idle" &&
+          before.activity !== "compacting" &&
+          !before.ownershipReason &&
+          !this.continuation.quitContinuationPending?.(record.id)
             ? this.#hostState.next(record.id)
             : null;
         const live = await this.#live(record.id, true);
@@ -2782,7 +2774,7 @@ export class ClaudeManagedReadOwner {
       const latest = await this.#live(id, true);
       if (
         prepareEpoch !== this.#scheduleGeneration(id, value.deviceId) ||
-        this.#hostState.read(id).paused
+        claudeScheduleBlocksWork(this.#hostState.read(id), item.kind)
       )
         throw new Error("schedule-paused");
       const permitId = randomUUID();
@@ -5362,104 +5354,55 @@ export class ClaudeManagedReadOwner {
     };
   }
 
-  #quitHistoryOpen(record: ClaudeRecord, turnId: string): boolean {
-    const transcript = this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-    return claudeWorkerHistoryHasOpenTurn(transcript, record.nativeId, turnId);
+  #quitObservation(id: string): ClaudeQuitObservation {
+    return {
+      current: () => this.#runningForQuit(id),
+      verifyOwner: ({ record, pid }, probe) =>
+        this.#ensureNoExternalOwner(record.nativeId, pid, probe),
+      transcript: (record) =>
+        this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+    };
   }
 
   async quitCandidate(
     sessionId: string,
     note?: NoteQuitWorkReason,
   ): Promise<{ turnId: string } | undefined> {
-    try {
-      const candidate = this.#runningForQuit(sessionId);
-      if (!candidate) return;
-      await this.#ensureNoExternalOwner(candidate.record.nativeId, candidate.pid);
-      const current = this.#runningForQuit(sessionId);
-      if (
-        !current ||
-        current.runner !== candidate.runner ||
-        current.pid !== candidate.pid ||
-        current.snapshot.turnId !== candidate.snapshot.turnId ||
-        !this.#quitHistoryOpen(current.record, current.snapshot.turnId)
-      )
-        return;
-      return { turnId: current.snapshot.turnId };
-    } catch (error) {
-      return quitWorkBlocked(
-        undefined,
-        note,
-        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkCandidateUnavailable,
-      );
-    }
+    return inspectClaudeQuitCandidate(this.#quitObservation(sessionId), note);
   }
 
   interruptForQuit(
     sessionId: string,
     turnId: string,
   ): Promise<Record<string, unknown> | undefined> {
-    return this.#serializeSession(sessionId, async () => {
-      try {
-        const candidate = this.#runningForQuit(sessionId);
-        if (!candidate || candidate.snapshot.turnId !== turnId) return;
-        // Shutdown already closed the shared command supervisor as it drained pending RPCs.
-        const commands = this.continuation.quitCommands?.() ?? new Commands();
-        try {
-          const probe = new ClaudeSessionOwnerProbe(commands, this.environment);
-          await this.#ensureNoExternalOwner(candidate.record.nativeId, candidate.pid, probe);
-        } finally {
-          commands.close();
-        }
-        const current = this.#runningForQuit(sessionId);
-        if (
-          !current ||
-          current.runner !== candidate.runner ||
-          current.pid !== candidate.pid ||
-          current.snapshot.turnId !== turnId
-        )
-          return;
-        const { record, runner, snapshot, launch, settingsKey } = current;
-        if (!this.#quitHistoryOpen(record, turnId)) return;
-        // Reuse the owned-process retirement, including its guards against native-only work.
-        // The quit journal will report this interruption once, with the continuation outcome.
-        let resumeQueue = false;
-        await runner.restartForDelegation(snapshot.revision, () => {
-          resumeQueue = this.#hostState.pauseQueueForQuit(sessionId);
-          this.#quitInterruptions.set(sessionId, turnId);
-        });
-        if (runner.hasWorker) return;
-        const stopped = runner.snapshot();
-        if (stopped.turnId !== turnId || stopped.lastOutcome !== "cancelled") return;
-        this.#hostState.complete(sessionId, turnId, {
-          success: false,
-          usage: null,
-          cancelled: true,
-        });
-        this.invalidateSchedulePermits(sessionId);
-        await this.#goalEndpoints.get(sessionId)?.close();
-        this.#goalEndpoints.delete(sessionId);
-        await this.#retireGoalRunner(sessionId);
-        // Claude can flush progress while stopping. The post-stop transcript must still prove
-        // the same open turn, and its final fingerprint anchors the next boot's revalidation.
-        const fingerprint = this.#targetFingerprint(record.nativeId, record.workspace);
-        if (!this.#quitHistoryOpen(record, turnId)) return;
-        return {
-          turnId,
-          nativeId: record.nativeId,
-          workspaceId: record.workspaceId,
-          createdAt: record.createdAt,
-          fingerprint,
-          settingsKey,
-          resumeQueue,
-          launch,
-        } satisfies QuitEvidence;
-      } catch {
-        // Ambiguous retirement, completion or identity can never authorize a new prompt.
-        return undefined;
-      } finally {
-        this.#quitInterruptions.delete(sessionId);
-      }
-    });
+    return this.#serializeSession(sessionId, () =>
+      interruptClaudeForQuit(
+        {
+          ...this.#quitObservation(sessionId),
+          environment: this.environment,
+          quitCommands: () => this.continuation.quitCommands?.(),
+          prepareStop: () => {
+            const resumeQueue = this.#hostState.pauseQueueForQuit(sessionId);
+            this.#quitInterruptions.set(sessionId, turnId);
+            return resumeQueue;
+          },
+          recordStop: async () => {
+            this.#hostState.complete(sessionId, turnId, {
+              success: false,
+              usage: null,
+              cancelled: true,
+            });
+            this.invalidateSchedulePermits(sessionId);
+            await this.#goalEndpoints.get(sessionId)?.close();
+            this.#goalEndpoints.delete(sessionId);
+            await this.#retireGoalRunner(sessionId);
+          },
+          fingerprint: (record) => this.#targetFingerprint(record.nativeId, record.workspace),
+          clearInterruption: () => this.#quitInterruptions.delete(sessionId),
+        },
+        turnId,
+      ),
+    );
   }
 
   #matchingQuitRecord(id: string, evidence: QuitEvidence): ClaudeRecord | undefined {
@@ -6195,8 +6138,8 @@ export class ClaudeManagedReadOwner {
         this.#runners.get(id)?.hasWorker === true,
       "queue-delete": writable,
       "queue-reorder": writable,
-      "queue-resume": idle && schedule?.paused === true,
-      "queue-pause": writable && host?.paused !== true,
+      "queue-resume": idle && host !== null && (host.paused || claudeScheduleNeedsUser(host)),
+      "queue-pause": writable && (host?.paused !== true || host.reason === "cancelled"),
       "usage-limit-cancel": writable && typeof host?.usageLimit?.continueAt === "number",
       "usage-limit-continue":
         writable && !live.ownershipReason && usageLimitArmable(host?.usageLimit, this.bootId),

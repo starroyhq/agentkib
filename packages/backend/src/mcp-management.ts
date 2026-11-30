@@ -1,4 +1,4 @@
-import type { McpDiagnosticMessage } from "@agentkib/runtime-protocol";
+import type { McpDiagnosticMessage, McpManagementState } from "@agentkib/runtime-protocol";
 import { mcpDiagnostic, mcpErrorDiagnostic } from "./mcp-diagnostics";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
@@ -7,18 +7,21 @@ import { z } from "zod";
 import { applyChanges } from "./change-apply";
 import { type ChangeSet, type FileChange } from "./change-plan";
 import { hash } from "./doctor-files";
+import { readText } from "./files";
 import { canonicalize, pathIdentity } from "./paths";
 import { safeAgentHomePath } from "./agent-home";
 import {
   effectiveMcp,
   mergeMcpDocuments,
   readMcpDocument,
+  readMcpManagementDocuments,
   serverSchema,
   userHome,
   type McpServer,
 } from "./mcp-config-read";
 import {
   hasInlineMcpCredentials,
+  McpRedactionLimitError,
   parseMcpImport,
   publicMcpConfig,
   type ParsedMcpImport,
@@ -37,17 +40,6 @@ export type McpSecretOperations = {
   env?: Record<string, McpSecretOperation>;
   headers?: Record<string, McpSecretOperation>;
 };
-export type McpManagedServer = {
-  config: McpServer;
-  scope: "global" | "workspace";
-  inherited: boolean;
-  required_env: string[];
-  required_headers: string[];
-  configured_env: string[];
-  configured_headers: string[];
-  oauth_configured: boolean;
-};
-export type McpManagementState = { revision: string; servers: McpManagedServer[] };
 export type McpImportPreviewItem = {
   key: string;
   config?: McpServer;
@@ -123,7 +115,13 @@ const importSchema = scopeSchema
   })
   .strict();
 type Snapshot = { file: string; before: string | null };
-type Scope = { project: string | null; directory: string; snapshots: Snapshot[]; revision: string };
+type Scope = {
+  project: string | null;
+  directory: string;
+  snapshots: Snapshot[];
+  revision: string;
+  scopeAlias?: McpManagementState["scopeAlias"];
+};
 type StoredPreview = {
   project: string | null;
   expires: number;
@@ -183,13 +181,13 @@ function sameDefinition(imported: McpServer, existing: McpServer): boolean {
   }
   return equal(a, b);
 }
-function snapshot(file: string): Snapshot {
+function snapshot(file: string, managementRead = false): Snapshot {
   safeAgentHomePath(file);
   try {
     const metadata = lstatSync(file);
     if (!metadata.isFile() || metadata.size > 1024 * 1024)
       throw new Error("MCP configuration must be a regular file of at most 1 MiB");
-    return { file, before: readFileSync(file, "utf8") };
+    return { file, before: managementRead ? readText(file) : readFileSync(file, "utf8") };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { file, before: null };
     throw error;
@@ -230,7 +228,7 @@ export class McpManagement {
     readonly manager: McpManager,
   ) {}
 
-  #scope(project?: string): Scope {
+  #scope(project?: string, managementRead = false): Scope {
     let root: string | null = null;
     let identity: unknown = null;
     if (project) {
@@ -242,15 +240,24 @@ export class McpManagement {
         throw new Error("MCP project scope must identify one registered workspace");
       identity = rows[0];
     }
-    const global = path.join(canonicalize(userHome(this.environment)), ".agentkib");
+    const home = canonicalize(userHome(this.environment));
+    const global = path.join(home, ".agentkib");
     const directory = root ? path.join(root, ".agentkib") : global;
+    if (managementRead && root && pathIdentity(root) === pathIdentity(home))
+      return {
+        project: root,
+        directory,
+        snapshots: [],
+        revision: "",
+        scopeAlias: "mcp-scope-is-global",
+      };
     if (root && pathIdentity(directory) === pathIdentity(global))
       throw new Error(
         "Workspace MCP scope overlaps global configuration; use the explicit global scope",
       );
     const snapshots = [...new Set([global, directory])].flatMap((dir) => [
-      snapshot(path.join(dir, "mcp.json")),
-      snapshot(path.join(dir, "mcp.local.json")),
+      snapshot(path.join(dir, "mcp.json"), managementRead),
+      snapshot(path.join(dir, "mcp.local.json"), managementRead),
     ]);
     const revision = createHash("sha256")
       .update(stable([identity, snapshots]))
@@ -260,17 +267,23 @@ export class McpManagement {
 
   state(request: unknown = {}): McpManagementState {
     const { project } = scopeSchema.strict().parse(request);
-    const scope = this.#scope(project);
-    const own = new Set(
-      ["mcp.json", "mcp.local.json"]
-        .flatMap((file) => readMcpDocument(path.join(scope.directory, file)))
-        .filter((server) => !server.local_values_only)
-        .map((server) => server.id),
-    );
-    return {
-      revision: scope.revision,
-      servers: effectiveMcp(scope.project, this.environment).map((server) => ({
-        config: publicMcpConfig(server),
+    const scope = this.#scope(project, true);
+    if (scope.scopeAlias)
+      return { revision: scope.revision, scopeAlias: scope.scopeAlias, servers: [] };
+    const { servers, own, invalid } = readMcpManagementDocuments(scope.snapshots);
+    let rejected = invalid;
+    const entries: McpManagementState["servers"] = [];
+    for (const server of servers) {
+      let config;
+      try {
+        config = publicMcpConfig(server);
+      } catch (error) {
+        if (!(error instanceof McpRedactionLimitError)) throw error;
+        rejected++;
+        continue;
+      }
+      entries.push({
+        config,
         scope: scope.project && own.has(server.id) ? "workspace" : "global",
         inherited: !!scope.project && !own.has(server.id),
         required_env: server.required_env ?? [],
@@ -278,7 +291,12 @@ export class McpManagement {
         configured_env: Object.keys(server.env),
         configured_headers: Object.keys(server.headers),
         oauth_configured: server.oauth_credentials != null,
-      })),
+      });
+    }
+    return {
+      revision: scope.revision,
+      servers: entries,
+      ...(rejected ? { diagnostics: [{ reason: "mcp-invalid-server", count: rejected }] } : {}),
     };
   }
 

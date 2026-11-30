@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, projectAgentRoleReason } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  projectAgentRoleReason,
+  type ProjectAgentRoleReason,
+} from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
   type SessionProvider,
@@ -22,7 +26,12 @@ import {
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
-type OpenedWorker = { sessionId: string; workspaceId: string; stillAssigned: () => boolean };
+type OpenedWorker = {
+  sessionId: string;
+  workspaceId: string;
+  stillAssigned: () => boolean;
+  refusal?: ProjectAgentRoleReason;
+};
 
 const personOperations = new Set([
   "live",
@@ -103,7 +112,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   autoAdoptTerminalLead(sessionId: string, canAdopt: () => boolean): Promise<boolean> {
-    return this.managed.adoptExitedTerminal(sessionId, this.bridge, this.leadDevice, canAdopt);
+    return this.managed.adoptExitedTerminal(
+      sessionId,
+      this.bridge,
+      this.leadDevice,
+      () => this.bridge.handles(sessionId) && canAdopt(),
+    );
   }
 
   adoptOpenedWorker(sessionId: string, workspaceId: string, stillAssigned: () => boolean) {
@@ -126,8 +140,16 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         this.leadDevice,
         () =>
           this.#openedWorker?.sessionId === sessionId &&
+          this.bridge.handles(sessionId) &&
           this.bridge.workspaceOf(sessionId) === workspaceId &&
           stillAssigned(),
+        (reason) => {
+          const opened = this.#openedWorker;
+          if (opened?.sessionId === sessionId && opened.workspaceId === workspaceId)
+            opened.refusal =
+              projectAgentRoleReason(reason) ??
+              REMOTE_ERROR_CODES.claudeTerminalHandoverUnavailable;
+        },
       )
       .finally(() => this.#openedWorkerAdoptions.delete(sessionId));
     this.#openedWorkerAdoptions.set(sessionId, adoption);
@@ -157,10 +179,18 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
       return {
         ...live,
         workerTerminalDisconnected: true,
-        reason: live.reason || REMOTE_ERROR_CODES.workerTerminalDisconnected,
+        reason:
+          live.reason ||
+          this.#openedWorkerRefusal(sessionId) ||
+          REMOTE_ERROR_CODES.workerTerminalDisconnected,
         sendEnabled: false,
       };
     return live;
+  }
+
+  #openedWorkerRefusal(sessionId: string) {
+    const opened = this.#openedWorker;
+    if (opened?.sessionId === sessionId && opened.stillAssigned()) return opened.refusal;
   }
 
   #terminalWorkerLive(sessionId: string) {
@@ -307,7 +337,15 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           handover,
           this.bridge.remoteTerminalExitSource(sessionId),
         );
-        if (flag && value.operation === "live") return { ...live, terminalHandover: flag };
+        if (flag && value.operation === "live") {
+          // A rejected automatic takeover does not disable the explicit action.
+          const automaticReason =
+            source === null ? this.#openedWorkerRefusal(sessionId) : undefined;
+          return {
+            ...live,
+            terminalHandover: { ...flag, ...(automaticReason && { automaticReason }) },
+          };
+        }
         if (flag)
           return {
             ...response,

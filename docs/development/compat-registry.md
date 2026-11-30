@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/claude/claude-terminal-auto-adoption.ts` | `Compatibility: Pre-0.37.3 handbacks only recorded when the managed ownership began.` | 旧交还记录没有独立的交还时间。用上一次接管时间及此后经过核验的原生终端轮开始证明，缺证据则保留已交还。 | v0.37.2 及以前的绑定和托管存档。 | 按 U45 保留至 0.38.0，确认仍支持的已交还存档已有新租约或交还时间后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-schema.ts` | `Compatibility: Bindings recorded before durable leases have no last connection.` | 读取旧终端绑定时允许缺少最后连接租约。新版保留原绑定并在下一次成功连接时写入租约。新版写入后的绑定不能由旧版后台的严格登记表读取。 | 0.37.2 及更早版本写入的 `bindings-v1.json` | 0.38.0 之后，确认受支持的升级起点都写入租约，或先显式迁移无租约的旧绑定，再移除兼容读取。 |
 | `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
 | `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
 | `apps/desktop/electron/main/web/session-read-routes.ts` | `Scoped capability compatibility for paired devices with a workspace allowlist.` | 逐项授权设备的 `GET /managed/capabilities` 和 `GET /codex/capabilities` 统一使用原有核权及回包，范围外的已知 Codex 会话仍返回 HTTP 200 和置灰能力。 | 依赖这一回包显示控件的已配对旧 Web 和手机。 | 最低受支持的 Web 和手机版本均能将能力读取的 403 `workspace_not_authorized` 显示为全部置灰后，切到带声明的读取并移除两道结构测试的例外。若逐项授权档位先退役，一并删除。 |

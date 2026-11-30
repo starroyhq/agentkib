@@ -426,6 +426,55 @@ async function readClaudeModelBeforeDeadline<T>(transcript: string, readProof: C
   }
 }
 
+/** Evidence for a released v1 binding that did not persist its last connection. */
+export function readClaudeTerminalResumeAfter(
+  transcript: string,
+  nativeId: string,
+  handoverAt: string,
+) {
+  const cutoff = Date.parse(handoverAt);
+  if (!Number.isFinite(cutoff)) return Promise.resolve(undefined);
+  return readClaudeModelBeforeDeadline(transcript, async (log, version, checkBudget) => {
+    const lines = completeClaudeTail(log, Number(version.size), {
+      maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+      checkBudget,
+    });
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for await (const line of lines) {
+      if (unknownHistoryHeader(line, claudeHistory)) continue;
+      if (line.byteLength > MAX_CLAUDE_MODEL_RECORD_BYTES) return;
+      const text = decoder.decode(line).trim();
+      if (!text) continue;
+      const row: unknown = JSON.parse(text);
+      if (!object(row)) return;
+      if (
+        row.sessionId !== nativeId ||
+        row.isSidechain ||
+        row.isCompactSummary ||
+        row.agentId != null ||
+        row.parent_tool_use_id != null ||
+        row.parentToolUseId != null ||
+        turnStart(row, 0) === undefined
+      )
+        continue;
+      // A later SDK prompt, ambiguous origin or meta input is insufficient evidence.
+      if (
+        row.type === "user" &&
+        row.entrypoint === "cli" &&
+        row.isMeta !== true &&
+        row.isSynthetic !== true &&
+        uuid(row.uuid) &&
+        object(row.message) &&
+        row.message.role === "user" &&
+        typeof row.timestamp === "string" &&
+        Date.parse(row.timestamp) > cutoff
+      )
+        return true;
+      return;
+    }
+  });
+}
+
 /** The actual model of the last complete main-thread response in a stable native transcript. */
 export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
   return readClaudeModelBeforeDeadline(transcript, (log, version, checkBudget) => {

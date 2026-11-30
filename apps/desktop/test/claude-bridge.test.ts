@@ -21,6 +21,7 @@ import {
   MAX_QUEUED_REPORTS,
   type StoreReturnedTerminalReports,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
+import * as bridgeFiles from "../../../packages/backend/src/agents/claude/claude-bridge-files";
 import { LeadReportNotDispatched } from "../../../packages/backend/src/message-lead-reports";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
@@ -1393,18 +1394,64 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(JSON.stringify(status)).not.toContain(f.connection.credentialPath);
     expect((status as { installInstructions: string }).installInstructions).toBe("");
   });
-  it("retains a verified binding after terminal exit and broker restart before the first snapshot", async () => {
+  it("retains the last committed lease after terminal exit and broker restart", async () => {
     const f = await fixture();
+    const source = () => f.bridge.terminalHandoverSource(f.target.sessionId);
+    const first = f.connection.leaseId;
     await f.events({ type: "invalidated", reason: "synthetic-terminal-exit", revision: 1 });
     expect(await f.manage("bridge-status")).toMatchObject({ connected: false, hasBinding: true });
     expect(f.live()).toMatchObject({ sendEnabled: false, stopEnabled: false });
+
     await f.restart(false);
     expect(await f.manage("bridge-status")).toMatchObject({ connected: false, hasBinding: true });
+    expect(source()).toMatchObject({ lastLeaseId: first, lastInstanceId: f.hello.instanceId });
+    expect(source()).not.toHaveProperty("leaseActive");
     await expect.poll(() => existsSync(f.ticket.socketPath)).toBe(true);
     await f.reconnect();
+    expect(f.connection.leaseId).not.toBe(first);
     expect(await f.manage("bridge-status")).toMatchObject({ connected: false, hasBinding: true });
     await f.events({ type: "snapshot", snapshot: f.snapshot });
     expect(await f.manage("bridge-status")).toMatchObject({ connected: true, hasBinding: true });
+
+    await f.events({
+      type: "invalidated",
+      reason: "synthetic-reconnected-terminal-exit",
+      revision: 1,
+    });
+    await f.restart(false);
+    expect(source()).toMatchObject({
+      lastLeaseId: f.connection.leaseId,
+      lastInstanceId: f.hello.instanceId,
+    });
+    expect(source()).not.toHaveProperty("leaseActive");
+  });
+
+  it("keeps the old lease evidence when a replacement registry write fails", async () => {
+    const f = await fixture();
+    const source = () => f.bridge.terminalHandoverSource(f.target.sessionId);
+    const first = { lastLeaseId: f.connection.leaseId, lastInstanceId: f.hello.instanceId };
+    const registry = path.join(f.bridge.root, "bindings-v1.json");
+    const write = bridgeFiles.privateJson;
+    const failCommit = vi.spyOn(bridgeFiles, "privateJson").mockImplementation((file, value) => {
+      if (file === registry) throw new Error("fixture-registry-failure");
+      write(file, value);
+    });
+    try {
+      expect(
+        await f.http(
+          "/v1/reconnect",
+          { ...f.hello, bindingId: f.connection.bindingId, instanceId: randomUUID() },
+          f.connection.token,
+        ),
+      ).toMatchObject({ status: 409 });
+      expect(source()).toMatchObject(first);
+      expect(source()).not.toHaveProperty("leaseActive");
+    } finally {
+      failCommit.mockRestore();
+    }
+    await f.restart(false);
+    expect(source()).toMatchObject(first);
+    expect(source()).not.toHaveProperty("leaseActive");
   });
   it("keeps an expired lease recoverable without granting control", async () => {
     const f = await fixture();

@@ -105,6 +105,10 @@ import {
   type LiveHandover,
 } from "./claude-terminal-handover-settings";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
+import {
+  adoptExitedClaudeTerminal,
+  verifyAutomaticClaudeHandover,
+} from "./claude-terminal-auto-adoption";
 import { ClaudeHandoverModelObservation } from "./claude-handover-model-observation";
 import {
   commitClaudeSettings,
@@ -3120,53 +3124,41 @@ export class ClaudeManagedReadOwner {
     return readClaudeHandoverSettings(transcript, source.target.nativeId, active);
   }
 
-  #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, active?: LiveHandover) {
+  #terminalHandoverSettingsProof(
+    source: ClaudeTerminalHandoverSource,
+    active?: LiveHandover,
+    released?: ClaudeRecord | null,
+  ) {
     const { nativeId, workspace } = source.target;
     return proveClaudeHandoverSettings(
       () => this.#transcriptProofs.resume(nativeId, workspace),
-      () => this.#terminalHandoverSettings(source, active),
+      async () => {
+        const transcript = this.#terminalHandoverTranscript(source);
+        if (released?.released) await verifyAutomaticClaudeHandover(released, source, transcript);
+        return readClaudeHandoverSettings(transcript, nativeId, active);
+      },
     );
   }
 
   /** Verify and adopt a stopped terminal without starting a Claude process. */
-  async adoptExitedTerminal(
+  adoptExitedTerminal(
     id: string,
     bridge: TerminalHandoverBridge,
     reportOwner: (id: string) => string | undefined,
     canAdopt: () => boolean,
+    refused: (reason: string) => void = () => {},
   ): Promise<boolean> {
-    if (this.#shuttingDown || !canAdopt()) return false;
-    const record = this.#load(id);
-    if (record && !record.released) return false;
-    const source = bridge.terminalHandoverSource(id);
-    if (!source || source.reason !== null) return false;
-    // A manual release is not a terminal exit. Require a new bridge connection first.
-    if (
-      record?.released &&
-      (!source.lastLeaseId || source.lastLeaseId === record.terminalHandoverLeaseId)
-    )
-      return false;
-    const live = await this.request({
-      operation: "live",
+    return adoptExitedClaudeTerminal({
       sessionId: id,
-      experimentalEnabled: true,
+      runtimeBootId: this.bootId,
+      canAdopt: () => !this.#shuttingDown && canAdopt(),
+      record: () => this.#load(id),
+      source: () => bridge.terminalHandoverSource(id),
+      live: () => this.request({ operation: "live", sessionId: id, experimentalEnabled: true }),
+      adopt: (value, bindingId) =>
+        this.adoptTerminal(value, bridge, reportOwner, { canAdopt, bindingId }),
+      refused,
     });
-    if (!isObject(live) || live.sendEnabled !== true || !canAdopt()) return false;
-    const result = await this.adoptTerminal(
-      {
-        operation: "adopt-terminal",
-        sessionId: id,
-        requestId: randomUUID(),
-        deviceId: "agentkib-local-owner",
-        runtimeBootId: this.bootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-      },
-      bridge,
-      reportOwner,
-      { canAdopt, bindingId: source.bindingId },
-    );
-    return isObject(result) && result.accepted === true;
   }
 
   adoptTerminal(
@@ -3346,6 +3338,7 @@ export class ClaudeManagedReadOwner {
           settingsProof = await this.#terminalHandoverSettingsProof(
             handoverSource,
             remote ? { liveModel: handoverSource.model ?? modelAtAdmission } : undefined,
+            automatic ? this.#load(id) : undefined,
           );
         } catch (error) {
           if (autoModelAtAdmission === undefined) throw error;
@@ -3390,11 +3383,6 @@ export class ClaudeManagedReadOwner {
             // Ownership checks awaited subprocesses. The lead can be paused or removed meanwhile.
             if (this.#shuttingDown || !automatic.canAdopt())
               return result("not-dispatched", "report-authorization-changed");
-            if (
-              existing?.released &&
-              (!current.lastLeaseId || current.lastLeaseId === existing.terminalHandoverLeaseId)
-            )
-              return result("not-dispatched", "claude-terminal-handover-unavailable");
             record.terminalAutoAdoptedAt = new Date().toISOString();
           }
           const replay = receipt.claim(id, deviceId, evidence);
@@ -3691,6 +3679,7 @@ export class ClaudeManagedReadOwner {
     this.invalidateSchedulePermits(record.id);
     this.#hostState.pause(record.id, "released");
     record.released = true;
+    if (record.terminalHandover) record.terminalReleasedAt = new Date().toISOString();
     this.#save(record, true);
     this.#ownershipCache.forget(record.id);
     this.#catalogChanged?.();

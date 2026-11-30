@@ -206,3 +206,31 @@ export const bridgeResultSchema = bridgeLeaseSchema.extend({
   inputRequestId: id.optional(),
   messageId: id.optional(),
 });
+
+export const targetSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    nativeId: id,
+    workspaceId: z.string().min(1),
+    workspace: z.string().min(1),
+    registeredWorkspace: z.string().min(1),
+  })
+  .strict();
+export type ClaudeBridgeTarget = z.infer<typeof targetSchema>;
+const bindingSchema = z
+  .object({
+    version: z.literal(1),
+    bindingId: id,
+    target: targetSchema,
+    token: z.string().regex(/^[a-f0-9]{64}$/),
+    revoked: z.boolean(),
+    cliVersion: z.string().max(64).optional(),
+    // Compatibility: Bindings recorded before durable leases have no last connection.
+    lastConnectionLease: z.strictObject({ leaseId: id, instanceId: id }).optional(),
+    inflight: z.object({ requestId: id, commandId: id, turnId: id.nullable() }).strict().nullable(),
+  })
+  .strict();
+export type ClaudeBridgeBinding = z.infer<typeof bindingSchema>;
+export const bindingRegistrySchema = z
+  .object({ version: z.literal(1), bindings: z.array(bindingSchema).max(64) })
+  .strict();

@@ -59,6 +59,8 @@ SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.r
 
 Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接已核实的原生输入 UUID。用它把流式文字预览与原生历史对齐，保留尚未落盘的后缀。`null` 清除关联，写操作继续使用 `turnId`。工具预览在会话流上继续使用 `claude-follower-tool:<原生工具调用 ID>`，由现有的 `removedItemIds` 撤销。客户端可以将标有 `ephemeral` 的预览和同一原生调用合并显示，保留已落盘的记录。撤销预览时只删除前缀 ID，不删除原生 ID 或轮次。
 
+已指派的 Claude Worker 在桌面打开后，如果自动接管被拒，详情实时状态可带 `terminalHandover.automaticReason`。Worker 工具和项目 Agent 面板的 Worker 可用性也读取同一原因。`claude-terminal-handover-not-resumed` 表示交还后仍只有原来的终端连接证据，`claude-terminal-handover-resume-unconfirmed` 表示无法核实交还之后的原生终端轮次。其他已知原因沿用现有码。手动接管仍按 `terminalHandover.available` 和 `terminalHandover.reason` 判定。旧客户端可忽略新增字段，Worker 写操作拒绝仍返回 `controlOutcome: "not-dispatched"`。
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

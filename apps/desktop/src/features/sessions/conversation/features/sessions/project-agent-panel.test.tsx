@@ -143,6 +143,31 @@ it.each([
   },
 );
 
+it.each([
+  ["claude-terminal-handover-not-resumed", "Terminal not reopened"],
+  ["claude-terminal-handover-resume-unconfirmed", "Terminal resume unverified"],
+])("shows the specific Claude Worker refusal %s", async (reason, label) => {
+  request.mockResolvedValueOnce(
+    agent({
+      workers: [
+        {
+          name: "api",
+          sessionId: "worker-1",
+          status: "unavailable",
+          title: null,
+          lastReportAt: null,
+          eligibility: {
+            executionSide: "terminal",
+            availability: { available: false, reason },
+          },
+        },
+      ],
+    }),
+  );
+  render(<DesktopPanel />);
+  expect(await screen.findByText(label)).toBeInTheDocument();
+});
+
 it("renders unified Worker status marks: no mark for idle, grey dot for unavailable, amber for waiting, and ring for running", async () => {
   request.mockResolvedValueOnce(
     agent({

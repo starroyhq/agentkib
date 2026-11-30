@@ -39,6 +39,7 @@ export type ClaudeRecord = {
   terminalHandoverLeaseId?: string;
   terminalHandoverInstanceId?: string;
   terminalHandoverAt?: string;
+  terminalReleasedAt?: string;
   terminalHandoverTranscript?: string;
   terminalAutoAdoptedAt?: string;
   released: boolean;
@@ -244,6 +245,9 @@ export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
     (row.terminalHandoverAt !== undefined &&
       (typeof row.terminalHandoverAt !== "string" ||
         !Number.isFinite(Date.parse(row.terminalHandoverAt)))) ||
+    (row.terminalReleasedAt !== undefined &&
+      (typeof row.terminalReleasedAt !== "string" ||
+        !Number.isFinite(Date.parse(row.terminalReleasedAt)))) ||
     (row.terminalAutoAdoptedAt !== undefined &&
       (typeof row.terminalAutoAdoptedAt !== "string" ||
         !Number.isFinite(Date.parse(row.terminalAutoAdoptedAt)))) ||

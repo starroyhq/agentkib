@@ -2051,14 +2051,16 @@ export class ClaudeBridge {
   #authorizeLease<T>(
     target: ClaudeBridgeTarget,
     hello: ClaudeBridgeIdentity,
-    source: ClaudeTerminalResumeClaim["source"],
+    claim: { source: ClaudeTerminalResumeClaim["source"]; response: ServerResponse },
     assertGrant: () => void,
     install: (returned?: boolean) => T,
   ): Promise<T> {
     const id = target.sessionId;
     const binding = this.#bindings.get(id);
     const connection = this.#connections.get(id);
+    const { source, response } = claim;
     const assertAuthorized = () => {
+      if (response.destroyed) throw new Error("bridge-claim-disconnected");
       if (
         this.#closed ||
         this.#bindings.get(id) !== binding ||
@@ -2344,7 +2346,7 @@ export class ClaudeBridge {
           const connection = await this.#authorizeLease(
             target,
             hello,
-            "pair",
+            { source: "pair", response },
             () => {
               if (
                 this.#challenges.get(hello.ticket) !== challenge ||
@@ -2425,7 +2427,7 @@ export class ClaudeBridge {
           const connection = await this.#authorizeLease(
             target,
             hello,
-            "auto-pair",
+            { source: "auto-pair", response },
             () => {
               if (!this.autoAvailable || this.#disabledWorkspaces.has(target.workspaceId))
                 throw new Error("bridge-auto-disabled");
@@ -2520,7 +2522,7 @@ export class ClaudeBridge {
           const connected = await this.#authorizeLease(
             row.target,
             hello,
-            "reconnect",
+            { source: "reconnect", response },
             () => {
               if (row.revoked || this.#bindings.get(row.target.sessionId) !== row)
                 throw new Error("stale-bridge-lease");

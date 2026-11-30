@@ -74,6 +74,7 @@ export function supportsTerminalLeaseRefusals(identity: ClaudeBridgeIdentity): b
 export function claudeBridgeManagedRefusal(error: unknown, detail = false) {
   if (!(error instanceof Error)) return;
   const reason = error.message;
+  if (reason === "bridge-claim-disconnected") return reason;
   if (!detailedLeaseRefusals.has(reason) && reason !== "session-already-managed") return;
   // Legacy managed refusal keeps the optional reason understood by 0.5.16.
   return detail ? reason : "session-already-managed";

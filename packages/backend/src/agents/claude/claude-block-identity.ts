@@ -1,8 +1,10 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import {
   isSessionLogVersion,
   openSessionLog,
+  sessionLogIdentity,
   type SessionLogGeneration,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
@@ -11,6 +13,7 @@ import type { JsonObject } from "./claude-managed-io";
 
 const secret = randomBytes(32);
 const MAX_BLOCK_SOURCES = 128;
+export const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)
@@ -52,7 +55,7 @@ type NativeBlockRow = {
   message?: { id?: unknown; role?: unknown; model?: unknown; content?: unknown };
 };
 
-export type ClaudeBlockSource = { nativeId: string; scope: string };
+export type ClaudeBlockSource = { nativeId: string; scope: string; recordUnverified?: true };
 
 export function nativeClaudeBlockIdentity(
   source: ClaudeBlockSource | undefined,
@@ -61,6 +64,7 @@ export function nativeClaudeBlockIdentity(
 ): ConversationBlockIdentity | undefined {
   if (
     source &&
+    !source.recordUnverified &&
     row.type === "assistant" &&
     row.entrypoint === "sdk-cli" &&
     typeof row.sessionId === "string" &&
@@ -85,9 +89,9 @@ type ObservedSource = ClaudeBlockSource & {
   key: string;
   file: string;
   generation: SessionLogGeneration;
+  nativeScope: string;
   namespace: string;
   request: number;
-  retiredScope?: string;
   invalidated?: true;
 };
 
@@ -97,10 +101,45 @@ export type ClaudeBlockScopeProof = {
   revalidate(): Promise<boolean>;
 };
 
-function sameGeneration(previous: SessionLogGeneration, current: SessionLogGeneration): boolean {
-  // After a verified append, a cold reader can reconstruct the exact last version
-  // without having its append history. The source proof still knows that version.
-  return previous.anchor === current.anchor || previous.fileVersion === current.fileVersion;
+async function nativeSource(
+  log: SessionLogSnapshot,
+  stat: BigIntStats,
+  key: string,
+  namespace: string,
+) {
+  const size = Math.min(Number(stat.size), CLAUDE_SOURCE_HEAD_BYTES);
+  const buffer = Buffer.allocUnsafe(size);
+  let filled = 0;
+  while (filled < size) {
+    const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled);
+    if (!bytesRead) break;
+    filled += bytesRead;
+  }
+  const bytes = buffer.subarray(0, filled);
+  let start = 0;
+  let first: Buffer | undefined;
+  for (let end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
+    const row = bytes.subarray(start, end);
+    if (row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13)) {
+      first = row;
+      break;
+    }
+    start = end + 1;
+  }
+  // The physical identity and first complete record are immutable across normal appends.
+  // An incomplete or oversized opening record can still identify a physical replacement.
+  const head = first ? createHash("sha256").update(first).digest("hex") : "record-unavailable";
+  return {
+    nativeScope: sign(
+      "claude-main",
+      key,
+      namespace,
+      sessionLogIdentity(stat),
+      String(stat.birthtimeNs),
+      head,
+    ),
+    ...(first ? {} : { recordUnverified: true as const }),
+  };
 }
 
 /** Scope proofs come from a normal history read. The runner only reopens a known file. */
@@ -123,13 +162,21 @@ export class ClaudeBlockSources {
     const namespace = this.#namespace;
     const request = ++this.#nextRequest;
     const generation = await log.generation();
+    const cached = this.#sources.get(key);
+    const { nativeScope, recordUnverified } =
+      cached?.generation.fileVersion === generation.fileVersion
+        ? cached
+        : await nativeSource(log, generation.stat, key, namespace);
     const previous = this.#sources.get(key);
-    const sameSource = previous && sameGeneration(previous.generation, generation);
-    const retiredScope = sameSource
-      ? previous.invalidated
-        ? previous.scope
-        : previous.retiredScope
-      : undefined;
+    let scope = nativeScope;
+    if (previous?.nativeScope === nativeScope) {
+      const shortened = generation.stat.size < previous.generation.stat.size;
+      // A witnessed in-place truncation or failed proof retires the existing display scope.
+      scope =
+        shortened || previous.invalidated
+          ? sign("claude-discontinuity", nativeScope, generation.fileVersion, previous.scope)
+          : previous.scope;
+    }
     return {
       key,
       nativeId: nativeId.toLowerCase(),
@@ -137,11 +184,9 @@ export class ClaudeBlockSources {
       generation,
       namespace,
       request,
-      retiredScope,
-      scope:
-        sameSource && !previous.invalidated
-          ? previous.scope
-          : sign("claude-main", key, generation.anchor, namespace, retiredScope ?? ""),
+      nativeScope,
+      recordUnverified,
+      scope,
     };
   }
 
@@ -171,7 +216,14 @@ export class ClaudeBlockSources {
   async verify(source: ObservedSource, log: SessionLogSnapshot): Promise<boolean> {
     try {
       const current = await log.currentGeneration();
-      if (current && sameGeneration(source.generation, current)) {
+      if (
+        current &&
+        current.stat.size >= source.generation.stat.size &&
+        (current.fileVersion === source.generation.fileVersion ||
+          ((await nativeSource(log, current.stat, source.key, source.namespace)).nativeScope ===
+            source.nativeScope &&
+            (await isSessionLogVersion(source.file, current.stat))))
+      ) {
         source.generation = current;
         return true;
       }
@@ -190,7 +242,7 @@ export class ClaudeBlockSources {
 
   async prove(key: string): Promise<ClaudeBlockScopeProof | undefined> {
     const source = this.#sources.get(key);
-    if (!source || source.invalidated) return;
+    if (!source || source.invalidated || source.recordUnverified) return;
     const isCurrent = () => {
       const current = this.#sources.get(key);
       return !source.invalidated && current?.scope === source.scope && !current.invalidated;

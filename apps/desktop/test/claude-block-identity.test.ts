@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   renameSync,
   rmSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -307,6 +308,39 @@ it("rejects a same-length replacement between opening and the first page stat", 
   expect(current?.block_identity).toBeDefined();
 });
 
+it("retires an observed same-inode truncation that retains the opening record", async () => {
+  const first = assistant(uuid(2), { ...text, text: "Surviving first row" }, 0);
+  const removed = assistant(uuid(3), { ...text, text: "Truncated row" }, 1);
+  const { file, paging, read } = setup([first, removed]);
+  const initial = await read("fixture", file, 1);
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(initial.block_source_scope).toBe(proof?.scope);
+  const inode = lstatSync(file, { bigint: true }).ino;
+  truncateSync(file, Buffer.byteLength(encode(first)));
+  expect(lstatSync(file, { bigint: true }).ino).toBe(inode);
+  expect(await proof?.revalidate()).toBe(false);
+  await expect(read("fixture", file, 1, initial.next_cursor)).rejects.toThrow(
+    REMOTE_ERROR_CODES.transcriptCursorStale,
+  );
+  const current = await read();
+  expect(current.events.map(({ content }) => content)).toEqual(["Surviving first row"]);
+  expect(current.block_source_scope).not.toBe(initial.block_source_scope);
+  appendFileSync(file, encode(assistant(uuid(4), text, 2)));
+  expect((await read()).block_source_scope).toBe(current.block_source_scope);
+});
+
+it("keeps history readable when the first record exceeds the source fingerprint budget", async () => {
+  const { paging, read } = setup([
+    assistant(uuid(2), { ...text, text: "x".repeat(20 * 1024) }, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const page = await read("fixture", undefined, 1);
+  expect(page.block_source_scope).toEqual(expect.any(String));
+  expect(page.events).toMatchObject([{ id: uuid(3), content: text.text }]);
+  expect(page.events[0]).not.toHaveProperty("block_identity");
+  expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+});
+
 it("checks the path after a pending append witness has finished", async () => {
   const row = assistant(uuid(2), text, 1);
   const { dir, file, read } = setup([row]);
@@ -355,13 +389,22 @@ it("keeps the generation and older cursor after byte-cache eviction and further 
   expect(proof?.isCurrent()).toBe(true);
 });
 
-it.each(["reader", "reader after a verified append", "reader and source proof"])(
-  "keeps the verified scope and expanded pages after cache eviction: %s",
-  async (eviction) => {
+it.each([
+  { eviction: "reader", appended: false, sourceEvicted: false },
+  { eviction: "reader after a verified append", appended: true, sourceEvicted: false },
+  { eviction: "reader and source proof", appended: false, sourceEvicted: true },
+  {
+    eviction: "reader and source proof after a verified append",
+    appended: true,
+    sourceEvicted: true,
+  },
+])(
+  "keeps the verified scope and expanded pages after cache eviction: $eviction",
+  async ({ appended, sourceEvicted }) => {
     const rows = [assistant(uuid(2), text, 0), assistant(uuid(3), text, 1)];
     const { dir, file, paging, read } = setup(rows);
     const original = await read();
-    if (eviction === "reader after a verified append") {
+    if (appended) {
       rows.push(assistant(uuid(4), text, 2));
       appendFileSync(file, encode(rows.at(-1)!));
     }
@@ -393,14 +436,14 @@ it.each(["reader", "reader after a verified append", "reader and source proof"])
     for (let index = 0; index < 128; index++) {
       const other = join(dir, `evict-${index}.jsonl`);
       writeFileSync(other, "{}\n");
-      if (eviction === "reader and source proof") {
+      if (sourceEvicted) {
         await read(`other-${index}`, other);
       } else {
         const reader = await openSessionLog(other);
         await reader.close();
       }
     }
-    if (eviction !== "reader and source proof")
+    if (!sourceEvicted)
       expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(head.block_source_scope);
     else expect(proof?.isCurrent()).toBe(false);
     const refreshed = await read("fixture", file, 1);

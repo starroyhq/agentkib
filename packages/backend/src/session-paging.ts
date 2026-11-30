@@ -38,7 +38,11 @@ import {
 import { toolEventBytes, type ToolContext } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
-import { ClaudeBlockSources, type ClaudeBlockSource } from "./agents/claude/claude-block-identity";
+import {
+  CLAUDE_SOURCE_HEAD_BYTES,
+  ClaudeBlockSources,
+  type ClaudeBlockSource,
+} from "./agents/claude/claude-block-identity";
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
   SCAN_LINES = 20_000,
@@ -556,7 +560,9 @@ export class SessionPaging {
     if (!groupByOpeningRecord) state.turnRangeStart = 0;
     const reader = new ReverseReader(
         Math.min(
-          firstScreen ? FIRST_PAGE_BYTES - 24 * 1024 : SCAN_BYTES,
+          firstScreen
+            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? 2 * CLAUDE_SOURCE_HEAD_BYTES : 0)
+            : SCAN_BYTES,
           imageScanBudget?.remainingBytes ?? SCAN_BYTES,
         ),
       ),

@@ -9,7 +9,7 @@ const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
 
 type Block = { position: number; bytes: Buffer };
-export type SessionLogGeneration = { anchor: string; fileVersion: string };
+export type SessionLogGeneration = { fileVersion: string; stat: BigIntStats };
 type Version = {
   stat: BigIntStats;
   generation: SessionLogGeneration;
@@ -168,11 +168,11 @@ class SessionLog {
   #select(fd: FileHandle, stat: BigIntStats): Version {
     const previous = this.#version;
     if (previous && sameVersion(previous.stat, stat)) return previous;
-    // Reopening an unchanged file must give the same witness even after reader eviction.
+    // A snapshot's file version can be checked after the byte reader is evicted.
     const fileVersion = `${this.id}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
     const version: Version = {
       stat,
-      generation: { anchor: fileVersion, fileVersion },
+      generation: { fileVersion, stat },
       blocks: new Map(),
       reads: new Map(),
       ready: Promise.resolve(),
@@ -195,7 +195,6 @@ class SessionLog {
           readBytes(fd, last.position, last.bytes.length),
         ]);
         if (first.bytes.equals(headNow) && last.bytes.equals(tailNow)) {
-          version.generation.anchor = previous.generation.anchor;
           version.first = first;
           version.last = last;
           if (this.cached && this.#version === version)

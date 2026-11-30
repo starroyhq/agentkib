@@ -3348,6 +3348,349 @@
           "historyReads": 1
         }
       ]
+    },
+    {
+      "name": "ordinary append followed by 128-entry eviction of both caches keeps expanded history",
+      "sessionId": "s",
+      "steps": [
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 1,
+                "status": "idle",
+                "turnId": null,
+                "sendEnabled": true,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [],
+              "blockSourceScope": "AAAAAAAAAAAAAAAAAAAAAA",
+              "completeItems": true,
+              "replaceItems": true
+            }
+          }
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "initial-head",
+                "kind": "agent-message",
+                "turn_id": "second-turn",
+                "content": "The existing latest reply.",
+                "attachment_count": 0,
+                "truncated": false,
+                "block_identity": {
+                  "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                  "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                  "index": 0,
+                  "kind": "text"
+                }
+              }
+            ],
+            "warnings": [],
+            "block_source_scope": "AAAAAAAAAAAAAAAAAAAAAA",
+            "next_cursor": "initial-head-cursor"
+          }
+        },
+        {
+          "kind": "page-read",
+          "cursor": "initial-head-cursor",
+          "read": 1
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "earlier-page",
+                "kind": "agent-message",
+                "turn_id": "first-turn",
+                "content": "An expanded earlier reply.",
+                "attachment_count": 0,
+                "truncated": false
+              }
+            ],
+            "warnings": [],
+            "block_source_scope": "AAAAAAAAAAAAAAAAAAAAAA",
+            "next_cursor": "expanded-page-cursor"
+          },
+          "older": true,
+          "read": 1
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "earlier-page",
+              "content": "An expanded earlier reply."
+            },
+            {
+              "id": "initial-head",
+              "content": "The existing latest reply.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ],
+          "cursor": "expanded-page-cursor",
+          "historyReads": 0
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "initial-head",
+                "kind": "agent-message",
+                "turn_id": "second-turn",
+                "content": "The existing latest reply.",
+                "attachment_count": 0,
+                "truncated": false,
+                "block_identity": {
+                  "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                  "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                  "index": 0,
+                  "kind": "text"
+                }
+              },
+              {
+                "id": "appended-head",
+                "kind": "agent-message",
+                "turn_id": "third-turn",
+                "content": "A reply appended to the same transcript.",
+                "attachment_count": 0,
+                "truncated": false,
+                "block_identity": {
+                  "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                  "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                  "index": 0,
+                  "kind": "text"
+                }
+              }
+            ],
+            "warnings": [],
+            "block_source_scope": "AAAAAAAAAAAAAAAAAAAAAA",
+            "next_cursor": "appended-head-cursor"
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "earlier-page",
+              "content": "An expanded earlier reply."
+            },
+            {
+              "id": "initial-head",
+              "content": "The existing latest reply.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            },
+            {
+              "id": "appended-head",
+              "content": "A reply appended to the same transcript.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ],
+          "cursor": "expanded-page-cursor",
+          "historyReads": 0
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "snapshot",
+            "payload": {
+              "live": {
+                "sessionId": "s",
+                "revision": 2,
+                "status": "idle",
+                "turnId": null,
+                "sendEnabled": true,
+                "approvals": [],
+                "blockIdentityProjection": true
+              },
+              "items": [
+                {
+                  "id": "initial-head",
+                  "kind": "agent-message",
+                  "turn_id": "second-turn",
+                  "content": "The existing latest reply.",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "block_identity": {
+                    "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                    "index": 0,
+                    "kind": "text"
+                  }
+                },
+                {
+                  "id": "appended-head",
+                  "kind": "agent-message",
+                  "turn_id": "third-turn",
+                  "content": "A reply appended to the same transcript.",
+                  "attachment_count": 0,
+                  "truncated": false,
+                  "block_identity": {
+                    "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                    "index": 0,
+                    "kind": "text"
+                  }
+                }
+              ],
+              "blockSourceScope": "AAAAAAAAAAAAAAAAAAAAAA",
+              "completeItems": true,
+              "replaceItems": true
+            }
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "earlier-page",
+              "content": "An expanded earlier reply."
+            },
+            {
+              "id": "initial-head",
+              "content": "The existing latest reply.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            },
+            {
+              "id": "appended-head",
+              "content": "A reply appended to the same transcript.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ],
+          "cursor": "expanded-page-cursor",
+          "historyReads": 0
+        },
+        {
+          "kind": "frame",
+          "frame": {
+            "type": "invalidate",
+            "payload": {
+              "domains": ["history"]
+            }
+          }
+        },
+        {
+          "kind": "history",
+          "page": {
+            "events": [
+              {
+                "id": "initial-head",
+                "kind": "agent-message",
+                "turn_id": "second-turn",
+                "content": "The existing latest reply.",
+                "attachment_count": 0,
+                "truncated": false,
+                "block_identity": {
+                  "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                  "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                  "index": 0,
+                  "kind": "text"
+                }
+              },
+              {
+                "id": "appended-head",
+                "kind": "agent-message",
+                "turn_id": "third-turn",
+                "content": "A reply appended to the same transcript.",
+                "attachment_count": 0,
+                "truncated": false,
+                "block_identity": {
+                  "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                  "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                  "index": 0,
+                  "kind": "text"
+                }
+              }
+            ],
+            "warnings": [],
+            "block_source_scope": "AAAAAAAAAAAAAAAAAAAAAA",
+            "next_cursor": "reopened-head-cursor"
+          }
+        },
+        {
+          "kind": "check",
+          "items": [
+            {
+              "id": "earlier-page",
+              "content": "An expanded earlier reply."
+            },
+            {
+              "id": "initial-head",
+              "content": "The existing latest reply.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "BBBBBBBBBBBBBBBBBBBBBB",
+                "index": 0,
+                "kind": "text"
+              }
+            },
+            {
+              "id": "appended-head",
+              "content": "A reply appended to the same transcript.",
+              "block_identity": {
+                "scope": "AAAAAAAAAAAAAAAAAAAAAA",
+                "message": "CCCCCCCCCCCCCCCCCCCCCC",
+                "index": 0,
+                "kind": "text"
+              }
+            }
+          ],
+          "cursor": "expanded-page-cursor",
+          "historyReads": 0
+        }
+      ]
     }
   ]
 }

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EmbeddedConversation as Conversation,
   type EmbeddedConversationProps,
+  type EmbeddedConversationHandle,
 } from "./conversation/desktop-embedded-conversation";
 
 import {
@@ -22,8 +23,10 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  subscribePending,
 } from "@agentkib/session-ui";
 import { conversationWords } from "@/core/i18n";
+import { deferred } from "@/test/deferred";
 import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/conversation-state";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import {
@@ -646,6 +649,16 @@ describe("desktop embedded conversation", () => {
         initial = { ...initial, terminalSend: true };
       const listeners = new Set<(event: SessionStreamEvent<Live>) => void>();
       const unavailableListeners = new Set<() => void>();
+      const controlListeners = new Set<(sessionId: string) => void>();
+      let catalogRow: ConversationCatalog["sessions"][number] = {
+        id: "claude-session",
+        workspace_id: "workspace",
+        agent: "claude-code",
+        title: "Native Claude conversation",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+      };
       const access: Access = {
         protocolVersion: 2,
         status: "approved",
@@ -672,17 +685,7 @@ describe("desktop embedded conversation", () => {
               body: {
                 indexEnabled: true,
                 workspaces: [{ id: "workspace", name: "Project", path: "/isolated/project" }],
-                sessions: [
-                  {
-                    id: "claude-session",
-                    workspace_id: "workspace",
-                    agent: "claude-code",
-                    title: "Native Claude conversation",
-                    availability: "readable",
-                    archived: false,
-                    sidechain: false,
-                  },
-                ],
+                sessions: [catalogRow],
               },
             };
           if (operation === "events")
@@ -749,9 +752,15 @@ describe("desktop embedded conversation", () => {
             unavailableListeners.delete(listener);
           };
         },
-        onControlChanged: () => () => {},
+        onControlChanged: (listener) => {
+          controlListeners.add(listener);
+          return () => {
+            controlListeners.delete(listener);
+          };
+        },
       };
       let seq = 0;
+      let catalogSeq = 0;
       const patch = (payload: Partial<Live>) =>
         act(() => {
           seq += 1;
@@ -772,6 +781,35 @@ describe("desktop embedded conversation", () => {
         bridge,
         patch,
         disconnect: () => act(() => unavailableListeners.forEach((listener) => listener())),
+        controlChanged: () => controlListeners.forEach((listener) => listener(initial.sessionId)),
+        changeAvailability(availability: "readable" | "metadata-only") {
+          catalogRow = { ...catalogRow, availability };
+          const payload = {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [
+                {
+                  sessionId: catalogRow.id,
+                  workspaceId: catalogRow.workspace_id,
+                  auxiliary: false,
+                  row: catalogRow,
+                },
+              ],
+            },
+          };
+          const event: SessionStreamEvent<Live> = {
+            protocolVersion: 2,
+            sessionId: "",
+            subscriptionId: "claude-subscription",
+            runtimeBootId: "runtime",
+            epoch: "epoch",
+            seq: ++catalogSeq,
+            cursor: `catalog-${catalogSeq}`,
+            type: "invalidate",
+            payload,
+          };
+          listeners.forEach((listener) => listener(event));
+        },
       };
     }
     const live = (permission?: Live["permission"]): Live => ({
@@ -960,6 +998,7 @@ describe("desktop embedded conversation", () => {
       adoptAvailable = false,
       configure?: (fixture: ReturnType<typeof claudeBridge>) => void,
       initialPanel?: "terminal" | "actions",
+      controlsRef?: { current: EmbeddedConversationHandle | null },
     ) {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
@@ -976,6 +1015,7 @@ describe("desktop embedded conversation", () => {
           }
           sessionId="claude-session"
           initialPanel={initialPanel}
+          controlsRef={controlsRef}
           locale={locale}
           onSessionChange={vi.fn()}
         />,
@@ -1550,6 +1590,288 @@ describe("desktop embedded conversation", () => {
         vi.unstubAllGlobals();
       }
     });
+
+    it.each([false, true])(
+      "keeps reselected draft items when an earlier send settles (reader remount: %s)",
+      async (remount) => {
+        const initial = { ...live(), revision: 7, status: "idle", sendEnabled: true };
+        const controlsRef: { current: EmbeddedConversationHandle | null } = { current: null };
+        const content = "probe body";
+        const ref = {
+          sessionId: "claude-session",
+          recordId: "history",
+          chunkId: "chunk",
+          sourceRevision: "rev",
+          start: 0,
+          end: content.length,
+          contentHash: "hash",
+        };
+        const located = {
+          location: ref,
+          workspaceId: "workspace",
+          agent: "claude-code" as const,
+          title: "Probe history",
+          timestamp: null,
+          kind: "assistant" as const,
+          toolName: null,
+          content,
+          contentHash: "hash",
+          before: null,
+          after: null,
+        };
+        const coverage = {
+          total: 1,
+          ready: 1,
+          building: 0,
+          partial: 0,
+          stale: 0,
+          unavailable: 0,
+          limitations: [],
+        };
+        const status = {
+          enabled: true,
+          generation: "index",
+          bytes: 0,
+          limitBytes: 10000,
+          budgetExceeded: false,
+          coverage,
+          sources: [
+            {
+              agent: "claude-code" as const,
+              body: "supported" as const,
+              tools: "supported" as const,
+              coverage,
+            },
+          ],
+        };
+        vi.spyOn(WebClient.prototype, "historyStatus").mockResolvedValue(status);
+        vi.spyOn(WebClient.prototype, "historySearch").mockResolvedValue({
+          status,
+          hits: [
+            {
+              ...located,
+              snippet: content,
+              matchRanges: [[0, 5]],
+              stale: false,
+              indexedAt: "2026-11-30T04:00:00Z",
+            },
+          ],
+          nextCursor: null,
+          limited: false,
+        });
+        vi.spyOn(WebClient.prototype, "historyLocate").mockResolvedValue(located);
+        vi.spyOn(WebClient.prototype, "historyReferences").mockImplementation(async (refs) => ({
+          references: refs.map((reference) => ({ ...located, reference })),
+          text: content,
+        }));
+        const posted = deferred<void>();
+        const unknownReply = deferred<DesktopConversationResponse>();
+        const receiptRequested = deferred<void>();
+        const receiptReply = deferred<DesktopConversationResponse>();
+        let settling = false;
+        let uploads = 0;
+        const sends: Array<{ requestId: string }> = [];
+        const resource = {
+          id: "resource-fixture",
+          name: "parity.md",
+          kind: "file",
+          available: true,
+        };
+        const fixture = await open(
+          initial,
+          "en-US",
+          false,
+          ({ bridge }) => {
+            const original = vi.mocked(bridge.request).getMockImplementation()!;
+            vi.mocked(bridge.upload).mockImplementation(async () => ({
+              status: 200,
+              body: {
+                id: `attachment-${++uploads}`,
+                name: "same.png",
+                mime: "image/png",
+                size: 3,
+                version: "v1",
+              },
+            }));
+            vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+              const operation = path.split("?")[0];
+              if (operation === "access") {
+                const response = await original(path, body);
+                const access = response.body as Access;
+                return {
+                  status: 200,
+                  body: {
+                    ...access,
+                    device: { ...access.device, attachments: true },
+                    historySearch: true,
+                    historySearchScope: "scope",
+                  },
+                };
+              }
+              if (operation === "managed/capabilities")
+                return {
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    executionMode: initial.executionMode,
+                    status: "idle",
+                    features: {
+                      send: { available: true },
+                      resources: { available: true },
+                      context: { available: true },
+                      attachments: { available: true },
+                    },
+                  },
+                };
+              if (operation === "managed/resources")
+                return {
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    revision: 7,
+                    available: true,
+                    resources: [resource],
+                  },
+                };
+              if (path === "send") {
+                sends.push(body as { requestId: string });
+                posted.resolve();
+                return unknownReply.promise;
+              }
+              if (sends[0] && path === `requests/${sends[0].requestId}`) {
+                if (!settling) return { status: 200, body: { found: false } };
+                receiptRequested.resolve();
+                return receiptReply.promise;
+              }
+              return original(path, body);
+            });
+          },
+          undefined,
+          controlsRef,
+        );
+        async function pickReference() {
+          await act(async () => controlsRef.current!.openPanel("search"));
+          const search = screen.getByRole<HTMLInputElement>("textbox", {
+            name: "Search messages and tool records",
+          });
+          fireEvent.change(search, { target: { value: "probe" } });
+          await act(async () => fireEvent.submit(search.form!));
+          await act(async () =>
+            fireEvent.click(screen.getByRole("button", { name: /Probe history/ })),
+          );
+          expect(screen.getByRole("region", { name: "Source" })).toBeVisible();
+          await act(async () =>
+            fireEvent.click(
+              screen.getByRole("button", { name: "Reference in current conversation" }),
+            ),
+          );
+          expect(screen.getByTitle("Reference added to the current draft")).toBeVisible();
+          fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+        }
+        async function pickResource() {
+          await act(async () =>
+            fireEvent.click(screen.getByRole("button", { name: "Add context" })),
+          );
+          const panel = within(screen.getByRole("dialog", { name: "Add context" }));
+          await act(async () =>
+            fireEvent.click(panel.getByRole("button", { name: "Files and folders" })),
+          );
+          fireEvent.click(panel.getByRole("checkbox", { name: /parity\.md/ }));
+          fireEvent.click(panel.getByRole("button", { name: "Done" }));
+        }
+        const editor = { name: "Send a message" };
+        const preview = { name: "Preview attachment: same.png" };
+        const removeResource = { name: /Remove.*parity\.md/ };
+        async function attachScreenshot() {
+          const screenshot = Object.assign(new File(["png"], "same.png", { type: "image/png" }), {
+            arrayBuffer: async () => new TextEncoder().encode("png").buffer,
+          });
+          await act(async () =>
+            fireEvent.change(document.querySelector('input[type="file"]')!, {
+              target: { files: [screenshot] },
+            }),
+          );
+          expect(screen.getByRole("button", preview)).toBeVisible();
+        }
+        await pickReference();
+        await pickResource();
+        await attachScreenshot();
+        const textbox = screen.getByRole("textbox", editor);
+        const send = screen.getByRole("button", { name: "Send" });
+        fireEvent.change(textbox, { target: { value: "Draft A" } });
+        expect(send).toBeEnabled();
+        const scope = pendingScope("", "local");
+        await act(async () => {
+          fireEvent.click(send);
+          await posted.promise;
+        });
+        expect(readPending(scope)).toHaveLength(1);
+        expect(sends[0]).toMatchObject({
+          text: "Draft A",
+          historyReferences: [ref],
+          resourceIds: [resource.id],
+          attachmentIds: ["attachment-1"],
+        });
+        expect(sends[0]).not.toHaveProperty("resourceSelections");
+        await act(async () =>
+          unknownReply.resolve({
+            status: 504,
+            body: { error: "outcome_unknown", controlOutcome: "unknown" },
+          }),
+        );
+        expect(screen.queryByRole("region", { name: "History references" })).toBeNull();
+        expect(screen.queryByRole("button", removeResource)).toBeNull();
+        expect(screen.queryByRole("button", preview)).toBeNull();
+        expect(textbox).toBeEnabled();
+        fireEvent.change(textbox, { target: { value: "Draft B" } });
+        await pickReference();
+        await pickResource();
+        await attachScreenshot();
+        expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        if (remount) {
+          await act(async () => fixture.changeAvailability("metadata-only"));
+          expect(screen.queryByRole("textbox", editor)).toBeNull();
+          await act(async () => fixture.changeAvailability("readable"));
+          expect(screen.getByRole("textbox", editor)).toBeVisible();
+          // The replacement composer owns fresh resource and upload selections.
+          await pickResource();
+          await attachScreenshot();
+        }
+        const { requestId } = sends[0]!;
+        const settled = deferred<void>();
+        const unsubscribe = subscribePending(() => {
+          if (!readPending(scope).some((entry) => entry.requestId === requestId)) settled.resolve();
+        });
+        try {
+          await act(async () => {
+            settling = true;
+            fixture.controlChanged();
+            await receiptRequested.promise;
+            receiptReply.resolve({
+              status: 200,
+              body: {
+                found: true,
+                requestId,
+                sessionId: initial.sessionId,
+                operation: "send",
+                status: "accepted",
+                ack: { accepted: true, requestId, sessionId: initial.sessionId },
+              },
+            });
+            await settled.promise;
+          });
+        } finally {
+          unsubscribe();
+        }
+        expect(readPending(scope)).toHaveLength(0);
+        expect(screen.getByRole("textbox", editor)).toHaveValue("Draft B");
+        expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(screen.getByRole("button", preview)).toBeVisible();
+        expect(sends).toHaveLength(1);
+      },
+    );
 
     it.each([undefined, false])(
       "does not release an old or unavailable Claude terminal handover (%s)",

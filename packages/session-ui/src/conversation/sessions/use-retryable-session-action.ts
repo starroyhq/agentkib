@@ -1,5 +1,6 @@
 import type { SessionAction, SessionActionBody } from "@agentkib/web-client";
 import { useMemo, useRef, useState } from "react";
+import type { OutcomeDraftItems } from "../../session-control";
 
 export type RetryableSessionActionFields = Omit<
   Partial<SessionActionBody>,
@@ -11,6 +12,7 @@ export type RetryableSessionAction = {
   generation: number;
   action: SessionAction;
   fields: RetryableSessionActionFields;
+  draftItems?: OutcomeDraftItems;
 };
 
 export function isDraftBoundControl(source?: string) {
@@ -37,12 +39,16 @@ export function useRetryableSessionAction() {
       async runCurrent<T>(
         sessionId: string,
         generation: number,
-        run: (action: SessionAction, fields: RetryableSessionActionFields) => Promise<T>,
+        run: (
+          action: SessionAction,
+          fields: RetryableSessionActionFields,
+          draftItems?: OutcomeDraftItems,
+        ) => Promise<T>,
       ) {
         const entry = pendingRef.current;
         if (!entry || entry.sessionId !== sessionId || entry.generation !== generation)
           return undefined;
-        return run(entry.action, entry.fields);
+        return run(entry.action, entry.fields, entry.draftItems);
       },
     }),
     [],

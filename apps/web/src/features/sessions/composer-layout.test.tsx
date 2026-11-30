@@ -13,12 +13,7 @@ import type {
   SessionGoalState,
   SessionSettings,
 } from "@agentkib/web-client";
-import {
-  composerAddCopy,
-  composerModelCopy,
-  historyReferenceKey,
-  planModeCopy,
-} from "@agentkib/session-ui";
+import { composerAddCopy, composerModelCopy, planModeCopy } from "@agentkib/session-ui";
 
 const modelReset = () => screen.getByRole("button", { name: "恢复默认模型" });
 vi.mock("@/features/conversation/web-session-context", () => ({
@@ -1217,7 +1212,7 @@ describe("idle conversation revision calibration", () => {
       });
       let finishSendB!: (value: boolean) => void;
       const control = vi.fn(
-        () =>
+        (..._args: Parameters<ReturnType<typeof useSession>["control"]>) =>
           new Promise<boolean>((resolve) => {
             finishSendB = resolve;
           }),
@@ -1279,6 +1274,9 @@ describe("idle conversation revision calibration", () => {
       await waitFor(() => expect(control).toHaveBeenCalledOnce());
       expect(sendButton).toBeDisabled();
 
+      // The controller consumes A's reference before publishing attachment cleanup.
+      setHistoryReferences([refB]);
+      const [resourceA] = control.mock.calls[0]![5]!.resourceSelections!;
       // Detached outcome draft for A arrives while B is in-flight.
       state = {
         ...state,
@@ -1287,8 +1285,7 @@ describe("idle conversation revision calibration", () => {
           sessionId: "s",
           requestId: "req-a",
           attachmentIds: ["att-a"],
-          resourceIds: ["res-a"],
-          historyReferenceKeys: [historyReferenceKey(refA.reference)],
+          resourceSelections: [resourceA!],
         },
       };
       view.rerender(<SessionComposer />);
@@ -1313,8 +1310,7 @@ describe("idle conversation revision calibration", () => {
           sessionId: "s",
           requestId: "req-plain",
           attachmentIds: [],
-          resourceIds: [],
-          historyReferenceKeys: [],
+          resourceSelections: [],
         },
       };
       view.rerender(<SessionComposer />);
@@ -1322,7 +1318,25 @@ describe("idle conversation revision calibration", () => {
       expect(screen.getByRole("button", { name: "移除附件: b.md" })).toBeVisible();
       expect(sendButton).toBeDisabled();
 
-      await act(async () => finishSendB(true));
+      await act(async () => finishSendB(false));
+      fireEvent.click(screen.getByRole("button", { name: addLabel }));
+      const reopened = within(await screen.findByRole("dialog", { name: addLabel }));
+      fireEvent.click(
+        await reopened.findByRole("button", { name: composerAddCopy("zh-CN").filesAndFolders }),
+      );
+      fireEvent.click(await reopened.findByRole("checkbox", { name: /a\.md/ }));
+      fireEvent.click(screen.getByRole("button", { name: "完成" }));
+      state = {
+        ...state,
+        detachedOutcomeDraft: {
+          sessionId: "s",
+          requestId: "another-old-request",
+          attachmentIds: [],
+          resourceSelections: [resourceA!],
+        },
+      };
+      view.rerender(<SessionComposer />);
+      expect(screen.getByRole("button", { name: "移除附件: a.md" })).toBeVisible();
     } finally {
       vi.unstubAllGlobals();
     }

@@ -26,6 +26,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function managedRuntime(root: string, workspace: string, environment: NodeJS.ProcessEnv) {
@@ -229,6 +230,10 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
 
   it("lists managed sessions before the default Claude config exists and rejects a redirected location", async () => {
     const { root, workspace, environment, frames } = createFakeClaude("agentkib-claude-catalog-");
+    // This fixture exercises the default directory, so isolate the process home
+    // as well as the runtime environment.
+    vi.stubEnv("HOME", environment.HOME);
+    vi.stubEnv("USERPROFILE", environment.HOME);
     const { makeOwner } = managedRuntime(root, workspace, {
       ...environment,
       CLAUDE_CONFIG_DIR: undefined,

@@ -2071,30 +2071,30 @@ export class WebAccessService {
         if (this.server?.listening) this.startRelay(input.inviteCode, input.reenroll);
         break;
       }
-      case "relay-stop":
-        await this.save({
-          ...this.config,
-          ...(this.config.relay ? { relay: { ...this.config.relay, enabled: false } } : {}),
-        });
+      case "relay-stop": {
         this.relayEpoch += 1;
-        await this.relay?.stop();
-        const saved = this.changeAuthorization({
+        const address = this.previewServer?.address();
+        if (address && typeof address !== "string") {
+          this.previewOrigin = `http://127.0.0.1:${address.port}`;
+          this.artifacts?.setOrigins(`http://127.0.0.1:${this.config.port}`, this.previewOrigin);
+        }
+        // Fence relay access now, but retain the durable stop intent on a healthy snapshot.
+        await this.changeAuthorization({
           config: {
             ...this.config,
             externalOrigin: "",
             ...(this.config.relay ? { relay: { ...this.config.relay, enabled: false } } : {}),
           },
           persist: "after",
-        });
-        if (this.previewServer) {
-          const address = this.previewServer.address();
-          if (address && typeof address !== "string") {
-            this.previewOrigin = `http://127.0.0.1:${address.port}`;
-            this.artifacts?.setOrigins(`http://127.0.0.1:${this.config.port}`, this.previewOrigin);
-          }
-        }
-        await saved;
+        }).then(
+          () => this.relay?.stop(),
+          async (error: unknown) => {
+            await this.relay?.stop().catch(() => undefined);
+            throw error;
+          },
+        );
         break;
+      }
       case "status":
         await this.checkLanAddress();
         break;
@@ -2104,12 +2104,13 @@ export class WebAccessService {
           this.options.mode,
           this.options.acceptanceSessionId,
         );
-        await this.persistence
-          .then(() => this.accessSnapshot.requireCurrent(this.options.dataDir))
-          .catch((error) => {
-            this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
-            throw error;
-          });
+        if (config.enabled)
+          await this.persistence
+            .then(() => this.accessSnapshot.requireCurrent(this.options.dataDir))
+            .catch((error) => {
+              this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+              throw error;
+            });
         const wasListening = this.server?.listening === true;
         const previousWorkspaces = new Set(this.config.allowedWorkspaceIds);
         const workspaceIds = config.allowedWorkspaceIds ?? [];
@@ -2118,13 +2119,11 @@ export class WebAccessService {
           previousWorkspaces.size !== workspaceIds.length ||
           workspaceIds.some((id) => !previousWorkspaces.has(id));
         await this.shutdown(this.options.mode === "lan" ? "lan-pairing-reset" : undefined);
-        const resetPairing = this.options.mode === "lan";
-        if (resetPairing) this.browsers.clear();
+        if (this.options.mode === "lan") this.browsers.clear();
         this.code = undefined;
         for (const browser of this.browsers.values()) browser.pending = undefined;
         await this.changeAuthorization({
           config,
-          credentials: resetPairing ? [] : undefined,
           persist: "after",
         });
         this.error = undefined;
@@ -2847,6 +2846,7 @@ export class WebAccessService {
     this.addressTimer = undefined;
     const reset = invalidation === "lan-pairing-reset";
     await this.changeAuthorization({
+      credentials: reset ? [] : undefined,
       restart: reset ? "access-ended" : "unavailable",
       source: invalidation,
       devices: invalidation ? this.credentials : [],

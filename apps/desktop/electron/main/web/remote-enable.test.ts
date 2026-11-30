@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import type { HomeSession } from "@agentkib/session-catalog";
 import type { Access } from "@agentkib/web-client";
@@ -58,7 +58,10 @@ vi.mock("./relay/manager", async (importOriginal) => ({
 import { WebAccessService, type WebConfig } from "./service";
 
 const brokerUrl = "https://api.agentkib.com";
-const ready: RelayStatus = { phase: "ready", publicUrl: "https://device.control.example.com" };
+const ready = {
+  phase: "ready",
+  publicUrl: "https://device.control.example.com",
+} satisfies RelayStatus;
 const account = {
   signedIn: vi.fn(() => true),
   accountId: vi.fn<() => string | undefined>(() => "owner"),
@@ -233,6 +236,57 @@ describe("recovering saved Web settings", () => {
       expect((await live.json()).status).toBe("approved");
     },
   );
+
+  it("fences and stops a ready relay even when saving the disabled intent fails", async () => {
+    await service.request({ operation: "remote-enable", brokerUrl });
+    const relay = relays[0];
+    relay.report(ready);
+    const headers = await pairBrowser();
+    const previewUrl = "https://device.preview.example.com";
+    await relay.options.onOrigins?.({ publicUrl: ready.publicUrl, previewUrl });
+    const probe = () =>
+      new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+        get(
+          `http://127.0.0.1:${port}/api/web/v1/info`,
+          { headers: { Host: new URL(ready.publicUrl).host, Origin: ready.publicUrl } },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => (body += chunk));
+            res.on("end", () => resolve({ status: res.statusCode, body }));
+            res.on("error", reject);
+          },
+        ).on("error", reject);
+      });
+    expect(await probe()).toMatchObject({ status: 200 });
+    const configuration = join(dir, "web-access.json");
+    const broken = Buffer.from('{"credentials":');
+    await writeFile(configuration, broken);
+
+    const save = pauseNextSave();
+    const stopped = expect(service.request({ operation: "relay-stop" })).rejects.toThrow(
+      "invalid_saved_configuration",
+    );
+    try {
+      await save.started;
+      expect(await probe()).toMatchObject({ status: 403, body: '{"error":"invalid_host"}' });
+    } finally {
+      save.release();
+      await stopped;
+    }
+
+    expect(relay.stop).toHaveBeenCalledOnce();
+    await relay.options.onOrigins?.({ publicUrl: ready.publicUrl, previewUrl });
+    expect(await status()).toMatchObject({
+      running: true,
+      relay: { phase: "disabled" },
+      config: { externalOrigin: "", relay: { enabled: false } },
+      error: "invalid_saved_configuration",
+    });
+    expect(await readFile(configuration)).toEqual(broken);
+    const local = await fetch(`http://127.0.0.1:${port}/api/web/v1/access`, { headers });
+    expect((await local.json()).status).toBe("approved");
+  });
 
   it("keeps a live revocation in memory when the saved snapshot becomes unreadable", async () => {
     await service.request({ operation: "remote-enable", brokerUrl });

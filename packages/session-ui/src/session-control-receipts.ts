@@ -315,7 +315,7 @@ export async function reconcileControlReceipt(
   if (!entry.interaction) return result;
   if (
     !result ||
-    result.status === "unknown" ||
+    (result.status !== "accepted" && result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) ||
     (result.turnId != null && result.turnId !== entry.interaction.turnId) ||
     (entry.runtimeBootId &&
       "runtimeBootId" in result &&

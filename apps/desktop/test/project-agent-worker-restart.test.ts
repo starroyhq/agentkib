@@ -359,9 +359,21 @@ describe("Project Agent Worker restart", () => {
     expect(f.restart).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["accepted", "not-dispatched"] as const)(
-    "clears the reservation for an already settled %s receipt without retrying",
-    async (controlOutcome) => {
+  it.each([
+    { kind: "accepted", status: "accepted", result: accepted },
+    {
+      kind: "not-dispatched",
+      status: "not-dispatched",
+      result: { accepted: false, controlOutcome: "not-dispatched" },
+    },
+    {
+      kind: "native Codex acceptance",
+      status: "accepted",
+      result: { accepted: true, completed: true },
+    },
+  ])(
+    "clears the reservation for a settled $kind receipt without retrying",
+    async ({ result, status }) => {
       const reconcile = vi.fn(async () => false);
       const f = fixture("codex", reconcile);
       const original = f.open();
@@ -392,12 +404,10 @@ describe("Project Agent Worker restart", () => {
       });
       expect(await restart(original)).toMatchObject({ controlOutcome: "unknown" });
       await original.close();
-      finishManagedCommand(dataDir, prior.requestId, {
-        accepted: controlOutcome === "accepted",
-        controlOutcome,
-      });
+      finishManagedCommand(dataDir, prior.requestId, result);
       const binding = { requestId: prior.requestId, deviceId: prior.deviceId };
       const receipt = readControlReceipt(dataDir, binding);
+      expect(receipt).toMatchObject({ status, ack: result });
       const restored = f.open("fresh-boot");
       expect(pendingWorkerRestartLeases(dataDir)).toMatchObject([
         { requestId: prior.requestId, phase: "resolved" },

@@ -73,6 +73,8 @@ export function pendingWorkerRestartLeases(
         AND ((commands.phase IN ('prepared','dispatched') AND commands.result IS NULL)
           OR (commands.phase='resolved' AND CASE WHEN json_valid(commands.result) THEN
             json_extract(commands.result,'$.controlOutcome') IN ('accepted','not-dispatched')
+            OR (json_type(commands.result,'$.accepted')='true'
+                AND json_extract(commands.result,'$.controlOutcome') IS NULL)
             OR (json_extract(commands.result,'$.controlOutcome')='unknown'
                 AND json_extract(commands.result,'$.accepted') IS NOT 1) ELSE 0 END))
         AND typeof(workspaceId)='text' AND typeof(runtimeBootId)='text'

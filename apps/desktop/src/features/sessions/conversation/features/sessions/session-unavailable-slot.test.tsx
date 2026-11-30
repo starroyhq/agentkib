@@ -443,6 +443,31 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
   });
 
+  it("offers 结束进程 from the host's end-process feature when no lease is projected", () => {
+    // The backend sends only its own reason text and the feature, not state.lease.
+    render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          reason: "Claude process cleanup unconfirmed",
+          revision: 7,
+        })}
+        capabilities={baseCaps({ features: { "end-process": { available: true } } })}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        revision={7}
+        refresh={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "结束进程" })).toBeEnabled();
+  });
+
   it("gates end-process and recovery-fork strictly to writer-unconfirmed and keeps ordinary outcome-unknown buttonless", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const fork = vi.fn(async () => undefined);

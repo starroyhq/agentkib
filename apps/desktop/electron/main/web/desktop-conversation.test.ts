@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request, Server } from "node:http";
 import { sessionProviderCapabilities } from "@agentkib/runtime-protocol";
-import { DESKTOP_ARTIFACT_ORIGIN, desktopArtifactResponse } from "../desktop-artifact-protocol";
+import {
+  DESKTOP_ARTIFACT_ORIGIN,
+  desktopArtifactResponse,
+  registerDesktopArtifactProtocol,
+} from "../desktop-artifact-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, createWebControlState } from "./service";
 
@@ -749,8 +753,11 @@ describe("trusted desktop conversation routes", () => {
 
   it("serves previews at the renderer's original CSP origin after the first listener fails", async () => {
     // The origin is already in the loaded renderer's policy while the service is down.
-    const read = (url: string, headers?: HeadersInit) =>
-      desktopArtifactResponse(new Request(url, { headers }), service.desktopArtifactOrigin());
+    const protocol = { handle: vi.fn<typeof import("electron").protocol.handle>() };
+    registerDesktopArtifactProtocol(protocol, () => service.desktopArtifactOrigin());
+    const [scheme, handle] = protocol.handle.mock.lastCall!;
+    expect(scheme).toBe(new URL(DESKTOP_ARTIFACT_ORIGIN).protocol.slice(0, -1));
+    const read = (url: string, headers?: HeadersInit) => handle(new Request(url, { headers }));
     const unavailable = await read(`${DESKTOP_ARTIFACT_ORIGIN}/p/${"A".repeat(32)}/report.html`);
     expect(unavailable.status).toBe(503);
     const listen = vi

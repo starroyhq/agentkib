@@ -159,6 +159,43 @@ describe("session stream snapshot reads", () => {
     });
   });
 
+  it("drops old blockless preview text on a new verified native snapshot", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "running", turnId: "turn" };
+    const originalScope = "a".repeat(22);
+    const newScope = "b".repeat(22);
+    const original = {
+      id: "reused",
+      turn_id: live.turnId,
+      kind: "agent-message",
+      content: "Current text, followed by obsolete live text",
+      ephemeral: true,
+    };
+    const unrelated = { ...original, id: "old-only" };
+    const current = { ...original, content: "Current text", ephemeral: false };
+    const read = vi.fn().mockResolvedValue({
+      live,
+      items: [original, unrelated],
+      completeItems: false,
+      blockSourceScope: originalScope,
+    });
+    const { hub, notify } = createHub(read);
+    const subscription = await hub.subscribe(sessionId);
+    expect(subscription.events[0]?.payload.items).toEqual([original, unrelated]);
+    read.mockResolvedValue({
+      live,
+      items: [current],
+      completeItems: false,
+      blockSourceScope: newScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      items: [current],
+      blockSourceScope: newScope,
+    });
+  });
+
   it("stamps an empty native snapshot and does not carry its removals into a new bounded scope", async () => {
     vi.useFakeTimers();
     const sessionId = "session";

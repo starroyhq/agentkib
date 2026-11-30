@@ -10,6 +10,7 @@ import {
 } from "@agentkib/web-client";
 import {
   createConversationStore,
+  conversationBlockSourceScope,
   mergeConversationItems,
   type SessionStreamEvent,
   publishSessionInvalidation,
@@ -25,6 +26,7 @@ import {
   recordLatestHistoryPage,
   observeNativeHistorySource,
   rememberNativeBlockScopes,
+  shouldRereadHistorySource,
   removeSupersededHistoryRows,
   retainHistoryForSource,
   verifiedHistoryPrecedesOverlay,
@@ -232,26 +234,31 @@ export function useSessionLive({
           // Snapshot raw identities before registering this response. Rollback
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
-          observeNativeHistorySource(nativeCoverage.current, page);
+          const replacedSource = observeNativeHistorySource(nativeCoverage.current, page);
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
-          store.rememberNativeBlocks(page.events);
           const previousItems = store.getSnapshot().items;
-          const { items } = store.reconcileNativeBlockScopes(
+          const projected = store.reconcileNativeBlockScopes(
             pagination.nativeBlockScopes,
             pagination.blockSourceScope,
+            replacedSource,
           );
+          store.rememberNativeBlocks(page.events);
+          const { items } = projected;
           if (items !== previousItems) {
             sourceItems = items;
             nativeCoverage.current.items = items;
           }
+          if (replacedSource && projected.live)
+            setLive({ ...projected.live, streamText: projected.streamText });
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
-            const previous = retainHistoryForSource(
-              removeSupersededHistoryRows(old?.events ?? [], page.events),
-              pagination,
-              page.events,
-            );
+            const previous = replacedSource
+              ? []
+              : retainHistoryForSource(
+                  removeSupersededHistoryRows(old?.events ?? [], page.events),
+                  pagination,
+                );
             const retained = removePersistedOverlays(
               previous,
               page.events,
@@ -601,6 +608,21 @@ export function useSessionLive({
             if (event.sessionId !== id) return false;
             const previous = store.getSnapshot();
             const pagination = nativeCoverage.current.historyPagination;
+            if (
+              pagination?.blockSourceScope &&
+              pagination.blockSourceScope !== previous.blockSourceScope &&
+              (previous.runtimeBootId === undefined ||
+                previous.runtimeBootId === event.runtimeBootId)
+            ) {
+              // Manual refresh and stale-cursor recovery can establish a new
+              // source while the stream remains open.
+              const synced = store.reconcileNativeBlockScopes(
+                pagination.nativeBlockScopes,
+                pagination.blockSourceScope,
+              );
+              sourceItems = synced.items;
+              nativeCoverage.current.items = synced.items;
+            }
             const next = store.dispatch(
               event,
               pagination?.nativeBlockScopes,
@@ -611,25 +633,45 @@ export function useSessionLive({
               return false;
             }
             if (next === previous) return next.cursor ?? false;
+            const previousSource = pagination?.blockSourceScope ?? previous.blockSourceScope;
+            const runtimeChanged =
+              previous.runtimeBootId !== undefined && previous.runtimeBootId !== next.runtimeBootId;
             // Opaque block scopes are issued by one runtime boot.
-            if (
-              pagination &&
-              previous.runtimeBootId !== undefined &&
-              previous.runtimeBootId !== next.runtimeBootId
-            ) {
+            if (pagination && runtimeChanged) {
               delete pagination.nativeBlockScopes;
               delete pagination.blockSourceScope;
               delete pagination.rawHistoryIds;
+              delete pagination.investigatedBlockSources;
             }
+            const currentSource = next.blockSourceScope;
+            const advertisedSource =
+              event.type === "snapshot"
+                ? conversationBlockSourceScope(event.payload.blockSourceScope)
+                : undefined;
+            const foreignSource =
+              event.type === "snapshot" &&
+              !!currentSource &&
+              !!next.streamBlockSourceScope &&
+              currentSource !== next.streamBlockSourceScope;
+            const rereadSource =
+              foreignSource &&
+              shouldRereadHistorySource(
+                (nativeCoverage.current.historyPagination ??= createHistoryPagination()),
+                advertisedSource,
+                currentSource,
+              );
             const advertisedHistoryEpoch =
               event.type === "snapshot" ? event.payload.historyCacheEpoch : undefined;
             const historyCacheEpoch = advertisedHistoryEpoch && next.blockHistoryEpoch;
             const resetHistory =
-              historyCacheEpoch !== undefined &&
-              historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch;
+              (runtimeChanged &&
+                !!previousSource &&
+                !!advertisedSource &&
+                previousSource !== advertisedSource) ||
+              (historyCacheEpoch !== undefined &&
+                historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch);
             if (resetHistory) {
-              // Deletion records are bounded. A new cache epoch makes the old
-              // pages unsafe, including after missing the overflow notification.
+              // A new boot's explicit source or a cache epoch reset invalidates the old pages.
               nativeCoverage.current = {
                 items: [],
                 authoritativeTurnIds: [],
@@ -686,7 +728,7 @@ export function useSessionLive({
                   next.live.status !== "outcome-unknown",
               );
             }
-            if (next.items !== previous.items) {
+            if (next.items !== previous.items && !foreignSource) {
               if (event.type !== "snapshot" || next.cursor !== previous.cursor) itemGeneration++;
               if (historyRetry !== undefined) scheduleHistory();
               const replace = event.type === "snapshot" && event.payload.replaceItems === true;
@@ -774,7 +816,10 @@ export function useSessionLive({
             }
             if (
               resetHistory ||
-              (advertisedHistoryEpoch && advertisedHistoryEpoch !== historyCacheEpoch)
+              rereadSource ||
+              (!foreignSource &&
+                advertisedHistoryEpoch &&
+                advertisedHistoryEpoch !== historyCacheEpoch)
             )
               readHistory();
             if (event.type === "invalidate") {

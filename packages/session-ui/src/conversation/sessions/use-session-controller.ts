@@ -1971,7 +1971,8 @@ export function useSessionController<Words extends ControllerWords>(
                 createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
               if (isOlderSourcePage(pagination, history, attempt)) return historyRead;
-              if (!newerHistory) observeNativeHistorySource(nativeCoverage.current, history);
+              const replacedSource =
+                !newerHistory && observeNativeHistorySource(nativeCoverage.current, history);
               const nextCursor = recordLatestHistoryPage(
                 pagination,
                 history,
@@ -1986,7 +1987,9 @@ export function useSessionController<Words extends ControllerWords>(
                 next_cursor: nextCursor,
                 events: mergeNativeCoverage(
                   mergeOpeningHistory(
-                    retainHistoryForSource(previous?.events ?? [], pagination, history.events),
+                    replacedSource
+                      ? []
+                      : retainHistoryForSource(previous?.events ?? [], pagination),
                     history.events,
                     !newerHistory && delivered === liveDelivery.current,
                     nativeCoverage.current.preserveItemsOutsideCoverage,

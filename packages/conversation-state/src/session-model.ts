@@ -18,6 +18,7 @@ import type { ConversationItem } from "./index";
 import {
   createHistoryPagination,
   observeHistorySource,
+  rememberBlockSource,
   type HistoryPagination,
 } from "./history-pagination";
 
@@ -102,19 +103,16 @@ export function verifiedHistoryPrecedesOverlay(
   );
 }
 
-/** Only stream rows are evicted by a new source witness outside the returned window. */
+/** An identified row is valid only in the transcript that produced it. */
 export function retainHistoryForSource(
   previous: ConversationEvent[],
   pagination: HistoryPagination | undefined,
-  incoming: readonly ConversationEvent[] = [],
 ): ConversationEvent[] {
   const source = pagination?.blockSourceScope;
   if (!source) return previous;
-  const incomingIds = new Set(incoming.map((item) => item.id));
   return previous.filter((item) => {
     const identity = conversationBlockIdentity(item.block_identity);
-    if (!identity || identity.scope === source) return true;
-    return !item.ephemeral && pagination.rawHistoryIds?.has(item.id) && !incomingIds.has(item.id);
+    return !identity || identity.scope === source;
   });
 }
 
@@ -146,22 +144,28 @@ export function observeNativeHistorySource(
 }
 
 export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: string): boolean {
-  const current = coverage.historyPagination?.blockSourceScope;
-  if (current === previous) return false;
+  const pagination = coverage.historyPagination;
+  const current = pagination?.blockSourceScope;
+  if (!current || current === previous) return false;
   const witness = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
-  if (
-    current &&
-    (witness
-      ? witness !== current
-      : previous || foreignConversationSnapshot(coverage.items, current))
-  ) {
+  if (witness && witness !== current) rememberBlockSource(pagination, witness);
+  for (const item of coverage.items) {
+    const scope = conversationBlockIdentity(item.block_identity)?.scope;
+    if (scope && scope !== current) rememberBlockSource(pagination, scope);
+  }
+  const replacesCoverage = witness
+    ? witness !== current
+    : !!previous || foreignConversationSnapshot(coverage.items, current);
+  if (replacesCoverage) {
+    // The whole snapshot belongs to its source, including rows without block IDs.
+    coverage.items = [];
     coverage.authoritativeTurnIds = [];
     coverage.authoritativeBlockScopes = undefined;
     coverage.snapshotBlockSourceScope = undefined;
     coverage.removedTurnIds = [];
     coverage.removedItemIds = undefined;
   }
-  return true;
+  return replacesCoverage || previous !== undefined;
 }
 export interface HistoryReadAttempt {
   state: NonNullable<NativeCoverage["historyReads"]>;

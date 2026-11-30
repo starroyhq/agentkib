@@ -83,8 +83,10 @@ export interface HistoryPagination {
   tailItemIds: string[];
   nativeBlockScopes?: NativeBlockScopes;
   blockSourceScope?: string;
-  /** Raw HTTP rows retained in the view, including windows from before a rebase. */
+  /** Raw HTTP rows retained in the view for the current transcript. */
   rawHistoryIds?: Set<string>;
+  /** Opaque sources already investigated or retired in this runtime. */
+  investigatedBlockSources?: Set<string>;
 }
 
 export interface HistoryPaginationTicket {
@@ -153,12 +155,35 @@ function resetRanges(state: HistoryPagination): void {
 export function observeHistorySource(state: HistoryPagination, page: ConversationEventPage): void {
   const source = conversationBlockSourceScope(page.block_source_scope);
   if (source === undefined || source === state.blockSourceScope) return;
-  state.rawHistoryIds ??= new Set(state.persisted.keys());
+  if (state.blockSourceScope) {
+    rememberBlockSource(state, state.blockSourceScope);
+    state.rawHistoryIds = new Set();
+  } else state.rawHistoryIds ??= new Set(state.persisted.keys());
   state.blockSourceScope = source;
   state.nativeBlockScopes = undefined;
-  // Existing range IDs belong to the previous witness. Keep their loaded
-  // rows, but establish new continuations before accepting an older page.
+  // Range IDs belong to the old witness. Only a new-source cursor may add rows.
   resetRanges(state);
+}
+
+export function rememberBlockSource(state: HistoryPagination, source: string): boolean {
+  const seen = (state.investigatedBlockSources ??= new Set());
+  if (seen.has(source)) return false;
+  if (seen.size >= 32) seen.delete(seen.values().next().value!);
+  seen.add(source);
+  return true;
+}
+
+/** A snapshot may report a replacement, but only a latest history read may accept it. */
+export function shouldRereadHistorySource(
+  state: HistoryPagination,
+  advertised: unknown,
+  accepted?: string,
+): boolean {
+  const scope = conversationBlockSourceScope(advertised);
+  const current = state.blockSourceScope ?? accepted;
+  if (!current || !scope || scope === current) return false;
+  rememberBlockSource(state, current);
+  return rememberBlockSource(state, scope);
 }
 
 /** Register only the raw persisted response, never a page merged with native items. */

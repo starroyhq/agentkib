@@ -52,7 +52,7 @@ export function historyBeforeRefresh(
     sameDelivery ? incoming.events : [],
   );
   const pagination = coverage.historyPagination;
-  const previousItems = retainHistoryForSource(items, pagination, incoming.events);
+  const previousItems = changedSource ? [] : retainHistoryForSource(items, pagination);
   const anchored = previousItems.some(({ id }) => pagination?.rawHistoryIds?.has(id));
   return {
     changedSource,
@@ -94,6 +94,7 @@ export function recordRefreshedHistory(
       nativeBlockScopes: coverage.historyPagination?.nativeBlockScopes,
       blockSourceScope: coverage.historyPagination?.blockSourceScope,
       rawHistoryIds: coverage.historyPagination?.rawHistoryIds,
+      investigatedBlockSources: coverage.historyPagination?.investigatedBlockSources,
     };
   const pagination = (coverage.historyPagination ??= createHistoryPagination());
   return recordLatestHistoryPage(pagination, raw, readOrder, observeScope);
@@ -315,41 +316,44 @@ export function createEarlierSessionHistory({
             )
               return;
             const coverage = nativeCoverage.current;
-            reconcileHistoryCoverage(coverage, sourceBeforeRebase);
+            const replacedSource = reconcileHistoryCoverage(coverage, sourceBeforeRebase);
             const hadHistoryError = coverage.historyRecoveryFailed;
             history.complete(coverage, latest.attempt);
             if (hadHistoryError) setError(!!coverage.historyRecoveryFailed);
             const nextCursor = historyPaginationCursor(pagination);
             rangeId = beginHistoryPagination(pagination, nextCursor)?.rangeId;
             preserveScroll();
-            setPage((previous) => ({
-              ...latest.page,
-              events: mergeNativeCoverage(
-                mergeConversationItems(
-                  mergeOrderedPersistedHistory(
-                    retainHistoryForSource(previous?.events ?? [], pagination, latest.page.events),
-                    latest.page.events,
-                    "latest",
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
-                  removePersistedOverlays(
-                    retainHistoryForSource(
-                      previous?.events ?? [],
-                      pagination,
+            setPage((previous) => {
+              const retained = replacedSource
+                ? []
+                : retainHistoryForSource(previous?.events ?? [], pagination);
+              return {
+                ...latest.page,
+                events: mergeNativeCoverage(
+                  mergeConversationItems(
+                    mergeOrderedPersistedHistory(
+                      retained,
                       latest.page.events,
-                    ).filter((item) => delivered !== liveDelivery.current || item.ephemeral),
-                    latest.page.events,
-                    coverage.preserveItemsOutsideCoverage,
+                      "latest",
+                      coverage.preserveItemsOutsideCoverage,
+                    ),
+                    removePersistedOverlays(
+                      retained.filter(
+                        (item) => delivered !== liveDelivery.current || item.ephemeral,
+                      ),
+                      latest.page.events,
+                      coverage.preserveItemsOutsideCoverage,
+                    ),
                   ),
+                  coverage,
                 ),
-                coverage,
-              ),
-              next_cursor: nextCursor,
-              warnings: mergeLatestHistoryWarnings(
-                previous?.warnings.filter((warning) => warning !== "TRANSCRIPT_SCAN_BUDGET"),
-                latest.page.warnings,
-              ),
-            }));
+                next_cursor: nextCursor,
+                warnings: mergeLatestHistoryWarnings(
+                  previous?.warnings.filter((warning) => warning !== "TRANSCRIPT_SCAN_BUDGET"),
+                  latest.page.warnings,
+                ),
+              };
+            });
             // The latest page sets a new cursor; the batch only counts earlier rows.
             return { events: [], next_cursor: nextCursor };
           }

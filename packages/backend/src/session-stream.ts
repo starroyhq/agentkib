@@ -1183,10 +1183,15 @@ export class SessionStreamHub {
   #reconcileSnapshot(source: Source, next: Snapshot): Snapshot {
     if (next.stateOnly) return { ...source.snapshot, live: next.live };
     const blockScope = next.blockSourceScope;
+    const replacedSource =
+      blockScope && source.nativeRemovalScope && blockScope !== source.nativeRemovalScope;
+    // Native snapshots own a whole transcript generation, including previews
+    // without block IDs. A replacement cannot borrow an old live prefix.
+    const previousItems = replacedSource ? [] : source.snapshot.items;
     bindNativeBlockRemovals(source, blockScope);
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;
-    const previous = new Map(source.snapshot.items.map((item) => [item.id, item]));
+    const previous = new Map(previousItems.map((item) => [item.id, item]));
     let items = next.items.map((item) => {
       const live = previous.get(item.id);
       // A file can lag behind a live prefix even when no notification arrived
@@ -1215,7 +1220,7 @@ export class SessionStreamHub {
       next.live.status !== "idle" && typeof next.live.transcriptTurnId === "string"
         ? next.live.transcriptTurnId
         : null;
-    for (const item of source.snapshot.items) {
+    for (const item of previousItems) {
       const previewScope =
         item.ephemeral === true && blockScope !== undefined
           ? conversationBlockIdentity(item.block_identity)?.scope
@@ -1243,7 +1248,7 @@ export class SessionStreamHub {
       )
         items.push(item);
     }
-    items = source.blocks.project(source.snapshot.items, items, source.removedItemIds);
+    items = source.blocks.project(previousItems, items, source.removedItemIds);
     const coveredIds = new Set(items.map((item) => item.id));
     let completeItems = next.completeItems;
     if (next.completeItems || covered.size) {

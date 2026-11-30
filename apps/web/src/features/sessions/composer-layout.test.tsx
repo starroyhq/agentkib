@@ -169,6 +169,35 @@ describe("responsive composer behavior", () => {
     });
   });
 
+  it.each([true, false])(
+    "keeps user send available without a quota banner (scheduled: %s)",
+    async (scheduled) => {
+      state.message = "Continue with this message";
+      state.live = {
+        ...state.live!,
+        executionMode: "codex-managed",
+        usageLimit: {
+          agent: "codex",
+          kind: "five-hour",
+          scope: null,
+          resetsAt: 7_200_000,
+          continueAt: scheduled ? 7_200_000 : null,
+          manual: scheduled ? null : "off",
+          message: "native limit details",
+          autoContinues: 0,
+        },
+      };
+      render(<SessionComposer />);
+      expect(screen.queryByText("native limit details")).not.toBeInTheDocument();
+      expect(screen.queryByText(/不自动继续|重置后自动继续/)).not.toBeInTheDocument();
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(send).toBeEnabled();
+      fireEvent.click(send);
+      await waitFor(() => expect(state.control).toHaveBeenCalledTimes(1));
+      expect(state.runSessionAction).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["zh-CN", "电脑上的 AgentKib 尚未开启执行控制。"],
     ["zh-Hant", "電腦上的 AgentKib 尚未啟用執行控制。"],

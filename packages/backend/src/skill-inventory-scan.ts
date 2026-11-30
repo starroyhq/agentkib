@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { isIgnoredAssetDirectory } from "./asset-scan-ignored";
+import { skillDirectoryScanMode } from "./asset-scan-ignored";
 
 const MAX_SKILL_SCAN_ENTRIES = 1_024;
 const MAX_SKILL_SCAN_DEPTH = 32;
@@ -19,10 +19,13 @@ function absent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-async function hasSkillEntrypoint(directory: string): Promise<boolean> {
+async function hasSkillEntrypoint(
+  directory: string,
+  requireRegularFile: boolean,
+): Promise<boolean> {
   try {
-    await fs.lstat(path.join(directory, "SKILL.md"));
-    return true;
+    const entrypoint = await fs.lstat(path.join(directory, "SKILL.md"));
+    return !requireRegularFile || entrypoint.isFile();
   } catch (error) {
     if (absent(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
     throw error;
@@ -50,7 +53,8 @@ export async function scanSkillInventoryRoot(
       return "unreadable";
     }
     for (const entry of entries) {
-      if (isIgnoredAssetDirectory(entry.name)) continue;
+      const mode = skillDirectoryScanMode(entry.name, depth === 0);
+      if (mode === "skip") continue;
       if (++scanned > MAX_SKILL_SCAN_ENTRIES) {
         limitReached = true;
         break;
@@ -61,7 +65,7 @@ export async function scanSkillInventoryRoot(
       try {
         const resolvedPath = await fs.realpath(entryPath);
         if (symbolicLink && !(await fs.stat(resolvedPath)).isDirectory()) continue;
-        if (await hasSkillEntrypoint(resolvedPath))
+        if (await hasSkillEntrypoint(resolvedPath, mode === "entrypoint"))
           candidates.push({
             name: entry.name,
             path: entryPath,
@@ -74,7 +78,7 @@ export async function scanSkillInventoryRoot(
         continue;
       }
       // Links may identify a Skill but are never followed into the directory tree.
-      if (!scanNested || symbolicLink) continue;
+      if (!scanNested || symbolicLink || mode !== "recurse") continue;
       if (depth >= MAX_SKILL_SCAN_DEPTH)
         warnings.add(`${entryPath}: nested Skill scan depth limit reached`);
       else await visit(entryPath, depth + 1);

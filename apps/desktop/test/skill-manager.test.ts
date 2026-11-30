@@ -252,6 +252,31 @@ describe("Skill inventory scan boundaries", () => {
     expect(result.warnings).toEqual([]);
   });
 
+  it("keeps direct Skills with build directory names without scanning generated descendants", async () => {
+    const { home } = await setup();
+    const workspace = path.join(home, "workspace");
+    const backend = new Skills({ HOME: home, USERPROFILE: home }, path.join(home, "data"), () => [
+      { id: "workspace-1", path: workspace },
+    ]);
+    const expected = new Set<string>();
+    for (const root of [".agents/skills", "workspace/.agents/skills"]) {
+      for (const name of ["build", "dist", "target"]) {
+        expected.add(await skill(home, `${root}/${name}`, name));
+        await skill(home, `${root}/${name}/nested-skill`, "nested-skill");
+        await skill(home, `${root}/team/${name}`, name);
+      }
+      await skill(home, `${root}/node_modules`, "dependency");
+    }
+    await mkdir(path.join(home, ".claude/skills/dist/SKILL.md"), { recursive: true });
+
+    const result = (await backend.request("skills.inventory", {})) as {
+      warnings: string[];
+      observations: Array<{ path: string }>;
+    };
+    expect(new Set(result.observations.map((item) => item.path))).toEqual(expected);
+    expect(result.warnings).toEqual([]);
+  });
+
   it("keeps readable siblings and warns once for a denied subdirectory or entrypoint", async () => {
     const { home, root } = await setup();
     const readable = await skill(home, ".agents/skills/z-readable", "readable");

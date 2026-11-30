@@ -6,8 +6,9 @@ import { parse as parseToml } from "smol-toml";
 import JSON5 from "json5";
 import { AGENTS } from "./rpc";
 import { ASSET_CANDIDATES } from "./asset-candidates";
-import { isIgnoredAssetDirectory } from "./asset-scan-ignored";
+import { isIgnoredAssetDirectory, skillDirectoryScanMode } from "./asset-scan-ignored";
 import { canonicalProject, exists, isFile, readText, walk, withinLexical } from "./files";
+import { isReparseOrSymlink } from "./native-files";
 import { canonicalize, isDirectory, pathIdentity } from "./paths";
 import { loadManifest, manifestPath, type Manifest } from "./manifest";
 import { catalogId } from "./workspace-store";
@@ -131,6 +132,25 @@ export function inspectSkill(entrypoint: string) {
   }
   return { name, root, entrypoint: path.join(root, "SKILL.md"), size, modified_at };
 }
+function walkSkillFiles(root: string): string[] {
+  const directEntrypoints: string[] = [];
+  const files = walk(root, 4, (value, directory) => {
+    if (!directory) return true;
+    const mode = skillDirectoryScanMode(path.basename(value), path.dirname(value) === root);
+    if (mode === "entrypoint") {
+      const entrypoint = path.join(value, "SKILL.md");
+      try {
+        const metadata = lstatSync(entrypoint, { throwIfNoEntry: false });
+        if (metadata?.isFile() && !isReparseOrSymlink(entrypoint, metadata))
+          directEntrypoints.push(entrypoint);
+      } catch {
+        // Match walk's handling of inaccessible entries.
+      }
+    }
+    return mode === "recurse";
+  });
+  return files.concat(directEntrypoints);
+}
 export function scanWorkspace(project: string) {
   const root = canonicalProject(project),
     assets: Asset[] = [],
@@ -180,13 +200,7 @@ export function scanWorkspace(project: string) {
       } else if (metadata.isDirectory()) {
         let files = directoryCache.get(absolute);
         if (!files) {
-          files = walk(
-            absolute,
-            4,
-            kind === "skill"
-              ? (value, directory) => !directory || !isIgnoredAssetDirectory(path.basename(value))
-              : undefined,
-          );
+          files = kind === "skill" ? walkSkillFiles(absolute) : walk(absolute, 4);
           directoryCache.set(absolute, files);
         }
         for (const value of files) {

@@ -2292,6 +2292,38 @@ describe("Worker completion report identities", () => {
     },
   );
 
+  it("confirms a sparse Claude supervision sample against full live state before reporting once", async () => {
+    const { lanes, lives } = host({
+      managed: async () => true,
+      observe: async () => ({ status: "idle", usageLimit: null }),
+      endedTurns: async () => [],
+    });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot", send);
+    const sessionId = await assignWorker(orchestration, "claude-other");
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+    expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(true);
+    lives.set(sessionId, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    await orchestration.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 16_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    vi.setSystemTime(now + 32_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("reports a settled task as unknown once and still reports its late result after reboot", async () => {
     const root = directory();
     const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);

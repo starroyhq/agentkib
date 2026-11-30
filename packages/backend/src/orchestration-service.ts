@@ -1132,7 +1132,7 @@ export class OrchestrationService {
           const started = performance.now();
           try {
             const tasks =
-              canRecoverWorkerTaskTerminal(live) && this.lanes.endedTurns
+              workerStatus(live) === "idle" && this.lanes.endedTurns
                 ? this.registry.unreportedStartedTasks(lead.sessionId, lane.id)
                 : [];
             turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];

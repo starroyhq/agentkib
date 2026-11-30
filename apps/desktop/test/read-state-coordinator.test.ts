@@ -457,6 +457,40 @@ describe("conversation read-state coordination", () => {
     });
   });
 
+  it("renews only the paired catalog candidates without projecting the directory again", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const owner = f.makeOwner();
+    await owner.get(f.alias, "local");
+    await owner.get("managed", "local");
+    const rows = [
+      { id: f.alias, agent: "codex", readState: undefined as ConversationReadState | undefined },
+    ];
+    owner.project(rows, "local");
+    owner.touchCatalogObservation(rows);
+    const getReadState = vi.spyOn(owner, "get");
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    getReadState.mockClear();
+    f.request.mockClear();
+    f.changed.mockClear();
+    f.manualUnread();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getReadState).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+
+    owner.touchCatalogObservation();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getReadState.mock.calls).toEqual([[f.alias, "observer"]]);
+    expect(f.request.mock.calls.some(([method]) => method === "thread/list")).toBe(true);
+    expect(f.changed).toHaveBeenCalled();
+    expect(owner.project(rows, "local")[0]?.readState).toMatchObject({
+      status: "unread",
+      source: "codex-native",
+      firstUnread: { type: "threadStart" },
+    });
+  });
+
   it("normalizes unavailable source resolution without leaking native paths or writing receipts", async () => {
     const f = fixture(),
       owner = f.makeOwner();

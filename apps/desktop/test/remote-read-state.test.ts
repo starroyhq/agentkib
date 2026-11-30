@@ -7,7 +7,10 @@ import {
   REMOTE_ERROR_CODES,
   SESSION_COLLECTIONS,
 } from "@agentkib/runtime-protocol";
+import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
+import * as managedLedger from "../../../packages/backend/src/managed-ledger";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
 import { compactionBoundaryEvent } from "../../../packages/backend/src/session-compaction-boundary";
@@ -19,6 +22,7 @@ import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SESSION_AGENTS, SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import type {
   exchangeRemotePeer,
   RemoteTlsRequestHandler,
@@ -70,7 +74,12 @@ afterEach(async () => {
 async function fixture({
   agent: sourceAgent = "codex",
   workspaceNames = ["First", "Second"],
-}: { agent?: NativeSession["agent"]; workspaceNames?: readonly [string, string] } = {}) {
+  checkoutWork,
+}: {
+  agent?: NativeSession["agent"];
+  workspaceNames?: readonly [string, string];
+  checkoutWork?: Pick<CatalogCheckoutWork, "read">;
+} = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-remote-read-state-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, "remote"), { mode: 0o700 });
@@ -163,10 +172,21 @@ async function fixture({
   };
   const receipts = {
     get: vi.fn(async () => state),
+    touchCatalogObservation: vi.fn(),
     update: vi.fn(async () => state),
     project: <T>(rows: T[]) => rows.map((item) => ({ ...item, readState: state })),
   };
-  const agent = new RemoteAgent(root, store, readers, index, receipts, () => scope.stamp());
+  let revision = 0;
+  const agent = new RemoteAgent(
+    root,
+    store,
+    readers,
+    index,
+    receipts,
+    () => scope.stamp(),
+    () => revision,
+    checkoutWork,
+  );
   cleanup.push(() => agent.close());
   await agent.request({
     operation: "configure",
@@ -195,6 +215,9 @@ async function fixture({
     readers,
     scope,
     store,
+    bumpRevision: () => {
+      revision += 1;
+    },
     native,
     row,
     sessionId,
@@ -482,6 +505,222 @@ it("serves the frozen 0.37 decoder and the current decoder from the same project
     incompleteSources: [{ workspaceId: "w", agent: "cursor" }],
     sourceIssues: [{ workspaceId: "w", agent: "cursor", reasons: ["source-unavailable"] }],
   });
+});
+
+it("skips index reads and Git checkout work for a matching catalog version", async () => {
+  vi.spyOn(performance, "now").mockReturnValue(1_000);
+  const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>().mockResolvedValue({
+    workspaces: new Map(),
+    sessions: [],
+  });
+  const f = await fixture({ checkoutWork: { read: readCheckouts } });
+  const readIndex = vi.spyOn(f.index, "read");
+  const catalog = { op: "catalog" };
+  const first = (await f.request({ ...catalog, ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(first).toHaveProperty("catalogVersion", expect.stringMatching(/^[a-f0-9]{64}$/));
+  expect(readIndex).toHaveBeenCalledTimes(2);
+  expect(readCheckouts).toHaveBeenCalledOnce();
+  readIndex.mockClear();
+  readCheckouts.mockClear();
+
+  await expect(f.request({ ...catalog, ifCatalogVersion: first.catalogVersion })).resolves.toEqual({
+    notModified: true,
+    catalogVersion: first.catalogVersion,
+  });
+  expect(readIndex).not.toHaveBeenCalled();
+  expect(readCheckouts).not.toHaveBeenCalled();
+
+  const { catalogVersion: _version, ...unversioned } = first;
+  const legacyReply = await f.request({ op: "catalog" });
+  expect(legacyReply).toEqual(unversioned);
+  expect(parser037.parseRemoteCatalog(legacyReply).sessions).toMatchObject([{ id: f.sessionId }]);
+  expect(readIndex).toHaveBeenCalledTimes(2);
+  expect(readCheckouts).toHaveBeenCalledOnce();
+});
+
+it("keeps the catalog version across normal polling and refreshes changed Git facts", async () => {
+  let elapsed = 1_000;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>(async (input) =>
+    readCatalogCheckoutFacts(input),
+  );
+  const f = await fixture({ checkoutWork: { read: readCheckouts } });
+  const readIndex = vi.spyOn(f.index, "read");
+  const workspace = f.store.workspaces.registrations().find(({ id }) => id === "w")!;
+  mkdirSync(path.join(workspace.path, ".git"));
+  const head = path.join(workspace.path, ".git", "HEAD");
+  writeFileSync(head, "ref: refs/heads/main\n");
+
+  const first = (await f.request({ op: "catalog", ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(first).toHaveProperty("catalogVersion", expect.stringMatching(/^[a-f0-9]{64}$/));
+  expect(parseRemoteCatalog(first).workspaces.find(({ id }) => id === "w")?.checkout?.branch).toBe(
+    "main",
+  );
+  const poll = { op: "catalog", ifCatalogVersion: first.catalogVersion };
+  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledWith(
+    expect.arrayContaining([expect.objectContaining({ id: f.sessionId })]),
+  );
+  f.receipts.touchCatalogObservation.mockClear();
+  readIndex.mockClear();
+  readCheckouts.mockClear();
+  elapsed += 31_000;
+
+  await expect(f.request(poll)).resolves.toEqual({
+    notModified: true,
+    catalogVersion: first.catalogVersion,
+  });
+  expect(readIndex).not.toHaveBeenCalled();
+  expect(readCheckouts).toHaveBeenCalledOnce();
+  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledExactlyOnceWith();
+
+  readCheckouts.mockClear();
+  writeFileSync(head, "ref: refs/heads/topic\n");
+  elapsed += 31_000;
+  const updated = await f.request(poll);
+  expect(updated).not.toHaveProperty("notModified");
+  expect(updated).not.toHaveProperty("catalogVersion", first.catalogVersion);
+  expect(updated).toMatchObject({ catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(
+    parseRemoteCatalog(updated).workspaces.find(({ id }) => id === "w")?.checkout?.branch,
+  ).toBe("topic");
+  expect(readIndex).toHaveBeenCalledTimes(2);
+});
+
+it.each(["incomplete", "unavailable"] as const)(
+  "does not issue a version for a catalog with %s managed ownership",
+  async (failure) => {
+    const f = await fixture();
+    const readOwnership = vi.spyOn(managedLedger, "readManagedCatalogSnapshot");
+    if (failure === "incomplete") {
+      readOwnership.mockReturnValueOnce({ records: [], complete: false });
+    } else {
+      readOwnership.mockImplementationOnce(() => {
+        throw new Error("Synthetic ownership read failure");
+      });
+    }
+    const request = { op: "catalog", ifCatalogVersion: null };
+    const degraded = await f.request(request);
+    expect(degraded).not.toHaveProperty("catalogVersion");
+    expect(parseRemoteCatalog(degraded).sessions.map(({ id }) => id)).toEqual([f.sessionId]);
+
+    const recovered = await f.request(request);
+    expect(recovered).toHaveProperty("catalogVersion", expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(readOwnership).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("returns a directory without a version when Git facts cannot be rechecked", async () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>().mockResolvedValueOnce({
+    workspaces: new Map(),
+    sessions: [],
+  });
+  readCheckouts.mockRejectedValue(new BackendTaskError("worker-failed"));
+  const f = await fixture({ checkoutWork: { read: readCheckouts } });
+  const first = (await f.request({ op: "catalog", ifCatalogVersion: null })) as {
+    catalogVersion: string;
+  };
+  expect(first.catalogVersion).toMatch(/^[a-f0-9]{64}$/);
+  clock.mockReturnValue(32_000);
+
+  const reply = await f.request({ op: "catalog", ifCatalogVersion: first.catalogVersion });
+  expect(reply).not.toHaveProperty("notModified");
+  expect(reply).not.toHaveProperty("catalogVersion");
+  expect(parseRemoteCatalog(reply).sessions).toMatchObject([{ id: f.sessionId }]);
+});
+
+it.each(["revision", "registry", "attribution"] as const)(
+  "assembles the directory again after the %s changes",
+  async (changed) => {
+    vi.spyOn(performance, "now").mockReturnValue(1_000);
+    const readCheckouts = vi.fn<CatalogCheckoutWork["read"]>().mockResolvedValue({
+      workspaces: new Map(),
+      sessions: [],
+    });
+    const f = await fixture({ checkoutWork: { read: readCheckouts } });
+    const readIndex = vi.spyOn(f.index, "read");
+    const catalog = { op: "catalog" };
+    const first = (await f.request({ ...catalog, ifCatalogVersion: null })) as {
+      catalogVersion: string;
+    };
+
+    if (changed === "revision") f.bumpRevision();
+    if (changed === "registry") f.scope.registryChanged();
+    if (changed === "attribution") f.indexIn("next");
+    const second = await f.request({ ...catalog, ifCatalogVersion: first.catalogVersion });
+    expect(second).toMatchObject({
+      catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+      sessions: [{ id: f.sessionId, workspace_id: changed === "attribution" ? "next" : "w" }],
+    });
+    expect(second).not.toHaveProperty("notModified");
+    expect(second).not.toHaveProperty("catalogVersion", first.catalogVersion);
+    expect(readIndex).toHaveBeenCalledTimes(4);
+    expect(readCheckouts).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("keeps the paired connection online when a directory exceeds its frame limit", async () => {
+  const f = await fixture();
+  network.exchange.mockImplementation(async (_identity, _address, _peer, body) => {
+    if (body.op === "catalog") throw new Error("REMOTE_CATALOG_TOO_LARGE");
+    return { result: {}, peerId: f.peer, verification: "verified" };
+  });
+  await f.agent.request({ operation: "connect", id: f.peer });
+
+  await expect(f.agent.request({ operation: "catalog", id: f.peer })).rejects.toThrow(
+    "REMOTE_CATALOG_TOO_LARGE",
+  );
+  expect(await f.agent.request({ operation: "status" })).toMatchObject({
+    connections: [{ id: f.peer, status: "online", error: null }],
+  });
+});
+
+it("assembles a synthetic catalog of 59 workspaces through the bundled checkout worker", async () => {
+  const worker = new CatalogCheckoutWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+  const readCheckouts = vi.spyOn(worker, "read");
+  cleanup.push(() => worker.close());
+  const f = await fixture({ agent: "claude-code", checkoutWork: worker });
+  const root = path.dirname(f.store.workspaces.registrations()[0]!.path);
+  for (let index = 0; index < 57; index += 1) {
+    const id = `synthetic-workspace-${index}`;
+    const directory = path.join(root, id);
+    mkdirSync(directory);
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,'healthy',0)",
+      id,
+      directory,
+      id,
+    );
+  }
+  for (const { id, path: directory } of f.store.workspaces.registrations()) {
+    mkdirSync(path.join(directory, ".git"));
+    writeFileSync(path.join(directory, ".git", "HEAD"), "ref: refs/heads/synthetic\n");
+    f.store.sessions.sync(
+      id,
+      f.native.agent,
+      Array.from({ length: 10 }, (_, index) => ({
+        ...f.native,
+        native_ref: `${id}-thread-${index}`,
+        cwd: directory,
+      })),
+    );
+  }
+
+  const started = performance.now();
+  const reply = await f.request({ op: "catalog", ifCatalogVersion: null });
+  const duration = performance.now() - started;
+  const parsed = parseRemoteCatalog(reply);
+  expect(parsed.workspaces).toHaveLength(59);
+  expect(parsed.sessions).toHaveLength(590);
+  expect(parsed.workspaces.every(({ checkout }) => checkout?.kind === "primary")).toBe(true);
+  expect(readCheckouts).toHaveBeenCalledOnce();
+  expect(readCheckouts.mock.calls[0]?.[0].workspaces).toHaveLength(59);
+  if (process.env.AGENTKIB_MEASURE_PEER_CATALOG === "1")
+    console.info(`59 workspaces, 590 sessions: ${duration.toFixed(1)} ms`);
 });
 
 it("filters response event kinds without changing the source page, cursor or warnings", async () => {

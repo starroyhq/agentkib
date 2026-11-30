@@ -58,6 +58,8 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 
 **Worker 职责**由用户或项目 Agent 设置，包括简短标签和职责说明。AgentKib 记录修改者和时间。每次派发、排队或加入当前轮次都会带上派发时的职责，汇报带上记录汇报时的标签。职责与当前任务标题分开，派工、停止和审批继续沿用既有权限。
 
+排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
+
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 
 Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时用原 `requestId` 核对，保留已有的 `outcome: "unknown"`。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。

@@ -6,6 +6,7 @@ import path from "node:path";
 import tls, { type TLSSocket } from "node:tls";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import * as nativeFiles from "../../../packages/backend/src/native-files";
 import { canonicalize } from "../../../packages/backend/src/paths";
 import {
@@ -70,18 +71,13 @@ function decodeFixtureFrame(frame: Buffer): unknown {
   return JSON.parse(frame.subarray(4).toString("utf8")) as unknown;
 }
 
-async function readLegacyHistoryFrame(
+async function readLegacyPeerFrame(
   viewer: RemoteTlsIdentity,
   address: string,
   hostId: string,
+  request: Record<string, unknown>,
 ): Promise<unknown> {
-  return decodeFixtureFrame(
-    await exchangeFixtureFrame(viewer, address, hostId, {
-      op: "events",
-      session_id: "synthetic",
-      limit: 50,
-    }),
-  );
+  return decodeFixtureFrame(await exchangeFixtureFrame(viewer, address, hostId, request));
 }
 
 function windowsAcl(file: string, isDirectory: boolean) {
@@ -146,7 +142,7 @@ describe("peer TLS transport limits", () => {
     return { host, viewer, listener, request };
   }
 
-  it("writes no frame for an oversized response and keeps the listener available", async () => {
+  it("writes no frame for an oversized non-catalog response and keeps the listener available", async () => {
     const oversized = { data: "x".repeat(4 * 1024 * 1024) };
     const handle = vi
       .fn<RemoteTlsRequestHandler>()
@@ -155,12 +151,16 @@ describe("peer TLS transport limits", () => {
       .mockResolvedValueOnce({ ok: true });
     const peer = await fixture(handle);
     try {
-      const wire = await exchangeFixtureFrame(peer.viewer, peer.listener.address, peer.host.id, {
-        op: "catalog",
-      });
+      const request = { op: "events" };
+      const wire = await exchangeFixtureFrame(
+        peer.viewer,
+        peer.listener.address,
+        peer.host.id,
+        request,
+      );
       expect(wire).toHaveLength(0);
       expect(handle).toHaveBeenCalledTimes(1);
-      await expect(peer.request()).rejects.toThrow("REMOTE_OFFLINE");
+      await expect(peer.request(request)).rejects.toThrow("REMOTE_OFFLINE");
       await expect(peer.request()).resolves.toEqual({ ok: true });
       expect(handle).toHaveBeenCalledTimes(3);
     } finally {
@@ -362,7 +362,11 @@ describe("native remote identity protection", () => {
     );
     try {
       // The v1 response reader consumes the string primary error and ignores extra fields.
-      const response = await readLegacyHistoryFrame(viewer, listener.address, host.id);
+      const response = await readLegacyPeerFrame(viewer, listener.address, host.id, {
+        op: "events",
+        session_id: "synthetic",
+        limit: 50,
+      });
       expect(response).toEqual({
         version: 1,
         error: fixture.primary,
@@ -381,6 +385,43 @@ describe("native remote identity protection", () => {
       await listener.close();
     }
   });
+
+  it.each(["encoded frame", "assembly limit"] as const)(
+    "returns a catalog-too-large error frame for %s and still serves the next request",
+    async (limit) => {
+      const host = loadRemoteTlsIdentity(directory());
+      const viewer = loadRemoteTlsIdentity(directory());
+      const overLimit = "a".repeat(4 * 1024 * 1024);
+      const small = { workspaces: [], sessions: [] };
+      let oversized = true;
+      const listener = await listenRemoteAgent(
+        host,
+        "127.0.0.1:0",
+        async () => {
+          if (!oversized) return small;
+          if (limit === "assembly limit") throw new Error("response-too-large");
+          return { workspaces: [], sessions: [{ title: overLimit }] };
+        },
+        { allowLoopback: true },
+      );
+      try {
+        const request = { op: "catalog" };
+        const response = await readLegacyPeerFrame(viewer, listener.address, host.id, request);
+        expect(response).toEqual({
+          version: 1,
+          error: "limit",
+          reason: REMOTE_ERROR_CODES.responseTooLarge,
+        });
+        const exchange = () =>
+          exchangeRemotePeer(viewer, listener.address, host.id, request, { allowLoopback: true });
+        await expect(exchange()).rejects.toThrow("REMOTE_CATALOG_TOO_LARGE");
+        oversized = false;
+        await expect(exchange()).resolves.toMatchObject({ result: small });
+      } finally {
+        await listener.close();
+      }
+    },
+  );
 
   it("creates and reloads the same private identity without widening its permissions", () => {
     const root = directory();

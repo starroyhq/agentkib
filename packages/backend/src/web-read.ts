@@ -24,12 +24,10 @@ import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
-import { CATALOG_CHECKOUT_TIMEOUT_MS } from "./catalog-checkout-work";
+import { catalogCheckoutFacts } from "./catalog-checkout-work";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
 import {
-  catalogCheckoutDirectories,
-  checkoutCodexHome,
   readCatalogCheckoutFacts,
   type CatalogCheckoutRead,
   type CheckoutWorkspace,
@@ -42,7 +40,7 @@ import type { SessionProviderRegistry, SessionProviders } from "./session-provid
 import type { SessionReaders } from "./session-readers";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
-import { BackendTaskError, currentTask } from "./task-executor";
+import { currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
   admitManagedControl,
@@ -252,6 +250,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       observeTurn: (sessionId) => ({
+        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
@@ -281,6 +280,7 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
+      taskStarted: (sessionId, requestId) => this.#observeAcpTaskStart(sessionId, requestId),
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
@@ -561,6 +561,12 @@ export class WebReadRequests {
     });
   }
 
+  #observeAcpTaskStart(sessionId: string, requestId: string) {
+    this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
+      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin)),
+    );
+  }
+
   serialScheduleList() {
     return this.#runOperation(() => this.#serialQueue.scheduleList());
   }
@@ -728,40 +734,19 @@ export class WebReadRequests {
     });
   }
 
-  async #catalogCheckoutFacts(
+  #catalogCheckoutFacts(
     registrations: readonly CheckoutWorkspace[],
     rows: readonly unknown[],
-    deadlineAt = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS,
+    deadlineAt?: number,
   ) {
-    currentTask()?.checkpoint();
-    if (Date.now() >= deadlineAt) return;
-    const input = {
-      workspaces: registrations,
-      directories: catalogCheckoutDirectories(this.store, rows),
-      codexHome: checkoutCodexHome(this.environment),
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const expired = new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), Math.max(0, deadlineAt - Date.now()));
-        timer.unref();
-      });
-      // The worker still owns its queue slot until it stops, even if Git I/O is
-      // blocked in a synchronous filesystem call past the catalog's deadline.
-      return await Promise.race([expired, this.readCatalogCheckouts(input, deadlineAt)]);
-    } catch (error) {
-      currentTask()?.checkpoint();
-      if (
-        error instanceof BackendTaskError &&
-        (error.reason === "worker-failed" ||
-          error.reason === "queue-full" ||
-          error.reason === "deadline-exceeded")
-      )
-        return;
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
+    return catalogCheckoutFacts(
+      this.store,
+      this.environment,
+      registrations,
+      rows,
+      this.readCatalogCheckouts,
+      deadlineAt,
+    );
   }
 
   #assertCatalogCurrent(generation: bigint, enabled: boolean, registrations: CheckoutWorkspace[]) {

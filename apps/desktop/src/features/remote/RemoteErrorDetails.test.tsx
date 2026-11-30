@@ -18,6 +18,7 @@ describe("remote error feedback", () => {
     ["REMOTE_SHARING_DISABLED", "sharing"],
     ["REMOTE_INDEX_DISABLED", "index"],
     ["REMOTE_PROTOCOL_MISMATCH", "protocol"],
+    ["REMOTE_CATALOG_TOO_LARGE", "catalogTooLarge"],
     ["REMOTE_LIMIT", "limit"],
     ["REMOTE_REQUEST_FAILED", "request"],
     ["pairing expired", "pairing"],
@@ -44,19 +45,23 @@ describe("remote error feedback", () => {
     expect(screen.getByText(message)).toBeVisible();
   });
 
-  it("retranslates real IPC errors in four languages without replacing the error", async () => {
-    const error = new Error("RuntimeRequestError: REMOTE_PAIRING_INVALID");
+  it.each([
+    ["REMOTE_PAIRING_INVALID", "pairing"],
+    ["REMOTE_CATALOG_TOO_LARGE", "catalogTooLarge"],
+  ])("retranslates %s in four languages without replacing the error", async (code, suffix) => {
+    const error = new Error(`RuntimeRequestError: ${code}`);
     const { container } = render(<RemoteErrorDetails error={error} />);
     const summary = container.querySelector("p");
     const translations = new Set<string>();
+    const key = `remote.error.${suffix}`;
     try {
       for (const locale of ["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const) {
         await act(() => changeLocale(locale));
-        const expected = tr("remote.error.pairing");
-        expect(expected).not.toBe("remote.error.pairing");
+        const expected = tr(key);
+        expect(expected).not.toBe(key);
         translations.add(expected);
         expect(summary).toHaveTextContent(expected);
-        expect(container.textContent).not.toContain("REMOTE_PAIRING_INVALID");
+        expect(container.textContent).not.toContain(code);
       }
       expect(translations.size).toBe(4);
     } finally {

@@ -619,6 +619,36 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
   });
 
+  it.each([false, true])(
+    "hides the quota-only queue pause and keeps a real reconciliation hold (%s)",
+    (requiresReconcile) => {
+      render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            schedule: {
+              paused: true,
+              reason: "usage-limit",
+              revision: 3,
+              ...(requiresReconcile ? { requiresReconcile: true } : {}),
+            },
+          })}
+          capabilities={baseCaps()}
+          client={{} as unknown as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          refresh={async () => undefined}
+        />,
+      );
+      if (requiresReconcile) expect(screen.getByText("排队已暂停")).toBeVisible();
+      else expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    },
+  );
+
   it("keeps an unresolved paused queue and writer recovery in the same slot", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const managedAction = vi.fn(async () => ({ reconciled: true }));

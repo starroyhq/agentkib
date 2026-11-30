@@ -23,12 +23,12 @@ import {
   availableMcp,
   effectiveMcp,
   mcpDocumentSchema,
-  readAvailableMcp,
   readMcpDocument,
   userHome,
 } from "./mcp-config-read";
 import { oauthProvider } from "./mcp-oauth";
 import { BUILTIN_MCP_TOOLS } from "./mcp-builtin";
+import { publicToolNamespace, resolvePublicTool } from "./mcp-tool-namespace";
 import {
   mcpToolAllowed,
   readMcpPolicy,
@@ -281,7 +281,7 @@ export class McpManager {
         .filter((tool) => this.#toolAllowed(server, policy, agent, tool.name, remote))
         .filter((tool) => {
           try {
-            const resolved = this.#resolvePublicTool(namespace, `${server.id}__${tool.name}`);
+            const resolved = resolvePublicTool(namespace, `${server.id}__${tool.name}`);
             return resolved.serverId === server.id && resolved.toolName === tool.name;
           } catch {
             return false;
@@ -307,38 +307,9 @@ export class McpManager {
 
   #publicToolNamespace(project: string) {
     const scope = this.#project(project);
-    const { servers, documents } = readAvailableMcp(scope, this.environment);
-    const blockedIds = new Set(documents.flatMap(({ blockedIds }) => [...blockedIds]));
-    const namespace = servers.map((server) => {
-      blockedIds.delete(server.id);
-      const catalog = this.#cachedCatalog(server, scope);
-      return {
-        serverId: server.id,
-        prefix: `${server.id}__`,
-        tools: catalog === null ? null : new Set(catalog.map((tool) => tool.name)),
-      };
-    });
-    // Reserve broken definitions' prefixes so stale public tool names cannot change owners.
-    for (const serverId of blockedIds)
-      namespace.push({ serverId, prefix: `${serverId}__`, tools: null });
-    return namespace;
-  }
-
-  #resolvePublicTool(
-    namespace: Array<{ serverId: string; prefix: string; tools: Set<string> | null }>,
-    publicName: string,
-  ) {
-    const candidates = namespace.flatMap(({ serverId, prefix, tools }) => {
-      if (!publicName.startsWith(prefix) || publicName.length === prefix.length) return [];
-      const toolName = publicName.slice(prefix.length);
-      // An unprobed overlapping namespace cannot safely be presumed empty. This
-      // includes disabled services, so permission changes cannot reroute old names.
-      return tools === null || tools.has(toolName) ? [{ serverId, toolName }] : [];
-    });
-    if (candidates.length > 1)
-      throw new Error("Ambiguous MCP tool name; rename the conflicting service before calling it");
-    if (!candidates.length) throw new Error("Unknown MCP tool");
-    return candidates[0]!;
+    return publicToolNamespace(scope, this.environment, (server) =>
+      this.#cachedCatalog(server, scope),
+    );
   }
 
   async callHubTool(
@@ -349,13 +320,13 @@ export class McpManager {
     remote: boolean,
     assertIdentity: () => void = () => undefined,
   ): Promise<unknown> {
-    const { serverId, toolName } = this.#resolvePublicTool(
+    const { serverId, toolName } = resolvePublicTool(
       this.#publicToolNamespace(project),
       publicName,
     );
     const assertAllowed = () => {
       assertIdentity();
-      const resolved = this.#resolvePublicTool(this.#publicToolNamespace(project), publicName);
+      const resolved = resolvePublicTool(this.#publicToolNamespace(project), publicName);
       if (resolved.serverId !== serverId || resolved.toolName !== toolName)
         throw new Error("MCP tool identity changed before dispatch");
       const server = this.serversForHub(project, agent).find((item) => item.id === serverId);

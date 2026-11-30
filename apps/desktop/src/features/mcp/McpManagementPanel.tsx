@@ -174,7 +174,7 @@ export function McpManagementPanel({
   const visibleInvalid = invalidRows.filter(
     ({ entry }) => !search || entry.id?.toLowerCase().includes(search.toLowerCase()),
   );
-  // Older local backends only report the count.
+  // Legacy backends only report the count.
   const unlistedInvalidServers = queries.some(
     ({ data }, index) =>
       (allScopes || projects[index] === project) &&

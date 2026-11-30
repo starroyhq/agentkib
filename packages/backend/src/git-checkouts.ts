@@ -392,13 +392,18 @@ export class GitCheckouts {
     readonly ttl = 3000,
     readonly now: () => number = Date.now,
   ) {}
-  snapshot(workspaces: readonly CheckoutWorkspace[], codexHome: string): CheckoutSnapshot {
+  snapshot(
+    workspaces: readonly CheckoutWorkspace[],
+    codexHome: string,
+    fresh = false,
+  ): CheckoutSnapshot {
     const key = JSON.stringify([
       codexHome,
       ...workspaces.map((value) => [value.id, value.path, value.repository_group_id ?? null]),
     ]);
     const cached = this.#cached;
-    if (cached && cached.key === key && this.now() - cached.at < this.ttl) return cached.snapshot;
+    if (!fresh && cached && cached.key === key && this.now() - cached.at < this.ttl)
+      return cached.snapshot;
     const snapshot = new CheckoutSnapshot(workspaces, codexHome);
     this.#cached = { key, at: this.now(), snapshot };
     return snapshot;
@@ -445,10 +450,11 @@ export interface CatalogCheckoutInput {
   workspaces: readonly CheckoutWorkspace[];
   directories: readonly (SessionDirectory | null)[];
   codexHome: string;
+  fresh?: boolean;
 }
 
 export function readCatalogCheckoutFacts(input: CatalogCheckoutInput) {
-  const snapshot = shared.snapshot(input.workspaces, input.codexHome);
+  const snapshot = shared.snapshot(input.workspaces, input.codexHome, input.fresh);
   // Many distinct session directories share a checkout. Walking to each root still
   // gives nested repositories and deleted worktrees precedence over the cached facts.
   const checkoutFacts = new Map<string, SessionWorktree | null>();

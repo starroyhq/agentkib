@@ -29,6 +29,8 @@ type Candidate = {
   stale: boolean;
 };
 
+const observationWindowMs = 12_000;
+
 function readStateProvider(agent: unknown): ReadStateProvider | undefined {
   return typeof agent === "string" ? getSessionProviderReader(agent)?.readState : undefined;
 }
@@ -58,6 +60,8 @@ export class ConversationReadStates {
   readonly #native = new Map<ReadStateProvider, NativeReadStateObserver>();
   readonly #managedReaders: NonNullable<ReadStateProvider["managed"]>[] = [];
   #candidates = new Map<string, Candidate>();
+  #catalogCandidates = new Set<string>();
+  #catalogObservedAt = -Infinity;
   #timer: ReturnType<typeof setInterval>;
   #cursor = 0;
   #homeCursor = 0;
@@ -375,6 +379,18 @@ export class ConversationReadStates {
     return target.reader.ledgerOnly?.(result) ?? result;
   }
 
+  /** Renew a paired catalog's observation without projecting the directory again. */
+  touchCatalogObservation(rows?: readonly { id: string }[]): void {
+    if (rows) {
+      const candidates = new Set<string>();
+      for (const { id } of rows) {
+        if (this.#candidates.has(id)) candidates.add(id);
+      }
+      this.#catalogCandidates = candidates;
+    }
+    this.#catalogObservedAt = Date.now();
+  }
+
   /** Does not await N native processes on a catalog request; the observer visits bounded pages. */
   project<T>(rows: T[], scope: string): T[] {
     const now = Date.now();
@@ -429,28 +445,31 @@ export class ConversationReadStates {
   }
 
   async #poll(): Promise<void> {
-    if (
-      this.#polling ||
-      this.#closed ||
-      (!this.observed() &&
-        ![...this.#candidates.values()].some(
-          (candidate) => Date.now() - candidate.touched < 12_000,
-        ))
-    )
-      return;
+    if (this.#polling || this.#closed) return;
     this.#polling = true;
     try {
-      const ids = [...this.#candidates.keys()];
-      const count = Math.min(20, ids.length);
-      const deadline = Date.now() + 4_500;
+      const now = Date.now();
+      const locallyObserved = this.observed();
+      const catalogCandidates =
+        now - this.#catalogObservedAt < observationWindowMs ? this.#catalogCandidates : undefined;
+      const ids: string[] = [];
       const homes = new Map<
         string,
         { observer: NativeReadStateObserver; target: NativeReadStateTarget }
       >();
-      for (const candidate of this.#candidates.values()) {
+      for (const [id, candidate] of this.#candidates) {
+        if (
+          !locallyObserved &&
+          now - candidate.touched >= observationWindowMs &&
+          !catalogCandidates?.has(id)
+        )
+          continue;
+        ids.push(id);
         const native = candidate.target && this.#nativeTarget(candidate.target);
         if (native) homes.set(pathIdentity(native.target.home), native);
       }
+      const count = Math.min(20, ids.length);
+      const deadline = now + 4_500;
       const pages = [...homes.values()];
       if (pages.length) {
         const { observer, target } = pages[this.#homeCursor++ % pages.length]!;

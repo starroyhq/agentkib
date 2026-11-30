@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_PLUGIN_VERSION,
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
@@ -451,6 +452,54 @@ describe("Claude Code terminal subagents", () => {
 });
 
 describe("Claude Code terminal Worker activity", () => {
+  it.each(["immediate", "delayed", "older Runtime"] as const)(
+    "announces a confirmed same-turn append only after native delivery (%s)",
+    async (path) => {
+      const append = vi.fn(async () => ({ uuid: randomUUID() }));
+      const f = await fixture({
+        features: path === "older Runtime" ? [] : [CLAUDE_BRIDGE_STEER_STARTED_FEATURE],
+        configure(api) {
+          api.session.append = append;
+        },
+      });
+      const turnId = randomUUID();
+      const command = {
+        kind: "steer",
+        commandId: randomUUID(),
+        requestId: randomUUID(),
+        turnId,
+        text: "Continue with the new task.",
+      };
+      const starts = () =>
+        f
+          .events()
+          .filter(({ event }) => event.type === "steer-started")
+          .map(({ event }) => event);
+      const tool = { tool: "Bash", tool_use_id: "toolu_worker" };
+      await f.run("turn.start", { turnId });
+      if (path === "delayed") {
+        await f.deliver(command);
+        expect(f.results().at(-1)).toMatchObject({ status: "accepted", turnId });
+        await f.flush();
+        expect(append).not.toHaveBeenCalled();
+        expect(starts()).toEqual([]);
+        await f.run("tool.call", tool);
+      } else {
+        await f.run("tool.call", tool, async () => f.deliver(command));
+        expect(f.results().at(-1)).toMatchObject({ status: "accepted", turnId });
+      }
+      expect(append).toHaveBeenCalledExactlyOnceWith({
+        message: { type: "user", content: [{ type: "text", text: command.text }] },
+      });
+      await f.flush();
+      expect(starts()).toEqual(
+        path === "older Runtime"
+          ? []
+          : [{ type: "steer-started", turnId, taskRequestId: command.requestId, revision: 1 }],
+      );
+    },
+  );
+
   it("tracks foreground tool starts and failures, and records thinking without its content", async () => {
     const f = await fixture({ features: ["terminal-worker-activity"] });
     const activity = async () => {
@@ -3704,12 +3753,36 @@ describe("Claude Code native session plugin", () => {
     ).toMatchObject([
       { type: "turn-start", turnId },
       { type: "turn-complete", turnId },
-      { type: "turn-start", turnId: nextTurnId },
+      { type: "turn-start", turnId: nextTurnId, taskRequestId: command.requestId },
     ]);
     expect(f.snapshots().at(-1).outbox).toEqual([]);
     await f.deliver(command);
     expect(f.results().at(-1)).toEqual(accepted);
     expect(submit).toHaveBeenCalledExactlyOnceWith({ text: command.text, asUser: true });
+  });
+
+  it("publishes the queued request ID only after its native prompt starts", async () => {
+    const f = await fixture();
+    const turnId = randomUUID();
+    await f.run("turn.start", { text: "terminal input", turnId });
+    const command = {
+      commandId: randomUUID(),
+      kind: "queue",
+      requestId: randomUUID(),
+      text: "queued task",
+    };
+    await f.deliver(command);
+    expect(f.results().at(-1)).toMatchObject({ status: "accepted" });
+    expect(f.events().some(({ event }) => event.taskRequestId === command.requestId)).toBe(false);
+    expect(f.dispatches).toBe(0);
+
+    await f.run("turn.complete", { turnId, reason: "answer", answer: "first reply" });
+    await f.tick();
+    await f.flush();
+    expect(f.events().map(({ event }) => event)).toContainEqual(
+      expect.objectContaining({ type: "turn-start", taskRequestId: command.requestId }),
+    );
+    expect(f.dispatches).toBe(1);
   });
 
   it("keeps an unconfirmed native result unknown and refuses the next send", async () => {

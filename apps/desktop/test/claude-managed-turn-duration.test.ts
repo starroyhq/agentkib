@@ -66,7 +66,7 @@ const checkOnly = (id: string) => [
 ];
 const summary = { checks: [{ name: "npm test", status: "passed" }] };
 
-async function runTurn(plan: FakeClaudePlan) {
+async function runTurn(plan: FakeClaudePlan, onTaskStarted?: (requestId: string) => void) {
   const f = fake({ ...plan, noResult: true });
   const events: Array<{ type: string; payload: Record<string, any> }> = [];
   const runner = new ClaudeManagedRunnerProcess(
@@ -78,7 +78,7 @@ async function runTurn(plan: FakeClaudePlan) {
     () => undefined,
     true,
     (type, payload) => events.push({ type, payload: structuredClone(payload) }),
-    {},
+    { onTaskStarted },
   );
   cleanups.push(async () => {
     await runner.shutdown().catch(() => undefined);
@@ -94,6 +94,15 @@ const upserts = (events: Array<{ type: string; payload: Record<string, any> }>) 
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "live managed Claude turn duration",
   () => {
+    it("reports the native started command under its exact request ID", async () => {
+      const taskStarted = vi.fn();
+      const { turnId } = await runTurn(
+        { lifecycle: true, onUser: [assistant(randomUUID(), ["Done."]), result()] },
+        taskStarted,
+      );
+      expect(taskStarted).toHaveBeenCalledExactlyOnceWith(turnId);
+    }, 30_000);
+
     it("re-sends the turn's last agent message with the result's duration", async () => {
       const first = randomUUID();
       const last = randomUUID();

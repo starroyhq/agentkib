@@ -2,7 +2,12 @@
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RemoteCatalog, RemoteConnection, RemoteStatus } from "@/core/remote-types";
+import type {
+  RemoteCatalog,
+  RemoteCatalogResponse,
+  RemoteConnection,
+  RemoteStatus,
+} from "@/core/remote-types";
 import type { ConversationEventPage, WorkspaceSummary } from "@/core/types";
 import { useRemoteStore } from "./remote-store";
 import { filterSessions, groupSessions } from "@agentkib/session-catalog";
@@ -51,6 +56,7 @@ const catalog: RemoteCatalog = {
     },
   ],
 };
+const catalogVersion = "ab".repeat(32);
 const page: ConversationEventPage = {
   events: [
     {
@@ -275,6 +281,73 @@ describe("remote catalog and history isolation", () => {
     expect(useRemoteCatalogStore.getState().errors["host-a"]).toContain("REMOTE_INVALID_RESPONSE");
   });
 
+  it("sends the cached directory version and keeps its rows and history when unchanged", async () => {
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion });
+    await refreshRemoteCatalog("host-a", true);
+    expect(request).toHaveBeenLastCalledWith({ operation: "catalog", id: "host-a" });
+    request.mockResolvedValueOnce(page);
+    await readRemoteHistory(session);
+    const previous = useRemoteCatalogStore.getState();
+    const cached = previous.catalogs["host-a"];
+    useRemoteCatalogStore.setState({ errors: { "host-a": "an earlier failure" } });
+
+    request.mockResolvedValueOnce({ notModified: true, catalogVersion });
+    await refreshRemoteCatalog("host-a", true);
+
+    expect(request).toHaveBeenLastCalledWith({
+      operation: "catalog",
+      id: "host-a",
+      ifCatalogVersion: catalogVersion,
+    });
+    const updated = useRemoteCatalogStore.getState();
+    expect(updated.catalogs["host-a"].workspaces).toBe(cached.workspaces);
+    expect(updated.catalogs["host-a"].sessions).toBe(cached.sessions);
+    expect(updated.catalogs["host-a"].catalogVersion).toBe(catalogVersion);
+    expect(updated.errors["host-a"]).toBeUndefined();
+    expect(updated.revision).toBe(previous.revision);
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    request.mockClear();
+    await expect(readRemoteHistory(session)).resolves.toEqual(page);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "different"] as const)(
+    "rejects an unchanged response with a %s cached directory version",
+    async (scenario) => {
+      if (scenario === "different") {
+        request.mockResolvedValueOnce({ ...catalog, catalogVersion: "cd".repeat(32) });
+        await refreshRemoteCatalog("host-a", true);
+      }
+      const cached = useRemoteCatalogStore.getState().catalogs["host-a"];
+      request.mockResolvedValueOnce({ notModified: true, catalogVersion });
+      await refreshRemoteCatalog("host-a", true);
+
+      expect(useRemoteCatalogStore.getState().catalogs["host-a"]).toBe(cached);
+      expect(useRemoteCatalogStore.getState().errors["host-a"]).toContain(
+        "REMOTE_INVALID_RESPONSE",
+      );
+    },
+  );
+
+  it("discards a late unchanged response after the host was revoked", async () => {
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion });
+    await refreshRemoteCatalog("host-a", true);
+    let resolve!: (value: RemoteCatalogResponse) => void;
+    request.mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    const reading = refreshRemoteCatalog("host-a", true);
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "revoked")]) });
+    useRemoteStore.setState({ snapshot: snapshot([host()]) });
+    resolve({ notModified: true, catalogVersion });
+    await reading;
+
+    expect(useRemoteCatalogStore.getState().catalogs["host-a"]).toBeUndefined();
+    expect(useRemoteCatalogStore.getState().errors["host-a"]).toBeUndefined();
+  });
+
   it("refreshes valid directory rows without pruning their cached history on an unknown row", async () => {
     await refreshRemoteCatalog("host-a", true);
     request.mockResolvedValue(page);
@@ -405,6 +478,16 @@ describe("remote catalog and history isolation", () => {
       const key = localStorage.key(index)!;
       expect([key, localStorage.getItem(key)].join(" ")).not.toMatch(/host-[ab]|remote:/);
     }
+
+    useRemoteStore.setState({ snapshot: snapshot([host(), host("host-b")]) });
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion, sessions: [] });
+    await refreshRemoteCatalog("host-b", true);
+    request.mockResolvedValueOnce(largePage);
+    await readRemoteHistory(session, "cursor-new");
+
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    const oldestRemaining = inputs.slice(firstRetained).find(({ source }) => source === session)!;
+    await expect(readRemoteHistory(session, oldestRemaining.cursor)).resolves.toEqual(largePage);
   });
 
   it("lets newer pages use space freed by replacing entries at the same cursor", async () => {

@@ -120,6 +120,10 @@ export class SessionCatalogRead {
     };
   }
 
+  revision(): number {
+    return this.#revision;
+  }
+
   invalidate() {
     this.#generation += 1;
     this.#revision += 1;

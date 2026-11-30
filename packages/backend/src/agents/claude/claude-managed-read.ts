@@ -1831,7 +1831,7 @@ export class ClaudeManagedReadOwner {
       !live.ownershipReason &&
       runner?.hasWorker === true &&
       !runner.state.backgroundTasksEnabled &&
-      !runner.state.hasScheduledWork(Date.now(), false) &&
+      !runner.state.hasScheduledWork() &&
       runner.optionsSnapshot.settingsAcknowledged
     );
   }

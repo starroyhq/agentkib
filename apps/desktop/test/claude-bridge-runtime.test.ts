@@ -3132,7 +3132,7 @@ describe.skipIf(process.platform !== "darwin")(
       },
     );
 
-    it("stages running settings even when a native reservation file cannot be read", async () => {
+    it.each(["unreadable", "valid"])("guards settings with %s jobs", async (reservation) => {
       const cli = installScriptedCli("ak-claude-stage-with-unreadable-reservation-");
       const result = { type: "result", subtype: "success", is_error: false };
       // Let the fixture end the turn only after the settings GET and write have returned.
@@ -3195,7 +3195,13 @@ describe.skipIf(process.platform !== "darwin")(
         });
       const file = join(workspace, ".claude", "scheduled_tasks.json");
       mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, "{broken JSON");
+      const scheduled = reservation === "valid";
+      writeFileSync(
+        file,
+        scheduled
+          ? JSON.stringify({ tasks: [{ createdBySessionId: nativeId, createdAt: Date.now() }] })
+          : "{broken JSON",
+      );
       const open = vi.spyOn(fsPromises, "open");
       const readSettings = () =>
         http<{ revision: number }>(`/managed/settings?sessionId=${sessionId}`);
@@ -3214,6 +3220,35 @@ describe.skipIf(process.platform !== "darwin")(
         expect(await live()).toMatchObject({ status: "running", turnId });
 
         const running = await readSettings();
+        if (scheduled) {
+          expect(runner.sessionId).toBe(nativeId);
+          expect(running).toMatchObject({
+            status: 200,
+            body: { writable: { effort: { available: false } } },
+          });
+          expect(
+            await control("settings", { expectedRevision: running.body.revision, effort: "low" }),
+          ).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "control-preflight-rejected",
+          });
+          expect(host.read(sessionId).settings).toMatchObject(initial);
+
+          process.kill(pid!, "SIGUSR2");
+          await ended.promise;
+          const idle = await live();
+          expect(idle).toMatchObject({ status: "idle" });
+          expect(
+            await control("send", {
+              text: "Send after the turn",
+              expectedRevision: idle.revision,
+            }),
+          ).toMatchObject({ accepted: true });
+          expect(runner.processId).toBe(pid);
+          expect(cli.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+          return;
+        }
         expect(running).toMatchObject({
           status: 200,
           body: {
@@ -3245,7 +3280,10 @@ describe.skipIf(process.platform !== "darwin")(
           body: { writable: { restoreDefaults: { available: false } } },
         });
         expect(
-          await control("settings", { resetDefaults: true, expectedRevision: idle.body.revision }),
+          await control("settings", {
+            resetDefaults: true,
+            expectedRevision: idle.body.revision,
+          }),
         ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
         expect(open).toHaveBeenCalledWith(file, expect.anything());
         expect(runner.processId).toBe(pid);

@@ -6,6 +6,8 @@ AgentKib Web 使用 React、shadcn/ui、Tailwind CSS 和 TanStack Router 文件�
 - `pnpm --filter @agentkib/web typecheck`：生成路由树并检查类型。
 - `pnpm test:web`：运行已有回归用例。
 
+在 macOS 上，`pnpm test:web` 会在 Vitest 运行期间阻止空闲休眠。若系统在失败的运行期间进入休眠，测试入口会输出休眠开始时间，并沿用 Vitest 的退出状态。合盖等强制休眠仍可能中断运行。
+
 `src/routes` 只负责路由、页面装配和导航。`routeTree.gen.ts` 由插件或 `pnpm --filter @agentkib/web routes:generate` 生成，不手动编辑。生产构建按路由分包。
 
 `src/index.tsx` 是唯一入口文件，`src/router.tsx` 管理路由，`src/providers/environment.tsx` 管理连接环境，公共会话布局位于 `src/features/sessions/session-layout.tsx`。`src/features` 按业务组织：

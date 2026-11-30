@@ -8,7 +8,7 @@
     "build": "pnpm typecheck && vite build",
     "build:hosted": "pnpm typecheck && vite build --mode hosted",
     "typecheck": "pnpm routes:generate && tsc --noEmit",
-    "test": "vitest run",
+    "test": "node scripts/test.mjs",
     "routes:generate": "tsr generate"
   },
   "dependencies": {

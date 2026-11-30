@@ -14,8 +14,8 @@
 ### 授权与隐私
 
 - 授权允许查看**全部已登记工作区以及以后新增的登记工作区**。目录和历史可能包含代码、路径和敏感信息。只批准自己的电脑。授权单向生效。
-- 每个配对码有效 5 分钟，最多发起 5 次配对。共享电脑接受开始请求时就计入次数。配对码通过校验后立即作废，申请在原配对码到期前等待共享电脑批准。
-- 新配对要求两台电脑都支持当前协议。看到「需要更新」时，更新较旧的电脑后再配对。已有授权的连接可以继续使用。技术细节见[电脑间配对协议](protocol-compatibility.md#电脑间配对)。
+- 每个配对码有效 5 分钟，最多发起 5 次配对。共享电脑接受开始请求时就计入次数。配对码通过校验后立即作废，申请在原配对码到期前等待共享电脑批准。重新生成配对码会取消原来的待批准申请。
+- 新配对要求两台电脑都支持两轮校验。新版发起端识别到旧版共享端时会提示「需要更新」，旧版发起端可能只显示配对失败。更新两端后生成新码再配对。已有授权的连接可以继续使用。技术细节见[电脑间配对协议](protocol-compatibility.md#电脑间配对)。
 - 后续连接使用持久设备证书固定；证书变化需要重新配对。私钥与授权在各自 Stable/Dev 数据目录的受限文件中保存，配对码仅存内存。
 - 关闭共享会停止监听、广播和入站连接，但保留授权。「撤销」会阻止对应设备继续访问。关闭共享电脑的会话索引会停止历史共享，远程读取不会重新开启索引。索引开着时，目录请求可以返回已有的可信记录，并为尚待分类的 Codex 会话安排后台分类扫描。
 - 控制端只在进程内存中保留远程目录和已加载的正文。临时掉线时保留缓存并标记最后获取时间。确认撤销、停止共享、关闭索引或移除连接后清除缓存。
@@ -24,7 +24,7 @@
 
 目录包含已登记工作区的名称、路径和状态，以及会话标题、Agent、时间、消息条数、已读状态和可用的 Git 分支及工作树信息。主检出路径和工作树信息只在登记范围内共享。父会话或分叉来源不在当前目录内时，不显示对应的关联。
 
-在控制端读到当前历史底部时，应用会自动核对这段历史覆盖的结果。核对成功后，共享电脑上的同一条会话会标为已读。支持手动标记时，从控制端标记已读或未读也会同步到共享电脑。由 Codex 提供原生已读状态的会话，会同步更新共享电脑上 Codex 的标记。
+连接在线且会话支持已读同步时，在控制端的前台窗口读到当前历史底部，应用会核对这段历史覆盖的结果。核对成功后，共享电脑上的同一条会话会标为已读。支持手动标记时，从控制端标记已读或未读也会同步到共享电脑。由 Codex 提供原生已读状态的会话，会同步更新共享电脑上 Codex 的标记。
 
 ### 网络与限制
 
@@ -47,9 +47,9 @@ Use **Connect other computers** to browse session history across your own comput
 
 Authorization covers **all registered workspaces, including future registrations**. The catalog and history may contain code, paths, and sensitive data. Approve only your own computers. Grants are one-way.
 
-Each pairing code is valid for five minutes and allows up to five pairing starts. A start counts as soon as the sharing computer accepts it. A verified code is used up immediately, and the request awaits approval on the sharing computer until the code's original expiry.
+Each pairing code is valid for five minutes and allows up to five pairing starts. A start counts as soon as the sharing computer accepts it. A verified code is used up immediately, and the request awaits approval on the sharing computer until the code's original expiry. Generating a new code cancels the previous pending request.
 
-Both computers must support the current protocol for a new pairing. If you see **Update required**, update the older computer before pairing. Previously approved connections continue to work. See the [desktop pairing protocol](protocol-compatibility.md#电脑间配对) for details.
+Both computers must support the two-step verification exchange to pair. A newer controller shows **Update required** when it detects an older sharing computer. An older controller may show a generic pairing failure. Update both computers and generate a fresh code to pair. Previously approved connections continue to work. See the [desktop pairing protocol](protocol-compatibility.md#电脑间配对) for details.
 
 Subsequent connections pin the persistent device certificate. Identity changes require pairing again. Private keys and grants live in restricted files inside the current Stable/Dev data directory. Codes remain in memory.
 
@@ -61,7 +61,7 @@ Remote catalogs and loaded transcripts remain in the viewing app's process memor
 
 The catalog includes registered workspace names, paths, and status, along with session titles, agents, timestamps, message counts, read status, and available Git branch and worktree details. Primary checkout paths and worktree details are shared only within registered workspaces. Links to parent sessions or fork sources are omitted when those sessions are absent from the catalog.
 
-When you reach the bottom of the current history, the viewing app automatically checks which result is covered. Once confirmed, it marks that session read on the sharing computer. Manual read or unread marks also sync when supported. For sessions whose read status comes from Codex, the update also changes the native Codex mark on the sharing computer.
+When the connection is online and the session supports read-status sync, reaching the bottom of the history in the active window prompts the viewing app to check which result is covered. Once confirmed, it marks that session read on the sharing computer. Manual read or unread marks also sync when supported. For sessions whose read status comes from Codex, the update also changes the native Codex mark on the sharing computer.
 
 ### Network and limits
 

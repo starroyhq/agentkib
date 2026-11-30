@@ -319,47 +319,176 @@ describe("MCP management scope and invalid entries", () => {
     },
   );
 
-  it("deletes the bad duplicate by row without changing the same-ID good entry or private file", () => {
+  it.each([false, true])(
+    "keeps the valid same-file duplicate and checks private ambiguity: %s",
+    (hasPrivateValues) => {
+      const f = fixture();
+      const projectFile = path.join(f.project, ".agentkib", "mcp.json");
+      const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
+      write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
+      const good = JSON.stringify({ ...f.config, command: "workspace-command" });
+      const broken = JSON.stringify({ ...f.config, transport: "nonsense" });
+      const preserved = '{ "transport": "invalid", "other": 1000000000000000001 }';
+      const publicBytes = `{"servers":[${broken},${good},${preserved}]}`;
+      write(projectFile, publicBytes);
+      const privateBytes = JSON.stringify({
+        servers: hasPrivateValues
+          ? [{ ...f.config, env: { PRIVATE_KEY: "fixture-value" }, local_values_only: true }]
+          : [],
+      });
+      write(privateFile, privateBytes);
+
+      const state = f.state();
+      expect(state.servers).toMatchObject([
+        {
+          config: { id: f.config.id, command: "workspace-command" },
+          inherited: false,
+          configured_env: [],
+        },
+      ]);
+      expect(f.manager.getPrivate(f.config.id, f.project)?.env).toEqual({});
+      expect(() =>
+        f.management.remove({ project: f.project, revision: state.revision, id: f.config.id }),
+      ).toThrow("Remove the unreadable MCP entry with this ID");
+      const entry = state.invalidServers!.find(({ id }) => id === f.config.id)!;
+      const request = { project: f.project, revision: state.revision, invalidKey: entry.key };
+      if (hasPrivateValues) {
+        expect(entry.canRemove).toBe(false);
+        expect(() =>
+          f.management.remove({ ...request, confirmPrivateValuesRemoval: true }),
+        ).toThrow("ambiguous private values");
+        expect(readFileSync(projectFile, "utf8")).toBe(publicBytes);
+        expect(f.manager.getPrivate(f.config.id, f.project)?.env).toEqual({});
+      } else {
+        expect(entry.canRemove).toBeUndefined();
+        const result = f.management.remove(request);
+        expect(result.servers).toMatchObject([
+          { config: { id: f.config.id, command: "workspace-command" } },
+        ]);
+        expect(readFileSync(projectFile, "utf8")).toBe(`{"servers":[${good},${preserved}]}`);
+      }
+      expect(readFileSync(privateFile, "utf8")).toBe(privateBytes);
+    },
+  );
+
+  it("requires confirmation to remove an orphan private row before recovering the global service", () => {
     const f = fixture();
+    const global = { ...f.config, command: "global-command" };
+    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [global] }));
     const projectFile = path.join(f.project, ".agentkib", "mcp.json");
     const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
-    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
-    const good = JSON.stringify({ ...f.config, command: "workspace-command" });
-    const broken = JSON.stringify({ ...f.config, transport: "nonsense" });
-    const preserved = '{ "transport": "invalid", "other": 1000000000000000001 }';
-    write(projectFile, `{"servers":[${broken},${good},${preserved}]}`);
-    const privateBytes = JSON.stringify({
-      servers: [{ ...f.config, env: { PRIVATE_KEY: "fixture-value" }, local_values_only: true }],
+    const publicBytes = JSON.stringify({ servers: [{ ...f.config, transport: "nonsense" }] });
+    const orphan = JSON.stringify({
+      ...f.config,
+      local_values_only: true,
+      env: { PRIVATE_KEY: "fixture-workspace-value" },
     });
+    const preserved = JSON.stringify({ ...f.config, id: "other" });
+    const privateBytes = `{"servers":[${orphan},${preserved}]}`;
+    write(projectFile, publicBytes);
     write(privateFile, privateBytes);
-
+    expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
     const state = f.state();
-    expect(state.servers).toMatchObject([
-      {
-        config: { id: f.config.id, command: "workspace-command" },
-        inherited: false,
-        configured_env: [],
-      },
-    ]);
-    expect(f.manager.getPrivate(f.config.id, f.project)?.env).toEqual({});
-    expect(() =>
-      f.management.remove({ project: f.project, revision: state.revision, id: f.config.id }),
-    ).toThrow("Remove the unreadable MCP entry with this ID");
-    const key = state.invalidServers?.find(
-      ({ id, configPath }) => id === f.config.id && configPath === projectFile,
-    )?.key;
-    const result = f.management.remove({
-      project: f.project,
-      revision: state.revision,
-      invalidKey: key,
-    });
-    expect(result.servers).toMatchObject([
-      { config: { id: f.config.id, command: "workspace-command" } },
-    ]);
-    expect(readFileSync(projectFile, "utf8")).toBe(`{"servers":[${good},${preserved}]}`);
+    const entry = state.invalidServers![0]!;
+    expect(entry).toMatchObject({ id: f.config.id, removesPrivateValues: true });
+    expect(entry.canRemove).toBeUndefined();
+    expect(JSON.stringify(state)).not.toContain("fixture-workspace-value");
+
+    const request = { project: f.project, revision: state.revision, invalidKey: entry.key };
+    expect(() => f.management.remove(request)).toThrow("requires confirming its private values");
+    expect(readFileSync(projectFile, "utf8")).toBe(publicBytes);
     expect(readFileSync(privateFile, "utf8")).toBe(privateBytes);
-    expect(f.management.state().invalidServers).toBeUndefined();
+    const reconciled = f.management.remove({ ...request, confirmPrivateValuesRemoval: true });
+    expect(reconciled.invalidServers).toBeUndefined();
+    expect(readFileSync(privateFile, "utf8")).toBe(`{"servers":[${preserved}]}`);
+    expect(f.manager.getPrivate(f.config.id, f.project)).toMatchObject({
+      command: "global-command",
+      env: {},
+    });
   });
+
+  it("does not reveal a same-ID base by removing a private override with a competing values row", () => {
+    const f = fixture();
+    const projectPublic = path.join(f.project, ".agentkib", "mcp.json");
+    const projectPrivate = path.join(f.project, ".agentkib", "mcp.local.json");
+    write(
+      projectPublic,
+      JSON.stringify({ servers: [{ ...f.config, command: "project-command" }] }),
+    );
+    const privateBytes = JSON.stringify({
+      servers: [
+        { ...f.config, transport: "nonsense" },
+        { ...f.config, local_values_only: true, env: { PRIVATE_KEY: "fixture-private-value" } },
+      ],
+    });
+    write(projectPrivate, privateBytes);
+    expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
+    const state = f.state();
+    const entry = state.invalidServers![0]!;
+    expect(entry).toMatchObject({ canRemove: false, configPath: projectPrivate });
+    expect(() =>
+      f.management.remove({
+        project: f.project,
+        revision: state.revision,
+        invalidKey: entry.key,
+        confirmPrivateValuesRemoval: true,
+      }),
+    ).toThrow("ambiguous private values");
+    expect(readFileSync(projectPrivate, "utf8")).toBe(privateBytes);
+    expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
+  });
+
+  it.each([false, true])(
+    "repairs a global private row only when it cannot change the owner of workspace values: %s",
+    (valuesOnly) => {
+      const f = fixture();
+      write(
+        path.join(f.home, ".agentkib", "mcp.json"),
+        JSON.stringify({ servers: [{ ...f.config, command: "global-command" }] }),
+      );
+      const globalPrivate = path.join(f.home, ".agentkib", "mcp.local.json");
+      const bytes = JSON.stringify({
+        servers: [
+          {
+            ...f.config,
+            transport: "nonsense",
+            ...(valuesOnly ? { local_values_only: true } : {}),
+          },
+        ],
+      });
+      write(globalPrivate, bytes);
+      write(
+        path.join(f.project, ".agentkib", "mcp.local.json"),
+        JSON.stringify({
+          servers: [
+            {
+              ...f.config,
+              command: "global-command",
+              local_values_only: true,
+              env: { PRIVATE_KEY: "fixture-workspace-value" },
+            },
+          ],
+        }),
+      );
+      expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
+      const state = f.management.state();
+      const entry = state.invalidServers![0]!;
+      const request = { revision: state.revision, invalidKey: entry.key };
+      if (valuesOnly) {
+        expect(entry.canRemove).toBeUndefined();
+        f.management.remove(request);
+        expect(f.manager.getPrivate(f.config.id, f.project)).toMatchObject({
+          command: "global-command",
+          env: { PRIVATE_KEY: "fixture-workspace-value" },
+        });
+      } else {
+        expect(entry.canRemove).toBe(false);
+        expect(() => f.management.remove(request)).toThrow("ambiguous private values");
+        expect(readFileSync(globalPrivate, "utf8")).toBe(bytes);
+        expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
+      }
+    },
+  );
 
   it("keeps an unreadable workspace override from running the same-ID global service", async () => {
     const f = nativeProvenanceFixture();

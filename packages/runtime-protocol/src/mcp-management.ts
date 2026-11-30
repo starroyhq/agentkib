@@ -52,6 +52,10 @@ export interface McpInvalidEntry {
   scope: "global" | "workspace";
   configPath: string;
   reason: "mcp-invalid-server";
+  /** Omitted when this row can be safely removed. */
+  canRemove?: false;
+  /** The same-scope private values must be removed in the same confirmed operation. */
+  removesPrivateValues?: true;
 }
 export interface McpInvalidEntryTarget {
   project?: string;
@@ -60,7 +64,7 @@ export interface McpInvalidEntryTarget {
 }
 export type McpRemoveRequest =
   | { project?: string; revision: string; id: string }
-  | McpInvalidEntryTarget;
+  | (McpInvalidEntryTarget & { confirmPrivateValuesRemoval?: true });
 export interface McpManagementState {
   revision: string;
   servers: McpManagedEntry[];

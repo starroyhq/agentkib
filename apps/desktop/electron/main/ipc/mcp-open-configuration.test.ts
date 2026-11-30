@@ -1,4 +1,3 @@
-import type { IpcMainInvokeEvent } from "electron";
 import { shell } from "electron";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,8 +6,7 @@ import type { McpManagementState } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RUNTIME_METHODS } from "../../generated/runtime-protocol";
 import { mcpRemove } from "./mcp-management-validation";
-import { registerMcpOpenConfigurationIpc } from "./mcp-open-configuration";
-import type { TrustedIpcHandler } from "./registrar";
+import { openMcpConfiguration } from "./mcp-open-configuration";
 
 vi.mock("electron", () => ({ shell: { openPath: vi.fn(async () => "") } }));
 
@@ -23,7 +21,6 @@ afterEach(async () => {
 
 const revision = "config-revision";
 const invalidKey = "public:0";
-const event = {} as IpcMainInvokeEvent;
 
 async function fixture() {
   const configDirectory = path.join(directory, ".agentkib");
@@ -38,19 +35,16 @@ async function fixture() {
     ],
   };
   const request = vi.fn(async (_method: string, _params: unknown) => state);
-  let invoke!: TrustedIpcHandler;
-  registerMcpOpenConfigurationIpc(
-    (_channel, handler) => (invoke = handler),
-    () => ({
-      request: async <T>(method: string, params: unknown) => (await request(method, params)) as T,
-    }),
-  );
+  const runtime = {
+    request: async <T>(method: string, params: unknown) => (await request(method, params)) as T,
+  };
+  const invoke = (input: unknown) => openMcpConfiguration(runtime, input);
   return { configPath, invoke, request };
 }
 
 it("opens the current registered config by scoped row identity", async () => {
   const { configPath, invoke, request } = await fixture();
-  await invoke(event, { project: directory, revision, invalidKey });
+  await invoke({ project: directory, revision, invalidKey });
   expect(request).toHaveBeenCalledExactlyOnceWith(RUNTIME_METHODS.mcpManagementState, {
     project: directory,
   });
@@ -59,19 +53,15 @@ it("opens the current registered config by scoped row identity", async () => {
 
 it("rejects stale and mismatched records, renderer paths, and replaced config links", async () => {
   const { configPath, invoke } = await fixture();
-  await expect(
-    invoke(event, { project: directory, revision: "stale", invalidKey }),
-  ).rejects.toThrow();
-  await expect(invoke(event, { revision, invalidKey })).rejects.toThrow();
-  await expect(
-    invoke(event, { project: directory, revision, invalidKey, configPath }),
-  ).rejects.toThrow();
+  await expect(invoke({ project: directory, revision: "stale", invalidKey })).rejects.toThrow();
+  await expect(invoke({ revision, invalidKey })).rejects.toThrow();
+  await expect(invoke({ project: directory, revision, invalidKey, configPath })).rejects.toThrow();
 
   await rm(configPath);
   const other = path.join(directory, "other.json");
   await writeFile(other, "{}");
   await symlink(other, configPath);
-  await expect(invoke(event, { project: directory, revision, invalidKey })).rejects.toThrow();
+  await expect(invoke({ project: directory, revision, invalidKey })).rejects.toThrow();
   expect(shell.openPath).not.toHaveBeenCalled();
 });
 
@@ -86,6 +76,16 @@ it("admits exactly one removal selector and rejects file paths", () => {
     revision,
     invalidKey,
   });
+  expect(mcpRemove({ revision, invalidKey, confirmPrivateValuesRemoval: true })).toEqual({
+    project: undefined,
+    revision,
+    invalidKey,
+    confirmPrivateValuesRemoval: true,
+  });
+  expect(() =>
+    mcpRemove({ revision, id: "ordinary", confirmPrivateValuesRemoval: true }),
+  ).toThrow();
+  expect(() => mcpRemove({ revision, invalidKey, confirmPrivateValuesRemoval: false })).toThrow();
   expect(() => mcpRemove({ revision, invalidKey, id: "ordinary" })).toThrow();
   expect(() => mcpRemove({ revision, invalidKey, configPath: "/another/mcp.json" })).toThrow();
 });

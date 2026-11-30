@@ -16,7 +16,7 @@ import { RUNTIME_METHODS } from "../../generated/runtime-protocol";
 import type { RuntimeHost } from "../runtime-host";
 import { createIpcRegistrar } from "./registrar";
 import { registerDiagnosticsIpc } from "./diagnostics";
-import { registerMcpOpenConfigurationIpc } from "./mcp-open-configuration";
+import { openMcpConfiguration } from "./mcp-open-configuration";
 import { verifiedCursorBridgeBundle } from "../cursor-bridge-bundle";
 import {
   skillDeploymentRequest,
@@ -541,7 +541,9 @@ export function registerRuntimeIpc({
     forward("agentkib:mcp:management-state", RUNTIME_METHODS.mcpManagementState, mcpScope);
     forward("agentkib:mcp:save-configuration", RUNTIME_METHODS.saveMcpConfiguration, mcpSave);
     forward("agentkib:mcp:remove-configuration", RUNTIME_METHODS.removeMcpConfiguration, mcpRemove);
-    registerMcpOpenConfigurationIpc(handle, runtime);
+    handle("agentkib:mcp:open-configuration", (_event, value) =>
+      openMcpConfiguration(runtime(), value),
+    );
     forward("agentkib:mcp:preview-import", RUNTIME_METHODS.previewMcpImport, mcpImportPreview);
     forward("agentkib:mcp:apply-import", RUNTIME_METHODS.applyMcpImport, mcpImportApply);
     forward(

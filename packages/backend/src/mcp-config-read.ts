@@ -133,7 +133,8 @@ export type McpSnapshot = { file: string; before: string | null };
 export type McpManagementDocument = McpSnapshot & {
   servers: McpServer[];
   indexes: Map<string, number>;
-  invalid: { id?: string; index: number }[];
+  rawIds: Map<string, { count: number; fullDefinitions?: number[]; privateOverlays?: number[] }>;
+  invalid: { id?: string; index: number; localValuesOnly: boolean }[];
   blockedIds: Set<string>;
   preserveRaw: boolean;
 };
@@ -164,28 +165,40 @@ export function readMcpManagementDocuments(snapshots: readonly McpSnapshot[]) {
       ...snapshot,
       servers: [],
       indexes: new Map(),
+      rawIds: new Map(),
       invalid: [],
       blockedIds: new Set(),
       preserveRaw: false,
     };
     documents.push(document);
-    const rows = managementRows(snapshot.before).map((row) => {
+    const rows = managementRows(snapshot.before).map((row, index) => {
+      const id = rawMcpId(row);
       const result = serverSchema.safeParse(row);
-      return {
-        id: rawMcpId(row),
-        server:
-          result.success && !serverValidationError(result.data, local, false)
-            ? result.data
-            : undefined,
-      };
+      const server =
+        result.success && !serverValidationError(result.data, local, false)
+          ? result.data
+          : undefined;
+      if (id !== undefined) {
+        let members = document.rawIds.get(id);
+        if (!members) document.rawIds.set(id, (members = { count: 0 }));
+        members.count++;
+        if (server && !server.local_values_only) (members.fullDefinitions ??= []).push(index);
+        if (local && server?.local_values_only) (members.privateOverlays ??= []).push(index);
+      }
+      const localValuesOnly =
+        !!row &&
+        typeof row === "object" &&
+        "local_values_only" in row &&
+        row.local_values_only === true;
+      return { id, server, localValuesOnly };
     });
     const counts = new Map<string, number>();
     for (const { server } of rows)
       if (server) counts.set(server.id, (counts.get(server.id) ?? 0) + 1);
-    for (const [index, { id, server }] of rows.entries()) {
+    for (const [index, { id, server, localValuesOnly }] of rows.entries()) {
       const rejectedOverlay = server?.local_values_only && rejectedPublicIds.has(server.id);
       if (!server || (counts.get(server.id) ?? 0) > 1) {
-        document.invalid.push({ id, index });
+        document.invalid.push({ id, index, localValuesOnly });
         if (id !== undefined) {
           if (!local) rejectedPublicIds.add(id);
           document.blockedIds.add(id);

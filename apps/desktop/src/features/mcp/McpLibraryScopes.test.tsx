@@ -19,8 +19,9 @@ vi.mock("@/core/api", () => ({
     probeMcpRuntime: vi.fn(),
   },
 }));
+const { confirm } = vi.hoisted(() => ({ confirm: vi.fn() }));
 vi.mock("@/components/AppDialogProvider", () => ({
-  useAppDialogs: () => ({ confirm: vi.fn().mockResolvedValue(true) }),
+  useAppDialogs: () => ({ confirm }),
 }));
 vi.mock("./McpServiceEditor", () => ({
   newMcpDraft: () => ({ json: "{}", secrets: { env: {}, headers: {} } }),
@@ -78,6 +79,7 @@ function show(scope = "__all_scopes__", workspaces = [workspace]) {
 beforeEach(async () => {
   await initializeI18n("en-US");
   vi.resetAllMocks();
+  confirm.mockResolvedValue(true);
   vi.mocked(api.probeMcpRuntime).mockResolvedValue([]);
   vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
     revision: project ? "project-revision" : "global-revision",
@@ -228,6 +230,55 @@ it("opens and removes a specific unreadable row without affecting a readable ser
   expect(api.removeMcpConfiguration).toHaveBeenCalledExactlyOnceWith(target);
   expect(screen.getByText("Global service")).toBeVisible();
   expect(screen.getByText("Project service")).toBeVisible();
+});
+
+it("hides ambiguous removal and explicitly confirms removing linked private values", async () => {
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
+    revision: project ? "workspace-revision" : "global-revision",
+    servers: [],
+    invalidServers: [
+      {
+        key: "unreadable",
+        id: project ? "workspace-unreadable" : "global-unreadable",
+        scope: project ? "workspace" : "global",
+        configPath: "/fixture/.agentkib/mcp.json",
+        reason: "mcp-invalid-server",
+        ...(project ? { removesPrivateValues: true } : { canRemove: false }),
+      },
+    ],
+  }));
+  vi.mocked(api.removeMcpConfiguration).mockResolvedValue({ revision: "removed", servers: [] });
+  show();
+
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("button", { name: "More actions for global-unreadable" }),
+  );
+  expect(await screen.findByRole("menuitem", { name: "Open Configuration" })).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: "Remove" })).toBeNull();
+  await user.keyboard("{Escape}");
+
+  const projectMenu = await screen.findByRole("button", {
+    name: "More actions for workspace-unreadable",
+  });
+  confirm.mockResolvedValueOnce(false);
+  await user.click(projectMenu);
+  await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+  expect(confirm).toHaveBeenCalledWith(
+    expect.objectContaining({
+      description: expect.stringContaining("private values"),
+    }),
+  );
+  expect(api.removeMcpConfiguration).not.toHaveBeenCalled();
+
+  await user.click(projectMenu);
+  await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+  expect(api.removeMcpConfiguration).toHaveBeenCalledExactlyOnceWith({
+    project: workspace.path,
+    revision: "workspace-revision",
+    invalidKey: "unreadable",
+    confirmPrivateValuesRemoval: true,
+  });
 });
 
 it("keeps the global and eight workspace reads within the same concurrency limit", async () => {

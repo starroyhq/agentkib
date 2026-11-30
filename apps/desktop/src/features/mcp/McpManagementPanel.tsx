@@ -240,19 +240,28 @@ export function McpManagementPanel({
   function openInvalidConfiguration(target: McpInvalidEntryTarget) {
     void run(() => api.openMcpConfiguration(target), "mcp.manage.openConfigurationFailed");
   }
-  function removeInvalidConfiguration(target: McpInvalidEntryTarget, name: string) {
+  function removeInvalidConfiguration(
+    target: McpInvalidEntryTarget,
+    name: string,
+    removesPrivateValues: boolean,
+  ) {
     void run(async () => {
       if (
         !(await dialogs.confirm({
           title: tr("mcp.manage.removeNamedTitle", { name }),
-          description: scopeName(target.project),
+          description: removesPrivateValues
+            ? tr("mcp.manage.removeConfirm", { name })
+            : scopeName(target.project),
           confirmLabel: tr("common.remove"),
           tone: "destructive",
         }))
       )
         return;
       if (!alive.current) return;
-      await api.removeMcpConfiguration(target);
+      await api.removeMcpConfiguration({
+        ...target,
+        ...(removesPrivateValues ? { confirmPrivateValuesRemoval: true } : {}),
+      });
       if (alive.current) await refresh();
     }, "mcp.manage.removeConfigurationFailed");
   }

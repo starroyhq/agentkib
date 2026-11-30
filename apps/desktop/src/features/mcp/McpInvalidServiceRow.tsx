@@ -24,7 +24,7 @@ export function McpInvalidServiceRow({
   scopeName: string;
   busy: boolean;
   onOpen: (target: McpInvalidEntryTarget) => void;
-  onRemove: (target: McpInvalidEntryTarget, name: string) => void;
+  onRemove: (target: McpInvalidEntryTarget, name: string, removesPrivateValues: boolean) => void;
 }) {
   const { tr } = useI18n();
   const status = tr("mcp.manage.invalidServer");
@@ -51,14 +51,18 @@ export function McpInvalidServiceRow({
             <DropdownMenuItem disabled={busy} onClick={() => onOpen(target)}>
               {tr("mcp.manage.openConfiguration")}
             </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              variant="destructive"
-              disabled={busy}
-              onClick={() => onRemove(target, name)}
-            >
-              {tr("common.remove")}
-            </DropdownMenuItem>
+            {entry.canRemove !== false && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => onRemove(target, name, entry.removesPrivateValues === true)}
+                >
+                  {tr("common.remove")}
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </td>

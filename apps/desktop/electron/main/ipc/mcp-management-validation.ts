@@ -73,8 +73,17 @@ export function mcpInvalidEntryTarget(value: unknown): McpInvalidEntryTarget {
   };
 }
 export function mcpRemove(value: unknown): McpRemoveRequest {
-  const input = object(value, ["project", "revision", "id", "invalidKey"]);
-  if ("invalidKey" in input) return mcpInvalidEntryTarget(input);
+  const input = requireObject(value, "MCP request");
+  if ("invalidKey" in input) {
+    const { confirmPrivateValuesRemoval, ...target } = input;
+    if (confirmPrivateValuesRemoval !== undefined && confirmPrivateValuesRemoval !== true)
+      throw new TypeError("Invalid MCP private values removal confirmation");
+    return {
+      ...mcpInvalidEntryTarget(target),
+      ...(confirmPrivateValuesRemoval ? { confirmPrivateValuesRemoval } : {}),
+    };
+  }
+  object(input, ["project", "revision", "id"]);
   return {
     project: optionalString(input.project, "project"),
     revision: requireString(input.revision, "revision"),

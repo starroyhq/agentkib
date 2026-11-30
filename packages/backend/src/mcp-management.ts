@@ -97,7 +97,13 @@ const saveSchema = scopeSchema
   .strict();
 const removeSchema = z.union([
   scopeSchema.extend({ revision: z.string(), id: z.string() }).strict(),
-  scopeSchema.extend({ revision: z.string(), invalidKey: z.string() }).strict(),
+  scopeSchema
+    .extend({
+      revision: z.string(),
+      invalidKey: z.string(),
+      confirmPrivateValuesRemoval: z.literal(true).optional(),
+    })
+    .strict(),
 ]);
 const previewSchema = scopeSchema
   .extend({
@@ -147,23 +153,73 @@ const encode = (servers: McpServer[]) =>
   ) + "\n";
 const MAX_INVALID_SERVER_ROWS = 128;
 
+type InvalidRemoval = {
+  allowed: boolean;
+  privateOverlay?: { document: McpManagementDocument; index: number };
+};
+
+function invalidRemoval(
+  scope: Scope,
+  publicDocument: McpManagementDocument,
+  localDocument: McpManagementDocument,
+  source: McpManagementDocument,
+  { id, index, localValuesOnly }: McpManagementDocument["invalid"][number],
+): InvalidRemoval {
+  if (id === undefined) return { allowed: true };
+  const local = localDocument.rawIds.get(id);
+  const publicRows = publicDocument.rawIds.get(id);
+  const overlays = local?.privateOverlays ?? [];
+  const knownPublicBase = Boolean(publicRows?.fullDefinitions?.length);
+  const survivingDefinition = source.rawIds
+    .get(id)
+    ?.fullDefinitions?.some((position) => position !== index);
+  // Other workspaces may have values for this ID. A global repair must not reveal
+  // a different owner to their overlays. Removing a values row can restore the same owner.
+  const changesGlobalOwner =
+    scope.project === null &&
+    source.blockedIds.has(id) &&
+    (survivingDefinition || (source === localDocument && !localValuesOnly && knownPublicBase));
+  if (changesGlobalOwner) return { allowed: false };
+  if (source === localDocument) {
+    // Repair must not let a surviving private row bind to the newly revealed base.
+    return { allowed: !overlays.some((position) => position !== index) };
+  }
+  if (!overlays.length) return { allowed: true };
+  // A single broken definition and a single values row in the same scope can be
+  // removed together. With another potential owner the user must edit the file.
+  if (local?.count !== 1 || publicRows?.count !== 1) return { allowed: false };
+  return {
+    allowed: true,
+    privateOverlay: { document: localDocument, index: overlays[0]! },
+  };
+}
+
 function unreadableEntries(scope: Scope, documents: readonly McpManagementDocument[]) {
-  return documents
-    .slice(-2)
+  const publicDocument = documents.at(-2);
+  const localDocument = documents.at(-1);
+  if (!publicDocument || !localDocument) return [];
+  return [publicDocument, localDocument]
     .flatMap((document) =>
-      document.invalid.slice(0, MAX_INVALID_SERVER_ROWS).map(({ id, index }) => ({
-        document,
-        index,
-        entry: {
-          key: createHash("sha256")
-            .update(JSON.stringify([scope.revision, document.file, index]))
-            .digest("hex"),
-          ...(id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? { id } : {}),
-          scope: scope.project ? "workspace" : "global",
-          configPath: document.file,
-          reason: "mcp-invalid-server",
-        } satisfies McpInvalidEntry,
-      })),
+      document.invalid.slice(0, MAX_INVALID_SERVER_ROWS).map((row) => {
+        const { id, index } = row;
+        const removal = invalidRemoval(scope, publicDocument, localDocument, document, row);
+        return {
+          document,
+          index,
+          removal,
+          entry: {
+            key: createHash("sha256")
+              .update(JSON.stringify([scope.revision, document.file, index]))
+              .digest("hex"),
+            ...(id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? { id } : {}),
+            scope: scope.project ? "workspace" : "global",
+            configPath: document.file,
+            reason: "mcp-invalid-server",
+            ...(!removal.allowed ? { canRemove: false as const } : {}),
+            ...(removal.privateOverlay ? { removesPrivateValues: true as const } : {}),
+          } satisfies McpInvalidEntry,
+        };
+      }),
     )
     .slice(0, MAX_INVALID_SERVER_ROWS);
 }
@@ -536,9 +592,21 @@ export class McpManagement {
       );
       if (!row || row.document.before === null)
         throw new Error("Unreadable MCP entry no longer exists");
-      this.#apply(scope, [
-        [row.document.file, editMcpConfigRow(row.document.before, row.index, null)],
-      ]);
+      if (!row.removal.allowed)
+        throw new Error("Unreadable MCP entry has ambiguous private values");
+      const outputs: [string, string][] = [];
+      if (row.removal.privateOverlay) {
+        if (!input.confirmPrivateValuesRemoval)
+          throw new Error(
+            "Removing the unreadable MCP entry requires confirming its private values",
+          );
+        const { document, index } = row.removal.privateOverlay;
+        if (document.before === null) throw new Error("Unreadable MCP entry no longer exists");
+        // Remove values before revealing any base in the public document.
+        outputs.push([document.file, editMcpConfigRow(document.before, index, null)]);
+      }
+      outputs.push([row.document.file, editMcpConfigRow(row.document.before, row.index, null)]);
+      this.#apply(scope, outputs);
       return this.state({ project: input.project });
     }
     const edit = editableDocuments(documents, input.id);

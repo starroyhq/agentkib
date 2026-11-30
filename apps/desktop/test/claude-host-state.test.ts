@@ -248,10 +248,10 @@ describe("terminal Project Agent report import", () => {
     store.importTerminalHandover(
       sessionId,
       {},
-      [{ id: second.reportId, text: "second\n\nthird", mergedIds: [third.reportId] }],
+      [{ id: third.reportId, text: third.text }],
       "device-a",
     );
-    const suffix = dispatch(store, sessionId);
+    const subsequent = dispatch(store, sessionId);
 
     const project = ({ requestId, input }: ClaudeHostWork) =>
       projectWorkerReports(directory, sessionId, {
@@ -266,13 +266,13 @@ describe("terminal Project Agent report import", () => {
         parts: [first.parts[0].meta, second.parts[0].meta],
       },
     });
-    expect(project(suffix)).toMatchObject({
+    expect(project(subsequent)).toMatchObject({
       content: "third",
       worker_reports: { reportId: third.reportId, parts: [third.parts[0].meta] },
     });
   });
 
-  it("joins waiting reports and recognizes retries after delivery, restart, and work pruning", async () => {
+  it("preserves imported IDs and recognizes retries after delivery and restart", async () => {
     const { directory, sessionId, store } = await fixture();
     const primary = randomUUID();
     const merged = randomUUID();
@@ -284,11 +284,13 @@ describe("terminal Project Agent report import", () => {
     store.addReport(sessionId, "device-a", "already waiting");
     store.importTerminalHandover(sessionId, {}, reports, "device-a");
     store.importTerminalHandover(sessionId, {}, reports, "device-a");
+    const anonymous = dispatch(store, sessionId);
+    expect(anonymous.input).toBe("already waiting");
+    store.complete(sessionId, anonymous.requestId, { success: true, usage: null });
     const work = dispatch(store, sessionId);
-    expect(work.input).toBe("already waiting\n\none\n\ntwo\n\nthree");
+    expect(work.input).toBe("one\n\ntwo\n\nthree");
+    expect(work.workerReportIds).toEqual([primary, merged, secondBatch]);
     store.complete(sessionId, work.requestId, { success: true, usage: null });
-    // Like retained-history pruning, remove the settled work, keeping the source receipts.
-    store.update(sessionId, (state) => (state.work = []));
 
     const restarted = new ClaudeHostStateStore(directory, randomUUID());
     restarted.importTerminalHandover(sessionId, {}, reports, "device-a");
@@ -301,42 +303,34 @@ describe("terminal Project Agent report import", () => {
     expect(restarted.next(sessionId)).toBeNull();
   });
 
-  it("imports only newly appended text when a prior handover could not acknowledge the bridge", async () => {
-    const { directory, sessionId, store } = await fixture();
-    const id = randomUUID();
-    const appended = randomUUID();
-    store.importTerminalHandover(sessionId, {}, [{ id, text: "first" }], "device-a");
-
-    const restarted = new ClaudeHostStateStore(directory, randomUUID());
-    const reports = [{ id, text: "first\n\nsecond", mergedIds: [appended] }];
-    restarted.importTerminalHandover(sessionId, {}, reports, "device-a");
-    restarted.importTerminalHandover(sessionId, {}, reports, "device-a");
-    expect(restarted.addReport(sessionId, "device-a", "second", appended)).toBe(true);
-    expect(restarted.read(sessionId).work.map(({ input }) => input)).toEqual(["first\n\nsecond"]);
-    expect(() =>
-      restarted.importTerminalHandover(sessionId, {}, [{ id, text: "unrelated" }], "device-a"),
-    ).toThrow("claude-terminal-report-unconfirmed");
-  });
-
   it("keeps separate batches at the managed merge limit and recognizes previously imported work", async () => {
     const { sessionId, store } = await fixture();
     const known = randomUUID();
     const merged = randomUUID();
     const prior = "a".repeat(16_000);
     const next = "b".repeat(16_000);
+    const nextId = randomUUID();
     store.update(sessionId, (state) => {
-      state.work.push(queued({ id: known, requestId: known, kind: "report", input: prior }));
+      state.work.push(
+        queued({
+          id: known,
+          requestId: known,
+          kind: "report",
+          input: prior,
+          workerReportIds: [known, merged],
+        }),
+      );
     });
     store.importTerminalHandover(
       sessionId,
       {},
       [
         { id: known, text: prior, mergedIds: [merged] },
-        { id: randomUUID(), text: next },
+        { id: nextId, text: next },
       ],
       "device-a",
     );
-    expect(store.addReport(sessionId, "device-a", "already imported", merged)).toBe(true);
+    expect(store.ownedTerminalReportIds(sessionId)).toEqual(new Set([known, merged, nextId]));
     expect(store.read(sessionId).work.map(({ input }) => input)).toEqual([prior, next]);
   });
 });

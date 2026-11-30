@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Older hosts acknowledged a report when taking it over.` | 0.37.2 接管时给待发汇报写过终端回执。交还先保存原批次，再删这些回执，恢复终端可领取。 | 0.37.2 与更新宿主轮流读取同一目录。 | 按 U45 保留至 0.38.0（含），并确认受支持的回退目标和保留记录均不会留下接管回执。 |
 | `packages/backend/src/agents/claude/claude-terminal-return-evidence.ts` | `Compatibility: Released records predating terminalReturn need durable evidence.` | 旧托管记录没有终端接回标记。读取同一会话的持久回执判断交还途径或交还后的终端派发，证据不足时保留已交还。 | v0.37.2 及以前写出的托管记录。 | 按 U45 保留至 0.38.0（含），确认仍支持的升级起点不会留下无标记的交还记录后移除。 |
 | `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
 | `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
@@ -99,7 +100,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-steering-receipts.ts` | `Recover the legacy receipt` | 为只记录主轮 UUID 的旧插话回执重建完成证据。只凭已接受的回执和原生回复的父链确认。 | 从 0.36.5 及以前升级的桌面数据，保留至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点已持久化各插话的完成证据，或不再需要回填旧记录。 |
 | `packages/backend/src/agents/claude/claude-steering-receipts.ts` | `A legacy fork cutoff` | 旧快照仅有主轮 UUID 时，保留由原生父链和已接受插话证明的分叉锚点。 | 从 0.36.5 及以前升级的桌面数据，保留至 0.38.0（含） | 0.38.0 之后，确认受支持的旧数据已包含等价的分叉证据，或升级起点已不产生这种快照。 |
 | `packages/backend/src/agents/claude/claude-schedule-recovery.ts` | `Compatibility: An older host cleared the pause without knowing the new stop flags.` | 首次读取旧版系统暂停队列时，已有且满 24 小时或时间不可信的用户输入暂缓。沿用版本 1 的暂停状态，0.37.2 忽略新增标记。旧版用户恢复后，新版清除残留的暂停标记。 | 可升级自或降级至 0.37.2 的桌面 | 按 U45 保留至 0.38.0（含），确认受支持的升级起点已完成旧队列迁移且不再降级到会忽略暂停标记的版本后移除。 |
-| `packages/backend/src/agents/claude/claude-host-state.ts` | `legacy` | `terminalReportReplay` 识别旧交接中工作项 ID 和请求 ID 相同的已导入汇报，核对设备归属并防止把同一汇报再次入队。 | 桌面至 0.38.0（含） | 0.38.0 之后，用受支持的升级起点核对 `terminalReportImports` 已能识别仍可能重放的汇报，重试不会重复入队。 |
+| `packages/backend/src/agents/claude/claude-host-state.ts` | `legacy` | `terminalReportReplay` 识别旧交接中工作项 ID 和请求 ID 相同的已导入汇报。托管内核对设备，跨路由核对会话和后台生成的汇报 ID，防止再次入队。 | 桌面至 0.38.0（含） | 0.38.0 之后，用受支持的升级起点核对 `terminalReportImports` 已能识别仍可能重放的汇报，重试不会重复入队。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Recover task sources from titles recorded by older hosts.` | 旧版派工只保存待用的标题。收到原生轮次开始时，用原请求 ID 回填任务来源，保留原有标题更新。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点都已写入任务来源，且旧版待用标题已结清后移除回填。 |
 | `packages/backend/src/orchestration-turn-sources.ts` | `Compatibility: Older ledgers may lack the worker task table until the first write.` | 旧库在首次写入前可能缺任务来源表。只读查询返回无新增来源，原有待用标题仍可读。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点或数据库初始化均已创建新表，验证冷读和升级后移除。 |
 | `packages/backend/src/orchestration-report-keys.ts` | `Import legacy report keys` | 将近期轮次键和编排记录里可核实的汇报键导入持久去重表，防止升级后把已汇报的轮次当成新轮次。 | 支持从 0.37.0 及以前版本升级的桌面数据，保留至 0.38.0（含） | 0.38.0 以后，核对所有受支持的升级起点及留存的项目都已导入去重键，再删除旧记录的导入和读时识别。 |

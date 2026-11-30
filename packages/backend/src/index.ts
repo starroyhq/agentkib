@@ -101,7 +101,10 @@ import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
-import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import {
+  ClaudeHostStateStore,
+  readManagedClaudeReportReplay,
+} from "./agents/claude/claude-host-state";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
@@ -216,7 +219,11 @@ import {
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
-import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  MessageLeadReports,
+  leadReportReceiptReader,
+} from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
@@ -979,17 +986,15 @@ export class TypeScriptBackend {
             devin(sessionId) ||
             antigravity(sessionId),
           async (sessionId, deviceId, text, ...admission) => {
-            const checkAdmission = () => {
-              const [canSend] = admission;
-              if (canSend && !canSend())
-                throw new LeadReportNotDispatched("report-authorization-changed");
-            };
+            const [canSend, reportId] = admission;
             if (
               claudeExecution(sessionId) !== "agentkib" &&
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true
             ) {
-              checkAdmission();
-              return this.#claudeBridge.queueReport(sessionId, text, admission[1]);
+              if (canSend && !canSend())
+                throw new LeadReportNotDispatched("report-authorization-changed");
+              const prior = readManagedClaudeReportReplay(dataDir, sessionId, reportId);
+              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
             }
             // A quit report can arrive before the session catalog initializes the providers.
             if (
@@ -1007,8 +1012,10 @@ export class TypeScriptBackend {
               return this.#dshLeadReports.send(sessionId, deviceId, text, ...admission);
             if (!leadOwner.hasManagedSession(sessionId))
               throw new LeadReportNotDispatched("session-unavailable");
-            checkAdmission();
-            return leadOwner.queueReport(sessionId, deviceId, text, admission[1]);
+            if (canSend && !canSend())
+              throw new LeadReportNotDispatched("report-authorization-changed");
+            const prior = this.#claudeBridge?.reportReceipt(sessionId, reportId);
+            return prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId);
           },
           (sessionId) =>
             leadOwner.queuedReports(sessionId) +
@@ -1139,6 +1146,7 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
             drainReturnedReports: (sessionId, save) =>
               claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {
@@ -2532,10 +2540,7 @@ export class TypeScriptBackend {
   /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
@@ -2553,10 +2558,7 @@ export class TypeScriptBackend {
   /** Reports for DeepSeek Harness Project Agents, sent through the DSH bridge's own controls. */
   #dshLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: async (sessionId) => {
       if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
       return this.#dshBridge.live(sessionId, true);

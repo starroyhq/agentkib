@@ -839,8 +839,8 @@ export class WebAccessService {
     if (this.options.sharedControl) this.options.sharedControl.admission = value;
     else this.controlAdmission = value;
   }
-  private get binding() {
-    return `${HOSTED_ORIGIN}|http://${this.config.lanAddress}:${this.config.port}`;
+  private lanBinding(config = this.config) {
+    return `${HOSTED_ORIGIN}|http://${config.lanAddress}:${config.port}`;
   }
   private get addresses() {
     return (this.options.addresses ?? lanAddresses)();
@@ -1181,7 +1181,10 @@ export class WebAccessService {
         // An unreadable subscription only stops notifications; the phone subscribes again.
         const credentials = saved.credentials
           .filter((c) =>
-            isStoredCredential(c, this.options.mode === "lan" ? this.binding : undefined),
+            isStoredCredential(
+              c,
+              this.options.mode === "lan" ? this.lanBinding(config) : undefined,
+            ),
           )
           .map((credential) =>
             credential.push !== undefined && !validPushSubscription(credential.push)
@@ -2163,7 +2166,7 @@ export class WebAccessService {
         if (this.credentials.length >= 128) throw new Error(REMOTE_ERROR_CODES.deviceLimit);
         const credential: Credential = {
           hash,
-          ...(this.options.mode === "lan" ? { binding: this.binding } : {}),
+          ...(this.options.mode === "lan" ? { binding: this.lanBinding() } : {}),
           ...(this.accountLoginRequired() ? { account: { ...browser.account! } } : {}),
           expiresAt: Date.now() + MAX_AGE,
           device: {

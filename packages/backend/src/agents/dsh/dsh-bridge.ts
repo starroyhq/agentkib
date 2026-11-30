@@ -24,6 +24,7 @@ import {
   DSH_BRIDGE_PROTOCOL,
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
+  sessionMessageFits,
   sessionProviderDeclaration,
   type ConversationQuestionnaire,
   type DshBridgeAgentPreset,
@@ -519,7 +520,7 @@ const resultSchema = z
 const promptContentSchema = z
   .array(
     z.union([
-      z.object({ type: z.literal("text"), text: z.string().max(16_384) }).strict(),
+      z.object({ type: z.literal("text"), text: z.string().refine(sessionMessageFits) }).strict(),
       z
         .object({
           type: z.literal("image"),
@@ -4175,12 +4176,7 @@ export class DshBridge {
       if (this.#inflight.has(id)) throw new Error("session-busy");
       const text = (): string => {
         const input = value.text ?? value.input;
-        if (
-          typeof input !== "string" ||
-          !input.trim() ||
-          input.length > 16_000 ||
-          Buffer.byteLength(input) > 16_384
-        )
+        if (typeof input !== "string" || !input.trim() || !sessionMessageFits(input))
           throw new Error("invalid-text-input");
         return input;
       };

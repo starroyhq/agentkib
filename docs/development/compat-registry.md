@@ -10,8 +10,34 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `Scoped capability compatibility for paired devices with a workspace allowlist.` | 逐项授权设备的 `GET /managed/capabilities` 和 `GET /codex/capabilities` 统一使用原有核权及回包，范围外的已知 Codex 会话仍返回 HTTP 200 和置灰能力。 | 依赖这一回包显示控件的已配对旧 Web 和手机。 | 最低受支持的 Web 和手机版本均能将能力读取的 403 `workspace_not_authorized` 显示为全部置灰后，切到带声明的读取并移除两道结构测试的例外。若逐项授权档位先退役，一并删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-scope-routes.test.ts` | `approveLegacyBrowser` | 用旧浏览器配对形状核对回包，包含旧手机依赖的空终止流。 | 仍支持连接的旧配对记录和旧手机 | 确认支持范围内的客户端不再依赖旧流握手后移除该夹具。 |
+| `packages/runtime-protocol/src/session-message.ts` | `legacyBytes` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/runtime-protocol/src/session-message.ts` | `legacyCharacters` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyCharacters` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-limits.generated.js` | `legacyBytes` | 为独立安装的 Claude 插件生成较小消息预算。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-limits.generated.js` | `legacyCharacters` | 为独立安装的 Claude 插件生成较小消息预算。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-input.js` | `legacyBytes` | 旧主机或租约未协商长消息时明确拒绝超限命令。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/claude-bridge-plugin/hooks/message-input.js` | `legacyCharacters` | 旧主机或租约未协商长消息时明确拒绝超限命令。 | 未协商长消息的主机和插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `apps/desktop/test/claude-bridge-runtime.test.ts` | `legacyBytes` | 验证未协商的桥接租约仍限制输入。 | 旧 Claude 桥接插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyBytes` | 旧桥接租约只接受原来的字符和字节预算。 | 未协商长消息的 Claude 插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/codex/session-provider.ts` | `legacyBytes` | 跟随 Codex App 的原生 IPC 保留原有文本和帧预算。 | 使用 Codex App IPC 的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `legacyBytes` | 验证宿主尊重会话声明的旧字节预算。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
+| `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
+| `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
+| `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyCharacters` | 核对桌面原生会话在派发前遵守旧字符预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyBytes` | 验证纯文本和带附件的正文共用原生字节预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
+| `apps/desktop/test/dsh-bridge.test.ts` | `legacyCharacters` | 验证纯文本和带附件的正文共用原生字符预算。 | 使用现有 DSH 桥接插件的会话 | DSH 通道支持扩展预算后更新用例。 |
 | `packages/runtime-protocol/remote-contract.json` | `Legacy live fields remain available` | `live.state` 是协商后的新增字段。旧宿主、客户端及未接线的 Provider 继续使用既有实时状态和能力字段。 | 未声明或未识别 v1 的受支持桌面、配对 Web 和手机，以及未迁移的 Provider | 所有受支持的宿主、Provider 和客户端均已迁移，并核对已载入的 Web、手机及冷启动后，再移除旧字段的读取适配。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Hosts outside the negotiated version still use the legacy session fields.` | 未协商版本或未在覆盖表内的 Provider 保留既有字段。已覆盖 Provider 的状态校验失败时，写入保持停用。 | 仍受支持的旧宿主、未接线 Provider，以及使用不同状态版本的客户端 | 确认全部受支持的版本组合均能在同一 Provider 上协商完整状态，且已核对混合 Provider 和快照丢失的路径后，再移除旧字段的读取分支。 |
 | `packages/runtime-protocol/src/session-state-negotiation.ts` | `Claude managed reconciliation on the legacy live snapshot and state patches.` | 在旧实时消息的共享类型中声明可选的 `reconciliation`。旧宿主没有此字段时，客户端仍可读取其他实时字段。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 下列旧快照和增量的投影均已移除，受支持客户端仅从协商后的状态读取核对结论后，删除可选声明。 |
@@ -20,6 +46,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-reconciliation-state.ts` | `Compatibility: Project Claude recovery in the legacy capability fields.` | 保留 `features.reconcile` 的可用性和原因，按各自条件投影 `features["end-process"]` 和 `features["recovery-fork"]`，供旧端读取恢复操作。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 所有受支持客户端都改用 v1 的 `recoveries` 和对应 `controls`。复验各设备授权下单项、双项和禁用的组合后，删除旧能力的映射。 |
 | `packages/backend/src/orchestration-tool-results.ts` | `legacyPanelStopReason` | 停止 Worker 时，原生运行器已不可用仍使用旧 RPC `detail: project-agent-failed`，具体原因由 `reason: session-runner-unavailable` 返回。 | 仍读取旧 RPC 主码的项目 Agent 面板客户端，包括 0.36.4 | 所有受支持的面板已读取 `reason`，并核对旧主码的任何依赖已移除后，删除映射。 |
 | `apps/desktop/electron/main/quit-work-preview.ts` | `The catalog fallback can warn about work.` | 旧后台不提供退出预检时，从目录读取仍在运行的任务供用户确认。目录只用于提醒，续跑票据来自当前后台核验。 | 仍可连接未实现 `quitWork.prepare` 的同机后台版本 | 最早受支持后台均实现预检后，用空任务、读失败和旧后台夹具核对，再移除旧版 RPC 分支。 |
+| `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject catalog caller metadata.` | 共享后台未声明 `catalog-read-caller` 时省略调用方标签，保留原目录和授权参数。 | 未声明该能力的受支持共享后台，包括 0.37.1 | 所有受支持的共享后台都能读取调用方标签，且混合版本及重连测试确认后，移除兼容分支。 |
 | `apps/desktop/test/read-state-claude-history.test.ts` | `legacyReport` | 核对旧桥接插件以 `isMeta` 写入的汇报仍有独立原生轮次，且已读只能使用当前记录的回复。 | 可读取含旧桥接汇报的 Claude Code 记录的宿主 | 确认所有受支持的历史和导入来源均不再含这一形状后，移除配套识别和测试。 |
 | `apps/desktop/electron/main/application-data-dir.ts` | `migrateLegacyDataDirectory` | 正式桌面应用首次启动时将旧数据目录迁到当前目录，保留用户配置和历史。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已使用新目录，旧数据迁移已完成。 |
 | `packages/backend/src/store-migrations.ts` | `normalizeLegacyWorkspaceTimestamps` | 把旧 SQLite 工作区和来源记录的时间字段转成当前时间格式。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已完成 schema 10 的时间转换，并保留当前格式的建库流程。 |
@@ -40,6 +67,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-bridge.test.ts` | `CLAUDE_BRIDGE_COMPATIBILITY` | 验证主机只对当前连接中声明支持的终端插件公开 Worker 设置工具。 | 声明该功能的主机及支持连接的插件 | 终端桥不再需要逐连接协商 Worker 设置工具后移除对应夹具。 |
 | `packages/claude-bridge-plugin/tests/bridge.test.ts` | `CLAUDE_BRIDGE_COMPATIBILITY` | 验证新插件连接未声明 Worker 设置工具的主机时保留原工具集合。 | 0.5.10 插件与仍支持连接的主机 | 最低受支持的主机均提供 Worker 设置工具后移除对应夹具。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `Legacy lead readiness` | 旧终端插件只声明能注册工具，未确认当前工具清单已注册。保留角色资格和派工能力，就绪状态返回未知。 | 仍支持连接且不发送工具注册回执的 Claude 插件 | 核对最低受支持的插件会在每次桥接租约上发送注册回执后移除未知分支。 |
+| `packages/backend/src/agents/claude/claude-bridge-worker-starts.ts` | `#legacyQueueStart` | 终端未发送任务请求号时，仅将 AgentKib 发起的新一轮与同一轮的快照里唯一正在派发、且可对应原命令的排队任务关联。证据不足时保留标题。 | 私有协议 1，能发送来源字段但未携带任务请求号的 0.5.0 至 0.5.18 桥接插件 | 最低受支持插件都能为队列轮次发送原任务请求号后删除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Legacy host poll shape` | 旧主机未声明 `lead-tools-registration` 时保持原轮询字段。 | 仍支持连接且未声明工具注册回执的主机 | 核对最低受支持主机会协商并处理注册回执后移除降级。 |
 | `packages/backend/src/agents/claude/claude-question-history.ts` | `nativeAnswerFallback` | 结构化答案缺失时，用完整的 Claude 原生结果文本和同 ID 的原始题目恢复问答。 | AgentKib 支持读取的 Claude Code 会话记录 | 确认所有受支持的原生记录及导入来源都保存结构化答案后移除。 |
 | `packages/backend/src/control-receipt.ts` | `legacyPrepared` | 旧控制日志的 prepared 记录缺少设备或操作元数据时，仍提供未派发的凭据，供客户端核对请求。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认升级后的日志已处理旧记录，并核对远端消费者再移除回执形状。 |
@@ -70,6 +98,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/web/service.ts` | `legacyCodex` | 托管 Web 0.8.0 读取 `GET /codex/capabilities`、`/codex/queue`、`/codex/session-settings`、`/codex/goals`、`/codex/context-options`。当前 Web 仍使用队列、目标和上下文资源的旧读路径。 | 保留仍使用这些路径的托管 Web 构建，现网构建为 `91c3fb5f` | 逐条确认受支持的客户端已改用 `/managed/capabilities`、`/managed/queue`、`/managed/settings`、`/managed/goals`、`/managed/resources`。通过托管网页一起验证跨源预检、原有设备权限、Codex 队列可见范围和响应字段，再删除对应别名。 |
 | `apps/desktop/electron/main/web/service.ts` | `legacyOperation` | 托管 Web 0.8.0 的 Codex 界面使用 `POST /codex/{inspect,resume,steer,queue-add,queue-update,queue-delete,queue-reorder,queue-start,rename,archive,unarchive,fork,settings,goal-set,goal-pause,goal-resume,goal-clear}`。当前 Web 在局域网仍用 `queue-delete` 删除等待写锁的消息。保留现有传输和授权限制。 | 保留仍使用这些路径的托管 Web 构建，现网构建为 `91c3fb5f` | 逐条确认受支持的远程客户端迁到通用入口。对局域网单独验证队列删除的原有授权、跨源预检、请求去重和回执，再删除对应别名。 |
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyCatalogAgents037` | 对端未声明可解析的 Agent 时，只发 0.37 能读的目录行，避免新增来源导致整份目录解析失败。 | 仍受支持且未声明目录能力的桌面对端，含 0.37 | 所有受支持的控制端均为目录请求声明 Agent 清单，且经混合版本测试确认无需无声明格式后移除。 |
+| `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject new keys in the host envelope.` | 共享后台未声明目录展示或归属证明能力时，移除各自的主机标记，保留原目录请求。主机与旧后台配合时，远程读仍逐次发出。 | 未声明相应能力的受支持共享后台 | 所有受支持的共享后台都能读取两个标记并经混合版本回归确认后移除。 |
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyEventKinds037` | 对端未声明可解析的事件时，只发 0.37 能读的历史行，保留原分页游标。 | 仍受支持且未声明历史能力的桌面对端，含 0.37 | 所有受支持的控制端均为历史请求声明事件清单，且经混合版本分页测试确认无需无声明格式后移除。 |
 | `packages/backend/src/remote-tls.ts` | `LEGACY_HISTORY_ERROR_CODES` | 已配对电脑的 TLS v1 历史失败保留旧 `error`，细分原因通过可选的 `reason` 传递。 | 支持 TLS v1 的新旧桌面，含 0.36.4 及更早客户端 | 新的桌面协议主版本直接登记细分错误，且所有支持的对端都已迁出 TLS v1 后，移除旧线码和配对映射。 |
 | `packages/backend/src/remote-tls.ts` | `A legacy listener rejects the unknown begin operation` | 把旧共享端拒绝 `pair-begin` 的两个线码投影为「需要更新」。已配对读取与撤销继续使用原有线码。 | 仍支持与 0.37 及更早的共享端继续使用已有授权 | 所有支持的共享端都认识 `pair-begin` 后删除旧拒绝映射。 |

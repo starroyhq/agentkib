@@ -10,6 +10,7 @@ import {
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
+import * as managedLedger from "../../../packages/backend/src/managed-ledger";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
 import { compactionBoundaryEvent } from "../../../packages/backend/src/session-compaction-boundary";
@@ -171,6 +172,7 @@ async function fixture({
   };
   const receipts = {
     get: vi.fn(async () => state),
+    touchCatalogObservation: vi.fn(),
     update: vi.fn(async () => state),
     project: <T>(rows: T[]) => rows.map((item) => ({ ...item, readState: state })),
   };
@@ -559,6 +561,10 @@ it("keeps the catalog version across normal polling and refreshes changed Git fa
     "main",
   );
   const poll = { op: "catalog", ifCatalogVersion: first.catalogVersion };
+  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledWith(
+    expect.arrayContaining([expect.objectContaining({ id: f.sessionId })]),
+  );
+  f.receipts.touchCatalogObservation.mockClear();
   readIndex.mockClear();
   readCheckouts.mockClear();
   elapsed += 31_000;
@@ -569,6 +575,7 @@ it("keeps the catalog version across normal polling and refreshes changed Git fa
   });
   expect(readIndex).not.toHaveBeenCalled();
   expect(readCheckouts).toHaveBeenCalledOnce();
+  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledExactlyOnceWith();
 
   readCheckouts.mockClear();
   writeFileSync(head, "ref: refs/heads/topic\n");
@@ -582,6 +589,29 @@ it("keeps the catalog version across normal polling and refreshes changed Git fa
   ).toBe("topic");
   expect(readIndex).toHaveBeenCalledTimes(2);
 });
+
+it.each(["incomplete", "unavailable"] as const)(
+  "does not issue a version for a catalog with %s managed ownership",
+  async (failure) => {
+    const f = await fixture();
+    const readOwnership = vi.spyOn(managedLedger, "readManagedCatalogSnapshot");
+    if (failure === "incomplete") {
+      readOwnership.mockReturnValueOnce({ records: [], complete: false });
+    } else {
+      readOwnership.mockImplementationOnce(() => {
+        throw new Error("Synthetic ownership read failure");
+      });
+    }
+    const request = { op: "catalog", ifCatalogVersion: null };
+    const degraded = await f.request(request);
+    expect(degraded).not.toHaveProperty("catalogVersion");
+    expect(parseRemoteCatalog(degraded).sessions.map(({ id }) => id)).toEqual([f.sessionId]);
+
+    const recovered = await f.request(request);
+    expect(recovered).toHaveProperty("catalogVersion", expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(readOwnership).toHaveBeenCalledTimes(2);
+  },
+);
 
 it("returns a directory without a version when Git facts cannot be rechecked", async () => {
   const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);

@@ -93,3 +93,5 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 3. 两端各自计算六位校验数字。SHA-256 的输入依次是领域标记 `agentkib-peer-pairing-v2` 和一个零字节、发起端和共享端的证书 SHA-256 字节、发起端和共享端的随机字节。摘要的前八字节按大端无符号整数取模 1,000,000，补足六位。用户在两端比对数字后，由共享端批准。发起端仍用 `pair-status` 查询决定。
 
 双方均需支持这两个操作才能新配对。旧 `pair` 直接被拒。新发起端在 `pair-begin` 收到旧式的 `revoked` 或 `request-failed` 时返回 `REMOTE_PAIRING_UPDATE_REQUIRED`。协议没有旧流程回退。新失败以固定代码区分校验不符、次数耗尽、过期和配对码错误。共享端本地状态可用 `pairing_reason` 读取次数耗尽和过期。
+
+本机 IPC 在两轮交换期间可从 `status.outgoing_pairing` 按地址读到 `phase: "waiting-for-peer"`。交换完成后，发起端的 `pair` 回包带 `phase: "compare-digits"`、共享电脑名、校验数字和截止时间，原 `status: "pending"` 表示仍待批准。共享端通过 `status.pending[]` 读取同一个比对阶段。发起端到达批准期限时，连接状态为 `expired`，原因是 `REMOTE_PAIRING_TIMED_OUT`。共享端提前更换配对码导致原申请失效时，连接状态仍为 `expired`，原因是 `REMOTE_PAIRING_INVALID`。

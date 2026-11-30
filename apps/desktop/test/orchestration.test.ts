@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -469,11 +470,14 @@ describe("Worker roles", () => {
     const root = directory();
     const before = service(lanes, root);
     await assignWorker(before);
-    await before.call(LEAD, "worker_send", {
-      ...worker,
-      text: "Check the branch",
-      title: "Checks",
-    });
+    const sent = parse(
+      await before.call(LEAD, "worker_send", {
+        ...worker,
+        text: "Check the branch",
+        title: "Checks",
+      }),
+    );
+    before.registry.taskStarted(WORKER, sent.requestId);
     expect(parse(await before.call(LEAD, "worker_read", worker))).not.toHaveProperty("role");
     expect(() => before.setWorkerRole(LEAD, WORKER, role, ["w2"], "w1")).toThrow(
       "workspace_not_authorized",
@@ -749,6 +753,73 @@ describe("Project Agent worker settings", () => {
       reason: "worker-running",
     });
     expect(f.writeSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the same Claude model at max through either native catalog and reads it while running", async () => {
+    const f = await fixture("claude-code");
+    const resolvedModel = "claude-fable-5-2";
+    const idle = { status: "idle", runtimeBootId: "boot", revision: 3 };
+    f.lives.set(WORKER, idle);
+    let token = resolvedModel;
+    let selected: { model: string; effort?: string } = { model: "fable" };
+    const write = vi.fn(async (value: Record<string, unknown>) => {
+      selected = { model: String(value.model), effort: String(value.effort) };
+      return { accepted: true, requestId: value.requestId };
+    });
+    f.lanes.sessionSettings = async (value) =>
+      value.operation === "settings-state"
+        ? {
+            available: true,
+            revision: 3,
+            runtimeBootId: "boot",
+            selected,
+            current: { model: resolvedModel, effort: selected.effort ?? "max" },
+            models: [
+              {
+                id: token,
+                ...(token !== resolvedModel && { resolvedModel }),
+                name: "Fable 5.2",
+                efforts: ["low", "max"],
+              },
+            ],
+            writable: { model: true, effort: true },
+          }
+        : write(value);
+
+    expect(await f.call("worker_settings")).toMatchObject({
+      settings: { model: { id: "fable", label: "Fable 5.2" }, reasoningEffort: "max" },
+    });
+
+    for (const [catalogId, requested] of [
+      [resolvedModel, "fable"],
+      ["fable", resolvedModel],
+    ] as const) {
+      token = catalogId;
+      expect(
+        await f.call("worker_settings", { ...worker, modelId: requested, reasoningEffort: "max" }),
+      ).toMatchObject({ accepted: true });
+      expect(write).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model: token, effort: "max" }),
+      );
+    }
+
+    const running = { ...idle, status: "running", turnId: "turn", revision: 4 };
+    f.lives.set(WORKER, running);
+    const runningSettings = {
+      model: { id: resolvedModel, label: "Fable 5.2" },
+      reasoningEffort: "max",
+      editable: false,
+    };
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: runningSettings }],
+    });
+    expect(await f.call("worker_settings")).toMatchObject({ settings: runningSettings });
+    expect(await f.call("worker_settings", { ...worker, reasoningEffort: "low" })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-running",
+    });
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
@@ -3533,6 +3604,7 @@ describe("orchestration service", () => {
       }),
     );
     expect(sent).toMatchObject({ accepted: true, operation: "send" });
+    orchestration.registry.taskStarted(session, sent.requestId);
     expect(calls.at(-1)).toMatchObject({
       kind: "control",
       operation: "send",
@@ -3613,6 +3685,74 @@ describe("orchestration service", () => {
       "send:accepted",
       "stop:accepted",
     ]);
+  });
+
+  it("keeps the current task title until the exact queued Claude request starts", async () => {
+    const root = directory();
+    const hostState = new ClaudeHostStateStore(root, "boot");
+    const scheduled = new Map<string, string>();
+    const { lanes, lives } = host({
+      managed: async () => true,
+      control: async (request) => {
+        if (request.operation === "queue-add") {
+          const taskId = randomUUID();
+          scheduled.set(String(request.requestId), taskId);
+          hostState.update(String(request.sessionId), (state) => {
+            state.work.push({
+              id: randomUUID(),
+              requestId: taskId,
+              originRequestId: String(request.requestId),
+              deviceId: DEVICE,
+              originDeviceId: DEVICE,
+              kind: "queue",
+              status: "pending",
+              input: request.text,
+              requiresAttachments: false,
+              createdAt: new Date().toISOString(),
+              report: null,
+              usage: null,
+            });
+          });
+        }
+        return { accepted: true, controlOutcome: "accepted" };
+      },
+    });
+    const orchestration = service(lanes, root);
+    orchestration.designate(OWNER);
+    const session = await assignWorker(orchestration, "claude-other");
+    const send = async (title: string) =>
+      parse(
+        await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: title, title }),
+      );
+    const notify = (id: string, requestId: string) =>
+      orchestration.registry.taskStarted(id, requestId);
+    const first = await send("Current task");
+    expect(first).toMatchObject({ accepted: true, operation: "send" });
+    hostState.observeTaskStart(session, first.requestId, notify);
+    lives.set(session, {
+      status: "running",
+      turnId: first.requestId,
+      queueEnabled: true,
+      revision: 5,
+      runtimeBootId: "boot",
+    });
+    const removed = await send("Removed task");
+    const next = await send("Next task");
+    expect(removed).toMatchObject({ accepted: true, operation: "queue-add" });
+    expect(next).toMatchObject({ accepted: true, operation: "queue-add" });
+    hostState.update(session, (state) => {
+      state.work = state.work.filter((entry) => entry.originRequestId !== removed.requestId);
+    });
+    hostState.observeTaskStart(session, scheduled.get(removed.requestId)!, notify);
+    hostState.observeTaskStart(session, randomUUID(), notify);
+    const read = async () => parse(await orchestration.call(LEAD, "worker_list", {})).workers[0];
+    expect(await read()).toMatchObject({ title: "Current task" });
+
+    const resumed = new LeadRegistry(root, "boot-2");
+    hostState.observeTaskStart(session, scheduled.get(next.requestId)!, (id, requestId) =>
+      resumed.taskStarted(id, requestId),
+    );
+    expect(await read()).toMatchObject({ title: "Next task" });
   });
 
   it("does not dispatch a send after the person removes its worker during the live read", async () => {

@@ -149,6 +149,7 @@ function EmbeddedShell() {
                 locale={session.locale}
                 status={status}
                 reconnecting={session.streamReconnecting && !session.error}
+                live={session.live?.sessionId === session.selected ? session.live : undefined}
               />
             )}
             {session.access?.device?.files && (

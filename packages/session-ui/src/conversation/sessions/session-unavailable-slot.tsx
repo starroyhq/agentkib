@@ -164,11 +164,13 @@ export function SessionUnavailableSlot({
   );
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
-  const usageLimitScheduled =
-    selectedLive?.status === "idle" && selectedLive.usageLimit?.continueAt != null;
+  const usageLimitPause =
+    !schedule?.requiresReconcile &&
+    selectedLive?.status === "idle" &&
+    selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
-  const queuePaused = schedule?.paused === true && !usageLimitScheduled;
+  const queuePaused = schedule?.paused === true && !usageLimitPause;
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,

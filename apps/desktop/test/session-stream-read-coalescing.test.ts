@@ -1139,6 +1139,48 @@ describe("session stream snapshot reads", () => {
     history.resolve(snapshot());
   });
 
+  it("keeps a new running turn when an older reconciliation starts or settles", async () => {
+    const idle = {
+      sessionId: "session",
+      workspaceId: "workspace",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      status: "idle",
+      revision: 10,
+      stopEnabled: false,
+      reconciliation: null,
+    };
+    const history = deferred<Snapshot>();
+    const read = vi.fn(() => history.promise).mockResolvedValueOnce({ ...snapshot(), live: idle });
+    const { hub, notify } = createHub(read);
+    const current = await hub.subscribe("session");
+    const phase = (reconciliation: unknown) =>
+      hub.publish(
+        "session",
+        "state",
+        { reconciliation },
+        { ...idle, reconciliation },
+        undefined,
+        true,
+      );
+
+    phase({ phase: "reconciling" });
+    const running = { ...idle, status: "running", stopEnabled: true, revision: 12, turnId: "next" };
+    hub.publish("session", "state", running, running);
+    const opening = hub.subscribe("session");
+    phase({ phase: "reconciling" });
+    phase(null);
+    expect(notify.mock.calls.map(([event]) => event.payload)).toEqual([
+      { reconciliation: { phase: "reconciling" } },
+      running,
+      { reconciliation: { phase: "reconciling" } },
+      { reconciliation: null },
+    ]);
+    expect((await opening).events[0]?.payload.live).toEqual(running);
+    expect(hub.hasSubscribers(current.events[0]!.sessionId)).toBe(true);
+    history.resolve({ ...snapshot(), live: idle });
+  });
+
   it.each(["revoked", "moved"] as const)(
     "does not expose a guarded reconciliation seed when scope is %s during recheck",
     async (change) => {

@@ -317,6 +317,7 @@ export function claudeHasColdRecovery(
   dataDir: string,
   record: ClaudeRecord | null,
   bootId: string,
+  pendingScheduled?: () => boolean,
 ) {
   if (!record || record.released) return false;
   if (process.platform === "win32") return hasProvenClaudeSteeringReceipts(dataDir, record);
@@ -326,13 +327,17 @@ export function claudeHasColdRecovery(
     (record.snapshot.status !== "idle" && !record.fresh)
   )
     return true;
-  return readPendingManagedCommands(dataDir, record.id).some(
-    ({ evidence }) =>
-      claudeCommandKind(evidence) === "unclassified" ||
-      coldOrphanedReceipt(evidence, record, bootId) ||
-      (evidence?.executionMode === "claude-managed" &&
-        evidence.workspaceId === record.workspaceId &&
-        claudeCommandKind(evidence) !== "lease"),
+  return (
+    readPendingManagedCommands(dataDir, record.id).some(
+      ({ evidence }) =>
+        claudeCommandKind(evidence) === "unclassified" ||
+        coldOrphanedReceipt(evidence, record, bootId) ||
+        (evidence?.executionMode === "claude-managed" &&
+          evidence.workspaceId === record.workspaceId &&
+          claudeCommandKind(evidence) !== "lease"),
+    ) ||
+    ((process.platform === "darwin" || process.platform === "linux") &&
+      pendingScheduled?.() === true)
   );
 }
 
@@ -789,7 +794,7 @@ export async function runClaudeReconcile(
     started(live);
     let reason: string | undefined;
     if (live.status === "outcome-unknown" || hasPending()) {
-      const recovered = await recover(live).catch((error: unknown) => {
+      await recover(live).catch((error: unknown) => {
         if (
           !(error instanceof Error) ||
           ![
@@ -802,12 +807,13 @@ export async function runClaudeReconcile(
         reason = error.message;
         return false;
       });
-      if (recovered) live = await readLive();
+      live = await readLive();
     }
-    const reconciled = live.status === "idle" && !hasPending();
+    const pending = hasPending();
+    const reconciled = live.status === "idle" && !pending;
     const failure = reconciled ? null : (reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     settling = true;
-    settled(live, failure);
+    settled(live, pending || live.status === "outcome-unknown" ? failure : null);
     const result = {
       ...identity,
       accepted: true,

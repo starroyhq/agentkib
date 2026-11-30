@@ -43,6 +43,12 @@ function isReconciling(live: Record<string, unknown>): boolean {
   return isRecord(live.reconciliation) && live.reconciliation.phase === "reconciling";
 }
 
+function sameExecution(current: Record<string, unknown>, observed: Record<string, unknown>) {
+  return ["runtimeBootId", "executionMode", "sourceSessionId", "workspaceId"].every(
+    (key) => current[key] === observed[key],
+  );
+}
+
 export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
   if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
 }
@@ -572,6 +578,7 @@ export class SessionStreamHub {
     payload: Record<string, unknown>,
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
+    reconciliationOnly = false,
   ): void {
     const payloadLive =
       type === "state"
@@ -580,19 +587,23 @@ export class SessionStreamHub {
           ? payload.live
           : undefined;
     const state = live ?? payload;
-    const checking = type === "state" ? reconcilingSessionSnapshot(state) : undefined;
-    this.#updateOpening(sessionId, type, payload, state, checking);
+    this.#updateOpening(sessionId, type, payload, state, reconciliationOnly);
     for (const pending of this.#pendingScopes.get(sessionId) ?? []) {
       if (outsideWorkspace(pending.guard, live) || outsideWorkspace(pending.guard, payloadLive))
         pending.moved = true;
       if (!pending.moved && this.#currentScope(pending.guard))
-        this.#updateOpening(pending.key, type, payload, state, checking);
+        this.#updateOpening(pending.key, type, payload, state, reconciliationOnly);
     }
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
       if (!this.#acceptPublication(source, live, payloadLive)) continue;
+      // A check can outlive the snapshot it started with. Only its phase belongs
+      // on an established stream, where the runner is the source of live progress.
+      if (reconciliationOnly && !sameExecution(source.snapshot.live, state)) continue;
+      const current = reconciliationOnly ? { ...source.snapshot.live, ...payload } : live;
+      const checking = type === "state" && reconcilingSessionSnapshot(current ?? state);
       if (source.scope && checking) this.#snapshotReads.get(source.key)?.complete(checking);
-      this.#publishSource(sessionId, source, type, payload, live, textItem);
+      this.#publishSource(sessionId, source, type, payload, current, textItem);
     }
   }
 
@@ -601,12 +612,18 @@ export class SessionStreamHub {
     type: SessionStreamEvent["type"],
     payload: Record<string, unknown>,
     state: Record<string, unknown>,
-    checking?: Snapshot,
+    reconciliationOnly: boolean,
   ): void {
     const opening = this.#opening.get(key);
+    let observed = state;
+    if (reconciliationOnly) {
+      const current = this.#sources.get(key)?.snapshot.live ?? opening?.reconciliationLive;
+      if (current && !sameExecution(current, state)) return;
+      if (current) observed = { ...current, ...payload };
+    }
     if (opening && !this.#sources.has(key)) {
       if (type === "state" && Object.hasOwn(state, "reconciliation"))
-        opening.reconciliationLive = state;
+        opening.reconciliationLive = observed;
       if (
         type === "invalidate" &&
         Array.isArray(payload.domains) &&
@@ -614,6 +631,7 @@ export class SessionStreamHub {
       )
         opening.capabilitiesChanged = true;
     }
+    const checking = type === "state" && reconcilingSessionSnapshot(observed);
     if (checking) this.#snapshotReads.get(key)?.complete(checking);
   }
 

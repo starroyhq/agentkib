@@ -3683,6 +3683,10 @@ export class TypeScriptBackend {
     catalogFromBridge = false,
     observationOnly = false,
   ) {
+    if (observationOnly && type === "state") {
+      this.#sessionStream?.publish(sessionId, type, payload, live, undefined, true);
+      return;
+    }
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);

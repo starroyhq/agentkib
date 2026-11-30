@@ -11,12 +11,26 @@ export type ClaudeConversationPublisher = (
   observationOnly?: true,
 ) => void;
 
+export function publishClaudeLive(
+  publish: ClaudeConversationPublisher | undefined,
+  sessionId: string,
+  current: () => Live,
+): void {
+  if (!publish) return;
+  try {
+    const live = current();
+    publish(sessionId, "state", live, live);
+  } catch {
+    // A failed observation cannot change an already dispatched control.
+  }
+}
+
 function publishClaudeReconciliation(
   publish: ClaudeConversationPublisher | undefined,
   sessionId: string,
   live: Live,
 ): void {
-  publish?.(sessionId, "state", live, live, true);
+  publish?.(sessionId, "state", { reconciliation: live.reconciliation }, live, true);
   publish?.(sessionId, "invalidate", { domains: ["capabilities"] });
 }
 

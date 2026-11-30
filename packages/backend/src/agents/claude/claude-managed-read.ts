@@ -95,6 +95,7 @@ import {
   projectClaudeRecoveryFeatures,
   restrictClaudeLiveControls,
   type ClaudeConversationPublisher,
+  publishClaudeLive,
 } from "./claude-reconciliation-state";
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import {
@@ -434,13 +435,14 @@ export class ClaudeManagedReadOwner {
       throw new Error("invalid-Claude-continuation-timeout");
     this.#idleTimeoutMs = configuredIdle;
     this.#automaticReconciliation.start(
-      (id, finalize) =>
-        this.#sessionQueues.has(id) || this.#runners.get(id)?.hasWorker
-          ? Promise.resolve(false)
-          : this.#serializeSession(id, async () => {
-              await this.#requestLocked("live", () => undefined, id, finalize);
-              return !this.automaticReconciliationNeeded(id);
-            }),
+      async (id, finalize) => {
+        if (this.#sessionQueues.has(id)) return false;
+        if (this.#runners.get(id)?.hasWorker) return true;
+        return this.#serializeSession(id, async () => {
+          await this.#requestLocked("live", () => undefined, id, finalize);
+          return !this.automaticReconciliationNeeded(id);
+        });
+      },
       () =>
         claudePendingReceiptSessions(
           dataDir,
@@ -1293,6 +1295,10 @@ export class ClaudeManagedReadOwner {
       current.snapshot = snapshot as unknown as Record<string, unknown>;
       if (operation === "send") current.fresh = false;
       this.#save(current);
+      if (operation === "send" && snapshot.status !== "idle")
+        publishClaudeLive(this.#publishConversationEvent, id, () =>
+          this.#streamLive(id, snapshot, current),
+        );
       // This optional projection cannot change the outcome of an accepted native control.
       const nextLive = await this.#live(id, true).catch(() => undefined);
       const result = {
@@ -1338,12 +1344,9 @@ export class ClaudeManagedReadOwner {
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
       if (!unknown) receipt.finish(result);
-      try {
-        const terminal = this.#streamLive(id, runner.snapshot(), current);
-        this.#publishConversationEvent?.(id, "state", terminal, terminal);
-      } catch {
-        // The durable result is authoritative; a later read can recover this projection.
-      }
+      publishClaudeLive(this.#publishConversationEvent, id, () =>
+        this.#streamLive(id, runner.snapshot(), current),
+      );
       return result;
     }
   }
@@ -4512,23 +4515,23 @@ export class ClaudeManagedReadOwner {
       return "control-outcome-unconfirmed";
   }
 
-  automaticReconciliationNeeded(id: string): boolean {
+  automaticReconciliationNeeded(id: string, record = this.#load(id)): boolean {
+    // A live writer settles its own input. Its non-idle record is not abandoned evidence.
+    if (this.#starting.has(id) || this.#runners.get(id)?.hasWorker) return false;
     return (
-      this.#hasColdRecovery(id) ||
+      this.#hasColdRecovery(id, record) ||
       (supportsClaudeManagedRunner() &&
         (this.continuation.terminalHandover?.hasInflightInput?.(id) ||
           hasClaudeOwnershipRecoveryReceipts(this.dataDir, id)))
     );
   }
 
-  #hasColdRecovery(id: string) {
-    const record = this.#load(id);
-    return (
-      claudeHasColdRecovery(this.dataDir, record, this.bootId) ||
-      (supportsClaudeManagedRunner() &&
-        !!record &&
-        !record.released &&
-        this.#hostState.unknownScheduleRequestIds(id).size > 0)
+  #hasColdRecovery(id: string, record = this.#load(id)) {
+    return claudeHasColdRecovery(
+      this.dataDir,
+      record,
+      this.bootId,
+      () => this.#hostState.unknownScheduleRequestIds(id).size > 0,
     );
   }
 
@@ -5197,12 +5200,8 @@ export class ClaudeManagedReadOwner {
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
     // Compatibility: Project Claude reconciliation on the legacy live snapshot.
-    live.reconciliation = this.#reconciliation.project(
-      id,
-      record,
-      live,
-      this.#automaticReconciliation.has(id),
-    );
+    const recovering = unconfirmed || this.automaticReconciliationNeeded(id, record);
+    live.reconciliation = this.#reconciliation.project(id, record, live, recovering);
     return controls ? live : restrictClaudeLiveControls(live);
   }
 
@@ -5250,12 +5249,8 @@ export class ClaudeManagedReadOwner {
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     live.execution = projectSessionExecution(live, !!record && !record.released);
     // Compatibility: Project Claude reconciliation on legacy live state patches.
-    live.reconciliation = this.#reconciliation.project(
-      id,
-      record,
-      live,
-      this.#automaticReconciliation.has(id),
-    );
+    const recovering = this.automaticReconciliationNeeded(id, record);
+    live.reconciliation = this.#reconciliation.project(id, record, live, recovering);
     projectClaudeManagedActivities(live, {
       bootId: this.bootId,
       readIdentitySalt: () => this.store.sessions.identitySalt(),
@@ -5323,7 +5318,9 @@ export class ClaudeManagedReadOwner {
   }
 
   async live(id: string, controls = false) {
-    return this.#reconciliation.current(id, controls) ?? this.#live(id, controls);
+    const checking = this.#reconciliation.current(id, controls);
+    if (checking && !this.#starting.has(id) && !this.#runners.get(id)?.hasWorker) return checking;
+    return this.#live(id, controls);
   }
 
   #runningForQuit(id: string) {

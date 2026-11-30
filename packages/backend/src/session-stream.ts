@@ -876,6 +876,7 @@ export class SessionStreamHub {
   }
 
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
+    const started = performance.now();
     source.polling = true;
     source.catalog?.beginRead(this.catalogScope?.());
     try {
@@ -909,12 +910,15 @@ export class SessionStreamHub {
       if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
-      if (
+      const unchanged =
         !source.scope?.needsSnapshot &&
         previousCacheEpoch === source.historyCacheEpoch &&
-        JSON.stringify(source.snapshot) === JSON.stringify(snapshot)
-      )
-        return;
+        JSON.stringify(source.snapshot) === JSON.stringify(snapshot);
+      source.nextPollAt = Math.max(
+        source.nextPollAt,
+        Date.now() + Math.min(2_000, Math.ceil((performance.now() - started) * 4)),
+      );
+      if (unchanged) return;
       if (source.scope) source.scope.needsSnapshot = false;
       this.#flushProgress(sessionId, source);
       source.historyRevision += 1;

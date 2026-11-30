@@ -14,6 +14,7 @@ import { SessionStore, type NativeSession } from "../../../packages/backend/src/
 import {
   SESSION_AGENTS,
   type SessionAgent,
+  type SessionReaders,
   type NativeListing,
 } from "../../../packages/backend/src/session-readers";
 import {
@@ -23,11 +24,28 @@ import {
 import { localRuntimeRequestResult } from "../../../packages/backend/src/local-runtime-request-result";
 import { applyNativeCatalogListing } from "../../../packages/backend/src/session-catalog-index";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import type { CatalogSourceChange } from "../../../packages/backend/src/session-catalog-watch";
+import type { NativeCatalogListing } from "../../../packages/backend/src/sessions/history-provider";
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import { Sql } from "../../../packages/backend/src/sql";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 
 const cleanup: Array<() => void> = [];
+const nativeChange = vi.hoisted(() => vi.fn<(changes: readonly CatalogSourceChange[]) => void>());
+vi.mock("../../../packages/backend/src/session-catalog-watch", () => ({
+  catalogWatchSources: () => [],
+  SessionCatalogWatch: class {
+    constructor(
+      _sources: readonly unknown[],
+      changed: (changes: readonly CatalogSourceChange[]) => void,
+    ) {
+      nativeChange.mockImplementation(changed);
+    }
+    close() {
+      nativeChange.mockReset();
+    }
+  },
+}));
 afterEach(() => {
   for (const close of cleanup.splice(0).reverse()) close();
   vi.useRealTimers();
@@ -49,6 +67,7 @@ function fixture(
   list: (agent: SessionAgent, workspace: string) => Promise<NativeListing>,
   sourceChanged = vi.fn(),
   metadataChanged = sourceChanged,
+  catalogListing?: SessionReaders["catalogListing"],
 ) {
   const db = new DatabaseSync(":memory:");
   migrateSharedSchema(db);
@@ -63,7 +82,7 @@ function fixture(
   let enabled = true;
   const index = new SessionIndex(
     store,
-    { list },
+    { list, ...(catalogListing && { env: {}, catalogListing }) },
     () => enabled,
     undefined,
     undefined,
@@ -92,6 +111,88 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+describe("listener-driven directory refresh", () => {
+  const empty: NativeCatalogListing = { sessions: [], incomplete: false };
+  const change = (file: string) => nativeChange([{ agent: "codex", paths: [file] }]);
+
+  function slowObservation() {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+    const started = deferred<void>();
+    const result = deferred<NativeCatalogListing>();
+    const catalogListing = vi
+      .fn<SessionReaders["catalogListing"]>()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return result.promise;
+      })
+      .mockReturnValue(empty);
+    const list = vi.fn(async () => empty);
+    const { index } = fixture(list, undefined, undefined, catalogListing);
+    change("first.jsonl");
+    return {
+      index,
+      catalogListing,
+      list,
+      started: started.promise,
+      finish: () => result.resolve(empty),
+    };
+  }
+
+  it("waits ten scan durations while coalescing changes and allowing a manual refresh", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(100);
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    change("second.jsonl");
+    change("third.jsonl");
+    change("second.jsonl");
+
+    await vi.advanceTimersByTimeAsync(400);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await f.index.refresh({ workspaceId: "workspace", force: true });
+    expect(f.list).toHaveBeenCalledTimes(SESSION_AGENTS.length);
+    await vi.advanceTimersByTimeAsync(599);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.catalogListing.mock.calls).toEqual([
+      ["codex", ["first.jsonl"]],
+      ["codex", ["second.jsonl", "third.jsonl"]],
+    ]);
+  });
+
+  it("does not carry an in-flight observation's cooldown across invalidation", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(100);
+    f.index.invalidate();
+    change("new-epoch.jsonl");
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.catalogListing.mock.calls).toEqual([
+      ["codex", ["first.jsonl"]],
+      ["codex", ["new-epoch.jsonl"]],
+    ]);
+  });
+
+  it.each(["invalidate", "close"] as const)(
+    "cancels a queued observation on %s",
+    async (action) => {
+      const f = slowObservation();
+      await f.started;
+      await vi.advanceTimersByTimeAsync(100);
+      f.finish();
+      await vi.advanceTimersByTimeAsync(0);
+      change("queued.jsonl");
+      expect(vi.getTimerCount()).toBe(1);
+      f.index[action]();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 describe("cached directory refresh", () => {
   it("keeps a mixed Claude transcript batch from turning a readable source into a catalog failure", () => {

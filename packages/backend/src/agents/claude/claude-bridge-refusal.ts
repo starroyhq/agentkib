@@ -28,11 +28,14 @@ export async function acceptClaudeTerminal<T>(
   target: ClaudeBridgeTarget,
   claimant: ClaudeTerminalResumeClaim,
   install: (returned?: boolean) => T,
+  disconnected: () => boolean,
 ): Promise<T> {
   let accepted: { value: T } | undefined;
   const accept = (returned?: boolean) => {
     claimant.assertAuthorized();
     if (accepted) throw new Error("stale-bridge-lease");
+    // The native foreground may already own the session even if this request cannot take a lease.
+    if (disconnected()) throw new Error("bridge-claim-disconnected");
     accepted = { value: install(returned) };
   };
   if (acquire) await acquire(target, claimant, accept);

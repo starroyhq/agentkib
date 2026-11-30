@@ -2060,7 +2060,6 @@ export class ClaudeBridge {
     const connection = this.#connections.get(id);
     const { source, response } = claim;
     const assertAuthorized = () => {
-      if (response.destroyed) throw new Error("bridge-claim-disconnected");
       if (
         this.#closed ||
         this.#bindings.get(id) !== binding ||
@@ -2084,6 +2083,7 @@ export class ClaudeBridge {
         assertAuthorized,
       },
       install,
+      () => response.destroyed,
     );
   }
 

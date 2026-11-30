@@ -317,6 +317,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     const entered = Promise.withResolvers<void>();
     const allowCommit = Promise.withResolvers<void>();
     const refusal = Promise.withResolvers<string | undefined>();
+    let handbackCommitted = false;
     Object.assign(f.options, {
       acquireTerminal: async (
         _target: unknown,
@@ -331,8 +332,9 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         entered.resolve();
         await allowCommit.promise;
         try {
-          // The original claimant has now exited, just as when handback stops its host process.
+          // The verified foreground terminal can own the session without a plugin lease.
           claim.assertAuthorized();
+          handbackCommitted = true;
           accept(true);
           refusal.resolve(undefined);
         } catch (error) {
@@ -369,6 +371,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     const source = f.bridge.terminalHandoverSource(f.target.sessionId);
     expect({
       reason,
+      handbackCommitted,
       bindingRetained: source?.bindingId === original.bindingId,
       leaseRetained: source?.lastLeaseId === original.leaseId,
       credentialRetained:
@@ -376,6 +379,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         readFileSync(original.credentialPath, "utf8") === credential,
     }).toEqual({
       reason: "bridge-claim-disconnected",
+      handbackCommitted: true,
       bindingRetained: true,
       leaseRetained: true,
       credentialRetained: true,

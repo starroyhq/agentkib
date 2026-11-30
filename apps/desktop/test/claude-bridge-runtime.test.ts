@@ -4008,10 +4008,12 @@ describe.skipIf(process.platform !== "darwin")(
 
       const readRecord = () => JSON.parse(readFileSync(managedRecord, "utf8"));
       const current = readRecord();
-      expect(current).toMatchObject({ released: false });
-      expect(current).not.toHaveProperty("terminalReturn");
+      expect(current).toMatchObject({ released: true, snapshot: { status: "idle" } });
+      if ("terminalReturn" in current) expect(current.terminalReturn).toBe("terminal");
       expect(existsSync(binding.credentialPath)).toBe(true);
-      expect(await live()).toMatchObject({ executionMode: "claude-managed", status: "idle" });
+      expect(
+        await rpc("claude.managed", { operation: "bridge-status", sessionId, deviceId: local }),
+      ).toMatchObject({ hasBinding: true, connected: false });
       const resumedInstance = randomUUID();
       const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
         ...hello,

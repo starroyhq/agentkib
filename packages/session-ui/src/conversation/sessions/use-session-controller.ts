@@ -2594,8 +2594,6 @@ export function useSessionController<Words extends ControllerWords>(
       setBusy(false);
     }
   }
-  const retryNotDispatchedAction = () =>
-    retryAction.runCurrent(selection.current, generation.current, runSessionAction);
   const control = createSessionControl({
     client,
     access,
@@ -2624,6 +2622,7 @@ export function useSessionController<Words extends ControllerWords>(
     receipt,
     verifyCapabilities,
     blocksOutcome,
+    inputPreviews,
     keepOutcomeDraft,
     detachOutcomeDraft,
     settleResources,
@@ -2884,7 +2883,8 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailableReason,
     runSessionAction,
     canRetryNotDispatchedAction,
-    retryNotDispatchedAction,
+    retryNotDispatchedAction: () =>
+      retryAction.runCurrent(selection.current, generation.current, runSessionAction),
     dropDeletedSession,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
       applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),

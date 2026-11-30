@@ -332,7 +332,12 @@ describe("conversation reading position", () => {
     try {
       const text = "Identical message";
       const previewA = { requestId: "request-a", text, afterEventId: "tail" };
-      const previewB = { requestId: "request-b", text, afterEventId: "tail" };
+      const previewB = {
+        requestId: "request-b",
+        text,
+        afterEventId: "tail",
+        precedingRequestIds: [previewA.requestId],
+      };
       const outcomeA = { sessionId: "first", requestId: previewA.requestId, kind: "send" as const };
       const outcomeB = { ...outcomeA, requestId: previewB.requestId };
       const nativeB = { ...message("native-b", text), kind: "user-message" as const };
@@ -390,9 +395,7 @@ describe("conversation reading position", () => {
       state.pendingMessagePreviews = [previewB];
       state.selectedOutcomes = [outcomeB];
       view.rerender(<SessionReader />);
-      expect(rowIds()).toContain("request-a");
-      expect(rowIds()).toContain("request-b");
-      expect(rowIds()).toContain("native-b");
+      expect(rowIds()).toEqual(["request-a", "request-b", "native-b"]);
       expect(status("request-a")).toBeNull();
       expect(status("request-b")).toHaveTextContent("核对中");
       expect(status("native-b")).toBeNull();

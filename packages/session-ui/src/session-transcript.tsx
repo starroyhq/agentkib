@@ -775,6 +775,9 @@ export function SessionTranscript({
     )
       previews.push(pendingMessage);
     const anchors = new Set(projected.map((event) => event.id));
+    const nativeUserIds = new Set(
+      projected.filter((event) => event.kind === "user-message").map((event) => event.id),
+    );
     const insertedAfter = new Map<string | undefined, string>();
     for (const preview of previews) {
       const boundary =
@@ -782,11 +785,14 @@ export function SessionTranscript({
           ? preview.afterEventId
           : undefined;
       const previous = insertedAfter.get(boundary) ?? boundary;
-      const index = previous ? projected.findIndex((item) => item.id === previous) + 1 : 0;
-      if (
-        preview.requestId &&
-        projected.some((event) => event.kind === "user-message" && event.id === preview.requestId)
-      ) {
+      // A settled preview exits the pending list, but its exact native row remains an anchor.
+      const verified = preview.precedingRequestIds?.findLast((id) => nativeUserIds.has(id));
+      const index =
+        Math.max(
+          previous ? projected.findIndex((item) => item.id === previous) : -1,
+          verified ? projected.findIndex((item) => item.id === verified) : -1,
+        ) + 1;
+      if (preview.requestId && nativeUserIds.has(preview.requestId)) {
         insertedAfter.set(boundary, preview.requestId);
         continue;
       }

@@ -40,6 +40,7 @@ export interface PendingSend {
   text: string;
   requestId?: string;
   afterEventId?: string;
+  precedingRequestIds?: readonly string[];
 }
 export type PendingSendPreview = PendingSend & { requestId: string };
 
@@ -195,6 +196,10 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
+  inputPreviews: (
+    entries: readonly Pending[],
+    scope: string | undefined,
+  ) => PendingSendPreview[] | undefined;
   keepOutcomeDraft: (
     sessionId: string,
     requestId: string,
@@ -251,6 +256,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   receipt,
   verifyCapabilities,
   blocksOutcome,
+  inputPreviews,
   keepOutcomeDraft,
   detachOutcomeDraft,
   settleResources,
@@ -400,16 +406,25 @@ export function createSessionControl<Pending extends SessionControlPending>({
         : undefined;
     // Managed Claude assigns the direct send request ID to the original user message.
     // A host that doesn't prove this binding only gets the existing short-lived preview.
-    const identifiedPreview =
-      preview && live.executionMode === "claude-managed" && command === undefined
-        ? { ...preview, requestId }
-        : undefined;
-    if (preview) setPendingSend({ sessionId: id, ...(identifiedPreview ?? preview) });
     const durableReceipt = needsDurableReceipt(
       sessions.find((session) => session.id === id)?.agent,
       live.executionMode,
     );
     const scope = durableReceipt ? durableScope.current : undefined;
+    const identifiedPreview =
+      preview && live.executionMode === "claude-managed" && command === undefined
+        ? {
+            ...preview,
+            requestId,
+            precedingRequestIds: inputPreviews(
+              durablePending.current.filter((entry) => entry.sessionId === id),
+              scope,
+            )
+              ?.filter((earlier) => earlier.afterEventId === preview.afterEventId)
+              .map((earlier) => earlier.requestId),
+          }
+        : undefined;
+    if (preview) setPendingSend({ sessionId: id, ...(identifiedPreview ?? preview) });
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
         const accessBinding = capabilityAccessBinding(access);

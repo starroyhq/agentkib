@@ -157,7 +157,13 @@ function fixture(
     configuredHome = path.join(aliasParent, "home-alias");
     symlinkSync(home, configuredHome, "junction");
   }
-  const environment = { CODEX_HOME: configuredHome, HOME: root, USERPROFILE: root, PATH: "" };
+  const environment = {
+    CODEX_HOME: configuredHome,
+    CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+    HOME: root,
+    USERPROFILE: root,
+    PATH: "",
+  };
   const readers = new SessionReaders(store.sessions, commands, environment, {} as CursorBridge);
   cleanups.push(() => readers.close());
   const index = new SessionIndex(store.sessions, readers, () => true);
@@ -222,7 +228,9 @@ function fixture(
       "codex",
       new CodexSessions(environment)
         .list(store.workspacePath(workspaceId))
-        .sessions.map(({ session, cwd }) => workspaceId === "workspace" ? session : { ...session, cwd }),
+        .sessions.map(({ session, cwd }) =>
+          workspaceId === "workspace" ? session : { ...session, cwd },
+        ),
     );
   }
   function saveOwners(records: ManagedCatalogRecord[]) {
@@ -255,7 +263,10 @@ function fixture(
   }
   async function pairedCatalog() {
     const result = await projectPairedManagedSessions(
-      store, readers, root, store.sessions.list("workspace"),
+      store,
+      readers,
+      root,
+      store.sessions.list("workspace"),
     );
     return result.sessions;
   }
@@ -1585,13 +1596,17 @@ describe("managed directory ownership", () => {
       );
       const sessionId = f.store.sessions.id("codex", f.owner.native_id!);
       f.saveOwners([{ ...f.owner, id: sessionId, adopted: true }]);
-      const lookup = () =>
-        f.web.catalogScope(sessionId, { catalogScopes: () => [] });
+      const lookup = () => f.web.catalogScope(sessionId, { catalogScopes: () => [] });
       const before = scope.version(f.store.workspaces, f.root);
       expect(f.store.sessions.get(sessionId)).toBeNull();
       expect(await lookup()).toEqual({
         handled: true,
-        session: { id: sessionId, workspace_id: "workspace", agent: "codex", workspaceRegistered: true },
+        session: {
+          id: sessionId,
+          workspace_id: "workspace",
+          agent: "codex",
+          workspaceRegistered: true,
+        },
       });
       const same = placement === "same";
       f.addNative(f.owner.native_id!, "vscode", null, same ? f.workspace : other);
@@ -1607,7 +1622,12 @@ describe("managed directory ownership", () => {
       const after = { ...stamp, attribution: before.attribution + Number(!same) };
       expect(scope.version(f.store.workspaces, f.root)).toEqual({ ...after, digest });
       expect(notify.mock.calls).toEqual(same ? [] : [["scope.changed", after]]);
-      f.addNative("11111111-2222-4333-8444-555555555555", "vscode", null, same ? f.workspace : other);
+      f.addNative(
+        "11111111-2222-4333-8444-555555555555",
+        "vscode",
+        null,
+        same ? f.workspace : other,
+      );
       f.sync(same ? "workspace" : "other");
       expect(scope.version(f.store.workspaces, f.root)).toEqual({ ...after, digest });
       expect(notify).toHaveBeenCalledTimes(same ? 0 : 1);
@@ -1632,14 +1652,15 @@ describe("managed directory ownership", () => {
     f.saveOwners([f.owner]);
     f.addNative(f.owner.native_id!.toUpperCase(), "vscode", null, nested);
     const nativeAlias = f.store.sessions.id("codex", f.owner.native_id!.toUpperCase());
-    const lookup = () => assignmentReplyScope(
-      { operation: "assignment-reply-scope", sessionIds: [nativeAlias] },
-      f.store,
-      f.readers,
-      f.root,
-      { catalog: () => [] },
-      true,
-    );
+    const lookup = () =>
+      assignmentReplyScope(
+        { operation: "assignment-reply-scope", sessionIds: [nativeAlias] },
+        f.store,
+        f.readers,
+        f.root,
+        { catalog: () => [] },
+        true,
+      );
     expect(nativeAlias).not.toBe(alias);
     expect(f.store.sessions.get(nativeAlias)).toBeNull();
     expect(lookup().sessions).toEqual([

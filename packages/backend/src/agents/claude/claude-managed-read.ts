@@ -79,7 +79,11 @@ import {
   writeClaudeRecord,
   type ClaudeRecord,
 } from "./claude-managed-record";
-import { claudeHasPendingOwnership, claudeOwnershipPending } from "./claude-receipt-scope";
+import {
+  claudeHasPendingOwnership,
+  claudeOwnershipPending,
+  recordClaudeControlPreflightRefusal,
+} from "./claude-receipt-scope";
 import {
   claudeHasColdRecovery,
   completedClaudeRunnerTurn,
@@ -165,7 +169,6 @@ import {
 } from "./claude-version";
 import {
   REMOTE_ERROR_CODES,
-  CLAUDE_COMMAND_REFUSALS,
   CLAUDE_CREATION_PERMISSION_MODES,
   claudeInputCommandRefusal,
   claudeModelOption,
@@ -784,14 +787,28 @@ export class ClaudeManagedReadOwner {
         id,
         typeof value.deviceId === "string" ? value.deviceId : undefined,
       );
-    if (this.#shuttingDown) throw new Error("session-unavailable");
+    if (this.#shuttingDown) {
+      const reason = "session-unavailable";
+      const refusal =
+        id && recordClaudeControlPreflightRefusal(this.dataDir, this.bootId, id, value, reason);
+      if (refusal) return refusal;
+      throw new Error(reason);
+    }
     // Media reads do not acquire execution ownership or wait for controls.
     if (name === "session-image") return operation(value, id);
     if (id && this.continuation.isSessionObserved?.(id)) this.#observed.add(id);
     const run = async () =>
       ["send", "steer", "stop", "approve", "answer"].includes(name)
         ? operation(value, id)
-        : this.#requestLocked(name, () => operation(value, id), id);
+        : this.#requestLocked(name, () => operation(value, id), id).catch((error: unknown) => {
+            if (error instanceof ClaudeHostControlPreflightError) throw error;
+            const reason = error instanceof Error ? error.message : "";
+            const refusal =
+              id &&
+              recordClaudeControlPreflightRefusal(this.dataDir, this.bootId, id, value, reason);
+            if (refusal) return refusal;
+            throw error;
+          });
     if (!id) return run();
     if (name === "reconcile")
       return this.#reconciliation.run(id, stableJson(value), () => this.#serializeSession(id, run));
@@ -900,54 +917,15 @@ export class ClaudeManagedReadOwner {
       return await this.#controlImpl(value, id, quit);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
-      if (
-        !["send", "steer", "approve", "answer"].includes(value.operation) ||
-        ![
-          "claude-owner-busy",
-          "claude-background-session-running",
-          "claude-owner-check-unavailable",
-          "session-already-bridged",
-          "claude-bridge-registry-invalid",
-          "claude-terminal-handover-unavailable",
-          "claude-terminal-handover-workspace-unavailable",
-          "claude-terminal-handover-model-unconfirmed",
-          "claude-terminal-handover-permission-unconfirmed",
-          "claude-session-fingerprint-changed",
-          "claude-terminal-report-unconfirmed",
-          "claude-terminal-report-owner-unavailable",
-          ...CLAUDE_COMMAND_REFUSALS,
-        ].includes(reason) ||
-        readUnknownManagedCommands(this.dataDir, id).some(
-          (row) => row.requestId === value.requestId,
-        )
-      )
-        throw error;
-      // These guards run before the original control is claimed or written to stdin. Record
-      // that proof under the public request ID, so a host can safely retain the draft/retry.
-      const logical = { ...value };
-      delete logical.runtimeBootId;
-      delete logical.schedulePermitId;
-      const receipt = admitControlReceipt(this.dataDir, value.requestId, stableJson(logical));
-      if (receipt.previous) return receipt.previous;
-      const claimed = receipt.claim(id, value.deviceId, {
-        operation: value.operation,
-        executionMode: "claude-managed",
-        runtimeBootId: this.bootId,
-        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
-      });
-      if (claimed) return claimed;
-      const result = {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        requestId: value.requestId,
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        error: reason,
-        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
-      };
-      receipt.finish(result);
-      return result;
+      const refusal = recordClaudeControlPreflightRefusal(
+        this.dataDir,
+        this.bootId,
+        id,
+        value,
+        reason,
+      );
+      if (refusal) return refusal;
+      throw error;
     } finally {
       if (!owned && !this.#runners.get(id)?.hasWorker) {
         this.#ownerLocks.get(id)?.();
@@ -1054,7 +1032,12 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
-    if (value.expectedRevision !== live.revision) throw new Error("stale-Claude-revision");
+    if (
+      operation === "stop" || operation === "steer"
+        ? value.turnId !== live.turnId || !(value.expectedRevision <= Number(live.revision))
+        : value.expectedRevision !== live.revision
+    )
+      throw new Error("stale-Claude-revision");
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
       await this.#requestLocked(operation, () => undefined, id);
       record = this.#load(id);
@@ -1192,9 +1175,12 @@ export class ClaudeManagedReadOwner {
     const previousSnapshot = structuredClone(record.snapshot);
     record.snapshot = { ...live, status: "outcome-unknown" };
     this.#save(record);
-    let dispatched = operation !== "send";
+    let dispatched = false;
     let nativeAccepted = false;
-    if (dispatched) receipt.dispatch();
+    const dispatchInput = () => {
+      receipt.dispatch();
+      dispatched = true;
+    };
     let runner = existingRunner;
     if (!runner) {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
@@ -1232,8 +1218,7 @@ export class ClaudeManagedReadOwner {
                 this.#hostState.dispatched(id, permit.item.id);
                 this.#permits.delete(value.schedulePermitId);
               }
-              receipt.dispatch();
-              dispatched = true;
+              dispatchInput();
               this.#senders.set(id, value.deviceId);
             },
             quit
@@ -1256,11 +1241,20 @@ export class ClaudeManagedReadOwner {
         }
         case "steer":
           if (typeof value.turnId !== "string") throw new Error("missing-turn");
-          await runner.steer(content, requestId, value.turnId, runner.snapshot().revision);
+          await runner.steer(
+            content,
+            requestId,
+            value.turnId,
+            runner.snapshot().revision,
+            dispatchInput,
+          );
           break;
         case "stop":
           if (typeof value.turnId !== "string") throw new Error("missing-turn");
-          if (!(await runner.stop(value.turnId, runner.snapshot().revision))) break;
+          if (!(await runner.stop(value.turnId, runner.snapshot().revision, dispatchInput))) {
+            if (!dispatched) throw new ClaudeUndispatchedError("stale-Claude-revision");
+            break;
+          }
           nativeAccepted = true;
           new ReadStateLedger(this.dataDir).record(
             conversationReadKey("claude-code", record.home, record.nativeId),
@@ -1287,6 +1281,7 @@ export class ClaudeManagedReadOwner {
             value.turnId,
             value.decision,
             runner.snapshot().revision,
+            dispatchInput,
           );
           break;
         case "answer":
@@ -1297,6 +1292,7 @@ export class ClaudeManagedReadOwner {
             value.answers,
             runner.snapshot().revision,
             value.answerNotes,
+            dispatchInput,
           );
           break;
         default:
@@ -1339,9 +1335,11 @@ export class ClaudeManagedReadOwner {
       }
       const unknown =
         nativeAccepted ||
-        (operation === "send" && dispatched) ||
-        ((dispatched || !(error instanceof ClaudeUndispatchedError)) &&
+        dispatched ||
+        (operation === "send" &&
+          !(error instanceof ClaudeUndispatchedError) &&
           current?.snapshot.status === "outcome-unknown");
+      const reason = error instanceof Error ? error.message : String(error);
       const result = {
         accepted: false,
         completed: false,
@@ -1349,7 +1347,10 @@ export class ClaudeManagedReadOwner {
         sessionId: id,
         runtimeBootId: this.bootId,
         controlOutcome: unknown ? "unknown" : "not-dispatched",
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          operation === "stop" && !dispatched && reason === "stale Claude turn"
+            ? "stale-Claude-revision"
+            : reason,
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
       if (!unknown) receipt.finish(result);
@@ -1972,6 +1973,7 @@ export class ClaudeManagedReadOwner {
     } catch (error) {
       if (
         externalClaimStarted ||
+        value.runtimeBootId !== this.bootId ||
         !sessionIdPattern.test(id) ||
         !validClaudeDeviceId(value.deviceId) ||
         typeof value.requestId !== "string" ||

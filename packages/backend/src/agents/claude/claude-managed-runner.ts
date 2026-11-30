@@ -11,11 +11,7 @@ import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../co
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
 import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
-import {
-  CLAUDE_PERMISSION_REQUEST_KEYS,
-  claudeApprovalResponse,
-  claudeAnswerResponse,
-} from "./claude-managed-interactions";
+import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
 import {
   boundedUnknownFields,
   ClaudeProtocolDiagnostics,
@@ -81,6 +77,7 @@ import {
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
+  todoWriteSteps,
   validateClaudeContent,
   type FinalizedClaudeTextBlock,
   type JsonObject,
@@ -112,12 +109,6 @@ const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function* todoWriteSteps(todos: unknown[]) {
-  for (const todo of todos) {
-    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
-    yield { text: record?.content, status: record?.status };
-  }
-}
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /**
  * Modes the CLI can report in the initialize response and system frames. Only
@@ -1353,7 +1344,7 @@ export class ClaudeRunnerState {
     }
     const context: JsonObject = {};
     for (const [key, value] of Object.entries(request))
-      if (CLAUDE_PERMISSION_REQUEST_KEYS.has(key)) context[key] = value;
+      if (PERMISSION_KEYS.has(key)) context[key] = value;
     delete context.input;
     delete context.tool_name;
     delete context.subtype;
@@ -1366,11 +1357,7 @@ export class ClaudeRunnerState {
     // Fields a newer CLI adds (for example which MCP server asked) are shown, bounded, so the user
     // decides with what the CLI sent. They are display only: the answer is the decision plus the
     // original input.
-    const unknown = boundedUnknownFields(
-      request,
-      CLAUDE_PERMISSION_REQUEST_KEYS,
-      new Set(Object.keys(context)),
-    );
+    const unknown = boundedUnknownFields(request, PERMISSION_KEYS, new Set(Object.keys(context)));
     Object.assign(context, unknown.fields);
     for (const field of [...unknown.accepted, ...unknown.dropped])
       this.diagnostics.record("unknownPermissionFields", field);

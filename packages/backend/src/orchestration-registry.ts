@@ -426,6 +426,7 @@ export class LeadRegistry {
       const lane = lead?.lanes.find(({ id }) => id === owner.lane.id);
       if (!lead || !lane) return { lead, value: false };
       const task = lane.pendingTaskTitles?.find((entry) => entry.requestId === requestId);
+      // Compatibility: Recover task sources from titles recorded by older hosts.
       if (turnId && task)
         rememberWorkerTask(database, lead.sessionId, lane.id, requestId, "worker-send");
       const bound = turnId

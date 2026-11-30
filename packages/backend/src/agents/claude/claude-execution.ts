@@ -1,24 +1,18 @@
 import type { ClaudeBridge } from "./claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { ClaudeRecord } from "./claude-managed-record";
-import {
-  managedSessionHasPendingCommands,
-  type UnknownManagedCommands,
-} from "../../managed-ledger";
+import type { UnknownManagedCommands } from "../../managed-ledger";
 import type { ClaudeHostWork } from "./claude-host-state";
-import { claudeCommandUnconfirmed } from "./claude-command-fences";
+import { claudeCommandKind, claudeHasPendingOwnership } from "./claude-receipt-scope";
 
 export function claudeReleaseHasPendingInput(
   dataDir: string,
   sessionId: string,
   work: readonly ClaudeHostWork[] | undefined,
-  terminalHandover = false,
 ): boolean {
   return (
-    work?.some((item) => ["claimed", "dispatched", "unknown"].includes(item.status)) === true ||
-    (terminalHandover
-      ? claudeCommandUnconfirmed(dataDir, sessionId, "handback")
-      : managedSessionHasPendingCommands(dataDir, sessionId))
+    work?.some((item) => item.status === "claimed" || item.status === "dispatched") === true ||
+    claudeHasPendingOwnership(dataDir, sessionId, true)
   );
 }
 
@@ -36,8 +30,11 @@ export function assertClaudeBridgeUnclaimed(
   if ((record?.terminalHandover && !record.released) || runnerActive)
     throw new Error("session-already-managed");
   if (
-    (record && record.snapshot.status !== "idle") ||
+    (typeof record?.snapshot.reason === "string" &&
+      record.snapshot.reason.startsWith("Claude process cleanup unconfirmed")) ||
     commands().some(({ evidence }) => {
+      const kind = claudeCommandKind(evidence);
+      if (kind !== "lease" && kind !== "unclassified") return false;
       // A terminal may report completion of its own dispatched input using the same binding.
       return !(
         binding &&
@@ -67,7 +64,10 @@ export const interruptedSelfTurn = (snapshot: Record<string, unknown>): boolean 
   ["running", "waiting-approval", "waiting-input"].includes(String(snapshot.status));
 
 export function coldClaudeStatus(snapshot: Record<string, unknown>) {
-  return snapshot.status === "idle" || interruptedSelfTurn(snapshot) ? "idle" : "outcome-unknown";
+  return typeof snapshot.reason === "string" &&
+    snapshot.reason.startsWith("Claude process cleanup unconfirmed")
+    ? "outcome-unknown"
+    : "idle";
 }
 
 export function coldClaudeHandoverTurn(record: ClaudeRecord | null): string | undefined {

@@ -713,6 +713,13 @@ export class DevinManagedRunner {
     return !this.#closed && this.#status === "running" && this.#approvals.size === 0;
   }
 
+  get hasWriter(): boolean {
+    return this.#acp !== null;
+  }
+  get writerPid(): number | undefined {
+    return this.#acp?.childPid;
+  }
+
   snapshot(): Record<string, unknown> {
     const running = this.#status === "running" || this.#status === "stopping";
     const waiting = this.#status === "running" && this.#approvals.size > 0;

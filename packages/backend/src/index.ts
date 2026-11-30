@@ -10,6 +10,8 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
+import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
+import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
 import { readClaudeTranscriptObservation } from "./agents/claude/claude-context-usage";
 import { ClaudeSessionProvider } from "./agents/claude/session-provider";
@@ -190,11 +192,11 @@ import {
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import {
-  invalidatesContent,
   reconcilingSessionSnapshot,
   SessionStreamHub,
   sessionStreamNotifier,
 } from "./session-stream";
+import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -903,8 +905,16 @@ export class TypeScriptBackend {
           { ...process.env, ...this.environment },
           undefined,
           {
-            publish: (sessionId, type, payload, live) =>
-              this.#publishSession(sessionId, type, payload, live),
+            publish: (sessionId, type, payload, live, observationOnly) =>
+              this.#publishSession(
+                sessionId,
+                type,
+                payload,
+                live,
+                undefined,
+                false,
+                observationOnly,
+              ),
             alias: (sessionId, previousId, itemId, live) =>
               this.#sessionStream?.aliasItem(
                 sessionId,
@@ -927,11 +937,10 @@ export class TypeScriptBackend {
                 this.#claudeBridge?.blocksManagedResume(sessionId, ignoreManagedReceipts) ?? false
               );
             },
-            terminalHandover: {
-              source: (sessionId) => this.#claudeBridge?.terminalHandoverSource(sessionId),
-              finish: (source) => this.#claudeBridge?.finishTerminalHandover(source),
-              reportOwner: (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
-            },
+            terminalHandover: claudeTerminalHandoverCallbacks(
+              () => this.#claudeBridge,
+              (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
+            ),
             retainedTerminalUsage: (sessionId, source, observation, readEarlier) =>
               this.#claudeBridge?.retainedUsage(sessionId, source, observation, readEarlier),
             // On unless the person turned it off; a worker reads it when it starts.
@@ -1184,21 +1193,7 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: (target, forControl, bindingId, acquiring) => {
-            if (readPreferences(dataDir).session_index_enabled === false)
-              throw new Error("session-index-disabled");
-            claudeOwner.validateNativeBridgeTarget(target, forControl, bindingId, acquiring);
-            if (forControl) return;
-            const readers = this.#sessions!;
-            const source = readers.claudeControlWorkspace(
-              target.nativeId,
-              target.registeredWorkspace,
-            );
-            const transcript = readers.verifiedClaudeControlTarget(target.nativeId, source);
-            if (target.workspace !== source)
-              readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
-            return transcript;
-          },
+          validate: claudeBridgeTranscriptValidator(dataDir, claudeOwner, this.#sessions!),
           observation: (target) => readTerminalObservation(target, true),
           permission: (target) => {
             const recent = readTerminalObservation(target, false).permissionMode;
@@ -1523,7 +1518,9 @@ export class TypeScriptBackend {
           ? await codexProvider.receipt(receipt, deviceId)
           : receipt;
         const dshReceipt = this.#dshBridge?.receipt(codexReceipt) ?? codexReceipt;
-        const nativeReceipt = this.#claudeBridge?.receipt(dshReceipt) ?? dshReceipt;
+        const nativeReceipt = this.#claudeBridge
+          ? await this.#claudeBridge.reconcileReceipt(dshReceipt, deviceId)
+          : dshReceipt;
         const result = this.#claudeManaged
           ? await this.#claudeManaged.receipt(nativeReceipt, deviceId)
           : nativeReceipt;
@@ -2719,25 +2716,13 @@ export class TypeScriptBackend {
               sessionId,
             ),
           );
-        if (agent !== "claude-code")
-          return (await this.#withWebRead((owner) =>
-            owner.request({ operation: "live", sessionId }),
-          )) as Record<string, unknown>;
-        const terminal = this.#claudeBridge;
-        const claude = this.#claudeManaged;
-        const source = this.#claudeSessionProvider?.executionSource(sessionId);
-        if (source === "terminal" && terminal) return terminal.workerObservation(sessionId);
-        // An idle managed session needs no transcript or ownership probe. Use the existing
-        // host queue ledger for its quota and the in-memory runner status for active turns.
-        if (source === "agentkib" && claude) {
-          const state = claude.catalogContinuation(sessionId);
-          if (state?.status === "running") {
-            const live = await claude.live(sessionId, false);
-            return { ...live, ...claude.workerObservation(sessionId, live.turnId) };
-          }
-          return { status: "idle", ...state, usageLimit: claudeLimit(sessionId) };
-        }
-        return live(sessionId);
+        if (agent === "claude-code")
+          return this.#claudeSessionProvider!.observeWorker(sessionId, () =>
+            claudeLimit(sessionId),
+          );
+        return (await this.#withWebRead((owner) =>
+          owner.request({ operation: "live", sessionId }),
+        )) as Record<string, unknown>;
       },
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
@@ -2772,6 +2757,16 @@ export class TypeScriptBackend {
           },
           interaction,
         );
+      },
+      reconcileWorkerRestart: async (lease) => {
+        const settled = await (lease.executionMode === "claude-managed"
+          ? this.#claudeManaged!.reconcileWorkerRestart(lease)
+          : this.#withWebRead((owner) => owner.reconcileWorkerRestart(lease)));
+        if (settled)
+          this.#publishSession(lease.sessionId, "invalidate", {
+            domains: ["receipts", "ownership"],
+          });
+        return settled;
       },
       restart: async (request, beforeDispatch) => {
         const target = session(request.sessionId);
@@ -3686,6 +3681,7 @@ export class TypeScriptBackend {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
+    observationOnly = false,
   ) {
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (contentInvalidated) {
@@ -3719,11 +3715,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.publish(sessionId, type, payload, live, textItem);
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
-    if (
-      contentInvalidated ||
-      (type === "state" &&
-        ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
-    )
+    if (contentInvalidated || endedSessionState(type, live ?? payload, observationOnly))
       this.#historySearch?.refresh(sessionId);
   }
   #preferences() {

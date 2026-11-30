@@ -116,6 +116,14 @@ export class MacOwnedProcessTree {
     return new MacOwnedProcessTree(root.identity);
   }
 
+  static hasLiveRoot(tree: unknown): boolean {
+    try {
+      return tree instanceof MacOwnedProcessTree && tree.rootRunning();
+    } catch {
+      return false;
+    }
+  }
+
   rootRunning(): boolean {
     return alive(this.#root);
   }

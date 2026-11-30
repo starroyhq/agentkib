@@ -39,6 +39,13 @@ import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason } from "./control-reasons";
+import {
+  managedCommandReconciles,
+  managedSettingsEvidenceMatches,
+  retireClosedCodexReceipts,
+  verifiedCodexRecoveryTranscript,
+} from "./managed-receipt-recovery";
+import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
@@ -2997,9 +3004,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (!record || !this.#managedRunners.get(request.sessionId)?.session.connected) {
         const source = record ?? (await this.#inactiveRecord(request.sessionId));
         const controls = request.experimentalEnabled === true;
-        let live = await this.#inactiveLive(source, controls);
-        if (controls && live.reason === "control-outcome-unconfirmed")
-          live = (await this.#recoverCodexReceipts(source)) ?? live;
+        const live = await this.#coldLive(source, controls);
         const checked = await this.#preflight.check();
         const followed = await this.#desktopFollower.live(source, live, controls);
         if (followed) {
@@ -4043,7 +4048,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         request.deviceId ?? null,
         {
           ...codexCommandEvidence(request, workspaceId),
-          ...(workerRestart ? { operation: "worker-restart" } : {}),
+          ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
         },
       );
     const reject = (reason: string, workspaceId: string) => {
@@ -7060,6 +7065,48 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
+  async #coldLive(record: ManagedRecord, controls: boolean, worker?: WorkerLiveRead) {
+    let live = await this.#inactiveLive(record, controls, worker);
+    if (controls && !worker && live.reason === "control-outcome-unconfirmed")
+      live = (await this.#recoverCodexReceipts(record)) ?? live;
+    if (
+      (controls || worker) &&
+      live.reason === "control-outcome-unconfirmed" &&
+      this.#retireClosedReceipts(record)
+    )
+      live = await this.#inactiveLive(record, controls, worker);
+    if (controls && worker && live.reason === "control-outcome-unconfirmed")
+      live = (await this.#recoverCodexReceipts(record)) ?? live;
+    return live;
+  }
+
+  async reconcileWorkerRestart(lease: WorkerRestartLease): Promise<boolean> {
+    const id = lease.sessionId;
+    const runner = this.#managedRunners.get(id);
+    if (runner?.session.closed && !this.host.controlSessions.has(id))
+      await this.#closeManagedRunner(id, runner);
+    const row = readManagedRecord(this.host.dataDir, id);
+    return !!row && this.#retireClosedReceipts(managedRecordSchema.parse(row), lease);
+  }
+  #retireClosedReceipts(record: ManagedRecord, restart?: WorkerRestartLease): boolean {
+    return retireClosedCodexReceipts(record, {
+      dataDir: this.host.dataDir,
+      runtimeBootId: this.host.runtimeBootId,
+      restart,
+      transcript: (current) =>
+        verifiedCodexRecoveryTranscript(
+          current,
+          this.host.sessions,
+          this.host.controlSessions.has(current.id) ||
+            this.#managedRunners.has(current.id) ||
+            this.#startingRunners.has(current.id) ||
+            Boolean(this.#ownerWait.read(current.id)),
+          () => this.#managedCwd(current),
+          () => this.#assertManagedHome(current),
+        ),
+    });
+  }
+
   #recoverCodexReceipts(record: ManagedRecord, runner?: ManagedRunner) {
     if (this.host.controlSessions.has(record.id)) return undefined;
     const now = Date.now();
@@ -7414,9 +7461,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       await this.#closeManagedRunner(sessionId, resident);
     }
 
-    let inactive = await this.#inactiveLive(managed, experimentalEnabled, worker);
-    if (experimentalEnabled && inactive.reason === "control-outcome-unconfirmed")
-      inactive = (await this.#recoverCodexReceipts(managed)) ?? inactive;
+    const inactive = await this.#coldLive(managed, experimentalEnabled, worker);
     return (
       (await this.#desktopFollower.live(managed, inactive, experimentalEnabled, worker)) ??
       (await this.#desktopFollower.handoffLive(
@@ -8430,51 +8475,6 @@ function managedCommandContext(
     executionMode: "codex-managed",
     workspaceId,
   };
-}
-
-function managedCommandReconciles(
-  requestId: string,
-  evidence: Record<string, unknown> | null,
-  thread: Record<string, unknown>,
-): boolean {
-  if (!evidence) return false;
-  if (["create", "adopt", "resume"].includes(String(evidence.operation)))
-    return typeof thread.id === "string";
-  const turns = Array.isArray(thread.turns) ? thread.turns.filter(isObject) : [];
-  if (["send", "steer", "queue-add", "queue-start"].includes(String(evidence.operation)))
-    return turns.some((turn) =>
-      (Array.isArray(turn.items) ? turn.items.filter(isObject) : []).some(
-        (item) => item.type === "userMessage" && item.clientId === requestId,
-      ),
-    );
-  if (evidence.operation === "stop")
-    return turns.some(
-      (turn) =>
-        turn.id === evidence.turnId &&
-        ["completed", "interrupted", "failed"].includes(String(turn.status)),
-    );
-  return false;
-}
-
-function managedSettingsEvidenceMatches(
-  evidence: Record<string, unknown> | null,
-  record: ManagedRecord,
-): boolean {
-  if (
-    evidence?.operation !== "settings" ||
-    evidence.executionMode === "codex-follower" ||
-    !isObject(evidence.settings)
-  )
-    return false;
-  const settings = evidence.settings;
-  const same =
-    settings.model === (record.model ?? null) &&
-    settings.effort === (record.effort ?? null) &&
-    settings.serviceTier === (record.service_tier ?? null) &&
-    settings.policyId === (record.policy_id ?? "workspace-write-on-request") &&
-    (settings.mode === (record.mode ?? null) ||
-      (settings.mode === undefined && record.mode == null));
-  return same;
 }
 
 function boundedText(value: unknown, maxBytes: number): string | null {

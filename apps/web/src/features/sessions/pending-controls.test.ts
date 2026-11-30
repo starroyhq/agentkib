@@ -56,9 +56,15 @@ describe("pending Codex identities", () => {
     expect(sessionStorage.getItem(scope)).not.toContain("never store");
     expect(readPending(pendingScope("http://192.168.1.3:1422", "device-a"))).toEqual([]);
     expect(readPending(pendingScope("http://192.168.1.2:1422", "device-b"))).toEqual([]);
-    expect(() => rememberPending(scope, { ...identity, requestId: crypto.randomUUID() })).toThrow();
+    const next = { ...identity, requestId: crypto.randomUUID() };
+    rememberPending(scope, next);
+    expect(readPending(scope)).toMatchObject([
+      { requestId: identity.requestId },
+      { requestId: next.requestId },
+    ]);
+    expect(sessionStorage.getItem(scope)).not.toContain("never store");
     forgetPending(scope, identity.requestId);
-    expect(readPending(scope)).toEqual([]);
+    expect(readPending(scope)).toMatchObject([{ requestId: next.requestId }]);
   });
   it("permits native reconciliation while preserving an unknown send identity", () => {
     const scope = pendingScope("", "device");
@@ -70,7 +76,7 @@ describe("pending Codex identities", () => {
     });
     expect(readPending(scope)).toHaveLength(2);
   });
-  it("fences only the same operation in the same session", () => {
+  it("keeps distinct session controls independently observable and rejects reused request IDs", () => {
     const scope = pendingScope("", "device");
     const send = { requestId: crypto.randomUUID(), sessionId: "session", kind: "send" as const };
     rememberPending(scope, send);
@@ -80,10 +86,11 @@ describe("pending Codex identities", () => {
       requestId: crypto.randomUUID(),
       sessionId: "other-session",
     });
-    expect(readPending(scope)).toHaveLength(3);
-    expect(() => rememberPending(scope, { ...send, requestId: crypto.randomUUID() })).toThrow(
-      "control_outcome_unconfirmed",
-    );
+    const next = { ...send, requestId: crypto.randomUUID() };
+    rememberPending(scope, next);
+    expect(readPending(scope)).toHaveLength(4);
+    forgetPending(scope, next.requestId);
+    expect(readPending(scope)).toContainEqual(expect.objectContaining(send));
     expect(() => rememberPending(scope, { ...send, kind: "approve" })).toThrow(
       "control_outcome_unconfirmed",
     );
@@ -96,7 +103,7 @@ describe("pending Codex identities", () => {
     expect(readPending(scope)).toMatchObject([creation]);
     expect(sessionStorage.getItem(scope)).not.toContain(orphan.requestId);
   });
-  it("expires abandoned markers without unlocking unresolved operations", () => {
+  it("expires abandoned markers and preserves unresolved receipts alongside new controls", () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000);
     const scope = pendingScope("", "device");
@@ -124,9 +131,9 @@ describe("pending Codex identities", () => {
       vi.setSystemTime(1_000 + ABANDONED_PENDING_TTL_MS);
       expect(readPending(scope)).toMatchObject([retained, next]);
       expect(sessionStorage.getItem(scope)).not.toContain(discarded.requestId);
-      expect(() => rememberPending(scope, { ...retained, requestId: crypto.randomUUID() })).toThrow(
-        "control_outcome_unconfirmed",
-      );
+      const nextStop = { ...retained, requestId: crypto.randomUUID() };
+      rememberPending(scope, nextStop);
+      expect(readPending(scope)).toMatchObject([retained, next, nextStop]);
     } finally {
       unsubscribe();
     }

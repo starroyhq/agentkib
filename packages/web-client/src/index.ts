@@ -1,4 +1,6 @@
 import type { SessionCapabilities } from "./session-capabilities";
+import type { SessionQueue, SessionQueueItem } from "./session-queue";
+export type { CodexQueue, CodexQueueItem, SessionQueue, SessionQueueItem } from "./session-queue";
 export type { SessionCapabilities } from "./session-capabilities";
 import { resolveWebConnection, type WebConnection } from "./web-connection";
 export { parseLanOrigin, resolveWebConnection, type WebConnection } from "./web-connection";
@@ -134,7 +136,6 @@ import type {
   SessionPendingInteraction,
   SessionPlanProgress,
   SessionProjectAgentCapabilities,
-  SessionQueueItemActions,
   SessionSchedule,
   SubagentCatalog,
 } from "@agentkib/runtime-protocol";
@@ -879,28 +880,6 @@ export interface UploadedAttachment {
   size: number;
   version: string;
 }
-/** @deprecated Use SessionQueueItem. */
-export interface CodexQueueItem {
-  id: string;
-  /** Only present when the provider knows availability for this item. */
-  actions?: SessionQueueItemActions;
-  status?: "pending" | "claimed" | "dispatched" | "unknown";
-  /** A provider reason describing the current state of this queue entry. */
-  reason?: string;
-  hasAttachments?: boolean;
-  clientUserMessageId?: string;
-  text?: string;
-  attachmentIds?: string[];
-}
-export type SessionQueueItem = CodexQueueItem;
-/** @deprecated Use SessionQueue. */
-export interface CodexQueue {
-  sessionId?: string;
-  data: SessionQueueItem[];
-  paused?: boolean;
-  requiresResume?: boolean;
-}
-export type SessionQueue = CodexQueue;
 export interface CodexOptions {
   available: boolean;
   reason?: string;

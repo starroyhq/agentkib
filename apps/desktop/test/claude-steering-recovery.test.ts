@@ -302,7 +302,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         for (const read of [recovery.desktop, recovery.http]) {
           expect(await read(livePath)).toMatchObject({
             status: 200,
-            body: { status: "outcome-unknown", sendEnabled: false },
+            body: { status: "idle", sendEnabled: false },
           });
           expect(await read(capsPath)).toMatchObject({
             status: 200,
@@ -329,15 +329,12 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
           body: { reconciled: true, live: { status: "idle" } },
         });
         expect(await recovery.http("/managed/reconcile", reconcileRequest)).toEqual(reconciliation);
+        // The native UUID proves delivery even though the turn's start or result was missing.
         expect(await status(steer)).toMatchObject({
           body: {
-            status: "unknown",
+            status: "accepted",
             completionObserved: false,
-            ack: {
-              controlOutcome: "unknown",
-              requestId: steer,
-              recovery: "orphaned-claude-command",
-            },
+            ack: { controlOutcome: "accepted", requestId: steer },
           },
         });
         expect(await status(opener)).toEqual(completedOpener);

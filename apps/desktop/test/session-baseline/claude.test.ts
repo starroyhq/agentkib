@@ -439,21 +439,22 @@ describe.skipIf(process.platform === "win32")(
             completionObserved: false,
             ack: null,
           });
-          const retired = {
+          // The old fingerprint still identifies a duplicate. This receipt
+          // has no native delivery or retirement evidence yet.
+          const pending = {
             accepted: false,
             completed: false,
             requestId: request.requestId,
-            sessionId,
             controlOutcome: "unknown",
             reason: "control-outcome-unconfirmed",
-            recovery: "orphaned-claude-command",
           };
-          await expect(submit(request)).resolves.toEqual(retired);
-          await expect(submit(request)).resolves.toEqual(retired);
+          const replay = await submit(request);
+          expect(replay).toMatchObject(pending);
+          await expect(submit(request)).resolves.toEqual(replay);
           await expect(findReceipt(request.requestId)).resolves.toMatchObject({
             status: "unknown",
             completionObserved: false,
-            ack: retired,
+            ack: null,
           });
         } else {
           const ack = {

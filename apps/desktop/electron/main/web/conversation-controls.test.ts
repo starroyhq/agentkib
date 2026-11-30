@@ -5,11 +5,12 @@ import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { WebAccessService } from "./service";
+import { createWebControlState, WebAccessService } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 
 describe("Codex conversation controls", () => {
   let service: WebAccessService;
+  let control: ReturnType<typeof createWebControlState>;
   let dataDir: string;
   let workspaceDir: string;
   let origin: string;
@@ -214,12 +215,14 @@ describe("Codex conversation controls", () => {
     const port = (listener.address() as { port: number }).port;
     await new Promise<void>((resolve) => listener.close(() => resolve()));
     origin = `http://127.0.0.1:${port}`;
+    control = createWebControlState();
     service = new WebAccessService({
       dataDir,
       staticDir: dataDir,
       runtimeRequest: runtime,
       workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: workspaceDir }],
       verifiedCodex: true,
+      sharedControl: control,
     });
     await service.initialize();
     await service.request({
@@ -429,7 +432,17 @@ describe("Codex conversation controls", () => {
       expect((await held).response.status).toBe(200);
       const liveDuringSend = await client.api("live?sessionId=other");
       expect(liveDuringSend.response.status).toBe(200);
-      expect(liveDuringSend.data).toMatchObject({ revision: 7, sendEnabled: false });
+      expect(liveDuringSend.data).toMatchObject({ revision: 7, sendEnabled: true });
+      const concurrent = await client.api("send", {
+        ...input,
+        requestId: randomUUID(),
+        sessionId: "other",
+        text: "next message",
+      });
+      expect(concurrent.data).toMatchObject({
+        error: "operation_busy",
+        controlOutcome: "not-dispatched",
+      });
       expect((await client.api("live?sessionId=session")).response.status).toBe(200);
       finishSend({ accepted: true, requestId: sendRequestId });
       expect((await sent).response.status).toBe(200);
@@ -503,17 +516,13 @@ describe("Codex conversation controls", () => {
           expectedRevision: 7,
           policyId: "workspace",
         });
-        expect(second.response.status).toBe(settles ? 200 : 409);
-        if (!settles)
-          expect(second.data).toMatchObject({
-            error: "outcome_unknown",
-            controlOutcome: "not-dispatched",
-          });
+        expect(second.response.status).toBe(200);
+        expect(control.receiptObservation.get(requestId) === undefined).toBe(settles);
         expect(
           runtime.mock.calls.filter(
             ([input]) => (input as { operation: string }).operation === "settings",
           ),
-        ).toHaveLength(settles ? 2 : 1);
+        ).toHaveLength(2);
       } finally {
         runtime.mockImplementation(normal);
         vi.useRealTimers();

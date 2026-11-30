@@ -90,7 +90,7 @@ describe("trusted desktop conversation routes", () => {
     expect(await service.localRequest("/pair", {})).toMatchObject({ status: 404 });
   });
 
-  it("reads Claude live state during a pending send without admitting another send", async () => {
+  it("reads provider live state without admitting a concurrent send", async () => {
     await service.shutdown();
     let notifyDispatch!: () => void;
     const dispatched = new Promise<void>((resolve) => {
@@ -148,7 +148,7 @@ describe("trusted desktop conversation routes", () => {
       expect(await Promise.race([dispatched.then(() => "dispatched"), sending])).toBe("dispatched");
       expect(await service.localRequest("/live?sessionId=s")).toMatchObject({
         status: 200,
-        body: { sessionId: "s", revision: 4, sendEnabled: false },
+        body: { sessionId: "s", revision: 4, sendEnabled: true },
       });
       expect(await service.localRequest("/live?sessionId=unknown")).toMatchObject({
         status: 403,

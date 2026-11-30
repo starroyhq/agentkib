@@ -1,10 +1,8 @@
-import type {
-  SessionControlReason,
-  SessionReconciliationFailureReason,
-} from "@agentkib/runtime-protocol";
+import type { SessionControlReason } from "@agentkib/runtime-protocol";
 import {
   automaticSessionHandbackBlocker,
   deriveSessionState,
+  explicitQueuePause,
   sessionStateWritersAbsent,
   type SessionPendingCommand,
   type SessionStateFacts,
@@ -42,16 +40,18 @@ type TerminalResumeEvidence =
       identity: { kind: "verified-process" } | UnreadableTerminalIdentity;
     };
 
+type WriteAdmission = { operation: "send" | "takeover"; requestId: string };
+type ReceiptEvidence = {
+  deliveredRequests?: ReadonlySet<string>;
+  completedRequests?: ReadonlySet<string>;
+};
+
 type SessionStateEventKind =
   | ({ kind: "terminal-resumed" } & TerminalResumeEvidence)
-  | { kind: "reconcile-started"; intent: "manual" | "automatic" }
-  | { kind: "reconcile-failed"; reason: SessionReconciliationFailureReason }
-  | {
-      kind: "reconcile";
-      intent: "manual" | "automatic";
-      completedRequests: ReadonlySet<string>;
-      queueCause?: QueueCauseObservation;
-    }
+  | ({ kind: "reconcile"; queueCause?: QueueCauseObservation } & ReceiptEvidence)
+  | { kind: "reconcile-started" }
+  | { kind: "reconcile-unconfirmed" }
+  | ({ kind: "write"; requestKnown: boolean } & WriteAdmission & ReceiptEvidence)
   | {
       kind: "handback";
       intent: "manual" | "automatic";
@@ -60,6 +60,7 @@ type SessionStateEventKind =
             writer: "absent";
             observation: TerminalObservation;
             cancelledManagedTurnId?: string;
+            deliveredRequests?: ReadonlySet<string>;
           }
         | { writer: "cleanup-unconfirmed" };
     }
@@ -70,13 +71,14 @@ export type SessionStateEvent = SessionStateEventKind & { expectedRevision: numb
 
 type ReceiptDisposition = {
   requestId: string;
-  outcome: "completed" | "not-dispatched" | "unknown";
+  outcome: "accepted" | "completed" | "not-dispatched" | "unknown";
 };
 
 type Refusal =
   | SessionControlReason
   | "stale-instance"
   | "stale-revision"
+  | "request-already-known"
   | "managed-writer-active"
   | "terminal-writer-active";
 
@@ -86,6 +88,8 @@ export type SessionStateTransitionResult =
       facts: SessionStateFacts;
       receipts: readonly ReceiptDisposition[];
       cancelledManagedTurnId?: string;
+      /** A single newly claimed write, authorized after the old receipts settle. */
+      dispatch?: WriteAdmission;
     }
   | { state: "refused"; facts: SessionStateFacts; reason: Refusal }
   | { state: "pending"; facts: SessionStateFacts; reason: "writer-unconfirmed" };
@@ -102,12 +106,14 @@ function applied(
   change: Partial<SessionStateFacts>,
   receipts: readonly ReceiptDisposition[] = [],
   cancelledManagedTurnId?: string,
+  dispatch?: WriteAdmission,
 ): SessionStateTransitionResult {
   return {
     state: "applied",
     facts: advanced(facts, change),
     receipts,
     ...(cancelledManagedTurnId === undefined ? {} : { cancelledManagedTurnId }),
+    ...(dispatch === undefined ? {} : { dispatch }),
   };
 }
 
@@ -159,17 +165,19 @@ function observeResume(
 
 function settleReceipts(
   entries: readonly SessionPendingCommand[],
-  completedRequests?: ReadonlySet<string>,
+  evidence: ReceiptEvidence = {},
 ): ReceiptDisposition[] {
-  return entries.map(({ requestId, phase }) => ({
-    requestId,
-    outcome:
-      phase === "prepared"
-        ? "not-dispatched"
-        : completedRequests?.has(requestId)
-          ? "completed"
-          : "unknown",
-  }));
+  return entries.map(({ requestId, phase, kind }) => {
+    if (phase === "prepared") return { requestId, outcome: "not-dispatched" };
+    if (kind === "stop" || evidence.completedRequests?.has(requestId))
+      return { requestId, outcome: "completed" };
+    if (
+      (kind === "send" || kind === "steer" || kind === "report") &&
+      evidence.deliveredRequests?.has(requestId)
+    )
+      return { requestId, outcome: "accepted" };
+    return { requestId, outcome: "unknown" };
+  });
 }
 
 function writerRefusal(facts: SessionStateFacts): Refusal {
@@ -186,7 +194,7 @@ function writerRefusal(facts: SessionStateFacts): Refusal {
 }
 
 function resumeStaleQueue(queue: SessionStateFacts["queue"]): SessionStateFacts["queue"] {
-  return queue.state === "paused" && queue.reason !== "user-paused" && queue.cause === "absent"
+  return queue.state === "paused" && !explicitQueuePause(queue.reason) && queue.cause === "absent"
     ? { state: "running" }
     : queue;
 }
@@ -196,7 +204,7 @@ function observeQueueCause(
   observed: QueueCauseObservation | undefined,
 ): SessionStateFacts["queue"] {
   return queue.state === "paused" &&
-    queue.reason !== "user-paused" &&
+    !explicitQueuePause(queue.reason) &&
     observed?.reason === queue.reason &&
     observed.cause !== queue.cause
     ? { ...queue, cause: observed.cause }
@@ -210,32 +218,76 @@ function reconcile(
   if (!sessionStateWritersAbsent(facts)) return refused(facts, writerRefusal(facts));
   if (facts.unknownCommands.knowledge !== "known") return refused(facts, "state-unknown");
   const observedQueue = observeQueueCause(facts.queue, event.queueCause);
-  // For the operation already admitted, recheck the evidence without its own busy fence.
-  const state = deriveSessionState({
-    ...facts,
-    ...clearReconciliation(facts),
-    queue: observedQueue,
-  });
-  if (event.intent === "automatic") {
-    if (!facts.recovery.automaticReconcile) return refused(facts, "not-applicable");
-  } else {
-    const availability = state.controls.reconcile;
-    if (availability.state === "hidden") return refused(facts, "not-applicable");
-    if (availability.state !== "enabled") return refused(facts, availability.reason);
-  }
+  if (!facts.recovery.automaticReconcile) return refused(facts, "not-applicable");
   const { entries } = facts.unknownCommands;
   const queue = resumeStaleQueue(observedQueue);
-  if (!entries.length && state.turn.phase !== "outcome-unknown" && queue === facts.queue)
+  const { turn } = deriveSessionState(facts);
+  if (!entries.length && turn.phase !== "outcome-unknown" && queue === facts.queue)
     return refused(facts, "not-applicable");
   return applied(
     facts,
     {
-      turn: state.turn.phase === "outcome-unknown" ? idle : facts.turn,
+      turn: turn.phase === "outcome-unknown" ? idle : facts.turn,
       unknownCommands: { knowledge: "known", entries: [] },
       queue,
       ...clearReconciliation(facts),
     },
-    settleReceipts(entries, event.completedRequests),
+    settleReceipts(entries, event),
+  );
+}
+
+function write(
+  facts: SessionStateFacts,
+  event: Extract<SessionStateEvent, { kind: "write" }>,
+): SessionStateTransitionResult {
+  if (facts.unknownCommands.knowledge !== "known") return refused(facts, "state-unknown");
+  const { entries } = facts.unknownCommands;
+  if (event.requestKnown || entries.some(({ requestId }) => requestId === event.requestId))
+    return refused(facts, "request-already-known");
+  const before = deriveSessionState(facts);
+  const noWriter = sessionStateWritersAbsent(facts);
+  const retired = entries.filter(
+    (entry) =>
+      entry.kind !== "lease" &&
+      (noWriter ||
+        (before.execution.owner === "terminal" &&
+          before.execution.evidence === "live" &&
+          facts.managedWriter === "absent" &&
+          entry.side === "agentkib")),
+  );
+  const remaining = entries.filter((entry) => !retired.includes(entry));
+  const current: SessionStateFacts = {
+    ...facts,
+    ...(noWriter && before.turn.phase === "outcome-unknown" ? { turn: idle } : {}),
+    ...(retired.length === entries.length ? clearReconciliation(facts) : {}),
+    unknownCommands: { knowledge: "known", entries: remaining },
+  };
+  const availability = deriveSessionState(current).controls[event.operation];
+  if (availability.state === "hidden") return refused(facts, "not-applicable");
+  if (availability.state === "disabled") return refused(facts, availability.reason);
+
+  const { requestId, operation } = event;
+  const writer = {
+    requestId,
+    side: before.execution.owner === "terminal" && operation === "send" ? "terminal" : "agentkib",
+    phase: "prepared",
+  } as const;
+  const admitted: SessionPendingCommand =
+    operation === "takeover"
+      ? { ...writer, kind: "lease", direction: "takeover" }
+      : { ...writer, kind: "send" };
+  return applied(
+    facts,
+    {
+      ...current,
+      unknownCommands: {
+        knowledge: "known",
+        entries: [...remaining, admitted],
+      },
+    },
+    settleReceipts(retired, event),
+    undefined,
+    { operation, requestId },
   );
 }
 
@@ -266,7 +318,9 @@ function handback(
       facts: advanced(facts, { managedWriter: "cleanup-unconfirmed" }),
       reason: "writer-unconfirmed",
     };
-  const retired = entries.filter(({ side }) => side === "agentkib");
+  const retired = entries.filter(
+    ({ side, kind }) => side === "agentkib" || kind === "unclassified",
+  );
   const { phase, turnId } = facts.turn;
   const wasActive =
     event.intent === "automatic" &&
@@ -285,10 +339,10 @@ function handback(
       managedWriter: "absent",
       unknownCommands: {
         knowledge: "known",
-        entries: entries.filter(({ side }) => side !== "agentkib"),
+        entries: entries.filter((entry) => !retired.includes(entry)),
       },
     },
-    settleReceipts(retired),
+    settleReceipts(retired, confirmation),
     wasActive ? (turnId ?? undefined) : undefined,
   );
 }
@@ -302,23 +356,18 @@ export function transitionSessionState(
   switch (event.kind) {
     case "terminal-resumed":
       return observeResume(facts, event);
-    case "reconcile-started": {
-      if (facts.reconciliation?.phase === "reconciling") return refused(facts, "reconciling");
-      if (event.intent === "automatic") {
-        if (!facts.recovery.automaticReconcile) return refused(facts, "not-applicable");
-      } else {
-        const availability = deriveSessionState(facts).controls.reconcile;
-        if (availability.state === "hidden") return refused(facts, "not-applicable");
-        if (availability.state === "disabled") return refused(facts, availability.reason);
-      }
-      return applied(facts, { reconciliation: { phase: "reconciling" } });
-    }
-    case "reconcile-failed":
+    case "reconcile-started":
+      return facts.recovery.automaticReconcile && facts.reconciliation?.phase !== "reconciling"
+        ? applied(facts, { reconciliation: { phase: "reconciling" } })
+        : refused(facts, "not-applicable");
+    case "reconcile-unconfirmed":
       return facts.reconciliation?.phase === "reconciling"
-        ? applied(facts, { reconciliation: { phase: "reconcile-failed", reason: event.reason } })
+        ? applied(facts, { reconciliation: { phase: "unconfirmed" } })
         : refused(facts, "not-applicable");
     case "reconcile":
       return reconcile(facts, event);
+    case "write":
+      return write(facts, event);
     case "handback":
       return handback(facts, event);
     case "queue-cause-observed":

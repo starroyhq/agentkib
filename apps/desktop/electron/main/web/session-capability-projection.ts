@@ -1,0 +1,223 @@
+import { REMOTE_ERROR_CODES, type SessionQueueItemActions } from "@agentkib/runtime-protocol";
+import {
+  isSerialQueueMode,
+  serialQueueRequiresSend,
+} from "@agentkib/backend/session-control-validation";
+import type { WebDevice } from "./service";
+
+interface CapabilityProjectionAccess {
+  lan: boolean;
+  controlsEnabled: boolean;
+  fullAccess: boolean;
+}
+
+export type QueueEntry = {
+  id: string;
+  status?: string;
+  reason?: string;
+  input?: { type: string; text?: string }[];
+  ownerWait?: boolean;
+  ownerWaitDeviceId?: string;
+  ownerWaitWorkspaceId?: string;
+  actions?: SessionQueueItemActions;
+  hasAttachments?: boolean;
+  queueSteerDeviceId?: string;
+};
+
+export const isCodexMode = (mode: unknown) => mode === "codex-managed" || mode === "codex-follower";
+
+export function canDeleteOwnerWait(item: QueueEntry, deviceId: string) {
+  return (
+    item.actions?.delete?.available === true &&
+    (item.ownerWaitDeviceId === deviceId ||
+      (deviceId === "desktop-local" && item.status === "unknown"))
+  );
+}
+
+export function codexPermission(
+  operation: string,
+): "send" | "approve" | "manage" | "attachments" | "advancedControl" | "organize" | "settings" {
+  if (operation === "approve") return "approve";
+  if (
+    operation === "stop" ||
+    operation === "answer" ||
+    operation === "terminals-clean" ||
+    // Stops AgentKib sending in the device's name after a usage limit; no more than sending.
+    operation === "usage-limit-cancel" ||
+    operation === "usage-limit-continue"
+  )
+    return "send";
+  if (operation === "attachments") return "attachments";
+  if (["resume", "fork"].includes(operation)) return "manage";
+  if (["rename", "archive", "unarchive", "delete"].includes(operation)) return "organize";
+  if (operation === "settings" || operation === "open-model-picker") return "settings";
+  // Compaction is a turn the user starts, as a message is.
+  return operation === "send" || operation === "inspect" || operation === "compact"
+    ? "send"
+    : "advancedControl";
+}
+/** Also projects a connected DeepSeek Harness, whose features follow the same device roles. */
+export function projectClaudeCapabilities(
+  result: unknown,
+  device: WebDevice,
+  access: CapabilityProjectionAccess,
+  verified: boolean,
+) {
+  const data = result as {
+    executionMode?: unknown;
+    features?: Record<string, { available: boolean; reason?: string }>;
+    commands?: unknown;
+  };
+  const roles: Record<string, keyof WebDevice> = {
+    send: "send",
+    stop: "send",
+    answer: "send",
+    // Stops AgentKib sending in the device's name after a usage limit; no more than sending.
+    "usage-limit-cancel": "send",
+    "usage-limit-continue": "send",
+    approve: "approve",
+    release: "manage",
+    reconcile: "manage",
+    inspect: "manage",
+    files: "files",
+    attachments: "attachments",
+    usage: "advancedControl",
+    "settings-state": "advancedControl",
+    settings: "settings",
+    "open-model-picker": "settings",
+    "adopt-terminal": "advancedControl",
+    "handover-terminal": "advancedControl",
+    context: "advancedControl",
+    resources: "advancedControl",
+    goal: "advancedControl",
+    "goal-draft": "advancedControl",
+    "goal-set": "advancedControl",
+    "goal-pause": "advancedControl",
+    "goal-resume": "advancedControl",
+    "goal-clear": "advancedControl",
+    "queue-list": "advancedControl",
+    "queue-add": "advancedControl",
+    "queue-update": "advancedControl",
+    "queue-delete": "advancedControl",
+    "queue-steer": "advancedControl",
+    "queue-reorder": "advancedControl",
+    "queue-pause": "advancedControl",
+    "queue-resume": "advancedControl",
+    steer: "advancedControl",
+    fork: "manage",
+    "recovery-fork": "manage",
+    "end-process": "manage",
+    rename: "organize",
+    archive: "organize",
+    unarchive: "organize",
+    delete: "organize",
+    // As for Codex: a compaction is a turn the user starts, as a message is.
+    compact: "send",
+  };
+  // The command catalog serves composing messages; clients filter it per device.
+  const { commands, ...rest } = data;
+  return {
+    ...rest,
+    ...(device.send === true && Array.isArray(commands) ? { commands } : {}),
+    features: Object.fromEntries(
+      Object.entries(data.features ?? {}).map(([operation, feature]) => {
+        const permission = roles[operation];
+        const advanced = ![
+          "send",
+          "stop",
+          "answer",
+          "approve",
+          "release",
+          "reconcile",
+          "end-process",
+          "inspect",
+        ].includes(operation);
+        const transport = !access.lan || !advanced;
+        const execution =
+          [
+            "files",
+            "inspect",
+            "usage",
+            "settings-state",
+            "goal",
+            "queue-list",
+            "context",
+            "resources",
+          ].includes(operation) ||
+          ((verified || (operation === "reconcile" && data.executionMode === "claude-managed")) &&
+            access.controlsEnabled);
+        const allowed =
+          permission &&
+          device[permission] === true &&
+          (!isSerialQueueMode(data.executionMode) ||
+            !serialQueueRequiresSend(operation) ||
+            device.send === true) &&
+          ((!["usage", "settings-state", "goal", "context", "resources"].includes(operation) &&
+            !operation.startsWith("goal-")) ||
+            access.fullAccess) &&
+          (!["fork", "recovery-fork"].includes(operation) || device.organize === true) &&
+          transport &&
+          execution &&
+          (operation !== "open-model-picker" || data.executionMode === "claude-follower") &&
+          (operation !== "adopt-terminal" || device.id === "desktop-local") &&
+          (operation !== "handover-terminal" || device.send === true) &&
+          (!["attachments", "queue-steer"].includes(operation) || device.send === true) &&
+          (operation !== "goal-draft" ||
+            (data.executionMode === "claude-managed" && device.send === true));
+        return [
+          operation,
+          allowed
+            ? feature
+            : {
+                available: false,
+                reason: transport ? REMOTE_ERROR_CODES.permissionDenied : "same_origin_required",
+              },
+        ];
+      }),
+    ),
+  };
+}
+export function projectCodexCapabilities(
+  result: unknown,
+  device: WebDevice,
+  access: CapabilityProjectionAccess,
+  workspaceAllowed: boolean,
+  lanOwnerWait?: QueueEntry,
+) {
+  const { ownerWaitQueue: _ownerWaitQueue, ...data } = result as {
+    features?: Record<string, { available: boolean; reason?: string }>;
+    [key: string]: unknown;
+  };
+  const projected = Object.fromEntries(
+    Object.entries(data.features ?? {}).map(([operation, feature]) => {
+      const fullOnly =
+        ["context", "resources", "settings-state", "usage", "goal"].includes(operation) ||
+        operation.startsWith("goal-");
+      const lanWaitFeature =
+        access.lan &&
+        lanOwnerWait !== undefined &&
+        (operation === "queue-list" ||
+          (operation === "queue-delete" && canDeleteOwnerWait(lanOwnerWait, device.id)));
+      const permission = lanWaitFeature ? "send" : codexPermission(operation);
+      const allowed =
+        isCodexMode(data.executionMode) &&
+        (operation === "usage" || access.controlsEnabled) &&
+        device[permission] === true &&
+        (!fullOnly || access.fullAccess) &&
+        (operation !== "fork" || device.organize === true) &&
+        (!access.lan || operation === "send" || lanWaitFeature) &&
+        workspaceAllowed;
+      return [
+        operation,
+        allowed ? feature : { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+      ];
+    }),
+  );
+  return {
+    ...data,
+    features: {
+      ...projected,
+      ...(projected.resources && !projected.context ? { context: projected.resources } : {}),
+    },
+  };
+}

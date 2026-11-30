@@ -544,6 +544,67 @@ describe("backend session scope proofs", () => {
     expect(hold.handler).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    {
+      name: "a second allowed workspace",
+      workspaces: ["origin", "destination"],
+      unavailable: false,
+    },
+    { name: "an ungranted workspace", workspaces: ["origin"], unavailable: true },
+    {
+      name: "an excluded workspace",
+      workspaces: ["origin", "destination"],
+      excluded: true,
+      unavailable: true,
+    },
+    { name: "all registered workspaces", workspaces: "registered", unavailable: false },
+  ])(
+    "drops stale history and classifies the current scope for $name",
+    async ({ workspaces, excluded, unavailable }) => {
+      const f = await fixture();
+      const entry = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const storeReady = Promise.withResolvers<BackendStore>();
+      const lookup = WebReadRequests.prototype.catalogScope;
+      vi.spyOn(WebReadRequests.prototype, "catalogScope").mockImplementation(function (
+        this: WebReadRequests,
+        ...args
+      ) {
+        storeReady.resolve(this.store);
+        return lookup.apply(this, args);
+      });
+      const history = vi.spyOn(SessionReaders.prototype, "events").mockImplementation(async () => {
+        entry.resolve();
+        await release.promise;
+        return { events: [], next_cursor: null, warnings: [] };
+      });
+      cleanups.push(() => release.resolve());
+      const pending = f.request({ operation: "events", sessionId: f.sessionId }, { workspaces });
+      await Promise.race([
+        entry.promise,
+        pending.then((reply) => {
+          throw new Error(`History did not reach the handler: ${JSON.stringify(reply)}`);
+        }),
+      ]);
+      try {
+        const store = await storeReady.promise;
+        store.sessions.sync("destination", native.agent, [native], false);
+        expect(store.sessions.get(f.sessionId)?.workspace_id).toBe("destination");
+        if (excluded) store.workspaces.excludeWorkspace("destination");
+      } finally {
+        release.resolve();
+      }
+      const reply = await pending;
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toEqual({
+        detail: "access-changed",
+        scope: await f.scopeStamp(),
+        ...(unavailable && { scopeReadUnavailable: true }),
+      });
+      expect(history).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("keeps an authorized read across unrelated commits and returns the newest stamp", async () => {
     const f = await fixture();
     const hold = holdOperation("get");

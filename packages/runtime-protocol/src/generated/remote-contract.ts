@@ -113,6 +113,7 @@ export const REMOTE_CAPABILITIES = {
     "catalog-scope-proof",
     "catalog-read-caller",
     "session-scope-proof",
+    "session-scope-http-refusals",
     "memory",
     "native-memory",
     "git",

@@ -94,6 +94,7 @@ export const api = {
   openFilesAndFoldersSettings: () => desktopApi().shell.openFilesAndFoldersSettings(),
   readClipboardAttachmentFiles: () => desktopApi().shell.readClipboardAttachmentFiles?.(),
   openExternal: (url: string) => desktopApi().shell.openExternal(url),
+  prepareLivePreview: (url: string) => desktopApi().shell.prepareLivePreview(url),
   quitApp: (decision?: QuitWorkDecision) => desktopApi().shell.quit(decision),
   cancelQuit: (ticket: string) => desktopApi().shell.cancelQuit(ticket),
   interruptedQuitWork: () => desktopApi().home.interruptedQuitWork(),

@@ -123,7 +123,7 @@ it("claims the reconcile request before releasing either session's fence", async
       settled.resolve(true);
       await expect(original).resolves.toMatchObject({ sessionId: "first", reconciled: true });
     }
-    expect(firstSettled).toHaveBeenCalledExactlyOnceWith({ status: "idle" }, null);
+    expect(firstSettled).toHaveBeenCalledExactlyOnceWith({ status: "idle" }, null, true);
   } finally {
     rmSync(data, { recursive: true, force: true });
   }

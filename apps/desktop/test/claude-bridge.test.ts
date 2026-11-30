@@ -9,6 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { Server, request } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -30,6 +31,7 @@ import {
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -37,6 +39,18 @@ import { createConversationState, reduceSessionStreamEvent } from "@agentkib/con
 import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import {
+  claudeAdoptedRecord,
+  parseClaudeRecord,
+  verifyClaudeRecordDirectory,
+  writeClaudeRecord,
+  type ClaudeRecord,
+} from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import {
+  claudeAdoptedRecord as adoptWithV0372,
+  bridgeRegistryV0372Schema,
+  parseClaudeRecord as parseWithV0372,
+} from "./fixtures/claude-v0372-records";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
@@ -282,6 +296,134 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     }
     expect((await request).body).toEqual({ error: "bridge-lease-expired" });
     expect(accepted).not.toHaveBeenCalled();
+  });
+
+  it("keeps the binding when an authorized automatic pairing disconnects before handback", async () => {
+    const f = await fixture();
+    const discoveryFile = path.join(f.root, "bridge-discovery.json");
+    Object.assign(f.options, { discoveryFile, autoTarget: async () => f.target });
+
+    // Observe the actual server response closing. ClientRequest.close alone does not
+    // say whether the broker has seen the disconnect while the handback is waiting.
+    const responseClosed = Promise.withResolvers<boolean>();
+    const listen = Server.prototype.listen;
+    vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+      this: Server,
+      ...args: unknown[]
+    ) {
+      this.prependListener("request", (incoming, response) => {
+        if (incoming.url === CLAUDE_BRIDGE_PATHS.autoPair)
+          response.once("close", () => responseClosed.resolve(response.destroyed));
+      });
+      return Reflect.apply(listen, this, args);
+    } as typeof listen);
+    await f.restart();
+    await f.events({ type: "snapshot", snapshot: f.snapshot });
+    const original = f.connection;
+    const credential = readFileSync(original.credentialPath, "utf8");
+    const { socketPath, autoKey } = JSON.parse(readFileSync(discoveryFile, "utf8")) as {
+      socketPath: string;
+      autoKey: string;
+    };
+
+    const entered = Promise.withResolvers<void>();
+    const allowCommit = Promise.withResolvers<void>();
+    const refusal = Promise.withResolvers<string | undefined>();
+    let handbackCommitted = false;
+    Object.assign(f.options, {
+      acquireTerminal: async (
+        _target: unknown,
+        claim: ClaudeTerminalResumeClaim,
+        accept: (returned: boolean) => void,
+      ) => {
+        claim.assertAuthorized();
+        if (claim.source !== "auto-pair") {
+          accept(true);
+          return;
+        }
+        entered.resolve();
+        await allowCommit.promise;
+        try {
+          // The verified foreground terminal can own the session without a plugin lease.
+          claim.assertAuthorized();
+          handbackCommitted = true;
+          accept(true);
+          refusal.resolve(undefined);
+        } catch (error) {
+          refusal.resolve(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      },
+    });
+
+    const prematureReply = Promise.withResolvers<never>();
+    const abandoned = request(
+      {
+        socketPath,
+        path: CLAUDE_BRIDGE_PATHS.autoPair,
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+      },
+      (response) => {
+        response.resume();
+        prematureReply.reject(new Error("automatic pairing replied before its commit gate"));
+      },
+    );
+    abandoned.once("error", prematureReply.reject);
+    abandoned.end(JSON.stringify({ ...f.hello, autoKey, instanceId: randomUUID() }));
+    try {
+      await Promise.race([entered.promise, prematureReply.promise]);
+      abandoned.destroy();
+      expect(await responseClosed.promise).toBe(true);
+    } finally {
+      abandoned.destroy();
+      allowCommit.resolve();
+    }
+    const reason = await refusal.promise;
+    const source = f.bridge.terminalHandoverSource(f.target.sessionId);
+    expect({
+      reason,
+      handbackCommitted,
+      bindingRetained: source?.bindingId === original.bindingId,
+      leaseRetained: source?.lastLeaseId === original.leaseId,
+      credentialRetained:
+        existsSync(original.credentialPath) &&
+        readFileSync(original.credentialPath, "utf8") === credential,
+    }).toEqual({
+      reason: "bridge-claim-disconnected",
+      handbackCommitted: true,
+      bindingRetained: true,
+      leaseRetained: true,
+      credentialRetained: true,
+    });
+
+    const terminal = { ...f.hello, instanceId: randomUUID(), bindingId: original.bindingId };
+    const reconnected = await f.http(CLAUDE_BRIDGE_PATHS.reconnect, terminal, original.token);
+    expect(reconnected.status).toBe(200);
+    expect(reconnected.body.bindingId === original.bindingId).toBe(true);
+    expect(reconnected.body.leaseId === original.leaseId).toBe(false);
+    const snapshot = await f.http(
+      CLAUDE_BRIDGE_PATHS.events,
+      {
+        bindingId: original.bindingId,
+        leaseId: reconnected.body.leaseId,
+        nativeId: terminal.nativeId,
+        cwd: terminal.cwd,
+        instanceId: terminal.instanceId,
+        events: [
+          {
+            seq: 1,
+            event: {
+              type: "snapshot",
+              snapshot: { ...f.snapshot, instanceId: terminal.instanceId },
+            },
+          },
+        ],
+      },
+      original.token,
+    );
+    expect(snapshot.status).toBe(200);
+    expect(await f.manage("bridge-status")).toMatchObject({ hasBinding: true, connected: true });
   });
 
   it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
@@ -1406,6 +1548,74 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     await f.events({ type: "snapshot", snapshot: f.snapshot });
     expect(await f.manage("bridge-status")).toMatchObject({ connected: true, hasBinding: true });
   });
+  it.each(["manual", "terminal"] as const)(
+    "keeps terminal bindings and %s returns readable by v0.37.2 during a downgrade",
+    async (terminalReturn) => {
+      const f = await fixture();
+      const registry = JSON.parse(
+        readFileSync(path.join(f.bridge.root, "bindings-v1.json"), "utf8"),
+      );
+      const archived = bridgeRegistryV0372Schema.parse(registry);
+      expect(archived.bindings).toMatchObject([
+        { bindingId: f.connection.bindingId, target: f.target, revoked: false },
+      ]);
+      expect(
+        bridgeRegistryV0372Schema.safeParse({
+          ...archived,
+          bindings: [
+            {
+              ...archived.bindings[0],
+              lastConnectionLease: {
+                leaseId: f.connection.leaseId,
+                instanceId: f.hello.instanceId,
+              },
+            },
+          ],
+        }).success,
+      ).toBe(false);
+
+      const target = { ...f.target, fingerprint: null };
+      const source = {
+        registeredWorkspace: () => f.target.registeredWorkspace,
+        home: () => f.root,
+        nativeTitle: () => "Isolated downgrade fixture",
+      };
+      const extension = { nested: [false, { state: "kept" }] };
+      const returned: ClaudeRecord & { futureMetadata: typeof extension } = {
+        ...claudeAdoptedRecord(f.target.sessionId, null, target, 1, source),
+        terminalHandover: true,
+        released: true,
+        terminalReturn,
+        nativeTitle: "Previous owner's title",
+        futureMetadata: extension,
+      };
+      const directory = path.join(f.options.dataDir, "claude-managed");
+      verifyClaudeRecordDirectory(directory, true);
+      const file = path.join(directory, `${f.target.sessionId}.json`);
+      writeClaudeRecord(file, returned);
+      const disk = JSON.parse(readFileSync(file, "utf8"));
+      expect(disk.terminalReturn).toBe(terminalReturn);
+      const read = parseClaudeRecord(disk, f.target.sessionId);
+      const adopted = claudeAdoptedRecord(f.target.sessionId, read, target, 2, source);
+      writeClaudeRecord(file, adopted);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+        released: false,
+        futureMetadata: extension,
+      });
+      expect(adopted).not.toHaveProperty("terminalReturn");
+      expect(adopted).not.toHaveProperty("nativeTitle");
+
+      const oldRead = parseWithV0372(disk, f.target.sessionId);
+      expect(oldRead).toMatchObject({ released: true, terminalHandover: true });
+      const oldAdopted = adoptWithV0372(f.target.sessionId, oldRead, target, 2, source);
+      expect(oldAdopted).not.toHaveProperty("futureMetadata");
+      expect(oldAdopted).not.toHaveProperty("terminalReturn");
+      expect(parseClaudeRecord(oldAdopted, f.target.sessionId)).toMatchObject({
+        released: false,
+        nativeId: f.target.nativeId,
+      });
+    },
+  );
   it("keeps an expired lease recoverable without granting control", async () => {
     const f = await fixture();
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 35_001);

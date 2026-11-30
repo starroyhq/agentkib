@@ -8,6 +8,7 @@ export type ClaudeContinuationOptions = {
   maintenanceIntervalMs?: number;
   /** Ownership checks still need to run after the backend's ordinary commands are stopped. */
   quitCommands?: () => Commands;
+  quitContinuationPending?: (sessionId: string) => boolean;
   /** Whether the person lets managed sessions do background work; read when a worker starts. */
   backgroundTasks?: () => boolean;
   /**

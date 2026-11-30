@@ -67,6 +67,7 @@ type FinishedOutcome = Exclude<QuitWorkOutcome, "manual-required">;
 
 interface QuitWorkDependencies {
   sessions: () => Promise<Session[]>;
+  manualCandidates?: () => (Session & { turnId: string })[];
   resumeByDefault: () => boolean;
   candidate: (session: Session, note: NoteQuitWorkReason) => Promise<QuitWorkCandidate | undefined>;
   assignment: (sessionId: string) => Assignment | undefined;
@@ -95,6 +96,7 @@ export class QuitWork {
   #resultsSignature = "[]";
   #journalUnavailable = false;
   #started = false;
+  #automaticResumeScanned = false;
   #stopping = false;
 
   constructor(
@@ -277,13 +279,30 @@ export class QuitWork {
     const candidates = decision && this.#tickets.get(decision.ticket);
     this.#tickets.clear();
     await Promise.allSettled([...this.#inFlight]);
-    if (!decision || !candidates) return;
+    const observed = new Map(
+      this.dependencies.manualCandidates?.().map((item) => [item.sessionId, item]),
+    );
+    const plan = (candidates ?? []).filter((candidate) => {
+      const current = observed.get(candidate.sessionId);
+      if (!current) return candidate.turnId !== undefined;
+      if (current.turnId !== candidate.turnId) return false;
+      observed.delete(candidate.sessionId);
+      return true;
+    });
+    for (const current of observed.values())
+      plan.push({
+        ...current,
+        id: randomUUID(),
+        manualOnly: true,
+        reason: codes.quitWorkPlanUnavailable,
+      });
+    if (!decision && !plan.length) return;
     // Replace the preceding explicit quit's batch. An upgrade preserves work the
     // user already chose to continue manually. Save each proof as
     // soon as it is ready so a slow sibling cannot lose a verified interruption.
-    if (!upgrade) this.#write([]);
+    if (!upgrade && candidates) this.#write([]);
     await Promise.all(
-      candidates.map(async (candidate) => {
+      plan.slice(0, MAX_ENTRIES).map(async (candidate) => {
         const turnId = candidate.turnId;
         if (!turnId) return;
         if (upgrade) this.#upgradingTurns.set(candidate.sessionId, turnId);
@@ -292,6 +311,7 @@ export class QuitWork {
           const evidence = await this.dependencies.interrupt(candidate, turnId);
           if (!evidence) return;
           const manualOnly = candidate.manualOnly === true || evidence.manualOnly === true;
+          const reason = quitWorkReason(evidence.reason) ?? candidate.reason;
           this.#write([
             ...this.#entries.slice(-(MAX_ENTRIES - 1)),
             {
@@ -302,8 +322,8 @@ export class QuitWork {
               turnId,
               assignment,
               evidence: manualOnly ? { ...evidence, manualOnly: true } : evidence,
-              phase: decision.resume && !manualOnly ? "pending" : "manual",
-              ...(candidate.reason && { reason: candidate.reason }),
+              phase: decision?.resume && !manualOnly ? "pending" : "manual",
+              ...(reason && { reason }),
               reported: false,
               ...(upgrade && { upgrade: true as const }),
             },
@@ -317,6 +337,19 @@ export class QuitWork {
     );
   }
 
+  /** Give a session's original turn first use of its queue after an interrupted quit. */
+  continuationPending(sessionId: string): boolean {
+    return (
+      this.#stopping ||
+      this.#entries.some(
+        ({ id, sessionId: session, evidence, phase }) =>
+          sessionId === session &&
+          (this.#dispatching.has(id) ||
+            (!this.#automaticResumeScanned && phase === "pending" && evidence.manualOnly !== true)),
+      )
+    );
+  }
+
   start(): void {
     if (this.#started || this.#stopping) return;
     this.#started = true;
@@ -326,7 +359,12 @@ export class QuitWork {
     // A delayed auto attempt can become a manual task. Index the finished batch for
     // the first Home read so it cannot cache an empty result while recovery is in flight.
     this.#startupReady = this.#run(
-      Promise.allSettled([this.#verifyManual(), this.#continuePending()]),
+      Promise.allSettled([
+        this.#verifyManual(),
+        this.#continuePending().finally(() => {
+          this.#automaticResumeScanned = true;
+        }),
+      ]),
     );
   }
 

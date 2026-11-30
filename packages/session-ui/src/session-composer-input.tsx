@@ -290,3 +290,15 @@ export function ComposerPrimaryAction({
     </button>
   );
 }
+
+export function ComposerPrimaryStatus({ label }: { label: string }) {
+  return (
+    <span
+      role="status"
+      data-slot="composer-primary-status"
+      className="inline-flex h-8 shrink-0 items-center whitespace-nowrap px-2 text-xs text-muted-foreground pointer-coarse:h-11"
+    >
+      {label}
+    </span>
+  );
+}

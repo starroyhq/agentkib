@@ -267,7 +267,7 @@ export function SkillDetailDialog({
   inventory?: SkillInventory;
   workspaces?: WorkspaceSummary[];
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeError } = useI18n();
   const queryClient = useOptionalQueryClient();
   const observerId = useId();
   const detailQuery = useQuery(
@@ -327,7 +327,7 @@ export function SkillDetailDialog({
         </DialogHeader>
         {error !== undefined ? (
           <p role="alert" className="text-destructive-text">
-            {localizeMessage(error)}
+            {localizeError(error, "skills.manager.readFailed")}
           </p>
         ) : !detail ? (
           <LoadingSkeleton label={tr("common.loading")} rows={5} className="min-h-40" />

@@ -10,6 +10,7 @@ import {
   changeLocale,
   formatCompactNumber,
   initializeI18n,
+  localizeMessage,
   normalizeLocale,
   tr,
 } from "./i18n";
@@ -43,6 +44,57 @@ describe("i18n resources", () => {
         expect(placeholders, key).toEqual(englishPlaceholders);
       }
     }
+  });
+
+  it.each([
+    ["en-US", "Retry"],
+    ["zh-CN", "重试"],
+    ["zh-Hant", "重試"],
+    ["ja-JP", "再試行"],
+  ] as const)("localizes the shared retry action in %s", async (locale, retry) => {
+    await initializeI18n(locale);
+    expect(tr("common.retry")).toBe(retry);
+  });
+
+  it("projects IPC and RPC errors without exposing the original details", async () => {
+    await initializeI18n("en-US");
+    const raw =
+      "Error invoking remote method 'agentkib:mcp:management-state': RuntimeRequestError: AgentKib command failed: /private/config.json: ENOTDIR";
+    expect(localizeMessage(`Error: ${raw}`)).toBe("Something went wrong");
+    expect(localizeMessage(new Error(raw), tr, "skills.manager.readFailed")).toBe(
+      "Could not read Skills",
+    );
+    expect(localizeMessage("RuntimeRequestError: AgentKib command failed: queue-full")).toBe(
+      "Temporarily busy",
+    );
+    expect(localizeMessage({ code: "operation_busy", message: "internal details" })).toBe(
+      "Temporarily busy",
+    );
+  });
+
+  it("preserves trusted handoff details and shows fixed labels at read boundaries", async () => {
+    await initializeI18n("en-US");
+    const handoff = {
+      key: "errors.handoff.launchAfterApplyFailed",
+      detail: "The terminal application is unavailable",
+    };
+    const title = "The file was saved, but the target Agent could not be opened";
+    expect(localizeMessage(handoff)).toBe(`${title}: ${handoff.detail}`);
+    expect(localizeMessage(handoff, tr, "skills.manager.readFailed")).toBe(title);
+
+    const diagnostic = {
+      key: "errors.withDetail",
+      params: { message: "Configuration unavailable", detail: "/private/config.json" },
+    };
+    expect(localizeMessage(diagnostic)).toBe("Configuration unavailable: /private/config.json");
+    expect(localizeMessage(diagnostic, tr, "skills.manager.readFailed")).toBe(
+      "Could not read Skills",
+    );
+    expect(localizeMessage({ key: "/private/config" })).toBe("Something went wrong");
+    expect(localizeMessage("Already translated")).toBe("Already translated");
+    expect(localizeMessage("Error: Local validation failed")).toBe(
+      "Error: Local validation failed",
+    );
   });
 
   it("normalizes system locale variants and falls back to English", () => {

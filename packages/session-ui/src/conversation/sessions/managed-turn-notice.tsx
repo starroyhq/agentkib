@@ -54,10 +54,8 @@ export function ManagedTurnNotice({
   if (!live || (!claude && live.executionMode !== "codex-managed")) return null;
   let text: string | undefined;
   let technical: string | undefined;
-  if (live.status !== "idle" && live.apiRetry) {
-    text = retryText(locale, live.apiRetry, claude ? "Claude Code" : "Codex");
-    technical = live.apiRetry.detail ?? undefined;
-  } else if (
+  // A retry reads 重试中 beside the title (sessionTurnStatusLabel), never as a banner.
+  if (
     claude &&
     !retriesOnly &&
     live.status === "idle" &&

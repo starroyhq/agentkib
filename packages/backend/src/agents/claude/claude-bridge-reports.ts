@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -123,6 +123,7 @@ export class ClaudeBridgeReportStore {
         : [];
       const recovered = recoverTerminalReportQueue(
         database,
+        bindingId,
         sessionId,
         retained,
         waiting,
@@ -319,20 +320,23 @@ function recoveredReportExtends(prefix: QueuedReport, current: QueuedReport): bo
   );
 }
 
-function reconcileRecoveredReport(retained: QueuedReport, incoming: QueuedReport): QueuedReport {
+function reconcileRecoveredReport(
+  retained: QueuedReport,
+  incoming: QueuedReport,
+): QueuedReport | undefined {
   if (
     (retained.returnWorkId &&
       incoming.returnWorkId &&
       retained.returnWorkId !== incoming.returnWorkId) ||
     (retained.offered && incoming.offered && retained.nativeReceipt !== incoming.nativeReceipt)
   )
-    throw new Error("report-queue-evidence-conflict");
+    return;
   const report = recoveredReportExtends(retained, incoming)
     ? incoming
     : recoveredReportExtends(incoming, retained)
       ? retained
       : undefined;
-  if (!report) throw new Error("report-queue-evidence-conflict");
+  if (!report) return;
   const returnWorkId = retained.returnWorkId ?? incoming.returnWorkId;
   return {
     ...report,
@@ -342,65 +346,201 @@ function reconcileRecoveredReport(retained: QueuedReport, incoming: QueuedReport
   };
 }
 
+/** Remove a member only after each boundary of an unoffered batch passes its admission hash. */
+function removeProvenReportMembers(
+  batch: QueuedReport,
+  removed: ReadonlySet<string>,
+  fingerprint: (id: string) => string | undefined,
+): QueuedReport | undefined {
+  if (batch.offered || batch.returnWorkId || removed.has(batch.id)) return;
+  const ids = reportIds(batch);
+  const text: string[] = [];
+  let offset = 0;
+  let probes = 0;
+  for (const [index, id] of ids.entries()) {
+    const expected = fingerprint(id);
+    if (!expected) return;
+    let end = batch.text.length;
+    if (index === ids.length - 1) {
+      if (controlReceiptFingerprint(batch.text.slice(offset)) !== expected) return;
+    } else {
+      const hash = createHash("sha256");
+      let hashed = offset;
+      end = batch.text.indexOf("\n\n", offset);
+      while (end !== -1) {
+        if (++probes > 1_024) return;
+        hash.update(batch.text.slice(hashed, end));
+        if (hash.copy().digest("hex") === expected) break;
+        hashed = end;
+        end = batch.text.indexOf("\n\n", end + 1);
+      }
+      if (end === -1) return;
+    }
+    if (!removed.has(id)) text.push(batch.text.slice(offset, end));
+    offset = end + 2;
+  }
+  const { mergedIds, ...primary } = batch;
+  const remaining = mergedIds?.filter((id) => !removed.has(id));
+  return {
+    ...primary,
+    text: text.join("\n\n"),
+    ...(remaining?.length && { mergedIds: remaining }),
+  };
+}
+
 function recoverTerminalReportQueue(
   database: DatabaseSync,
+  bindingId: string,
   sessionId: string,
   retained: QueuedReport[],
   waiting: QueuedReport[],
   acknowledged: z.infer<typeof reportReceiptsSchema>,
 ): QueuedReport[] {
+  if (!waiting.length && !acknowledged.length) return retained;
   const acknowledgedIds = new Set(acknowledged.map(({ id }) => id));
   // Older receipts were also written when a batch was handed to the managed queue.
   // They mask that previous copy and preserve admission, with no native delivery proof.
   for (const { id, merged } of acknowledged)
     rememberClaudeReportAdmission(database, sessionId, id, merged);
-  for (const report of waiting) {
+  for (const report of waiting)
     if (acknowledgedIds.has(report.id)) for (const id of reportIds(report)) acknowledgedIds.add(id);
-  }
-  const alreadySettled = (report: QueuedReport, settled: (id: string) => boolean) => {
-    const ids = reportIds(report);
-    const known = ids.filter(settled);
-    if (known.length === 0) return false;
-    // A v1 batch has no per-message lengths. A partial acknowledgement cannot strip
-    // part of its text without possibly delivering an already taken member again.
-    if (known.length !== ids.length) throw new Error("report-queue-evidence-conflict");
-    return true;
-  };
-  const queue = retained.filter(
-    (report) => !alreadySettled(report, (id) => acknowledgedIds.has(id)),
+
+  const getFingerprint = database.prepare(
+    "SELECT body_fingerprint FROM claude_report_admissions WHERE session_id=? AND report_id=?",
   );
-  const positions = new Map<string, number>();
-  const register = (report: QueuedReport, index: number) => {
-    const ids = reportIds(report);
-    if (new Set(ids).size !== ids.length) throw new Error("report-queue-evidence-conflict");
-    for (const id of ids) {
-      const prior = positions.get(id);
-      if (prior !== undefined && prior !== index) throw new Error("report-queue-evidence-conflict");
-      positions.set(id, index);
+  const fingerprint = (id: string) => {
+    const value = getFingerprint.get(sessionId, id)?.body_fingerprint;
+    return typeof value === "string" ? value : undefined;
+  };
+  const oldBodiesConflict = new Set(
+    waiting
+      .filter((report) => {
+        const hash = !report.mergedIds?.length && fingerprint(report.id);
+        return hash && hash !== controlReceiptFingerprint(report.text);
+      })
+      .map(({ id }) => id),
+  );
+  database.exec(`CREATE TABLE IF NOT EXISTS claude_terminal_report_conflicts(
+    session_id TEXT NOT NULL, binding_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, record TEXT NOT NULL, member_ids TEXT NOT NULL,
+    PRIMARY KEY(session_id, fingerprint)
+  )`);
+  const isolated = new Set(
+    database
+      .prepare(`SELECT member.value AS id FROM claude_terminal_report_conflicts,
+        json_each(member_ids) AS member WHERE session_id=?`)
+      .all(sessionId)
+      .map(({ id }) => id as string),
+  );
+  const preserve = database.prepare(`INSERT OR IGNORE INTO claude_terminal_report_conflicts
+    (session_id,binding_id,fingerprint,record,member_ids) VALUES(?,?,?,?,?)`);
+
+  const active = new Map<string, QueuedReport>();
+  const positions = new Map<string, QueuedReport>();
+  const forget = (report: QueuedReport) => {
+    for (const id of reportIds(report)) positions.delete(id);
+  };
+  const save = (report: QueuedReport) => {
+    const previous = active.get(report.id);
+    if (previous) forget(previous);
+    for (const id of reportIds(report)) positions.set(id, report);
+    active.set(report.id, report);
+  };
+  const quarantine = (report: QueuedReport, overlaps: Iterable<QueuedReport>) => {
+    for (const original of [report, ...overlaps]) {
+      rememberBatch(database, sessionId, original);
+      const ids = reportIds(original);
+      const record = JSON.stringify({
+        report: original,
+        acknowledgedIds: ids.filter((id) => acknowledgedIds.has(id)),
+      });
+      preserve.run(
+        sessionId,
+        bindingId,
+        controlReceiptFingerprint(record),
+        record,
+        JSON.stringify(ids),
+      );
+      for (const id of ids) isolated.add(id);
+      if (active.get(original.id) === original) {
+        forget(original);
+        active.delete(original.id);
+      }
     }
   };
-  queue.forEach(register);
+  const overlapsWith = (report: QueuedReport) =>
+    new Set(
+      reportIds(report).flatMap((id) => {
+        const previous = positions.get(id);
+        return previous ? [previous] : [];
+      }),
+    );
   const imports = waiting.length ? readClaudeTerminalReportImports(database, sessionId) : undefined;
-  for (const report of waiting) {
-    rememberBatch(database, sessionId, report);
-    if (
-      alreadySettled(
-        report,
-        (id) =>
-          acknowledgedIds.has(id) ||
-          claudeTerminalReportReplayFence(database, sessionId, id) !== undefined,
-      ) ||
-      matchesManagedReportImport(report, imports)
-    )
-      continue;
-    const index = positions.get(report.id) ?? queue.length;
-    const existing = queue[index];
-    if (existing && existing.id !== report.id) throw new Error("report-queue-evidence-conflict");
-    const merged = existing ? reconcileRecoveredReport(existing, report) : report;
-    register(merged, index);
-    queue[index] = merged;
+  for (const [reports, fromOldHost] of [
+    [retained, false],
+    [waiting, true],
+  ] as const) {
+    for (const original of reports) {
+      if (fromOldHost) rememberBatch(database, sessionId, original);
+      const ids = reportIds(original);
+      const settled = new Set(
+        ids.filter(
+          (id) =>
+            acknowledgedIds.has(id) ||
+            claudeTerminalReportReplayFence(database, sessionId, id) !== undefined,
+        ),
+      );
+      const conflict = ids.some((id) => isolated.has(id) || oldBodiesConflict.has(id));
+      if (
+        !conflict &&
+        (settled.size === ids.length ||
+          (fromOldHost && matchesManagedReportImport(original, imports)))
+      )
+        continue;
+      const report =
+        !conflict && new Set(ids).size === ids.length
+          ? settled.size
+            ? removeProvenReportMembers(original, settled, fingerprint)
+            : original
+          : undefined;
+      if (!report) {
+        quarantine(original, overlapsWith(original));
+        continue;
+      }
+      const overlaps = overlapsWith(report);
+      if (!overlaps.size) {
+        save(report);
+        continue;
+      }
+      const [previous] = overlaps;
+      if (overlaps.size === 1 && previous?.id === report.id) {
+        const merged = reconcileRecoveredReport(previous, report);
+        if (merged) {
+          save(merged);
+          continue;
+        }
+      }
+      if (
+        fromOldHost &&
+        overlaps.size === 1 &&
+        previous &&
+        previous.id !== report.id &&
+        !report.mergedIds?.length &&
+        fingerprint(report.id) === controlReceiptFingerprint(report.text)
+      ) {
+        // Both copies belong to one admission. Keep any offer already made by the older host.
+        if (!report.offered) continue;
+        const remainder = removeProvenReportMembers(previous, new Set([report.id]), fingerprint);
+        if (remainder) {
+          save(remainder);
+          save(report);
+          continue;
+        }
+      }
+      quarantine(original, overlaps);
+    }
   }
-  return queue;
+  return [...active.values()];
 }
 
 function matchesManagedReportImport(

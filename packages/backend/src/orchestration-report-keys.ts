@@ -1,6 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane, Lead } from "./orchestration-registry";
-import { linkWorkerTurn, readWorkerTurnSources } from "./orchestration-turn-sources";
+import {
+  linkWorkerTurn,
+  readWorkerTurnSources,
+  terminalWorkerTurnReceiptIds,
+} from "./orchestration-turn-sources";
 
 export const REPORT_KEYS_TABLE = `
   CREATE TABLE IF NOT EXISTS orchestration_report_keys (
@@ -29,7 +33,10 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
     has,
     remember,
     turnKeys(lane: Lane, key: string, aliases: readonly string[]) {
-      return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
+      const receiptIds = terminalWorkerTurnReceiptIds(database, leadId, lane, [key, ...aliases]);
+      return linkWorkerTurn(database, leadId, lane.id, key, [...aliases, ...receiptIds], (id) =>
+        has(lane, id),
+      );
     },
     rememberTurn(lane: Lane, keys: readonly string[]) {
       const seen = keys.some((key) => has(lane, key));

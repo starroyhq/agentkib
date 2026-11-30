@@ -1451,7 +1451,8 @@ describe("NewSessionComposer", () => {
     });
     const props = renderComposer();
     fireEvent.change(message(), { target: { value: "Add rate limiting" } });
-    expect(await screen.findByText(/Choose another Agent, or check Settings/)).toBeVisible();
+    expect(await screen.findByText("Unavailable")).toBeVisible();
+    expect(screen.queryByText(/Choose another Agent/)).not.toBeInTheDocument();
     expect(send()).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
     expect(props.onOpenSettings).toHaveBeenCalledOnce();

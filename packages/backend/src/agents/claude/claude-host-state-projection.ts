@@ -1,8 +1,10 @@
 import {
+  CLAUDE_CREATION_PERMISSION_MODES,
+  REMOTE_CAPABILITIES,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
+  REMOTE_ERROR_CODES,
   claudeModelOption,
   isClaudePermissionMode,
-  CLAUDE_CREATION_PERMISSION_MODES,
-  REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
@@ -20,6 +22,25 @@ import {
   type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
+
+export function projectClaudeManagedLiveSource(
+  record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
+  bootId: string,
+  blockScope: unknown,
+) {
+  return {
+    sourceSessionId: record?.nativeId ?? null,
+    workspaceId: record?.workspaceId ?? null,
+    runtimeBootId: bootId,
+    executionMode: "claude-managed",
+    ...(record &&
+      !record.released &&
+      typeof blockScope === "function" && {
+        [REMOTE_CAPABILITIES.live.blockIdentityProjection]:
+          REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.projection.value,
+      }),
+  };
+}
 
 export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
   const unconfirmedItemIds = state.work

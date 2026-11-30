@@ -1,5 +1,6 @@
 import {
   SESSION_HISTORY_LIMITS,
+  type ConversationBlockIdentity,
   type ConversationCompactionTrigger,
   type ConversationEventKind,
   type ConversationQuestionnaire,
@@ -22,6 +23,7 @@ export interface ConversationImage {
 }
 export interface ConversationEvent {
   id: string;
+  block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;
   turn_id?: string;
@@ -54,6 +56,8 @@ export interface ConversationEventPage {
   events: ConversationEvent[];
   next_cursor: string | null;
   warnings: string[];
+  /** Verified generation of the primary Claude transcript read for this page. */
+  block_source_scope?: string;
 }
 export function property(row: any, keys: string[]): unknown {
   if (row !== null && row !== undefined)

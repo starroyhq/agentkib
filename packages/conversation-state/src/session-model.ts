@@ -1,6 +1,26 @@
-import { REMOTE_ERROR_CODES, sessionMessageFits } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  conversationBlockIdentity,
+  conversationBlockKey,
+  conversationBlockSourceScope,
+  sessionMessageFits,
+} from "@agentkib/runtime-protocol";
+import {
+  assertUniqueConversationBlocks,
+  foreignConversationSnapshot,
+  mergeConversationItems,
+  removeForeignConversationPreviews,
+  removeForeignConversationStreamRows,
+  visibleConversationBlock,
+  type NativeBlockScopes,
+} from "./block-overlays";
 import type { ConversationItem } from "./index";
-import type { HistoryPagination } from "./history-pagination";
+import {
+  createHistoryPagination,
+  observeHistorySource,
+  rememberBlockSource,
+  type HistoryPagination,
+} from "./history-pagination";
 
 export interface ConversationEvent extends ConversationItem {}
 
@@ -8,26 +28,100 @@ export interface ConversationEventPage {
   events: ConversationEvent[];
   next_cursor?: string;
   warnings: string[];
+  block_source_scope?: string;
 }
 
-function mergeConversationEvents(
-  previous: readonly ConversationEvent[],
+function eventKey(item: ConversationEvent): string {
+  const block = conversationBlockKey(item);
+  return block === undefined ? `wire:${item.id}` : `block:${block}`;
+}
+
+function historyLookup(rows: readonly ConversationEvent[]) {
+  const byId = new Map(rows.map((item) => [item.id, item]));
+  let byBlock: Map<string, ConversationEvent> | undefined;
+  for (const item of rows) {
+    const block = conversationBlockKey(item);
+    if (block !== undefined) (byBlock ??= new Map()).set(block, item);
+  }
+  return {
+    byId,
+    match(item: ConversationEvent) {
+      const block = conversationBlockKey(item);
+      const match = block === undefined ? undefined : byBlock?.get(block);
+      if (match) return match;
+      const atWireId = byId.get(item.id);
+      if (atWireId && (block === undefined || conversationBlockKey(atWireId) === undefined))
+        return atWireId;
+    },
+  };
+}
+
+function historyResult(items: ConversationEvent[]): ConversationEvent[] {
+  const projection = items.some((item) => item.block_identity != null)
+    ? mergeConversationItems([], items)
+    : items.every(visibleConversationBlock)
+      ? items
+      : items.filter(visibleConversationBlock);
+  assertUniqueConversationBlocks(projection, "history");
+  return projection;
+}
+
+/** A verified latest page can reuse a native wire ID after a transcript replacement. */
+export function removeSupersededHistoryRows(
+  previous: ConversationEvent[],
   incoming: readonly ConversationEvent[],
 ): ConversationEvent[] {
-  const items = [...previous];
-  const positions = new Map(items.map((item, index) => [item.id, index]));
+  if (!previous.length) return previous;
+  const currentScopes = new Map<string, string>();
   for (const item of incoming) {
-    const index = positions.get(item.id);
-    if (index === undefined) {
-      positions.set(item.id, items.length);
-      items.push(item);
-    } else items[index] = item;
+    const identity = conversationBlockIdentity(item.block_identity);
+    if (identity && !item.ephemeral) currentScopes.set(item.id, identity.scope);
   }
-  return items;
+  if (!currentScopes.size) return previous;
+  return previous.filter((item) => {
+    const current = currentScopes.get(item.id);
+    const existing = current && conversationBlockIdentity(item.block_identity);
+    return !existing || existing.scope === current;
+  });
 }
+
+export function verifiedHistoryPrecedesOverlay(
+  history: ConversationEvent,
+  overlay: ConversationEvent,
+  pagination: HistoryPagination | undefined,
+): boolean {
+  if (history.ephemeral) return false;
+  const source = pagination?.blockSourceScope;
+  if (source && pagination.rawHistoryIds?.has(history.id))
+    return conversationBlockIdentity(overlay.block_identity)?.scope !== source;
+  if (!history.turn_id) return false;
+  const scope = pagination?.nativeBlockScopes?.get(history.turn_id);
+  return (
+    scope !== undefined &&
+    conversationBlockIdentity(history.block_identity)?.scope === scope &&
+    conversationBlockIdentity(overlay.block_identity)?.scope !== scope
+  );
+}
+
+/** An identified row is valid only in the transcript that produced it. */
+export function retainHistoryForSource(
+  previous: ConversationEvent[],
+  pagination: HistoryPagination | undefined,
+): ConversationEvent[] {
+  const source = pagination?.blockSourceScope;
+  if (!source) return previous;
+  return previous.filter((item) => {
+    const identity = conversationBlockIdentity(item.block_identity);
+    return !identity || identity.scope === source;
+  });
+}
+
 export interface NativeCoverage {
   items: ConversationEvent[];
   authoritativeTurnIds: string[];
+  /** Witnesses carried by the snapshot that declared this coverage. */
+  authoritativeBlockScopes?: NativeBlockScopes;
+  snapshotBlockSourceScope?: string;
   removedTurnIds: string[];
   removedItemIds?: string[];
   preserveItemsOutsideCoverage?: boolean;
@@ -36,6 +130,42 @@ export interface NativeCoverage {
   historyRecoveryFailed?: boolean;
   historyReads?: { issued: number; applied: number; failed: number };
   historyPagination?: HistoryPagination;
+}
+
+/** Accept the source of a verified latest read without carrying old snapshot deletions across files. */
+export function observeNativeHistorySource(
+  coverage: NativeCoverage,
+  page: ConversationEventPage,
+): boolean {
+  const pagination = (coverage.historyPagination ??= createHistoryPagination());
+  const previous = pagination.blockSourceScope;
+  observeHistorySource(pagination, page);
+  return reconcileHistoryCoverage(coverage, previous);
+}
+
+export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: string): boolean {
+  const pagination = coverage.historyPagination;
+  const current = pagination?.blockSourceScope;
+  if (!current || current === previous) return false;
+  const witness = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
+  if (witness && witness !== current) rememberBlockSource(pagination, witness);
+  for (const item of coverage.items) {
+    const scope = conversationBlockIdentity(item.block_identity)?.scope;
+    if (scope && scope !== current) rememberBlockSource(pagination, scope);
+  }
+  const replacesCoverage = witness
+    ? witness !== current
+    : !!previous || foreignConversationSnapshot(coverage.items, current);
+  if (replacesCoverage) {
+    // The whole snapshot belongs to its source, including rows without block IDs.
+    coverage.items = [];
+    coverage.authoritativeTurnIds = [];
+    coverage.authoritativeBlockScopes = undefined;
+    coverage.snapshotBlockSourceScope = undefined;
+    coverage.removedTurnIds = [];
+    coverage.removedItemIds = undefined;
+  }
+  return replacesCoverage || previous !== undefined;
 }
 export interface HistoryReadAttempt {
   state: NonNullable<NativeCoverage["historyReads"]>;
@@ -69,43 +199,73 @@ export function hasAppliedNewerHistory(
   );
 }
 export function mergeNativeCoverage(history: ConversationEvent[], coverage: NativeCoverage) {
-  const excluded = new Set([...coverage.authoritativeTurnIds, ...coverage.removedTurnIds]);
+  const pagination = coverage.historyPagination;
+  const scope = pagination?.nativeBlockScopes;
+  const source = pagination?.blockSourceScope;
+  const snapshotSource = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
+  history = retainHistoryForSource(history, pagination);
+  // A later item upsert cannot add proof to an earlier complete-turn assertion.
+  const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
+    const current = source ?? scope?.get(turn);
+    return (
+      current === undefined ||
+      (snapshotSource ?? coverage.authoritativeBlockScopes?.get(turn)) === current
+    );
+  });
+  const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
   const removed = new Set(coverage.removedTurnIds);
   const removedItems = new Set(coverage.removedItemIds);
-  const visible = history.filter(
+  const visible = removeForeignConversationPreviews(history, scope).filter(
     (item) => !removedItems.has(item.id) && (!item.turn_id || !excluded.has(item.turn_id)),
   );
-  const loaded = new Map(history.map((item) => [item.id, item]));
+  let visibleIds: Set<string> | undefined;
+  const loaded = historyLookup(history);
   const native = removePersistedOverlays(
-    coverage.items,
+    removeForeignConversationStreamRows(coverage.items, scope, source),
     visible,
     coverage.preserveItemsOutsideCoverage,
-  )
-    .filter((item) => {
-      if (removedItems.has(item.id) || (item.turn_id && removed.has(item.turn_id))) return false;
-      const existing = loaded.get(item.id);
-      // Leaving the history row in place also keeps its native ordering.
-      return !(
-        item.ephemeral &&
-        item.kind === "tool-summary" &&
-        existing?.kind === "tool-summary" &&
-        !existing.ephemeral
-      );
-    })
-    .map((item) => {
-      const existing = loaded.get(item.id);
-      // A bounded baseline can verify identity and order without carrying all
-      // the text already loaded from history. Keep the fuller agreeing copy.
-      if (
-        item.truncated &&
-        typeof item.content === "string" &&
-        typeof existing?.content === "string" &&
-        existing.content.length > item.content.length &&
-        existing.content.startsWith(item.content)
-      )
-        return { ...item, content: existing.content, truncated: existing.truncated };
-      return item;
-    });
+  ).flatMap((item) => {
+    if (removedItems.has(item.id) || (item.turn_id && removed.has(item.turn_id))) return [];
+    // A replacement transcript can reuse a row ID while assigning it a different turn.
+    const atWireId = source || scope?.size ? loaded.byId.get(item.id) : undefined;
+    if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, pagination)) {
+      visibleIds ??= new Set(visible.map(({ id }) => id));
+      if (visibleIds.has(item.id)) return [];
+    }
+    const existing = loaded.match(item);
+    const block = conversationBlockKey(item);
+    if (item.ephemeral && existing && !existing.ephemeral) {
+      if (block !== undefined && conversationBlockKey(existing) === block) {
+        // An authoritative turn can hide the earlier history window. Keep
+        // its confirmed item in place if the replacement is only a preview.
+        visibleIds ??= new Set(visible.map(({ id }) => id));
+        return visibleIds.has(existing.id) ||
+          removedItems.has(existing.id) ||
+          (existing.turn_id && removed.has(existing.turn_id))
+          ? []
+          : [existing];
+      }
+    }
+    // Leaving the history row in place also keeps its native ordering.
+    if (
+      item.ephemeral &&
+      item.kind === "tool-summary" &&
+      existing?.kind === "tool-summary" &&
+      !existing.ephemeral
+    )
+      return [];
+    // A bounded baseline can verify identity and order without carrying all
+    // the text already loaded from history. Keep the fuller agreeing copy.
+    if (
+      item.truncated &&
+      typeof item.content === "string" &&
+      typeof existing?.content === "string" &&
+      existing.content.length > item.content.length &&
+      existing.content.startsWith(item.content)
+    )
+      return [{ ...item, content: existing.content, truncated: existing.truncated }];
+    return [item];
+  });
   // The native projection is ordered even when its bounded window does not
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
@@ -144,12 +304,13 @@ export function removePersistedOverlays(
           .map((item) => item.id)
       : [],
   );
-  const persistedItems = new Map(
-    incoming.filter((item) => !item.ephemeral).map((item) => [item.id, item]),
-  );
+  const { match: persistedItem } = historyLookup(incoming.filter((item) => !item.ephemeral));
   return previous.filter((item) => {
+    if (!visibleConversationBlock(item)) return false;
     if (!item.ephemeral) return true;
-    const persisted = persistedItems.get(item.id);
+    const persisted = persistedItem(item);
+    const block = conversationBlockKey(item);
+    if (persisted && block !== undefined && conversationBlockKey(persisted) === block) return false;
     // A bounded native preview must not hide a fuller persisted copy of the
     // same item. Require the prefix to agree so stale history cannot undo edits.
     if (
@@ -168,9 +329,26 @@ export function mergePersistedHistory(
   incoming: ConversationEvent[],
   preserveOutsideCoverage = false,
 ) {
-  return mergeConversationEvents(
+  const result = mergeConversationItems(
     removePersistedOverlays(previous, incoming, preserveOutsideCoverage),
     incoming,
+  );
+  assertUniqueConversationBlocks(result, "history");
+  return result;
+}
+
+/** Start from HTTP order and retain newer live delivery if it arrived during the read. */
+export function mergeOpeningHistory(
+  previous: ConversationEvent[],
+  incoming: ConversationEvent[],
+  acceptNewScope: boolean,
+  preserveOutsideCoverage: boolean | undefined,
+) {
+  const loaded = acceptNewScope ? removeSupersededHistoryRows(previous, incoming) : previous;
+  const page = acceptNewScope ? incoming : removeSupersededHistoryRows(incoming, previous);
+  return mergeConversationItems(
+    mergeOrderedPersistedHistory(loaded, page, "older", preserveOutsideCoverage),
+    removePersistedOverlays(loaded, page, preserveOutsideCoverage),
   );
 }
 
@@ -183,21 +361,31 @@ export function mergeOrderedPersistedHistory(
   beforeItemIds: readonly string[] = [],
   afterItemIds: readonly string[] = [],
 ): ConversationEvent[] {
-  const page = [...new Map(incoming.map((item) => [item.id, item])).values()];
-  const pageIds = new Set(page.map((item) => item.id));
-  const loaded = [...new Map(previous.map((item) => [item.id, item])).values()];
+  const page = mergeConversationItems([], incoming);
+  const { match: pageItem } = historyLookup(page);
+  const loaded = mergeConversationItems([], previous);
   const retainedIds = new Set(
     removePersistedOverlays(loaded, page, preserveOutsideCoverage).map((item) => item.id),
   );
   // A persisted replacement can retire an ephemeral row without retiring its
   // position. Keep that ID as an anchor, but always use the incoming contents.
-  const retained = loaded.filter((item) => retainedIds.has(item.id) || pageIds.has(item.id));
+  const retained = loaded.filter((item) => retainedIds.has(item.id) || pageItem(item));
   const prefix: ConversationEvent[] = [];
   const gaps = new Map<string, ConversationEvent[]>();
+  const nativeBeforePreview = new Map<string, ConversationEvent>();
   let anchor: string | undefined;
   for (const item of retained) {
-    if (pageIds.has(item.id)) {
-      anchor = item.id;
+    const overlap = pageItem(item);
+    if (overlap) {
+      anchor = eventKey(overlap);
+      const block = conversationBlockKey(overlap);
+      if (
+        overlap.ephemeral === true &&
+        item.ephemeral !== true &&
+        block !== undefined &&
+        conversationBlockKey(item) === block
+      )
+        nativeBeforePreview.set(anchor, item);
       gaps.set(anchor, []);
     } else if (anchor === undefined) prefix.push(item);
     else gaps.get(anchor)!.push(item);
@@ -208,15 +396,20 @@ export function mergeOrderedPersistedHistory(
     const beforeIds = new Set(beforeItemIds);
     const boundary = retained.findIndex((item) => beforeIds.has(item.id));
     if (boundary >= 0)
-      return [...retained.slice(0, boundary), ...page, ...retained.slice(boundary)];
+      return historyResult([...retained.slice(0, boundary), ...page, ...retained.slice(boundary)]);
     // An empty latest page has no newer boundary. Its continuation still
     // follows the older window even if a later gap has since added newer rows.
     const afterIds = new Set(afterItemIds);
     let after = -1;
     for (let index = 0; index < retained.length; index++)
       if (afterIds.has(retained[index].id)) after = index;
-    if (after >= 0) return [...retained.slice(0, after + 1), ...page, ...retained.slice(after + 1)];
-    return direction === "older" ? [...page, ...retained] : [...retained, ...page];
+    if (after >= 0)
+      return historyResult([
+        ...retained.slice(0, after + 1),
+        ...page,
+        ...retained.slice(after + 1),
+      ]);
+    return historyResult(direction === "older" ? [...page, ...retained] : [...retained, ...page]);
   }
 
   // Uncovered rows between anchors stay with the preceding anchor. The loaded
@@ -225,11 +418,12 @@ export function mergeOrderedPersistedHistory(
   gaps.delete(anchor);
   const merged = prefix;
   for (const item of page) {
-    merged.push(item);
-    for (const retainedItem of gaps.get(item.id) ?? []) merged.push(retainedItem);
+    const key = eventKey(item);
+    merged.push(nativeBeforePreview.get(key) ?? item);
+    for (const retainedItem of gaps.get(key) ?? []) merged.push(retainedItem);
   }
   for (const item of suffix) merged.push(item);
-  return merged;
+  return historyResult(merged);
 }
 export function isValidMessage(message: string, hasAttachments = false, limitBytes?: number) {
   return (!!message.trim() || hasAttachments) && sessionMessageFits(message, limitBytes);
@@ -251,13 +445,29 @@ export function mergeLatestPage(
   previous: ConversationEventPage | undefined,
   latest: ConversationEventPage,
 ): ConversationEventPage {
-  if (!previous || latest.events.length === 0) return latest;
-  const first = previous.events.findIndex((event) => event.id === latest.events[0].id);
-  return first < 0
-    ? latest
-    : {
-        events: [...previous.events.slice(0, first), ...latest.events],
-        next_cursor: previous.next_cursor,
-        warnings: mergeLatestHistoryWarnings(previous.warnings, latest.warnings),
-      };
+  const events = historyResult(latest.events);
+  const latestPage = events === latest.events ? latest : { ...latest, events };
+  if (!previous || events.length === 0) return latestPage;
+  const initial = events[0];
+  const block = conversationBlockKey(initial);
+  const first = previous.events.findIndex(
+    (event) =>
+      event.id === initial.id || (block !== undefined && block === conversationBlockKey(event)),
+  );
+  if (first < 0) return latestPage;
+  let loaded: ReturnType<typeof historyLookup> | undefined;
+  const rows = events.map((item) => {
+    const key = item.ephemeral ? conversationBlockKey(item) : undefined;
+    if (key === undefined) return item;
+    const existing = (loaded ??= historyLookup(previous.events)).match(item);
+    return existing && !existing.ephemeral && conversationBlockKey(existing) === key
+      ? existing
+      : item;
+  });
+  return {
+    ...latest,
+    events: historyResult([...previous.events.slice(0, first), ...rows]),
+    next_cursor: previous.next_cursor,
+    warnings: mergeLatestHistoryWarnings(previous.warnings, latest.warnings),
+  };
 }

@@ -35,11 +35,12 @@ import {
 } from "./claude-lease-recovery";
 import {
   assertClaudeEffortSelection,
-  prepareClaudeSettingsRevision,
   captureClaudeSettings,
-  projectClaudeSettingsMenu,
+  prepareClaudeSettingsRevision,
+  projectClaudeManagedLiveSource,
   projectClaudeModelOptions,
   projectClaudeQueue,
+  projectClaudeSettingsMenu,
   projectManagedClaudeSettings,
   readClaudeSettingsInput,
   rememberClaudeConfirmedOptions,
@@ -1699,6 +1700,7 @@ export class ClaudeManagedReadOwner {
         onTaskStarted: (requestId) =>
           this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
         beforeStart: () => this.#beforeRunnerStart(id),
+        blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#hostState.peek(id)?.nativeHandoverModel && { requireExplicitEffortModel: true }),
         ...(this.#version?.value ? { cliVersion: this.#version.value } : {}),
@@ -1810,20 +1812,17 @@ export class ClaudeManagedReadOwner {
     this.#leadToolKeys.delete(id);
   }
 
-  #canStageRunningSettings(
-    id: string,
-    live: Record<string, unknown>,
-    changed?: () => void,
-  ): boolean {
+  #canStageRunningSettings(id: string, live: Record<string, unknown>): boolean {
     const runner = this.#runners.get(id);
     // The first frame of a native self-turn arrives after Claude can start using its settings.
+    // Staging keeps the current process; restoring native defaults verifies durable jobs separately.
     return (
       ["running", "waiting-approval", "waiting-input"].includes(String(live.status)) &&
       live.activity !== "compacting" &&
       !live.ownershipReason &&
       runner?.hasWorker === true &&
       !runner.state.backgroundTasksEnabled &&
-      (changed ? runner.noObservedScheduledWork(changed) : !runner.state.hasScheduledWork()) &&
+      !runner.state.hasScheduledWork(Date.now(), false) &&
       runner.optionsSnapshot.settingsAcknowledged
     );
   }
@@ -5127,10 +5126,10 @@ export class ClaudeManagedReadOwner {
       readIdentitySalt: () => this.store.sessions.identitySalt(),
     });
     if (live.turnOrigin !== "self") live.turnOrigin = "host";
-    live.sourceSessionId = record.nativeId;
-    live.workspaceId = record.workspaceId;
-    live.runtimeBootId = this.bootId;
-    live.executionMode = "claude-managed";
+    Object.assign(
+      live,
+      projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
+    );
     live.permissionMode = "cli-configured";
     live.cliVersion = version;
     if (!runner?.hasWorker && isObject(live.usage))
@@ -5247,10 +5246,7 @@ export class ClaudeManagedReadOwner {
         : {}),
       revision: snapshot.revision + host.revision,
       sessionId: id,
-      sourceSessionId: record?.nativeId ?? null,
-      workspaceId: record?.workspaceId ?? null,
-      runtimeBootId: this.bootId,
-      executionMode: "claude-managed",
+      ...projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
       executionLocation:
         this.#runners.get(id)?.hasWorker || this.#starting.has(id) ? "agentkib" : null,
       ownershipReason: this.#ownershipCache.get(id)?.reason ?? null,
@@ -6548,6 +6544,7 @@ export class ClaudeManagedReadOwner {
               ...pending.filter((item) => item.kind === "agent-message"),
             ].slice(-count),
             warnings: history.warnings,
+            ...(history.block_source_scope && { block_source_scope: history.block_source_scope }),
           };
         runner?.forgetFirstTurnItems();
       }
@@ -6979,7 +6976,7 @@ export class ClaudeManagedReadOwner {
         hasWorker &&
         record?.released === false &&
         !live.ownershipReason &&
-        (idle || this.#canStageRunningSettings(id, live, changed)));
+        (idle || this.#canStageRunningSettings(id, live)));
     const autoModel = selected.model ?? current.model ?? historicalModel ?? defaults?.model;
     const autoOption = claudeModelOption(models, autoModel ?? "default");
     const autoAvailable =

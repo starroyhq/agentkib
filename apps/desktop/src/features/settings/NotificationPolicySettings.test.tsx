@@ -13,6 +13,7 @@ import { NotificationPolicySettings } from "./NotificationPolicySettings";
 beforeAll(() => initializeI18n("en-US"));
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -352,6 +353,7 @@ describe("desktop notification settings", () => {
   );
 
   it("keeps a newer foreground denial when an older permission event finishes last", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const { emitPermissionChanged, replaceState, status } = fixture({ desktopEnabled: true });
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
@@ -360,11 +362,11 @@ describe("desktop notification settings", () => {
     const older = deferred<DesktopNotificationSettings>();
     status.mockReturnValueOnce(older.promise);
     act(emitPermissionChanged);
+    expect(status).toHaveBeenCalledTimes(2);
     replaceState({ permission: "denied" });
-    await act(async () => {
-      fireEvent(window, new Event("focus"));
-      await status.mock.results[2]!.value;
-    });
+    visibility.mockReturnValue("visible");
+    fireEvent(window, new Event("focus"));
+    await screen.findByRole("button", { name: "Open System Settings" });
     expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
 
     await act(async () => older.resolve(before));

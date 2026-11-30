@@ -1,0 +1,285 @@
+// @vitest-environment node
+import { describe, expect, it, vi } from "vitest";
+import {
+  WorkerReviewDeliveryPump,
+  type ReviewDeliveryOptions,
+} from "../../../packages/backend/src/worker-review/delivery";
+import {
+  REVIEW_EXPIRY_MS,
+  REVIEW_STALL_MS,
+  type WorkerReview,
+} from "../../../packages/backend/src/worker-review/model";
+import {
+  createWorkerReview,
+  finishWorkerReview,
+  observeWorkerReviewStart,
+  reviewRequestId,
+} from "../../../packages/backend/src/worker-review/state";
+
+const author = { laneId: "writer", sessionId: "session-a", workspaceId: "workspace" };
+const reviewer = { laneId: "reviewer", sessionId: "session-b", workspaceId: "workspace" };
+const now = 100;
+const firstReview = () =>
+  createWorkerReview(
+    {
+      leadId: "lead",
+      workspaceId: "workspace",
+      author,
+      reviewer,
+      subject: "fixture",
+      text: "review this",
+    },
+    [author, reviewer],
+    now,
+    "x-00000000",
+  );
+
+function fixture(initial = firstReview()) {
+  let latest = structuredClone(initial);
+  let time = now;
+  const store = {
+    active: () => (latest.finishedAt === undefined ? [structuredClone(latest)] : []),
+    unreported: () =>
+      latest.terminalReport && !latest.terminalReport.delivered ? [structuredClone(latest)] : [],
+    prune: vi.fn(),
+    replace: (previous: WorkerReview, next: WorkerReview) => {
+      if (previous.revision !== latest.revision || next.revision !== latest.revision + 1)
+        return false;
+      latest = structuredClone(next);
+      return true;
+    },
+  };
+  const options = {
+    preflight: vi
+      .fn<ReviewDeliveryOptions["preflight"]>()
+      .mockResolvedValue({ state: "ready", busy: false }),
+    dispatch: vi.fn<ReviewDeliveryOptions["dispatch"]>().mockResolvedValue({ outcome: "accepted" }),
+    readReceipt: vi
+      .fn<ReviewDeliveryOptions["readReceipt"]>()
+      .mockResolvedValue({ status: "missing" }),
+    report: vi.fn<ReviewDeliveryOptions["report"]>().mockResolvedValue(undefined),
+    now: () => time,
+  };
+  return {
+    store,
+    options,
+    start: () => new WorkerReviewDeliveryPump(store, options),
+    advance: (ms: number) => (time += ms),
+    current: () => structuredClone(latest),
+  };
+}
+
+describe("Worker review delivery", () => {
+  it("persists the claim before sending a pending step recovered after restart", async () => {
+    const initial = firstReview();
+    const f = fixture(initial);
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: true, pause: "auto-turn-limit" });
+    f.options.dispatch.mockImplementation(async (claimed) => {
+      expect(f.current()).toEqual(claimed);
+      expect(claimed.delivery).toMatchObject({
+        status: "dispatching",
+        requestId: initial.delivery.id,
+      });
+      return { outcome: "accepted" };
+    });
+
+    const pump = f.start();
+    await Promise.all([pump.run(), pump.run()]);
+    expect(f.options.dispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      reviewer,
+      "queue",
+    );
+    expect(f.current().delivery.status).toBe("queued");
+    await f.start().run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds manual pause and authorization changes but keeps working through the lead usage limit", async () => {
+    const f = fixture();
+    const pump = f.start();
+    for (const pause of ["user-paused", "authorization-changed"] as const) {
+      f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause });
+      await pump.run();
+      expect(f.current().hold).toBe(pause);
+      expect(f.options.dispatch).not.toHaveBeenCalled();
+    }
+    f.options.preflight.mockResolvedValue({
+      state: "ready",
+      busy: false,
+      pause: "lead-usage-limit",
+    });
+    await pump.run();
+    expect(f.current().hold).toBeUndefined();
+    expect(f.options.dispatch).toHaveBeenCalledExactlyOnceWith(expect.anything(), reviewer, "send");
+  });
+
+  it("does not record an acceptance over a native start that occurred during dispatch", async () => {
+    const f = fixture();
+    f.options.dispatch.mockImplementation(async (claimed) => {
+      const started = observeWorkerReviewStart(
+        claimed,
+        reviewer.laneId,
+        claimed.delivery.requestId,
+        now + 1,
+      );
+      expect(f.store.replace(claimed, started)).toBe(true);
+      return { outcome: "accepted" };
+    });
+    await f.start().run();
+    expect(f.current().delivery.status).toBe("running");
+  });
+
+  it("only reads the original receipt after a crash following the durable claim", async () => {
+    const initial = firstReview();
+    initial.delivery.status = "dispatching";
+    initial.delivery.dispatchedAt = now;
+    const f = fixture(initial);
+    await f.start().run();
+    expect(f.options.readReceipt).toHaveBeenCalledExactlyOnceWith(initial, reviewer);
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.current().delivery.status).toBe("unknown");
+
+    f.options.readReceipt.mockResolvedValue({ status: "accepted" });
+    f.advance(20_000);
+    await f.start().run();
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.current().delivery).toMatchObject({
+      requestId: initial.delivery.id,
+      status: "queued",
+    });
+  });
+
+  it("waits for a pending receipt even when the dispatch response said not dispatched", async () => {
+    const f = fixture();
+    f.options.dispatch.mockResolvedValue({ outcome: "not-dispatched", reason: "worker-running" });
+    f.options.readReceipt.mockResolvedValue({ status: "pending" });
+    const pump = f.start();
+    await pump.run();
+    expect(f.current().delivery.status).toBe("unknown");
+    f.advance(20_000);
+    await pump.run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.options.readReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("backs off a known refusal and changes attempt IDs only with a matching durable receipt", async () => {
+    const initial = firstReview();
+    const f = fixture(initial);
+    const refusal = { outcome: "not-dispatched", reason: "worker-running" } as const;
+    f.options.dispatch.mockResolvedValueOnce(refusal).mockResolvedValueOnce(refusal);
+    f.options.readReceipt.mockResolvedValueOnce({ status: "missing" }).mockResolvedValueOnce({
+      status: "not-dispatched",
+      reason: "worker-running",
+    });
+    const pump = f.start();
+    await pump.run();
+    expect(f.current().delivery).toMatchObject({
+      requestId: initial.delivery.id,
+      attempt: 0,
+      nextAt: now + 20_000,
+    });
+    f.advance(19_999);
+    await pump.run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+
+    f.advance(1);
+    await pump.run();
+    expect(f.options.dispatch.mock.calls[1]?.[0].delivery.requestId).toBe(initial.delivery.id);
+    const retryId = reviewRequestId(initial, "reviewer", initial.round, 1);
+    expect(f.current().delivery).toMatchObject({
+      id: initial.delivery.id,
+      requestId: retryId,
+      attempt: 1,
+      nextAt: now + 60_000,
+    });
+    f.advance(40_000);
+    await pump.run();
+    expect(f.options.dispatch.mock.calls[2]?.[0].delivery.requestId).toBe(retryId);
+    expect(f.current().delivery.status).toBe("queued");
+  });
+
+  it("ends a repeatedly refused delivery at the 30-minute deadline", async () => {
+    const f = fixture();
+    f.options.dispatch.mockResolvedValue({ outcome: "not-dispatched", reason: "worker-running" });
+    await f.start().run();
+    f.advance(REVIEW_STALL_MS);
+    await f.start().run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.current().outcome).toBe("delivery-failed");
+    expect(f.current().terminalReport?.text).toContain("worker-running");
+  });
+
+  it("never resends after an exception and retries an uncertain terminal report with the same ID", async () => {
+    const f = fixture();
+    f.options.dispatch.mockRejectedValueOnce(new Error("reply disconnected"));
+    const inbox = new Map<string, string>();
+    f.options.report.mockImplementation(async (_, report) => {
+      if (inbox.has(report.id)) return;
+      inbox.set(report.id, report.text);
+      throw new Error("report committed, acknowledgement lost");
+    });
+    await f.start().run();
+    expect(f.current().delivery.status).toBe("unknown");
+    f.options.readReceipt.mockResolvedValue({ status: "unconfirmed" });
+    f.advance(20_000);
+    await f.start().run();
+    expect(f.current().outcome).toBe("delivery-unconfirmed");
+    expect(f.current().terminalReport?.delivered).toBeUndefined();
+    await f.start().run();
+    await f.start().run();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.options.report).toHaveBeenCalledTimes(2);
+    expect(inbox.size).toBe(1);
+    expect(f.current().terminalReport?.delivered).toBe(true);
+  });
+
+  it("keeps a queued step while its receiver is busy and ends it if idle without a native start", async () => {
+    const f = fixture();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: true });
+    const pump = f.start();
+    await pump.run();
+    f.advance(REVIEW_STALL_MS);
+    await pump.run();
+    expect(f.current().finishedAt).toBeUndefined();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false });
+    await pump.run();
+    expect(f.current().outcome).toBe("not-started");
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds for automatic participant limit recovery and closes if a participant is removed", async () => {
+    const f = fixture();
+    const pump = f.start();
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    expect(f.current().hold).toBe("participant-usage-limit");
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    f.options.preflight.mockResolvedValue({ state: "removed" });
+    await pump.run();
+    expect(f.current().outcome).toBe("participant-removed");
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not infer that an unresolved request was unsent when a review expires", async () => {
+    const initial = firstReview();
+    initial.delivery.status = "dispatching";
+    const f = fixture(initial);
+    f.advance(REVIEW_EXPIRY_MS);
+    await f.start().run();
+    expect(f.current().outcome).toBe("delivery-unconfirmed");
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not send after a concurrent terminal transition wins its claim", async () => {
+    const f = fixture();
+    f.options.preflight.mockImplementation(async (review) => {
+      expect(f.store.replace(review, finishWorkerReview(review, "cancelled", now))).toBe(true);
+      return { state: "ready", busy: false };
+    });
+    await f.start().run();
+    expect(f.current().outcome).toBe("cancelled");
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.options.report).not.toHaveBeenCalled();
+  });
+});

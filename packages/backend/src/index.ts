@@ -191,11 +191,8 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import {
-  reconcilingSessionSnapshot,
-  SessionStreamHub,
-  sessionStreamNotifier,
-} from "./session-stream";
+import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
+import { reconcilingSessionSnapshot } from "./session-stream-reconciliation";
 import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {

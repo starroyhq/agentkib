@@ -14,7 +14,12 @@ import {
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { bindNativeBlockRemovals, SessionBlockProjection } from "./session-block-projection";
-import type { SnapshotHistory } from "./session-snapshot-history";
+import {
+  isReconciling,
+  mergeReconciliationPhase,
+  reconcilingSessionSnapshot,
+  type SessionStreamSnapshot as Snapshot,
+} from "./session-stream-reconciliation";
 import {
   CATALOG_RECONCILE_MS,
   type CatalogContinuationUpdate,
@@ -35,26 +40,6 @@ const TEXT_BATCH_DELAY_MS = 20;
 const SNAPSHOT_INTERVAL_MS = 250;
 const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
-
-interface Snapshot extends SnapshotHistory {
-  live: Record<string, unknown>;
-  authoritativeTurnIds?: string[];
-  stateOnly?: true;
-}
-
-function isReconciling(live: Record<string, unknown>): boolean {
-  return isRecord(live.reconciliation) && live.reconciliation.phase === "reconciling";
-}
-
-function sameExecution(current: Record<string, unknown>, observed: Record<string, unknown>) {
-  return ["runtimeBootId", "executionMode", "sourceSessionId", "workspaceId"].every(
-    (key) => current[key] === observed[key],
-  );
-}
-
-export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
-  if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
-}
 
 interface HistoryPrefix {
   length: number;
@@ -607,10 +592,10 @@ export class SessionStreamHub {
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
       if (!this.#acceptPublication(source, live, payloadLive)) continue;
-      // A check can outlive the snapshot it started with. Only its phase belongs
-      // on an established stream, where the runner is the source of live progress.
-      if (reconciliationOnly && !sameExecution(source.snapshot.live, state)) continue;
-      const current = reconciliationOnly ? { ...source.snapshot.live, ...payload } : live;
+      const current = reconciliationOnly
+        ? mergeReconciliationPhase(source.snapshot.live, state, payload)
+        : live;
+      if (reconciliationOnly && !current) continue;
       const checking = type === "state" && reconcilingSessionSnapshot(current ?? state);
       if (source.scope && checking) this.#snapshotReads.get(source.key)?.complete(checking);
       this.#publishSource(sessionId, source, type, payload, current, textItem);
@@ -625,12 +610,9 @@ export class SessionStreamHub {
     reconciliationOnly: boolean,
   ): void {
     const opening = this.#opening.get(key);
-    let observed = state;
-    if (reconciliationOnly) {
-      const current = this.#sources.get(key)?.snapshot.live ?? opening?.reconciliationLive;
-      if (current && !sameExecution(current, state)) return;
-      if (current) observed = { ...current, ...payload };
-    }
+    const known = this.#sources.get(key)?.snapshot.live ?? opening?.reconciliationLive;
+    const observed = reconciliationOnly ? mergeReconciliationPhase(known, state, payload) : state;
+    if (!observed) return;
     if (opening && !this.#sources.has(key)) {
       if (type === "state" && Object.hasOwn(state, "reconciliation"))
         opening.reconciliationLive = observed;

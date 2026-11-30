@@ -11,7 +11,11 @@ import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../co
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
 import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
-import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
+import {
+  CLAUDE_PERMISSION_REQUEST_KEYS,
+  claudeApprovalResponse,
+  claudeAnswerResponse,
+} from "./claude-managed-interactions";
 import {
   boundedUnknownFields,
   ClaudeProtocolDiagnostics,
@@ -105,25 +109,6 @@ const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
 const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
-const PERMISSION_KEYS: ReadonlySet<string> = new Set([
-  "subtype",
-  "tool_name",
-  "input",
-  "tool_use_id",
-  "permission_suggestions",
-  "blocked_path",
-  "decision_reason",
-  "agent_id",
-  "title",
-  "display_name",
-  "description",
-  "decision_reason_type",
-  "matched_ask_rule",
-  "classifier_approvable",
-  "suppress_always_allow_rule",
-  "default_to_no",
-  "requires_user_interaction",
-]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function* todoWriteSteps(todos: unknown[]) {
@@ -1367,7 +1352,7 @@ export class ClaudeRunnerState {
     }
     const context: JsonObject = {};
     for (const [key, value] of Object.entries(request))
-      if (PERMISSION_KEYS.has(key)) context[key] = value;
+      if (CLAUDE_PERMISSION_REQUEST_KEYS.has(key)) context[key] = value;
     delete context.input;
     delete context.tool_name;
     delete context.subtype;
@@ -1380,7 +1365,11 @@ export class ClaudeRunnerState {
     // Fields a newer CLI adds (for example which MCP server asked) are shown, bounded, so the user
     // decides with what the CLI sent. They are display only: the answer is the decision plus the
     // original input.
-    const unknown = boundedUnknownFields(request, PERMISSION_KEYS, new Set(Object.keys(context)));
+    const unknown = boundedUnknownFields(
+      request,
+      CLAUDE_PERMISSION_REQUEST_KEYS,
+      new Set(Object.keys(context)),
+    );
     Object.assign(context, unknown.fields);
     for (const field of [...unknown.accepted, ...unknown.dropped])
       this.diagnostics.record("unknownPermissionFields", field);

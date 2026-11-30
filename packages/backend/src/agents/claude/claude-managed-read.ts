@@ -262,7 +262,6 @@ import {
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import type { ClaudeTerminalExitSource, ClaudeTerminalHandoverSource } from "./claude-bridge";
 
-// Defined in claude-version.ts (imported above for this file's own checks); still exported from here.
 export { supportsClaudeVersion } from "./claude-version";
 
 /**

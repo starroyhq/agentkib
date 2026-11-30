@@ -2,6 +2,26 @@ import { claudeManagedQuestionAnswer } from "./claude-managed-questions";
 import type { JsonObject } from "./claude-managed-io";
 import type { ClaudeRunnerState } from "./claude-managed-runner";
 
+export const CLAUDE_PERMISSION_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  "subtype",
+  "tool_name",
+  "input",
+  "tool_use_id",
+  "permission_suggestions",
+  "blocked_path",
+  "decision_reason",
+  "agent_id",
+  "title",
+  "display_name",
+  "description",
+  "decision_reason_type",
+  "matched_ask_rule",
+  "classifier_approvable",
+  "suppress_always_allow_rule",
+  "default_to_no",
+  "requires_user_interaction",
+]);
+
 type InteractionState = Pick<
   ClaudeRunnerState,
   "revision" | "turnId" | "status" | "approvals" | "questions" | "subagentObservation"

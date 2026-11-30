@@ -26,6 +26,11 @@ import {
   writeTranscript,
 } from "./fixtures/claude-native-session";
 
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+});
+
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
@@ -59,6 +64,34 @@ function fixture() {
   });
   return { root, home, defaults, custom, project, directory, globalFile, environment };
 }
+
+it("keeps readable home assets when a sibling Skill directory cannot be listed", () => {
+  const f = fixture();
+  const root = path.join(f.defaults, "skills");
+  const blocked = path.join(root, "blocked");
+  const readable = path.join(root, "reviewer");
+  mkdirSync(blocked, { recursive: true });
+  mkdirSync(readable);
+  writeFileSync(path.join(readable, "SKILL.md"), "---\nname: reviewer\n---\n");
+  const instruction = path.join(f.defaults, "CLAUDE.md");
+  writeFileSync(instruction, "# Instructions\n");
+
+  const readdir = vi.mocked(readdirSync);
+  const readContents = readdir.getMockImplementation()!;
+  readdir.mockImplementation((...args) => {
+    if (args[0] === blocked)
+      throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
+    return readContents(...args);
+  });
+  try {
+    const warnings: string[] = [];
+    const paths = scanNativeHomeAssets(f.environment(), warnings).map((asset) => asset.path);
+    expect(paths).toEqual(expect.arrayContaining([readable, instruction]));
+    expect(warnings).toEqual([expect.stringContaining(blocked)]);
+  } finally {
+    readdir.mockReset();
+  }
+});
 
 interface Row {
   name: string;

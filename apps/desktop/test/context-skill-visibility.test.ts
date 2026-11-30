@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import { scanWorkspace } from "../../../packages/backend/src/asset-scanner";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { DesktopRuntimeHost } from "../electron/main/runtime-host";
 import { RuntimeRouter } from "../electron/main/runtime-router";
@@ -125,6 +126,50 @@ describe("target-specific native Skill visibility", () => {
 });
 
 describe("restricted Skill visibility", () => {
+  it("lists direct workspace Skills named like build directories without scanning their subtrees", () => {
+    const f = fixture();
+    const expected = new Set([f.at(".agents/skills/reviewer/SKILL.md")]);
+    for (const name of ["build", "dist", "target"]) {
+      expected.add(f.write(`.agents/skills/${name}/SKILL.md`, `# ${name}`));
+      f.write(`.agents/skills/${name}/nested-skill/SKILL.md`, "# Nested");
+      f.write(`.agents/skills/team/${name}/SKILL.md`, "# Generated");
+    }
+    f.write(".agents/skills/node_modules/SKILL.md", "# Dependency");
+
+    const skills = scanWorkspace(f.project).assets.filter((asset) => asset.kind === "skill");
+    expect(new Set(skills.map((asset) => asset.path))).toEqual(expected);
+  });
+
+  it("reports direct build-named Skills in restricted previews and skips generated descendants", async () => {
+    const f = fixture();
+    rmSync(f.at(".agents/skills/reviewer"), { recursive: true });
+    f.write(".agents/skills/build/nested-skill/SKILL.md", "# Nested");
+    f.write(".agents/skills/team/dist/SKILL.md", "# Generated");
+    f.write(".agents/skills/node_modules/SKILL.md", "# Dependency");
+    const warning = "covers workspace package directories";
+    expect((await request(f, "opencode", true)).warnings.join("\n")).not.toContain(warning);
+
+    for (const name of ["build", "dist", "target"])
+      f.write(`.agents/skills/${name}/SKILL.md`, `# ${name}`);
+
+    expect((await request(f, "cursor", true)).visible_skills).toEqual(["build", "dist", "target"]);
+    expect((await request(f, "opencode", true)).warnings.join("\n")).toContain(warning);
+  });
+
+  it("skips dependencies in workspace and restricted OpenCode Skill discovery", async () => {
+    const f = fixture();
+    rmSync(f.at(".agents/skills/reviewer"), { recursive: true });
+    f.write(".agents/skills/template/node_modules/dependency/SKILL.md", "# Dependency");
+    expect(scanWorkspace(f.project).assets.filter((asset) => asset.kind === "skill")).toEqual([]);
+    const warning = "covers workspace package directories";
+    expect((await request(f, "opencode", true)).warnings.join("\n")).not.toContain(warning);
+
+    const skill = f.write(".agents/skills/template/reviewer/SKILL.md", "# Reviewer");
+    const skills = scanWorkspace(f.project).assets.filter((asset) => asset.kind === "skill");
+    expect(new Set(skills.map((asset) => asset.path))).toEqual(new Set([skill]));
+    expect((await request(f, "opencode", true)).warnings.join("\n")).toContain(warning);
+  });
+
   it.each([
     [{ "review*": "deny", "*": "allow" }, "allow"],
     [{ "*": "allow", "review*": "deny" }, "deny"],

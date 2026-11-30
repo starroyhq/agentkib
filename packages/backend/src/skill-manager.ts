@@ -15,6 +15,7 @@ import { isReparseOrSymlink } from "./native-files";
 import { copySkillPackage, skillPackage, skillPreviewFile } from "./skill-package";
 import { commitTask, currentTask } from "./task-executor";
 import { SkillStateStore, SKILL_HASH_ALGORITHM, withSkillTargetLocks } from "./skill-state";
+import { scanSkillInventoryRoot } from "./skill-inventory-scan";
 import { readSkillSyncTargetJournals, safeSkillDirectoryName } from "./skill-sync-journal";
 
 type Agent =
@@ -156,8 +157,6 @@ const AGENTS: Agent[] = [
   "antigravity",
   "devin",
 ];
-const MAX_SKILL_SCAN_ENTRIES = 1_024;
-const MAX_SKILL_SCAN_DEPTH = 32;
 const PERSONAL_ROOTS: Record<Agent, string> = {
   codex: ".agents/skills",
   "claude-code": ".claude/skills",
@@ -1334,61 +1333,22 @@ export class SkillManager {
 
   async #inventory(targets: readonly Target[]) {
     const observations = new Map<string, Observation>();
-    const warnings: string[] = [];
+    const scanWarnings = new Set<string>();
+    let readRoot = false;
+    let unreadableRoot = false;
     for (const target of await this.#inventoryRoots(targets)) {
       const pathParts = path.resolve(target.root).split(path.sep);
       const compatibilityRoot =
         path.basename(target.root) === "skills" &&
         [".claude", ".agents"].includes(pathParts.at(-2) ?? "");
       const scanNested = compatibilityRoot && target.visible_to.includes("opencode");
-      const candidates: Array<{
-        name: string;
-        path: string;
-        resolvedPath: string | null;
-        symbolicLink: boolean;
-        nested: boolean;
-      }> = [];
-      let scannedEntries = 0;
-      let limitReached = false;
-      const visit = async (directory: string, depth: number, nested: boolean): Promise<void> => {
-        const entries = await fs
-          .readdir(directory, { withFileTypes: true })
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code === "ENOENT") return [];
-            warnings.push(`${directory}: ${error.message}`);
-            return [];
-          });
-        for (const entry of entries) {
-          if (++scannedEntries > MAX_SKILL_SCAN_ENTRIES) {
-            limitReached = true;
-            return;
-          }
-          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-          const entryPath = path.join(directory, entry.name);
-          const resolved = await fs.realpath(entryPath).catch(() => null);
-          const hasEntrypoint = resolved ? await exists(path.join(resolved, "SKILL.md")) : false;
-          if (scanNested && entry.isDirectory()) {
-            if (depth >= MAX_SKILL_SCAN_DEPTH) {
-              warnings.push(`${entryPath}: nested Skill scan depth limit reached`);
-            } else {
-              await visit(entryPath, depth + 1, true);
-              if (limitReached) return;
-            }
-          }
-          if (!hasEntrypoint && !entry.isSymbolicLink()) {
-            continue;
-          }
-          candidates.push({
-            name: entry.name,
-            path: entryPath,
-            resolvedPath: resolved,
-            symbolicLink: entry.isSymbolicLink(),
-            nested,
-          });
-        }
-      };
-      await visit(target.root, 0, false);
-      if (limitReached) warnings.push(`${target.root}: Skill scan limit reached`);
+      const { candidates, rootStatus } = await scanSkillInventoryRoot(
+        target.root,
+        scanNested,
+        scanWarnings,
+      );
+      readRoot ||= rootStatus === "read";
+      unreadableRoot ||= rootStatus === "unreadable";
       for (const candidate of candidates) {
         const { name, path: entryPath, resolvedPath: resolved, symbolicLink, nested } = candidate;
         const observationId = stableId(
@@ -1414,7 +1374,7 @@ export class SkillManager {
           workspace_id: target.workspace_id,
           agents: nested ? ["opencode"] : [...target.visible_to],
           kind: symbolicLink ? "symlink" : "directory",
-          status: !resolved ? "broken-link" : "observed",
+          status: "observed",
           owner: "external",
           library_id: null,
           diagnostics: symbolicLink
@@ -1423,6 +1383,9 @@ export class SkillManager {
         });
       }
     }
+    if (unreadableRoot && !readRoot)
+      throw new Error("Skill inventory could not be read", { cause: [...scanWarnings][0] });
+    const warnings = [...scanWarnings];
     const output = [...observations.values()].sort((left, right) =>
       left.path.localeCompare(right.path),
     );

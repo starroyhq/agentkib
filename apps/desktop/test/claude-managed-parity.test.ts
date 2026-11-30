@@ -126,6 +126,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'control_response',response:{subtype:'error',request_id:frame.request_id,error:'Synthetic failed initialization'}});
    return;
   }
+  if(frame.request.subtype==='initialize' && mode==='schedule-revision' && resumed)
+   afterInputGate('schedule-revision', () => send({type:'system',subtype:'status',status:null}));
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='model-alias')
    send({type:'system',subtype:'init',model:'fixture-actual-model',permissionMode:'plan'});
   if(frame.request.subtype==='initialize' && sessionCatalog)
@@ -4588,6 +4590,107 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await finished;
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
+
+    it.each(["persisted before restart", "queued after restart"] as const)(
+      "dispatches a recovered report once after an idle native frame advances the revision (%s)",
+      async (timing) => {
+        const initialInput = randomUUID();
+        const initialDone = deferred<void>();
+        const reportDone = deferred<void>();
+        const advanced = deferred<void>();
+        let reportInput: string | undefined;
+        let prepared: Record<string, unknown> | undefined;
+        const f = fixture("2.1.286", 0, "schedule-revision", (live) => {
+          if (live.status !== "idle") return;
+          if (live.lastOutcome === "succeeded") {
+            if (live.turnId === initialInput) initialDone.resolve();
+            if (live.turnId === reportInput) reportDone.resolve();
+          }
+          if (
+            prepared &&
+            live.turnId === prepared.turnId &&
+            Number(live.revision) > Number(prepared.revision)
+          )
+            advanced.resolve();
+        });
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await control(f.owner, sessionId, "send", {
+          requestId: initialInput,
+          text: "First turn of the managed lead",
+        });
+        await initialDone.promise;
+        const text = "Recovered Worker report";
+        const reportId = randomUUID();
+        const deviceId = "agentkib-local-owner";
+        if (timing === "persisted before restart")
+          f.owner.queueReport(sessionId, deviceId, text, reportId);
+        await f.owner.shutdown();
+
+        const restarted = f.makeOwner();
+        if (timing === "queued after restart")
+          restarted.queueReport(sessionId, deviceId, text, reportId);
+        expect(await restarted.live(sessionId, true)).toMatchObject({ status: "idle" });
+        expect(f.frames().filter(({ args }) => args)).toHaveLength(1);
+        const listed = (await restarted.request({ operation: "schedule-list" })) as {
+          sessions: Array<Record<string, any>>;
+        };
+        expect(listed.sessions).toHaveLength(1);
+        const selected = listed.sessions[0]!;
+        expect(selected).toMatchObject({
+          sessionId,
+          next: { kind: "report", deviceId },
+        });
+        reportInput = selected.next.requestId;
+        const permit = (await restarted.request({
+          operation: "schedule-prepare",
+          sessionId,
+          itemId: selected.next.itemId,
+          requestId: reportInput,
+          deviceId,
+          runtimeBootId: restarted.bootId,
+          expectedRevision: selected.revision,
+        })) as Record<string, any>;
+        expect(permit).toMatchObject({ accepted: true });
+        expect(f.frames().filter(({ args }) => args)).toHaveLength(2);
+        await f.waitForResultGate("schedule-revision");
+        prepared = await restarted.live(sessionId, true);
+        expect(prepared).toMatchObject({
+          status: "idle",
+          executionLocation: "agentkib",
+          revision: permit.expectedRevision,
+        });
+        f.releaseResult("schedule-revision");
+        await advanced.promise;
+        const afterFrame = await restarted.live(sessionId, true);
+        expect(afterFrame).toMatchObject({
+          status: "idle",
+          turnId: prepared.turnId,
+          executionLocation: prepared.executionLocation,
+          queueAppendScope: prepared.queueAppendScope,
+        });
+        expect(afterFrame.revision).toBeGreaterThan(Number(prepared.revision));
+
+        await expect(
+          dispatch(restarted, { ...permit, expectedRevision: afterFrame.revision }),
+        ).rejects.toThrow("schedule-permit-unavailable");
+        await expect(dispatch(restarted, permit)).resolves.toMatchObject({ accepted: true });
+        await reportDone.promise;
+        expect(await next(restarted, sessionId)).toMatchObject({ next: null });
+        expect(await restarted.request({ operation: "schedule-list" })).toEqual({ sessions: [] });
+        const input = { type: "user", uuid: reportInput, message: { content: text } };
+        expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([
+          { uuid: initialInput },
+          input,
+        ]);
+        expect(
+          readFileSync(f.transcript(sourceSessionId), "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line))
+            .filter(({ type }) => type === "user"),
+        ).toMatchObject([{ uuid: initialInput }, input]);
+      },
+    );
 
     it("settles a cold receipt without an open window, a schedule read, or a running worker", async () => {
       const f = fixture();

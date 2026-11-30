@@ -22,7 +22,13 @@ export function observeScheduledStart(
   });
 }
 
-type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
+export type ClaudeSchedulePermit = {
+  sessionId: string;
+  item: ClaudeHostWork;
+  expiresAt: number;
+  revision: number;
+  turnId: unknown;
+};
 
 export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
@@ -318,7 +324,7 @@ export function armClaudeScheduleUsageLimit(state: ClaudeHostState, bootId: stri
 }
 
 export function fenceClaudeSchedulePermit(
-  permits: Map<string, SchedulePermit>,
+  permits: Map<string, ClaudeSchedulePermit>,
   sessionId: string,
   bootId: string,
   target: Record<string, unknown>,
@@ -327,7 +333,7 @@ export function fenceClaudeSchedulePermit(
   if (typeof itemId !== "string" || !itemId || typeof permitId !== "string" || !permitId)
     return false;
 
-  const matches = (permit: SchedulePermit) =>
+  const matches = (permit: ClaudeSchedulePermit) =>
     permit.sessionId === sessionId &&
     permit.item.id === itemId &&
     permit.item.requestId === requestId &&
@@ -540,10 +546,13 @@ export function normalizeSchedulePause(
       result.recovery === "orphaned-claude-command"
     ) {
       retireScheduleWork(state, work, false);
-    } else if (work.status === "unknown" && receiptProvesScheduleDelivery(result)) {
+    } else if (
+      (work.status === "pending" || work.status === "unknown") &&
+      receiptProvesScheduleDelivery(result)
+    ) {
       retireScheduleWork(state, work, true);
     } else if (work.status === "pending") {
-      // A settled send receipt cannot make a possibly dispatched item safe to retry.
+      // Without matching delivery or refusal evidence, a pending item is unsafe to retry.
       work.status = "unknown";
     } else {
       continue;

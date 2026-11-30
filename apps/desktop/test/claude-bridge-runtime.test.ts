@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { createServer, request, Server, ServerResponse } from "node:http";
+import { createServer, request, Server, ServerResponse, type IncomingMessage } from "node:http";
 import { createRequire } from "node:module";
 import {
   appendFileSync,
@@ -28,6 +28,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   observeManagedCommandResolutions,
+  readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
@@ -35,6 +36,8 @@ import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/cl
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
+import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
@@ -44,7 +47,11 @@ import * as nativeLogs from "../../../packages/backend/src/session-log-reader";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
-import { WebAccessService, createWebControlState } from "../electron/main/web/service";
+import {
+  WebAccessService,
+  createWebControlState,
+  HOSTED_ORIGIN,
+} from "../electron/main/web/service";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
@@ -149,6 +156,7 @@ describe.skipIf(process.platform !== "darwin")(
   () => {
     let directory: string;
     let backend: TypeScriptBackend;
+    let hub: ConversationHub;
     let service: WebAccessService;
     let tickScheduler: () => Promise<void>;
     let port: number;
@@ -453,7 +461,7 @@ describe.skipIf(process.platform !== "darwin")(
       store.close();
       vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
       vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
-      const hub = new ConversationHub(rpc);
+      hub = new ConversationHub(rpc);
       backend = new TypeScriptBackend(
         {
           ...fixtureEnvironment,
@@ -3237,6 +3245,93 @@ describe.skipIf(process.platform !== "darwin")(
       });
     }
 
+    async function pairLanFixture() {
+      const listener = createServer();
+      await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+      const mobilePort = (listener.address() as { port: number }).port;
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      const address = "192.168.20.10";
+      const lan = new WebAccessService({
+        mode: "lan",
+        dataDir: join(directory, "phone-host"),
+        staticDir: directory,
+        addresses: () => [{ name: "fixture", address }],
+        conversationHub: hub,
+        sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+        workspaceRequest: async () => [{ id: "workspace", name: "Isolated", path: workspace }],
+        verifiedClaudeManaged: true,
+      });
+      onTestFinished(() => lan.dispose());
+      await lan.initialize();
+      const listen = Server.prototype.listen;
+      const localOnly = vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+        this: Server,
+        ...args: unknown[]
+      ) {
+        if (args[0] === mobilePort && args[1] === address) args[1] = "127.0.0.1";
+        return Reflect.apply(listen, this, args);
+      } as typeof listen);
+      try {
+        await lan.request({
+          operation: "configure",
+          enabled: true,
+          port: mobilePort,
+          externalOrigin: HOSTED_ORIGIN,
+          experimentalEnabled: true,
+          allowPlaintext: true,
+          lanAddress: address,
+          allowedWorkspaceIds: ["workspace"],
+        });
+      } finally {
+        localOnly.mockRestore();
+      }
+
+      const headers: Record<string, string> = {
+        Host: `${address}:${mobilePort}`,
+        Origin: HOSTED_ORIGIN,
+      };
+      const call = (route: string, options: { signal?: AbortSignal; body?: string } = {}) =>
+        new Promise<IncomingMessage>((resolve, reject) => {
+          const req = request(
+            {
+              host: "127.0.0.1",
+              port: mobilePort,
+              path: `/api/web/v1${route}`,
+              method: options.body ? "POST" : "GET",
+              headers,
+              signal: options.signal,
+            },
+            resolve,
+          );
+          req.on("error", reject);
+          req.end(options.body);
+        });
+      async function pairedJson<T>(route: string, body?: string): Promise<T> {
+        const response = await call(route, { body });
+        const bytes: Buffer[] = [];
+        for await (const chunk of response) bytes.push(chunk);
+        const data = Buffer.concat(bytes).toString("utf8");
+        expect(response.statusCode).toBe(200);
+        return JSON.parse(data) as T;
+      }
+      const { bearerToken, csrfToken } = await pairedJson<{
+        bearerToken: string;
+        csrfToken: string;
+      }>("/access");
+      headers.Authorization = `Bearer ${bearerToken}`;
+      headers["Content-Type"] = "application/json";
+      headers["X-CSRF-Token"] = csrfToken;
+      headers["X-AgentKib-Protocol"] = "2";
+      const code = (await lan.request({ operation: "generate-code", access: "full" })).code!.value;
+      const { pending } = await pairedJson<{ pending: { id: string } }>(
+        "/pair",
+        JSON.stringify({ code, name: "Synthetic phone" }),
+      );
+      await lan.request({ operation: "approve", id: pending.id, send: true, approve: false });
+      expect(await pairedJson("/access")).toMatchObject({ device: { send: true } });
+      return call;
+    }
+
     it.each([false, true])(
       "checks a disconnected lead with pending reports without opening its view (manual release: %s)",
       async (manual) => {
@@ -3468,6 +3563,371 @@ describe.skipIf(process.platform !== "darwin")(
         unsubscribe();
       }
     }, 20_000);
+
+    it("publishes a quiet delegated turn after terminal release, restart and a window send", async () => {
+      const cli = installScriptedCli("ak-claude-live-after-restart-");
+      cli.setPlan({ lifecycle: true });
+      const deviceId = "agentkib-local-owner";
+      const dataDir = join(directory, "data");
+      const manage = <T>(operation: string, fields: Record<string, unknown> = {}) =>
+        rpc<T>("claude.managed", { sessionId, operation, deviceId, ...fields });
+      const liveState = (id = sessionId) =>
+        manage<LiveState>("live", { sessionId: id, experimentalEnabled: true });
+      const control = async (operation: string, fields: Record<string, unknown> = {}) => {
+        const before = await liveState(String(fields.sessionId ?? sessionId));
+        return manage(operation, {
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          ...(operation !== "release" && { experimentalEnabled: true }),
+          ...fields,
+        });
+      };
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      expect(await control("release")).toMatchObject({ accepted: true, completed: true });
+      const previousBoot = (await liveState()).runtimeBootId;
+      const environment = backend.environment;
+      await backend.close();
+      let probe!: Parameters<ClaudeAutomaticReconciliation["start"]>[0];
+      const startReconciliation = ClaudeAutomaticReconciliation.prototype.start;
+      vi.spyOn(ClaudeAutomaticReconciliation.prototype, "start").mockImplementationOnce(function (
+        this: ClaudeAutomaticReconciliation,
+        ...args
+      ) {
+        [probe] = args;
+        startReconciliation.apply(this, args);
+      });
+      backend = new TypeScriptBackend(environment, (method, params) => {
+        hub.notification(method, params);
+        if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
+      });
+      await rpc("backend.initialize", { dataDir });
+      expect((await liveState()).runtimeBootId).not.toBe(previousBoot);
+
+      const desktop = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const firstTurn = randomUUID();
+      const completed = Promise.withResolvers<void>();
+      const events: SessionStreamEvent[] = [];
+      onSessionEvent = (event) => {
+        if (event.type === "state" && event.subscriptionId === desktop.subscriptionId) {
+          events.push(event);
+          if (event.payload.turnId === firstTurn && event.payload.lastOutcome === "succeeded")
+            completed.resolve();
+        }
+      };
+      expect(
+        await control("send", { requestId: firstTurn, text: "Continue from the window" }),
+      ).toMatchObject({ accepted: true });
+      await completed.promise;
+      const { sessionId: lead } = await rpc<{ sessionId: string }>("claude.managed", {
+        operation: "create",
+        deviceId,
+        workspaceId: "workspace",
+        requestId: randomUUID(),
+      });
+      expect(
+        await manage("lead-assign-workers", { sessionId: lead, workers: [sessionId] }),
+      ).toMatchObject({ lead: { workers: [{ name: "worker-1", sessionId }] } });
+      expect(
+        await control("send", { sessionId: lead, text: "Start the lead's Worker tools" }),
+      ).toMatchObject({ accepted: true });
+
+      const args = cli.frames().find(({ args }) => args?.includes("--mcp-config"))!.args;
+      const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8"));
+      const requireBackend = createRequire(
+        new URL("../../../packages/backend/package.json", import.meta.url),
+      );
+      const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+      const { StreamableHTTPClientTransport } = requireBackend(
+        "@modelcontextprotocol/sdk/client/streamableHttp.js",
+      );
+      const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+      const mobile = await pairLanFixture();
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
+        );
+        const stream = `/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`;
+        const paired = await fetch(`http://127.0.0.1:${port}/api/web/v1${stream}`, {
+          headers: { Cookie: cookie },
+          signal: abort.signal,
+        });
+        expect(paired.status).toBe(200);
+        const phone = await mobile(stream, { signal: abort.signal });
+        expect(phone.statusCode).toBe(200);
+        const readers: AsyncIterable<Uint8Array>[] = [paired.body!, phone];
+        const catalog = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+          sessionId: "",
+        });
+        expect(catalog.events[0]?.payload.live).toMatchObject({
+          sessions: expect.arrayContaining([expect.objectContaining({ id: sessionId })]),
+        });
+        const sidebar = vi.spyOn(SessionStreamHub.prototype, "catalogContinuation");
+        // The accepted write is the last native progress. No model or lifecycle frame follows.
+        cli.setPlan({ noResult: true });
+        const from = events.length;
+        const publication = vi.spyOn(SessionStreamHub.prototype, "publish");
+        const inputWritten = Promise.withResolvers<string>();
+        const dispatchContinues = Promise.withResolvers<void>();
+        const runnerSend = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(
+          async function (this: ClaudeManagedRunnerProcess, ...args) {
+            await runnerSend.apply(this, args);
+            inputWritten.resolve(args[2]);
+            await dispatchContinues.promise;
+          },
+        );
+        const delegation = client.callTool({
+          name: "worker_send",
+          arguments: { worker: "worker-1", text: "Quiet delegated turn" },
+        });
+        try {
+          const written = await Promise.race([
+            inputWritten.promise,
+            delegation.then(() => {
+              throw new Error("Delegation settled before writing to the runner");
+            }),
+          ]);
+          const pending = () => readPendingManagedCommands(dataDir, sessionId);
+          expect(pending()).toMatchObject([{ requestId: written, phase: "dispatched" }]);
+          expect(await probe(sessionId, true)).toBe(false);
+          expect(pending()).toMatchObject([{ requestId: written, phase: "dispatched" }]);
+          expect(publication).not.toHaveBeenCalledWith(
+            sessionId,
+            "state",
+            { reconciliation: { phase: "reconciling" } },
+            expect.anything(),
+            undefined,
+            true,
+          );
+        } finally {
+          dispatchContinues.resolve();
+        }
+        const result = await delegation;
+        const report = JSON.parse(result.content[0].text);
+        expect(report).toMatchObject({ accepted: true, operation: "send" });
+        expect(readPendingManagedCommands(dataDir, sessionId)).toEqual([]);
+        const running = {
+          status: "running",
+          stopEnabled: true,
+          sendEnabled: false,
+          reconciliation: null,
+        };
+        expect(await liveState()).toMatchObject(running);
+        expect(publication).toHaveBeenCalledWith(
+          sessionId,
+          "state",
+          expect.objectContaining(running),
+          expect.objectContaining(running),
+          undefined,
+        );
+        expect(
+          events
+            .slice(from)
+            .some(
+              (event) => event.payload.status === "running" && event.payload.stopEnabled === true,
+            ),
+        ).toBe(true);
+        expect(await live()).toMatchObject(running);
+        for (const [transport, reader] of readers.entries()) {
+          let buffer = "";
+          const decode = new TextDecoder();
+          let published = false;
+          for await (const chunk of reader) {
+            buffer += decode.decode(chunk, { stream: true });
+            const frames = buffer.split("\n\n");
+            buffer = frames.pop() ?? "";
+            published = frames.some((frame) => {
+              const data = frame.split("\n").find((line) => line.startsWith("data: "));
+              if (!data) return false;
+              const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
+              if (event.type !== "state" || event.payload.turnId !== report.requestId) return false;
+              expect(
+                event.payload,
+                transport === 0 ? "paired Web frame" : "LAN phone frame",
+              ).toMatchObject({ ...running, stopEnabled: transport === 0 });
+              return true;
+            });
+            if (published) break;
+          }
+          expect(published).toBe(true);
+        }
+        expect(sidebar).toHaveBeenCalledWith(sessionId, expect.objectContaining(running));
+        const { sessions } = await rpc<{ sessions: ConversationSessionSummary[] }>(
+          RUNTIME_METHODS.sessionRequest,
+          {
+            host: { request: { operation: "catalog" } },
+          },
+        );
+        expect(sessions.find((row) => row.id === sessionId)).toMatchObject({
+          executionMode: "claude-managed",
+          continuation: { status: "running" },
+        });
+      } finally {
+        abort.abort();
+        await client.close();
+      }
+    }, 20_000);
+
+    it("settles a delivered legacy queue item in the first paired live snapshot", async () => {
+      const cli = installScriptedCli("ak-claude-legacy-schedule-");
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const deviceId = "agentkib-local-owner";
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await live()).toMatchObject({ status: "idle", reconciliation: null });
+
+      const data = join(directory, "data");
+      const host = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const requestId = randomUUID();
+      const originRequestId = randomUUID();
+      claimManagedCommand(data, requestId, sessionId, "legacy-queued-input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(data, requestId);
+      finishManagedCommand(data, requestId, { accepted: true, completed: true });
+      host.update(sessionId, (state) => {
+        state.paused = true;
+        state.reason = "scheduled-outcome-unknown";
+        state.work.push({
+          id: randomUUID(),
+          requestId,
+          originRequestId,
+          deviceId,
+          originDeviceId: deviceId,
+          kind: "queue",
+          status: "pending",
+          input: "Delivered before restart",
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+        });
+      });
+      expect(host.peek(sessionId)).toMatchObject({ paused: true, work: [{ status: "pending" }] });
+
+      const first = await live();
+      expect(host.peek(sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+        settledRequests: [originRequestId],
+        work: [{ requestId, status: "succeeded", input: "" }],
+      });
+      expect(first).toMatchObject({
+        status: "idle",
+        reconciliation: null,
+        schedule: { paused: false },
+      });
+      expect(await live()).toMatchObject({
+        revision: first.revision,
+        schedule: first.schedule,
+        reconciliation: null,
+      });
+      expect(cli.frames().filter((entry) => entry.type === "user")).toEqual([]);
+    });
+
+    it("keeps cleanup failures unconfirmed on paired live reads and the active stream", async () => {
+      const cli = installScriptedCli("ak-claude-cleanup-projection-");
+      cli.setPlan({ noResult: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+
+      async function control(operation: string, fields: Record<string, unknown> = {}) {
+        const before = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      }
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      const stream = await fetch(
+        `http://127.0.0.1:${port}/api/web/v1/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`,
+        { headers: { Cookie: cookie }, signal: abort.signal },
+      );
+      expect(stream.status).toBe(200);
+      const chunks = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buffered = "";
+      async function stateFrame(status: string) {
+        for (;;) {
+          const boundary = buffered.indexOf("\n\n");
+          if (boundary === -1) {
+            const chunk = await chunks.read();
+            if (chunk.done) throw new Error(`Stream ended before ${status}`);
+            buffered += chunk.value;
+            continue;
+          }
+          const frame = buffered.slice(0, boundary);
+          buffered = buffered.slice(boundary + 2);
+          const data = frame.split("\n").find((line) => line.startsWith("data: "));
+          if (!data) continue;
+          const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
+          if (event.type === "state" && event.payload.status === status) return event.payload;
+        }
+      }
+
+      let runner: ClaudeManagedRunnerProcess | undefined;
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        runner = this;
+        return send.apply(this, args);
+      });
+      try {
+        expect(await control("send", { text: "Keep the synthetic writer running" })).toMatchObject({
+          accepted: true,
+        });
+        const running = { status: "running", stopEnabled: true, reconciliation: null };
+        expect(await stateFrame("running")).toMatchObject(running);
+        expect(await live()).toMatchObject(running);
+        expect(runner?.hasWorker).toBe(true);
+
+        vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockRejectedValueOnce(
+          new Error("fixture owned process tree could not be verified"),
+        );
+        await expect(runner!.shutdown()).rejects.toThrow("Claude process cleanup unconfirmed");
+        expect(runner?.hasWorker).toBe(true);
+        const unconfirmed = {
+          status: "outcome-unknown",
+          sendEnabled: false,
+          reconciliation: { phase: "unconfirmed" },
+        };
+        const frame = await stateFrame("outcome-unknown");
+        expect.soft(frame).toMatchObject(unconfirmed);
+        expect(await live()).toMatchObject(unconfirmed);
+      } finally {
+        abort.abort();
+        await runner?.shutdown();
+      }
+    });
 
     it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
       await connect({ pluginVersion: "0.5.17", handover: true });

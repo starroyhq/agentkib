@@ -4042,7 +4042,7 @@ export class WebAccessService {
     sessionId: string,
     hash: string,
     value: unknown,
-    expectedRevision: unknown,
+    expectedRevision: number | { minimum: number },
     reserved = false,
     draftAgent?: ManagedAgent,
   ) {
@@ -4064,7 +4064,11 @@ export class WebAccessService {
       undefined,
       reserved,
     );
-    if (response.revision !== expectedRevision)
+    if (
+      typeof expectedRevision === "number"
+        ? response.revision !== expectedRevision
+        : response.revision < expectedRevision.minimum
+    )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
     const resolved: ContextResourceReference[] = [];
     for (const id of value) {
@@ -4929,7 +4933,11 @@ export class WebAccessService {
           sessionId,
           hash,
           body.resourceIds,
-          body.expectedRevision,
+          operation === "steer" &&
+            capabilities.executionMode === "claude-managed" &&
+            snapshot.executionMode === "claude-managed"
+            ? { minimum: snapshot.revision }
+            : Number(body.expectedRevision),
           true,
         )) ?? [];
       const inputRows = Array.isArray(params.input) ? params.input.length : 1;
@@ -7752,11 +7760,15 @@ export class WebAccessService {
                 req.headers["x-agentkib-client"],
               )
             : undefined;
+        const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
         if (
           !snapshot?.runtimeBootId ||
           (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
-          (!claudeReplay && snapshot.revision !== body.expectedRevision)
+          (!claudeReplay &&
+            !(managedStop && Number(body.expectedRevision) < Number(snapshot.revision)) &&
+            snapshot.revision !== body.expectedRevision)
         ) {
+          if (managedStop && !claudeReplay) this.requests.delete(requestId);
           if (approvalAudit && snapshot?.runtimeBootId)
             void this.recordExpiredApproval(
               approvalAudit,
@@ -7787,11 +7799,13 @@ export class WebAccessService {
           !claudeReplay &&
           operation === "stop" &&
           (snapshot.stopEnabled !== true || snapshot.turnId !== params.turnId)
-        )
+        ) {
+          if (managedStop) this.requests.delete(requestId);
           throw HttpError.fromContract(
             REMOTE_ERROR_CONTRACT.turnUnavailable,
             stopRefusal(snapshot, params.turnId),
           );
+        }
         if (!claudeReplay && operation === "answer") {
           const question = snapshot.questions?.find(
             (item) =>
@@ -8030,7 +8044,7 @@ export class WebAccessService {
               sessionId,
               hash,
               body.resourceIds,
-              body.expectedRevision,
+              Number(body.expectedRevision),
               true,
               snapshot.executionMode === "codex-managed"
                 ? "codex"

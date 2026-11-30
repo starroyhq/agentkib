@@ -323,6 +323,55 @@ it("keeps unproved managed output out of the transcript when block projection is
   expect(screen.getByText("Fresh synthetic terminal output")).toBeVisible();
 });
 
+it.each([
+  ["takeover-unconfirmed", "Confirming takeover"],
+  ["handback-unconfirmed", "Confirming return"],
+  ["writer-unconfirmed", "In use"],
+  [null, "Writes locked"],
+] as const)(
+  "keeps the %s write fence at the send position when no recovery is available",
+  (reason, label) => {
+    state.current = { ...state.current!, agent: "claude-code", availability: "readable" };
+    state.access = {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      device: { accessMode: "full", send: true, manage: true },
+    } as Session["access"];
+    state.client = {} as Session["client"];
+    state.capabilities = {
+      sessionId: "session",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      features: { send: { available: false } },
+    };
+    state.live = {
+      ...state.live!,
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      sendEnabled: false,
+      state: reason
+        ? ({ lease: { state: "pending", reason } } as NonNullable<
+            NonNullable<Session["live"]>["state"]
+          >)
+        : undefined,
+    };
+    const view = reader();
+    const form = () => view.container.querySelector('[data-slot="session-composer"]');
+    expect(form()?.querySelector('[data-slot="composer-primary-status"]')).toHaveTextContent(label);
+    expect(form()?.querySelector('[data-slot="composer-primary-action"]')).toBeNull();
+    expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+    state = {
+      ...state,
+      live: { ...state.live, status: "idle", sendEnabled: true, state: undefined },
+      canSend: true,
+    };
+    view.update();
+    expect(form()?.querySelector('[data-slot="composer-primary-status"]')).toBeNull();
+    expect(form()?.querySelector('[data-slot="composer-primary-action"]')).toBeEnabled();
+  },
+);
+
 it("replaces only the matching pending terminal input after the send boundary", () => {
   const text = "Repeat this prompt";
   state = {

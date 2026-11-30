@@ -29,7 +29,7 @@ import {
 } from "@/features/settings/components/SettingsLayout";
 import { useI18n } from "@/core/useI18n";
 import { subscribeRemoteStatus, useRemoteStore } from "./remote-store";
-import { RemoteErrorDetails } from "./RemoteErrorDetails";
+import { isSavedPeerConfigurationUnavailable, RemoteErrorDetails } from "./RemoteErrorDetails";
 import { WebAccessSettings } from "./WebAccessSettings";
 import { remoteEntryCopy } from "./remote-entry-copy";
 import { QuickConnect } from "./QuickConnect";
@@ -62,20 +62,23 @@ function RemoteFeedback() {
     clearError,
     snapshot,
   } = useRemoteStore();
+  const configurationUnavailable = isSavedPeerConfigurationUnavailable(rawError);
   return (
     <>
       {loading && !snapshot && <LoadingSkeleton label={tr("remote.loading")} />}
       {rawError !== "" && (
         <SettingsNotice tone="error" inset={false} role="alert">
-          <RemoteErrorDetails error={rawError} />
-          {!operationError && (
+          <RemoteErrorDetails error={rawError} showDiagnostics={!configurationUnavailable} />
+          {!configurationUnavailable && !operationError && (
             <Button variant="outline" onClick={() => void refresh()}>
               {tr("remote.retry")}
             </Button>
           )}
-          <Button variant="ghost" onClick={clearError}>
-            {tr("common.close")}
-          </Button>
+          {!configurationUnavailable && (
+            <Button variant="ghost" onClick={clearError}>
+              {tr("common.close")}
+            </Button>
+          )}
         </SettingsNotice>
       )}
     </>
@@ -168,7 +171,7 @@ export function RemoteConnectionPanel({
   onSettings?: () => void;
 }) {
   const { tr, locale } = useI18n();
-  const { now } = useRemoteStatus();
+  const { now, error } = useRemoteStatus();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[440px]">
@@ -179,7 +182,9 @@ export function RemoteConnectionPanel({
           </DialogDescription>
         </DialogHeader>
         <RemoteFeedback />
-        {open && <QuickConnect now={now} onDone={() => onOpenChange(false)} />}
+        {open && !isSavedPeerConfigurationUnavailable(error) && (
+          <QuickConnect now={now} onDone={() => onOpenChange(false)} />
+        )}
         {onSettings && (
           <Button
             variant="ghost"
@@ -285,7 +290,7 @@ function ComputerConnectionSettings({
   onAddComputer: () => void;
 }) {
   const { tr, formatDateTime, locale } = useI18n();
-  const { snapshot, busy, now, run } = useRemoteStatus();
+  const { snapshot, busy, now, run, error } = useRemoteStatus();
   const copy = remotePageCopy[locale];
   const [revoking, setRevoking] = useState<string | null>(null);
   const [choosing, setChoosing] = useState(false);
@@ -294,7 +299,8 @@ function ComputerConnectionSettings({
   const starts = useRef(false);
   const port = snapshot?.local.address?.split(":")[1] || "42987";
   const listeningAddress = network.address ? `${network.address}:${port}` : "";
-  const disabled = busy || networkBusy || starting;
+  const unavailable = isSavedPeerConfigurationUnavailable(error);
+  const disabled = busy || networkBusy || starting || unavailable;
   const enabled = snapshot?.local.enabled ?? false;
   // Legacy backends omit local.listening.
   const listening = enabled && snapshot?.local.listening !== false;
@@ -552,7 +558,7 @@ function ComputerConnectionSettings({
                 <span className="text-muted-foreground">{copy.noneYet}</span>
               )}
             </div>
-            <Button variant="outline" size="sm" onClick={onAddComputer}>
+            <Button variant="outline" size="sm" disabled={unavailable} onClick={onAddComputer}>
               <Plus aria-hidden="true" />
               {copy.addComputer}
             </Button>

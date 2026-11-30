@@ -326,10 +326,13 @@ function normalizeSchedulePause(
       result.recovery === "orphaned-claude-command"
     ) {
       retireScheduleWork(state, work, false);
-    } else if (work.status === "unknown" && receiptProvesScheduleDelivery(result)) {
+    } else if (
+      (work.status === "pending" || work.status === "unknown") &&
+      receiptProvesScheduleDelivery(result)
+    ) {
       retireScheduleWork(state, work, true);
     } else if (work.status === "pending") {
-      // A settled send receipt cannot make a possibly dispatched item safe to retry.
+      // Without matching delivery or refusal evidence, a pending item is unsafe to retry.
       work.status = "unknown";
     } else {
       continue;
@@ -1160,8 +1163,7 @@ export class ClaudeHostStateStore {
     });
   }
 
-  unknownScheduleRequestIds(sessionId: string): ReadonlySet<string> {
-    const state = this.peek(sessionId);
+  unknownScheduleRequestIds(sessionId: string, state = this.peek(sessionId)): ReadonlySet<string> {
     return new Set(
       state?.work.flatMap((work) =>
         work.status === "unknown" || (state.bootId !== this.bootId && work.status === "dispatched")

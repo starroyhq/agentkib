@@ -38,6 +38,7 @@ import {
 } from "@agentkib/backend/migration";
 import {
   PROTOCOL_VERSION,
+  REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
@@ -188,6 +189,41 @@ async function fixture() {
   const setup = await prepare();
   return { ...setup, daemon: await setup.serve() };
 }
+
+it.each([
+  ["devices.json", "{"],
+  ["identity.json", "{}"],
+])("keeps the backend available when peer %s cannot be loaded", async (name, contents) => {
+  const runtime = await prepare();
+  const remoteDirectory = path.join(runtime.dataDir, "remote");
+  const file = path.join(remoteDirectory, name);
+  mkdirSync(remoteDirectory);
+  writeFileSync(file, contents);
+  await runtime.serve();
+
+  const desktop = await runtime.attach("desktop");
+  await expect(desktop.request(RUNTIME_METHODS.runtimeInfo)).resolves.toMatchObject({
+    boot: desktop.handshake.boot,
+  });
+  await expect(desktop.request(RUNTIME_METHODS.listWorkspaces)).resolves.toEqual([]);
+  for (const request of [
+    { operation: "status" },
+    { operation: "configure", enabled: true, address: "127.0.0.1:0", name: "Fixture" },
+  ]) {
+    await expect(desktop.request(RUNTIME_METHODS.remoteRequest, request)).rejects.toThrow(
+      JSON.stringify({
+        detail: REMOTE_ERROR_CODES.invalidSavedConfiguration,
+        stage: "not-dispatched",
+      }),
+    );
+  }
+  expect(readFileSync(file, "utf8")).toBe(contents);
+  expect(
+    existsSync(
+      path.join(remoteDirectory, name === "devices.json" ? "identity.json" : "devices.json"),
+    ),
+  ).toBe(false);
+});
 
 type DesktopClient = ReturnType<typeof client>;
 

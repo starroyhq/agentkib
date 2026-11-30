@@ -101,18 +101,16 @@ export function sessionDisplayState(
     !busy &&
     !reason;
   const connectionReady = controlReady || settingsReceiptOnly;
+  const liveRunning = live?.sessionId === state.selected && live?.status === "running";
   if (
-    state.notice === "uncertain" ||
-    live?.status === "outcome-unknown" ||
-    reason === "control-outcome-unconfirmed" ||
-    live?.reason === "control-outcome-unconfirmed" ||
-    capabilities?.reason === "control-outcome-unconfirmed"
+    !liveRunning &&
+    (state.notice === "uncertain" ||
+      live?.status === "outcome-unknown" ||
+      reason === "control-outcome-unconfirmed" ||
+      live?.reason === "control-outcome-unconfirmed" ||
+      capabilities?.reason === "control-outcome-unconfirmed")
   )
-    return {
-      label: c.uncertain,
-      reason: sessionReason(locale, "control-outcome-unconfirmed", surface, unavailableReason).text,
-      tone: "warning",
-    };
+    return { label: "", reason: "", tone: "muted" };
   if (
     state.current?.availability === "metadata-only" ||
     (state.current &&

@@ -21,9 +21,9 @@
 
 ### Fixes
 
-- Fix duplicate text in live Claude Code replies.
+- Fix a case of duplicate text in live Claude Code replies.
 - Keep a history reference you add again to a new draft when a receipt for the earlier message arrives late.
-- Fix a Claude Code session-read error that could appear after restarting AgentKib.
+- Fix an error that could make a Claude Code session unreadable while AgentKib is running.
 
 ### Known limitations
 

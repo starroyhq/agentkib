@@ -82,31 +82,21 @@ function serverValidationError(
     return "MCP HTTP URL is invalid";
 }
 
-function readMcpText(file: string): string | null {
+export function readMcpDocument(file: string): McpServer[] {
   let metadata;
   try {
     metadata = lstatSync(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw new Error(`Unable to inspect MCP config ${file}`);
   }
   if (!metadata.isFile() || isReparseOrSymlink(file, metadata))
     throw new Error(`MCP config must be a regular file: ${file}`);
   if (metadata.size > 1024 * 1024)
     throw new Error(`MCP config exceeds the 1 MiB read limit: ${file}`);
-  try {
-    return readText(file, 1024 * 1024, false);
-  } catch {
-    throw new Error(`Invalid MCP JSON config ${file}`);
-  }
-}
-
-export function readMcpDocument(file: string): McpServer[] {
-  const text = readMcpText(file);
-  if (text === null) return [];
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(readText(file, 1024 * 1024, false));
   } catch {
     throw new Error(`Invalid MCP JSON config ${file}`);
   }
@@ -129,125 +119,78 @@ function rawMcpId(entry: unknown): string | undefined {
     return entry.id;
 }
 
-export type McpSnapshot = { file: string; before: string | null };
-export type McpManagementDocument = McpSnapshot & {
-  servers: McpServer[];
-  indexes: Map<string, number>;
-  invalid: { id?: string; index: number }[];
-  blockedIds: Set<string>;
-  preserveRaw: boolean;
-};
-
-function managementRows(before: string | null): unknown[] {
-  if (before === null) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(before);
-  } catch {
-    throw new Error("Invalid MCP JSON config");
-  }
-  const result = managementDocumentSchema.safeParse(parsed);
-  if (!result.success) throw new Error("Invalid MCP JSON config");
-  if (result.data.schema_version !== 1)
-    throw new Error("Only MCP config schema_version 1 is supported");
-  return result.data.servers;
-}
-
-/** Check entries individually, while keeping whole-document and transport validation strict. */
-export function readMcpManagementDocuments(snapshots: readonly McpSnapshot[]) {
-  const documents: McpManagementDocument[] = [];
+/** Management-only inventory. Runtime and write callers use strict document validation. */
+export function readMcpManagementDocuments(
+  snapshots: readonly { file: string; before: string | null }[],
+): { servers: McpServer[]; own: Set<string>; invalid: number } {
+  const documents: McpServer[][] = [];
+  let invalid = 0;
   let rejectedPublicIds = new Set<string>();
-  for (const snapshot of snapshots) {
-    const local = path.basename(snapshot.file) === "mcp.local.json";
+  for (const { file, before } of snapshots) {
+    const local = path.basename(file) === "mcp.local.json";
     if (!local) rejectedPublicIds = new Set();
-    const document: McpManagementDocument = {
-      ...snapshot,
-      servers: [],
-      indexes: new Map(),
-      invalid: [],
-      blockedIds: new Set(),
-      preserveRaw: false,
-    };
-    documents.push(document);
-    const rows = managementRows(snapshot.before).map((row) => {
-      const result = serverSchema.safeParse(row);
-      return {
-        id: rawMcpId(row),
-        server:
-          result.success && !serverValidationError(result.data, local, false)
-            ? result.data
-            : undefined,
-      };
-    });
+    const accepted: McpServer[] = [];
+    documents.push(accepted);
+    if (before === null) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(before);
+    } catch {
+      throw new Error("Invalid MCP JSON config");
+    }
+    const result = managementDocumentSchema.safeParse(parsed);
+    if (!result.success) throw new Error("Invalid MCP JSON config");
+    if (result.data.schema_version !== 1)
+      throw new Error("Only MCP config schema_version 1 is supported");
+
     const counts = new Map<string, number>();
-    for (const { server } of rows)
-      if (server) counts.set(server.id, (counts.get(server.id) ?? 0) + 1);
-    for (const [index, { id, server }] of rows.entries()) {
-      const rejectedOverlay = server?.local_values_only && rejectedPublicIds.has(server.id);
-      if (!server || (counts.get(server.id) ?? 0) > 1) {
-        document.invalid.push({ id, index });
-        if (id !== undefined) {
-          if (!local) rejectedPublicIds.add(id);
-          document.blockedIds.add(id);
-        }
+    for (const row of result.data.servers) {
+      const id = rawMcpId(row);
+      if (id !== undefined) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    for (const row of result.data.servers) {
+      const id = rawMcpId(row);
+      const server = serverSchema.safeParse(row);
+      if (
+        !server.success ||
+        (server.data.local_values_only && rejectedPublicIds.has(server.data.id)) ||
+        serverValidationError(server.data, local, (counts.get(server.data.id) ?? 0) > 1)
+      ) {
+        invalid++;
+        // Keep a rejected public definition's private values away from an inherited server.
+        if (!local && id !== undefined) rejectedPublicIds.add(id);
         continue;
       }
-      // Keep private values from a rejected definition away from a surviving same-ID server.
-      if (rejectedOverlay) continue;
-      document.servers.push(server);
-      document.indexes.set(server.id, index);
+      accepted.push(server.data);
     }
-    document.preserveRaw = document.servers.length !== rows.length;
-    for (const { id, local_values_only } of document.servers)
-      if (!local_values_only) document.blockedIds.delete(id);
   }
-
   return {
-    documents,
-    servers: mergeMcpDocuments(
-      documents.map(({ servers }) => servers),
-      documents.map(({ blockedIds }) => blockedIds),
-    ),
+    servers: mergeMcpDocuments(documents),
     own: new Set(
       documents
         .slice(-2)
-        .flatMap(({ servers }) =>
-          servers.filter((entry) => !entry.local_values_only).map((entry) => entry.id),
+        .flatMap((document) =>
+          document.filter((entry) => !entry.local_values_only).map((entry) => entry.id),
         ),
     ),
+    invalid,
   };
 }
-
-function mcpConfigFiles(project: string | null, environment: NodeJS.ProcessEnv): string[] {
-  const global = path.join(userHome(environment), ".agentkib");
-  const roots = project === null ? [global] : [global, path.join(project, ".agentkib")];
-  return roots.flatMap((root) =>
-    ["mcp.json", "mcp.local.json"].map((name) => path.join(root, name)),
-  );
-}
-
-export function readAvailableMcp(project: string | null, environment: NodeJS.ProcessEnv) {
-  return readMcpManagementDocuments(
-    mcpConfigFiles(project, environment).map((file) => ({ file, before: readMcpText(file) })),
-  );
-}
-
-export function availableMcp(project: string | null, environment: NodeJS.ProcessEnv): McpServer[] {
-  return readAvailableMcp(project, environment).servers;
-}
-
 export function effectiveMcp(project: string | null, environment: NodeJS.ProcessEnv): McpServer[] {
-  return mergeMcpDocuments(mcpConfigFiles(project, environment).map(readMcpDocument));
+  const global = path.join(userHome(environment), ".agentkib"),
+    roots = project === null ? [global] : [global, path.join(project, ".agentkib")];
+  return mergeMcpDocuments(
+    roots.flatMap((root) =>
+      ["mcp.json", "mcp.local.json"].map((name) => readMcpDocument(path.join(root, name))),
+    ),
+  );
 }
 
 /** Shared by reads and write preflight so inherited private values have identical semantics. */
-export function mergeMcpDocuments(
-  documents: readonly (readonly McpServer[])[],
-  blockedIds?: readonly ReadonlySet<string>[],
-): McpServer[] {
+export function mergeMcpDocuments(documents: readonly (readonly McpServer[])[]): McpServer[] {
   const servers = new Map<string, McpServer>();
-  for (const [index, document] of documents.entries()) {
-    for (const id of blockedIds?.[index] ?? []) servers.delete(id);
+  for (const document of documents)
     for (const overlay of document) {
       const base = servers.get(overlay.id);
       if (overlay.local_values_only) {
@@ -285,7 +228,6 @@ export function mergeMcpDocuments(
           : (overlay.oauth_credentials ?? base.oauth_credentials),
       });
     }
-  }
   return [...servers.entries()].sort(([a], [b]) => compareUtf8(a, b)).map(([, server]) => server);
 }
 export function visibleMcpNames(
@@ -293,7 +235,7 @@ export function visibleMcpNames(
   agent: string,
   environment: NodeJS.ProcessEnv,
 ): string[] {
-  return availableMcp(project, environment)
+  return effectiveMcp(project, environment)
     .filter(
       (server) =>
         server.enabled &&

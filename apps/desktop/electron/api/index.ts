@@ -19,9 +19,7 @@ import type {
   McpImportPreview,
   McpImportReport,
   McpImportRequest,
-  McpInvalidEntryTarget,
   McpManagementState,
-  McpRemoveRequest,
   McpSaveRequest,
   McpToolPolicyRule,
   McpToolPolicySnapshot,
@@ -330,8 +328,11 @@ export interface DesktopApi {
 
     managementState(request: { project?: string }): Promise<McpManagementState>;
     saveConfiguration(request: McpSaveRequest): Promise<McpManagementState>;
-    removeConfiguration(request: McpRemoveRequest): Promise<McpManagementState>;
-    openConfiguration(request: McpInvalidEntryTarget): Promise<void>;
+    removeConfiguration(request: {
+      project?: string;
+      revision: string;
+      id: string;
+    }): Promise<McpManagementState>;
     previewImport(request: McpImportRequest): Promise<McpImportPreview>;
     applyImport(request: McpImportApplyRequest): Promise<McpImportReport>;
     checkConnections(request: McpBatchConnectionRequest): Promise<McpBatchConnectionCheck>;

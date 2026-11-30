@@ -237,8 +237,6 @@ const desktopApi = Object.freeze({
       ipcRenderer.invoke("agentkib:mcp:save-configuration", request),
     removeConfiguration: (request: unknown) =>
       ipcRenderer.invoke("agentkib:mcp:remove-configuration", request),
-    openConfiguration: (request: unknown) =>
-      ipcRenderer.invoke("agentkib:mcp:open-configuration", request),
     previewImport: (request: unknown) => ipcRenderer.invoke("agentkib:mcp:preview-import", request),
     applyImport: (request: unknown) => ipcRenderer.invoke("agentkib:mcp:apply-import", request),
     checkConnections: (request: unknown) =>

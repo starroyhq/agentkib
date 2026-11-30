@@ -189,199 +189,64 @@ describe("MCP management scope and invalid entries", () => {
     },
   );
 
-  it.each(["global", "workspace", "both"] as const)(
-    "isolates a bad transport in %s while preserving all other configuration",
-    (placement) => {
-      const f = fixture();
-      const globalFile = path.join(f.home, ".agentkib", "mcp.json");
-      const projectFile = path.join(f.project, ".agentkib", "mcp.json");
-      const global = { ...f.config, id: "global-good", enabled: false };
-      const project = { ...f.config, id: "workspace-good", enabled: false };
-      const privateMarker = "synthetic-private-bad-entry";
-      const bad = (id: string) =>
-        `{ "id": "${id}", "transport": "nonsense", "command": "${privateMarker}", "future": [1000000000000000001, "},]"] }`;
-      const globalBad = placement !== "workspace" ? bad("global-bad") : undefined;
-      const projectBad = placement !== "global" ? bad("workspace-bad") : undefined;
-      const document = (good: unknown, rejected?: string) =>
-        '{ "schema_version": 1, "extension": {"kept": 1}, "servers": [' +
-        [JSON.stringify(good), rejected].filter(Boolean).join(",\n  ") +
-        "] }\n";
-      write(globalFile, document(global, globalBad));
-      write(projectFile, document(project, projectBad));
-
-      const globalState = f.management.state();
-      const workspaceState = f.state();
-      expect(globalState.servers.map(({ config }) => config.id)).toEqual([global.id]);
-      expect(workspaceState.servers.map(({ config }) => config.id)).toEqual([
-        global.id,
-        project.id,
-      ]);
-      expect(globalState.invalidServers ?? []).toMatchObject(
-        globalBad
-          ? [
-              {
-                id: "global-bad",
-                scope: "global",
-                configPath: globalFile,
-                reason: "mcp-invalid-server",
-              },
-            ]
-          : [],
-      );
-      expect(workspaceState.invalidServers ?? []).toMatchObject(
-        projectBad
-          ? [
-              {
-                id: "workspace-bad",
-                scope: "workspace",
-                configPath: projectFile,
-                reason: "mcp-invalid-server",
-              },
-            ]
-          : [],
-      );
-      expect(JSON.stringify([globalState, workspaceState])).not.toContain(privateMarker);
-      expect(f.manager.getPrivate(global.id, f.project)).not.toBeNull();
-      expect(f.manager.getPrivate(project.id, f.project)).not.toBeNull();
-      expect(() => effectiveMcp(f.project, f.environment)).toThrow("Invalid MCP JSON config");
-
-      expect(() =>
-        f.save({ ...project, transport: "nonsense" }, { originalId: project.id }),
-      ).toThrow();
-      expect(readFileSync(projectFile, "utf8")).toBe(document(project, projectBad));
-
-      const workspaceSaved = f.save({ ...project, name: "edited" }, { originalId: project.id });
-      expect(
-        workspaceSaved.servers.find(({ config }) => config.id === project.id)?.config.name,
-      ).toBe("edited");
-      expect(readFileSync(globalFile, "utf8")).toBe(document(global, globalBad));
-      if (projectBad) expect(readFileSync(projectFile, "utf8")).toContain(projectBad);
-      const globalSaved = f.management.save({
-        revision: f.management.state().revision,
-        server: { ...global, name: "edited" },
-        originalId: global.id,
-      });
-      expect(globalSaved.servers[0]?.config.name).toBe("edited");
-      if (globalBad) {
-        expect(readFileSync(globalFile, "utf8")).toContain(globalBad);
-        expect(() =>
-          f.management.remove({
-            project: f.project,
-            revision: f.state().revision,
-            invalidKey: globalSaved.invalidServers![0]!.key,
-          }),
-        ).toThrow("Unreadable MCP entry no longer exists");
-        const workspaceBytes = readFileSync(projectFile, "utf8");
-        const removed = f.management.remove({
-          revision: globalSaved.revision,
-          invalidKey: globalSaved.invalidServers![0]!.key,
-        });
-        expect(removed.servers[0]?.config.name).toBe("edited");
-        expect(removed.invalidServers).toBeUndefined();
-        expect(readFileSync(projectFile, "utf8")).toBe(workspaceBytes);
-      }
-      if (projectBad) {
-        const updated = f.state();
-        expect(() =>
-          f.management.remove({
-            project: f.project,
-            revision: workspaceState.revision,
-            invalidKey: workspaceState.invalidServers![0]!.key,
-          }),
-        ).toThrow("MCP configuration changed");
-        const badKey = updated.invalidServers![0]!.key;
-        const afterNormalRemove = f.management.remove({
-          project: f.project,
-          revision: updated.revision,
-          id: project.id,
-        });
-        expect(afterNormalRemove.servers.map(({ config }) => config.id)).toEqual([global.id]);
-        expect(readFileSync(projectFile, "utf8")).toContain(projectBad);
-        expect(() =>
-          f.management.remove({
-            project: f.project,
-            revision: afterNormalRemove.revision,
-            invalidKey: badKey,
-          }),
-        ).toThrow("Unreadable MCP entry no longer exists");
-        const afterRepair = f.management.remove({
-          project: f.project,
-          revision: afterNormalRemove.revision,
-          invalidKey: afterNormalRemove.invalidServers![0]!.key,
-        });
-        expect(afterRepair.invalidServers).toBeUndefined();
-        expect(afterRepair.servers.map(({ config }) => config.id)).toEqual([global.id]);
-        expect(JSON.parse(readFileSync(projectFile, "utf8"))).toMatchObject({
-          extension: { kept: 1 },
-          servers: [],
-        });
-      }
-    },
-  );
-
-  it("deletes the bad duplicate by row without changing the same-ID good entry or private file", () => {
+  it("reports only a safe count and preserves healthy entries in direct and inherited reads", () => {
     const f = fixture();
-    const projectFile = path.join(f.project, ".agentkib", "mcp.json");
-    const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
-    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
-    const good = JSON.stringify({ ...f.config, command: "workspace-command" });
-    const broken = JSON.stringify({ ...f.config, transport: "nonsense" });
-    const preserved = '{ "transport": "invalid", "other": 1000000000000000001 }';
-    write(projectFile, `{"servers":[${broken},${good},${preserved}]}`);
-    const privateBytes = JSON.stringify({
-      servers: [{ ...f.config, env: { PRIVATE_KEY: "fixture-value" }, local_values_only: true }],
+    const config = path.join(f.home, ".agentkib", "mcp.json");
+    const privateMarker = "synthetic-private-bad-entry";
+    const original = JSON.stringify({
+      servers: [
+        { ...f.config, enabled: false },
+        { ...f.config, id: privateMarker, transport: "nonsense", command: privateMarker },
+      ],
     });
-    write(privateFile, privateBytes);
-
-    const state = f.state();
-    expect(state.servers).toMatchObject([
-      {
-        config: { id: f.config.id, command: "workspace-command" },
-        inherited: false,
-        configured_env: [],
-      },
-    ]);
-    expect(f.manager.getPrivate(f.config.id, f.project)?.env).toEqual({});
-    expect(() =>
-      f.management.remove({ project: f.project, revision: state.revision, id: f.config.id }),
-    ).toThrow("Remove the unreadable MCP entry with this ID");
-    const key = state.invalidServers?.find(
-      ({ id, configPath }) => id === f.config.id && configPath === projectFile,
-    )?.key;
-    const result = f.management.remove({
-      project: f.project,
-      revision: state.revision,
-      invalidKey: key,
-    });
-    expect(result.servers).toMatchObject([
-      { config: { id: f.config.id, command: "workspace-command" } },
-    ]);
-    expect(readFileSync(projectFile, "utf8")).toBe(`{"servers":[${good},${preserved}]}`);
-    expect(readFileSync(privateFile, "utf8")).toBe(privateBytes);
-    expect(f.management.state().invalidServers).toBeUndefined();
+    write(config, original);
+    const global = f.management.state();
+    const workspace = f.state();
+    for (const view of [global, workspace]) {
+      expect(view).toMatchObject({
+        diagnostics: [{ reason: "mcp-invalid-server", count: 1 }],
+        servers: [{ config: { id: f.config.id, enabled: false } }],
+      });
+      expect(JSON.stringify(view)).not.toContain(privateMarker);
+      expect(JSON.stringify(view)).not.toContain(config);
+    }
+    expect(() => effectiveMcp(f.project, f.environment)).toThrow("Invalid MCP JSON config");
+    expect(() => f.management.remove({ revision: global.revision, id: f.config.id })).toThrow(
+      "Invalid MCP JSON config",
+    );
+    expect(readFileSync(config, "utf8")).toBe(original);
   });
 
-  it("keeps an unreadable workspace override from running the same-ID global service", async () => {
-    const f = nativeProvenanceFixture();
-    const definition = { ...f.config, command: f.definition.command, args: f.definition.args };
-    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [definition] }));
+  it("keeps inherited definitions when a duplicate workspace ID makes the override ambiguous", () => {
+    const f = fixture();
+    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
     write(
       path.join(f.project, ".agentkib", "mcp.json"),
       JSON.stringify({
         servers: [
-          { ...definition, transport: "nonsense" },
-          { ...definition, id: "healthy-project" },
-          { ...definition, id: "healthy-project__read", transport: "nonsense" },
+          { ...f.config, command: "workspace-command" },
+          { ...f.config, transport: "nonsense" },
         ],
       }),
     );
-    expect(f.state().servers.map(({ config }) => config.id)).toEqual(["healthy-project"]);
-    await expect(
-      f.manager.callHubTool(f.project, "codex", "healthy-project__read__suffix", {}, false),
-    ).rejects.toThrow("Ambiguous MCP tool name");
-    expect(await f.manager.probe("healthy-project", f.project)).toMatchObject([{ name: "read" }]);
-    await expect(f.manager.probe(definition.id, f.project)).rejects.toThrow("Unknown MCP server");
-    expect(await f.manager.probe(definition.id)).toMatchObject([{ name: "read" }]);
+    write(
+      path.join(f.project, ".agentkib", "mcp.local.json"),
+      JSON.stringify({
+        servers: [{ ...f.config, env: { PRIVATE_KEY: "fixture-value" }, local_values_only: true }],
+      }),
+    );
+
+    expect(f.state()).toMatchObject({
+      diagnostics: [{ reason: "mcp-invalid-server", count: 3 }],
+      servers: [
+        {
+          config: { id: f.config.id, command: f.config.command },
+          inherited: true,
+          configured_env: [],
+        },
+      ],
+    });
+    expect(f.management.state()).not.toHaveProperty("diagnostics");
   });
 
   it("isolates an entry that cannot be safely redacted", () => {

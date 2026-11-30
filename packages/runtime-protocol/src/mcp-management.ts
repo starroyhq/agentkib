@@ -45,30 +45,12 @@ export interface McpManagedEntry {
   configured_headers: string[];
   oauth_configured: boolean;
 }
-export interface McpInvalidEntry {
-  /** Opaque row identity for the current scope and revision. */
-  key: string;
-  id?: string;
-  scope: "global" | "workspace";
-  configPath: string;
-  reason: "mcp-invalid-server";
-}
-export interface McpInvalidEntryTarget {
-  project?: string;
-  revision: string;
-  invalidKey: string;
-}
-export type McpRemoveRequest =
-  | { project?: string; revision: string; id: string }
-  | McpInvalidEntryTarget;
 export interface McpManagementState {
   revision: string;
   servers: McpManagedEntry[];
   /** A registered workspace resolves to the same scope as Global. */
   scopeAlias?: "mcp-scope-is-global";
-  /** Unreadable definitions owned by this scope, with no configuration values. */
-  invalidServers?: McpInvalidEntry[];
-  /** Count of unreadable definitions for consumers that only show a scope summary. */
+  /** Incomplete management reads omit invalid entries and their input values. */
   diagnostics?: { reason: "mcp-invalid-server"; count: number }[];
 }
 export type McpSecretOperation =

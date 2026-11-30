@@ -1,4 +1,3 @@
-import type { McpInvalidEntryTarget, McpRemoveRequest } from "@agentkib/runtime-protocol";
 import {
   optionalString,
   requireAgentKind,
@@ -64,17 +63,8 @@ export function mcpSave(value: unknown) {
         : requireBoolean(input.overrideInherited, "overrideInherited"),
   };
 }
-export function mcpInvalidEntryTarget(value: unknown): McpInvalidEntryTarget {
-  const input = object(value, ["project", "revision", "invalidKey"]);
-  return {
-    project: optionalString(input.project, "project"),
-    revision: requireString(input.revision, "revision"),
-    invalidKey: requireString(input.invalidKey, "invalidKey"),
-  };
-}
-export function mcpRemove(value: unknown): McpRemoveRequest {
-  const input = object(value, ["project", "revision", "id", "invalidKey"]);
-  if ("invalidKey" in input) return mcpInvalidEntryTarget(input);
+export function mcpRemove(value: unknown) {
+  const input = object(value, ["project", "revision", "id"]);
   return {
     project: optionalString(input.project, "project"),
     revision: requireString(input.revision, "revision"),

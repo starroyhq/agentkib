@@ -568,6 +568,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     async function idle(sessionId: string) {
       await expect.poll(async () => (await live(sessionId)).status).toBe("idle");
     }
+    async function awaitScheduledResult(sessionId: string) {
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      const finished = Promise.withResolvers<void>();
+      sessionNotifications = (raw) => {
+        const event = raw as SessionStreamEvent;
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.status === "idle" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          finished.resolve();
+      };
+      try {
+        await shared.claudeScheduler!.tick();
+        await finished.promise;
+      } finally {
+        sessionNotifications = undefined;
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
+    }
     async function socket() {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/api/web/v1/socket`, {
         headers: { Cookie: cookie, Origin: `http://127.0.0.1:${port}` },
@@ -2042,15 +2063,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await startBackend();
       service.runtimeUnavailable();
       bootId = (await http("/access")).body.bootId;
-      await shared.claudeScheduler!.tick();
       expect(frames().filter((row) => row.type === "user")).toHaveLength(0);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.requiresResume).toBe(true);
-      const resume = await action(sessionId, "queue-resume");
-      expect(resume.status, JSON.stringify(resume.body)).toBe(200);
+      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
+        paused: false,
+        requiresResume: false,
+        data: [
+          { text: "second", status: "pending" },
+          { text: "first", status: "pending" },
+        ],
+      });
+      await awaitScheduledResult(sessionId);
+      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+      await awaitScheduledResult(sessionId);
       await shared.claudeScheduler!.tick();
-      await idle(sessionId);
-      await shared.claudeScheduler!.tick();
-      await idle(sessionId);
       expect(
         frames()
           .filter((row) => row.type === "user")
@@ -3489,25 +3514,147 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ]);
     });
 
-    it("stops a running turn and pauses subsequent queued automation", async () => {
-      writeFileSync(modeFile, "hold");
-      const sessionId = await create();
-      expect((await send(sessionId)).status).toBe(200);
-      expect((await action(sessionId, "queue-add", { text: "wait for confirmation" })).status).toBe(
+    it.each([false, true])(
+      "cancels the active turn and preserves the user queue and goal (explicit queue pause: %s)",
+      async (explicitPause) => {
+        writeFileSync(modeFile, "hold");
+        const sessionId = await create();
+        const objective = "Keep this goal available for the user";
+        const queuedText = "Keep this user message";
+        const reportText = "A Worker completed after the stop";
+        const reportId = randomUUID();
+        const goal = await action(sessionId, "goal-set", { objective });
+        expect(goal.status, JSON.stringify(goal.body)).toBe(200);
+        await shared.claudeScheduler!.tick();
+        expect(await live(sessionId)).toMatchObject({ status: "running" });
+        const queued = await action(sessionId, "queue-add", { text: queuedText });
+        expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+        if (explicitPause) expect((await action(sessionId, "queue-pause")).status).toBe(200);
+
+        const state = await live(sessionId);
+        const stopped = await http("/stop", {
+          bootId,
+          sessionId,
+          requestId: randomUUID(),
+          expectedRevision: state.revision,
+          turnId: state.turnId,
+        });
+        expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+        expect(await live(sessionId)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+
+        const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        host.addReport(sessionId, deviceId, reportText, reportId);
+        writeFileSync(modeFile, "ordinary");
+        if (explicitPause) await shared.claudeScheduler!.tick();
+        else await awaitScheduledResult(sessionId);
+        await shared.claudeScheduler!.tick();
+
+        const queue = (await http(`/managed/queue?sessionId=${sessionId}`)).body;
+        expect(queue).toMatchObject({
+          paused: true,
+          data: [{ text: queuedText, status: "pending" }],
+        });
+        expect((await http(`/managed/goals?sessionId=${sessionId}`)).body.goal).toMatchObject({
+          objective,
+          status: "paused",
+        });
+        expect(
+          host.read(sessionId).work.find((item) => item.workerReportIds?.includes(reportId)),
+        ).toMatchObject({ status: explicitPause ? "pending" : "succeeded" });
+        expect(
+          frames()
+            .filter((row) => row.type === "user")
+            .slice(1)
+            .map((row) => row.message.content),
+        ).toEqual(explicitPause ? [] : [reportText]);
+      },
+    );
+
+    it("refuses a Project Agent's new queued task on a paused Worker while allowing the person's queue edit", async () => {
+      const lead = await create();
+      const worker = await create();
+      const assignment = await rpc("claude.managed", {
+        operation: "lead-assign-workers",
+        sessionId: lead,
+        deviceId: "agentkib-local-owner",
+        workers: [worker],
+      });
+      expect(assignment.lead.workers).toMatchObject([{ sessionId: worker, name: "worker-1" }]);
+      expect((await action(lead, "queue-add", { text: "Start the Project Agent" })).status).toBe(
         200,
       );
-      const state = await live(sessionId);
+      await awaitScheduledResult(lead);
+      const args = frames().find((frame) => frame.args?.includes("--mcp-config"))!.args as string[];
+      const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+      const url = config.mcpServers.agentkib_workers.url as string;
+      const headers = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      };
+      const call = (method: string, params?: object, id?: number) =>
+        fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", method, params, id }),
+        });
+      const initialized = await call(
+        "initialize",
+        {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "paused-worker-test", version: "1" },
+        },
+        1,
+      );
+      expect(initialized.ok).toBe(true);
+      const connection = initialized.headers.get("mcp-session-id");
+      expect(connection).toBeTruthy();
+      Object.assign(headers, { "mcp-session-id": connection });
+      await initialized.text();
+      await (await call("notifications/initialized")).text();
+
+      writeFileSync(modeFile, "hold");
+      const first = await send(worker, "The turn to cancel");
+      expect(first.status, JSON.stringify(first.body)).toBe(200);
+      const state = await live(worker);
+      expect(state).toMatchObject({ status: "running" });
       const stopped = await http("/stop", {
         bootId,
-        sessionId,
+        sessionId: worker,
         requestId: randomUUID(),
         expectedRevision: state.revision,
         turnId: state.turnId,
       });
       expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
-      await shared.claudeScheduler!.tick();
-      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+      expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+
+      const followup = await send(worker, "Keep the Worker busy");
+      expect(followup.status, JSON.stringify(followup.body)).toBe(200);
+      expect(await live(worker)).toMatchObject({ status: "running" });
+      const rejected = await call(
+        "tools/call",
+        { name: "worker_send", arguments: { worker: "worker-1", text: "Reject this task" } },
+        2,
+      );
+      expect(rejected.ok).toBe(true);
+      const { result } = await rejected.json();
+      expect(JSON.parse(result.content[0].text)).toMatchObject({
+        accepted: false,
+        reason: "worker-queue-paused",
+        controlOutcome: "not-dispatched",
+      });
+      const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
+      expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+      expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
+        paused: true,
+        data: [{ text: "Keep this queued draft", status: "pending" }],
+      });
+      expect(
+        frames()
+          .filter((row) => row.type === "user")
+          .map((row) => row.message.content),
+      ).toEqual(["Start the Project Agent", "The turn to cancel", "Keep the Worker busy"]);
     });
 
     it("freezes attachments in a queue entry while another turn is running", async () => {
@@ -3924,16 +4071,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       csrf = access.body.csrfToken;
       bootId = access.body.bootId;
       expect(await store.pendingRequests(sessionId)).toHaveLength(1);
-      await shared.claudeScheduler!.tick();
       expect(frames().filter((row) => row.type === "user")).toHaveLength(0);
-      const resumed = await action(sessionId, "queue-resume");
-      expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
-      await shared.claudeScheduler!.tick();
-      await idle(sessionId);
+      await awaitScheduledResult(sessionId);
       await shared.claudeScheduler!.tick();
       expect((await http(`/requests/${requestId}`)).body.completionObserved).toBe(true);
       expect(await store.pendingRequests(sessionId)).toHaveLength(0);
-      expect(frames()).toContainEqual({ attachmentBytes: "persistent attachment" });
+      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+      expect(frames().filter((row) => row.attachmentBytes)).toEqual([
+        { attachmentBytes: "persistent attachment" },
+      ]);
     });
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
@@ -3942,8 +4088,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
-      expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);
-      expect((await action(sessionId, "queue-add", { text: "must wait" })).status).toBe(200);
+      const uncertain = await action(sessionId, "queue-add", { text: "uncertain" });
+      const waiting = await action(sessionId, "queue-add", { text: "must wait" });
+      expect(uncertain.status).toBe(200);
+      expect(waiting.status).toBe(200);
       const subscription = await rpc("sessions.subscribe", { sessionId });
       const { promise: outcomeUnknown, resolve } = Promise.withResolvers<void>();
       sessionNotifications = (event) => {
@@ -3958,14 +4106,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       try {
         await shared.claudeScheduler!.tick();
         await outcomeUnknown;
-        // The queue pauses independently of the input fence. Keep the fence only
-        // where the platform cannot yet establish that the process tree exited.
+        // Only platforms without process-exit proof retain the session write fence.
+        // The scheduler must still wait until the dispatched item is reconciled.
         expect((await live(sessionId)).status).toBe(
           expectUnknownCleanup ? "outcome-unknown" : "idle",
         );
         await shared.claudeScheduler!.tick();
-        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+        expect(
+          frames()
+            .filter((row) => row.type === "user")
+            .map((row) => row.message.content),
+        ).toEqual(["uncertain"]);
+        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
+          paused: false,
+          requiresResume: false,
+          data: [
+            { id: uncertain.body.queuedSubmission.id, status: "unknown" },
+            { id: waiting.body.queuedSubmission.id, status: "pending" },
+          ],
+        });
       } finally {
         sessionNotifications = undefined;
         await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });

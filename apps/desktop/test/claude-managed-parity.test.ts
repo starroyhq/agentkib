@@ -2838,8 +2838,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
     });
 
-    it("keeps queued work paused after restart and resumes without confirmation or reopening deleted files", async () => {
-      const f = fixture();
+    it("resumes queued work after restart without reopening deleted files or asking for confirmation", async () => {
+      const completed = deferred<void>();
+      const f = fixture("2.1.286", 0, "ordinary", (live) => {
+        if (live.lastOutcome === "succeeded") completed.resolve();
+      });
       const created = await create(f.owner);
       const id = created.sessionId;
       const file = path.join(f.workspace, "context.txt");
@@ -2864,18 +2867,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(await restarted.request({ ...request, runtimeBootId: restarted.bootId })).toEqual(
         original,
       );
-      expect(await next(restarted, id)).toMatchObject({ paused: true, next: null });
+      expect(await next(restarted, id)).toMatchObject({
+        paused: false,
+        next: { kind: "queue", deviceId: "browser-device-a" },
+      });
       await expect(
         restarted.request({ ...request, runtimeBootId: restarted.bootId, text: "different" }),
       ).rejects.toThrow("request-id-reused-with-different-input");
-      await control(restarted, id, "queue-resume");
       const permit = await prepare(restarted, id);
-      await dispatch(restarted, permit);
-      await expect.poll(() => f.frames().filter((frame) => frame.type === "user").length).toBe(1);
+      expect(await dispatch(restarted, permit)).toMatchObject({ accepted: true });
+      await completed.promise;
+      expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
       expect(JSON.stringify(f.frames().find((frame) => frame.type === "user"))).toContain(
         "Frozen context",
       );
     });
+
+    it.each(["owner-opened-elsewhere", "released"] as const)(
+      "keeps the %s schedule fence until a fresh probe confirms the external writer exited",
+      async (pause) => {
+        const f = fixture();
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        const text = "Keep this input during the external ownership check";
+        const queued = await control(f.owner, sessionId, "queue-add", { text });
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        host.pause(sessionId, pause);
+        f.setExternalOwner(sourceSessionId);
+        expect(await next(f.owner, sessionId)).toMatchObject({
+          ownershipBlocked: true,
+          paused: true,
+          next: null,
+        });
+        expect(host.peek(sessionId)?.reason).toBe(pause);
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+
+        // The second list comes before the first ownership observation can expire.
+        // Only trusted new process evidence, rather than the cached blocker, clears the fence.
+        f.setExternalOwner(null);
+        expect(await next(f.owner, sessionId)).toMatchObject({
+          ownershipBlocked: false,
+          paused: false,
+          next: { itemId: queued.queuedSubmission.id, kind: "queue" },
+        });
+        expect(host.peek(sessionId)?.reason).toBeNull();
+        const permit = await prepare(f.owner, sessionId);
+        expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true });
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+      },
+    );
 
     it("bounds resource references, rejects escapes, and only advertises initialized project skills", async () => {
       const f = fixture();
@@ -3559,21 +3598,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(steer).toHaveBeenCalledTimes(1);
       await f.owner.shutdown();
       const restarted = f.makeOwner();
-      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
-        operation: "queue-steer",
-        status: "unknown",
-      });
+      const receipt = () => readControlReceipt(f.root, { requestId, deviceId });
+      const originalReceipt = receipt();
+      expect(originalReceipt).toMatchObject({ operation: "queue-steer", status: "unknown" });
       expect(await restarted.request({ operation: "queue-list", sessionId: id })).toMatchObject({
-        paused: true,
+        paused: false,
+        requiresResume: false,
         data: [{ id: remaining.queuedSubmission.id, status: "pending" }],
       });
-      await expect(control(restarted, id, "queue-resume")).resolves.toMatchObject({
-        accepted: true,
+      expect(await next(restarted, id)).toMatchObject({
+        paused: false,
+        next: { itemId: remaining.queuedSubmission.id },
       });
-      expect((await next(restarted, id)).next).toMatchObject({
-        itemId: remaining.queuedSubmission.id,
-      });
-      expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+      expect(receipt()).toEqual(originalReceipt);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.message.content),
+      ).toEqual(["First input"]);
     });
 
     it("settles an input that started in the original turn and supports a fork after steering", async () => {

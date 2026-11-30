@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
@@ -23,35 +26,205 @@ type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
 
 export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
-export function clearClaudeSchedulePause(state: ClaudeHostState) {
-  state.paused = state.queueResumeRequired === true;
-  state.reason = state.paused ? unconfirmedQueuePause : null;
+const automaticWorkDelays = [5_000, 10_000] as const;
+const bootPauseReasons = new Set(["restart-confirmation-required", "host-stopped"]);
+const observedPauseReasons = new Set([
+  "owner-opened-elsewhere",
+  "released",
+  "goal-report-close-failed",
+  "control-outcome-unconfirmed",
+  "turn-failed",
+]);
+
+function userScheduleStopped(state: ClaudeHostState): boolean {
+  return state.userScheduleStopped === true || (state.paused && state.reason === "cancelled");
+}
+
+function globallyPaused(state: ClaudeHostState): boolean {
+  return state.paused && state.reason !== "cancelled";
+}
+
+function automaticWork(kind: ClaudeHostWork["kind"]): boolean {
+  return kind === "report" || kind === "continue";
+}
+
+export function claudeScheduleNeedsUser(state: ClaudeHostState): boolean {
+  return (state.automaticWorkFailures?.count ?? 0) > automaticWorkDelays.length;
+}
+
+export function claudeScheduleBlocksWork(
+  state: ClaudeHostState,
+  kind: ClaudeHostWork["kind"],
+  now = Date.now(),
+): boolean {
+  if (
+    globallyPaused(state) ||
+    state.queueResumeRequired ||
+    state.work.some(({ status }) => status === "unknown")
+  )
+    return true;
+  if (!automaticWork(kind)) return kind === "queue" && userScheduleStopped(state);
+  return claudeScheduleNeedsUser(state) || (state.automaticWorkFailures?.retryAt ?? 0) > now;
+}
+
+/** Automatic failures end this item; a later item is eligible after the recorded delay. */
+export function noteClaudeAutomaticWorkCompletion(
+  state: ClaudeHostState,
+  kind: ClaudeHostWork["kind"],
+  success: boolean,
+): void {
+  if (!automaticWork(kind)) return;
+  if (success) {
+    delete state.automaticWorkFailures;
+    return;
+  }
+  const count = Math.min(
+    (state.automaticWorkFailures?.count ?? 0) + 1,
+    automaticWorkDelays.length + 1,
+  );
+  const delay = automaticWorkDelays[count - 1];
+  state.automaticWorkFailures = { count, retryAt: delay === undefined ? null : Date.now() + delay };
+}
+
+export function clearClaudeSchedulePause(state: ClaudeHostState): void {
+  if (state.reason === "cancelled") state.userScheduleStopped = true;
+  state.reason = state.queueResumeRequired
+    ? unconfirmedQueuePause
+    : state.userScheduleStopped
+      ? "cancelled"
+      : null;
+  state.paused = state.reason !== null;
 }
 
 export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfirmed = true) {
+  if (!resumeUnconfirmed && globallyPaused(state)) return;
+  if (resumeUnconfirmed) delete state.automaticWorkFailures;
   if (state.queueResumeRequired || state.reason === unconfirmedQueuePause) {
     if (!resumeUnconfirmed) return;
     delete state.queueResumeRequired;
     if (state.reason !== unconfirmedQueuePause) return;
   }
-  const resetsAt = state.usageLimit?.resetsAt;
+  if (resumeUnconfirmed) {
+    delete state.userScheduleStopped;
+    if (state.reason === "cancelled") state.reason = null;
+  }
+  const limit = state.usageLimit;
+  // A consumed automatic continue retains its limit only for the repeat counter.
   if (
-    state.reason === "usage-limit" &&
-    state.usageLimit &&
-    (resetsAt == null || resetsAt > Date.now())
-  )
+    limit &&
+    (state.reason === "usage-limit" ||
+      limit.manual != null ||
+      typeof limit.continueAt === "number") &&
+    (limit.resetsAt == null || limit.resetsAt > Date.now())
+  ) {
+    state.paused = true;
+    state.reason = "usage-limit";
     return;
+  }
   clearClaudeSchedulePause(state);
+}
+
+/** System observations leave an explicit pause in place. */
+export function setClaudeSchedulePause(state: ClaudeHostState, reason: string): boolean {
+  const isSystem = (value: string | null) =>
+    value !== null &&
+    (value === "usage-limit" ||
+      bootPauseReasons.has(value) ||
+      observedPauseReasons.has(value) ||
+      schedulePauseReasons.has(value));
+  // The quota may take priority in the displayed reason while the U122 marker still fences work.
+  const quotaOverUnconfirmed = reason === "usage-limit" && state.reason === unconfirmedQueuePause;
+  if (globallyPaused(state) && isSystem(reason) && !isSystem(state.reason) && !quotaOverUnconfirmed)
+    return false;
+  if (state.reason === "cancelled") state.userScheduleStopped = true;
+  state.paused = true;
+  state.reason = reason;
+  return true;
+}
+
+export function recoverClaudeScheduleBoot(
+  state: ClaudeHostState,
+  bootId: string,
+  quitContinuationPending: () => boolean,
+): void {
+  if (state.bootId === bootId) return;
+  for (const item of state.work) {
+    if (item.status === "claimed") item.status = "pending";
+    if (item.status === "dispatched") item.status = "unknown";
+  }
+  if (state.goal?.status === "active") {
+    state.goal.status = "paused";
+    state.goal.reason = "host-stopped";
+  }
+  if (claudeScheduleQuitPaused(state) && !quitContinuationPending())
+    clearClaudeSchedulePause(state);
+  state.bootId = bootId;
+  state.revision++;
+}
+
+export function claudeScheduleQuitPaused(state: ClaudeHostState): boolean {
+  return state.paused && state.reason !== null && bootPauseReasons.has(state.reason);
+}
+
+export function claudeSchedulePauseNeedsOwnership(
+  state: ClaudeHostState | null,
+  quitContinuationFinished: boolean,
+): boolean {
+  return (
+    !!state?.paused &&
+    state.reason !== null &&
+    (observedPauseReasons.has(state.reason) ||
+      (quitContinuationFinished && claudeScheduleQuitPaused(state)))
+  );
+}
+
+export function canRecoverClaudeSchedulePause(
+  database: DatabaseSync,
+  sessionId: string,
+  state: ClaudeHostState,
+  quitContinuationFinished: boolean,
+): boolean {
+  return (
+    claudeSchedulePauseNeedsOwnership(state, quitContinuationFinished) &&
+    !state.work.some(unsettledWork) &&
+    !unresolvedScheduleReceipt(database, sessionId)
+  );
+}
+
+export function clearObservedClaudeSchedulePause(state: ClaudeHostState): void {
+  const previous = state.reason;
+  const goal = state.goal?.reason === previous ? state.goal : null;
+  const keepGoalPaused = previous === "goal-report-close-failed" || previous === "turn-failed";
+  if (keepGoalPaused && state.goal?.status === "active") {
+    state.goal.status = "paused";
+    state.goal.reason = previous;
+  }
+  restoreClaudeScheduleGuards(state);
+  if (goal?.status === "paused" && !keepGoalPaused && !claudeScheduleBlocksWork(state, "goal")) {
+    goal.status = "active";
+    goal.reason = null;
+  }
+  state.revision++;
+}
+
+function restoreClaudeScheduleGuards(state: ClaudeHostState): void {
+  clearClaudeSchedulePause(state);
+  const limit = state.usageLimit;
+  if (
+    !state.queueResumeRequired &&
+    limit &&
+    (typeof limit.continueAt === "number" ||
+      (limit.manual != null && (limit.resetsAt == null || limit.resetsAt > Date.now())))
+  )
+    setClaudeSchedulePause(state, "usage-limit");
 }
 
 export function armClaudeScheduleUsageLimit(state: ClaudeHostState, bootId: string) {
   const armed = armUsageLimit(state.usageLimit, { bootId });
   if (!armed) throw new Error("usage-limit-continue-unavailable");
   state.usageLimit = armed;
-  if (!state.paused || state.reason === unconfirmedQueuePause) {
-    state.paused = true;
-    state.reason = "usage-limit";
-  }
+  if (!globallyPaused(state) || state.reason === unconfirmedQueuePause)
+    setClaudeSchedulePause(state, "usage-limit");
   return {};
 }
 
@@ -93,7 +266,7 @@ export function claudeScheduleListEntry(
     revision: live.revision,
     ownershipBlocked: Boolean(live.ownershipReason),
     scheduleRevision: host.revision,
-    paused: host.paused,
+    paused: host.paused && !next,
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
     continueAt:
@@ -160,4 +333,150 @@ export function receiptProvesScheduleDelivery(result: Record<string, unknown> | 
     result?.completionObserved === true ||
     (result?.accepted === true && result.reconciled === true)
   );
+}
+
+export const activeWorkStatuses: readonly ClaudeHostWork["status"][] = [
+  "pending",
+  "claimed",
+  "dispatched",
+  "unknown",
+];
+export const active = (item: ClaudeHostWork) => activeWorkStatuses.includes(item.status);
+
+// Compatibility: Migrate pauses written by older schedulers.
+const schedulePauseReasons = new Set([
+  "authorization-or-prepare-failed",
+  "scheduled-dispatch-unconfirmed",
+  "scheduled-outcome-unknown",
+]);
+export const scheduleRecheckReasons = [...schedulePauseReasons, ...observedPauseReasons];
+export const unsettledWork = (item: ClaudeHostWork) =>
+  item.status === "claimed" || item.status === "dispatched" || item.status === "unknown";
+
+function isSchedulePaused(state: ClaudeHostState): boolean {
+  return state.paused && state.reason !== null && schedulePauseReasons.has(state.reason);
+}
+
+export function settlePreparedScheduleReceipt(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  bootId: string,
+): void {
+  database
+    .prepare(
+      "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared' AND result IS NULL",
+    )
+    .run(
+      JSON.stringify({
+        accepted: false,
+        completed: false,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+        reason: "request-interrupted",
+        requestId,
+        sessionId,
+        runtimeBootId: bootId,
+      }),
+      requestId,
+      sessionId,
+    );
+}
+
+export function resetScheduleWork(
+  database: DatabaseSync,
+  sessionId: string,
+  work: ClaudeHostWork,
+  rotateRequestId: boolean,
+): void {
+  work.status = "pending";
+  delete work.dispatchedAt;
+  if (!rotateRequestId) return;
+  // Retain the original refusal and assign a new native attempt to the same queued item.
+  work.requestId = randomUUID();
+  if (work.workerReportIds?.length && typeof work.input === "string")
+    bindWorkerReportMessageInTransaction(
+      database,
+      sessionId,
+      { type: "native-message", id: work.requestId },
+      work.workerReportIds,
+      work.input,
+    );
+}
+
+export function retireScheduleWork(
+  state: ClaudeHostState,
+  work: ClaudeHostWork,
+  completed: boolean,
+) {
+  work.status = completed ? "succeeded" : "cancelled";
+  if (!completed) {
+    work.outcomeUnconfirmed = true;
+    state.queueResumeRequired = true;
+    if (!globallyPaused(state) || isSchedulePaused(state)) {
+      const previous = state.reason;
+      if (previous === "cancelled") state.userScheduleStopped = true;
+      state.paused = true;
+      state.reason = unconfirmedQueuePause;
+      if (
+        state.goal?.status === "active" ||
+        (state.goal?.status === "paused" && state.goal.reason === previous)
+      ) {
+        state.goal.status = "paused";
+        state.goal.reason = unconfirmedQueuePause;
+      }
+    }
+  }
+  work.input = "";
+  if (work.originRequestId && !state.settledRequests.includes(work.originRequestId))
+    state.settledRequests.push(work.originRequestId);
+}
+
+export function normalizeSchedulePause(
+  database: DatabaseSync,
+  sessionId: string,
+  state: ClaudeHostState,
+): void {
+  for (const work of state.work) {
+    if (work.status !== "unknown" && !isSchedulePaused(state)) continue;
+    if (work.status === "claimed" || !active(work)) continue;
+    const row = scheduleReceipt(database, work.requestId);
+    if (row?.phase !== "resolved") continue;
+    const result = matchesScheduleReceipt(row, sessionId, work.deviceId)
+      ? receiptObject(row.result)
+      : null;
+    if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
+      resetScheduleWork(database, sessionId, work, true);
+    } else if (
+      result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown &&
+      result.recovery === "orphaned-claude-command"
+    ) {
+      retireScheduleWork(state, work, false);
+    } else if (work.status === "unknown" && receiptProvesScheduleDelivery(result)) {
+      retireScheduleWork(state, work, true);
+    } else if (work.status === "pending") {
+      // A settled send receipt cannot make a possibly dispatched item safe to retry.
+      work.status = "unknown";
+    } else {
+      continue;
+    }
+    state.revision++;
+  }
+  if (!isSchedulePaused(state) || state.work.some(unsettledWork)) return;
+  if (unresolvedScheduleReceipt(database, sessionId)) return;
+
+  const goal = state.goal?.status === "paused" && state.goal.reason === state.reason && state.goal;
+  restoreClaudeScheduleGuards(state);
+  if (goal) {
+    goal.status = state.paused ? "paused" : "active";
+    goal.reason = state.reason;
+  }
+  state.revision++;
+}
+
+function unresolvedScheduleReceipt(database: DatabaseSync, sessionId: string): boolean {
+  return !!database
+    .prepare(
+      "SELECT 1 FROM managed_commands WHERE session_id=? AND phase IN ('prepared','dispatched') LIMIT 1",
+    )
+    .get(sessionId);
 }

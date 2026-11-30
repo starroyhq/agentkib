@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeHostStateStore,
+  claudeScheduleView,
   scheduleRequiresReconcile,
   type ClaudeHostGoal,
   type ClaudeHostWork,
@@ -16,7 +17,10 @@ import {
   commitClaudeSettings,
   displayNativeHandoverModel,
 } from "../../../packages/backend/src/agents/claude/claude-handover-model-state";
-import { resumeClaudeScheduleQueue } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
+import {
+  claudeScheduleNeedsUser,
+  resumeClaudeScheduleQueue,
+} from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -28,6 +32,8 @@ import {
   projectWorkerReports,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
+
+import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -366,7 +372,6 @@ describe("terminal Project Agent report import", () => {
 
     // Interrupt after committing the managed import but before trimming the bridge queue.
     const restarted = new ClaudeHostStateStore(directory, randomUUID());
-    expect(restarted.resumeQueueAfterQuit(sessionId)).toBe(true);
     const sent = dispatch(restarted, sessionId);
     expect(sent.workerReportIds).toEqual([reportId, alias]);
     restarted.complete(sessionId, sent.requestId, { success: true, usage: null });
@@ -573,8 +578,8 @@ describe("Claude sessions an earlier release archived in AgentKib", () => {
     expect(state).not.toHaveProperty("archived");
     expect(state).toMatchObject({
       paused: true,
-      reason: "resume-confirmation-required",
-      goal: { status: "paused", reason: "resume-confirmation-required" },
+      reason: "user-paused",
+      goal: { status: "paused", reason: "user-paused" },
       revision: 5,
     });
     // Nothing runs until the user resumes.
@@ -736,23 +741,44 @@ describe("Claude host orchestration persistence", () => {
     expect(store.next(sessionId)).toBeNull();
   });
 
-  it("returns pre-dispatch claims to pending but requires confirmation after restart", async () => {
+  it("resumes previously claimed input and pending reports after restart while pausing the goal", async () => {
     const { store, sessionId, directory } = await fixture();
     const item = queued();
+    const report = queued({ kind: "report" });
     store.update(sessionId, (state) => {
       state.goal = goal();
-      state.work.push(item);
+      state.work.push(item, report);
     });
     store.claim(sessionId, item.id, item.deviceId);
+    expect(store.pauseQueueForQuit(sessionId)).toBe(true);
+    expect(store.next(sessionId)).toBeNull();
+
     const restarted = new ClaudeHostStateStore(directory, randomUUID());
     const recovered = restarted.read(sessionId);
-    expect(recovered.work[0]?.status).toBe("pending");
-    expect(recovered.paused).toBe(true);
-    expect(recovered.reason).toBe("restart-confirmation-required");
-    expect(recovered.goal?.status).toBe("paused");
-    expect(recovered.bootId).toBe(restarted.bootId);
-    expect(restarted.next(sessionId)).toBeNull();
+    expect(recovered).toMatchObject({
+      paused: false,
+      reason: null,
+      goal: { status: "paused" },
+      work: [item, report],
+      bootId: restarted.bootId,
+    });
     expect(restarted.read(sessionId).revision).toBe(recovered.revision);
+    expect(dispatch(restarted, sessionId)).toEqual(item);
+    restarted.complete(sessionId, item.requestId, { success: true, usage: null });
+    expect(dispatch(restarted, sessionId)).toEqual(report);
+    restarted.complete(sessionId, report.requestId, { success: true, usage: null });
+    expect(restarted.next(sessionId)).toBeNull();
+  });
+
+  it("returns a crash-interrupted claim to pending without a confirmation pause", async () => {
+    const { store, sessionId, directory } = await fixture();
+    const item = queued();
+    store.update(sessionId, (state) => state.work.push(item));
+    store.claim(sessionId, item.id, item.deviceId);
+
+    const restarted = new ClaudeHostStateStore(directory, randomUUID());
+    expect(restarted.next(sessionId)).toEqual(item);
+    expect(restarted.read(sessionId)).toMatchObject({ paused: false, reason: null });
   });
 
   it("never resends dispatched work after restart without explicit resolution", async () => {
@@ -889,18 +915,26 @@ describe("Claude host orchestration persistence", () => {
     expect(store.read(sessionId).settledRequests).toEqual([originRequestId]);
   });
 
-  it("pauses queue failures and goals with missing bounded usage", async () => {
+  it("continues after a failed queued input without sending the failed input again", async () => {
     const { store, sessionId } = await fixture();
-    const item = queued();
-    store.update(sessionId, (state) => state.work.push(item));
-    dispatch(store, sessionId);
+    const item = queued({ input: "Failed input" });
+    const later = queued({ input: "Next user input" });
+    store.update(sessionId, (state) => state.work.push(item, later));
+    expect(dispatch(store, sessionId)).toEqual(item);
     store.complete(sessionId, item.requestId, { success: false, usage: null });
-    expect(store.read(sessionId)).toMatchObject({ paused: true, reason: "turn-failed" });
-    store.update(sessionId, (state) => {
-      state.paused = false;
-      state.reason = null;
-      state.goal = goal({ tokenBudget: 20 });
+    expect(store.read(sessionId)).toMatchObject({
+      paused: false,
+      reason: null,
+      work: [{ requestId: item.requestId, status: "failed" }, later],
     });
+    expect(dispatch(store, sessionId)).toEqual(later);
+    store.complete(sessionId, later.requestId, { success: true, usage: null });
+    expect(store.next(sessionId)).toBeNull();
+  });
+
+  it("pauses goals with missing bounded usage", async () => {
+    const { store, sessionId } = await fixture();
+    store.update(sessionId, (state) => (state.goal = goal({ tokenBudget: 20 })));
     const work = dispatch(store, sessionId);
     store.report(sessionId, work.id, pendingReport(work.id));
     store.complete(sessionId, work.requestId, { success: true, usage: null });
@@ -910,6 +944,115 @@ describe("Claude host orchestration persistence", () => {
       tokensUsed: 0,
     });
     expect(store.next(sessionId)).toBeNull();
+  });
+
+  it("backs off automatic work for five and ten seconds, then waits for explicit resume", async () => {
+    const { directory, store, sessionId } = await fixture();
+    const first = queued({ kind: "report", input: "First report" });
+    const second = queued({ kind: "report", input: "Second report" });
+    const third = queued({ kind: "report", input: "Third report" });
+    const fourth = queued({ kind: "continue", input: "Continue later" });
+    store.update(sessionId, (state) => state.work.push(first, second, third, fourth));
+
+    const start = Date.parse("2026-11-30T00:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(start);
+      const fail = (current: ClaudeHostStateStore, item: ClaudeHostWork) => {
+        expect(dispatch(current, sessionId)).toEqual(item);
+        const failure = { success: false, usage: null };
+        current.complete(sessionId, item.requestId, failure);
+        current.complete(sessionId, item.requestId, failure);
+        expect(current.read(sessionId).work.find(({ id }) => id === item.id)?.status).toBe(
+          "failed",
+        );
+      };
+      fail(store, first);
+      const reopened = new ClaudeHostStateStore(directory, store.bootId);
+      vi.setSystemTime(start + 4_999);
+      expect(reopened.next(sessionId)).toBeNull();
+      expect(claudeScheduleNeedsUser(reopened.read(sessionId))).toBe(false);
+      vi.setSystemTime(start + 5_000);
+      fail(reopened, second);
+      vi.setSystemTime(start + 14_999);
+      expect(reopened.next(sessionId)).toBeNull();
+      vi.setSystemTime(start + 15_000);
+      fail(reopened, third);
+      vi.setSystemTime(start + 3_600_000);
+      expect(reopened.next(sessionId)).toBeNull();
+      expect(claudeScheduleNeedsUser(reopened.read(sessionId))).toBe(true);
+      const paused = reopened.read(sessionId);
+      expect(claudeScheduleView(paused)).toMatchObject({ paused: false });
+      expect(projectClaudeQueue(paused)).toMatchObject({
+        paused: false,
+        requiresResume: true,
+        reason: "turn-failed",
+      });
+
+      const manual = queued({ input: "A new user input while automation waits" });
+      reopened.update(sessionId, (state) => state.work.push(manual));
+      expect(dispatch(reopened, sessionId)).toEqual(manual);
+      reopened.complete(sessionId, manual.requestId, { success: true, usage: null });
+      expect(reopened.next(sessionId)).toBeNull();
+      reopened.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+      expect(claudeScheduleNeedsUser(reopened.read(sessionId))).toBe(false);
+      expect(dispatch(reopened, sessionId)).toEqual(fourth);
+      reopened.complete(sessionId, fourth.requestId, { success: false, usage: null });
+      expect(claudeScheduleNeedsUser(reopened.read(sessionId))).toBe(false);
+      expect(reopened.read(sessionId).work.map(({ status }) => status)).toEqual([
+        "failed",
+        "failed",
+        "failed",
+        "failed",
+        "succeeded",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops the user's queue and goal while continuing to deliver Worker reports", async () => {
+    const { directory, store, sessionId } = await fixture();
+    const own = queued({ input: "Queued text to keep", originRequestId: randomUUID() });
+    const report = queued({ kind: "report", input: "A Worker finished" });
+    store.update(sessionId, (state) => {
+      state.goal = goal();
+      state.work.push(own, report);
+    });
+
+    store.stopUserSchedule(sessionId);
+    const reopened = new ClaudeHostStateStore(directory, randomUUID());
+    expect(reopened.read(sessionId)).toMatchObject({
+      goal: { status: "paused", reason: "cancelled" },
+      work: [own, report],
+      settledRequests: [],
+    });
+    expect(dispatch(reopened, sessionId)).toEqual(report);
+    reopened.complete(sessionId, report.requestId, { success: true, usage: null });
+    expect(reopened.next(sessionId)).toBeNull();
+    expect(() => reopened.claim(sessionId, own.id, own.deviceId)).toThrow("schedule-paused");
+    reopened.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+    expect(dispatch(reopened, sessionId)).toEqual(own);
+    reopened.complete(sessionId, own.requestId, { success: true, usage: null });
+    expect(reopened.read(sessionId).goal?.status).toBe("paused");
+    expect(reopened.next(sessionId)).toBeNull();
+  });
+
+  it("preserves an explicit queue pause when stopping its user's automation", async () => {
+    const { directory, store, sessionId } = await fixture();
+    const user = queued();
+    const report = queued({ kind: "report" });
+    store.update(sessionId, (state) => state.work.push(user, report));
+    store.pause(sessionId, "user-paused");
+    store.stopUserSchedule(sessionId);
+
+    const reopened = new ClaudeHostStateStore(directory, randomUUID());
+    expect(reopened.read(sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      work: [user, report],
+    });
+    expect(reopened.next(sessionId)).toBeNull();
   });
 
   it("blocks repeated reports that offer no new evidence after three steps", async () => {
@@ -1097,17 +1240,18 @@ describe("Claude scheduler pause recovery", () => {
     expect(restarted.read(sessionId).revision).toBe(recovered.revision);
   });
 
-  it.each(["user-paused", "authorization-revoked", "restart-confirmation-required"])(
-    "leaves %s in place across startup",
-    async (reason) => {
-      const { directory, sessionId, store } = await fixture();
-      store.update(sessionId, (state) => state.work.push(queued()));
-      store.pause(sessionId, reason);
-      const restarted = new ClaudeHostStateStore(directory, randomUUID());
-      expect(restarted.next(sessionId)).toBeNull();
-      expect(restarted.read(sessionId)).toMatchObject({ paused: true, reason });
-    },
-  );
+  it.each([
+    ["user-paused", "user-paused"],
+    ["authorization-revoked", "authorization-revoked"],
+    ["resume-confirmation-required", "user-paused"],
+  ])("retains the pause from %s across startup", async (original, reason) => {
+    const { directory, sessionId, store } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    store.pause(sessionId, original);
+    const restarted = new ClaudeHostStateStore(directory, randomUUID());
+    expect(restarted.next(sessionId)).toBeNull();
+    expect(restarted.read(sessionId)).toMatchObject({ paused: true, reason });
+  });
 
   it("holds a stale scheduler pause until the backend finishes every unsettled receipt", async () => {
     const { directory, sessionId, store } = await fixture();
@@ -1123,6 +1267,116 @@ describe("Claude scheduler pause recovery", () => {
       controlOutcome: "accepted",
     });
     expect(store.next(sessionId)).toEqual(report);
+  });
+
+  it.each([
+    "owner-opened-elsewhere",
+    "released",
+    "goal-report-close-failed",
+    "control-outcome-unconfirmed",
+    "turn-failed",
+  ])(
+    "recovers %s only after outstanding receipts settle and the owner is verified",
+    async (reason) => {
+      const { directory, sessionId, store } = await fixture();
+      const report = queued({ kind: "report" });
+      const pendingReceipt = queued();
+      store.update(sessionId, (state) => state.work.push(report));
+      store.pause(sessionId, reason);
+      originalReceipt(directory, sessionId, pendingReceipt);
+      dispatchManagedCommand(directory, pendingReceipt.requestId);
+      expect(store.recoverObservedPause(sessionId)).toBe(false);
+      expect(store.next(sessionId)).toBeNull();
+      finishManagedCommand(directory, pendingReceipt.requestId, {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+
+      // The caller has now verified that the session is still owned on this host.
+      expect(store.recoverObservedPause(sessionId)).toBe(true);
+      expect(store.next(sessionId)).toEqual(report);
+      const recovered = store.read(sessionId);
+      expect(recovered).toMatchObject({ paused: false, reason: null, work: [report] });
+      expect(store.recoverObservedPause(sessionId)).toBe(false);
+      expect(store.read(sessionId).revision).toBe(recovered.revision);
+    },
+  );
+
+  it.each(["user-paused", "authorization-revoked"])(
+    "does not clear %s after the owner is verified",
+    async (reason) => {
+      const { sessionId, store } = await fixture();
+      const report = queued({ kind: "report" });
+      store.update(sessionId, (state) => state.work.push(report));
+      store.pause(sessionId, reason);
+      expect(store.recoverObservedPause(sessionId)).toBe(false);
+      expect(store.next(sessionId)).toBeNull();
+      expect(store.read(sessionId)).toMatchObject({ paused: true, reason, work: [report] });
+    },
+  );
+
+  it("keeps the retired unknown dispatch guard after clearing a stale ownership pause", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const uncertain = queued();
+    const report = queued({ kind: "report" });
+    store.update(sessionId, (state) => state.work.push(uncertain, report));
+    originalReceipt(directory, sessionId, uncertain);
+    dispatch(store, sessionId);
+    dispatchManagedCommand(directory, uncertain.requestId);
+    expect(store.recoverScheduleDispatch(sessionId, identity(uncertain))).toBe("unknown");
+    finishManagedCommand(directory, uncertain.requestId, {
+      accepted: true,
+      controlOutcome: "accepted",
+    });
+    store.pause(sessionId, "owner-opened-elsewhere");
+    store.retireScheduleDispatchAfterReconcile(sessionId);
+    expect(store.read(sessionId)).toMatchObject({
+      paused: true,
+      reason: "owner-opened-elsewhere",
+      queueResumeRequired: true,
+    });
+
+    expect(store.recoverObservedPause(sessionId)).toBe(true);
+    expect(store.next(sessionId)).toBeNull();
+    expect(store.read(sessionId)).toMatchObject({
+      paused: true,
+      reason: "scheduled-input-unconfirmed",
+      queueResumeRequired: true,
+      work: [
+        { requestId: uncertain.requestId, status: "cancelled", outcomeUnconfirmed: true },
+        report,
+      ],
+    });
+    store.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+    expect(store.next(sessionId)).toEqual(report);
+  });
+
+  it("continues after a previously unknown report is proved delivered without sending it again", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const first = queued({ kind: "report" });
+    const later = queued({ kind: "report" });
+    store.update(sessionId, (state) => state.work.push(first, later));
+    originalReceipt(directory, sessionId, first);
+    expect(dispatch(store, sessionId)).toEqual(first);
+    dispatchManagedCommand(directory, first.requestId);
+    store.complete(sessionId, first.requestId, { success: false, usage: null, unknown: true });
+    store.pause(sessionId, "control-outcome-unconfirmed");
+    expect(store.next(sessionId)).toBeNull();
+    expect(store.recoverObservedPause(sessionId)).toBe(false);
+
+    finishManagedCommand(directory, first.requestId, {
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+    });
+    // Re-reading the resolved receipt can settle the report without restarting the writer.
+    expect(store.read(sessionId).work[0]).toMatchObject({
+      requestId: first.requestId,
+      status: "succeeded",
+    });
+    store.recoverObservedPause(sessionId);
+    expect(store.next(sessionId)).toEqual(later);
+    expect(store.read(sessionId)).toMatchObject({ paused: false, reason: null });
   });
 
   it("releases only the matching claim when there is no receipt", async () => {

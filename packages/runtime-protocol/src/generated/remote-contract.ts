@@ -2263,6 +2263,7 @@ export const REMOTE_ERROR_CODES = {
   devinSourceUnsupported: "devin-source-unsupported",
   backendClosing: "backend-closing",
   workerBusy: "worker-busy",
+  workerQueuePaused: "worker-queue-paused",
   workerCommandUnsupported: "worker-command-unsupported",
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
@@ -4410,6 +4411,13 @@ export const REMOTE_ERROR_CONTRACT = {
     http: {
       status: 409,
     },
+    ipc: {
+      kind: "none",
+    },
+  },
+  workerQueuePaused: {
+    code: "worker-queue-paused",
+    retry: "after-user-action",
     ipc: {
       kind: "none",
     },

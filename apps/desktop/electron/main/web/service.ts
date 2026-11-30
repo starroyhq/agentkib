@@ -64,7 +64,8 @@ import { ArtifactService, ArtifactError } from "./artifacts";
 import { AttachmentStore, AttachmentError, type AttachmentFormat } from "./attachments";
 import { LivePreviewError, LivePreviewService } from "./live-preview";
 import {
-  isStoredCredential,
+  lanWebAccessBinding,
+  PUSH_REF,
   SESSION_ID,
   WebAccessSnapshot,
   type AccountBinding,
@@ -393,22 +394,6 @@ export type WebAdminRequest = { target?: "lan" } & (
     }
   | { operation: "reject" | "revoke"; id: string }
 );
-const PUSH_REF = /^[A-Za-z0-9_-]{8,64}$/;
-const validPushSubscription = (value: unknown): value is PushSubscription => {
-  const push = value as PushSubscription;
-  return (
-    !!push &&
-    !!pushPublicKey(push.publicKey) &&
-    typeof push.ref === "string" &&
-    PUSH_REF.test(push.ref) &&
-    typeof push.alerts === "boolean" &&
-    typeof push.liveActivity === "boolean" &&
-    (push.approvalActions === undefined || push.approvalActions === 1) &&
-    (push.activityDetails === undefined || push.activityDetails === 1) &&
-    Number.isSafeInteger(push.updatedAt) &&
-    push.updatedAt > 0
-  );
-};
 export type AccountSessions = { accountId: string; sessions: { id: string; kind: string }[] };
 /** How often bound pairings are checked against the account's live logins. */
 const ACCOUNT_CHECK_MS = 5 * 60_000;
@@ -839,9 +824,6 @@ export class WebAccessService {
     if (this.options.sharedControl) this.options.sharedControl.admission = value;
     else this.controlAdmission = value;
   }
-  private lanBinding(config = this.config) {
-    return `${HOSTED_ORIGIN}|http://${config.lanAddress}:${config.port}`;
-  }
   private get addresses() {
     return (this.options.addresses ?? lanAddresses)();
   }
@@ -1166,33 +1148,7 @@ export class WebAccessService {
   async initialize() {
     await mkdir(this.options.dataDir, { recursive: true, mode: 0o700 });
     try {
-      const state = await this.accessSnapshot.load(this.options.dataDir, (value) => {
-        const saved = value as {
-          config: WebConfig;
-          credentials: Credential[];
-          remotePairingInitialized?: boolean;
-        };
-        const config = validateWebConfig(
-          saved.config,
-          this.options.mode,
-          this.options.acceptanceSessionId,
-        );
-        if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
-        // An unreadable subscription only stops notifications; the phone subscribes again.
-        const credentials = saved.credentials
-          .filter((c) =>
-            isStoredCredential(
-              c,
-              this.options.mode === "lan" ? this.lanBinding(config) : undefined,
-            ),
-          )
-          .map((credential) =>
-            credential.push !== undefined && !validPushSubscription(credential.push)
-              ? { ...credential, push: undefined }
-              : credential,
-          );
-        return { config, credentials, initialized: saved.remotePairingInitialized === true };
-      });
+      const state = await this.accessSnapshot.load(this.options.dataDir, this.options);
       if (state) await this.changeAuthorization(state);
       if (this.error === REMOTE_ERROR_CODES.invalidSavedConfiguration) this.error = undefined;
     } catch {
@@ -2165,7 +2121,7 @@ export class WebAccessService {
         if (this.credentials.length >= 128) throw new Error(REMOTE_ERROR_CODES.deviceLimit);
         const credential: Credential = {
           hash,
-          ...(this.options.mode === "lan" ? { binding: this.lanBinding() } : {}),
+          ...(this.options.mode === "lan" ? { binding: lanWebAccessBinding(this.config) } : {}),
           ...(this.accountLoginRequired() ? { account: { ...browser.account! } } : {}),
           expiresAt: Date.now() + MAX_AGE,
           device: {

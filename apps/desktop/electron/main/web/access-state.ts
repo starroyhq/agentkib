@@ -3,7 +3,9 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { constants } from "node:fs";
 import { lstat, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pushPublicKey } from "../push/envelope";
 import type { WebDevice } from "./service";
+import { HOSTED_ORIGIN, validateWebConfig, type WebConfig } from "./web-access-config";
 
 function unconfirmedSnapshot(cause?: unknown) {
   return new Error(REMOTE_ERROR_CODES.invalidSavedConfiguration, { cause });
@@ -37,10 +39,10 @@ async function requireSnapshot(file: string, previous: Buffer | null | undefined
 export class WebAccessSnapshot {
   private confirmed?: Buffer | null;
 
-  async load<T>(directory: string, decode: (value: unknown) => T): Promise<T | undefined> {
+  async load(directory: string, options: { mode?: "lan"; acceptanceSessionId?: string }) {
     this.confirmed = undefined;
     const bytes = await snapshotBytes(join(directory, "web-access.json"));
-    const state = bytes === null ? undefined : decode(JSON.parse(bytes.toString("utf8")));
+    const state = bytes === null ? undefined : decodeSavedAccess(bytes, options);
     this.confirmed = bytes;
     return state;
   }
@@ -54,6 +56,33 @@ export class WebAccessSnapshot {
     await writeWebAccessSnapshot(directory, contents, revoking, previous);
     this.confirmed = Buffer.from(contents);
   }
+}
+
+export function lanWebAccessBinding(config: WebConfig) {
+  return `${HOSTED_ORIGIN}|http://${config.lanAddress}:${config.port}`;
+}
+
+function decodeSavedAccess(
+  bytes: Buffer,
+  { mode, acceptanceSessionId }: { mode?: "lan"; acceptanceSessionId?: string },
+) {
+  const saved = JSON.parse(bytes.toString("utf8")) as {
+    config: WebConfig;
+    credentials: Credential[];
+    remotePairingInitialized?: boolean;
+  };
+  const config = validateWebConfig(saved.config, mode, acceptanceSessionId);
+  if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
+  const binding = mode === "lan" ? lanWebAccessBinding(config) : undefined;
+  // An unreadable subscription only stops notifications; the phone subscribes again.
+  const credentials = saved.credentials
+    .filter((credential) => isStoredCredential(credential, binding))
+    .map((credential) =>
+      credential.push !== undefined && !validPushSubscription(credential.push)
+        ? { ...credential, push: undefined }
+        : credential,
+    );
+  return { config, credentials, initialized: saved.remotePairingInitialized === true };
 }
 
 /** Write revocations to the existing snapshot when staging or replacing it fails. */
@@ -137,6 +166,22 @@ export type PushSubscription = {
   activityDetails?: 1;
   updatedAt: number;
 };
+export const PUSH_REF = /^[A-Za-z0-9_-]{8,64}$/;
+const validPushSubscription = (value: unknown): value is PushSubscription => {
+  const push = value as PushSubscription;
+  return (
+    !!push &&
+    !!pushPublicKey(push.publicKey) &&
+    typeof push.ref === "string" &&
+    PUSH_REF.test(push.ref) &&
+    typeof push.alerts === "boolean" &&
+    typeof push.liveActivity === "boolean" &&
+    (push.approvalActions === undefined || push.approvalActions === 1) &&
+    (push.activityDetails === undefined || push.activityDetails === 1) &&
+    Number.isSafeInteger(push.updatedAt) &&
+    push.updatedAt > 0
+  );
+};
 export type AccountBinding = {
   accountId: string;
   sessionId: string;
@@ -165,7 +210,7 @@ const validAccountBinding = (value: unknown): value is AccountBinding => {
 };
 
 /** Keep authenticated record shape separate from expiry, which also stops its delegation. */
-export function isStoredCredential(credential: Credential, lanBinding?: string): boolean {
+function isStoredCredential(credential: Credential, lanBinding?: string): boolean {
   const { device } = credential;
   return (
     /^[a-f0-9]{64}$/.test(credential.hash) &&

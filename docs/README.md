@@ -30,8 +30,8 @@ Start with the repository [README](../README.md) for the overview and downloads.
 - [项目 Agent](agents/project-agent.md)介绍如何设定项目 Agent、分配 Worker，以及怎样派工、汇报和暂停委派。
 - [达到使用上限](agents/usage-limits.md)：Claude Code、Codex、DSH 和 Devin 会话达到使用上限时的提示，以及 Claude Code、Codex 和 Devin 会话重置后像 Claude Code 一样自动继续。
 - [DeepSeek Harness](agents/deepseek-harness.md)介绍插件连接、会话读取、发送与排队。
-- [Antigravity](agents/antigravity.md)：读取可用的本机 App 或 IDE 会话历史。
-- [Devin](agents/devin.md)介绍其会话库与子代理，以及通过 `devin acp` 新建会话、续接、处理审批和担任项目 Agent。
+- [Antigravity](agents/antigravity.md)：只读浏览本机 App 或 IDE 的可用会话历史，并将历史导入受支持的 Agent。ACP 控制与委派已停用。
+- [Devin](agents/devin.md)：查看会话与子代理历史，通过兼容的 `devin acp` 新建、续接和处理审批。项目 Agent 和 Worker 角色待真实账号验收。
 
 ## 远程访问
 

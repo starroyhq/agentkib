@@ -7,6 +7,7 @@ import {
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -49,13 +50,14 @@ import { ComposerPrimaryAction, SessionComposerInput } from "../../session-compo
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl } from "../../session-control";
+import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
-import { historyReferenceKey, validHistoryMessage } from "../history/history-reference-model";
+import { validHistoryMessage } from "../history/history-reference-model";
+import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -76,6 +78,9 @@ import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 
+const resourceSelection = Symbol("draft resource selection");
+type SelectedResource = SessionResource & { [resourceSelection]: symbol };
+
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
     historyReferences?: ResolvedHistoryReference[];
@@ -86,13 +91,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     canStop: boolean;
-    detachedOutcomeDraft?: {
-      sessionId: string;
-      requestId: string;
-      attachmentIds?: readonly string[];
-      resourceIds?: readonly string[];
-      historyReferenceKeys?: readonly string[];
-    };
+    detachedOutcomeDraft?: DetachedOutcomeDraft;
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -236,7 +235,17 @@ export function SessionComposer({
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
   const [error, setError] = useState("");
-  const [resources, setResources] = useState<SessionResource[]>([]);
+  const [resources, setSelectedResources] = useState<SelectedResource[]>([]);
+  const setResources = useCallback((items: SessionResource[]) => {
+    setSelectedResources((previous) =>
+      items.map((item) => {
+        const selected = previous.find(({ id }) => id === item.id);
+        if (item === selected) return selected;
+        // A catalog refresh updates metadata without replacing the draft item.
+        return { ...item, [resourceSelection]: selected?.[resourceSelection] ?? Symbol() };
+      }),
+    );
+  }, []);
   const workspaceId = current?.workspace_id;
   const draftAuthority = useMemo(
     () => ({ client, bootId: access?.bootId, deviceId: access?.device?.id, workspaceId }),
@@ -450,13 +459,13 @@ export function SessionComposer({
     return () => {
       generation.current++;
     };
-  }, [selected, setComposerText, draftAuthority, restrictedPlan]);
+  }, [selected, setComposerText, draftAuthority, restrictedPlan, setResources]);
   useEffect(() => {
     if (!restrictedPlan && (!canChooseAttachments || fullAccess)) setAddMenuScope(undefined);
   }, [restrictedPlan, canChooseAttachments, fullAccess]);
   useEffect(() => {
     if (!access?.device || slotsGranted) return;
-    setResources((items) => (items.length ? [] : items));
+    setSelectedResources((items) => (items.length ? [] : items));
     discardStartupGoal();
   }, [access?.device?.id, slotsGranted, discardStartupGoal]);
   useEffect(() => {
@@ -474,33 +483,33 @@ export function SessionComposer({
     } else if (notice === "uncertain") {
       setSubmitted(false);
     }
-  }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
+  }, [
+    notice,
+    submitted,
+    setMessage,
+    setHistoryReferences,
+    clearUploads,
+    session.blocksOutcome,
+    setResources,
+  ]);
   const detachedDraft =
     session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
   const detachedDraftId = detachedDraft?.requestId;
   const cleanedDraft = useRef<string | undefined>(undefined);
-  const historyReferencesRef = useRef(historyReferences);
-  historyReferencesRef.current = historyReferences;
   useEffect(() => {
     if (!detachedDraft || !detachedDraftId || cleanedDraft.current === detachedDraftId) return;
     cleanedDraft.current = detachedDraftId;
-    if (detachedDraft.attachmentIds?.length) {
+    if (detachedDraft.attachmentIds.length) {
       removeUploadsByIds(detachedDraft.attachmentIds);
     }
-    if (detachedDraft.resourceIds?.length) {
-      const detachedResources = new Set(detachedDraft.resourceIds);
-      setResources((items) => {
-        const next = items.filter((item) => !detachedResources.has(item.id));
+    if (detachedDraft.resourceSelections.length) {
+      const sent = new Set(detachedDraft.resourceSelections);
+      setSelectedResources((items) => {
+        const next = items.filter((item) => !sent.has(item[resourceSelection]));
         return next.length === items.length ? items : next;
       });
     }
-    if (detachedDraft.historyReferenceKeys?.length && setHistoryReferences) {
-      const detachedKeys = new Set(detachedDraft.historyReferenceKeys);
-      const current = historyReferencesRef.current;
-      const next = current.filter((item) => !detachedKeys.has(historyReferenceKey(item.reference)));
-      if (next.length !== current.length) setHistoryReferences(next);
-    }
-  }, [detachedDraft, detachedDraftId, removeUploadsByIds, setHistoryReferences]);
+  }, [detachedDraft, detachedDraftId, removeUploadsByIds]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -576,7 +585,9 @@ export function SessionComposer({
     live?.executionMode === "claude-follower" &&
     (live.status === "awaiting-approval" || live.status === "waiting-input");
   const attachmentIds = uploads.flatMap((item) => (item.result ? [item.result.id] : []));
-  const resourceIds = resources.filter((item) => item.available).map((item) => item.id);
+  const readyResources = resources.filter((item) => item.available);
+  const resourceIds = readyResources.map((item) => item.id);
+  const resourceSelections = readyResources.map((item) => item[resourceSelection]);
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -701,6 +712,10 @@ export function SessionComposer({
     setCommandNotice(undefined);
     lastSendAction.current = action;
     const requestGeneration = generation.current;
+    const draftArgs: [] | [OutcomeDraftItems] =
+      resourceIds.length || historyReferences.length
+        ? [{ resourceSelections, historyReferences }]
+        : [];
     submitPending.current = true;
     setSubmitted(true);
     try {
@@ -716,17 +731,21 @@ export function SessionComposer({
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
                   ...(startupGoal ? { requiresGoal: true } : {}),
-                  ...(resourceIds.length ? { resourceIds } : {}),
+                  ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
                 })
-              : await runSessionAction(action, {
-                  text: draft.trim(),
-                  ...(historyReferences.length
-                    ? { historyReferences: historyReferences.map((item) => item.reference) }
-                    : {}),
-                  ...(attachmentIds.length ? { attachmentIds } : {}),
-                  ...(resourceIds.length ? { resourceIds } : {}),
-                  ...(action === "steer" ? { turnId: live?.turnId } : {}),
-                });
+              : await runSessionAction(
+                  action,
+                  {
+                    text: draft.trim(),
+                    ...(historyReferences.length
+                      ? { historyReferences: historyReferences.map((item) => item.reference) }
+                      : {}),
+                    ...(attachmentIds.length ? { attachmentIds } : {}),
+                    ...(resourceIds.length ? { resourceIds } : {}),
+                    ...(action === "steer" ? { turnId: live?.turnId } : {}),
+                  },
+                  ...draftArgs,
+                );
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);

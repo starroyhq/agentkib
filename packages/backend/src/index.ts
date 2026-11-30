@@ -102,6 +102,8 @@ import {
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
 import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
+import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -928,6 +930,7 @@ export class TypeScriptBackend {
           {
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
+            quitContinuationPending: (id) => this.#quitWork?.continuationPending(id) ?? true,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
               return (
@@ -2731,8 +2734,12 @@ export class TypeScriptBackend {
       },
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
-        const limit = claudeLimit(sessionId);
-        return limit !== null && limit.continueAt === null && limit.manual !== null;
+        const state = claudeHostState.peek(sessionId);
+        const limit = usageLimitView(state?.usageLimit, claudeBootId);
+        return (
+          (limit !== null && limit.continueAt === null && limit.manual !== null) ||
+          (state !== null && claudeScheduleNeedsUser(state))
+        );
       },
       control: (value, intent, interaction) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
@@ -2757,7 +2764,7 @@ export class TypeScriptBackend {
             const bridge = dsh(sessionId);
             if (bridge) return bridge.request(value);
             if (session(sessionId)?.agent === "claude-code")
-              return this.#claudeSessionProvider!.native(value);
+              return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
             return this.#withWebRead((owner) => owner.managedControl(value));
           },
           interaction,

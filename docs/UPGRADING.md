@@ -20,6 +20,10 @@ Only the latest stable release is actively supported. Back up the AgentKib appli
 
 For a Claude Code turn managed by AgentKib, the running desktop version prepares continuation before quit or update. It can continue a long session when it verifies the interrupted turn and the transcript. If the process stopped but AgentKib cannot verify continuation, Home offers to open the session and the Project Agent receives the interruption result. When upgrading from a version without this check, let active turns finish before installing the update.
 
+### Claude queues when upgrading from 0.37.2 or earlier
+
+When the upgraded host first opens a Claude queue that was paused by the system, Worker reports can proceed once the host can safely send them. User-queued messages less than 24 hours old can proceed too. Messages queued 24 hours ago or longer, or with an unverified queue time, stay paused and keep their original text. Choose **Resume** next to **Queue paused** when you are ready to send them. AgentKib checks the queue age only during this migration. Existing manual pauses still apply.
+
 ### macOS signing and historical packages
 
 macOS releases starting with v0.3.2 are signed with the AgentKib Developer ID Application certificate and notarized by Apple. After verifying the checksum, drag AgentKib to Applications and open it normally.
@@ -60,6 +64,10 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 项目只主动支持最新正式版本。跨越多个版本或测试 Preview 包前，请备份 AgentKib 应用数据目录。不要把隔离的 `ai.agentkib.dev` 开发数据复制或合并到正式版 `ai.agentkib` 目录。
 
 托管 Claude Code 轮次由退出或更新前正在运行的桌面版本准备续跑。能核实被中断的轮次和转录时，长会话也可续跑。已经停下但无法核实续跑时，首页会提供打开会话的入口，项目 Agent 会收到中断结果。从尚无这项检查的版本升级时，请等当前轮次结束后再安装更新。
+
+### 从 0.37.2 或更早版本升级时的 Claude 队列
+
+升级后的宿主首次打开因系统原因暂停的 Claude 队列时，确认可以安全派发后，Worker 汇报和入队不满 24 小时的用户消息会继续发送。入队已满 24 小时或入队时间无法核实的消息保留原文并维持暂停。准备好后，在「排队已暂停」旁选择「恢复」即可发送。队列年龄仅在这次迁移时检查，已有的手动暂停继续有效。
 
 ### macOS 签名与历史包
 

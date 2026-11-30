@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync, chmodSync, readFileSync } from "node:fs";
+import { mkdirSync, chmodSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
@@ -49,6 +49,7 @@ import {
 import { projectSessionPlanProgress } from "../../session-plan-progress";
 import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subagent-state";
 import type { ConversationEvent } from "../../session-events";
+import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
 import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
 import {
@@ -95,14 +96,9 @@ const MAX_INTERACTIONS = 1024 * 1024;
 // Stable texts that tests and logs match on.
 const BACKGROUND_REFUSED = "Claude background tasks are unsupported in managed sessions";
 const MAX_BACKGROUND_TASKS = 64;
-/** How long a scheduled job may still fire: the CLI expires jobs after 7 days. */
-const CRON_LIFETIME_MS = 7 * 24 * 60 * 60_000 + 60 * 60_000;
 /** A wakeup fires within its delay, which the CLI clamps to 60–3600 s; this much later it has. */
 const WAKEUP_SLACK_MS = 10 * 60_000;
 const MAX_SCHEDULED = 64;
-/** The project's durable jobs (`CronCreate` with `durable: true`), as the CLI keeps them. */
-const DURABLE_JOBS_FILE = path.join(".claude", "scheduled_tasks.json");
-const DURABLE_JOBS_TTL_MS = 5_000;
 /** Turns in a row the CLI may start by itself; a message from AgentKib starts the count again. */
 export const CLAUDE_SELF_TURN_LIMIT = 25;
 const REFUSED_BACKGROUND_APPROVAL_TEXT =
@@ -601,9 +597,9 @@ export class ClaudeRunnerState {
   }
 
   /** Whether a prompt scheduled in this session may still make the CLI begin a turn by itself. */
-  hasScheduledWork(now = Date.now()): boolean {
-    for (const [key, job] of this.scheduled) if (job.until <= now) this.scheduled.delete(key);
-    return this.scheduled.size > 0 || this.durableJobs();
+  hasScheduledWork(now = Date.now(), includeDurable = true): boolean {
+    for (const job of this.scheduled.values()) if (job.until > now) return true;
+    return includeDurable && this.durableJobs();
   }
 
   /** A main-thread call of a scheduling tool, whose result says whether it scheduled. */
@@ -645,7 +641,7 @@ export class ClaudeRunnerState {
       return;
     }
     let key = block.tool_use_id;
-    let until = now + CRON_LIFETIME_MS;
+    let until = now + CLAUDE_CRON_LIFETIME_MS;
     if (call.name === "ScheduleWakeup") {
       // One wakeup at a time; scheduling another replaces it, `stop` ends the loop.
       key = "wakeup";
@@ -660,6 +656,8 @@ export class ClaudeRunnerState {
         WAKEUP_SLACK_MS;
     }
     this.scheduled.delete(key);
+    for (const [expired, job] of this.scheduled)
+      if (job.until <= now) this.scheduled.delete(expired);
     if (this.scheduled.size >= MAX_SCHEDULED)
       this.scheduled.delete(this.scheduled.keys().next().value!);
     this.scheduled.set(key, { until, text });
@@ -2017,7 +2015,8 @@ export class ClaudeManagedRunnerProcess {
       foregroundBashContract &&
       !options.catalogOnly &&
       process.platform === "darwin";
-    this.state.durableJobs = () => this.#durableJobs();
+    this.#durableJobs = new ClaudeDurableJobs(workspace, sessionId);
+    this.state.durableJobs = () => this.#durableJobs.hasJobsForFrame();
     if (
       options.selfTurnLimit !== undefined &&
       (!Number.isSafeInteger(options.selfTurnLimit) || options.selfTurnLimit < 1)
@@ -2309,36 +2308,7 @@ export class ClaudeManagedRunnerProcess {
     return this.#retiring || this.#closing !== undefined;
   }
 
-  /** Background work the worker still does; it keeps the worker from being retired. */
-  #durableRead: { at: number; found: boolean } | null = null;
-
-  /**
-   * Whether the project's durable schedule holds a job this session made: it fires in whichever
-   * worker runs the session, a later one too. Read again at most every few seconds.
-   */
-  #durableJobs(now = Date.now()): boolean {
-    if (this.#durableRead && now - this.#durableRead.at < DURABLE_JOBS_TTL_MS)
-      return this.#durableRead.found;
-    let found = false;
-    try {
-      const raw = readFileSync(path.join(this.workspace, DURABLE_JOBS_FILE), "utf8");
-      if (raw.length <= 1024 * 1024) {
-        const tasks = (JSON.parse(raw) as { tasks?: unknown }).tasks;
-        found =
-          Array.isArray(tasks) &&
-          tasks.some(
-            (task) =>
-              object(task) &&
-              task.createdBySessionId === this.sessionId &&
-              (typeof task.createdAt !== "number" || now - task.createdAt < CRON_LIFETIME_MS),
-          );
-      }
-    } catch {
-      // No schedule, or one being written: nothing durable to wait for.
-    }
-    this.#durableRead = { at: now, found };
-    return found;
-  }
+  readonly #durableJobs: ClaudeDurableJobs;
 
   get backgroundTaskCount(): number {
     return this.state.backgroundTasks.size;
@@ -2349,22 +2319,43 @@ export class ClaudeManagedRunnerProcess {
     return this.state.retireRequested && this.state.status === "idle";
   }
 
-  retireIfInactive(): Promise<boolean> | null {
-    if (
-      !this.#child ||
-      this.isRetiring ||
-      this.#configuring ||
-      this.state.status !== "idle" ||
-      this.state.waitingForSteering ||
-      this.state.activity === "compacting" ||
+  #canRetireInactive(preservePendingWakes: boolean): boolean {
+    return (
+      this.hasWorker &&
+      !this.isRetiring &&
+      !this.#configuring &&
+      this.state.status === "idle" &&
+      !this.state.waitingForSteering &&
+      this.state.activity !== "compacting" &&
+      (!preservePendingWakes || this.state.pendingWakes === 0) &&
       // The worker is still doing something for the session, or about to report on it.
-      this.state.backgroundTasks.size > 0 ||
+      this.state.backgroundTasks.size === 0 &&
       // A prompt scheduled here fires only while the worker runs (`/loop`, reminders).
-      this.state.hasScheduledWork()
-    )
-      return null;
-    this.#retiring = true;
+      !this.state.hasScheduledWork(Date.now(), false)
+    );
+  }
+
+  canRestoreNativeDefaults(changed: () => void): boolean {
+    return this.#canRetireInactive(true) && this.#durableJobs.observeEmpty(changed);
+  }
+
+  retireIfInactive(preservePendingWakes = false, revalidate?: () => void): Promise<boolean> | null {
+    if (!this.#canRetireInactive(preservePendingWakes)) return null;
+    if (!preservePendingWakes && this.state.durableJobs()) return null;
+    const child = this.#child;
+    const revision = this.state.revision;
     return (async () => {
+      if (preservePendingWakes) {
+        if (
+          !(await this.#durableJobs.verifyEmpty()) ||
+          this.#child !== child ||
+          this.state.revision !== revision ||
+          !this.#canRetireInactive(true)
+        )
+          return false;
+        revalidate?.();
+      }
+      this.#retiring = true;
       try {
         await this.shutdown();
         this.state.retireRequested = false;

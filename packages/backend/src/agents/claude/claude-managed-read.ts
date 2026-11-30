@@ -204,6 +204,7 @@ import {
   canSteerClaudeQueueItem,
   scheduleRequiresReconcile,
   claudeScheduleView,
+  type ClaudeHostState,
   type ClaudeHostWork,
   type ClaudeLocalTitleScope,
   type ClaudeSettings,
@@ -3011,14 +3012,11 @@ export class ClaudeManagedReadOwner {
           if (explicitlyNamed) host.title = record.title;
         });
       const cliVersion = await this.#installationVersion();
-      const permission = this.#permissionView(
-        id,
-        cliVersion,
-        () => selectedSettings.permissionMode,
-      );
+      const host = this.#hostState.read(id);
+      const permission = this.#permissionView(id, cliVersion, host);
       const live = {
         ...record.snapshot,
-        revision: Number(record.snapshot.revision ?? 0) + this.#hostState.read(id).revision,
+        revision: Number(record.snapshot.revision ?? 0) + host.revision,
         sessionId: id,
         workspaceId,
         sourceSessionId: nativeId,
@@ -5184,9 +5182,7 @@ export class ClaudeManagedReadOwner {
       ? { available: false, current: {}, applicationStatus: "unknown" }
       : projectManagedClaudeSettings(host, live.status, runner);
     const permission =
-      settingsUnknown || record.released
-        ? { mode: null }
-        : this.#permissionView(id, version, () => host.settings.permissionMode);
+      settingsUnknown || record.released ? { mode: null } : this.#permissionView(id, version, host);
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
     // Compatibility: Project Claude reconciliation on the legacy live snapshot.
@@ -5207,7 +5203,7 @@ export class ClaudeManagedReadOwner {
     if (snapshot.status === "idle") void this.#handoverModel.observe(record, host);
     // Same version source as #live: the cached value, never a fresh probe per CLI frame.
     const version = this.#version?.value ?? null;
-    const permission = this.#permissionView(id, version, () => host.settings.permissionMode);
+    const permission = this.#permissionView(id, version, host);
     const pendingStartup = this.#runners.get(id)?.startupPending;
     const live: Record<string, unknown> = {
       ...snapshot,
@@ -5265,7 +5261,7 @@ export class ClaudeManagedReadOwner {
   #permissionView(
     id: string,
     version: string | null,
-    selected: () => ClaudeSettings["permissionMode"],
+    host: ClaudeHostState,
   ): ClaudePermissionView | undefined {
     try {
       const runner = this.#runners.get(id);
@@ -5276,14 +5272,15 @@ export class ClaudeManagedReadOwner {
       }
       const previous = this.#lastPermission.get(id);
       if (previous !== undefined) return { mode: previous, previous: true };
-      const cached = this.#observedHostState(id).lastConfirmedOptions?.permissionMode;
+      const cached = host.lastConfirmedOptions?.permissionMode;
       if (cached !== null && cached !== undefined) return { mode: cached, previous: true };
       // Documented start-mode rule: without feature flags (third-party provider, telemetry off)
       // `claude -p` starts in auto from 2.1.285. Organization policy can change this, so the
       // hint says "possibly" and only marks the unknown mode.
       return {
         mode: null,
-        ...(selected() === undefined && supportsClaudeVersion(version ?? "", "2.1.285")
+        ...(host.settings.permissionMode === undefined &&
+        supportsClaudeVersion(version ?? "", "2.1.285")
           ? { possiblyAuto: true as const }
           : {}),
       };

@@ -3775,6 +3775,76 @@ describe.skipIf(process.platform !== "darwin")(
       }
     }, 20_000);
 
+    it("settles a delivered legacy queue item in the first paired live snapshot", async () => {
+      const cli = installScriptedCli("ak-claude-legacy-schedule-");
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const deviceId = "agentkib-local-owner";
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await live()).toMatchObject({ status: "idle", reconciliation: null });
+
+      const data = join(directory, "data");
+      const host = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const requestId = randomUUID();
+      const originRequestId = randomUUID();
+      claimManagedCommand(data, requestId, sessionId, "legacy-queued-input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(data, requestId);
+      finishManagedCommand(data, requestId, { accepted: true, completed: true });
+      host.update(sessionId, (state) => {
+        state.paused = true;
+        state.reason = "scheduled-outcome-unknown";
+        state.work.push({
+          id: randomUUID(),
+          requestId,
+          originRequestId,
+          deviceId,
+          originDeviceId: deviceId,
+          kind: "queue",
+          status: "pending",
+          input: "Delivered before restart",
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+        });
+      });
+      expect(host.peek(sessionId)).toMatchObject({ paused: true, work: [{ status: "pending" }] });
+
+      const first = await live();
+      expect(host.peek(sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+        settledRequests: [originRequestId],
+        work: [{ requestId, status: "succeeded", input: "" }],
+      });
+      expect(first).toMatchObject({
+        status: "idle",
+        reconciliation: null,
+        schedule: { paused: false },
+      });
+      expect(await live()).toMatchObject({
+        revision: first.revision,
+        schedule: first.schedule,
+        reconciliation: null,
+      });
+      expect(cli.frames().filter((entry) => entry.type === "user")).toEqual([]);
+    });
+
     it("keeps cleanup failures unconfirmed on paired live reads and the active stream", async () => {
       const cli = installScriptedCli("ak-claude-cleanup-projection-");
       cli.setPlan({ noResult: true });

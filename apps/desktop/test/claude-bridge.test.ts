@@ -1450,11 +1450,14 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         home: () => f.root,
         nativeTitle: () => "Isolated downgrade fixture",
       };
-      const returned: ClaudeRecord = {
+      const extension = { nested: [false, { state: "kept" }] };
+      const returned: ClaudeRecord & { futureMetadata: typeof extension } = {
         ...claudeAdoptedRecord(f.target.sessionId, null, target, 1, source),
         terminalHandover: true,
         released: true,
         terminalReturn,
+        nativeTitle: "Previous owner's title",
+        futureMetadata: extension,
       };
       const directory = path.join(f.options.dataDir, "claude-managed");
       verifyClaudeRecordDirectory(directory, true);
@@ -1462,9 +1465,20 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       writeClaudeRecord(file, returned);
       const disk = JSON.parse(readFileSync(file, "utf8"));
       expect(disk.terminalReturn).toBe(terminalReturn);
+      const read = parseClaudeRecord(disk, f.target.sessionId);
+      const adopted = claudeAdoptedRecord(f.target.sessionId, read, target, 2, source);
+      writeClaudeRecord(file, adopted);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+        released: false,
+        futureMetadata: extension,
+      });
+      expect(adopted).not.toHaveProperty("terminalReturn");
+      expect(adopted).not.toHaveProperty("nativeTitle");
+
       const oldRead = parseWithV0372(disk, f.target.sessionId);
       expect(oldRead).toMatchObject({ released: true, terminalHandover: true });
       const oldAdopted = adoptWithV0372(f.target.sessionId, oldRead, target, 2, source);
+      expect(oldAdopted).not.toHaveProperty("futureMetadata");
       expect(oldAdopted).not.toHaveProperty("terminalReturn");
       expect(parseClaudeRecord(oldAdopted, f.target.sessionId)).toMatchObject({
         released: false,

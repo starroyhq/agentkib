@@ -71,7 +71,13 @@ export function claudeAdoptedRecord(
 ): ClaudeRecord {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("stale-Claude-revision");
   const namedCreate = existing && !existing.adopted && existing.title !== "Claude Code";
+  // Preserve extensions while retiring metadata that described the previous execution owner.
+  const preserved = { ...existing };
+  delete preserved.terminalReturn;
+  delete preserved.reconcileFailure;
+  delete preserved.nativeTitle;
   return {
+    ...preserved,
     version: 1,
     id,
     workspaceId: target.workspaceId,

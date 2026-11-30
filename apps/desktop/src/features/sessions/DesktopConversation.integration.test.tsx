@@ -1665,6 +1665,7 @@ describe("desktop embedded conversation", () => {
           text: content,
         }));
         const posted = deferred<void>();
+        const nextPosted = deferred<void>();
         const unknownReply = deferred<DesktopConversationResponse>();
         const receiptRequested = deferred<void>();
         const receiptReply = deferred<DesktopConversationResponse>();
@@ -1735,6 +1736,10 @@ describe("desktop embedded conversation", () => {
                 };
               if (path === "send") {
                 sends.push(body as { requestId: string });
+                if (sends.length === 2) {
+                  nextPosted.resolve();
+                  return { status: 200, body: { accepted: true } };
+                }
                 posted.resolve();
                 return unknownReply.promise;
               }
@@ -1793,8 +1798,20 @@ describe("desktop embedded conversation", () => {
           );
           expect(screen.getByRole("button", preview)).toBeVisible();
         }
+        async function remountReader(resourceStillAvailable = true) {
+          await act(async () => fixture.changeAvailability("metadata-only"));
+          expect(screen.queryByRole("textbox", editor)).toBeNull();
+          await act(async () => fixture.changeAvailability("readable"));
+          expect(screen.getByRole("textbox", editor)).toBeVisible();
+          expect(!!screen.queryByRole("button", removeResource)).toBe(resourceStillAvailable);
+        }
+
         await pickReference();
         await pickResource();
+        if (remount) {
+          await remountReader();
+          expect(sends).toHaveLength(0);
+        }
         await attachScreenshot();
         const textbox = screen.getByRole("textbox", editor);
         const send = screen.getByRole("button", { name: "Send" });
@@ -1830,12 +1847,7 @@ describe("desktop embedded conversation", () => {
         expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
         expect(screen.getByRole("button", removeResource)).toBeVisible();
         if (remount) {
-          await act(async () => fixture.changeAvailability("metadata-only"));
-          expect(screen.queryByRole("textbox", editor)).toBeNull();
-          await act(async () => fixture.changeAvailability("readable"));
-          expect(screen.getByRole("textbox", editor)).toBeVisible();
-          // The replacement composer owns fresh resource and upload selections.
-          await pickResource();
+          await remountReader();
           await attachScreenshot();
         }
         const { requestId } = sends[0]!;
@@ -1870,6 +1882,19 @@ describe("desktop embedded conversation", () => {
         expect(screen.getByRole("button", removeResource)).toBeVisible();
         expect(screen.getByRole("button", preview)).toBeVisible();
         expect(sends).toHaveLength(1);
+        if (remount) {
+          // Once the directory confirms this ID is no longer available, the
+          // recovered composer must no longer include it in a new request.
+          resource.available = false;
+          await remountReader(false);
+          await act(async () => {
+            fireEvent.click(screen.getByRole("button", { name: "Send" }));
+            await nextPosted.promise;
+          });
+          expect(sends).toHaveLength(2);
+          expect(sends[1]).toMatchObject({ text: "Draft B" });
+          expect(sends[1]).not.toHaveProperty("resourceIds");
+        }
       },
     );
 

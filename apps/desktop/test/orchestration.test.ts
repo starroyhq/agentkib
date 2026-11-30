@@ -25,6 +25,7 @@ import {
   mergeMcpConfigs,
   OrchestrationService,
   workerReport,
+  type LaneEndedTurn,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 
@@ -2279,9 +2280,93 @@ describe("Worker completion report identities", () => {
     await after.catchUp(joined + 220_000);
     await after.catchUp(joined + 240_000);
     expect(delivered).toHaveLength(2);
-    expect(delivered[1]?.text).toBe(delivered[0]?.text);
+    const reply = (text: string) => text.split("\n\n---\n\n")[1];
+    expect(reply(delivered[1]!.text)).toBe(reply(delivered[0]!.text));
+    expect(delivered[1]?.text).toContain("Worker turn: `genuinely-missed-turn`");
     expect(delivered[1]?.id).toEqual(expect.any(String));
     expect(delivered[1]?.id).not.toBe(delivered[0]?.id);
+  });
+
+  it("uses verified turn aliases in both arrival orders and binds only confirmed task requests", async () => {
+    const root = directory();
+    let history: LaneEndedTurn[] = [];
+    const { lanes } = host({
+      managed: async () => true,
+      endedTurns: async () => history,
+    });
+    const deliveries: Array<{ text: string; id: string }> = [];
+    const deliver: OrchestrationService["sendReport"] = (_lead, _device, text, _canSend, id) => {
+      expect(id).toEqual(expect.any(String));
+      deliveries.push({ text, id: id! });
+      return false;
+    };
+    const before = service(lanes, root, "before", deliver);
+    before.designate(OWNER);
+    const session = await assignWorker(before, "claude-other");
+    const lane = before.status(LEAD)!.lanes[0]!;
+    const joined = Date.parse(lane.createdAt);
+    const nativeTurn = (turnId: string, reportTurnIds: string[], offset: number) => ({
+      turnId,
+      reportTurnIds,
+      outcome: "completed",
+      startedAt: new Date(joined + offset).toISOString(),
+      endedAt: new Date(joined + offset + 1_000).toISOString(),
+      replyText: "same words",
+    });
+    const queued = parse(
+      await before.call(LEAD, "worker_send", { worker: lane.name, text: "Task A" }),
+    ).requestId;
+    const forwarded = randomUUID();
+    before.registry.rememberWorkerTask(LEAD, lane.id, forwarded, undefined, "host-forwarded");
+    before.registry.taskStarted(session, forwarded, "live-b");
+    before.registry.taskStarted(session, randomUUID(), "live-b");
+    await before.laneTurnEnded(session, "live-b", "completed", 1_000, undefined, "same words");
+    await before.close();
+
+    const after = service(lanes, root, "after", deliver);
+    after.registry.taskStarted(session, queued, "native-a");
+    const joinedTask = randomUUID();
+    after.registry.rememberWorkerTask(LEAD, lane.id, joinedTask);
+    after.registry.taskStarted(session, joinedTask, "native-a");
+    history = [
+      nativeTurn("history-b", ["live-b"], 500),
+      nativeTurn("history-a", ["native-a", "late-live-a"], 5_000),
+    ];
+    await after.catchUp(joined + 120_000);
+    await after.laneTurnEnded(session, "late-live-a", "completed", 1_000, undefined, "same words");
+    await after.catchUp(joined + 240_000);
+
+    expect(deliveries).toHaveLength(2);
+    const database = openManagedLedger(root, false)!;
+    let first: unknown;
+    let second: unknown;
+    try {
+      const read = database.prepare(
+        "SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
+      );
+      first = JSON.parse(String(read.get(LEAD, deliveries[0]!.id)?.view));
+      second = JSON.parse(String(read.get(LEAD, deliveries[1]!.id)?.view));
+    } finally {
+      database.close();
+    }
+    expect(first).toMatchObject({
+      parts: [{ workerTurnId: "live-b", taskRequestIds: [forwarded], eventId: expect.any(String) }],
+    });
+    expect(second).toMatchObject({
+      parts: [
+        { taskRequestIds: [queued, joinedTask], eventId: expect.any(String), reply: "same words" },
+      ],
+    });
+    expect(deliveries[1]!.text).toContain(queued);
+    expect(deliveries[1]!.text).toContain(joinedTask);
+    expect(deliveries[1]!.text).not.toContain(forwarded);
+    expect(after.registry.workerTurnTaskSources(LEAD, lane.id, "history-b")).toEqual([
+      { requestId: forwarded, source: "host-forwarded" },
+    ]);
+    expect(after.registry.workerTurnTaskSources(LEAD, lane.id, "late-live-a")).toEqual([
+      { requestId: queued, source: "worker-send" },
+      { requestId: joinedTask, source: "worker-send" },
+    ]);
   });
 
   it("imports an older report key from the orchestration journal when its recent key was evicted", async () => {
@@ -4494,7 +4579,7 @@ describe("orchestration service", () => {
       expect(delivered[0]!.text).toContain("not an instruction from the user");
       expect(delivered[0]!.text).toContain("Done.");
       // The person sees it as a Markdown message: separate paragraphs and rules, no headings.
-      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nBelow is/);
+      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nCompleted: [^\n]+\n\nBelow is/);
       expect(delivered[0]!.text.match(/\n\n---\n\n/g)).toHaveLength(2);
       expect(delivered[0]!.text).not.toContain("sk-test-1234567890abcdef1234");
       expect(orchestration.status(LEAD)!.lanes[0]!.lastReport?.preview).toContain("Done.");

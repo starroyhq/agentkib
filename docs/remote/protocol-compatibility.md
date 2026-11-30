@@ -84,9 +84,13 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+Claude 托管 Worker 的项目 Agent 派工如果需要入队，而宿主已暂停用户队列，写入回执使用 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
+
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。
+
+可选的 `eventId` 标识单条汇报，与合批和投递路径无关。`workerTurnId` 保存已核验的轮次标识，`taskRequestIds` 保存该轮次已确认启动或插入的派工请求。用户直接在 Worker 会话里发送的消息可以没有派工请求。客户端忽略未识别的可选字段，旧汇报允许省略这些字段。
 
 客户端根据 `kind`、`outcome`、`reasonCode` 和对应数据生成界面文案。模型使用原会话事件的 `content`，卡片使用结构化字段。`worker_reports` 缺失时按普通会话消息显示。各事件类型、合批和普通消息见[共享样例](../../packages/runtime-protocol/test/fixtures/worker-reports.json)。
 

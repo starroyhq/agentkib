@@ -66,9 +66,13 @@ const checkOnly = (id: string) => [
 ];
 const summary = { checks: [{ name: "npm test", status: "passed" }] };
 
-async function runTurn(plan: FakeClaudePlan, onTaskStarted?: (requestId: string) => void) {
+async function runTurn(
+  plan: FakeClaudePlan,
+  onTaskStarted?: (requestId: string, turnId?: string) => void,
+) {
   const f = fake({ ...plan, noResult: true });
   const events: Array<{ type: string; payload: Record<string, any> }> = [];
+  const finished = Promise.withResolvers<void>();
   const runner = new ClaudeManagedRunnerProcess(
     f.workspace,
     randomUUID(),
@@ -78,14 +82,15 @@ async function runTurn(plan: FakeClaudePlan, onTaskStarted?: (requestId: string)
     () => undefined,
     true,
     (type, payload) => events.push({ type, payload: structuredClone(payload) }),
-    { onTaskStarted },
+    { onTaskStarted, onResult: () => finished.resolve() },
   );
   cleanups.push(async () => {
     await runner.shutdown().catch(() => undefined);
   });
   const turnId = randomUUID();
   await runner.send(f.executable, "synthetic turn", turnId, runner.snapshot().revision);
-  await expect.poll(() => runner.snapshot().status, { timeout: 15_000 }).toBe("idle");
+  await finished.promise;
+  expect(runner.snapshot().status).toBe("idle");
   return { events, turnId };
 }
 const upserts = (events: Array<{ type: string; payload: Record<string, any> }>) =>
@@ -94,13 +99,13 @@ const upserts = (events: Array<{ type: string; payload: Record<string, any> }>) 
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "live managed Claude turn duration",
   () => {
-    it("reports the native started command under its exact request ID", async () => {
+    it("binds the exact native started command to the turn before reporting completion", async () => {
       const taskStarted = vi.fn();
       const { turnId } = await runTurn(
         { lifecycle: true, onUser: [assistant(randomUUID(), ["Done."]), result()] },
         taskStarted,
       );
-      expect(taskStarted).toHaveBeenCalledExactlyOnceWith(turnId);
+      expect(taskStarted).toHaveBeenCalledExactlyOnceWith(turnId, turnId);
     }, 30_000);
 
     it("re-sends the turn's last agent message with the result's duration", async () => {

@@ -411,8 +411,11 @@ describe("synthetic: prompts scheduled for later (/loop, reminders)", () => {
       uuid: requestId,
     });
     state.steeringDispatched(requestId);
+    expect(state.startedTaskTurn(requestId)).toBeUndefined();
     state.frame({ type: "command_lifecycle", command_uuid: requestId, state: "started" });
+    expect(state.startedTaskTurn(requestId)).toBe(turnId);
     state.frame({ ...done, user_message_uuid: requestId, user_message_uuids: [requestId] });
+    expect(state.startedTaskTurn(requestId)).toBeUndefined();
     expect(state.snapshot()).toMatchObject({
       status: "idle",
       turnOrigin: "self",

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   chmodSync,
   readFileSync,
   rmSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ClaudeBridge,
   type BridgeLead,
@@ -18,9 +19,11 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import {
   appendReturnedTerminalReports,
+  ClaudeBridgeReportStore,
   MAX_QUEUED_REPORTS,
   type StoreReturnedTerminalReports,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { LeadReportNotDispatched } from "../../../packages/backend/src/message-lead-reports";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
@@ -52,7 +55,10 @@ import {
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import {
+  bindWorkerReportMessage,
   projectWorkerReports,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
@@ -296,6 +302,36 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(accepted).not.toHaveBeenCalled();
   });
 
+  it("checks a full queue for previous-route copies before offering the returned batch", () => {
+    const earlier = { id: randomUUID(), text: "Earlier report" };
+    const full = [
+      earlier,
+      ...Array.from({ length: MAX_QUEUED_REPORTS - 1 }, (_, index) => ({
+        id: randomUUID(),
+        text: `Report ${index + 1}`,
+      })),
+    ];
+    const combined = {
+      ...earlier,
+      text: `${earlier.text}\n\nAnother report`,
+      mergedIds: [randomUUID()],
+      returnWorkId: randomUUID(),
+    };
+    const fits = appendReturnedTerminalReports(full, new Map(), [combined], false);
+    expect(fits).toEqual({
+      queue: [...full.slice(1), combined],
+      moved: new Set([combined]),
+      remaining: false,
+    });
+    const tooLarge = { ...combined, text: `${earlier.text}\n\n${"字".repeat(17_000)}` };
+    const keptAtHost = appendReturnedTerminalReports(full, new Map(), [tooLarge], false);
+    expect(keptAtHost).toEqual({
+      queue: full.slice(1),
+      moved: new Set(),
+      remaining: false,
+    });
+  });
+
   it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
     const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
     const receipts = new Map([
@@ -474,7 +510,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect((await f.events({ ...start, turnId: randomUUID() })).status).toBe(200);
     expect(taskStarted).not.toHaveBeenCalled();
     expect((await f.events(start)).status).toBe(200);
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
@@ -511,7 +551,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     });
     expect(taskStarted).not.toHaveBeenCalled();
     await f.events({ type: "snapshot", snapshot: { ...snapshot, revision: 1, outbox: [item] } });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {
@@ -2422,35 +2466,126 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect(f.live().sendEnabled).toBe(true);
     },
   );
-  it("settles a late send without replacing the title of a newer native turn", async () => {
+  it("binds a late send to the original task and report without replacing the newer title", async () => {
     const f = await fixture(30);
-    const taskStarted = vi.fn();
-    f.bridge.observeWorkers({
-      isWorker: () => true,
-      turnEnded: () => {},
-      waiting: () => {},
-      controlled: () => {},
-      taskStarted,
+    const worker = f.target.sessionId;
+    const workspaceId = f.target.workspaceId;
+    const lead = "late-task-project-agent";
+    const deliveredId = randomUUID();
+    const deliveries: Array<{ id: string; text: string }> = [];
+    const service = new OrchestrationService(
+      f.options.dataDir,
+      f.options.bootId,
+      {
+        control: (request) => f.bridge.request(request),
+        live: async () => f.live(),
+        events: async () => [],
+        session: (id) =>
+          id === worker || id === lead
+            ? { agent: "claude-code", workspaceId, title: "Fixture" }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: workspaceId, name: "Fixture" }],
+      },
+      (id) => id === lead,
+      (_session, _device, text, _canSend, id) => {
+        deliveries.push({ id: id!, text });
+        bindWorkerReportMessage(
+          f.options.dataDir,
+          lead,
+          { type: "request", id: deliveredId },
+          [id!],
+          text,
+        );
+        return false;
+      },
+    );
+    cleanups.push(() => service.close());
+    service.designate({ sessionId: lead, deviceId: "browser-a", workspaceId });
+    await service.assignWorkers({
+      sessionId: lead,
+      deviceId: "browser-a",
+      workspaceId,
+      workers: [worker],
     });
+    const laneId = service.status(lead)!.lanes[0]!.id;
+    let reportReady: Promise<void> | undefined;
+    const observer = {
+      ...workerObserver(() => service),
+      turnEnded: (...args: Parameters<OrchestrationService["laneTurnEnded"]>) => {
+        reportReady = service.laneTurnEnded(...args);
+      },
+    };
+    f.bridge.observeWorkers(observer);
     const original = f.control();
+    service.registry.rememberWorkerTask(lead, laneId, original.requestId, "Task A");
     const first = f.bridge.request(original);
     const [command] = (await f.poll()).body.commands;
     expect(await first).toMatchObject({ controlOutcome: "unknown" });
     const turnId = randomUUID();
     const newerRequestId = randomUUID();
-    await f.events(
-      { type: "turn-start", turnId, revision: 1 },
-      { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
-      { type: "turn-start", turnId: randomUUID(), revision: 3, taskRequestId: newerRequestId },
-    );
-    await f.post("/v1/results", {
+    const newerTurnId = randomUUID();
+    service.registry.rememberWorkerTask(lead, laneId, newerRequestId, "Task B");
+    expect(
+      (
+        await f.events(
+          { type: "turn-start", turnId, revision: 1 },
+          { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
+          { type: "turn-start", turnId: newerTurnId, revision: 3, taskRequestId: newerRequestId },
+        )
+      ).status,
+    ).toBe(200);
+    expect(reportReady).toBeDefined();
+    await reportReady;
+    expect(deliveries).toHaveLength(1);
+    const report = {
+      kind: "user-message",
+      content: deliveries[0]!.text,
+      worker_report_request_id: deliveredId,
+    };
+    const project = () => projectWorkerReports(f.options.dataDir, lead, report);
+    expect(project()).toMatchObject({ worker_reports: { parts: [{ workerTurnId: turnId }] } });
+    expect(project()).not.toMatchObject({
+      worker_reports: { parts: [{ taskRequestIds: expect.any(Array) }] },
+    });
+    expect(service.status(lead)?.lanes[0]?.title).toBe("Task B");
+
+    await f.restart();
+    f.bridge.observeWorkers(observer);
+    expect(
+      (
+        await f.events({
+          type: "snapshot",
+          snapshot: { ...f.snapshot, status: "running", currentTurnId: newerTurnId, revision: 3 },
+        })
+      ).status,
+    ).toBe(200);
+    const receipt = {
       commandId: command.commandId,
       status: "accepted",
       revision: 3,
       turnId,
-    });
+    };
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
     expect(await f.bridge.request(original)).toMatchObject({ accepted: true, completed: true });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, newerRequestId);
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
+    expect((await f.poll()).body.commands).toEqual([]);
+    const reopened = new LeadRegistry(f.options.dataDir, f.options.bootId);
+    expect(reopened.get(lead)?.lanes[0]?.title).toBe("Task B");
+    expect(reopened.workerTurnTaskSources(lead, laneId, turnId)).toEqual([
+      { requestId: original.requestId, source: "worker-send" },
+    ]);
+    expect(reopened.workerTurnTaskSources(lead, laneId, newerTurnId)).toEqual([
+      { requestId: newerRequestId, source: "worker-send" },
+    ]);
+    expect(project()).toMatchObject({
+      content: report.content,
+      worker_reports: {
+        reportId: deliveries[0]!.id,
+        parts: [{ workerTurnId: turnId, taskRequestIds: [original.requestId] }],
+      },
+    });
+    expect(deliveries).toHaveLength(1);
   });
   it("requires the exact current turn to cancel and does not kill a host process", async () => {
     const f = await fixture();
@@ -3611,6 +3746,18 @@ describe.skipIf(process.platform === "win32")(
         (await leadPoll(f, { reportAckIds: [], takenReports: [reportId] })).body.lead.reports,
       ).toEqual([]);
       expect(f.bridge.queuedReports(f.target.sessionId)).toBe(0);
+      const database = openManagedLedger(f.options.dataDir)!;
+      try {
+        expect(
+          database
+            .prepare(
+              "SELECT terminal_intake, terminal_ack FROM claude_report_admissions WHERE session_id=? AND report_id=?",
+            )
+            .get(f.target.sessionId, reportId),
+        ).toEqual({ terminal_intake: 1, terminal_ack: 0 });
+      } finally {
+        database.close();
+      }
     });
 
     it("binds the exact native user message only after its offered report is acknowledged", async () => {
@@ -3706,17 +3853,57 @@ describe.skipIf(process.platform === "win32")(
       expect(offered.map(({ id }: { id: string }) => id)).toEqual([reportId, nextId]);
     });
 
+    it("imports an existing outbox without treating transfer-era receipts as native delivery", async () => {
+      const l = terminalLead();
+      const f = await fixture(1000, l.lead);
+      const root = f.bridge.root;
+      const binding = randomUUID();
+      const sessionId = f.target.sessionId;
+      const first = { id: randomUUID(), text: "copied earlier", mergedIds: [randomUUID()] };
+      const second = { id: randomUUID(), text: "awaiting a native receipt", offered: true };
+      mkdirSync(path.join(root, "lead-reports"), { recursive: true });
+      mkdirSync(path.join(root, "lead-report-receipts"), { recursive: true });
+      writeFileSync(
+        path.join(root, "lead-reports", `${binding}.json`),
+        JSON.stringify([first, second]),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        path.join(root, "lead-report-receipts", `${binding}.json`),
+        JSON.stringify([
+          { id: first.id, merged: false },
+          { id: first.mergedIds[0], merged: true },
+        ]),
+        { mode: 0o600 },
+      );
+
+      const store = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+      store.importTerminalHandover(sessionId, {}, [first], "device-a");
+      const bridge = new ClaudeBridgeReportStore(root);
+      expect(bridge.queue(binding, sessionId)).toEqual([second]);
+      expect(store.addReport(sessionId, "device-a", first.text, first.id)).toBe(false);
+      expect(store.addReport(sessionId, "device-a", "already merged", first.mergedIds[0])).toBe(
+        true,
+      );
+      expect(store.addReport(sessionId, "device-a", second.text, second.id)).toBe(false);
+      expect(store.next(sessionId)).toMatchObject({ input: first.text });
+    });
+
     it("can retry the same report after a definite outbox write failure", async () => {
       const l = terminalLead();
       const f = await fixture(1000, l.lead);
       l.setLeading(true);
-      const outbox = path.join(f.bridge.root, "lead-reports");
-      writeFileSync(outbox, "synthetic obstruction");
+      expect(f.bridge.queuedReports(f.target.sessionId)).toBe(0);
+      const database = openManagedLedger(f.options.dataDir, true)!;
+      onTestFinished(() => database.close());
+      database.exec(`CREATE TRIGGER reject_synthetic_report
+        BEFORE UPDATE ON claude_terminal_report_queues
+        BEGIN SELECT RAISE(ABORT,'synthetic obstruction'); END`);
       const reportId = randomUUID();
       const send = () => f.bridge.queueReport(f.target.sessionId, "waiting", reportId);
       expect(send).toThrow(LeadReportNotDispatched);
       expect(send).toThrow("report-storage-unavailable");
-      rmSync(outbox);
+      database.exec("DROP TRIGGER reject_synthetic_report");
       expect(send()).toBe(false);
       expect(send()).toBe(false);
       expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([

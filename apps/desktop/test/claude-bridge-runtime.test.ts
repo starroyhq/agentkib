@@ -4467,6 +4467,83 @@ describe.skipIf(process.platform !== "darwin")(
       expect(send).not.toHaveBeenCalled();
     });
 
+    it("drops the old bridge batch on return even when managed delivery left nothing pending", async () => {
+      const local = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.commands, {
+          ...lease(),
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+        }),
+      ).toMatchObject({ status: 200 });
+      const leadChanged = vi.spyOn(ClaudeBridge.prototype, "leadChanged");
+      await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
+      const bridge = leadChanged.mock.contexts[0] as ClaudeBridge;
+      const report = { id: randomUUID(), text: "Completed during managed ownership" };
+      bridge.queueReport(sessionId, report.text, report.id);
+      await disconnectTerminalForAdoption();
+      const before = await live();
+
+      // Interrupt only the source cleanup after the managed import and owner commit.
+      vi.spyOn(bridge, "finishTerminalHandover").mockImplementationOnce(() => {});
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(bridge.queuedReports(sessionId)).toBe(1);
+      const data = join(directory, "data");
+      const host = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const work = host.next(sessionId)!;
+      expect(work).toMatchObject({ kind: "report", workerReportIds: [report.id] });
+      host.claim(sessionId, work.id, local);
+      host.dispatched(sessionId, work.id);
+      host.complete(sessionId, work.requestId, { success: true, usage: null });
+      expect(host.next(sessionId)).toBeNull();
+
+      mockResumedTerminal(join(data, "claude-managed", `${sessionId}.json`));
+      const resumedInstance = randomUUID();
+      const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        protocol: snapshot.protocol,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        nativeId,
+        cwd: workspace,
+        bindingId: binding.bindingId,
+        instanceId: resumedInstance,
+      });
+      expect(resumed.status).toBe(200);
+      binding = resumed.body;
+      instanceId = resumedInstance;
+      seq = 0;
+      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      const pollReports = () =>
+        plugin(CLAUDE_BRIDGE_PATHS.commands, {
+          ...lease(),
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+          reportAckIds: [],
+        });
+      const following = { id: randomUUID(), text: "New report after release" };
+      expect(bridge.queueReport(sessionId, following.text, following.id)).toBe(false);
+      expect(await pollReports()).toMatchObject({
+        status: 200,
+        body: { lead: { reports: [following] } },
+      });
+      expect(bridge.queuedReports(sessionId)).toBe(1);
+    });
+
     it("waits for the managed CLI to exit before handing an active turn back to the resumed terminal", async () => {
       const cli = installScriptedCli("ak-claude-active-handback-");
       cli.setPlan({ noResult: true, lifecycle: true });

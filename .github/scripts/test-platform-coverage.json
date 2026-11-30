@@ -25,6 +25,7 @@
   "apps/desktop/test/claude-bridge-lead-native.test.ts": {"jobs": [], "manual": ["process.platform !== \"darwin\" || process.env.AGENTKIB_CLAUDE_BRIDGE_NATIVE !== \"1\""]},
   "apps/desktop/test/claude-bridge-native-cleanup.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-bridge-native.test.ts": {"jobs": [], "manual": ["process.platform !== \"darwin\" || process.env.AGENTKIB_CLAUDE_BRIDGE_NATIVE !== \"1\"", "process.platform !== \"darwin\" || process.env.AGENTKIB_CLAUDE_BRIDGE_NATIVE_RESTART !== \"1\"", "process.platform !== \"darwin\" || process.env.AGENTKIB_CLAUDE_BRIDGE_NATIVE_PICKER !== \"1\""]},
+  "apps/desktop/test/claude-bridge-report-rollback.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-bridge-runtime.test.ts": {"jobs": ["macos", "claude-compatibility"]},
   "apps/desktop/test/claude-bridge.test.ts": {"jobs": ["desktop", "claude-compatibility"]},
   "apps/desktop/test/claude-command-history.test.ts": {"jobs": ["desktop"]},

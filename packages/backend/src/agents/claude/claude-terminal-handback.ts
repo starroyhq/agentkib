@@ -25,6 +25,8 @@ export function claudeReportsForTerminal(work: readonly ClaudeHostWork[]) {
     if (item.kind !== "report" || item.status !== "pending" || typeof item.input !== "string")
       return [];
     const [id = item.id, ...mergedIds] = new Set(item.workerReportIds);
-    return [{ workId: item.id, report: { id, text: item.input, mergedIds } }];
+    return [
+      { workId: item.id, report: { id, text: item.input, mergedIds, returnWorkId: item.id } },
+    ];
   });
 }

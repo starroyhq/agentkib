@@ -67,7 +67,10 @@ function fixture({
   };
   const calls: string[] = [];
   const permissionListeners = new Set<() => void>();
-  const permissionSubscribed = deferred<void>();
+  const onPermissionChanged = vi.fn((listener: () => void) => {
+    permissionListeners.add(listener);
+    return () => permissionListeners.delete(listener);
+  });
 
   const status = vi.fn(async () => {
     calls.push("status");
@@ -135,11 +138,7 @@ function fixture({
       requestPermission,
       openSettings,
       observeSession: vi.fn(async () => undefined),
-      onPermissionChanged: (listener: () => void) => {
-        permissionListeners.add(listener);
-        permissionSubscribed.resolve();
-        return () => permissionListeners.delete(listener);
-      },
+      onPermissionChanged,
     },
     ...(withWebApi ? { web: { request: webRequest } } : {}),
   });
@@ -153,7 +152,9 @@ function fixture({
     requestPermission,
     openSettings,
     webRequest,
-    permissionSubscribed: permissionSubscribed.promise,
+    // The switches can render before the editor's passive effect subscribes.
+    waitForPermissionSubscription: () =>
+      waitFor(() => expect(onPermissionChanged).toHaveBeenCalled()),
     emitPermissionChanged: () => permissionListeners.forEach((listener) => listener()),
     replaceState: (next: Partial<DesktopNotificationSettings>) => {
       state = {
@@ -290,7 +291,7 @@ describe("desktop notification settings", () => {
   });
 
   it("shows denied desktop notifications as off with Open System Settings and restores saved intent on focus", async () => {
-    const { openSettings, status, replaceState } = fixture({
+    const { openSettings, status, replaceState, waitForPermissionSubscription } = fixture({
       permission: "denied",
       desktopEnabled: true,
     });
@@ -299,6 +300,7 @@ describe("desktop notification settings", () => {
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
     });
+    await waitForPermissionSubscription();
     expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
     expect(desktopSwitch.hasAttribute("data-disabled")).toBe(true);
 
@@ -325,7 +327,7 @@ describe("desktop notification settings", () => {
       const {
         status,
         replaceState,
-        permissionSubscribed,
+        waitForPermissionSubscription,
         emitPermissionChanged,
         update,
         requestPermission,
@@ -336,12 +338,11 @@ describe("desktop notification settings", () => {
       const desktopSwitch = await screen.findByRole("switch", {
         name: "Allow desktop notifications",
       });
-      await permissionSubscribed;
+      await waitForPermissionSubscription();
       expect(status).toHaveBeenCalledTimes(2);
       const before = await status.mock.results[0]!.value;
       const foreground = deferred<DesktopNotificationSettings>();
       status.mockReturnValueOnce(foreground.promise);
-      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
       fireEvent(window, new Event("focus"));
       expect(status).toHaveBeenCalledTimes(3);
 
@@ -366,13 +367,13 @@ describe("desktop notification settings", () => {
 
   it("keeps a newer foreground denial when an older permission event finishes last", async () => {
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-    const { permissionSubscribed, emitPermissionChanged, replaceState, status } = fixture({
+    const { waitForPermissionSubscription, emitPermissionChanged, replaceState, status } = fixture({
       desktopEnabled: true,
     });
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
     });
-    await permissionSubscribed;
+    await waitForPermissionSubscription();
     const before = await status.mock.results[0]!.value;
     const older = deferred<DesktopNotificationSettings>();
     status.mockReturnValueOnce(older.promise);
@@ -390,7 +391,7 @@ describe("desktop notification settings", () => {
   });
 
   it("applies an in-flight authorization when an unrelated policy save fails", async () => {
-    const { permissionSubscribed, emitPermissionChanged, status, update } = fixture({
+    const { waitForPermissionSubscription, emitPermissionChanged, status, update } = fixture({
       permission: "not-determined",
       desktopEnabled: true,
       failWrite: true,
@@ -398,8 +399,8 @@ describe("desktop notification settings", () => {
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
     });
+    await waitForPermissionSubscription();
     const awaySwitch = screen.getByRole("switch", { name: "Push only when away" });
-    await permissionSubscribed;
     const before = await status.mock.results[0]!.value;
     const permissionRead = deferred<DesktopNotificationSettings>();
     status.mockReturnValueOnce(permissionRead.promise);
@@ -417,14 +418,19 @@ describe("desktop notification settings", () => {
   });
 
   it("keeps explicit permission when an earlier event finishes during the save", async () => {
-    const { permissionSubscribed, emitPermissionChanged, requestPermission, status, update } =
-      fixture({
-        permission: "not-determined",
-      });
+    const {
+      waitForPermissionSubscription,
+      emitPermissionChanged,
+      requestPermission,
+      status,
+      update,
+    } = fixture({
+      permission: "not-determined",
+    });
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
     });
-    await permissionSubscribed;
+    await waitForPermissionSubscription();
     const before = await status.mock.results[0]!.value;
     const older = deferred<DesktopNotificationSettings>();
     status.mockReturnValueOnce(older.promise);
@@ -449,7 +455,7 @@ describe("desktop notification settings", () => {
   });
 
   it("keeps macOS notifications off until a temporarily unknown permission is verified", async () => {
-    const { permissionSubscribed, emitPermissionChanged, replaceState, status } = fixture({
+    const { waitForPermissionSubscription, emitPermissionChanged, replaceState, status } = fixture({
       permission: "unknown",
       desktopEnabled: true,
       platform: "darwin",
@@ -457,11 +463,11 @@ describe("desktop notification settings", () => {
     const desktopSwitch = await screen.findByRole("switch", {
       name: "Allow desktop notifications",
     });
+    await waitForPermissionSubscription();
     expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
     expect(desktopSwitch.hasAttribute("data-disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
 
-    await permissionSubscribed;
     replaceState({ permission: "authorized" });
     await act(async () => {
       emitPermissionChanged();

@@ -444,8 +444,10 @@ function NotificationSettingsEditor({
         title={tr("settings.notifications.quietHours")}
         target="notifications-quiet-hours"
       >
+        {/* The section already names it: the switch row only says on. */}
         <NotificationSwitch
-          label={tr("settings.notifications.quietHours")}
+          label={tr("settings.notifications.quietHoursOn")}
+          accessibleName={tr("settings.notifications.quietHours")}
           checked={hoursDraft !== null}
           disabled={false}
           error={rowError("quietHours")}
@@ -514,9 +516,12 @@ function NotificationSwitch({
   muted = false,
   error,
   action,
+  accessibleName,
   onChange,
 }: {
   label: string;
+  /** The switch's name where the visible label leans on its section title. */
+  accessibleName?: string;
   checked: boolean;
   disabled: boolean;
   muted?: boolean;
@@ -543,7 +548,8 @@ function NotificationSwitch({
         )}
         {action}
         <Switch
-          aria-labelledby={labelId}
+          aria-labelledby={accessibleName ? undefined : labelId}
+          aria-label={accessibleName}
           checked={checked}
           disabled={disabled}
           onCheckedChange={onChange}

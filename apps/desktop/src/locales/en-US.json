@@ -606,6 +606,7 @@
   "settings.notifications.workerResults": "Worker results",
   "settings.notifications.onlyAway": "Push only when away",
   "settings.notifications.quietHours": "Quiet hours",
+  "settings.notifications.quietHoursOn": "On",
   "settings.notifications.quietInterval": "Time range",
   "settings.notifications.start": "Quiet hours start",
   "settings.notifications.end": "Quiet hours end",

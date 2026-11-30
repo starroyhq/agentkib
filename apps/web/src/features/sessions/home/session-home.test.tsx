@@ -173,7 +173,7 @@ describe("Web home", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("region", { name: home.inProgress })).toBeInTheDocument();
     expect(row(/Fix the login timeout/)).toHaveTextContent("Codex · northstar-api · 2 minutes ago");
-    expect(row(/Fix the login timeout/)).toHaveTextContent(card.waitingApproval);
+    expect(row(/Fix the login timeout/)).toHaveTextContent("Needs you");
     expect(screen.queryByText(home.recentSessions)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Check button accessibility/ })).toBeNull();
   });
@@ -187,7 +187,7 @@ describe("Web home", () => {
     const { showAll } = setup({ wide: false });
     expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     expect(row(/Fix the login timeout/)).toHaveTextContent(
-      `Fix the login timeout${card.waitingApproval} · Codex · northstar-api`,
+      `Fix the login timeout${"Needs you"} · Codex · northstar-api`,
     );
     expect(row(/Check the nightly retries/)).toHaveTextContent(
       `${readStateCopy("en-US").completed} · Codex · 12 minutes ago`,
@@ -268,9 +268,7 @@ describe("Web home", () => {
       completionObserved: false,
     } as never);
     await act(async () => publishSessionInvalidation(fake, "login", ["receipts"]));
-    await waitFor(() =>
-      expect(row(/Fix the login timeout/)).toHaveTextContent(card.waitingApproval),
-    );
+    await waitFor(() => expect(row(/Fix the login timeout/)).toHaveTextContent("Needs you"));
     expect(readPending(scope)).toEqual([]);
   });
 

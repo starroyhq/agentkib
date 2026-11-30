@@ -606,6 +606,7 @@
   "settings.notifications.workerResults": "ワーカーの結果",
   "settings.notifications.onlyAway": "離席中のみ通知",
   "settings.notifications.quietHours": "通知を控える時間帯",
+  "settings.notifications.quietHoursOn": "オン",
   "settings.notifications.quietInterval": "時間範囲",
   "settings.notifications.start": "通知を控える時間帯の開始",
   "settings.notifications.end": "通知を控える時間帯の終了",

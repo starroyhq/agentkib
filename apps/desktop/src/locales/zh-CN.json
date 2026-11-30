@@ -606,6 +606,7 @@
   "settings.notifications.workerResults": "Worker 的结果",
   "settings.notifications.onlyAway": "仅离开电脑时推送",
   "settings.notifications.quietHours": "安静时段",
+  "settings.notifications.quietHoursOn": "开启",
   "settings.notifications.quietInterval": "时间范围",
   "settings.notifications.start": "安静时段开始时间",
   "settings.notifications.end": "安静时段结束时间",

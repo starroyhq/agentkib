@@ -1,7 +1,7 @@
 import { SessionPinnedMark } from "./conversation/catalog/session-row-menu";
 import { useId, type ReactNode } from "react";
 import { IconAction } from "./icon-action";
-import { interactionCardCopy, type InteractionLocale } from "./interaction-model";
+import type { InteractionLocale } from "./interaction-model";
 import { readStateCopy } from "./read-state";
 import { sessionContinuationCopy } from "./session-continuation";
 
@@ -332,12 +332,12 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
 }: HomeSessionListProps<S>) {
   const t = homeSessionCopy(locale);
   const read = readStateCopy(locale);
-  const card = interactionCardCopy(locale);
   const continuation = sessionContinuationCopy(locale);
   const recentId = useId();
   const needLabels: Record<HomeListNeed, string> = {
-    approval: card.waitingApproval,
-    question: card.waitingAnswer,
+    // One word on every client (ruling 2); the card itself says approval or question.
+    approval: continuation.waiting,
+    question: continuation.waiting,
     verify: t.verifyResult,
     delegation: t.delegationPaused,
   };

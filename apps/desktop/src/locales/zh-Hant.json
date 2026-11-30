@@ -606,6 +606,7 @@
   "settings.notifications.workerResults": "Worker 的結果",
   "settings.notifications.onlyAway": "僅離開電腦時推送",
   "settings.notifications.quietHours": "安靜時段",
+  "settings.notifications.quietHoursOn": "開啟",
   "settings.notifications.quietInterval": "時間範圍",
   "settings.notifications.start": "安靜時段開始時間",
   "settings.notifications.end": "安靜時段結束時間",

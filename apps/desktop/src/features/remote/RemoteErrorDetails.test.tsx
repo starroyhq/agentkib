@@ -46,6 +46,18 @@ describe("remote error feedback", () => {
   });
 
   it.each([
+    ["REMOTE_PAIRING_UPDATE_REQUIRED", "Update required"],
+    ["REMOTE_PAIRING_MISMATCH", "Verification mismatch"],
+    ["REMOTE_PAIRING_ATTEMPTS_EXHAUSTED", "Too many attempts"],
+    ["REMOTE_PAIRING_TIMED_OUT", "Pairing timed out"],
+    ["REMOTE_PAIRING_WRONG_CODE", "Incorrect pairing code"],
+  ])("shows only the pairing status for %s", (code, label) => {
+    render(<RemoteErrorDetails error={new Error(`AgentKib command failed: ${code}`)} />);
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.queryByRole("button", { name: tr("errors.details") })).toBeNull();
+  });
+
+  it.each([
     ["REMOTE_PAIRING_INVALID", "pairing"],
     ["REMOTE_CATALOG_TOO_LARGE", "catalogTooLarge"],
   ])("retranslates %s in four languages without replacing the error", async (code, suffix) => {

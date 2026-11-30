@@ -101,6 +101,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject new keys in the host envelope.` | 共享后台未声明目录展示或归属证明能力时，移除各自的主机标记，保留原目录请求。主机与旧后台配合时，远程读仍逐次发出。 | 未声明相应能力的受支持共享后台 | 所有受支持的共享后台都能读取两个标记并经混合版本回归确认后移除。 |
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyEventKinds037` | 对端未声明可解析的事件时，只发 0.37 能读的历史行，保留原分页游标。 | 仍受支持且未声明历史能力的桌面对端，含 0.37 | 所有受支持的控制端均为历史请求声明事件清单，且经混合版本分页测试确认无需无声明格式后移除。 |
 | `packages/backend/src/remote-tls.ts` | `LEGACY_HISTORY_ERROR_CODES` | 已配对电脑的 TLS v1 历史失败保留旧 `error`，细分原因通过可选的 `reason` 传递。 | 支持 TLS v1 的新旧桌面，含 0.36.4 及更早客户端 | 新的桌面协议主版本直接登记细分错误，且所有支持的对端都已迁出 TLS v1 后，移除旧线码和配对映射。 |
+| `packages/backend/src/remote-tls.ts` | `A legacy listener rejects the unknown begin operation` | 把旧共享端拒绝 `pair-begin` 的两个线码投影为「需要更新」。已配对读取与撤销继续使用原有线码。 | 仍支持与 0.37 及更早的共享端继续使用已有授权 | 所有支持的共享端都认识 `pair-begin` 后删除旧拒绝映射。 |
+| `packages/backend/src/remote-agent.ts` | `Reject legacy pairing without affecting the stored grant.` | 明确拒绝旧桌面的新配对请求，沿用现有证书授权和已配对操作。 | 仍支持与使用旧 `pair` 的桌面交换 TLS v1 帧 | 不再需要识别只会旧配对的桌面后移除专用拒绝分支，继续拒绝未知操作。 |
+| `apps/desktop/test/remote-peer-pairing-tls.test.ts` | `legacyFailure` | 通过 TLS 回环验证旧共享端拒绝新配对的两个线码。 | 仍支持与 0.37 及更早的共享端继续使用已有授权 | 移除旧拒绝映射时同步移除这两组兼容用例。 |
 | `apps/desktop/test/remote-tls-native.test.ts` | `readLegacyPeerFrame` | 用 TLS v1 原始响应帧核对旧桌面消费的历史和目录错误字段。 | 仍需和 TLS v1 旧客户端互通的版本 | 不再支持 TLS v1 旧客户端时，随宿主的旧线码映射移除此夹具。 |
 | `packages/backend/src/remote-agent.ts` | `legacyCatalogResponse` | 对未声明 `ifCatalogVersion` 的目录请求保留完整的无版本回包。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 所有受支持的控制端均发送版本协商字段，且混合版本验收通过后移除此分支。 |
 | `apps/desktop/test/remote-read-state.test.ts` | `legacyReply` | 未协商目录版本时保留原目录形状，并由 0.37 控制端解析器验证。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 全部受支持的控制端均发送版本协商字段，混合版本验收通过后移除此夹具。 |

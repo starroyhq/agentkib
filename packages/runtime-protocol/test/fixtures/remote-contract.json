@@ -4166,6 +4166,71 @@
         }
       }
     },
+    "peerPairingAttemptsExhausted": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED"
+          }
+        }
+      }
+    },
+    "peerPairingMismatch": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "REMOTE_PAIRING_MISMATCH"
+          }
+        }
+      }
+    },
+    "peerPairingTimedOut": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "REMOTE_PAIRING_TIMED_OUT"
+          }
+        }
+      }
+    },
+    "peerPairingUpdateRequired": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "REMOTE_PAIRING_UPDATE_REQUIRED"
+          }
+        }
+      }
+    },
+    "peerPairingWrongCode": {
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "REMOTE_PAIRING_WRONG_CODE"
+          }
+        }
+      }
+    },
     "pendingLimit": {
       "http": {
         "status": 429,

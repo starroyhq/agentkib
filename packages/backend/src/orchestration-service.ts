@@ -124,6 +124,8 @@ import {
   reasonCode,
   ACCESS_REASONS,
   offlineState,
+  observedTurn,
+  visibleWorkerLimit,
   workerCommands,
   workerIsRunning,
   workerLimit,
@@ -403,26 +405,6 @@ function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): num
     return parts?.length ? visibleParts(parts) : sources.length > 0;
   }).length;
   return held + queued;
-}
-
-function observedTurn(live: Record<string, unknown> | null): string | null {
-  const external = codexExternalTurn(live);
-  const turnId =
-    live?.turnId ??
-    external?.turnId ??
-    (typeof external?.startedAt === "string" && Number.isFinite(Date.parse(external.startedAt))
-      ? `external:${external.startedAt}`
-      : null);
-  if (
-    !live ||
-    workerStatus(live) !== "running" ||
-    live.activity === "compacting" ||
-    live.reason === "claude-terminal-permission-unconfirmed" ||
-    (Array.isArray(live.approvals) && live.approvals.length > 0) ||
-    (Array.isArray(live.questions) && live.questions.length > 0)
-  )
-    return null;
-  return typeof turnId === "string" && turnId ? turnId : null;
 }
 
 export class OrchestrationService {
@@ -2365,7 +2347,7 @@ export class OrchestrationService {
   async #healthView(lane: Lane, live: Record<string, unknown> | null) {
     if (!this.#inAssignedWorkspace(lane, live)) return {};
     const watch = this.#workerWatch.get(lane.id);
-    const limit = workerLimit(live);
+    const limit = visibleWorkerLimit(live, Date.now());
     const offline =
       offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
     const turnId = offline || limit ? null : observedTurn(live);
@@ -2389,7 +2371,7 @@ export class OrchestrationService {
       progress?.turnId === turnId &&
       observed &&
       observedTurn(observed) === turnId &&
-      !workerLimit(observed) &&
+      !visibleWorkerLimit(observed, now) &&
       !offlineState(observed) &&
       this.#inAssignedWorkspace(lane, observed) &&
       workerCommands(observed)?.length === 0 &&

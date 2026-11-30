@@ -706,15 +706,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         results: [],
       },
       {
-        label: "a failed terminal result",
-        preceding: [],
-        invalid: {
-          type: "result",
-          subtype: "error_during_execution",
-          is_error: true,
-          errors: ["synthetic failure"],
-        },
-        reason: "Claude turn failed: synthetic failure",
+        label: "an unrequested turn after a failed native result",
+        preceding: [
+          {
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["synthetic failure"],
+          },
+        ],
+        invalid: cliFrame({ message: { content: [{ type: "text", text: "unrequested" }] } }),
+        reason: "claude-unrequested-turn: Claude assistant frame outside an active turn",
         results: [false],
       },
     ])(
@@ -837,7 +839,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(runner.snapshot().reason).toBe("claude-protocol-violation: synthetic failure");
     }, 40_000);
 
-    it("leaves the failures that are not the CLI's output without a code", async () => {
+    it("preserves native failure and process errors without a protocol code", async () => {
       const failed = fake({
         onUser: [
           { type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom"] },
@@ -846,8 +848,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const a = runnerFor(failed);
       await send(failed, a.runner).catch(() => undefined);
-      await settle(a.runner, "outcome-unknown");
-      expect(a.runner.snapshot().reason).toBe("Claude turn failed: boom");
+      await settle(a.runner, "idle");
+      expect(a.runner.snapshot()).toMatchObject({
+        reason: "Claude turn failed: boom",
+        lastOutcome: "failed",
+        sendEnabled: true,
+      });
 
       const exited = fake({ onUser: [{ __exit: true }] });
       const b = runnerFor(exited);

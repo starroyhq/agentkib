@@ -8,14 +8,19 @@ import {
   readPendingManagedCommands,
   withManagedLedgerReader,
 } from "../../managed-ledger";
+import type { UsageLimitHit } from "../../usage-limit";
 import type { bindControlReceipt } from "../../sessions/control-receipts";
 import { claudeCommandKind } from "./claude-command-fences";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
 import { terminationCodeOf } from "./claude-frame-policy";
 import { validClaudeDeviceId } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
+import type { ClaudeRunnerSnapshot } from "./claude-managed-runner";
 import { uuidPattern } from "./claude-quit-evidence";
-import { readClaudeManagedCompletion } from "./claude-terminal-turn-evidence";
+import {
+  readClaudeManagedCompletion,
+  readClaudeManagedFailure,
+} from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 import { restrictClaudeLiveControls } from "./claude-reconciliation-state";
 
@@ -50,6 +55,36 @@ export function readClaudeReconcileRequest(value: Record<string, unknown>, bootI
 
 export const ORPHANED_CLAUDE_COMMAND = "orphaned-claude-command";
 
+/** An idle runner can still carry the previous request's result after a failed write. */
+export function completedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): boolean {
+  const { status, turnId, terminalResult, lastOutcome, exitedForegroundTurnId } = snapshot;
+  if (!turnId || exitedForegroundTurnId === turnId) return false;
+  if (terminalResult) return terminalResult.turnId === turnId;
+  return status === "idle" && lastOutcome === "cancelled";
+}
+
+export function unresolvedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): string | undefined {
+  if (snapshot.exitedForegroundTurnId) return snapshot.exitedForegroundTurnId;
+  if (snapshot.status === "outcome-unknown" && snapshot.terminalResult?.turnId !== snapshot.turnId)
+    return snapshot.turnId;
+}
+
+const legacyForegroundResult =
+  /^claude-protocol-violation: Claude result with unresolved foreground tasks(?: \(Claude Code [\d.]+, newer than the [\d.]+ AgentKib verified\))?$/;
+
+function failedForegroundTurn(record: ClaudeRecord): string | undefined {
+  const { status, turnId, reason, turnOrigin } = record.snapshot;
+  return !record.fresh &&
+    status === "outcome-unknown" &&
+    turnOrigin === "host" &&
+    typeof turnId === "string" &&
+    uuidPattern.test(turnId) &&
+    typeof reason === "string" &&
+    legacyForegroundResult.test(reason)
+    ? turnId
+    : undefined;
+}
+
 /** The runner records this only after the owned process tree has stopped. */
 export type ClaudeSteeringRecovery = { version: 1; inputIds: string[] };
 
@@ -67,7 +102,8 @@ function confirmedSteeringInputs(record: ClaudeRecord | null): string[] | undefi
   if (record?.snapshot.status !== "outcome-unknown") return;
   const { steeringRecovery, pendingSteeringIds, reason } = record.snapshot;
   if (
-    terminationCodeOf(reason) !== "claude-unrequested-turn" ||
+    (terminationCodeOf(reason) !== "claude-unrequested-turn" &&
+      reason !== "claude-steering-start-unconfirmed") ||
     !steeringRecovery ||
     typeof steeringRecovery !== "object" ||
     !("version" in steeringRecovery) ||
@@ -249,7 +285,7 @@ export function claudeHasColdRecovery(
   if (!record || record.released || process.platform === "win32") return false;
   const steer = record.snapshot.pendingSteeringIds;
   if (Array.isArray(steer) && steer.length > 0) return false;
-  if (verifiedHandoverCandidate(record)) return true;
+  if (failedForegroundTurn(record) || verifiedHandoverCandidate(record)) return true;
   return readPendingManagedCommands(dataDir, record.id).some(({ evidence }) =>
     coldOrphanedReceipt(evidence, record, bootId),
   );
@@ -384,6 +420,7 @@ export async function reconcileColdClaudeSession(
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
+    onFailedTurn?: (turnId: string, usageLimit?: UsageLimitHit) => void;
   },
 ): Promise<boolean> {
   const { dataDir, reconcileId, runtimeBootId, steeringOnly, current, transcript, verifyNoOwner } =
@@ -395,7 +432,14 @@ export async function reconcileColdClaudeSession(
     (!reconcileId || !steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record))
   )
     return false;
-  const turnId = verifiedHandoverCandidate(record);
+  const failedTurnId =
+    !steeringOnly &&
+    !(
+      Array.isArray(record.snapshot.pendingSteeringIds) && record.snapshot.pendingSteeringIds.length
+    )
+      ? failedForegroundTurn(record)
+      : undefined;
+  const turnId = failedTurnId ?? verifiedHandoverCandidate(record);
   const pending = () => managedSessionHasPendingCommands(dataDir, record.id);
   const pendingSteer = record.snapshot.pendingSteeringIds;
   const orphaned =
@@ -406,14 +450,20 @@ export async function reconcileColdClaudeSession(
       coldOrphanedReceipt(evidence, record, runtimeBootId),
     );
   if (
-    claudeReconcileBlockReason(record, orphaned) ||
-    (!reconcileId && !orphaned && (!turnId || pending()))
+    (!failedTurnId && claudeReconcileBlockReason(record, orphaned)) ||
+    (!reconcileId && !orphaned && (!turnId || (!failedTurnId && pending())))
   )
     return false;
 
   const file = turnId ? transcript() : null;
+  const failure =
+    file && failedTurnId
+      ? await readClaudeManagedFailure(file, record.nativeId, failedTurnId)
+      : undefined;
+  if (failedTurnId && !failure) return false;
   const proof =
-    file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null;
+    failure?.version ??
+    (file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null);
   if (
     !proof &&
     !orphaned &&
@@ -429,12 +479,12 @@ export async function reconcileColdClaudeSession(
   )
     return false;
   if (
-    reconcileId || orphaned
+    reconcileId || orphaned || failure
       ? !retireOrphanedCommands(dataDir, record, {
           excludeId: reconcileId,
           steeringIds,
           steeringOnly,
-          runtimeBootId: orphaned && !reconcileId ? runtimeBootId : undefined,
+          runtimeBootId: (orphaned || failure) && !reconcileId ? runtimeBootId : undefined,
           preparedScheduleIds: steeringOnly ? undefined : options.preparedScheduleIds,
           completedTurnId: proof ? turnId : undefined,
         })
@@ -448,9 +498,27 @@ export async function reconcileColdClaudeSession(
     record.snapshot,
     proof ? (turnId ?? null) : null,
   );
+  delete settled.exitedForegroundTurnId;
+  if (failure && failedTurnId) {
+    settled.lastOutcome = "failed";
+    options.onFailedTurn?.(failedTurnId, failure.usageLimit);
+  }
   if (steeringIds) {
     delete settled.pendingSteeringIds;
     delete settled.steeringRecovery;
+    const opener = record.snapshot.turnId;
+    const result = record.snapshot.terminalResult;
+    if (
+      typeof opener === "string" &&
+      record.completedRequests.includes(opener) &&
+      result &&
+      typeof result === "object" &&
+      "turnId" in result &&
+      result.turnId === opener
+    ) {
+      settled.turnId = opener;
+      settled.lastOutcome = record.snapshot.lastOutcome;
+    }
   }
   record.snapshot =
     record.snapshot.status === "idle"

@@ -45,6 +45,7 @@ import {
 } from "./claude-command-fences";
 import {
   claudeHasColdRecovery,
+  completedClaudeRunnerTurn,
   claudeReconcileBlockReason,
   claudeReconcileUnavailableReason,
   hasOtherPendingClaudeReceipts,
@@ -54,6 +55,7 @@ import {
   retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
   supportsClaudeReconcile,
+  unresolvedClaudeRunnerTurn,
 } from "./claude-reconcile";
 import {
   ClaudeReconciliationState,
@@ -1596,13 +1598,7 @@ export class ClaudeManagedReadOwner {
         const turnId = snapshot.turnId;
         const quitting = this.#quitInterruptions.get(id) === turnId;
         let completed = false;
-        if (
-          (snapshot.status === "idle" ||
-            (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
-          typeof turnId === "string" &&
-          turnId.length > 0 &&
-          !current.completedRequests.includes(turnId)
-        ) {
+        if (completedClaudeRunnerTurn(snapshot) && !current.completedRequests.includes(turnId)) {
           try {
             current.fingerprint = this.#targetFingerprint(current.nativeId, current.workspace);
             const { title, localTitle } = this.#hostState.read(id);
@@ -1627,8 +1623,9 @@ export class ClaudeManagedReadOwner {
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
-        if (snapshot.status === "outcome-unknown" && snapshot.turnId)
-          this.#hostState.complete(id, snapshot.turnId, {
+        const unresolvedTurn = unresolvedClaudeRunnerTurn(snapshot);
+        if (unresolvedTurn)
+          this.#hostState.complete(id, unresolvedTurn, {
             success: false,
             usage: null,
             unknown: true,
@@ -4570,6 +4567,14 @@ export class ClaudeManagedReadOwner {
         JSON.stringify(this.#load(id)) === JSON.stringify(record),
       transcript: () =>
         this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+      onFailedTurn: (turnId, limit) =>
+        this.#hostState.complete(id, turnId, {
+          success: false,
+          usage: null,
+          usageLimit:
+            limit && (limit.resetsAt === null || limit.resetsAt > Date.now()) ? limit : null,
+          autoContinue: false,
+        }),
       verifyNoOwner: () =>
         steeringOnly
           ? ensureNoWindowsClaudeRecoveryOwner(this.environment, record.nativeId)
@@ -4992,13 +4997,7 @@ export class ClaudeManagedReadOwner {
       const snapshot = runner.snapshot();
       if (runner.hasWorker) observations = snapshot.subagents;
       const turnId = snapshot.turnId;
-      if (
-        (snapshot.status === "idle" ||
-          (snapshot.status === "starting" && snapshot.terminalResult?.turnId === turnId)) &&
-        typeof turnId === "string" &&
-        turnId.length > 0 &&
-        !record.completedRequests.includes(turnId)
-      ) {
+      if (completedClaudeRunnerTurn(snapshot) && !record.completedRequests.includes(turnId)) {
         // The runner records the content fingerprint on completion. Replaying its
         // snapshot here must not hash the transcript again or grant write authority.
         record.completedRequests.push(turnId, ...(snapshot.terminalResult?.steeringIds ?? []));

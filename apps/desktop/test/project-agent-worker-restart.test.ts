@@ -137,6 +137,33 @@ describe("Project Agent Worker restart", () => {
     },
   );
 
+  it.each(["worker-restart-not-ready", "worker-restart-native-input-pending"])(
+    "returns the Claude restart refusal %s without dispatching",
+    async (reason) => {
+      const f = fixture("claude-code");
+      const service = f.open();
+      await assign(service);
+      f.restart.mockResolvedValueOnce({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+      const reply = await restart(service);
+      expect(reply).toEqual({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        requestId: expect.any(String),
+        reason,
+      });
+      expect(f.restart).toHaveBeenCalledOnce();
+      expect(f.restart.mock.calls[0]?.[0].requestId).toBe(reply.requestId);
+      expect(service.status(owner.sessionId)?.records.some(({ kind }) => kind === "restart")).toBe(
+        false,
+      );
+      expect(f.sent).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["claude-code", "terminal", "claude-follower"],
     ["codex", "external", "codex-follower"],

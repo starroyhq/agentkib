@@ -2727,6 +2727,8 @@ abstract final class AgentKibRemoteContract {
     "workerTerminalDisconnected": "worker-terminal-disconnected",
     "workerRestartFailed": "worker-restart-failed",
     "workerRestartInProgress": "worker-restart-in-progress",
+    "workerRestartNativeInputPending": "worker-restart-native-input-pending",
+    "workerRestartNotReady": "worker-restart-not-ready",
     "workerRestartOutcomeUnknown": "worker-restart-outcome-unknown",
     "workerRestartRateLimit": "worker-restart-rate-limit",
     "workerRestartUnsupported": "worker-restart-unsupported",
@@ -8036,6 +8038,26 @@ abstract final class AgentKibRemoteContract {
     "workerRestartInProgress": {
       "code": "worker-restart-in-progress",
       "retry": "after-backoff",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerRestartNativeInputPending": {
+      "code": "worker-restart-native-input-pending",
+      "retry": "after-backoff",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerRestartNotReady": {
+      "code": "worker-restart-not-ready",
+      "retry": "after-refresh",
       "http": {
         "status": 409,
       },

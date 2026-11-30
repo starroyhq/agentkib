@@ -9,7 +9,6 @@ import {
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
-import { ClaudeTurnFailure } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
 import {
   AUTO_CONTINUE_TEXT,
   armUsageLimit,
@@ -227,18 +226,25 @@ describe("a managed Claude turn that meets the usage limit", () => {
     expect(state.usageLimit).toMatchObject({ resetsAt: resetsAt * 1000, kind: "weekly" });
   });
 
-  it("keeps a sub-agent's limit and every other failure as they were", () => {
+  it("does not classify an ordinary failed turn as an account limit", () => {
     const sub = running();
     sub.frame(rejection(info(resetsAt), "toolu_agent"));
-    expect(() => sub.frame(limitedResult({ api_error_status: 500, result: "API Error: 500" }))).toThrow(
-      ClaudeTurnFailure,
-    );
     const other = running();
     // An allowed event says nothing about this turn.
-    other.frame({ type: "rate_limit_event", rate_limit_info: info(resetsAt, "five_hour", "allowed") });
-    expect(() => other.frame(limitedResult({ api_error_status: 500, result: "API Error: 500" }))).toThrow(
-      "Claude turn failed: API Error: 500",
-    );
+    other.frame({
+      type: "rate_limit_event",
+      rate_limit_info: info(resetsAt, "five_hour", "allowed"),
+    });
+    for (const state of [sub, other]) {
+      state.frame(limitedResult({ api_error_status: 500, result: "API Error: 500" }));
+      expect(state.snapshot()).toMatchObject({
+        status: "idle",
+        sendEnabled: true,
+        lastOutcome: "failed",
+        reason: "Claude turn failed: API Error: 500",
+      });
+      expect(state.usageLimit).toBeNull();
+    }
   });
 });
 

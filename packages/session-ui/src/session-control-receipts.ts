@@ -18,7 +18,11 @@ import {
 } from "@agentkib/web-client";
 import { sessionControlRefusalReason, type SessionControlPending } from "./session-control";
 import { sessionQueuePanel } from "./agents/session-queue";
-import { readPending, type PendingControl } from "./conversation/sessions/pending-controls";
+import {
+  forgetPending,
+  readPending,
+  type PendingControl,
+} from "./conversation/sessions/pending-controls";
 import type { useInteractionOutcomes } from "./interaction-outcomes";
 import { retryBusyRead } from "./session-read-retry";
 
@@ -299,7 +303,7 @@ export async function reconcileControlReceipt(
   scope: string,
   entry: PendingControl,
   current: () => boolean,
-  record: ReturnType<typeof useInteractionOutcomes>["record"],
+  record?: ReturnType<typeof useInteractionOutcomes>["record"],
 ) {
   const result = await readPendingControlReceipt(client, entry).catch((error: unknown) => {
     if (
@@ -316,16 +320,18 @@ export async function reconcileControlReceipt(
   if (
     !result ||
     (result.status !== "accepted" && result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) ||
+    (result.sessionId != null && result.sessionId !== entry.sessionId) ||
+    (result.operation != null && result.operation !== entry.kind) ||
     (result.turnId != null && result.turnId !== entry.interaction.turnId) ||
     (entry.runtimeBootId &&
       "runtimeBootId" in result &&
       result.runtimeBootId &&
       result.runtimeBootId !== entry.runtimeBootId)
   ) {
-    record(entry, "unconfirmed");
+    record?.(entry, "unconfirmed");
     return;
   }
-  record(entry, result.status === "accepted" ? "accepted" : undefined);
+  forgetPending(scope, entry.requestId, result.status);
   return result;
 }
 

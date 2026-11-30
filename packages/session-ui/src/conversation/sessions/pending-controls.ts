@@ -65,15 +65,21 @@ const pendingLimit = 100;
 const abandonedLimit = 100;
 export const ABANDONED_PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 type StoredPendingControl = PendingControl & { createdAt: number; abandonedAt?: number };
-const listeners = new Set<() => void>();
-export function subscribePending(listener: () => void) {
+export type PendingInteractionSettlement = {
+  scope: string;
+  entry: PendingControl;
+  outcome: "accepted" | undefined;
+};
+type PendingListener = (settlement?: PendingInteractionSettlement) => void;
+const listeners = new Set<PendingListener>();
+export function subscribePending(listener: PendingListener) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
-function changed() {
-  for (const listener of listeners) listener();
+function changed(settlement?: PendingInteractionSettlement) {
+  for (const listener of listeners) listener(settlement);
 }
 export function pendingScope(origin: string, deviceId: string): string {
   return `${sessionPendingStoragePrefix}${JSON.stringify([origin || window.location.origin, deviceId])}`;
@@ -245,14 +251,26 @@ export function rememberPending(scope: string, pending: PendingControl): void {
   changed();
 }
 
-export function forgetPending(scope: string, requestId: string): void {
+export function forgetPending(
+  scope: string,
+  requestId: string,
+  status?: "accepted" | "not-dispatched",
+): void {
   const entries = readStored(scope);
-  const remaining = entries.filter(
-    (entry) => entry.requestId !== requestId || entry.abandonedAt !== undefined,
+  const entry = entries.find(
+    (item) => item.requestId === requestId && item.abandonedAt === undefined,
   );
-  if (remaining.length === entries.length) return;
-  writeStored(scope, remaining);
-  changed();
+  if (!entry) return;
+  writeStored(
+    scope,
+    entries.filter((item) => item !== entry),
+  );
+  // Publish the proof with the storage change, whoever completes the read first.
+  changed(
+    entry.interaction && status
+      ? { scope, entry, outcome: status === "accepted" ? "accepted" : undefined }
+      : undefined,
+  );
 }
 
 export function abandonPending(scope: string, requestId: string): boolean {

@@ -8,7 +8,7 @@ import {
   readPendingControlReceipt,
   reconcileControlReceipt,
 } from "../../../../../packages/session-ui/src/session-control-receipts";
-import { pendingScope, rememberPending } from "@agentkib/session-ui";
+import { pendingScope, readPending, rememberPending, subscribePending } from "@agentkib/session-ui";
 
 afterEach(cleanup);
 
@@ -62,6 +62,7 @@ it.each([
 it.each([
   ["unrecognized phase", { status: "queued" }, "unconfirmed"],
   ["another turn", { status: "not-dispatched", turnId: "different-turn" }, "unconfirmed"],
+  ["another runtime", { status: "accepted", runtimeBootId: "other-boot" }, "unconfirmed"],
   ["matched refusal", { status: "not-dispatched" }, undefined],
   ["matched acceptance", { status: "accepted" }, "accepted"],
 ] as const)(
@@ -71,6 +72,7 @@ it.each([
       ...pending,
       kind: "approve",
       interaction: { requestId: 17, turnId: "turn" },
+      runtimeBootId: "boot",
     } as const;
     const scope = pendingScope("", "receipt-proof");
     const response = { ...accepted, operation: entry.kind, turnId: "turn", ...patch };
@@ -78,15 +80,30 @@ it.each([
     const request = vi.fn();
     const client = { receipt, request } as unknown as WebClient;
     const record = vi.fn();
+    const changed = vi.fn();
     rememberPending(scope, entry);
+    const unsubscribe = subscribePending(changed);
     try {
       await expect(
         reconcileControlReceipt(client, scope, entry, () => true, record),
       ).resolves.toEqual(outcome === "unconfirmed" ? undefined : response);
-      expect(record).toHaveBeenCalledExactlyOnceWith(entry, outcome);
+      if (outcome === "unconfirmed") {
+        expect(record).toHaveBeenCalledExactlyOnceWith(entry, outcome);
+        expect(changed).not.toHaveBeenCalled();
+        expect(readPending(scope)).toMatchObject([entry]);
+      } else {
+        expect(record).not.toHaveBeenCalled();
+        expect(changed).toHaveBeenCalledExactlyOnceWith({
+          scope,
+          entry: expect.objectContaining(entry),
+          outcome,
+        });
+        expect(readPending(scope)).toEqual([]);
+      }
       expect(receipt).toHaveBeenCalledExactlyOnceWith(entry.requestId);
       expect(request).not.toHaveBeenCalled();
     } finally {
+      unsubscribe();
       sessionStorage.removeItem(scope);
     }
   },

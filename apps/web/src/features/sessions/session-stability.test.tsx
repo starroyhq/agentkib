@@ -4,13 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Access,
   Approval,
+  ControlReceipt,
   ConversationCatalog,
   ConversationEventPage,
   Live,
   SessionSettings,
   UserQuestionRequest,
 } from "@agentkib/web-client";
-import { pendingScope, readPending, rememberPending, catalogCopy } from "@agentkib/session-ui";
+import {
+  catalogCopy,
+  pendingScope,
+  readPending,
+  rememberPending,
+  subscribePending,
+} from "@agentkib/session-ui";
 import { WebApplication, makeRouter } from "@/router";
 import { TestSseConnection } from "@/sse-test-fixture";
 import userEvent from "@testing-library/user-event";
@@ -467,6 +474,100 @@ it("refreshes HTTP access on focus without replacing the current session stream"
 });
 
 describe("control outcome recovery", () => {
+  it.each(["accepted", "not-dispatched"] as const)(
+    "applies a late %s to its detail card when the mounted home settles it first",
+    async (status) => {
+      const server = createServer({
+        ...idleLive,
+        status: "awaiting-approval",
+        turnId: approval.turnId,
+        sendEnabled: false,
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        runtimeBootId: "runtime",
+        approvals: [approval],
+        questions: [question],
+      });
+      const scope = pendingScope("", "browser");
+      const keep = (kind: "approve" | "answer", item: Approval | UserQuestionRequest) => {
+        const requestId = crypto.randomUUID();
+        rememberPending(scope, {
+          requestId,
+          sessionId: "session",
+          kind,
+          runtimeBootId: "runtime",
+          interaction: { requestId: item.requestId, turnId: item.turnId },
+        });
+        return requestId;
+      };
+      const approvalId = keep("approve", approval);
+      const questionId = keep("answer", question);
+      await openSession();
+      const approvalCard = () => within(screen.getByRole("region", { name: "等待审批" }));
+      const questionCard = () => within(screen.getByRole("region", { name: "有问题待回答" }));
+      expect(await approvalCard().findByText("结果未确认")).toBeVisible();
+      fireEvent.click(approvalCard().getByRole("button", { name: "下一项" }));
+      expect(await questionCard().findByText("结果未确认")).toBeVisible();
+      fireEvent.click(questionCard().getByRole("button", { name: "上一项" }));
+
+      const terminal: ControlReceipt = {
+        found: true,
+        requestId: approvalId,
+        sessionId: "session",
+        operation: "approve",
+        runtimeBootId: "runtime",
+        turnId: approval.turnId,
+        status,
+        completionObserved: false,
+      };
+      const original = server.fetcher.getMockImplementation()!;
+      let holdDetail = true;
+      let finishDetail!: (response: Response) => void;
+      const detailReply = new Promise<Response>((resolve) => (finishDetail = resolve));
+      let detailReading!: () => void;
+      const detailRead = new Promise<void>((resolve) => (detailReading = resolve));
+      server.fetcher.mockImplementation((input, init) => {
+        if (!String(input).endsWith(`/requests/${approvalId}`)) return original(input, init);
+        if (!holdDetail) return Promise.resolve(json(terminal));
+        holdDetail = false;
+        detailReading();
+        return detailReply;
+      });
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      await act(async () => {
+        // Focus starts detail readback. Home only reads in response to receipt invalidation.
+        refocusWindow();
+        await detailRead;
+      });
+      let removed!: () => void;
+      const homeSettled = new Promise<void>((resolve) => (removed = resolve));
+      const unsubscribe = subscribePending(() => {
+        if (!readPending(scope).some((entry) => entry.requestId === approvalId)) removed();
+      });
+      try {
+        await act(async () => {
+          invalidateReceipts();
+          await homeSettled;
+        });
+        expect(approvalCard().queryByText("结果未确认")).not.toBeInTheDocument();
+        if (status === "accepted") {
+          expect(approvalCard().getByText("已处理")).toBeVisible();
+          expect(approvalCard().queryByRole("button", { name: "允许" })).not.toBeInTheDocument();
+        } else {
+          expect(approvalCard().getByRole("button", { name: "允许" })).toBeEnabled();
+        }
+      } finally {
+        unsubscribe();
+        await act(async () => finishDetail(json(terminal)));
+      }
+
+      fireEvent.click(approvalCard().getByRole("button", { name: "下一项" }));
+      expect(questionCard().getByText("结果未确认")).toBeVisible();
+      expect(readPending(scope).map((entry) => entry.requestId)).toEqual([questionId]);
+      expect(server.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+    },
+  );
+
   it("reads the original unknown send while allowing a fresh submission", async () => {
     const server = createServer();
     const sends: Array<{ requestId: string; text: string }> = [];

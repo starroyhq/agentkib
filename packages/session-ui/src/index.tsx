@@ -465,6 +465,7 @@ export {
   completedForkReceipt,
   dispatchSessionAction,
   readPendingControlReceipt,
+  reconcileControlReceipt,
   settingsNoticeGroup,
   verifySettingsWrite,
 } from "./session-control-receipts";

@@ -51,6 +51,7 @@ import {
   rememberPending,
   subscribePending,
   type PendingControl,
+  type PendingInteractionSettlement,
 } from "./pending-controls";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
@@ -591,8 +592,10 @@ export function useSessionController<Words extends ControllerWords>(
     reset: resetOutcomeDrafts,
   } = useOutcomeDrafts(messageValue, historyReferencesValue, setMessage, setHistoryReferences);
   useEffect(() => {
-    const update = () => {
+    const update = (settled?: PendingInteractionSettlement) => {
       if (pendingScopeKey !== durableScope.current) return;
+      if (settled && settled.scope === pendingScopeKey)
+        recordInteractionOutcome(settled.entry, settled.outcome);
       try {
         const pending = pendingScopeKey ? readPending(pendingScopeKey) : [];
         durablePending.current = pending;
@@ -605,7 +608,7 @@ export function useSessionController<Words extends ControllerWords>(
     };
     update();
     return subscribePending(update);
-  }, [pendingScopeKey, pruneOutcomeDrafts]);
+  }, [pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome]);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
   // for automatic host reconciliation and never auto-replay.
   const blocksOutcome = useCallback(
@@ -1086,7 +1089,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
-            forgetPending(scope, entry.requestId);
+            if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
               resolvedSelected = entry.sessionId;

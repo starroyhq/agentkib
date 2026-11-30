@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { lstatSync, type BigIntStats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isReparseOrSymlink } from "../../native-files";
 import { historyReadResult } from "../../read-state-history";
@@ -87,14 +95,42 @@ function matchesVersion(file: BigIntStats, proof: ClaudeQuitTranscriptProof): bo
   );
 }
 
-/** The async digest was checked before this final synchronous send guard. */
+function digest(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Recheck at most 64 KiB just before stdin dispatch, even on coarse-timestamp filesystems. */
 export function matchesClaudeQuitTranscriptVersion(
   transcript: string,
   proof: ClaudeQuitTranscriptProof,
 ): boolean {
   try {
     const file = lstatSync(transcript, { bigint: true });
-    return matchesVersion(file, proof) && !isReparseOrSymlink(transcript, file);
+    if (!matchesVersion(file, proof) || isReparseOrSymlink(transcript, file)) return false;
+    const fd = openSync(
+      transcript,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      if (!matchesVersion(fstatSync(fd, { bigint: true }), proof)) return false;
+      const bytes = Buffer.allocUnsafe(Math.min(TAIL_BYTES, proof.offset));
+      const start = proof.offset - bytes.length;
+      let filled = 0;
+      while (filled < bytes.length) {
+        const count = readSync(fd, bytes, filled, bytes.length - filled, start + filled);
+        if (!count) return false;
+        filled += count;
+      }
+      if (
+        digest(bytes) !== proof.tailDigest ||
+        !matchesVersion(fstatSync(fd, { bigint: true }), proof)
+      )
+        return false;
+      const current = lstatSync(transcript, { bigint: true });
+      return matchesVersion(current, proof) && !isReparseOrSymlink(transcript, current);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -160,7 +196,7 @@ async function readRange(
 async function tailDigest(log: SessionLogSnapshot, budget: ClaudeInputReadBudget, offset: number) {
   const length = Math.min(TAIL_BYTES, offset);
   const bytes = await readRange(log, budget, offset - length, length);
-  return bytes && createHash("sha256").update(bytes).digest("hex");
+  return bytes && digest(bytes);
 }
 
 async function checkpoint(

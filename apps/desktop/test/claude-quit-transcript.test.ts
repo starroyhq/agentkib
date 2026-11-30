@@ -4,6 +4,7 @@ import {
   appendFileSync,
   closeSync,
   ftruncateSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -12,6 +13,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import * as syncFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -30,6 +32,11 @@ import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agent
 import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
 
 const MiB = 1024 * 1024;
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof syncFs>();
+  return { ...fs, readSync: vi.fn(fs.readSync) };
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -140,6 +147,18 @@ it("proves an open turn beyond the 4 MiB tail without reading the 1152 MiB prefi
   expect(reads.reduce((sum, { length }) => sum + length, 0)).toBe(
     sessionLogs.SESSION_LOG_BLOCK_BYTES,
   );
+  const dispatchReads = vi.mocked(syncFs.readSync).mockClear();
+  expect(matchesClaudeQuitTranscriptVersion(f.file, observation!.proof)).toBe(true);
+  expect(dispatchReads).toHaveBeenCalledWith(
+    expect.any(Number),
+    expect.any(Buffer),
+    0,
+    sessionLogs.SESSION_LOG_BLOCK_BYTES,
+    observation!.proof.offset - sessionLogs.SESSION_LOG_BLOCK_BYTES,
+  );
+  expect(dispatchReads.mock.results.reduce((sum, result) => sum + Number(result.value), 0)).toBe(
+    sessionLogs.SESSION_LOG_BLOCK_BYTES,
+  );
 });
 
 it("anchors a flushed append at the old offset and verifies the new checkpoint", async () => {
@@ -232,6 +251,22 @@ it("retains only an unknown checkpoint for an admission mark from an old file", 
   const observation = await f.observe(old);
   expect(observation?.state).toBe("unknown");
   expect(await verifyClaudeQuitTranscript(f.file, observation!.proof)).toBe(true);
+});
+
+it("rejects a changed tail at dispatch even when the file version fields match", async () => {
+  const f = fixture();
+  const before = await f.openTurn();
+  const rewritten = readFileSync(f.file, "utf8").replace("Synthetic", "Different");
+  writeFileSync(f.file, rewritten);
+  const file = lstatSync(f.file, { bigint: true });
+  // Simulate a filesystem reporting identical timestamps for the in-place write.
+  const proof = {
+    ...before.proof,
+    mtimeNs: String(file.mtimeNs),
+    ctimeNs: String(file.ctimeNs),
+  };
+  expect(await verifyClaudeQuitTranscript(f.file, proof)).toBe(false);
+  expect(matchesClaudeQuitTranscriptVersion(f.file, proof)).toBe(false);
 });
 
 it("checks the old-offset digest even when the transcript grew on the same inode", async () => {

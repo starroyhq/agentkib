@@ -61,14 +61,12 @@ it.each([
     connectionType = "same-origin";
     pairingMode = "confirmation";
     const view = render(<PairingPage />);
-    for (const key of ["connect", "pairTitle", "pairInfo", "scope", "pending"] as const) {
+    for (const key of ["connect", "pairTitle", "scope", "pending"] as const) {
       for (const node of screen.getAllByText(dictionaries[value][key])) {
         expect(node, key).toHaveTextContent(app);
       }
     }
-    expect(screen.getByText(dictionaries[value].pairInfo).textContent).not.toMatch(
-      /八位|8\s*(?:位|桁)|8-digit/i,
-    );
+    expect(screen.queryByText(dictionaries[value].pairInfo)).toBeNull();
     expect(view.container.textContent).not.toMatch(/桌面|デスクトップ|\bdesktop\b/i);
     accessStatus = "pending";
     view.rerender(<PairingPage />);
@@ -92,10 +90,8 @@ it.each(Object.keys(codePairingCopy) as Locale[])(
     pairingMode = "code";
     render(<PairingPage />);
     expect(screen.getByRole("heading", { name: codePairingCopy[value].title })).toBeVisible();
-    expect(screen.getByText(codePairingCopy[value].info)).toBeVisible();
-    expect(screen.getByText(codePairingCopy[value].info).textContent).not.toMatch(
-      /八位|8\s*(?:位|桁)|8-digit|一次性|one-time|使い捨て/i,
-    );
+    // The heading says what to do; no second line repeats it.
+    expect(screen.queryByText(codePairingCopy[value].info)).toBeNull();
     expect(screen.getByText(codePairingCopy[value].scope)).toBeVisible();
     expect(screen.getByText(codePairingCopy[value].safety)).toBeVisible();
     const code = screen.getByLabelText(codePairingCopy[value].code);
@@ -118,7 +114,7 @@ it.each(["legacy", "lan", "confirmation"])("keeps the %s pairing boundary", (mod
 });
 
 it.each(Object.keys(pairingErrorCopy) as Locale[])(
-  "shows actionable pairing errors and a reconnect action in %s",
+  "shows a short pairing error with the submit button as its one action in %s",
   (value) => {
     locale = value;
     pairingMode = "code";
@@ -134,10 +130,19 @@ it.each(Object.keys(pairingErrorCopy) as Locale[])(
       "aria-invalid",
       "true",
     );
-    fireEvent.click(screen.getByRole("button", { name: dictionaries[value].retry }));
-    expect(refresh).toHaveBeenCalledWith(true);
+    expect(screen.queryByRole("button", { name: dictionaries[value].retry })).toBeNull();
   },
 );
+
+it("keeps the reconnect action where a new code would not help", () => {
+  locale = "en-US";
+  pairingMode = "code";
+  connectionType = "same-origin";
+  pairingError = "csrf_rejected";
+  render(<PairingPage />);
+  fireEvent.click(screen.getByRole("button", { name: dictionaries["en-US"].retry }));
+  expect(refresh).toHaveBeenCalledWith(true);
+});
 
 it.each(Object.keys(pairingErrorCopy) as Locale[])(
   "provides a localized fallback in %s",

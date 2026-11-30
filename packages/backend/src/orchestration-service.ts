@@ -47,6 +47,7 @@ import {
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
   attributeTurnReport,
+  completionReplyProofKey,
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
@@ -156,13 +157,18 @@ export type LaneEndedTurn = {
   historyTurnId?: string;
   /** Additional identities proved to belong to this same native turn. */
   reportTurnIds?: readonly string[];
+  /** Check this opaque observation for an identical recorded reply before backfilling. */
+  reportedTurnHint?: string;
+  recordReplyProof?: true;
+  /** Give an ambiguous completion a bounded chance to receive native evidence. */
+  reportNotBefore?: number;
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -172,6 +178,7 @@ export interface WorkerObserver {
     replyText?: string | null,
     reportTurnIds?: readonly string[],
     occurredAt?: number,
+    terminalCompletion?: boolean,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   controlled(sessionId: string, operation: string): void;
@@ -994,6 +1001,7 @@ export class OrchestrationService {
     replyText?: string | null,
     reportTurnIds: readonly string[] = [],
     occurredAt?: number,
+    terminalCompletion = false,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -1010,6 +1018,13 @@ export class OrchestrationService {
     const now = Date.now();
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
+    if (terminalCompletion && now - endedAt >= CATCH_UP_GRACE_MS) {
+      const turns = await this.lanes.endedTurns?.(sessionId).catch(() => []);
+      if (this.#closed) return;
+      const prior = turns?.find(({ reportedTurnHint }) => reportedTurnHint === turnId);
+      const proof = prior && completionReplyProofKey(prior.turnId, replyText);
+      if (proof && this.registry.reportedKeys(owner.lead, owner.lane, [proof]).has(proof)) return;
+    }
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
       owner.lead.sessionId,
@@ -1027,6 +1042,7 @@ export class OrchestrationService {
           endedAt,
           false,
           reportTurnIds,
+          terminalCompletion ? { record: true } : undefined,
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
@@ -1152,6 +1168,7 @@ export class OrchestrationService {
             if (
               (reported.has(turn.turnId) &&
                 (turn.reportTurnIds ?? []).every((id) => reported.has(id))) ||
+              (turn.reportNotBefore !== undefined && now < turn.reportNotBefore) ||
               this.isUpgradeInterruption(lane.sessionId, turn.turnId) ||
               (lane.agent === "devin" && turn.startedAt === null) ||
               !(since >= joined) ||
@@ -1173,6 +1190,7 @@ export class OrchestrationService {
               ended,
               skipEmpty,
               turn.reportTurnIds,
+              { record: turn.recordReplyProof, compareWith: turn.reportedTurnHint },
             );
             if (report && !this.isUpgradeInterruption(lane.sessionId, turn.turnId))
               reports.push(report);
@@ -1574,6 +1592,18 @@ export class OrchestrationService {
           if (!lane) continue;
           const turnKeys =
             report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+          const duplicate = report.duplicateReplyProofKey;
+          if (duplicate && keys.has(lane, duplicate)) {
+            if (turnKeys) keys.rememberTurn(lane, turnKeys);
+            continue;
+          }
+          if (
+            duplicate &&
+            [...pending, ...ready].some(
+              (item) => item.laneId === lane.id && item.replyProofKey === duplicate,
+            )
+          )
+            continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             keys.rememberTurn(lane, turnKeys);
             continue;
@@ -1624,6 +1654,7 @@ export class OrchestrationService {
           )
             continue;
           if (text === null) continue;
+          if (report.replyProofKey) keys.rememberReplyProof(lane, report.replyProofKey);
           const content =
             turnId && meta
               ? attributeTurnReport(

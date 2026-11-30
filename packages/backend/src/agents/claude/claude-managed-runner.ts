@@ -1548,10 +1548,8 @@ export class ClaudeRunnerState {
 
   startedTaskTurn(requestId: string): string | undefined {
     if (!this.#turnActive()) return;
-    if (
-      this.#steering.started.has(requestId) ||
-      (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
-    )
+    if (this.#steering.started.has(requestId)) return this.turnId;
+    if (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
       return this.turnId;
   }
 

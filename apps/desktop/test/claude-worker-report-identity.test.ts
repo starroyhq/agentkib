@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -160,5 +160,300 @@ it("reports a live Claude turn once after positioning its transcript result and 
     await service.close();
     vi.useRealTimers();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+type TerminalTurn = {
+  prompt: string;
+  reply: string;
+  marker: string;
+  hook: string;
+  body: string;
+  startedAt: number;
+  endedAt: number;
+};
+
+function terminalTurn(body: string, startedAt: number, endedAt: number): TerminalTurn {
+  return {
+    prompt: randomUUID(),
+    reply: randomUUID(),
+    marker: randomUUID(),
+    hook: randomUUID(),
+    body,
+    startedAt,
+    endedAt,
+  };
+}
+
+function terminalFixture() {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-terminal-worker-report-"));
+  const epoch = Date.parse("2026-01-01T10:00:00Z");
+  const nativeId = randomUUID();
+  const transcript = path.join(root, "transcript.jsonl");
+  const key = conversationReadKey("claude-code", root, nativeId);
+  const worker = "worker";
+  const owner = { sessionId: "lead", deviceId: "desktop-local", workspaceId: "fixture" };
+  const delivered = vi.fn((_lead: string, _device: string, _text: string) => false);
+  const ledger = new ReadStateLedger(root);
+  const at = (offset: number) => new Date(epoch + offset).toISOString();
+  const time = (offset: number) => vi.setSystemTime(epoch + offset);
+  let turns: TerminalTurn[] = [];
+  const project = () =>
+    claudeWorkerEndedTurns(new ReadStateLedger(root), key, transcript, nativeId);
+  const host: LaneHost = {
+    control: async () => ({ accepted: true, controlOutcome: "accepted" }),
+    live: async () => ({ status: "idle", sendEnabled: true, revision: 3 }),
+    events: async () =>
+      turns.map(({ reply, body }) => ({ id: reply, kind: "agent-message", content: body })),
+    session: () => ({ agent: "claude-code", workspaceId: owner.workspaceId, title: null }),
+    managed: async (id) => id === worker,
+    workspaces: () => [{ id: owner.workspaceId, name: "Fixture" }],
+    endedTurns: async (id) => (id === worker ? project() : []),
+  };
+  const open = (boot: string) =>
+    new OrchestrationService(root, boot, host, (id) => id === owner.sessionId, delivered);
+  const save = (next: TerminalTurn[], { explicit = false, replacement = false } = {}) => {
+    turns = next;
+    const rows = turns.flatMap((turn) => [
+      {
+        type: "user",
+        uuid: turn.prompt,
+        timestamp: at(turn.startedAt),
+        message: { content: "Work" },
+      },
+      {
+        type: "assistant",
+        uuid: turn.reply,
+        parentUuid: turn.prompt,
+        message: { content: turn.body },
+      },
+      {
+        type: "system",
+        subtype: "turn_duration",
+        uuid: turn.marker,
+        parentUuid: turn.reply,
+        timestamp: at(turn.endedAt),
+        ...(explicit ? { turn_id: turn.hook } : {}),
+      },
+    ]);
+    const file = replacement ? path.join(root, "replacement.jsonl") : transcript;
+    writeFileSync(
+      file,
+      rows
+        .map((row) => JSON.stringify({ sessionId: nativeId, entrypoint: "cli", ...row }))
+        .join("\n") + (rows.length ? "\n" : ""),
+    );
+    if (replacement) renameSync(file, transcript);
+  };
+  const observe = (turn: TerminalTurn, completedAt = turn.endedAt, started = false) =>
+    ledger.record(
+      key,
+      {
+        id: `turn:${turn.hook}`,
+        turnId: turn.hook,
+        itemId: null,
+        outcome: "ended",
+        completedAt: at(completedAt),
+      },
+      false,
+      started ? at(turn.startedAt) : null,
+    );
+  const report = (service: OrchestrationService, turn: TerminalTurn, completedAt = turn.endedAt) =>
+    service.laneTurnEnded(
+      worker,
+      turn.hook,
+      "completed",
+      null,
+      undefined,
+      turn.body,
+      undefined,
+      epoch + completedAt,
+      true,
+    );
+  const position = () => observeReadHistory(ledger, key, "claude-code", transcript);
+  const scan = (service: OrchestrationService, offset: number) => {
+    time(offset);
+    return service.catchUp(epoch + offset);
+  };
+  const count = (body: string) =>
+    delivered.mock.calls
+      .map(([, , text]) => text)
+      .join("\n")
+      .split(body).length - 1;
+  return {
+    root,
+    worker,
+    owner,
+    ledger,
+    key,
+    open,
+    save,
+    observe,
+    report,
+    position,
+    project,
+    time,
+    scan,
+    count,
+  };
+}
+
+it("reports the independent native replacement instead of suppressing it with a positioned bridge completion", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  let service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const original = terminalTurn("Original result", 100, 1_000);
+    const replacement = terminalTurn("Independent replacement result", 100, 1_000);
+    f.save([]);
+    f.position();
+    expect(f.observe(original, original.endedAt, true)).toBe(true);
+    f.time(original.endedAt);
+    await f.report(service, original);
+    f.save([original], { explicit: true });
+    f.position();
+    expect(f.ledger.recentTerminalResults(f.key, true)).toMatchObject([{ positioned: true }]);
+    f.save([replacement], { replacement: true });
+    f.position();
+    expect(f.project()).toContainEqual(
+      expect.objectContaining({ turnId: `claude-history:${replacement.marker}` }),
+    );
+    await service.close();
+    service = f.open("restarted");
+    await f.scan(service, 30_000);
+    expect(f.count(original.body)).toBe(1);
+    expect(f.count(replacement.body)).toBe(1);
+    await service.close();
+    service = f.open("restarted-again");
+    await f.scan(service, 90_000);
+    expect(f.count(replacement.body)).toBe(1);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it("keeps two already reported opaque bridge completions distinct during native replay after restart", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  let service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const first = terminalTurn("First native reply", 100, 300);
+    const second = terminalTurn("Second native reply", 400, 600);
+    for (const [turn, skew] of [
+      [first, 0],
+      [second, 15],
+    ] as const) {
+      const completedAt = turn.endedAt + skew;
+      f.time(completedAt);
+      expect(f.observe(turn, completedAt)).toBe(true);
+      await f.report(service, turn, completedAt);
+    }
+    expect([f.count(first.body), f.count(second.body)]).toEqual([1, 1]);
+    f.save([first, second]);
+    expect(f.project()).toMatchObject(
+      [first, second].map((turn) => ({
+        turnId: `claude-history:${turn.marker}`,
+        reportTurnIds: [turn.prompt, `claude-reply:${turn.reply}`],
+        reportedTurnHint: turn.hook,
+      })),
+    );
+    await service.close();
+    service = f.open("restarted");
+    await f.scan(service, 30_000);
+    expect([f.count(first.body), f.count(second.body)]).toEqual([1, 1]);
+    await f.scan(service, 90_000);
+    expect([f.count(first.body), f.count(second.body)]).toEqual([1, 1]);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it("releases ambiguous old bridge timing after a bounded wait without merging distinct native turns", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  const service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const opaque = terminalTurn("Previously reported bridge reply", 100, 1_000);
+    f.time(opaque.endedAt);
+    expect(f.observe(opaque)).toBe(true);
+    await f.report(service, opaque);
+    const first = terminalTurn("First independent native reply", 100, 1_000);
+    const second = terminalTurn("Second independent native reply", 200, 1_000);
+    f.save([first, second]);
+    expect(f.project().every(({ reportedTurnHint }) => reportedTurnHint === undefined)).toBe(true);
+    await f.scan(service, 30_000);
+    expect([f.count(opaque.body), f.count(first.body), f.count(second.body)]).toEqual([1, 0, 0]);
+    await f.scan(service, 60_000);
+    expect([f.count(opaque.body), f.count(first.body), f.count(second.body)]).toEqual([1, 1, 1]);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it("does not consume an independently verified native reply with an unpositioned report at the same time", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  const service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const opaque = terminalTurn("Old bridge reply", 100, 1_000);
+    f.time(opaque.endedAt);
+    expect(f.observe(opaque)).toBe(true);
+    await f.report(service, opaque);
+    const native = terminalTurn("Independent reply", 100, 1_000);
+    f.save([native]);
+    expect(f.project()[0]?.reportedTurnHint).toBe(opaque.hook);
+    await f.scan(service, 30_000);
+    expect([f.count(opaque.body), f.count(native.body)]).toEqual([1, 0]);
+    await f.scan(service, 60_000);
+    expect([f.count(opaque.body), f.count(native.body)]).toEqual([1, 1]);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it("checks the already delivered native reply when a delayed opaque bridge event replays after restart", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  let service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const turn = terminalTurn("Previously recovered native reply", 100, 1_000);
+    f.save([turn]);
+    await f.scan(service, 30_000);
+    expect(f.count(turn.body)).toBe(1);
+    await service.close();
+    service = f.open("restarted");
+    f.time(75_000);
+    expect(f.observe(turn)).toBe(true);
+    await f.report(service, turn);
+    expect(f.count(turn.body)).toBe(1);
+    await f.scan(service, 90_000);
+    expect(f.count(turn.body)).toBe(1);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
   }
 });

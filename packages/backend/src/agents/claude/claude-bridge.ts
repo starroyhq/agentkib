@@ -2813,6 +2813,14 @@ export class ClaudeBridge {
           const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
           if (send) {
             if (send.saveBinding) this.#save();
+            // Exact late receipts can bind the original task, even after another turn starts.
+            if (send.accepted)
+              this.#workerObserver?.taskStarted?.(
+                row.target.sessionId,
+                send.requestId,
+                input.turnId,
+                connection.workerStarts.isLatestTurn(input.turnId),
+              );
             finishManagedCommand(
               this.options.dataDir,
               send.requestId,
@@ -2823,12 +2831,6 @@ export class ClaudeBridge {
                 send.done,
               ),
             );
-            if (send.accepted && connection.workerStarts.isLatestTurn(input.turnId))
-              this.#workerObserver?.taskStarted?.(
-                row.target.sessionId,
-                send.requestId,
-                input.turnId,
-              );
           }
           this.#publish(row.target.sessionId);
           reply(200, { ok: true });
@@ -3164,6 +3166,7 @@ export class ClaudeBridge {
           event.text.trim() ? event.text : null,
           undefined,
           event.occurredAt,
+          true,
         );
       }
     } catch {

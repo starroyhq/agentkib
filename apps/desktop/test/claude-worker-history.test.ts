@@ -106,7 +106,15 @@ it("recovers bounded, confirmed parent turns and does not duplicate live complet
       completedAt: thirdEnd,
     });
     const projected = claudeWorkerEndedTurns(ledger, "session", file, sessionId);
-    expect(projected).toMatchObject([{ turnId: second, outcome: "cancelled", endedAt: secondEnd }]);
+    expect(projected).toMatchObject([
+      {
+        turnId: `claude-history:${marker}`,
+        historyTurnId: reply,
+        reportTurnIds: [real, `claude-reply:${reply}`],
+        reportedTurnHint: opaqueId,
+      },
+      { turnId: second, outcome: "cancelled", endedAt: secondEnd },
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -184,7 +192,7 @@ it("rejects an off-chain reply and keeps distinct native completions with ambigu
   }
 });
 
-it("keeps legacy terminal completions deduplicated after history attaches native positions", () => {
+it("keeps old bridge timing separate from native identities after history is positioned", () => {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-claude-worker-history-"));
   try {
     const sessionId = randomUUID();
@@ -195,6 +203,7 @@ it("keeps legacy terminal completions deduplicated after history attaches native
     const firstReply = randomUUID();
     const secondReply = randomUUID();
     const firstMarker = randomUUID();
+    const secondMarker = randomUUID();
     const file = path.join(root, "fixture.jsonl");
     const epoch = Date.parse("2026-01-01T10:00:00Z");
     const at = (offset: number) => new Date(epoch + offset).toISOString();
@@ -231,7 +240,7 @@ it("keeps legacy terminal completions deduplicated after history attaches native
       {
         type: "system",
         subtype: "turn_duration",
-        uuid: randomUUID(),
+        uuid: secondMarker,
         parentUuid: secondReply,
         timestamp: at(180),
       },
@@ -259,9 +268,18 @@ it("keeps legacy terminal completions deduplicated after history attaches native
     }
     expect(observeReadHistory(ledger, "session", "claude-code", file).changed).toBe(true);
     const projected = claudeWorkerEndedTurns(new ReadStateLedger(root), "session", file, sessionId);
-    expect(projected.map(({ turnId }) => turnId)).toEqual([firstHook, secondHook]);
-    expect(projected.map(({ outcome }) => outcome)).toEqual(["completed", "cancelled"]);
-    expect(projected.every(({ reportTurnIds }) => reportTurnIds === undefined)).toBe(true);
+    expect(projected).toMatchObject([
+      {
+        turnId: `claude-history:${firstMarker}`,
+        reportTurnIds: [first, `claude-reply:${firstReply}`],
+        reportedTurnHint: firstHook,
+      },
+      {
+        turnId: `claude-history:${secondMarker}`,
+        reportTurnIds: [second, `claude-reply:${secondReply}`],
+        reportedTurnHint: secondHook,
+      },
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

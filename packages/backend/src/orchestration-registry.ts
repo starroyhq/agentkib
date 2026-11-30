@@ -415,7 +415,7 @@ export class LeadRegistry {
     });
   }
 
-  taskStarted(sessionId: string, requestId: string, turnId?: string): boolean {
+  taskStarted(sessionId: string, requestId: string, turnId?: string, updateTitle = true): boolean {
     const owner = this.leadOfLane(sessionId);
     if (
       !owner ||
@@ -426,12 +426,13 @@ export class LeadRegistry {
       const lane = lead?.lanes.find(({ id }) => id === owner.lane.id);
       if (!lead || !lane) return { lead, value: false };
       const task = lane.pendingTaskTitles?.find((entry) => entry.requestId === requestId);
-      if (turnId) {
-        if (task) rememberWorkerTask(database, lead.sessionId, lane.id, requestId, "worker-send");
-        bindWorkerTaskStart(database, lead.sessionId, lane.id, requestId, turnId);
-      }
-      if (!task) return { lead, value: false };
-      lane.title = task.title;
+      if (turnId && task)
+        rememberWorkerTask(database, lead.sessionId, lane.id, requestId, "worker-send");
+      const bound = turnId
+        ? bindWorkerTaskStart(database, lead.sessionId, lane.id, requestId, turnId)
+        : false;
+      if (!task) return { lead, value: bound };
+      if (updateTitle) lane.title = task.title;
       discardWorkerTaskTitle(lead, lane.id, requestId);
       lead.revision++;
       return { lead, value: true };

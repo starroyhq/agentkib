@@ -47,12 +47,14 @@ export function bindWorkerTaskStart(
   laneId: string,
   requestId: string,
   turnId: string,
-): void {
-  database
-    .prepare(
-      "UPDATE orchestration_worker_tasks SET turn_id=? WHERE lead_id=? AND lane_id=? AND request_id=? AND turn_id IS NULL",
-    )
-    .run(turnId, leadId, laneId, requestId);
+): boolean {
+  return Boolean(
+    database
+      .prepare(
+        "UPDATE orchestration_worker_tasks SET turn_id=? WHERE lead_id=? AND lane_id=? AND request_id=? AND turn_id IS NULL",
+      )
+      .run(turnId, leadId, laneId, requestId).changes,
+  );
 }
 
 export function pendingWorkerTaskRequestIds(

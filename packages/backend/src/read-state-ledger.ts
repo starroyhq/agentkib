@@ -363,7 +363,7 @@ export class ReadStateLedger {
   recentTerminalResults(
     key: string,
     includePositionedObservations = false,
-  ): Array<{ result: ConversationReadResult; startedAt: string | null }> {
+  ): Array<{ result: ConversationReadResult; startedAt: string | null; positioned?: boolean }> {
     return this.#read((db) => {
       const columns = db.prepare("PRAGMA table_info(conversation_read_results)").all() as Array<{
         name: string;
@@ -371,7 +371,7 @@ export class ReadStateLedger {
       if (!columns.some(({ name }) => name === "turn_started_at")) return [];
       // Attaching the native position doesn't replace an observation or its source timing.
       const sql = includePositionedObservations
-        ? `SELECT result,turn_started_at FROM (
+        ? `SELECT result,turn_started_at,position FROM (
              SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
              WHERE key=? ORDER BY sequence DESC LIMIT 100
            ) WHERE baseline=0 AND (position IS NULL OR turn_started_at IS NOT NULL)
@@ -381,11 +381,12 @@ export class ReadStateLedger {
              WHERE key=? ORDER BY sequence DESC LIMIT 50
            ) WHERE baseline=0 AND position IS NULL ORDER BY sequence DESC`;
       const rows = db.prepare(sql).all(key) as Array<
-        Pick<ReadResultRecord, "result" | "turn_started_at">
+        Pick<ReadResultRecord, "result" | "turn_started_at" | "position">
       >;
       return rows.reverse().map((row) => ({
         result: JSON.parse(row.result) as ConversationReadResult,
         startedAt: row.turn_started_at,
+        ...(includePositionedObservations ? { positioned: row.position !== null } : {}),
       }));
     }, []);
   }

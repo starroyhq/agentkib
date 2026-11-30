@@ -5,13 +5,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { bindWorkerReportMessage } from "../../worker-report-ledger";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
+import { controlReceiptFingerprint } from "../../sessions/control-receipts";
 import { privatePath, readPrivateBridgeJson } from "./claude-bridge-files";
 import {
-  acknowledgeClaudeTerminalReport,
   claudeReportAdmission,
   ClaudeReportIdConflict,
-  claudeTerminalReportAcknowledgement,
+  claudeTerminalReportReplayFence,
   hasClaudeReportHandback,
+  readClaudeTerminalReportImports,
+  recordClaudeTerminalReportReceipt,
   rememberClaudeReportAdmission,
   rememberClaudeReportHandback,
   writeClaudeReportLedger,
@@ -160,18 +162,19 @@ export class ClaudeBridgeReportStore {
     bindingId: string,
     sessionId: string,
     reports: readonly QueuedReport[],
-    acknowledged = false,
+    receivedByTerminal = false,
   ): void {
     if (!reports.length) return;
     const ids = new Set(reports.map(({ id }) => id));
     const queue = this.queue(bindingId, sessionId).filter(({ id }) => !ids.has(id));
     writeClaudeReportLedger(this.dataDir, (database) => {
       this.#writeQueue(database, bindingId, queue);
-      if (acknowledged)
+      if (receivedByTerminal)
         for (const report of reports) {
-          acknowledgeClaudeTerminalReport(database, sessionId, report.id, false);
+          const native = report.nativeReceipt === true;
+          recordClaudeTerminalReportReceipt(database, sessionId, report.id, false, native);
           for (const id of report.mergedIds ?? [])
-            acknowledgeClaudeTerminalReport(database, sessionId, id, true);
+            recordClaudeTerminalReportReceipt(database, sessionId, id, true, native);
         }
     });
     this.#queues.set(bindingId, queue);
@@ -185,6 +188,14 @@ export class ClaudeBridgeReportStore {
   ): ReturnType<StoreReturnedTerminalReports> {
     const existing = this.queue(bindingId, sessionId);
     const { queue, moved, remaining } = writeClaudeReportLedger(this.dataDir, (database) => {
+      // The managed import and its work were committed together. After release, discard
+      // that exact source copy even when there is nothing left to hand back.
+      const imports = existing.length
+        ? readClaudeTerminalReportImports(database, sessionId)
+        : undefined;
+      const pending = imports
+        ? existing.filter((report) => !matchesManagedReportImport(report, imports))
+        : existing;
       const recorded = incoming.filter(
         ({ returnWorkId }) =>
           returnWorkId && hasClaudeReportHandback(database, sessionId, returnWorkId),
@@ -193,11 +204,11 @@ export class ClaudeBridgeReportStore {
       const receipts = new Map<string, boolean>();
       for (const report of incoming)
         for (const id of [report.id, ...(report.mergedIds ?? [])]) {
-          const receipt = claudeTerminalReportAcknowledgement(database, sessionId, id);
+          const receipt = claudeTerminalReportReplayFence(database, sessionId, id);
           if (receipt !== undefined) receipts.set(id, receipt);
         }
       const result = appendReturnedTerminalReports(
-        existing,
+        pending,
         receipts,
         incoming.filter((report) => !incorporated.has(report)),
         nativeReceipts,
@@ -237,11 +248,14 @@ export class ClaudeBridgeReportStore {
         const last = queue.at(-1);
         const combined = last ? `${last.text}\n\n${text}` : "";
         const id = reportId ?? randomUUID();
+        // Delivery may resume before the first handback poll. Do not append a new report
+        // to a stale managed copy that the poll must remove as a unit.
         const merged =
           !!last &&
           !last.offered &&
           (last.mergedIds?.length ?? 0) < MAX_MERGED_REPORT_IDS &&
-          fitsTerminalReport(combined);
+          fitsTerminalReport(combined) &&
+          !matchesManagedReportImport(last, readClaudeTerminalReportImports(database, sessionId));
         if (merged && last)
           queue[queue.length - 1] = {
             ...last,
@@ -278,6 +292,22 @@ export class ClaudeBridgeReportStore {
       rmSync(file, { force: true });
     }
   }
+}
+
+function matchesManagedReportImport(
+  report: QueuedReport,
+  imports: ReturnType<typeof readClaudeTerminalReportImports>,
+): boolean {
+  const imported = imports && Object.hasOwn(imports, report.id) ? imports[report.id] : undefined;
+  const members = report.mergedIds ?? [];
+  return (
+    imported !== undefined &&
+    imported.returnWorkId === report.returnWorkId &&
+    imported.length === report.text.length &&
+    imported.mergedIds.length === members.length &&
+    imported.mergedIds.every((id, index) => id === members[index]) &&
+    imported.fingerprint === controlReceiptFingerprint(report.text)
+  );
 }
 
 function rememberBatch(

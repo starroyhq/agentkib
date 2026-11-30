@@ -13,7 +13,8 @@ export function ensureClaudeReportLedger(database: DatabaseSync): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS claude_report_admissions(
       session_id TEXT NOT NULL, report_id TEXT NOT NULL, merged INTEGER NOT NULL,
-      terminal_ack INTEGER NOT NULL DEFAULT 0, body_fingerprint TEXT,
+      terminal_ack INTEGER NOT NULL DEFAULT 0, terminal_intake INTEGER NOT NULL DEFAULT 0,
+      body_fingerprint TEXT,
       PRIMARY KEY(session_id, report_id)
     );
     CREATE TABLE IF NOT EXISTS claude_terminal_report_queues(
@@ -61,29 +62,51 @@ export function rememberClaudeReportAdmission(
     );
 }
 
-export function acknowledgeClaudeTerminalReport(
+export function recordClaudeTerminalReportReceipt(
   database: DatabaseSync,
   sessionId: string,
   reportId: string,
   merged: boolean,
+  native: boolean,
 ): void {
+  // An outbox claim only fences replay. It gives no proof of native submission.
+  const column = native ? "terminal_ack" : "terminal_intake";
   database
-    .prepare(`INSERT INTO claude_report_admissions(session_id,report_id,merged,terminal_ack)
+    .prepare(`INSERT INTO claude_report_admissions(session_id,report_id,merged,${column})
       VALUES(?,?,?,1)
-      ON CONFLICT(session_id,report_id) DO UPDATE SET terminal_ack=1`)
+      ON CONFLICT(session_id,report_id) DO UPDATE SET ${column}=1`)
     .run(sessionId, reportId, Number(merged));
 }
 
-export function claudeTerminalReportAcknowledgement(
+export function claudeTerminalReportReplayFence(
   database: DatabaseSync,
   sessionId: string,
   reportId: string,
 ): boolean | undefined {
   const row = database
     .prepare(`SELECT merged FROM claude_report_admissions
-      WHERE session_id=? AND report_id=? AND terminal_ack=1`)
+      WHERE session_id=? AND report_id=? AND (terminal_ack=1 OR terminal_intake=1)`)
     .get(sessionId, reportId);
   if (row) return row.merged === 1;
+}
+
+export function readClaudeTerminalReportImports(
+  database: DatabaseSync,
+  sessionId: string,
+): NonNullable<ClaudeHostState["terminalReportImports"]> | undefined {
+  if (
+    !database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='claude_host_states'")
+      .get()
+  )
+    return;
+  const row = database
+    .prepare(
+      "SELECT json_extract(record,'$.terminalReportImports') AS imports FROM claude_host_states WHERE session_id=?",
+    )
+    .get(sessionId);
+  if (typeof row?.imports === "string")
+    return JSON.parse(row.imports) as NonNullable<ClaudeHostState["terminalReportImports"]>;
 }
 
 export function claudeReportAdmission(
@@ -157,7 +180,7 @@ export function removeTransferredReports(
         hasClaudeReportHandback(database, sessionId, id) ||
         (workerReportIds?.length &&
           workerReportIds.every(
-            (id) => claudeTerminalReportAcknowledgement(database, sessionId, id) !== undefined,
+            (id) => claudeTerminalReportReplayFence(database, sessionId, id) !== undefined,
           )),
     ),
   );

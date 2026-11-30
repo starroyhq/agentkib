@@ -5,6 +5,8 @@ import type { ReadCheckpoint, ReadStateLedger } from "../../read-state-ledger";
 import { jsonTimestamp } from "../../session-history";
 
 const MAX_TURNS = 50;
+const BRIDGE_COMPLETION_SKEW_MS = 2_000;
+const AMBIGUOUS_COMPLETION_GRACE_MS = 45_000;
 const nativeIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const nativeReplyPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?::text:[1-9]\d*)?$/i;
@@ -25,7 +27,7 @@ type NativeLink = {
   reply: string | null | undefined;
 };
 type HistoryTurn = { turn: LaneEndedTurn; nativeTerminal: boolean };
-type ObservedTurn = { turn: LaneEndedTurn; legacyTerminal: boolean };
+type ObservedTurn = { turn: LaneEndedTurn; unanchoredTerminal: boolean; positioned: boolean };
 
 function nativeTurnIdentity(
   prompt: string | null,
@@ -179,19 +181,73 @@ function matchingIdentity(native: LaneEndedTurn, live: LaneEndedTurn): boolean {
   );
 }
 
-/** Plugins without a native reply anchor send an opaque hook ID. Defer only a one-to-one overlap. */
-function legacyOverlap(
-  { turn: native, nativeTerminal }: HistoryTurn,
-  { turn: live, legacyTerminal }: ObservedTurn,
-): boolean {
-  if (!nativeTerminal || !legacyTerminal || !native.startedAt) return false;
+function bridgeCompletionOverlap(native: LaneEndedTurn, live: LaneEndedTurn): boolean {
+  if (!native.startedAt) return false;
   const end = Date.parse(native.endedAt ?? "");
   const liveEnd = Date.parse(live.endedAt ?? "");
   return (
-    Math.abs(end - liveEnd) <= 2_000 &&
+    Math.abs(end - liveEnd) <= BRIDGE_COMPLETION_SKEW_MS &&
     (live.startedAt === null ||
       (Date.parse(live.startedAt) <= end && Date.parse(native.startedAt) <= liveEnd))
   );
+}
+
+/** Legacy bridge timing only selects a candidate receipt. A recorded reply must prove the match. */
+function bridgeReportHints(
+  history: HistoryTurn[],
+  observations: ObservedTurn[],
+  anchored: ReadonlyMap<HistoryTurn, LaneEndedTurn>,
+) {
+  const terminalTurns = history.filter(({ nativeTerminal }) => nativeTerminal);
+  // A positioned observation was already attached to a specific native row. Its timing alone
+  // cannot be used to consume a different row, including after transcript replacement.
+  const unanchored = observations.filter(
+    ({ unanchoredTerminal, positioned }) => unanchoredTerminal && !positioned,
+  );
+  const candidates = new Map<HistoryTurn, ObservedTurn[]>();
+  const overlaps = new Set<HistoryTurn>();
+  for (const [index, native] of terminalTurns.entries()) {
+    const { turn } = native;
+    if (!turn.reportTurnIds?.length || anchored.has(native) || turn.outcome === "failed") continue;
+    const start = Date.parse(turn.startedAt ?? "");
+    const end = Date.parse(turn.endedAt ?? "");
+    const next = terminalTurns[index + 1]?.turn;
+    const prior = terminalTurns[index - 1]?.turn;
+    const nextStart = next ? Date.parse(next.startedAt ?? "") : Infinity;
+    const priorEnd = prior ? Date.parse(prior.endedAt ?? "") : -Infinity;
+    const nearby = unanchored.filter((live) => bridgeCompletionOverlap(turn, live.turn));
+    if (!nearby.length) continue;
+    overlaps.add(native);
+    if (priorEnd > start || nextStart < end) continue;
+    const fenced = nearby.filter(({ turn: live }) => {
+      const liveEnd = Date.parse(live.endedAt ?? "");
+      return liveEnd >= start && liveEnd < nextStart;
+    });
+    candidates.set(native, fenced);
+  }
+  const matched = new Map<HistoryTurn, ObservedTurn>();
+  const used = new Set<ObservedTurn>();
+  // Precise clock ticks keep adjacent completions with late/missing start hooks distinct.
+  // Where they differ, a unique pair must still fit within one native prompt's window.
+  for (const exactTime of [true, false]) {
+    const claims = new Map<ObservedTurn, number>();
+    const available = new Map<HistoryTurn, ObservedTurn[]>();
+    for (const [turn, matches] of candidates) {
+      if (matched.has(turn)) continue;
+      const options = matches.filter(
+        (live) => !used.has(live) && (!exactTime || live.turn.endedAt === turn.turn.endedAt),
+      );
+      for (const option of options) claims.set(option, (claims.get(option) ?? 0) + 1);
+      available.set(turn, options);
+    }
+    for (const [turn, options] of available) {
+      const [live] = options;
+      if (!live || options.length !== 1 || claims.get(live) !== 1) continue;
+      matched.set(turn, live);
+      used.add(live);
+    }
+  }
+  return { matched, overlaps, used };
 }
 
 export function claudeWorkerEndedTurns(
@@ -202,7 +258,7 @@ export function claudeWorkerEndedTurns(
 ): LaneEndedTurn[] {
   const observed = ledger
     .recentTerminalResults(key, true)
-    .flatMap(({ result, startedAt }): ObservedTurn[] =>
+    .flatMap(({ result, startedAt, positioned }): ObservedTurn[] =>
       result.turnId && result.completedAt
         ? [
             {
@@ -218,37 +274,50 @@ export function claudeWorkerEndedTurns(
                     }
                   : {}),
               },
-              legacyTerminal:
+              unanchoredTerminal:
                 result.itemId === null &&
                 (result.outcome === "ended" || result.outcome === "cancelled"),
+              positioned: positioned === true,
             },
           ]
         : [],
     );
   const history = file ? readClaudeWorkerHistory(file, nativeId) : [];
-  const liveOnly = observed.filter(
-    (live) => !history.some(({ turn }) => matchingIdentity(turn, live.turn)),
-  );
-  const recovered = history.flatMap((native): LaneEndedTurn[] => {
-    const { turn } = native;
-    const exact = observed.find((live) => matchingIdentity(turn, live.turn))?.turn;
+  const anchored = new Map<HistoryTurn, LaneEndedTurn>();
+  const recoveredLive = new Set<ObservedTurn>();
+  for (const native of history) {
+    const exact = observed.filter((live) => matchingIdentity(native.turn, live.turn));
+    for (const live of exact) recoveredLive.add(live);
+    if (exact[0]) anchored.set(native, exact[0].turn);
+  }
+  const liveOnly = observed.filter((live) => !recoveredLive.has(live));
+  const hints = bridgeReportHints(history, liveOnly, anchored);
+  const recovered = history.map((native): LaneEndedTurn => {
+    const turn =
+      native.nativeTerminal && native.turn.reportTurnIds?.length && native.turn.historyTurnId
+        ? { ...native.turn, recordReplyProof: true as const }
+        : native.turn;
+    const exact = anchored.get(native);
     if (exact)
-      return [
-        {
-          ...turn,
-          outcome: exact.outcome,
-          reportTurnIds: [...new Set([exact.turnId, ...(turn.reportTurnIds ?? [])])],
-        },
-      ];
-    const overlapping = liveOnly.filter((live) => legacyOverlap(native, live));
-    if (
-      overlapping.length === 1 &&
-      history.filter((candidate) => legacyOverlap(candidate, overlapping[0]!)).length === 1
-    )
-      return [];
-    return [turn];
+      return {
+        ...turn,
+        outcome: exact.outcome,
+        reportTurnIds: [...new Set([exact.turnId, ...(turn.reportTurnIds ?? [])])],
+      };
+    if (!hints.overlaps.has(native)) return turn;
+    const hint = hints.matched.get(native);
+    return {
+      ...turn,
+      ...(hint && { reportedTurnHint: hint.turn.turnId }),
+      reportNotBefore: Date.parse(turn.endedAt!) + AMBIGUOUS_COMPLETION_GRACE_MS,
+    };
   });
-  return [...liveOnly.flatMap(({ turn }) => (turn.startedAt !== null ? [turn] : [])), ...recovered]
+  return [
+    ...liveOnly
+      .filter((live) => !hints.used.has(live) && live.turn.startedAt !== null)
+      .map(({ turn }) => turn),
+    ...recovered,
+  ]
     .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
     .slice(-MAX_TURNS);
 }

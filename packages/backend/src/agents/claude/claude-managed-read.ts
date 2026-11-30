@@ -5955,7 +5955,6 @@ export class ClaudeManagedReadOwner {
     const record = this.#load(id);
     if (!record?.released || !record.terminalHandover) return false;
     const pending = claudeReportsForTerminal(this.#hostState.peek(id)?.work ?? []);
-    if (!pending.length) return false;
     const { moved, remaining } = save(pending.map(({ report }) => report));
     if (moved.size) {
       const workIds = new Set(

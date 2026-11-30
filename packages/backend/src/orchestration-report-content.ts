@@ -28,6 +28,8 @@ export type LaneReport = {
   turnKeys?: readonly string[];
   text: string | null;
   reply: string | null;
+  replyProofKey?: string;
+  duplicateReplyProofKey?: string;
   meta?: WorkerReportPart;
   coalesceUntil?: number;
 };
@@ -80,6 +82,21 @@ export function workerReport(
   ].join("\n");
 }
 
+/** Bind the receipt to the complete short reply that was available on both sides. */
+export function completionReplyProofKey(
+  turnId: string,
+  reply: string | null | undefined,
+): string | undefined {
+  if (!reply || reply.length >= MAX_REPLY) return;
+  const normalized = reply.replace(/\r\n/g, "\n").trim();
+  // A clipped or absent reply cannot distinguish two adjacent opaque completions.
+  if (!normalized) return;
+  const digest = createHash("sha256")
+    .update(JSON.stringify([turnId, normalized]))
+    .digest("hex");
+  return `turn-reply-proof:${digest}`;
+}
+
 export async function turnReport(
   lanes: Pick<LaneHost, "events">,
   lane: Lane,
@@ -91,8 +108,10 @@ export async function turnReport(
   endedAt: number,
   skipEmpty = false,
   aliases: readonly string[] = [],
+  proof?: { record?: boolean; compareWith?: string },
 ): Promise<LaneReport | null> {
   const replyTurnId = historyTurnId ?? turnId;
+  let fullReply = replyText;
   let body =
     typeof replyText === "string" && replyText.trim()
       ? projectReportReply(replyText, MAX_REPLY)
@@ -112,7 +131,10 @@ export async function turnReport(
             )
             .at(-1)
         : undefined;
-    if (last) body = projectReportReply(String(last.content), MAX_REPLY);
+    if (last) {
+      fullReply = String(last.content);
+      body = projectReportReply(fullReply, MAX_REPLY);
+    }
   } catch (error) {
     traceWorkerFailure(
       "worker-history-read",
@@ -138,6 +160,10 @@ export async function turnReport(
       reply,
     ),
     reply,
+    ...(proof?.record && { replyProofKey: completionReplyProofKey(turnId, fullReply) }),
+    ...(proof?.compareWith && {
+      duplicateReplyProofKey: completionReplyProofKey(proof.compareWith, fullReply),
+    }),
     meta: workerReportPart(lane, endedAt, {
       kind: "turn-ended",
       outcome,

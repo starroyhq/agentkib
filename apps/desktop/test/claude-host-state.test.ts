@@ -300,6 +300,93 @@ describe("terminal Project Agent report import", () => {
     expect(restarted.peek(sessionId)?.paused).toBe(false);
   });
 
+  it("records a terminal outbox intake without native proof and fences cross-route replay", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const root = path.join(directory, "claude-bridge");
+    const binding = randomUUID();
+    const reportId = randomUUID();
+    const alias = randomUUID();
+    let bridge = new ClaudeBridgeReportStore(root);
+    bridge.push(binding, sessionId, "first report", reportId);
+    bridge.push(binding, sessionId, "merged report", alias);
+    const batch = bridge.queue(binding, sessionId);
+    bridge.offer(binding, sessionId, batch, false);
+    const offered = bridge.queue(binding, sessionId);
+    expect(offered).toMatchObject([{ id: reportId, offered: true, mergedIds: [alias] }]);
+    expect(offered[0]?.nativeReceipt).toBeUndefined();
+    bridge.remove(binding, sessionId, offered, true);
+
+    const database = openManagedLedger(directory)!;
+    try {
+      const receipts = database.prepare(
+        "SELECT terminal_intake, terminal_ack, merged FROM claude_report_admissions WHERE session_id=? AND report_id=?",
+      );
+      expect(receipts.get(sessionId, reportId)).toEqual({
+        terminal_intake: 1,
+        terminal_ack: 0,
+        merged: 0,
+      });
+      expect(receipts.get(sessionId, alias)).toEqual({
+        terminal_intake: 1,
+        terminal_ack: 0,
+        merged: 1,
+      });
+    } finally {
+      database.close();
+    }
+
+    const restarted = new ClaudeHostStateStore(directory, store.bootId);
+    expect(restarted.addReport(sessionId, "device-a", "first report", reportId)).toBe(false);
+    expect(restarted.addReport(sessionId, "device-a", "merged report", alias)).toBe(true);
+    expect(restarted.next(sessionId)).toBeNull();
+    bridge = new ClaudeBridgeReportStore(root);
+    const reports = batch.map(({ id, text, mergedIds }) => ({
+      id,
+      text,
+      mergedIds,
+      returnWorkId: randomUUID(),
+    }));
+    expect(bridge.importReturned(binding, sessionId, reports, true).moved).toEqual(
+      new Set(reports),
+    );
+    expect(bridge.queue(binding, sessionId)).toEqual([]);
+  });
+
+  it("clears an exact stale bridge batch after managed delivery and an empty handback", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const root = path.join(directory, "claude-bridge");
+    const binding = randomUUID();
+    const reportId = randomUUID();
+    const alias = randomUUID();
+    const bridge = new ClaudeBridgeReportStore(root);
+    bridge.push(binding, sessionId, "first report", reportId);
+    bridge.push(binding, sessionId, "merged report", alias);
+    const source = bridge.queue(binding, sessionId);
+    store.importTerminalHandover(sessionId, {}, source, "device-a");
+
+    // Interrupt after committing the managed import but before trimming the bridge queue.
+    const restarted = new ClaudeHostStateStore(directory, randomUUID());
+    expect(restarted.resumeQueueAfterQuit(sessionId)).toBe(true);
+    const sent = dispatch(restarted, sessionId);
+    expect(sent.workerReportIds).toEqual([reportId, alias]);
+    restarted.complete(sessionId, sent.requestId, { success: true, usage: null });
+
+    // Ordinary bridge reads cannot discard the copy before release has been confirmed.
+    const reconnected = new ClaudeBridgeReportStore(root);
+    expect(reconnected.queue(binding, sessionId)).toEqual(source);
+    const released = claudeReportsForTerminal(restarted.peek(sessionId)!.work);
+    expect(released).toEqual([]);
+    reconnected.importReturned(
+      binding,
+      sessionId,
+      released.map(({ report }) => report),
+      true,
+    );
+    expect(reconnected.queue(binding, sessionId)).toEqual([]);
+    expect(new ClaudeBridgeReportStore(root).queue(binding, sessionId)).toEqual([]);
+    expect(restarted.next(sessionId)).toBeNull();
+  });
+
   it("recognizes a managed report receipt written before the cross-route ledger", async () => {
     const { directory, sessionId, store } = await fixture();
     const id = randomUUID();

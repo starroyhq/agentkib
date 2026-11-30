@@ -28,6 +28,9 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   return {
     has,
     remember,
+    rememberReplyProof(lane: Lane, key: string) {
+      insert.run(leadId, lane.id, key);
+    },
     turnKeys(lane: Lane, key: string, aliases: readonly string[]) {
       return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
     },

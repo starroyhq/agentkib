@@ -4310,6 +4310,7 @@ describe("history references through the shared conversation provider", () => {
       const sends: Array<{ requestId: string }> = [];
       const resource = { id: "resource", kind: "file", name: "workspace.md", available: true };
       const sendRequested = deferred<void>();
+      const nextRequested = deferred<void>();
       const sendResponse = deferred<never>();
       const receiptReturned = deferred<void>();
       let catalogReturned: ReturnType<typeof deferred<void>> | undefined;
@@ -4349,6 +4350,10 @@ describe("history references through the shared conversation provider", () => {
           return { sessionId: "first", revision: 1, resources: [resource], available: true } as T;
         if (route === "send") {
           sends.push(body as { requestId: string });
+          if (sends.length === 2) {
+            nextRequested.resolve();
+            return { accepted: true } as T;
+          }
           sendRequested.resolve(undefined);
           return sendResponse.promise;
         }
@@ -4436,9 +4441,30 @@ describe("history references through the shared conversation provider", () => {
         />
       );
       const view = render(conversation(0));
+      async function refreshCatalog(availability: "readable" | "metadata-only", revision: number) {
+        const returned = deferred<void>();
+        const reader = whenRendered(() => {
+          const input = screen.queryByRole("textbox", editorOptions);
+          return !!input === (availability === "readable") ? true : null;
+        });
+        catalogReturned = returned;
+        sessions[0].availability = availability;
+        view.rerender(conversation(revision));
+        await act(async () => {
+          await returned.promise;
+        });
+        await reader;
+        catalogReturned = undefined;
+      }
       await whenRendered(() => screen.queryByText("first history"));
       await pickReference();
       await pickResource();
+      if (remount) {
+        await refreshCatalog("metadata-only", 1);
+        await refreshCatalog("readable", 2);
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(sends).toHaveLength(0);
+      }
       await pickAttachment();
       fireEvent.change(editor(), { target: { value: "Draft A" } });
       const send = await whenRendered(() => {
@@ -4486,32 +4512,11 @@ describe("history references through the shared conversation provider", () => {
         await pickReference(independent.title);
         // A transient metadata-only catalog entry removes the reader, but the same
         // session and history-search scope remain selected in the controller.
-        async function refreshCatalog(
-          availability: "readable" | "metadata-only",
-          revision: number,
-        ) {
-          const returned = deferred<void>();
-          const reader = whenRendered(() => {
-            const input = screen.queryByRole("textbox", editorOptions);
-            return !!input === (availability === "readable") ? true : null;
-          });
-          catalogReturned = returned;
-          sessions[0].availability = availability;
-          view.rerender(conversation(revision));
-          await act(async () => {
-            await returned.promise;
-          });
-          await reader;
-          catalogReturned = undefined;
-        }
-        await refreshCatalog("metadata-only", 1);
+        await refreshCatalog("metadata-only", 3);
         expect(readPending(scope)).toHaveLength(1);
-        await refreshCatalog("readable", 2);
-        // Resources and uploads belong to the mounted composer. Reselect them
-        // before releasing the older receipt.
-        expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+        await refreshCatalog("readable", 4);
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
         expect(screen.queryByRole("button", previewAttachment)).not.toBeInTheDocument();
-        await pickResource();
         await pickAttachment();
       }
       const receiptApplied = deferred<void>();
@@ -4535,6 +4540,20 @@ describe("history references through the shared conversation provider", () => {
       expect(screen.getByRole("button", previewAttachment)).toBeVisible();
       expect(uploads).toBe(remount ? 3 : 2);
       expect(references()).toHaveTextContent("Read-only history");
+      if (remount) {
+        const sendB = await whenRendered(() => {
+          const button = screen.queryByRole<HTMLButtonElement>("button", { name: "Send" });
+          return button && !button.disabled ? button : null;
+        });
+        await act(async () => {
+          fireEvent.click(sendB);
+          await nextRequested.promise;
+        });
+        expect(sends).toHaveLength(2);
+        expect(sends[1]).toMatchObject({ text: "Draft B", resourceIds: [resource.id] });
+        expect(sends[1]).not.toHaveProperty("resourceSelections");
+        expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+      }
     },
   );
 

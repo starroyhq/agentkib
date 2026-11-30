@@ -432,6 +432,10 @@ const desktopApi = Object.freeze({
     update: (patch: DesktopNotificationSettingsPatch) =>
       ipcRenderer.invoke("agentkib:notifications:update", patch),
     requestPermission: () => ipcRenderer.invoke("agentkib:notifications:request-permission"),
+    reportStartupReady: (ready: boolean) =>
+      ipcRenderer.invoke("agentkib:notifications:startup-ready", ready),
+    onPermissionChanged: (listener: () => void) =>
+      subscribe("agentkib:notifications:permission-changed", listener),
     openSettings: () => ipcRenderer.invoke("agentkib:notifications:open-settings"),
     observeSession: (sessionId: string | null) =>
       ipcRenderer.invoke("agentkib:notifications:observe-session", sessionId),

@@ -49,6 +49,7 @@ export class DesktopSessionNotifier {
     private readonly options: {
       platform: Platform;
       enabled(): boolean;
+      permitted(): boolean;
       delivery(kind: NoticeKind): boolean;
       workerResults(): boolean;
       workerStatus(
@@ -161,7 +162,7 @@ export class DesktopSessionNotifier {
       this.#pendingResults.clear();
       this.invalidateInteractions();
       for (const id of this.#shown.keys()) void this.#dismiss(id);
-    } else {
+    } else if (this.options.permitted()) {
       const ids = new Set([...this.#pendingInteractions.keys(), ...this.#pendingResults.keys()]);
       for (const id of ids) {
         const notice = this.#next(id);
@@ -273,7 +274,7 @@ export class DesktopSessionNotifier {
   }
 
   async #deliver(id: string, notice: Notice): Promise<void> {
-    if (!this.#available(id)) return;
+    if (!this.options.permitted() || !this.#available(id)) return;
     const row = this.#current(id, notice);
     if (!row) {
       this.#forgetPending(id, notice);
@@ -286,6 +287,7 @@ export class DesktopSessionNotifier {
       return;
 
     const worker = await this.options.workerStatus(notificationSessionIds(row), notice.kind);
+    if (!this.options.permitted()) return;
     const latest = this.#current(id, notice);
     if (!latest) {
       if (this.#available(id) && this.#next(id) === notice) this.#forgetPending(id, notice);
@@ -308,23 +310,24 @@ export class DesktopSessionNotifier {
 
     const copy = notificationCopy[this.options.locale()];
     await this.#dismiss(id);
-    if (!this.#current(id, notice)) return;
+    if (!this.options.permitted() || !this.#current(id, notice)) return;
     this.#shown.set(id, notice);
+    let posted = false;
     try {
-      const shown = await this.options.platform.show(
+      posted = await this.options.platform.show(
         {
           sessionId: id,
           title: notificationTitle(latest, copy[0]),
           body: copy[stateIndex[notice.kind]],
           silent: this.options.silent(),
         },
-        () => !!this.#current(id, notice),
+        () => this.options.permitted() && !!this.#current(id, notice),
       );
-      if (!shown && this.#shown.get(id) === notice) this.#shown.delete(id);
+      if (!posted && this.#shown.get(id) === notice) this.#shown.delete(id);
       // An acknowledgement or a newer state may have arrived while the OS was posting.
-      if (shown && this.#shown.get(id) !== notice) await this.options.platform.dismiss(id);
+      if (posted && this.#shown.get(id) !== notice) await this.options.platform.dismiss(id);
     } finally {
-      this.#forgetPending(id, notice);
+      if (posted || this.options.permitted()) this.#forgetPending(id, notice);
     }
   }
 }

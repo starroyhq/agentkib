@@ -116,6 +116,7 @@ import type {
   NotificationPolicy,
   NotificationPolicyPatch,
   ProjectAgentAssignmentOptions,
+  ProjectAgentRoleReason,
   ProjectAgentAssignWorkersInput,
   ApprovalRuleList,
   SessionApprovalAuditPage,
@@ -541,7 +542,13 @@ export interface Live extends SessionStateLiveFields {
   /** Whether a connected terminal can take messages sent from AgentKib at all. */
   terminalSend?: boolean;
   /** A terminal Claude can change writers only after the host verifies the original owner. */
-  terminalHandover?: { available: boolean; reason?: string; remoteAvailable?: true } | null;
+  terminalHandover?: {
+    available: boolean;
+    reason?: string;
+    remoteAvailable?: true;
+    /** Why opening the assigned Worker did not automatically take it over. */
+    automaticReason?: ProjectAgentRoleReason;
+  } | null;
   /**
    * Managed Claude: background commands and agents that keep running after a turn. When one ends
    * the CLI may start a turn by itself.

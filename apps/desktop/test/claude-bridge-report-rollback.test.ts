@@ -7,8 +7,10 @@ import {
   ClaudeBridgeReportStore,
   type QueuedReport,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
-import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
-import { readManagedClaudeReportReplay } from "../../../packages/backend/src/agents/claude/claude-terminal-handback";
+import {
+  ClaudeHostStateStore,
+  readManagedClaudeReportReplay,
+} from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { controlReceiptFingerprint } from "../../../packages/backend/src/sessions/control-receipts";
 import { ClaudeV0372ReportStore } from "./fixtures/claude-v0372-report-store";
 

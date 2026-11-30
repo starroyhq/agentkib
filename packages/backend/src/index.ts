@@ -1,4 +1,3 @@
-import { readManagedClaudeReportReplay } from "./agents/claude/claude-terminal-handback";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
@@ -102,7 +101,10 @@ import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
-import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import {
+  ClaudeHostStateStore,
+  readManagedClaudeReportReplay,
+} from "./agents/claude/claude-host-state";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";

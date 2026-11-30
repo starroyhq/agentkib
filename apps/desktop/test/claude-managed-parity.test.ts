@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,6 +20,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../src/test/deferred";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
+import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import {
   ClaudeManagedReadOwner,
   ClaudeHostControlPreflightError,
@@ -35,6 +37,8 @@ import {
   finishManagedCommand,
   observeManagedCommandResolutions,
   openManagedLedger,
+  retainManagedLedgerReaders,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { BackendStore } from "../../../packages/backend/src/store";
@@ -446,6 +450,49 @@ async function prepareSettings(owner: ClaudeManagedReadOwner, id: string) {
     expectedRevision: (await owner.live(id, true)).revision,
     experimentalEnabled: true,
   });
+}
+
+function seedInterruptedOrdinarySend(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  nativeId: string,
+  warmId: string,
+  requestId: string,
+  afterShutdown: boolean,
+) {
+  const recordPath = path.join(f.root, "claude-managed", `${sessionId}.json`);
+  const record = JSON.parse(readFileSync(recordPath, "utf8"));
+  if (afterShutdown) {
+    record.snapshot = {
+      ...record.snapshot,
+      status: "outcome-unknown",
+      reason: "control-outcome-unconfirmed",
+      turnId: requestId,
+      turnOrigin: "host",
+      sendEnabled: false,
+      stopEnabled: false,
+      terminalResult: undefined,
+    };
+    writeFileSync(recordPath, JSON.stringify(record));
+  }
+  const ledger = openManagedLedger(f.root)!;
+  try {
+    const warm = ledger
+      .prepare("SELECT device_id, evidence FROM managed_commands WHERE request_id=?")
+      .get(warmId) as { device_id: string; evidence: string };
+    const evidence = {
+      ...JSON.parse(warm.evidence),
+      claimedAt: Date.now(),
+      transcriptMark: captureClaudeTranscriptMark(f.transcript(nativeId), nativeId),
+      inputFingerprint: createHash("sha256").update("missing native input").digest("hex"),
+    };
+    expect(evidence).toMatchObject({ runtimeBootId: f.owner.bootId, transcriptMark: { nativeId } });
+    claimManagedCommand(f.root, requestId, sessionId, "ordinary-input", warm.device_id, evidence);
+    dispatchManagedCommand(f.root, requestId);
+    return warm.device_id;
+  } finally {
+    ledger.close();
+  }
 }
 async function start(owner: ClaudeManagedReadOwner, id: string) {
   await control(owner, id, "send", { text: "Initialize the session" });
@@ -1126,7 +1173,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("finds newly observed model evidence when reading terminal handover availability again", async () => {
+    it("adopts a stopped terminal without model evidence and finds a later native model", async () => {
       const f = handoverFixture();
       const transcript = f.transcript(f.id);
       writeFileSync(
@@ -1141,9 +1188,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const live = await f.owner.live(f.id, true);
       await expect(f.owner.terminalHandoverAvailability(f.id, live, f.source)).resolves.toEqual({
-        available: false,
-        reason: "claude-terminal-handover-model-unconfirmed",
+        available: true,
       });
+      await expect(f.owner.terminalHandoverModel(f.source)).resolves.toBeUndefined();
 
       const prior = readFileSync(transcript, "utf8")
         .trim()
@@ -1185,6 +1232,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(f.owner.terminalHandoverAvailability(f.id, live, f.source)).resolves.toEqual({
         available: true,
       });
+      await expect(f.owner.terminalHandoverModel(f.source)).resolves.toBe("observed-native-model");
       expect(f.bridge.requestTerminalExit).not.toHaveBeenCalled();
     });
 
@@ -4142,6 +4190,137 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await restarted.shutdown();
       }
     });
+
+    it("retires a cold ordinary send missing from the native transcript without replay", async () => {
+      const warm = deferred<void>();
+      const f = fixture("2.1.332", 0, "ordinary", (live) => {
+        if (live.status === "idle" && live.lastOutcome === "succeeded") warm.resolve();
+      });
+      const { sessionId, sourceSessionId } = await create(f.owner);
+      const warmId = randomUUID();
+      await control(f.owner, sessionId, "send", { requestId: warmId, text: "Warm up" });
+      await warm.promise;
+      await f.owner.shutdown();
+      const requestId = randomUUID();
+      const deviceId = seedInterruptedOrdinarySend(
+        f,
+        sessionId,
+        sourceSessionId,
+        warmId,
+        requestId,
+        true,
+      );
+      const receipt = () => readControlReceipt(f.root, { requestId, deviceId });
+      expect(receipt()).toMatchObject({ status: "unknown", ack: null });
+
+      const probes = [deferred<boolean>(), deferred<boolean>(), deferred<boolean>()];
+      let attempt = 0;
+      const start = ClaudeAutomaticReconciliation.prototype.start;
+      vi.spyOn(ClaudeAutomaticReconciliation.prototype, "start").mockImplementation(
+        function (this: ClaudeAutomaticReconciliation, reconcile, discover) {
+          start.call(
+            this,
+            async (id, finalize) => {
+              const settled = await reconcile(id, finalize);
+              if (id === sessionId) probes[attempt++]?.resolve(finalize);
+              return settled;
+            },
+            discover,
+          );
+        },
+      );
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const restarted = f.makeOwner(undefined, undefined, 60_000);
+      const release = retainManagedLedgerReaders(f.root);
+      try {
+        expect(restarted.bootId).not.toBe(f.owner.bootId);
+        for (const [i, delay] of [5000, 10_000, 45_000].entries()) {
+          await vi.advanceTimersByTimeAsync(delay + (i === 0 ? 1 : 0));
+          expect(await probes[i]!.promise).toBe(i === 2);
+          expect(receipt()).toMatchObject({
+            status: "unknown",
+            ack: i === 2 ? { accepted: false, recovery: "orphaned-claude-command" } : null,
+          });
+        }
+        expect(
+          await restarted.request({ operation: "live", sessionId, experimentalEnabled: true }),
+        ).toMatchObject({ runtimeBootId: restarted.bootId, status: "idle", sendEnabled: true });
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([warmId]);
+      } finally {
+        vi.useRealTimers();
+        await restarted.shutdown();
+        release();
+      }
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "keeps live readable after a new send when a dispatched receipt remains and WAL sidecars change",
+      async () => {
+        const warmId = randomUUID();
+        const anotherId = randomUUID();
+        const warm = deferred<void>();
+        const completed = deferred<void>();
+        const f = fixture("2.1.332", 0, "ordinary", (live) => {
+          if (live.status !== "idle" || live.lastOutcome !== "succeeded") return;
+          if (live.turnId === warmId) warm.resolve();
+          if (live.turnId === anotherId) completed.resolve();
+        });
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await control(f.owner, sessionId, "send", { requestId: warmId, text: "Warm up" });
+        await warm.promise;
+        const oldId = randomUUID();
+        const deviceId = seedInterruptedOrdinarySend(
+          f,
+          sessionId,
+          sourceSessionId,
+          warmId,
+          oldId,
+          false,
+        );
+        const release = retainManagedLedgerReaders(f.root);
+        try {
+          await expect(
+            control(f.owner, sessionId, "send", { requestId: anotherId, text: "A new input" }),
+          ).resolves.toMatchObject({ accepted: true, requestId: anotherId });
+          await completed.promise;
+          const ledgerFile = path.join(f.root, "codex-managed", "executions.sqlite");
+          const checkpoint = openManagedLedger(f.root)!;
+          checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          checkpoint.close();
+          const reader = withManagedLedgerReader(f.root, (database) => {
+            database.prepare("PRAGMA table_info(managed_commands)").all();
+            return database;
+          })!;
+          // Model the old live handle after an independent connection removed the sidecars.
+          for (const suffix of ["-wal", "-shm"])
+            renameSync(ledgerFile + suffix, `${ledgerFile}${suffix}.previous`);
+          const staleRead = vi.spyOn(reader, "prepare").mockImplementation(() => {
+            throw Object.assign(new Error("file is not a database"), { errcode: 26 });
+          });
+          await expect(
+            f.owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
+          ).resolves.toMatchObject({ status: "idle", turnId: anotherId, sendEnabled: true });
+          expect(staleRead).not.toHaveBeenCalled();
+          expect(readControlReceipt(f.root, { requestId: oldId, deviceId })).toMatchObject({
+            status: "unknown",
+            ack: null,
+          });
+          expect(
+            f
+              .frames()
+              .filter(({ type }) => type === "user")
+              .map(({ uuid }) => uuid),
+          ).toEqual([warmId, anotherId]);
+        } finally {
+          release();
+        }
+      },
+    );
 
     it("finds an accepted queued input on cold startup and proves delivery from the transcript", async () => {
       const f = fixture();

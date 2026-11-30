@@ -304,7 +304,7 @@ describe("handoff-aware session presentation", () => {
     expect(sessionDisplayState(state)).toMatchObject({ label: "Verifying state" });
     state.notice = "uncertain";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Result unconfirmed",
+      label: "Outcome unconfirmed",
       tone: "warning",
     });
   });

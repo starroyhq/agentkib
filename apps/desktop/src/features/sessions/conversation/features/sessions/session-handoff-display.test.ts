@@ -104,13 +104,13 @@ describe("handoff-aware session presentation", () => {
     state.capabilities!.sessionId = state.selected;
     state.notice = "uncertain";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Result unconfirmed",
+      label: "Outcome unconfirmed",
       tone: "warning",
     });
     state.notice = undefined;
     state.live!.status = "outcome-unknown";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Result unconfirmed",
+      label: "Outcome unconfirmed",
       tone: "warning",
     });
   });
@@ -395,7 +395,7 @@ describe("handoff-aware session presentation", () => {
     expect(sessionDisplayState(state)).toMatchObject({ label: "Verifying state" });
     state.notice = "uncertain";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Result unconfirmed",
+      label: "Outcome unconfirmed",
       tone: "warning",
     });
   });

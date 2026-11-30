@@ -1318,7 +1318,7 @@ describe("Claude Remote parity", () => {
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
     await screen.findByText("Queued follow-up");
     expect(host.state.mutations).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "恢复队列" }));
+    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
     await waitFor(() =>
       expect(host.state.mutations[0]).toMatchObject({
         operation: "queue-resume",

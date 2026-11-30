@@ -523,7 +523,11 @@ describe("Codex composer", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: [], resourceIds: ["opaque-resource-id"] },
+        {
+          attachmentIds: [],
+          resourceIds: ["opaque-resource-id"],
+          resourceSelections: [expect.any(Symbol)],
+        },
       ),
     );
     expect(JSON.stringify(vi.mocked(state.control).mock.calls)).not.toContain("notes.md");
@@ -830,7 +834,7 @@ it("does not delete a staged attachment while its send outcome is unknown", asyn
   await waitFor(() => expect(state.control).toHaveBeenCalled());
   state = { ...state, notice: "uncertain" };
   view.rerender(<SessionComposer />);
-  expect(screen.getByRole("button", { name: "移除附件: image.png" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "移除附件: image.png" })).toBeEnabled();
   expect(state.client.request).not.toHaveBeenCalled();
   state = { ...state, notice: "accepted" };
   view.rerender(<SessionComposer />);

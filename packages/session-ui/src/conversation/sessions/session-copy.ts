@@ -69,8 +69,8 @@ const zh = {
   accepted: "请求已接收，请以原客户端显示的状态为准",
   context: "原客户端上下文",
   secret: "敏感回答不会保存为草稿",
-  unknown: "上次操作结果尚未确认，正在查询请求处理状态；不会自动重发",
-  error: "读取失败，请刷新",
+  unknown: "结果未确认",
+  error: "读取失败",
   confirmation: "确认操作",
   close: "关闭",
   text: "消息内容",
@@ -168,8 +168,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "請求已接收，請以原客戶端顯示的狀態為準",
     context: "原客戶端上下文",
     secret: "敏感回答不會儲存為草稿",
-    unknown: "上次操作結果尚未確認，正在查詢請求處理狀態；不會自動重傳",
-    error: "讀取失敗，請重新整理",
+    unknown: "結果未確認",
+    error: "讀取失敗",
     confirmation: "確認操作",
     close: "關閉",
     text: "訊息內容",
@@ -266,9 +266,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "Request accepted; check the original client for its current state",
     context: "Original-client context",
     secret: "Sensitive answers are never saved as drafts",
-    unknown:
-      "The last outcome is unconfirmed. Checking the request status without sending it again.",
-    error: "Could not load. Refresh to retry.",
+    unknown: "Outcome unconfirmed",
+    error: "Failed to load",
     confirmation: "Confirm action",
     close: "Close",
     text: "Message text",
@@ -366,8 +365,8 @@ export const sessionCopy: Record<Locale, Copy> = {
     accepted: "リクエストを受け付けました。元のクライアントで現在の状態を確認してください",
     context: "元のクライアントのコンテキスト",
     secret: "機密の回答は下書きとして保存されません",
-    unknown: "前回の結果を確認中です。リクエストを再送しません",
-    error: "読み込みに失敗しました。更新してください",
+    unknown: "結果未確認",
+    error: "読み込み失敗",
     confirmation: "操作を確認",
     close: "閉じる",
     text: "メッセージ内容",
@@ -400,30 +399,19 @@ export const sessionCopy: Record<Locale, Copy> = {
 
 const reasons: Record<Locale, Record<string, string>> = {
   "zh-CN": {
-    "unsupported-model":
-      "当前模型不在这台电脑已验证的模型列表中，本次消息尚未发送。请更改模型后再发送。",
-    "native-model-unconfirmed":
-      "无法确认源会话的模型，本次分支尚未创建。请先在 Codex 中明确源会话的模型和思考强度，再刷新重试。",
-    "native-effort-unconfirmed":
-      "无法确认源会话的思考强度，本次分支尚未创建。请先在 Codex 中明确源会话的模型和思考强度，再刷新重试。",
-    "unsupported-effort":
-      "当前模型不支持所选思考强度，本次消息尚未发送。请调整模型或思考强度后再发送。",
-    "codex-session-directory-unsafe":
-      "会话目录是文件系统根目录或用户主目录，为保护文件，目前仅可查看。请在具体项目目录中使用 Codex 新建会话。",
-    "session-directory-missing": "会话目录已不存在，目前仅可查看。请恢复该目录后刷新重试。",
-    "codex-session-directory-missing": "会话目录已不存在，目前仅可查看。请恢复该目录后刷新重试。",
-    "codex-session-directory-not-directory":
-      "会话路径不是目录，目前仅可查看。请在这台电脑上检查该路径。",
-    "codex-session-directory-unavailable":
-      "无法读取会话目录，目前仅可查看。请检查这台电脑上的目录权限后重试。",
-    "codex-session-directory-unverified":
-      "无法确认这条会话自己的目录，目前仅可查看。请在 Codex 中检查会话后刷新重试。",
-    "codex-context-outside-workspace":
-      "会话目录不在已登记的工作区内，目前仅可查看。请在这台电脑上检查工作区与会话目录。",
-    "codex-workspace-mismatch":
-      "Codex 返回的工作目录与会话目录不一致，已停止本次操作。请检查会话状态后重试。",
-    "codex-sandbox-mismatch":
-      "Codex 返回的可写范围与会话目录不一致，已停止本次操作。请检查会话状态后重试。",
+    "unsupported-model": "当前模型不在这台电脑已验证的模型列表中",
+    "native-model-unconfirmed": "无法确认源会话的模型",
+    "native-effort-unconfirmed": "无法确认源会话的思考强度",
+    "unsupported-effort": "当前模型不支持所选思考强度",
+    "codex-session-directory-unsafe": "会话目录是文件系统根目录或用户主目录，仅可查看",
+    "session-directory-missing": "会话目录已不存在，仅可查看",
+    "codex-session-directory-missing": "会话目录已不存在，仅可查看",
+    "codex-session-directory-not-directory": "会话路径不是目录，仅可查看",
+    "codex-session-directory-unavailable": "无法读取会话目录，仅可查看",
+    "codex-session-directory-unverified": "无法确认会话目录，仅可查看",
+    "codex-context-outside-workspace": "会话目录不在已登记的工作区内，仅可查看",
+    "codex-workspace-mismatch": "工作目录与会话目录不一致",
+    "codex-sandbox-mismatch": "可写范围与会话目录不一致",
     "codex-waiting-for-owner": "等待 ChatGPT 放开会话",
     "codex-owner-wait-paused": "等待发送已暂停",
     "codex-desktop-ipc-unavailable": "跟随不可用",
@@ -438,16 +426,13 @@ const reasons: Record<Locale, Record<string, string>> = {
     "native-policy-sandbox-slash-tmp-mismatch": "原生沙盒的 /tmp 权限与支持的策略不符。",
     "native-policy-sandbox-read-access-mismatch": "原生沙盒的读取权限与支持的策略不符。",
     "native-policy-cwd-mismatch": "原生策略记录的工作目录与会话目录不符。",
-    "codex-cli-version-unavailable":
-      "无法确认 Codex 版本，目前仅可查看。请检查 Codex CLI 后刷新重试。",
-    "codex-owner-check-unavailable":
-      "无法确认这条会话是否正在 Codex 中使用，目前仅可查看。请刷新重试。",
+    "codex-cli-version-unavailable": "无法确认 Codex 版本",
+    "codex-owner-check-unavailable": "无法确认占用状态",
     "codex-cli-unavailable": "未找到 Codex CLI，安装后可以在这里继续",
-    "claude-owner-check-unavailable":
-      "无法确认这条会话是否正在 Claude Code 中使用，目前仅可查看。请刷新重试。",
+    "claude-owner-check-unavailable": "无法确认占用状态",
     "claude-cli-unavailable": "未找到 Claude Code，安装后可以在这里继续",
-    "codex-protocol-incompatible": "当前 Codex 原生协议与会话快照不兼容，请更新客户端后重试。",
-    "codex-connection-failed": "暂时无法连接 Codex，请检查这台电脑状态后重试。",
+    "codex-protocol-incompatible": "Codex 协议版本不兼容",
+    "codex-connection-failed": "无法连接 Codex",
     "codex-owner-changed": "Codex 的运行状态已变化，正在重新检查。",
     "session-compacting": "上下文正在压缩，请等待上下文压缩完成后继续。",
     "settings-not-applied": "设置尚未由 Codex 确认，请先发送一轮应用设置，再开始或恢复目标。",
@@ -490,26 +475,22 @@ const reasons: Record<Locale, Record<string, string>> = {
     "dsh-exited": "DeepSeek Harness 意外退出了，请重试。",
     "dsh-session-in-use":
       "这个会话正在 DeepSeek Harness Desktop 里使用。在那里继续，或在 Desktop 里装上 AgentKib 插件后从这里继续。",
-    "goal-changed": "目标已在别处改动，本次操作尚未执行。请查看最新目标后再试。",
+    "goal-changed": "目标已在别处改动",
     "goal-action-unavailable": "目标当前的状态不能这样操作。",
     "goal-rounds-exhausted": "目标的轮次已经用完，不能继续。",
     "goal-token-budget-unavailable": "这个 Agent 按轮次限制目标，不支持 token 预算。",
-    "dsh-goal-unavailable": "暂时读不到 DeepSeek Harness 的目标，请稍后再试。",
-    "dsh-permissions-unavailable": "暂时读不到 DeepSeek Harness 的权限预设，请稍后再试。",
-    "dsh-command-window-only":
-      "这个命令只能在 DeepSeek Harness 自己的窗口里使用，本次消息尚未发送。",
-    "dsh-command-attachments":
-      "DeepSeek Harness 的命令不接收附件，本次消息尚未发送。去掉附件后再发送。",
-    "dsh-command-full-access":
-      "这个命令需要完整授权，本次消息尚未发送。请使用新的完整授权码连接后再试。",
-    "dsh-command-unavailable": "DeepSeek Harness 已没有这个命令，本次消息尚未发送。",
+    "dsh-goal-unavailable": "暂时读不到 DeepSeek Harness 的目标",
+    "dsh-permissions-unavailable": "暂时读不到 DeepSeek Harness 的权限预设",
+    "dsh-command-window-only": "这个命令只能在 DeepSeek Harness 窗口里使用",
+    "dsh-command-attachments": "DeepSeek Harness 的命令不接收附件",
+    "dsh-command-full-access": "这个命令需要完整授权",
+    "dsh-command-unavailable": "DeepSeek Harness 已没有这个命令",
     "dsh-command-failed": "DeepSeek Harness 没有完成这项操作，原因见会话记录。",
-    "model-images-unsupported":
-      "当前模型不支持图片，本次消息尚未发送。换用支持图片的模型，或去掉图片后再发送。",
-    "attachment-invalid": "图片的格式、尺寸或大小不符合 Agent 的要求，本次消息尚未发送。",
-    invalid_attachment_image: "图片的格式、尺寸或大小不符合 Agent 的要求，本次消息尚未发送。",
-    "attachment-changed": "附件在发送前有变动，本次消息尚未发送。请移除后重新添加。",
-    "attachment-unavailable": "附件已无法读取，本次消息尚未发送。请移除后重新添加。",
+    "model-images-unsupported": "当前模型不支持图片",
+    "attachment-invalid": "图片的格式、尺寸或大小不符合 Agent 的要求",
+    invalid_attachment_image: "图片的格式、尺寸或大小不符合 Agent 的要求",
+    "attachment-changed": "附件在发送前有变动",
+    "attachment-unavailable": "附件已无法读取",
     "dsh-handle-in-native-ui": "这项请求请在 DeepSeek Harness 中处理。",
     "interaction-answered-elsewhere": "这项请求已经在 DeepSeek Harness 中处理过了。",
     "session-requires-running-turn": "此操作仅在轮次运行中可用。",
@@ -523,19 +504,18 @@ const reasons: Record<Locale, Record<string, string>> = {
       "无法读取 Claude Desktop 的会话记录，不能确认它没有在用这个会话，所以没有删除。",
     "claude-delete-failed":
       "没能删除 Claude Code 的会话文件，会话保持原样。检查这台电脑上 Claude 配置目录的权限后再试。",
-    "session-released": "后台进程已结束，请刷新会话状态后重试。",
-    "recovery-required": "暂时无法继续这条会话，请刷新状态后重试。",
-    "native-session-unconfirmed": "无法确认这条会话的身份，请刷新状态后重试。",
+    "session-released": "后台进程已结束",
+    "recovery-required": "暂时无法继续会话",
+    "native-session-unconfirmed": "无法确认会话身份",
     "follower-operation-unverified": "这项操作请在 Codex 中完成。",
     "claude-follower-settings-unavailable": "请在 Claude Code 终端修改设置。",
     "follower-resource-input-unsupported":
       "当前执行方式支持浏览文件和文件夹，暂不支持将引用加入消息。",
     "control-disabled": "这台电脑上的 AgentKib 尚未开启执行控制。",
-    "session-state-unavailable": "暂时无法读取会话状态，请刷新后重试。",
+    "session-state-unavailable": "无法读取会话状态",
     "unsupported-codex-cli-version": "当前 Codex 版本未经兼容验证，此能力保持只读。",
     "native-operation-not-integrated": "当前执行方式暂不支持这项操作。",
-    "control-outcome-unconfirmed":
-      "上次操作结果尚未确认。请刷新核对已保存请求的处理状态，勿重复提交；不会自动重发。",
+    "control-outcome-unconfirmed": "结果未确认",
     "claude-background-task":
       "Claude 启动了后台任务。AgentKib 无法监管后台任务，所以 AgentKib 停止了该会话，避免进程无人看管。Claude Code 自己保存着此前的会话（最后几条消息可能缺失）。该会话在 AgentKib 中保持只读，请在 Claude Code 终端里继续。",
     "claude-unrequested-turn":
@@ -545,58 +525,44 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code 未通过认证：还没有登录，或 API key 被拒绝。请在这台电脑的终端里运行 claude，用 /login 登录；使用 API key 时，把它写进 ~/.claude/settings.json 的 env，或配置 apiKeyHelper。shell 配置文件里 export 的变量通常传不到 AgentKib（例如从程序坞打开时）。修好后直接重新发送，AgentKib 会用新的设置启动 Claude Code。",
     "claude-command-clear":
-      "/clear 会让 Claude Code 改用一条新会话，AgentKib 无法跟随，本次消息尚未发送。需要空白上下文时请新建会话，这条会话会保留；只想腾出上下文可以用 /compact。",
+      "/clear 会让 Claude Code 改用一条新会话，AgentKib 无法跟随。需要空白上下文时请新建会话；只想腾出上下文可以用 /compact。",
     "claude-command-background":
-      "/loop 和 /batch 会启动 AgentKib 无法监管的后台任务，本次消息尚未发送。要接着执行的消息可以加入待发队列，或使用持续目标。",
+      "/loop 和 /batch 会启动 AgentKib 无法监管的后台任务。要接着执行的消息可以加入待发队列，或使用持续目标。",
     "claude-command-goal":
-      "Claude Code 的 /goal 会在 AgentKib 不知情时继续运行，本次消息尚未发送。请使用 AgentKib 的持续目标。",
+      "Claude Code 的 /goal 会在 AgentKib 不知情时继续运行。请使用 AgentKib 的持续目标。",
     "claude-command-rename":
-      "/rename 只更改 Claude Code 中的名称，AgentKib 中的名称不会随之改变，本次消息尚未发送。请在 AgentKib 中重命名会话。",
+      "/rename 只更改 Claude Code 中的名称，AgentKib 中的名称不会随之改变。请在 AgentKib 中重命名会话。",
     "claude-command-settings":
-      "带参数的 /model 和 /effort 只影响当前进程，AgentKib 无法保留，本次消息尚未发送。请在会话设置中更改模型或思考强度。",
+      "带参数的 /model 和 /effort 只影响当前进程，AgentKib 无法保留。请在会话设置中更改模型或思考强度。",
     "claude-command-owner-only":
-      "这条命令可能更改这台电脑上的 Claude Code 设置或文件，只能在这台电脑上的 AgentKib 或终端中使用，本次消息尚未发送。",
+      "这条命令可能更改这台电脑上的 Claude Code 设置或文件，只能在这台电脑上的 AgentKib 或终端中使用。",
     "claude-model-unsupported":
       "会话设置只支持其中列出的模型，这个模型不在列表里，模型没有改动。请改用列出的模型，名称或完整模型 ID 都可以。",
     "claude-effort-unsupported":
       "会话设置的思考强度只能是 low、medium、high、xhigh 或 max，而且要是所选模型支持的级别。会话设置没有改动，请在会话设置里选择。",
-    "codex-command-agentkib":
-      "AgentKib 用自己的操作代替这条 Codex 命令，但它现在不可用，本次消息尚未发送。请等当前轮次结束，或在这台电脑上检查这台设备的权限。",
-    "codex-command-arguments":
-      "这条命令在 AgentKib 中不带参数，本次消息尚未发送。去掉参数后再发送。",
+    "codex-command-agentkib": "AgentKib 用自己的操作代替这条 Codex 命令，但它现在不可用。",
+    "codex-command-arguments": "这条命令在 AgentKib 中不带参数。",
     "codex-command-new":
-      "/new 和 /clear 会让 Codex 终端改用新对话。需要空白上下文时请在 AgentKib 中新建会话，这条会话会保留。本次消息尚未发送。",
+      "/new 和 /clear 会让 Codex 终端改用新对话。需要空白上下文时请在 AgentKib 中新建会话，这条会话会保留。",
     "codex-command-review":
-      "/review 后面只能跟一个分支、标签或提交，例如 /review main；不带参数时审查未提交的改动。本次消息尚未发送。",
-    "codex-command-terminal": "这条命令只在 Codex 的终端界面里起作用，本次消息尚未发送。",
+      "/review 后面只能跟一个分支、标签或提交，例如 /review main；不带参数时审查未提交的改动。",
+    "codex-command-terminal": "这条命令只在 Codex 的终端界面里起作用。",
     permission_denied: "此浏览器尚未获得对应权限，请在这台电脑上的 AgentKib 授权。",
   },
   "zh-Hant": {
-    "unsupported-model":
-      "目前模型不在這台電腦已驗證的模型清單中，本次訊息尚未傳送。請變更模型後再傳送。",
-    "native-model-unconfirmed":
-      "無法確認來源對話的模型，本次分支尚未建立。請先在 Codex 中明確設定來源對話的模型和思考強度，再重新整理後重試。",
-    "native-effort-unconfirmed":
-      "無法確認來源對話的思考強度，本次分支尚未建立。請先在 Codex 中明確設定來源對話的模型和思考強度，再重新整理後重試。",
-    "unsupported-effort":
-      "目前模型不支援所選思考強度，本次訊息尚未傳送。請調整模型或思考強度後再傳送。",
-    "codex-session-directory-unsafe":
-      "對話目錄是檔案系統根目錄或使用者主目錄，為保護檔案，目前僅可查看。請在具體專案目錄中使用 Codex 建立新對話。",
-    "session-directory-missing": "對話目錄已不存在，目前僅可查看。請還原該目錄後重新整理再試。",
-    "codex-session-directory-missing":
-      "對話目錄已不存在，目前僅可查看。請還原該目錄後重新整理再試。",
-    "codex-session-directory-not-directory":
-      "對話路徑不是目錄，目前僅可查看。請在這台電腦上檢查該路徑。",
-    "codex-session-directory-unavailable":
-      "無法讀取對話目錄，目前僅可查看。請檢查這台電腦上的目錄權限後重試。",
-    "codex-session-directory-unverified":
-      "無法確認這段對話自己的目錄，目前僅可查看。請在 Codex 中檢查對話後重新整理再試。",
-    "codex-context-outside-workspace":
-      "對話目錄不在已登記的工作區內，目前僅可查看。請在這台電腦上檢查工作區與對話目錄。",
-    "codex-workspace-mismatch":
-      "Codex 傳回的工作目錄與對話目錄不一致，已停止本次操作。請檢查對話狀態後重試。",
-    "codex-sandbox-mismatch":
-      "Codex 傳回的可寫範圍與對話目錄不一致，已停止本次操作。請檢查對話狀態後重試。",
+    "unsupported-model": "目前模型不在這台電腦已驗證的模型清單中",
+    "native-model-unconfirmed": "無法確認來源對話的模型",
+    "native-effort-unconfirmed": "無法確認來源對話的思考強度",
+    "unsupported-effort": "目前模型不支援所選思考強度",
+    "codex-session-directory-unsafe": "對話目錄是檔案系統根目錄或使用者主目錄，僅可查看",
+    "session-directory-missing": "對話目錄已不存在，僅可查看",
+    "codex-session-directory-missing": "對話目錄已不存在，僅可查看",
+    "codex-session-directory-not-directory": "對話路徑不是目錄，僅可查看",
+    "codex-session-directory-unavailable": "無法讀取對話目錄，僅可查看",
+    "codex-session-directory-unverified": "無法確認對話目錄，僅可查看",
+    "codex-context-outside-workspace": "對話目錄不在已登記的工作區內，僅可查看",
+    "codex-workspace-mismatch": "工作目錄與對話目錄不一致",
+    "codex-sandbox-mismatch": "可寫範圍與對話目錄不一致",
     "codex-waiting-for-owner": "等待 ChatGPT 釋放對話",
     "codex-owner-wait-paused": "等待傳送已暫停",
     "codex-desktop-ipc-unavailable": "跟隨不可用",
@@ -611,16 +577,13 @@ const reasons: Record<Locale, Record<string, string>> = {
     "native-policy-sandbox-slash-tmp-mismatch": "原生沙箱的 /tmp 權限與支援的策略不符。",
     "native-policy-sandbox-read-access-mismatch": "原生沙箱的讀取權限與支援的策略不符。",
     "native-policy-cwd-mismatch": "原生策略記錄的工作目錄與對話目錄不符。",
-    "codex-cli-version-unavailable":
-      "無法確認 Codex 版本，目前僅可查看。請檢查 Codex CLI 後重新整理再試。",
-    "codex-owner-check-unavailable":
-      "無法確認這段對話是否正在 Codex 中使用，目前僅可查看。請重新整理再試。",
+    "codex-cli-version-unavailable": "無法確認 Codex 版本",
+    "codex-owner-check-unavailable": "無法確認使用狀態",
     "codex-cli-unavailable": "找不到 Codex CLI，安裝後可以在這裡繼續",
-    "claude-owner-check-unavailable":
-      "無法確認這段對話是否正在 Claude Code 中使用，目前僅可查看。請重新整理再試。",
+    "claude-owner-check-unavailable": "無法確認使用狀態",
     "claude-cli-unavailable": "找不到 Claude Code，安裝後可以在這裡繼續",
-    "codex-protocol-incompatible": "目前 Codex 原生協定與對話快照不相容，請更新客戶端後重試。",
-    "codex-connection-failed": "暫時無法連線至 Codex，請檢查這台電腦狀態後重試。",
+    "codex-protocol-incompatible": "Codex 協定版本不相容",
+    "codex-connection-failed": "無法連線至 Codex",
     "codex-owner-changed": "Codex 的執行狀態已變更，正在重新檢查。",
     "session-compacting": "上下文正在壓縮，請等待上下文壓縮完成後繼續。",
     "settings-not-applied": "設定尚未由 Codex 確認，請先傳送一回合套用設定，再開始或恢復目標。",
@@ -663,26 +626,22 @@ const reasons: Record<Locale, Record<string, string>> = {
     "dsh-exited": "DeepSeek Harness 意外結束了，請再試一次。",
     "dsh-session-in-use":
       "這個對話正在 DeepSeek Harness Desktop 裡使用。在那裡繼續，或在 Desktop 裝上 AgentKib 外掛後從這裡繼續。",
-    "goal-changed": "目標已在別處變更，本次操作尚未執行。請查看最新目標後再試。",
+    "goal-changed": "目標已在別處變更",
     "goal-action-unavailable": "目標目前的狀態不能這樣操作。",
     "goal-rounds-exhausted": "目標的輪次已經用完，不能繼續。",
     "goal-token-budget-unavailable": "這個 Agent 按輪次限制目標，不支援 token 預算。",
-    "dsh-goal-unavailable": "暫時讀不到 DeepSeek Harness 的目標，請稍後再試。",
-    "dsh-permissions-unavailable": "暫時讀不到 DeepSeek Harness 的權限預設，請稍後再試。",
-    "dsh-command-window-only":
-      "這個指令只能在 DeepSeek Harness 自己的視窗裡使用，本次訊息尚未傳送。",
-    "dsh-command-attachments":
-      "DeepSeek Harness 的指令不接收附件，本次訊息尚未傳送。移除附件後再傳送。",
-    "dsh-command-full-access":
-      "這個指令需要完整授權，本次訊息尚未傳送。請使用新的完整授權碼連線後再試。",
-    "dsh-command-unavailable": "DeepSeek Harness 已沒有這個指令，本次訊息尚未傳送。",
+    "dsh-goal-unavailable": "暫時讀不到 DeepSeek Harness 的目標",
+    "dsh-permissions-unavailable": "暫時讀不到 DeepSeek Harness 的權限預設",
+    "dsh-command-window-only": "這個指令只能在 DeepSeek Harness 視窗裡使用",
+    "dsh-command-attachments": "DeepSeek Harness 的指令不接收附件",
+    "dsh-command-full-access": "這個指令需要完整授權",
+    "dsh-command-unavailable": "DeepSeek Harness 已沒有這個指令",
     "dsh-command-failed": "DeepSeek Harness 沒有完成這項操作，原因見對話記錄。",
-    "model-images-unsupported":
-      "目前模型不支援圖片，本次訊息尚未傳送。請改用支援圖片的模型，或移除圖片後再傳送。",
-    "attachment-invalid": "圖片的格式、尺寸或大小不符合 Agent 的要求，本次訊息尚未傳送。",
-    invalid_attachment_image: "圖片的格式、尺寸或大小不符合 Agent 的要求，本次訊息尚未傳送。",
-    "attachment-changed": "附件在傳送前有變動，本次訊息尚未傳送。請移除後重新新增。",
-    "attachment-unavailable": "附件已無法讀取，本次訊息尚未傳送。請移除後重新新增。",
+    "model-images-unsupported": "目前模型不支援圖片",
+    "attachment-invalid": "圖片的格式、尺寸或大小不符合 Agent 的要求",
+    invalid_attachment_image: "圖片的格式、尺寸或大小不符合 Agent 的要求",
+    "attachment-changed": "附件在傳送前有變動",
+    "attachment-unavailable": "附件已無法讀取",
     "dsh-handle-in-native-ui": "這項請求請在 DeepSeek Harness 中處理。",
     "interaction-answered-elsewhere": "這項請求已經在 DeepSeek Harness 中處理過了。",
     "session-requires-running-turn": "此操作僅在輪次執行中可用。",
@@ -696,19 +655,18 @@ const reasons: Record<Locale, Record<string, string>> = {
       "無法讀取 Claude Desktop 的對話紀錄，不能確認它沒有在使用這段對話，因此沒有刪除。",
     "claude-delete-failed":
       "未能刪除 Claude Code 的對話檔案，對話保持原狀。請檢查這台電腦上 Claude 設定目錄的權限後再試。",
-    "session-released": "背景程序已結束，請重新整理對話狀態後重試。",
-    "recovery-required": "暫時無法繼續這段對話，請重新整理狀態後重試。",
-    "native-session-unconfirmed": "無法確認這段對話的身分，請重新整理狀態後重試。",
+    "session-released": "背景程序已結束",
+    "recovery-required": "暫時無法繼續對話",
+    "native-session-unconfirmed": "無法確認對話身分",
     "follower-operation-unverified": "這項操作請在 Codex 中完成。",
     "claude-follower-settings-unavailable": "請在 Claude Code 終端修改設定。",
     "follower-resource-input-unsupported":
       "目前執行方式支援瀏覽檔案和資料夾，暫不支援將引用加入訊息。",
     "control-disabled": "這台電腦上的 AgentKib 尚未啟用執行控制。",
-    "session-state-unavailable": "暫時無法讀取對話狀態，請重新整理後重試。",
+    "session-state-unavailable": "無法讀取對話狀態",
     "unsupported-codex-cli-version": "目前 Codex 版本未經相容驗證，此能力保持唯讀。",
     "native-operation-not-integrated": "目前執行方式暫不支援這項操作。",
-    "control-outcome-unconfirmed":
-      "上次操作結果尚未確認。請重新整理核對已儲存請求的處理狀態，勿重複提交；不會自動重傳。",
+    "control-outcome-unconfirmed": "結果未確認",
     "claude-background-task":
       "Claude 啟動了背景任務。AgentKib 無法監管背景任務，所以 AgentKib 停止了該對話，避免程序無人看管。Claude Code 自己保存著先前的對話（最後幾則訊息可能缺失）。該對話在 AgentKib 中保持唯讀，請在 Claude Code 終端機裡繼續。",
     "claude-unrequested-turn":
@@ -718,59 +676,47 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code 未通過驗證：尚未登入，或 API key 遭到拒絕。請在這台電腦的終端機執行 claude，用 /login 登入；使用 API key 時，請寫進 ~/.claude/settings.json 的 env，或設定 apiKeyHelper。shell 設定檔中 export 的變數通常傳不到 AgentKib（例如從 Dock 開啟時）。修正後直接重新傳送，AgentKib 會用新的設定啟動 Claude Code。",
     "claude-command-clear":
-      "/clear 會讓 Claude Code 改用一段新對話，AgentKib 無法跟隨，本次訊息尚未傳送。需要空白上下文時請建立新對話，這段對話會保留；只想騰出上下文可以使用 /compact。",
+      "/clear 會讓 Claude Code 改用一段新對話，AgentKib 無法跟隨。需要空白上下文時請建立新對話；只想騰出上下文可以使用 /compact。",
     "claude-command-background":
-      "/loop 和 /batch 會啟動 AgentKib 無法監管的背景任務，本次訊息尚未傳送。要接著執行的訊息可以加入待發佇列，或使用持續目標。",
+      "/loop 和 /batch 會啟動 AgentKib 無法監管的背景任務。要接著執行的訊息可以加入待發佇列，或使用持續目標。",
     "claude-command-goal":
-      "Claude Code 的 /goal 會在 AgentKib 不知情時繼續執行，本次訊息尚未傳送。請使用 AgentKib 的持續目標。",
+      "Claude Code 的 /goal 會在 AgentKib 不知情時繼續執行。請使用 AgentKib 的持續目標。",
     "claude-command-rename":
-      "/rename 只變更 Claude Code 中的名稱，AgentKib 中的名稱不會隨之改變，本次訊息尚未傳送。請在 AgentKib 中重新命名對話。",
+      "/rename 只變更 Claude Code 中的名稱，AgentKib 中的名稱不會隨之改變。請在 AgentKib 中重新命名對話。",
     "claude-command-settings":
-      "帶參數的 /model 和 /effort 只影響目前的程序，AgentKib 無法保留，本次訊息尚未傳送。請在對話設定中變更模型或思考強度。",
+      "帶參數的 /model 和 /effort 只影響目前的程序，AgentKib 無法保留。請在對話設定中變更模型或思考強度。",
     "claude-command-owner-only":
-      "這個指令可能變更這台電腦上的 Claude Code 設定或檔案，只能在這台電腦上的 AgentKib 或終端機中使用，本次訊息尚未傳送。",
+      "這個指令可能變更這台電腦上的 Claude Code 設定或檔案，只能在這台電腦上的 AgentKib 或終端機中使用。",
     "claude-model-unsupported":
       "對話設定只支援其中列出的模型，這個模型不在清單中，模型沒有變更。請改用列出的模型，名稱或完整模型 ID 都可以。",
     "claude-effort-unsupported":
       "對話設定的思考強度只能是 low、medium、high、xhigh 或 max，而且要是所選模型支援的等級。對話設定沒有變更，請在對話設定中選擇。",
-    "codex-command-agentkib":
-      "AgentKib 以自己的操作取代這個 Codex 指令，但它目前無法使用，本次訊息尚未傳送。請等目前輪次結束，或在這台電腦上檢查這台裝置的權限。",
-    "codex-command-arguments":
-      "這個指令在 AgentKib 中不帶參數，本次訊息尚未傳送。移除參數後再傳送。",
+    "codex-command-agentkib": "AgentKib 以自己的操作取代這個 Codex 指令，但它目前無法使用。",
+    "codex-command-arguments": "這個指令在 AgentKib 中不帶參數。",
     "codex-command-new":
-      "/new 和 /clear 會讓 Codex 終端機改用新對話。需要空白上下文時請在 AgentKib 中建立新對話，這段對話會保留。本次訊息尚未傳送。",
+      "/new 和 /clear 會讓 Codex 終端機改用新對話。需要空白上下文時請在 AgentKib 中建立新對話，這段對話會保留。",
     "codex-command-review":
-      "/review 後面只能接一個分支、標籤或提交，例如 /review main；不帶參數時審查尚未提交的變更。本次訊息尚未傳送。",
-    "codex-command-terminal": "這個指令只在 Codex 的終端機介面中有作用，本次訊息尚未傳送。",
+      "/review 後面只能接一個分支、標籤或提交，例如 /review main；不帶參數時審查尚未提交的變更。",
+    "codex-command-terminal": "這個指令只在 Codex 的終端機介面中有作用。",
     permission_denied: "此瀏覽器尚未取得對應權限，請在這台電腦上的 AgentKib 授權。",
   },
   "en-US": {
-    "unsupported-model":
-      "The current model is not in the model list verified on this computer. This message was not sent. Change the model before sending again.",
-    "native-model-unconfirmed":
-      "The source session's model could not be confirmed. No branch was created. Set the source session's model and reasoning effort in Codex, then refresh to retry.",
-    "native-effort-unconfirmed":
-      "The source session's reasoning effort could not be confirmed. No branch was created. Set the source session's model and reasoning effort in Codex, then refresh to retry.",
-    "unsupported-effort":
-      "The current model does not support the selected reasoning effort. This message was not sent. Adjust the model or reasoning effort before sending again.",
+    "unsupported-model": "The current model is not in the model list verified on this computer",
+    "native-model-unconfirmed": "Could not confirm the source session's model",
+    "native-effort-unconfirmed": "Could not confirm the source session's reasoning effort",
+    "unsupported-effort": "The current model does not support the selected reasoning effort",
     "codex-session-directory-unsafe":
-      "The session directory is a filesystem root or your home directory. This session is view only to protect your files. Start a new Codex session from a specific project directory.",
-    "session-directory-missing":
-      "The session directory no longer exists. This session is view only. Restore the directory, then refresh to retry.",
-    "codex-session-directory-missing":
-      "The session directory no longer exists. This session is view only. Restore the directory, then refresh to retry.",
-    "codex-session-directory-not-directory":
-      "The session path is not a directory. This session is view only. Check that path on this computer.",
-    "codex-session-directory-unavailable":
-      "The session directory could not be read. This session is view only. Check its permissions on this computer, then retry.",
+      "The session directory is a filesystem root or your home directory, view only",
+    "session-directory-missing": "The session directory no longer exists, view only",
+    "codex-session-directory-missing": "The session directory no longer exists, view only",
+    "codex-session-directory-not-directory": "The session path is not a directory, view only",
+    "codex-session-directory-unavailable": "The session directory could not be read, view only",
     "codex-session-directory-unverified":
-      "The session's own directory could not be verified. This session is view only. Check the session in Codex, then refresh to retry.",
+      "The session's directory could not be verified, view only",
     "codex-context-outside-workspace":
-      "The session directory is outside the registered workspace. This session is view only. Check the workspace and session directory on this computer.",
-    "codex-workspace-mismatch":
-      "Codex returned a working directory that differs from the session directory. The operation was stopped. Check the session state, then retry.",
-    "codex-sandbox-mismatch":
-      "Codex returned a writable scope that differs from the session directory. The operation was stopped. Check the session state, then retry.",
+      "The session directory is outside the registered workspace, view only",
+    "codex-workspace-mismatch": "Working directory does not match session folder",
+    "codex-sandbox-mismatch": "Writable scope does not match session folder",
     "codex-waiting-for-owner": "Waiting for ChatGPT to release the conversation",
     "codex-owner-wait-paused": "Queued send paused",
     "codex-desktop-ipc-unavailable": "Follow unavailable",
@@ -794,17 +740,13 @@ const reasons: Record<Locale, Record<string, string>> = {
       "The sandbox read access differs from the supported policies.",
     "native-policy-cwd-mismatch":
       "The working directory in the native policy does not match the session directory.",
-    "codex-cli-version-unavailable":
-      "The Codex version could not be confirmed. This session is view only. Check Codex CLI, then refresh to retry.",
-    "codex-owner-check-unavailable":
-      "Could not confirm whether this session is in use in Codex. It remains view only. Refresh to retry.",
+    "codex-cli-version-unavailable": "Could not verify Codex version",
+    "codex-owner-check-unavailable": "Could not verify session ownership",
     "codex-cli-unavailable": "Codex CLI was not found. Install it to continue here.",
-    "claude-owner-check-unavailable":
-      "Could not confirm whether this session is in use in Claude Code. It remains view only. Refresh to retry.",
+    "claude-owner-check-unavailable": "Could not verify session ownership",
     "claude-cli-unavailable": "Claude Code was not found. Install it to continue here.",
-    "codex-protocol-incompatible":
-      "The Codex native protocol or session snapshot is incompatible. Update the client and retry.",
-    "codex-connection-failed": "Codex could not be reached. Check this computer and retry.",
+    "codex-protocol-incompatible": "Codex protocol incompatible",
+    "codex-connection-failed": "Could not connect to Codex",
     "codex-owner-changed": "The Codex execution state changed. Checking it again.",
     "session-compacting":
       "Context is compacting. Wait for context compaction to finish before continuing.",
@@ -855,34 +797,23 @@ const reasons: Record<Locale, Record<string, string>> = {
     "dsh-exited": "DeepSeek Harness quit unexpectedly. Try again.",
     "dsh-session-in-use":
       "This session is in use in DeepSeek Harness Desktop. Continue there, or install the AgentKib plugin in Desktop to continue from here.",
-    "goal-changed":
-      "The goal changed elsewhere, so nothing was done. Check the current goal and try again.",
+    "goal-changed": "Goal changed elsewhere",
     "goal-action-unavailable": "The goal's current state does not allow this.",
     "goal-rounds-exhausted": "The goal has used all its rounds and cannot continue.",
     "goal-token-budget-unavailable":
       "This agent limits a goal by rounds and takes no token budget.",
-    "dsh-goal-unavailable": "DeepSeek Harness's goal cannot be read right now. Try again shortly.",
-    "dsh-permissions-unavailable":
-      "DeepSeek Harness's permission presets cannot be read right now. Try again shortly.",
-    "dsh-command-window-only":
-      "This command only works in DeepSeek Harness's own window, so the message was not sent.",
-    "dsh-command-attachments":
-      "DeepSeek Harness commands take no attachments, so the message was not sent. Remove the attachments and send again.",
-    "dsh-command-full-access":
-      "This command needs full access, so the message was not sent. Reconnect with a new full-access code to use it.",
-    "dsh-command-unavailable":
-      "DeepSeek Harness no longer has this command, so the message was not sent.",
+    "dsh-goal-unavailable": "DeepSeek Harness's goal cannot be read right now",
+    "dsh-permissions-unavailable": "DeepSeek Harness's permission presets cannot be read right now",
+    "dsh-command-window-only": "This command only works in DeepSeek Harness's own window",
+    "dsh-command-attachments": "DeepSeek Harness commands take no attachments",
+    "dsh-command-full-access": "This command needs full access",
+    "dsh-command-unavailable": "DeepSeek Harness no longer has this command",
     "dsh-command-failed": "DeepSeek Harness did not complete this; the conversation shows why.",
-    "model-images-unsupported":
-      "The current model does not take images, so the message was not sent. Switch to a model that does, or remove the images.",
-    "attachment-invalid":
-      "The agent does not accept this image's format, dimensions or size, so the message was not sent.",
-    invalid_attachment_image:
-      "The agent does not accept this image's format, dimensions or size, so the message was not sent.",
-    "attachment-changed":
-      "An attachment changed before it was sent, so the message was not sent. Remove it and add it again.",
-    "attachment-unavailable":
-      "An attachment can no longer be read, so the message was not sent. Remove it and add it again.",
+    "model-images-unsupported": "The current model does not take images",
+    "attachment-invalid": "The agent does not accept this image's format, dimensions or size",
+    invalid_attachment_image: "The agent does not accept this image's format, dimensions or size",
+    "attachment-changed": "An attachment changed before sending",
+    "attachment-unavailable": "An attachment can no longer be read",
     "dsh-handle-in-native-ui": "Handle this request in DeepSeek Harness.",
     "interaction-answered-elsewhere": "This request was already handled in DeepSeek Harness.",
     "session-requires-running-turn": "This operation is only available while a turn is running.",
@@ -897,21 +828,19 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Claude Desktop's session records could not be read, so AgentKib could not confirm Desktop does not use this session. Nothing was deleted.",
     "claude-delete-failed":
       "Claude Code's session file could not be deleted, so the session is unchanged. Check the permissions of the Claude config folder on this computer, then retry.",
-    "session-released": "The background process ended. Refresh the session state and retry.",
-    "recovery-required": "This session cannot continue yet. Refresh its state and retry.",
-    "native-session-unconfirmed":
-      "This session's identity could not be confirmed. Refresh its state and retry.",
+    "session-released": "Background process ended",
+    "recovery-required": "Cannot continue session right now",
+    "native-session-unconfirmed": "Could not verify session identity",
     "follower-operation-unverified": "Use Codex for this action.",
     "claude-follower-settings-unavailable": "Change settings in the Claude Code terminal.",
     "follower-resource-input-unsupported":
       "You can browse files and folders, but this executor cannot add references to messages.",
     "control-disabled": "Execution control is not enabled in AgentKib on this computer.",
-    "session-state-unavailable": "Session state is unavailable. Refresh and retry.",
+    "session-state-unavailable": "Session state unavailable",
     "unsupported-codex-cli-version":
       "This Codex version has not passed compatibility verification. This capability remains read-only.",
     "native-operation-not-integrated": "This executor does not support this action yet.",
-    "control-outcome-unconfirmed":
-      "The previous outcome is unconfirmed. Refresh to check the saved request; do not resubmit. It will not be sent again automatically.",
+    "control-outcome-unconfirmed": "Outcome unconfirmed",
     "claude-background-task":
       "Claude started a background task. AgentKib cannot supervise background work, so AgentKib stopped it rather than leave processes running unattended. Claude Code keeps the session up to that point (the last messages may be missing). This session is read-only in AgentKib; continue it in the Claude Code terminal.",
     "claude-unrequested-turn":
@@ -921,61 +850,48 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code could not authenticate: it is not logged in, or the API key was rejected. Run claude in a terminal on this computer and log in with /login. For an API key, put it in the env block of ~/.claude/settings.json or configure apiKeyHelper. Variables exported in your shell profile usually do not reach AgentKib (for example when it is opened from the Dock). After fixing it, send again; AgentKib starts Claude Code with the new settings.",
     "claude-command-clear":
-      "/clear moves Claude Code to a new session that AgentKib cannot follow. This message was not sent. For an empty context, start a new session; this one is kept. To free up context, use /compact.",
+      "/clear moves Claude Code to a new session that AgentKib cannot follow. For an empty context, start a new session; this one is kept. To free up context, use /compact.",
     "claude-command-background":
-      "/loop and /batch start background work that AgentKib cannot supervise. This message was not sent. Add follow-up messages to Queued messages, or use a persistent goal.",
+      "/loop and /batch start background work that AgentKib cannot supervise. Add follow-up messages to Queued messages, or use a persistent goal.",
     "claude-command-goal":
-      "Claude Code's /goal keeps working without AgentKib knowing. This message was not sent. Use AgentKib's persistent goal instead.",
+      "Claude Code's /goal keeps working without AgentKib knowing. Use AgentKib's persistent goal instead.",
     "claude-command-rename":
-      "/rename changes only the name in Claude Code, not the one in AgentKib. This message was not sent. Rename the session in AgentKib instead.",
+      "/rename changes only the name in Claude Code, not the one in AgentKib. Rename the session in AgentKib instead.",
     "claude-command-settings":
-      "/model and /effort with an argument change only the running process, which AgentKib cannot keep. This message was not sent. Change the model or reasoning effort in Session settings.",
+      "/model and /effort with an argument change only the running process, which AgentKib cannot keep. Change the model or reasoning effort in Session settings.",
     "claude-command-owner-only":
-      "This command can change Claude Code settings or files on this computer, so it only runs from AgentKib on this computer or a terminal. This message was not sent.",
+      "This command can change Claude Code settings or files on this computer, so it only runs from AgentKib on this computer or a terminal.",
     "claude-model-unsupported":
       "Session settings support only the models they list, and this one is not listed. The model was not changed. Use a listed model, by its name or full model ID.",
     "claude-effort-unsupported":
       "Reasoning effort can be only low, medium, high, xhigh, or max, and only a level the selected model supports. Session settings were not changed; choose a level in Session settings.",
     "codex-command-agentkib":
-      "AgentKib stands in for this Codex command with its own action, which is not available right now. This message was not sent. Wait for the current turn to end, or check this device's permissions on this computer.",
-    "codex-command-arguments":
-      "In AgentKib this command takes no argument. This message was not sent. Send it without the argument.",
+      "AgentKib stands in for this Codex command with its own action, which is not available right now.",
+    "codex-command-arguments": "In AgentKib this command takes no argument.",
     "codex-command-new":
-      "/new and /clear move the Codex terminal to a new conversation. For an empty context, start a new session in AgentKib; this one is kept. This message was not sent.",
+      "/new and /clear move the Codex terminal to a new conversation. For an empty context, start a new session in AgentKib; this one is kept.",
     "codex-command-review":
-      "/review takes one branch, tag or commit, such as /review main, or nothing to review the uncommitted changes. This message was not sent.",
-    "codex-command-terminal":
-      "This command works only in Codex's terminal interface. This message was not sent.",
+      "/review takes one branch, tag or commit, such as /review main, or nothing to review the uncommitted changes.",
+    "codex-command-terminal": "This command works only in Codex's terminal interface.",
     permission_denied:
       "This browser needs the corresponding permission. Grant it in AgentKib on this computer.",
   },
   "ja-JP": {
-    "unsupported-model":
-      "現在のモデルはこのコンピューターで検証済みのモデル一覧にありません。このメッセージは送信されていません。モデルを変更してから送信してください。",
-    "native-model-unconfirmed":
-      "元の会話のモデルを確認できないため、分岐は作成されていません。Codex で元の会話のモデルと思考強度を明示してから、再読み込みしてお試しください。",
-    "native-effort-unconfirmed":
-      "元の会話の思考強度を確認できないため、分岐は作成されていません。Codex で元の会話のモデルと思考強度を明示してから、再読み込みしてお試しください。",
-    "unsupported-effort":
-      "現在のモデルは選択した思考強度に対応していません。このメッセージは送信されていません。モデルまたは思考強度を調整してから送信してください。",
+    "unsupported-model": "現在のモデルはこのコンピューターで検証済みのモデル一覧にありません",
+    "native-model-unconfirmed": "元の会話のモデルを確認できません",
+    "native-effort-unconfirmed": "元の会話の思考強度を確認できません",
+    "unsupported-effort": "現在のモデルは選択した思考強度に対応していません",
     "codex-session-directory-unsafe":
-      "会話のディレクトリがファイルシステムのルートまたはホームディレクトリのため、ファイルを保護するために閲覧のみになっています。個別のプロジェクトディレクトリで Codex の新しい会話を開始してください。",
-    "session-directory-missing":
-      "会話のディレクトリが存在しないため、閲覧のみです。ディレクトリを復元してから再読み込みしてください。",
-    "codex-session-directory-missing":
-      "会話のディレクトリが存在しないため、閲覧のみです。ディレクトリを復元してから再読み込みしてください。",
-    "codex-session-directory-not-directory":
-      "会話のパスがディレクトリではないため、閲覧のみです。このコンピューター上の該当パスを確認してください。",
-    "codex-session-directory-unavailable":
-      "会話のディレクトリを読み取れないため、閲覧のみです。このコンピューター上のアクセス権を確認してから再試行してください。",
-    "codex-session-directory-unverified":
-      "この会話自体のディレクトリを確認できないため、閲覧のみです。Codex で会話を確認してから再読み込みしてください。",
+      "会話のディレクトリがルートまたはホームディレクトリのため閲覧のみです",
+    "session-directory-missing": "会話のディレクトリが存在しないため閲覧のみです",
+    "codex-session-directory-missing": "会話のディレクトリが存在しないため閲覧のみです",
+    "codex-session-directory-not-directory": "会話のパスがディレクトリではないため閲覧のみです",
+    "codex-session-directory-unavailable": "会話のディレクトリを読み取れないため閲覧のみです",
+    "codex-session-directory-unverified": "会話のディレクトリを確認できないため閲覧のみです",
     "codex-context-outside-workspace":
-      "会話のディレクトリが登録済みワークスペースの外にあるため、閲覧のみです。このコンピューター上のワークスペースと会話のディレクトリを確認してください。",
-    "codex-workspace-mismatch":
-      "Codex が返した作業ディレクトリが会話のディレクトリと一致しないため、操作を停止しました。会話の状態を確認してから再試行してください。",
-    "codex-sandbox-mismatch":
-      "Codex が返した書き込み可能範囲が会話のディレクトリと一致しないため、操作を停止しました。会話の状態を確認してから再試行してください。",
+      "会話のディレクトリが登録済みワークスペース外のため閲覧のみです",
+    "codex-workspace-mismatch": "作業フォルダが会話フォルダと一致しません",
+    "codex-sandbox-mismatch": "書き込み可能範囲が会話フォルダと一致しません",
     "codex-waiting-for-owner": "ChatGPT が会話を解放するまで待機中",
     "codex-owner-wait-paused": "送信待ちを一時停止中",
     "codex-desktop-ipc-unavailable": "フォロー利用不可",
@@ -1000,19 +916,14 @@ const reasons: Record<Locale, Record<string, string>> = {
       "ネイティブのサンドボックスの読み取り権限がサポート対象のポリシーと異なります。",
     "native-policy-cwd-mismatch":
       "ネイティブポリシーの作業ディレクトリが会話のディレクトリと一致しません。",
-    "codex-cli-version-unavailable":
-      "Codex のバージョンを確認できないため、この会話は閲覧のみです。Codex CLI を確認してから再読み込みしてください。",
-    "codex-owner-check-unavailable":
-      "この会話が Codex で使用中か確認できないため、閲覧のみです。再読み込みしてお試しください。",
+    "codex-cli-version-unavailable": "Codex のバージョンを確認できません",
+    "codex-owner-check-unavailable": "使用状況を確認できません",
     "codex-cli-unavailable": "Codex CLI が見つかりません。インストールすると、ここで続けられます。",
-    "claude-owner-check-unavailable":
-      "この会話が Claude Code で使用中か確認できないため、閲覧のみです。再読み込みしてお試しください。",
+    "claude-owner-check-unavailable": "使用状況を確認できません",
     "claude-cli-unavailable":
       "Claude Code が見つかりません。インストールすると、ここで続けられます。",
-    "codex-protocol-incompatible":
-      "Codex のネイティブプロトコルまたは会話スナップショットに互換性がありません。更新後に再試行してください。",
-    "codex-connection-failed":
-      "Codex に接続できません。このコンピューターの状態を確認して再試行してください。",
+    "codex-protocol-incompatible": "Codex プロトコル非互換",
+    "codex-connection-failed": "Codex に接続できません",
     "codex-owner-changed": "Codex の実行状態が変わりました。再確認しています。",
     "session-compacting": "コンテキストを圧縮中です。圧縮が完了するまでお待ちください。",
     "settings-not-applied":
@@ -1063,36 +974,24 @@ const reasons: Record<Locale, Record<string, string>> = {
     "dsh-exited": "DeepSeek Harness が予期せず終了しました。もう一度お試しください。",
     "dsh-session-in-use":
       "この会話は DeepSeek Harness Desktop で使用中です。そちらで続けるか、Desktop に AgentKib プラグインを入れるとここから続けられます。",
-    "goal-changed":
-      "目標が別の場所で変更されたため、この操作は実行されていません。最新の目標を確認してからもう一度お試しください。",
+    "goal-changed": "目標が別の場所で変更されました",
     "goal-action-unavailable": "目標の現在の状態ではこの操作はできません。",
     "goal-rounds-exhausted": "目標のラウンドを使い切ったため、続行できません。",
     "goal-token-budget-unavailable":
       "このエージェントは目標をラウンド数で制限するため、トークン予算は使えません。",
-    "dsh-goal-unavailable":
-      "DeepSeek Harness の目標を現在読み取れません。しばらくしてからお試しください。",
-    "dsh-permissions-unavailable":
-      "DeepSeek Harness の権限プリセットを現在読み取れません。しばらくしてからお試しください。",
-    "dsh-command-window-only":
-      "このコマンドは DeepSeek Harness 自身のウィンドウでのみ使えるため、メッセージは送信されていません。",
-    "dsh-command-attachments":
-      "DeepSeek Harness のコマンドは添付ファイルを受け付けないため、メッセージは送信されていません。添付を外してから送信してください。",
-    "dsh-command-full-access":
-      "このコマンドにはフルアクセスが必要なため、メッセージは送信されていません。新しいフルアクセスコードで再接続してください。",
-    "dsh-command-unavailable":
-      "DeepSeek Harness にこのコマンドがなくなったため、メッセージは送信されていません。",
+    "dsh-goal-unavailable": "DeepSeek Harness の目標を現在読み取れません",
+    "dsh-permissions-unavailable": "DeepSeek Harness の権限プリセットを現在読み取れません",
+    "dsh-command-window-only": "このコマンドは DeepSeek Harness 自身のウィンドウでのみ使えます",
+    "dsh-command-attachments": "DeepSeek Harness のコマンドは添付ファイルを受け付けません",
+    "dsh-command-full-access": "このコマンドにはフルアクセスが必要です",
+    "dsh-command-unavailable": "DeepSeek Harness にこのコマンドがありません",
     "dsh-command-failed":
       "DeepSeek Harness はこの操作を完了しませんでした。理由は会話に表示されています。",
-    "model-images-unsupported":
-      "現在のモデルは画像に対応していないため、メッセージは送信されていません。画像に対応したモデルに切り替えるか、画像を外してから送信してください。",
-    "attachment-invalid":
-      "画像の形式、サイズまたは容量が Agent の要件を満たしていないため、メッセージは送信されていません。",
-    invalid_attachment_image:
-      "画像の形式、サイズまたは容量が Agent の要件を満たしていないため、メッセージは送信されていません。",
-    "attachment-changed":
-      "送信前に添付ファイルが変更されたため、メッセージは送信されていません。削除してから追加し直してください。",
-    "attachment-unavailable":
-      "添付ファイルを読み取れなくなったため、メッセージは送信されていません。削除してから追加し直してください。",
+    "model-images-unsupported": "現在のモデルは画像に対応していません",
+    "attachment-invalid": "画像の形式、サイズまたは容量が Agent の要件を満たしていません",
+    invalid_attachment_image: "画像の形式、サイズまたは容量が Agent の要件を満たしていません",
+    "attachment-changed": "送信前に添付ファイルが変更されました",
+    "attachment-unavailable": "添付ファイルを読み取れなくなりました",
     "dsh-handle-in-native-ui": "このリクエストは DeepSeek Harness で対応してください。",
     "interaction-answered-elsewhere": "このリクエストはすでに DeepSeek Harness で対応済みです。",
     "session-requires-running-turn": "この操作はターンの実行中のみ利用できます。",
@@ -1104,24 +1003,20 @@ const reasons: Record<Locale, Record<string, string>> = {
       "この会話は Claude Desktop にもあります（アーカイブ済みの可能性があります）。Claude Desktop で削除してください。AgentKib は Desktop の記録を変更しません。",
     "claude-desktop-check-unavailable":
       "Claude Desktop の会話記録を読み取れず、Desktop がこの会話を使っていないことを確認できないため、削除していません。",
-    "claude-delete-failed":
-      "Claude Code の会話ファイルを削除できなかったため、会話はそのままです。このコンピューターの Claude 設定フォルダーの権限を確認してから再試行してください。",
-    "session-released":
-      "バックグラウンドプロセスは終了しました。会話の状態を更新して再試行してください。",
-    "recovery-required": "この会話はまだ続けられません。状態を更新して再試行してください。",
-    "native-session-unconfirmed":
-      "この会話の識別情報を確認できません。状態を更新して再試行してください。",
+    "claude-delete-failed": "Claude Code の会話ファイルを削除できませんでした",
+    "session-released": "バックグラウンドプロセスが終了しました",
+    "recovery-required": "会話を続けられません",
+    "native-session-unconfirmed": "会話の識別情報を確認できません",
     "follower-operation-unverified": "この操作は Codex で行ってください。",
     "claude-follower-settings-unavailable": "Claude Code のターミナルで設定を変更してください。",
     "follower-resource-input-unsupported":
       "ファイルとフォルダーは閲覧できますが、現在の実行方式では参照をメッセージに追加できません。",
     "control-disabled": "このコンピューター上の AgentKib で実行操作が有効になっていません。",
-    "session-state-unavailable": "会話の状態を取得できません。更新して再試行してください。",
+    "session-state-unavailable": "会話の状態を取得できません",
     "unsupported-codex-cli-version":
       "この Codex バージョンは互換性が未検証のため、この機能は読み取り専用です。",
     "native-operation-not-integrated": "現在の実行方式ではこの操作にまだ対応していません。",
-    "control-outcome-unconfirmed":
-      "前回の結果は未確認です。更新して保存済みリクエストの処理状況を確認し、再送しないでください。自動で再送しません。",
+    "control-outcome-unconfirmed": "結果未確認",
     "claude-background-task":
       "Claude がバックグラウンドタスクを開始しました。AgentKib はバックグラウンド作業を監督できないため、プロセスが放置されないよう AgentKib が会話を停止しました。Claude Code はそれまでの会話を保存しています（最後の数件は欠けている可能性があります）。この会話は AgentKib では読み取り専用です。続きは Claude Code のターミナルで行ってください。",
     "claude-unrequested-turn":
@@ -1131,31 +1026,29 @@ const reasons: Record<Locale, Record<string, string>> = {
     "claude-auth-failed":
       "Claude Code の認証に失敗しました。ログインしていないか、API キーが拒否されています。このコンピューターのターミナルで claude を実行し、/login でログインしてください。API キーを使う場合は ~/.claude/settings.json の env に書くか、apiKeyHelper を設定してください。シェルの設定ファイルで export した変数は、通常 AgentKib には届きません（Dock から開いた場合など）。修正したらそのまま再送信してください。AgentKib が新しい設定で Claude Code を起動します。",
     "claude-command-clear":
-      "/clear を実行すると Claude Code は新しい会話に切り替わり、AgentKib は追従できません。このメッセージは送信されていません。空のコンテキストが必要な場合は新しい会話を開始してください（この会話は残ります）。コンテキストを空けるだけなら /compact を使えます。",
+      "/clear を実行すると Claude Code は新しい会話に切り替わり、AgentKib は追従できません。空のコンテキストが必要な場合は新しい会話を開始してください（この会話は残ります）。コンテキストを空けるだけなら /compact を使えます。",
     "claude-command-background":
-      "/loop と /batch は AgentKib が監督できないバックグラウンド作業を開始します。このメッセージは送信されていません。続けて実行したいメッセージは送信待ちキューに追加するか、継続目標を使ってください。",
+      "/loop と /batch は AgentKib が監督できないバックグラウンド作業を開始します。続けて実行したいメッセージは送信待ちキューに追加するか、継続目標を使ってください。",
     "claude-command-goal":
-      "Claude Code の /goal は AgentKib の知らないところで作業を続けます。このメッセージは送信されていません。AgentKib の継続目標を使ってください。",
+      "Claude Code の /goal は AgentKib の知らないところで作業を続けます。AgentKib の継続目標を使ってください。",
     "claude-command-rename":
-      "/rename は Claude Code 内の名前だけを変更し、AgentKib の名前は変わりません。このメッセージは送信されていません。AgentKib で会話の名前を変更してください。",
+      "/rename は Claude Code 内の名前だけを変更し、AgentKib の名前は変わりません。AgentKib で会話の名前を変更してください。",
     "claude-command-settings":
-      "引数付きの /model と /effort は実行中のプロセスだけを変更し、AgentKib には保持されません。このメッセージは送信されていません。会話の設定でモデルまたは推論の強度を変更してください。",
+      "引数付きの /model と /effort は実行中のプロセスだけを変更し、AgentKib には保持されません。会話の設定でモデルまたは推論の強度を変更してください。",
     "claude-command-owner-only":
-      "このコマンドはこのコンピューター上の Claude Code の設定やファイルを変更する可能性があるため、このコンピューター上の AgentKib またはターミナルからのみ実行できます。このメッセージは送信されていません。",
+      "このコマンドはこのコンピューター上の Claude Code の設定やファイルを変更する可能性があるため、このコンピューター上の AgentKib またはターミナルからのみ実行できます。",
     "claude-model-unsupported":
       "会話の設定で使えるのは一覧にあるモデルだけで、このモデルは一覧にありません。モデルは変更されていません。一覧にあるモデルを、名前か完全なモデル ID で指定してください。",
     "claude-effort-unsupported":
       "推論の強度は low、medium、high、xhigh、max のいずれかで、選択したモデルが対応しているものに限られます。会話の設定は変更されていません。会話の設定で選んでください。",
     "codex-command-agentkib":
-      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、今は使えません。このメッセージは送信されていません。現在のターンが終わるのを待つか、このコンピューターでこのデバイスの権限を確認してください。",
-    "codex-command-arguments":
-      "AgentKib ではこのコマンドは引数を取りません。このメッセージは送信されていません。引数を外して送信してください。",
+      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、今は使えません。",
+    "codex-command-arguments": "AgentKib ではこのコマンドは引数を取りません。",
     "codex-command-new":
-      "/new と /clear は Codex のターミナルを新しい会話に切り替えます。空のコンテキストが必要な場合は AgentKib で新しい会話を開始してください（この会話は残ります）。このメッセージは送信されていません。",
+      "/new と /clear は Codex のターミナルを新しい会話に切り替えます。空のコンテキストが必要な場合は AgentKib で新しい会話を開始してください（この会話は残ります）。",
     "codex-command-review":
-      "/review に指定できるのはブランチ、タグ、コミットのどれか 1 つです（例：/review main）。何も指定しなければ未コミットの変更をレビューします。このメッセージは送信されていません。",
-    "codex-command-terminal":
-      "このコマンドは Codex のターミナル画面でのみ機能します。このメッセージは送信されていません。",
+      "/review に指定できるのはブランチ、タグ、コミットのどれか 1 つです（例：/review main）。何も指定しなければ未コミットの変更をレビューします。",
+    "codex-command-terminal": "このコマンドは Codex のターミナル画面でのみ機能します。",
     permission_denied:
       "このブラウザーには対応する権限が必要です。このコンピューター上の AgentKib で権限を付与してください。",
   },
@@ -1179,9 +1072,8 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "AgentKib 无法解析 Claude Code 的输出，为安全起见已停止会话。此前的会话记录已保存（最后几条消息可能缺失），当前保持只读。",
     "claude-command-owner-only":
-      "这条命令会更改电脑上的 Claude Code 设置或文件，远程访问不可使用，本次消息尚未发送。",
-    "codex-command-agentkib":
-      "AgentKib 用自己的操作代替这条 Codex 命令，但当前不可用，本次消息尚未发送。请等当前轮次结束后重试。",
+      "这条命令会更改电脑上的 Claude Code 设置或文件，远程访问不可使用。",
+    "codex-command-agentkib": "AgentKib 用自己的操作代替这条 Codex 命令，但当前不可用。",
     permission_denied: "当前浏览器未获得此操作权限。",
   },
   "zh-Hant": {
@@ -1193,9 +1085,8 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "AgentKib 無法解析 Claude Code 的輸出，為安全起見已停止會話。先前的會話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
     "claude-command-owner-only":
-      "這條命令會變更電腦上的 Claude Code 設定或檔案，遠端存取無法使用，本次訊息尚未傳送。",
-    "codex-command-agentkib":
-      "AgentKib 用自己的操作代替這條 Codex 命令，但目前無法使用，本次訊息尚未傳送。請等目前輪次結束後重試。",
+      "這條命令會變更電腦上的 Claude Code 設定或檔案，遠端存取無法使用。",
+    "codex-command-agentkib": "AgentKib 用自己的操作代替這條 Codex 命令，但目前無法使用。",
     permission_denied: "目前瀏覽器未取得此操作權限。",
   },
   "en-US": {
@@ -1208,9 +1099,9 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "AgentKib could not parse Claude Code's output and stopped the session for safety. Earlier messages were saved (the last few may be missing), and this session is now read-only.",
     "claude-command-owner-only":
-      "This command changes Claude Code settings or files on the computer and isn't available over remote access. The message was not sent.",
+      "This command changes Claude Code settings or files on the computer and isn't available over remote access.",
     "codex-command-agentkib":
-      "AgentKib handles this Codex command with its own control, which is currently unavailable. The message was not sent. Wait for the current turn to end and try again.",
+      "AgentKib handles this Codex command with its own control, which is currently unavailable.",
     permission_denied: "This browser does not have permission for this action.",
   },
   "ja-JP": {
@@ -1222,9 +1113,9 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
     "claude-protocol-violation":
       "Claude Code の出力を解析できなかったため安全のためセッションを停止しました。以前の履歴は保存されており、現在は読み取り専用です。",
     "claude-command-owner-only":
-      "このコマンドはコンピューター上の Claude Code の設定やファイルを変更するため、リモートアクセスからは実行できません。このメッセージは送信されていません。",
+      "このコマンドはコンピューター上の Claude Code の設定やファイルを変更するため、リモートアクセスからは実行できません。",
     "codex-command-agentkib":
-      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、現在は利用できません。このメッセージは送信されていません。現在のターンが終わってから再試行してください。",
+      "AgentKib はこの Codex のコマンドを独自の操作で代わりに行いますが、現在は利用できません。",
     permission_denied: "このブラウザーにはこの操作の権限がありません。",
   },
 };

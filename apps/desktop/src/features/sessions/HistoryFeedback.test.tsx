@@ -39,7 +39,7 @@ describe("HistoryFeedback", () => {
     },
   );
 
-  it("maps unregistered ApiError reasons to Action incomplete with no button or raw text", () => {
+  it("maps unregistered ApiError reasons to Action not completed with no button or raw text", () => {
     const retry = vi.fn();
     const err = decodeApiError(
       500,
@@ -48,7 +48,7 @@ describe("HistoryFeedback", () => {
     );
     expect(err).toBeInstanceOf(ApiError);
     render(<HistoryError error={err} onRetry={retry} />);
-    expect(screen.getByText("Action incomplete")).toBeVisible();
+    expect(screen.getByText("Action not completed")).toBeVisible();
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByText(/neon32_unknown_example/)).toBeNull();
   });

@@ -185,19 +185,6 @@ export function newestPendingInputIds(entries: readonly PendingControl[]): Map<s
   return newest;
 }
 
-/** Keep these old receipts readable while distinct requests use current native admission. */
-export function tracksReceiptWithoutBlocking(kind: PendingControl["kind"]): boolean {
-  return (
-    isSessionInputControl(kind) ||
-    kind === "stop" ||
-    kind === "approve" ||
-    kind === "answer" ||
-    kind === "settings" ||
-    kind === "open-model-picker" ||
-    kind.startsWith("queue-")
-  );
-}
-
 export function rememberPending(scope: string, pending: PendingControl): void {
   const entries = readStored(scope);
   const active = entries.filter((entry) => entry.abandonedAt === undefined);
@@ -205,14 +192,13 @@ export function rememberPending(scope: string, pending: PendingControl): void {
     pending;
   if (!sessionId && !(kind === "create" && workspaceId))
     throw new Error("pending_control_storage_invalid");
+  // U118: Existing sessions never lock subsequent controls behind an unconfirmed receipt, so a new
+  // requestId for the same session/kind may be stored alongside the earlier receipt while keeping
+  // identical requestIds (and duplicate workspace creations) rejected.
   if (
     entries.some((entry) => entry.requestId === requestId) ||
-    (!tracksReceiptWithoutBlocking(kind) &&
-      active.some((entry) =>
-        sessionId
-          ? entry.sessionId === sessionId && entry.kind === kind
-          : pendingCreateMatches(entry, agent ?? "codex", workspaceId!),
-      ))
+    (!sessionId &&
+      active.some((entry) => pendingCreateMatches(entry, agent ?? "codex", workspaceId!)))
   )
     throw new Error("control_outcome_unconfirmed");
   if (active.length >= pendingLimit) throw new Error("pending_control_capacity");

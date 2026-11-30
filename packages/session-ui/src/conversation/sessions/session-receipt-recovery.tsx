@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { InteractionLocale } from "../../interaction-model";
-import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
+import type { SessionOutcomeControls } from "./session-outcome-action";
 
 export type SessionReceiptRecoveryProps = {
   session: SessionOutcomeControls & {
@@ -10,18 +10,7 @@ export type SessionReceiptRecoveryProps = {
   renderContent: (content: ReactNode) => ReactNode;
 };
 
-/** Recovery for operations whose normal controls are in the session action panel. */
-export function SessionReceiptRecovery({ session, renderContent }: SessionReceiptRecoveryProps) {
-  const actions = session.selectedOutcomes
-    ?.filter(
-      (entry) =>
-        session.canContinueOutcome?.(entry) &&
-        !["send", "stop", "approve", "answer", "settings", "open-model-picker"].includes(
-          entry.kind,
-        ),
-    )
-    .map(({ kind }) => kind);
-  return renderContent(
-    actions?.length ? <SessionOutcomeAction session={session} actions={actions} /> : null,
-  );
+/** U118: No manual verify/continue button is rendered in the session action panel. */
+export function SessionReceiptRecovery({ renderContent }: SessionReceiptRecoveryProps) {
+  return renderContent(null);
 }

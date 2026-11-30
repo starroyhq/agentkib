@@ -7,6 +7,7 @@ import {
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -49,13 +50,14 @@ import { ComposerPrimaryAction, SessionComposerInput } from "../../session-compo
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl } from "../../session-control";
+import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
+import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -74,11 +76,10 @@ import { SessionSendQueue } from "./dsh-queue";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
-import {
-  SessionOutcomeAction,
-  SessionSendOutcomeNotice,
-  type SessionOutcomeControls,
-} from "./session-outcome-action";
+import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
+
+const resourceSelection = Symbol("draft resource selection");
+type SelectedResource = SessionResource & { [resourceSelection]: symbol };
 
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
@@ -90,7 +91,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     canStop: boolean;
-    detachedOutcomeDraft?: { sessionId: string; requestId: string };
+    detachedOutcomeDraft?: DetachedOutcomeDraft;
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -126,6 +127,7 @@ export type SessionComposerProps = {
   display: ComposerDisplay;
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
+  retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
@@ -147,6 +149,7 @@ export function SessionComposer({
   display,
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
+  retryRef,
   Controls,
   TurnNotice,
   ContextUsage = SessionContextUsageGauge,
@@ -196,11 +199,8 @@ export function SessionComposer({
   );
   const canSend = sessionCanSend && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
-  const sendOutcomePending =
-    session.blocksOutcome?.("send") ||
-    session.blocksOutcome?.("steer") ||
-    session.blocksOutcome?.("queue-add") ||
-    (!session.blocksOutcome && notice === "uncertain");
+  // U118: Unknown outcomes never lock the composer input, send button, or attachments.
+  const sendOutcomePending = false;
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
   const isClaude = current?.agent === "claude-code";
@@ -231,9 +231,21 @@ export function SessionComposer({
   const setComposerText = setMessage;
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
+  const pendingAcceptedCleanup = useRef(false);
+  const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
   const [error, setError] = useState("");
-  const [resources, setResources] = useState<SessionResource[]>([]);
+  const [resources, setSelectedResources] = useState<SelectedResource[]>([]);
+  const setResources = useCallback((items: SessionResource[]) => {
+    setSelectedResources((previous) =>
+      items.map((item) => {
+        const selected = previous.find(({ id }) => id === item.id);
+        if (item === selected) return selected;
+        // A catalog refresh updates metadata without replacing the draft item.
+        return { ...item, [resourceSelection]: selected?.[resourceSelection] ?? Symbol() };
+      }),
+    );
+  }, []);
   const workspaceId = current?.workspace_id;
   const draftAuthority = useMemo(
     () => ({ client, bootId: access?.bootId, deviceId: access?.device?.id, workspaceId }),
@@ -302,10 +314,6 @@ export function SessionComposer({
     !busy &&
     !submitted &&
     !settingsTurnActive &&
-    !session.blocksOutcome?.("settings") &&
-    (session.blocksOutcome || notice !== "uncertain") &&
-    live.status !== "outcome-unknown" &&
-    (session.blocksOutcome || session.settingsNotice?.status !== "uncertain") &&
     session.settingsNotice?.status !== "writing"
   );
   const changeLimitedPlan = () => {
@@ -335,6 +343,7 @@ export function SessionComposer({
     uploads,
     add,
     remove,
+    removeByIds: removeUploadsByIds,
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
@@ -350,11 +359,7 @@ export function SessionComposer({
     copy,
     onError: setError,
   });
-  const draftUnknown =
-    (!session.blocksOutcome && notice === "uncertain") ||
-    live?.status === "outcome-unknown" ||
-    live?.reason === "control-outcome-unconfirmed" ||
-    capabilities?.reason === "control-outcome-unconfirmed";
+  const draftUnknown = false;
   const draftReady =
     online &&
     !busy &&
@@ -448,42 +453,63 @@ export function SessionComposer({
     setSubmitted(false);
     firstMessage.current = undefined;
     submitPending.current = false;
+    pendingAcceptedCleanup.current = false;
     setError("");
     setCommandNotice(undefined);
     return () => {
       generation.current++;
     };
-  }, [selected, setComposerText, draftAuthority, restrictedPlan]);
+  }, [selected, setComposerText, draftAuthority, restrictedPlan, setResources]);
   useEffect(() => {
     if (!restrictedPlan && (!canChooseAttachments || fullAccess)) setAddMenuScope(undefined);
   }, [restrictedPlan, canChooseAttachments, fullAccess]);
   useEffect(() => {
     if (!access?.device || slotsGranted) return;
-    setResources((items) => (items.length ? [] : items));
+    setSelectedResources((items) => (items.length ? [] : items));
     discardStartupGoal();
   }, [access?.device?.id, slotsGranted, discardStartupGoal]);
   useEffect(() => {
-    if (!submitted) return;
+    if (submitPending.current || (!submitted && !pendingAcceptedCleanup.current)) return;
     if (notice === "accepted" && !session.blocksOutcome) {
+      pendingAcceptedCleanup.current = false;
       clearUploads();
       setResources([]);
       setHistoryReferences?.([]);
       setMessage("");
       setSubmitted(false);
-    } else if (notice === "notDispatched" || (notice === "uncertain" && session.blocksOutcome))
+    } else if (notice === "notDispatched") {
+      pendingAcceptedCleanup.current = false;
       setSubmitted(false);
-  }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
-  const detachedDraftId =
-    session.detachedOutcomeDraft?.sessionId === selected
-      ? session.detachedOutcomeDraft.requestId
-      : undefined;
+    } else if (notice === "uncertain") {
+      setSubmitted(false);
+    }
+  }, [
+    notice,
+    submitted,
+    setMessage,
+    setHistoryReferences,
+    clearUploads,
+    session.blocksOutcome,
+    setResources,
+  ]);
+  const detachedDraft =
+    session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
+  const detachedDraftId = detachedDraft?.requestId;
   const cleanedDraft = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!detachedDraftId || cleanedDraft.current === detachedDraftId) return;
+    if (!detachedDraft || !detachedDraftId || cleanedDraft.current === detachedDraftId) return;
     cleanedDraft.current = detachedDraftId;
-    clearUploads();
-    setResources([]);
-  }, [detachedDraftId, clearUploads]);
+    if (detachedDraft.attachmentIds.length) {
+      removeUploadsByIds(detachedDraft.attachmentIds);
+    }
+    if (detachedDraft.resourceSelections.length) {
+      const sent = new Set(detachedDraft.resourceSelections);
+      setSelectedResources((items) => {
+        const next = items.filter((item) => !sent.has(item[resourceSelection]));
+        return next.length === items.length ? items : next;
+      });
+    }
+  }, [detachedDraft, detachedDraftId, removeUploadsByIds]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -559,7 +585,9 @@ export function SessionComposer({
     live?.executionMode === "claude-follower" &&
     (live.status === "awaiting-approval" || live.status === "waiting-input");
   const attachmentIds = uploads.flatMap((item) => (item.result ? [item.result.id] : []));
-  const resourceIds = resources.filter((item) => item.available).map((item) => item.id);
+  const readyResources = resources.filter((item) => item.available);
+  const resourceIds = readyResources.map((item) => item.id);
+  const resourceSelections = readyResources.map((item) => item[resourceSelection]);
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -682,7 +710,12 @@ export function SessionComposer({
     // `/plan <message>` keeps the message for the turn that runs in Plan mode.
     const keptDraft = mapped && "draft" in mapped ? mapped.draft : undefined;
     setCommandNotice(undefined);
+    lastSendAction.current = action;
     const requestGeneration = generation.current;
+    const draftArgs: [] | [OutcomeDraftItems] =
+      resourceIds.length || historyReferences.length
+        ? [{ resourceSelections, historyReferences }]
+        : [];
     submitPending.current = true;
     setSubmitted(true);
     try {
@@ -698,18 +731,23 @@ export function SessionComposer({
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
                   ...(startupGoal ? { requiresGoal: true } : {}),
-                  ...(resourceIds.length ? { resourceIds } : {}),
+                  ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
                 })
-              : await runSessionAction(action, {
-                  text: draft.trim(),
-                  ...(historyReferences.length
-                    ? { historyReferences: historyReferences.map((item) => item.reference) }
-                    : {}),
-                  ...(attachmentIds.length ? { attachmentIds } : {}),
-                  ...(resourceIds.length ? { resourceIds } : {}),
-                  ...(action === "steer" ? { turnId: live?.turnId } : {}),
-                });
+              : await runSessionAction(
+                  action,
+                  {
+                    text: draft.trim(),
+                    ...(historyReferences.length
+                      ? { historyReferences: historyReferences.map((item) => item.reference) }
+                      : {}),
+                    ...(attachmentIds.length ? { attachmentIds } : {}),
+                    ...(resourceIds.length ? { resourceIds } : {}),
+                    ...(action === "steer" ? { turnId: live?.turnId } : {}),
+                  },
+                  ...draftArgs,
+                );
       if (result && requestGeneration === generation.current) {
+        pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
         clearUploads();
         setResources([]);
@@ -717,11 +755,13 @@ export function SessionComposer({
         setComposerText("");
         setMessage(keptDraft ?? "");
         setSubmitted(false);
+      } else if (!result && requestGeneration === generation.current) {
+        pendingAcceptedCleanup.current = true;
       }
     } finally {
       if (requestGeneration === generation.current) {
         submitPending.current = false;
-        if (session.blocksOutcome) setSubmitted(false);
+        setSubmitted(false);
       }
     }
   }
@@ -797,6 +837,21 @@ export function SessionComposer({
       sessionProviderDeclaration(current?.agent),
     );
   const sendTarget = followUp ? runningAction : "send";
+  const retrySendAction = useRef<() => Promise<unknown> | void>(() => undefined);
+  useEffect(() => {
+    retrySendAction.current = () => {
+      const target =
+        lastSendAction.current !== "send" && followUp ? lastSendAction.current : sendTarget;
+      return send(target);
+    };
+  });
+  useEffect(() => {
+    if (!retryRef) return;
+    retryRef.current = () => retrySendAction.current();
+    return () => {
+      retryRef.current = null;
+    };
+  }, [retryRef]);
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
   const standardPrimaryAction = stopping ? (
@@ -1042,7 +1097,6 @@ export function SessionComposer({
       />
       {/* These come and go. Floating above the composer, they never move it. */}
       <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
-        <SessionSendOutcomeNotice session={session} actions={sendActions} />
         {terminalInteraction && (
           <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
             {terminalInteraction}
@@ -1060,23 +1114,25 @@ export function SessionComposer({
         )}
         {planWriteStatus && !session.blocksOutcome?.("settings") && (
           <div
-            role="alert"
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
+            role={settingsNotice?.status === "uncertain" ? "status" : "alert"}
+            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background ${
+              settingsNotice?.status === "uncertain"
+                ? "text-muted-foreground"
+                : "text-destructive-text"
+            }`}
           >
             <span>{planWriteStatus}</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!online || busy}
-              onClick={
-                settingsNotice?.status === "uncertain"
-                  ? () => void session.refresh?.(true)
-                  : changeLimitedPlan
-              }
-            >
-              {settingsNotice?.status === "uncertain" ? layout.reloadDraft : layout.retry}
-            </Button>
+            {settingsNotice?.status === "notDispatched" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!canChangeLimitedPlan}
+                onClick={changeLimitedPlan}
+              >
+                {layout.retry}
+              </Button>
+            )}
           </div>
         )}
         {error && (

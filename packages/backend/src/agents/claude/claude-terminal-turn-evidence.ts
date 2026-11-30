@@ -13,6 +13,13 @@ import { claudeNativeFailure } from "./claude-native-failure";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
 export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
+// Model inheritance may follow a main-thread chain beyond the normal 4 MiB
+// tail. Read at most 16 MiB in 64 KiB blocks and wait at most one second for
+// the proof. Leave display, delivery and completion evidence on the 4 MiB tail.
+const MAX_CLAUDE_MODEL_LOOKBACK_BYTES = 16 * 1024 * 1024;
+// Limit one synchronous decode and JSON parse independently of the lookback and its deadline.
+const MAX_CLAUDE_MODEL_RECORD_BYTES = 512 * 1024;
+const CLAUDE_MODEL_LOOKBACK_MS = 1_000;
 const MAX_CACHED_TURNS = 32;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const claudeHistory = nativeHistoryRules["claude-code"]!;
@@ -25,7 +32,11 @@ export interface ClaudeTerminalTurnEvidence {
 }
 
 type Link = { parentId: string; order: number };
-type Node = Link & { kind: "attachment" | "message" | "answer" | "failure" };
+type Node = Link & {
+  kind: "attachment" | "message" | "answer" | "failure";
+  assistant?: boolean;
+  model?: string;
+};
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
 
@@ -40,9 +51,19 @@ function uuid(value: unknown): string | undefined {
 export async function* completeClaudeTail(
   log: SessionLogSnapshot,
   size: number,
+  {
+    maxBytes = MAX_CLAUDE_TAIL_BYTES,
+    maxLineBytes = Number.POSITIVE_INFINITY,
+    checkBudget,
+  }: { maxBytes?: number; maxLineBytes?: number; checkBudget?: () => void } = {},
 ): AsyncGenerator<Buffer> {
-  const floor = Math.max(0, size - MAX_CLAUDE_TAIL_BYTES);
+  const floor = Math.max(0, size - maxBytes);
   let fragments: Buffer[] = [];
+  let fragmentBytes = 0;
+  const checkLine = (bytes: number) => {
+    // An unread row may be a newer prompt or a required ancestor. Abandon the proof.
+    if (bytes > maxLineBytes) throw new RangeError("Claude transcript line exceeds read budget");
+  };
   for (let end = size; end > floor;) {
     const start = Math.max(
       floor,
@@ -51,6 +72,7 @@ export async function* completeClaudeTail(
     const block = Buffer.allocUnsafe(end - start);
     let filled = 0;
     while (filled < block.length) {
+      checkBudget?.();
       // Share the descriptor with other readers, while proving this version from its current bytes.
       const { bytesRead } = await log.readCurrent(
         block,
@@ -65,45 +87,81 @@ export async function* completeClaudeTail(
     if (end === size && block.at(-1) !== 10) return;
     let boundary = block.length;
     while (boundary > 0) {
+      checkBudget?.();
       const newline = block.lastIndexOf(10, boundary - 1);
       if (newline < 0) break;
       const line = block.subarray(newline + 1, boundary);
-      yield fragments.length ? Buffer.concat([line, ...fragments.reverse()]) : line;
+      const lineBytes = line.length + fragmentBytes;
+      checkLine(lineBytes);
+      yield fragments.length ? Buffer.concat([line, ...fragments.reverse()], lineBytes) : line;
       fragments = [];
+      fragmentBytes = 0;
       boundary = newline;
     }
-    if (boundary) fragments.push(block.subarray(0, boundary));
+    if (boundary) {
+      fragmentBytes += boundary;
+      checkLine(fragmentBytes);
+      fragments.push(block.subarray(0, boundary));
+    }
     // Drop a line cut by the tail budget. Only byte zero gives the first line a boundary.
-    if (start === 0 && fragments.length) yield Buffer.concat(fragments.reverse());
+    if (start === 0 && fragments.length) yield Buffer.concat(fragments.reverse(), fragmentBytes);
     end = start;
   }
 }
 
-function provesCompletion(
+function completionNode(
   marker: Link,
   promptId: string,
   nodes: ReadonlyMap<string, Node>,
   kind: "answer" | "failure" = "answer",
 ) {
   let link = marker;
-  let answered = false;
+  let answer: Node | undefined;
   while (link.parentId !== promptId) {
     const parent = nodes.get(link.parentId);
-    if (!parent || parent.order <= link.order) return false;
-    if (!answered && parent.kind !== "attachment") {
-      if (parent.kind !== kind) return false;
-      answered = true;
+    if (!parent || parent.order <= link.order) return;
+    if (!answer && parent.kind !== "attachment") {
+      if (parent.kind !== kind) return;
+      answer = parent;
     }
     link = parent;
   }
-  return answered;
+  return answer;
+}
+
+/** The marker's answer may supply a model only when no other final answer shares its prompt. */
+function uniqueCompletionModel(answer: Node, promptId: string, nodes: ReadonlyMap<string, Node>) {
+  if (!answer.model) return;
+  const connected = new Set([promptId]);
+  for (const [id, node] of [...nodes].reverse()) {
+    if (!connected.has(node.parentId)) continue;
+    connected.add(id);
+    if (
+      node !== answer &&
+      (node.kind === "answer" || (node.assistant && node.order < answer.order))
+    )
+      return;
+  }
+  return answer.model;
+}
+
+function actualClaudeModel(model: unknown): string | undefined {
+  if (
+    typeof model === "string" &&
+    /^[^\s\p{Cc}]{1,128}$/u.test(model) &&
+    !/^(?:default|best|inherit|opusplan)$/i.test(model)
+  )
+    return model;
 }
 
 async function latestTurn(
   lines: AsyncIterable<Buffer>,
   nativeId: string,
-  managed = false,
-  acceptFailure = false,
+  {
+    managed = false,
+    acceptFailure = false,
+    readModel = false,
+  }: { managed?: boolean; acceptFailure?: boolean; readModel?: boolean } = {},
 ) {
   const nodes = new Map<string, Node>();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -120,24 +178,35 @@ async function latestTurn(
     const row: unknown = JSON.parse(text);
     if (!object(row)) return undefined;
     if (row.sessionId !== nativeId || row.isSidechain || row.isCompactSummary) continue;
+    if (
+      readModel &&
+      (row.agentId != null || row.parent_tool_use_id != null || row.parentToolUseId != null)
+    )
+      continue;
     const id = uuid(row.uuid);
     const parentId = uuid(row.parentUuid);
     order++;
     if (turnStart(row, 0) !== undefined) {
       // A known older bridge report opens a turn too, but metadata is not a proof of its start.
-      return row.type === "user" &&
-        !row.isMeta &&
-        id &&
-        !nodes.has(id) &&
-        (!managed || row.entrypoint === "sdk-cli")
-        ? {
-            promptId: id,
-            completed: !!marker && provesCompletion(marker, id, nodes),
-            ...(failure && provesCompletion(failure.marker, id, nodes, "failure")
-              ? { failure: failure.details }
-              : {}),
-          }
-        : undefined;
+      if (
+        row.type !== "user" ||
+        row.isMeta ||
+        !id ||
+        nodes.has(id) ||
+        (managed && row.entrypoint !== "sdk-cli") ||
+        (readModel && (row.isSynthetic || !object(row.message) || row.message.role !== "user"))
+      )
+        return;
+      const answer = marker && completionNode(marker, id, nodes);
+      const model = readModel && answer && uniqueCompletionModel(answer, id, nodes);
+      return {
+        promptId: id,
+        completed: answer !== undefined,
+        ...(model && { model }),
+        ...(failure && completionNode(failure.marker, id, nodes, "failure")
+          ? { failure: failure.details }
+          : {}),
+      };
     }
     if (row.isMeta) continue;
     if (row.type === "system" && row.subtype === "turn_duration") {
@@ -153,6 +222,7 @@ async function latestTurn(
     const answer =
       row.type === "assistant" &&
       row.isSynthetic !== true &&
+      (!readModel || row.isApiErrorMessage !== true) &&
       (!managed || (row.entrypoint === "sdk-cli" && row.error == null)) &&
       object(message) &&
       message.role === "assistant" &&
@@ -170,6 +240,11 @@ async function latestTurn(
     nodes.set(id, {
       parentId,
       order,
+      ...(readModel &&
+        row.type === "assistant" && {
+          assistant: true,
+          model: answer && object(message) ? actualClaudeModel(message.model) : undefined,
+        }),
       kind:
         row.type === "attachment"
           ? "attachment"
@@ -323,32 +398,88 @@ async function latestMainModel(
   return proof?.ancestorId === null ? proof.model : undefined;
 }
 
-/** The actual model of the last complete main-thread response in a stable native tail. */
+type ClaudeModelRead<T> = (
+  log: SessionLogSnapshot,
+  version: BigIntStats,
+  checkBudget: () => void,
+) => Promise<T | undefined>;
+
+async function readClaudeModelBeforeDeadline<T>(transcript: string, readProof: ClaudeModelRead<T>) {
+  const deadline = performance.now() + CLAUDE_MODEL_LOOKBACK_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const checkBudget = () => {
+    if (performance.now() >= deadline) throw new Error("Claude model evidence read deadline");
+  };
+  // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
+  const read = readVerifiedClaudeTail(transcript, (log, version) =>
+    readProof(log, version, checkBudget),
+  );
+  try {
+    return await Promise.race([
+      read.then((proof) => (performance.now() < deadline ? proof : undefined)),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, CLAUDE_MODEL_LOOKBACK_MS, undefined);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The actual model of the last complete main-thread response in a stable native transcript. */
 export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
-  return readVerifiedClaudeTail(transcript, (log, version) => {
-    // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
+  return readClaudeModelBeforeDeadline(transcript, (log, version, checkBudget) => {
     const size = Number(version.size);
-    return latestMainModel(completeClaudeTail(log, size), nativeId, size <= MAX_CLAUDE_TAIL_BYTES);
+    return latestMainModel(
+      completeClaudeTail(log, size, {
+        maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+        checkBudget,
+      }),
+      nativeId,
+      size <= MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+    );
   });
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */
 export function readClaudeManagedCompletion(transcript: string, nativeId: string, turnId: string) {
   return readVerifiedClaudeTail(transcript, async (log, version) => {
-    const turn = await latestTurn(completeClaudeTail(log, Number(version.size)), nativeId, true);
+    const turn = await latestTurn(completeClaudeTail(log, Number(version.size)), nativeId, {
+      managed: true,
+    });
     return turn?.completed && turn.promptId === turnId ? version : undefined;
+  });
+}
+
+/** The actual model of the successful native SDK answer linked to this exact input. */
+export function readClaudeManagedCompletionModel(
+  transcript: string,
+  nativeId: string,
+  turnId: string,
+  verifyIdentity?: ClaudeModelRead<boolean>,
+) {
+  return readClaudeModelBeforeDeadline(transcript, async (log, version, checkBudget) => {
+    if (verifyIdentity && !(await verifyIdentity(log, version, checkBudget))) return;
+    const turn = await latestTurn(
+      completeClaudeTail(log, Number(version.size), {
+        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+        checkBudget,
+      }),
+      nativeId,
+      { managed: true, readModel: true },
+    );
+    if (turn?.model && turn.promptId === turnId) return { model: turn.model, version };
   });
 }
 
 /** A native final error tied to the latest managed user input. */
 export function readClaudeManagedFailure(transcript: string, nativeId: string, turnId: string) {
   return readVerifiedClaudeTail(transcript, async (log, version) => {
-    const turn = await latestTurn(
-      completeClaudeTail(log, Number(version.size)),
-      nativeId,
-      true,
-      true,
-    );
+    const turn = await latestTurn(completeClaudeTail(log, Number(version.size)), nativeId, {
+      managed: true,
+      acceptFailure: true,
+    });
     if (turn?.promptId === turnId && turn.failure && !turn.completed)
       return { version, ...turn.failure };
   });

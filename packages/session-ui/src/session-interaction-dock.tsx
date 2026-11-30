@@ -103,10 +103,8 @@ export function SessionInteractionDock({
     live.reason,
   );
   const fromCard = noticeSource === "approve" || noticeSource === "answer";
-  const uncertain =
-    (fromCard && notice === "uncertain" && !session.blocksOutcome) ||
-    live.status === "outcome-unknown" ||
-    live.reason === "control-outcome-unconfirmed";
+  // U118: Unknown outcomes never lock approval/question controls.
+  const uncertain = false;
   const connection = resolveSessionProvider(session.current, session.capabilities)?.connection
     ?.kind;
   const native = sessionApprovalRuntime(live, connection);

@@ -2,12 +2,14 @@
 
 ### Issue tracker
 
-This repo does not use an issue tracker; planning stays in conversation.
+Use [GitHub Issues](https://github.com/starroyhq/agentkib/issues) in `starroyhq/agentkib`. Read issues with `gh issue`. Use the [bug report](.github/ISSUE_TEMPLATE/bug.yml) and [feature request](.github/ISSUE_TEMPLATE/feature.yml) templates. Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+
+Link fixes with `Fixes #N` in the PR description. Agents only read issues and link fixes by default. Get user approval before posting a public comment, closing an issue, or changing its labels.
 
 ### Triage labels
 
-Not applicable because this repo does not use an issue tracker.
+Existing labels are `bug`, `documentation`, `duplicate`, `enhancement`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `dependencies`, and `javascript`.
 
 ### Domain docs
 
-Single-context: use the repository code and the current conversation.
+See [Architecture](docs/development/architecture.md), [Behavior acceptance](docs/development/behavior-acceptance.md), and the [compatibility registry](docs/development/compat-registry.md).

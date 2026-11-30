@@ -261,6 +261,23 @@ export const REMOTE_WORKER_REPORT_CONTRACT = {
             type: "string",
             description: "ISO 8601 event time, independent of delivery time.",
           },
+          eventId: {
+            type: "string",
+            description:
+              "Stable identity of a single report event, independent of the delivery batch.",
+          },
+          workerTurnId: {
+            type: "string",
+            description: "Verified Worker turn for this report, when known.",
+          },
+          taskRequestIds: {
+            type: "array",
+            items: {
+              type: "string",
+            },
+            minItems: 1,
+            description: "Dispatch requests verified to have started or joined this Worker turn.",
+          },
           requiresUser: {
             type: "boolean",
           },
@@ -8124,6 +8141,12 @@ export type WorkerReportPart = {
   workerRoleLabel?: string;
   /** ISO 8601 event time, independent of delivery time. */
   occurredAt: string;
+  /** Stable identity of a single report event, independent of the delivery batch. */
+  eventId?: string;
+  /** Verified Worker turn for this report, when known. */
+  workerTurnId?: string;
+  /** Dispatch requests verified to have started or joined this Worker turn. */
+  taskRequestIds?: Array<string>;
   requiresUser: boolean;
   outcome?: string;
   durationMs?: number;

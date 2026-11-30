@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +10,8 @@ import {
   type ClaudeHostGoal,
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
+import { claudeReportsForTerminal } from "../../../packages/backend/src/agents/claude/claude-terminal-handback";
 import { resumeClaudeScheduleQueue } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
@@ -30,7 +32,7 @@ afterEach(async () => {
 });
 
 async function fixture() {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-claude-host-"));
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), "agentkib-claude-host-"));
   directories.push(directory);
   const sessionId = randomUUID();
   const store = new ClaudeHostStateStore(directory, randomUUID());
@@ -149,6 +151,143 @@ describe("Claude scheduling candidates", () => {
 });
 
 describe("terminal Project Agent report import", () => {
+  it("retains accepted report IDs and aliases when the route changes in either direction", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const root = path.join(directory, "claude-bridge");
+    const binding = randomUUID();
+    const primary = randomUUID();
+    const alias = randomUUID();
+    const bridge = new ClaudeBridgeReportStore(root);
+    expect(bridge.push(binding, sessionId, "one", primary)).toBe(false);
+    expect(bridge.push(binding, sessionId, "two", alias)).toBe(true);
+    const offered = bridge.queue(binding, sessionId);
+    bridge.offer(binding, sessionId, offered, true);
+    bridge.remove(binding, sessionId, offered, true);
+
+    const restarted = new ClaudeHostStateStore(directory, store.bootId);
+    expect(restarted.addReport(sessionId, "device-a", "one", primary)).toBe(false);
+    expect(restarted.addReport(sessionId, "device-a", "two", alias)).toBe(true);
+    expect(restarted.next(sessionId)).toBeNull();
+    expect(() => restarted.addReport(sessionId, "device-a", "different text", primary)).toThrow(
+      "request-id-reused-with-different-input",
+    );
+
+    const managed = randomUUID();
+    expect(restarted.addReport(sessionId, "device-a", "three", managed)).toBe(false);
+    const delivered = dispatch(restarted, sessionId);
+    restarted.complete(sessionId, delivered.requestId, { success: true, usage: null });
+    const newBinding = randomUUID();
+    const reconnected = new ClaudeBridgeReportStore(root);
+    expect(reconnected.push(newBinding, sessionId, "three", managed)).toBe(false);
+    expect(() => reconnected.push(newBinding, sessionId, "different", managed)).toThrow(
+      "request-id-reused-with-different-input",
+    );
+    expect(reconnected.queue(newBinding, sessionId)).toEqual([]);
+    expect(reconnected.push(randomUUID(), randomUUID(), "three", managed)).toBe(false);
+  });
+
+  it.each([true, false])(
+    "returns an unoffered report and its alias after restarting (source already removed: %s)",
+    async (sourceRemoved) => {
+      const { directory, sessionId, store } = await fixture();
+      const root = path.join(directory, "claude-bridge");
+      const binding = randomUUID();
+      const primary = randomUUID();
+      const alias = randomUUID();
+      let bridge = new ClaudeBridgeReportStore(root);
+      expect(bridge.push(binding, sessionId, "one", primary)).toBe(false);
+      expect(bridge.push(binding, sessionId, "two", alias)).toBe(true);
+      const source = bridge.queue(binding, sessionId);
+      store.importTerminalHandover(sessionId, {}, source, "device-a");
+      if (sourceRemoved) bridge.remove(binding, sessionId, source);
+
+      // The next process acquires the returned lease before the source outbox was trimmed.
+      bridge = new ClaudeBridgeReportStore(root);
+      const pending = claudeReportsForTerminal(store.peek(sessionId)!.work);
+      const reports = pending.map(({ report }) => report);
+      expect(bridge.importReturned(binding, sessionId, reports, true).moved).toEqual(
+        new Set(reports),
+      );
+      expect(bridge.queue(binding, sessionId)).toEqual([
+        { id: primary, text: "one\n\ntwo", mergedIds: [alias], returnWorkId: pending[0]!.workId },
+      ]);
+      // Interrupt again after the terminal commit, before removing the source work item.
+      bridge = new ClaudeBridgeReportStore(root);
+      const restarted = new ClaudeHostStateStore(directory, store.bootId);
+      expect(restarted.peek(sessionId)?.work).toHaveLength(1);
+      expect(restarted.next(sessionId)).toBeNull();
+      expect(bridge.importReturned(binding, sessionId, reports, true).moved).toEqual(
+        new Set(reports),
+      );
+
+      const roundTrip = bridge.queue(binding, sessionId);
+      restarted.importTerminalHandover(sessionId, {}, roundTrip, "device-a");
+      restarted.importTerminalHandover(sessionId, {}, roundTrip, "device-a");
+      bridge.remove(binding, sessionId, roundTrip);
+      const work = dispatch(restarted, sessionId);
+      expect(work).toMatchObject({ input: "one\n\ntwo", workerReportIds: [primary, alias] });
+      expect(restarted.peek(sessionId)?.work).toHaveLength(1);
+      expect(bridge.queue(binding, sessionId)).toEqual([]);
+    },
+  );
+
+  it("never enqueues a terminal-acknowledged handback on the next managed takeover", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const root = path.join(directory, "claude-bridge");
+    const binding = randomUUID();
+    const reported = randomUUID();
+    const addedAfterAdoption = randomUUID();
+    let bridge = new ClaudeBridgeReportStore(root);
+    bridge.push(binding, sessionId, "from terminal", reported);
+    store.importTerminalHandover(sessionId, {}, bridge.queue(binding, sessionId), "device-a");
+
+    // The source copy survives a committed takeover. A report appended while managed
+    // must be handed back with it without a second terminal input for its prefix.
+    expect(store.addReport(sessionId, "device-a", "from managed", addedAfterAdoption)).toBe(true);
+    const pending = claudeReportsForTerminal(store.peek(sessionId)!.work).map(
+      ({ report }) => report,
+    );
+    expect(bridge.importReturned(binding, sessionId, pending, true).moved).toEqual(
+      new Set(pending),
+    );
+    const returned = bridge.queue(binding, sessionId);
+    expect(returned).toMatchObject([
+      { id: reported, text: "from terminal\n\nfrom managed", mergedIds: [addedAfterAdoption] },
+    ]);
+    bridge.offer(binding, sessionId, returned, true);
+    bridge.remove(binding, sessionId, returned, true);
+
+    bridge = new ClaudeBridgeReportStore(root);
+    const restarted = new ClaudeHostStateStore(directory, randomUUID());
+    restarted.importTerminalHandover(sessionId, {}, bridge.queue(binding, sessionId), "device-a");
+    expect(restarted.addReport(sessionId, "device-a", "from terminal", reported)).toBe(false);
+    expect(restarted.addReport(sessionId, "device-a", "from managed", addedAfterAdoption)).toBe(
+      true,
+    );
+    expect(restarted.next(sessionId)).toBeNull();
+    expect(restarted.peek(sessionId)?.paused).toBe(false);
+  });
+
+  it("recognizes a managed report receipt written before the cross-route ledger", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const id = randomUUID();
+    store.addReport(sessionId, "device-a", "a managed report", id);
+    const database = openManagedLedger(directory)!;
+    try {
+      // An earlier host persists admission in managed_commands only.
+      database.prepare("DELETE FROM claude_report_admissions WHERE session_id=?").run(sessionId);
+    } finally {
+      database.close();
+    }
+    const bridge = new ClaudeBridgeReportStore(path.join(directory, "claude-bridge"));
+    const binding = randomUUID();
+    expect(bridge.push(binding, sessionId, "a managed report", id)).toBe(false);
+    expect(bridge.queue(binding, sessionId)).toEqual([]);
+    expect(() => bridge.push(binding, sessionId, "other text", id)).toThrow(
+      "request-id-reused-with-different-input",
+    );
+  });
+
   it("binds each imported report to the managed user message that receives its text", async () => {
     const { directory, sessionId, store } = await fixture();
     const recorded = ["first", "second", "third"].map((text) => ({

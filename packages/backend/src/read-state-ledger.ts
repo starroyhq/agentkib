@@ -362,20 +362,27 @@ export class ReadStateLedger {
   /** Recent recorded completions, oldest first, without a reader's unread projection. */
   recentTerminalResults(
     key: string,
+    includePositionedObservations = false,
   ): Array<{ result: ConversationReadResult; startedAt: string | null }> {
     return this.#read((db) => {
       const columns = db.prepare("PRAGMA table_info(conversation_read_results)").all() as Array<{
         name: string;
       }>;
       if (!columns.some(({ name }) => name === "turn_started_at")) return [];
-      const rows = db
-        .prepare(
-          `SELECT result,turn_started_at FROM (
-            SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
-            WHERE key=? ORDER BY sequence DESC LIMIT 50
-          ) WHERE baseline=0 AND position IS NULL ORDER BY sequence DESC`,
-        )
-        .all(key) as Array<Pick<ReadResultRecord, "result" | "turn_started_at">>;
+      // Attaching the native position doesn't replace an observation or its source timing.
+      const sql = includePositionedObservations
+        ? `SELECT result,turn_started_at FROM (
+             SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
+             WHERE key=? ORDER BY sequence DESC LIMIT 100
+           ) WHERE baseline=0 AND (position IS NULL OR turn_started_at IS NOT NULL)
+           ORDER BY sequence DESC LIMIT 50`
+        : `SELECT result,turn_started_at FROM (
+             SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
+             WHERE key=? ORDER BY sequence DESC LIMIT 50
+           ) WHERE baseline=0 AND position IS NULL ORDER BY sequence DESC`;
+      const rows = db.prepare(sql).all(key) as Array<
+        Pick<ReadResultRecord, "result" | "turn_started_at">
+      >;
       return rows.reverse().map((row) => ({
         result: JSON.parse(row.result) as ConversationReadResult,
         startedAt: row.turn_started_at,

@@ -41,6 +41,15 @@ import {
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
 import { z } from "zod";
+import type { ReturnedTerminalReport } from "./claude-bridge-reports";
+import {
+  claudeReportAdmission,
+  ensureClaudeReportLedger,
+  hasClaudeReportHandback,
+  rememberClaudeReportAdmission,
+  removeTransferredReports,
+  terminalReportReplay,
+} from "./claude-report-delivery-ledger";
 
 const localTitleRequest = z.strictObject({
   operation: z.literal("rename"),
@@ -142,6 +151,7 @@ export type ClaudeHostWork = {
   workerReportIds?: readonly string[];
 };
 type TerminalReportImport = {
+  returnWorkId?: string;
   deviceId: string;
   length: number;
   fingerprint: string;
@@ -353,7 +363,6 @@ function enqueueLeadReport(
   deviceId: string,
   text: string,
   reportIds: readonly string[],
-  sourceId?: string,
 ) {
   // Appending to an earlier batch would let this report overtake the tail.
   const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
@@ -382,7 +391,7 @@ function enqueueLeadReport(
   }
   const requestId = randomUUID();
   state.work.push({
-    id: sourceId ?? randomUUID(),
+    id: randomUUID(),
     requestId,
     deviceId,
     originDeviceId: deviceId,
@@ -403,34 +412,6 @@ function enqueueLeadReport(
     text,
   );
   return false;
-}
-
-function terminalReportReplay(
-  state: ClaudeHostState,
-  deviceId: string,
-  id: string,
-): boolean | undefined {
-  const imports = state.terminalReportImports ?? {};
-  const primary = Object.hasOwn(imports, id) ? imports[id] : undefined;
-  if (primary) {
-    // Replay the enqueue result the bridge gave the orchestrator, even if several
-    // bridge batches were combined into one managed turn.
-    if (primary.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
-    return false;
-  }
-  const merged = Object.values(imports).find(({ mergedIds }) => mergedIds.includes(id));
-  if (merged) {
-    if (merged.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
-    return true;
-  }
-  // Older handovers used the primary bridge report ID as both work and request ID.
-  const legacy = state.work.find(
-    (work) => work.kind === "report" && work.id === id && work.requestId === id,
-  );
-  if (legacy) {
-    if (legacy.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
-    return false;
-  }
 }
 
 /**
@@ -604,6 +585,7 @@ export class ClaudeHostStateStore {
         throw new Error("invalid-Claude-host-state");
       if (retireLegacyArchive(state)) state.revision++;
       if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
+      removeTransferredReports(database, sessionId, state);
       if (state.bootId !== this.bootId) {
         const unfinished = state.work.some(active) || state.goal?.status === "active";
         for (const item of state.work) {
@@ -896,10 +878,13 @@ export class ClaudeHostStateStore {
       : undefined;
     return this.#transaction(sessionId, (state, database) => {
       if (reportId && fingerprint) {
-        const imported = terminalReportReplay(state, deviceId, reportId);
-        if (imported !== undefined) return imported;
         const previous = replayControlReceiptInTransaction(database, reportId, fingerprint, false);
         if (previous) return previous.merged === true;
+        const imported = terminalReportReplay(state, deviceId, reportId);
+        ensureClaudeReportLedger(database);
+        const admitted = claudeReportAdmission(database, sessionId, reportId, text);
+        if (admitted !== undefined) return admitted;
+        if (imported !== undefined) return imported;
       }
       state.revision++;
       const merged = enqueueLeadReport(
@@ -910,7 +895,8 @@ export class ClaudeHostStateStore {
         text,
         reportId ? [reportId] : [],
       );
-      if (reportId && fingerprint)
+      if (reportId && fingerprint) {
+        rememberClaudeReportAdmission(database, sessionId, reportId, merged, text);
         finishControlReceiptInTransaction(database, {
           requestId: reportId,
           sessionId,
@@ -919,6 +905,7 @@ export class ClaudeHostStateStore {
           evidence: { operation: "orchestration-report", executionMode: "claude-managed" },
           result: { accepted: true, controlOutcome: "accepted", merged },
         });
+      }
       return merged;
     });
   }
@@ -926,7 +913,7 @@ export class ClaudeHostStateStore {
   importTerminalHandover(
     sessionId: string,
     settings: ClaudeSettings,
-    reports: readonly { id: string; text: string; mergedIds?: readonly string[] }[],
+    reports: readonly ReturnedTerminalReport[],
     reportDeviceId: string | undefined,
     continuation?: { id: string; deviceId: string; text: string },
   ): void {
@@ -952,11 +939,19 @@ export class ClaudeHostStateStore {
         });
       }
       if (reportDeviceId && reports.length) {
+        ensureClaudeReportLedger(database);
         const imports = (state.terminalReportImports ??= Object.create(null));
-        for (const { id, text, mergedIds = [] } of reports) {
+        for (const { id, text, mergedIds = [], returnWorkId } of reports) {
           const previous = Object.hasOwn(imports, id) ? imports[id] : undefined;
+          const returning =
+            returnWorkId !== undefined &&
+            returnWorkId !== previous?.returnWorkId &&
+            hasClaudeReportHandback(database, sessionId, returnWorkId);
           const replayed = terminalReportReplay(state, reportDeviceId, id);
-          if (previous) {
+          rememberClaudeReportAdmission(database, sessionId, id, false);
+          for (const alias of mergedIds)
+            rememberClaudeReportAdmission(database, sessionId, alias, true);
+          if (previous && !returning) {
             if (
               text.length < previous.length ||
               controlReceiptFingerprint(text.slice(0, previous.length)) !== previous.fingerprint ||
@@ -976,18 +971,11 @@ export class ClaudeHostStateStore {
                 mergedIds.filter((mergedId) => !importedIds.has(mergedId)),
               );
             }
-          } else if (replayed === undefined) {
-            enqueueLeadReport(
-              state,
-              database,
-              sessionId,
-              reportDeviceId,
-              text,
-              [id, ...mergedIds],
-              id,
-            );
+          } else if (returning || replayed === undefined) {
+            enqueueLeadReport(state, database, sessionId, reportDeviceId, text, [id, ...mergedIds]);
           }
           imports[id] = {
+            ...(returnWorkId ? { returnWorkId } : {}),
             deviceId: reportDeviceId,
             length: text.length,
             fingerprint: controlReceiptFingerprint(text),

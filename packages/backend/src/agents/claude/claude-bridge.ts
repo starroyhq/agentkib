@@ -227,7 +227,7 @@ type Connection = {
   leadReportsPaused?: boolean;
   leadReportsRecovery?: Promise<void>;
   nativeReportOffers?: Map<string, number>;
-  returnedReports?: boolean;
+  returnedReports?: boolean | "queue-full";
 };
 export type ClaudeTerminalHandoverSource = {
   bindingId: string;
@@ -676,8 +676,7 @@ export class ClaudeBridge {
   finishTerminalHandover(source: ClaudeTerminalHandoverSource): void {
     const row = this.#bindings.get(source.target.sessionId);
     if (!row || row.bindingId !== source.bindingId || source.reports.length === 0) return;
-    const imported = new Set(source.reports.map((report) => report.id));
-    this.#retireReports(row, (report) => imported.has(report.id));
+    this.#reportStore.remove(row.bindingId, row.target.sessionId, source.reports);
   }
   #save(): void {
     privateJson(path.join(this.root, "bindings-v1.json"), {
@@ -697,7 +696,7 @@ export class ClaudeBridge {
 
   #reportQueue(sessionId: string): QueuedReport[] {
     const row = this.#bindings.get(sessionId);
-    return row && !row.revoked ? this.#reportStore.queue(row.bindingId) : [];
+    return row && !row.revoked ? this.#reportStore.queue(row.bindingId, sessionId) : [];
   }
 
   #retireReports(
@@ -715,12 +714,7 @@ export class ClaudeBridge {
       acknowledged,
       nativeMessages,
     );
-    this.#reportStore.acknowledge(row.bindingId, acknowledged);
-    const removed = new Set(acknowledged.map(({ id }) => id));
-    this.#reportStore.saveQueue(
-      row.bindingId,
-      queued.filter(({ id }) => !removed.has(id)),
-    );
+    this.#reportStore.remove(row.bindingId, sessionId, acknowledged, true);
     if (historyChanged)
       this.options.publish(
         sessionId,
@@ -2018,9 +2012,7 @@ export class ClaudeBridge {
     if (returned && old) {
       const queued = this.#reportQueue(target.sessionId);
       if (queued.some(({ offered }) => offered)) throw new Error("held:input-pending");
-      const receipts = this.#reportStore.receipts(old.bindingId);
       if (queued.length) this.#reportStore.saveQueue(row.bindingId, queued);
-      if (receipts.size) this.#reportStore.saveReceipts(row.bindingId, receipts);
     }
     this.#disconnect(target.sessionId);
     this.#bindings.set(target.sessionId, row);
@@ -2146,7 +2138,7 @@ export class ClaudeBridge {
   queueReport(sessionId: string, text: string, reportId?: string): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(row.bindingId, text, reportId);
+    const merged = this.#reportStore.push(row.bindingId, sessionId, text, reportId);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2632,13 +2624,15 @@ export class ClaudeBridge {
         }
         if (
           connection.leadTools &&
-          connection.returnedReports &&
-          this.#reportQueue(sessionId).length < MAX_QUEUED_REPORTS
-        )
-          connection.returnedReports = this.options.lead?.drainReturnedReports?.(
-            sessionId,
-            (reports) => this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts),
+          (connection.returnedReports === true ||
+            (connection.returnedReports === "queue-full" &&
+              this.#reportQueue(sessionId).length < MAX_QUEUED_REPORTS))
+        ) {
+          const remaining = this.options.lead?.drainReturnedReports?.(sessionId, (reports) =>
+            this.#reportStore.importReturned(row.bindingId, sessionId, reports, nativeReceipts),
           );
+          connection.returnedReports = remaining ? "queue-full" : false;
+        }
         const reportCandidates = () =>
           (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
             report.offered
@@ -2669,21 +2663,7 @@ export class ClaudeBridge {
               : reportCandidates()
                   .filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now)
                   .slice(0, 4);
-          if (offered.some((report) => !report.offered)) {
-            const offeredIds = new Set(offered.map(({ id }) => id));
-            this.#reportStore.saveQueue(
-              row.bindingId,
-              this.#reportQueue(sessionId).map((report) =>
-                offeredIds.has(report.id)
-                  ? {
-                      ...report,
-                      offered: true as const,
-                      ...(nativeReceipts ? { nativeReceipt: true as const } : {}),
-                    }
-                  : report,
-              ),
-            );
-          }
+          this.#reportStore.offer(row.bindingId, sessionId, offered, nativeReceipts);
           for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
           const reports = offered.map(({ id, text }) => ({ id, text }));
           return { lead: { tools, reports, paused, toolsRegistrationId } };
@@ -2844,7 +2824,11 @@ export class ClaudeBridge {
               ),
             );
             if (send.accepted && connection.workerStarts.isLatestTurn(input.turnId))
-              this.#workerObserver?.taskStarted?.(row.target.sessionId, send.requestId);
+              this.#workerObserver?.taskStarted?.(
+                row.target.sessionId,
+                send.requestId,
+                input.turnId,
+              );
           }
           this.#publish(row.target.sessionId);
           reply(200, { ok: true });
@@ -2884,7 +2868,11 @@ export class ClaudeBridge {
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
         if (outcome === "accepted" && pending.command.kind === "send")
-          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
+          this.#workerObserver?.taskStarted?.(
+            row.target.sessionId,
+            pending.requestId,
+            input.turnId,
+          );
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -3057,7 +3045,14 @@ export class ClaudeBridge {
       }
     }
     const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
-    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
+    if (startedRequestId)
+      this.#workerObserver?.taskStarted?.(
+        id,
+        startedRequestId,
+        event.type === "turn-start" || event.type === "steer-started"
+          ? event.turnId
+          : (connection.snapshot?.currentTurnId ?? undefined),
+      );
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     let inflight: string | undefined;
@@ -3167,6 +3162,8 @@ export class ClaudeBridge {
           duration,
           undefined,
           event.text.trim() ? event.text : null,
+          undefined,
+          event.occurredAt,
         );
       }
     } catch {

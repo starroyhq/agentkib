@@ -6,15 +6,24 @@ export function workerObserver(
   orchestration: () => OrchestrationService | undefined,
 ): WorkerObserver {
   return {
-    taskStarted: (sessionId, requestId) => {
+    taskStarted: (sessionId, requestId, turnId) => {
       preserveWorkerOutcome(() => {
         const current = orchestration();
-        if (current?.registry.taskStarted(sessionId, requestId)) current.delegationChanged();
+        if (current?.registry.taskStarted(sessionId, requestId, turnId))
+          current.delegationChanged();
       });
     },
-    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText) => {
+    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText, ...evidence) => {
       void orchestration()
-        ?.laneTurnEnded(sessionId, turnId, outcome, durationMs, historyTurnId, replyText)
+        ?.laneTurnEnded(
+          sessionId,
+          turnId,
+          outcome,
+          durationMs,
+          historyTurnId,
+          replyText,
+          ...evidence,
+        )
         .catch(() => undefined);
     },
     waiting: (sessionId, turnId, status) => {

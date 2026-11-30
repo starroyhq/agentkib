@@ -46,6 +46,7 @@ import {
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
+  attributeTurnReport,
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
@@ -153,13 +154,15 @@ export type LaneEndedTurn = {
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
+  /** Additional identities proved to belong to this same native turn. */
+  reportTurnIds?: readonly string[];
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -167,6 +170,8 @@ export interface WorkerObserver {
     durationMs: number | null,
     historyTurnId?: string,
     replyText?: string | null,
+    reportTurnIds?: readonly string[],
+    occurredAt?: number,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   controlled(sessionId: string, operation: string): void;
@@ -987,6 +992,8 @@ export class OrchestrationService {
     durationMs: number | null = null,
     historyTurnId?: string,
     replyText?: string | null,
+    reportTurnIds: readonly string[] = [],
+    occurredAt?: number,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -994,11 +1001,15 @@ export class OrchestrationService {
       !owner ||
       !this.#enabledLead(owner.lead.sessionId) ||
       !this.#enabledProvider(owner.lane.agent) ||
-      this.isUpgradeInterruption(sessionId, turnId) ||
-      this.registry.reportedKeys(owner.lead, owner.lane, [turnId]).has(turnId)
+      this.isUpgradeInterruption(sessionId, turnId)
     )
       return;
-    const endedAt = Date.now();
+    const candidates = [turnId, ...reportTurnIds];
+    if (this.registry.reportedKeys(owner.lead, owner.lane, candidates).size === candidates.length)
+      return;
+    const now = Date.now();
+    const endedAt =
+      occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
       owner.lead.sessionId,
@@ -1014,6 +1025,8 @@ export class OrchestrationService {
           historyTurnId,
           replyText,
           endedAt,
+          false,
+          reportTurnIds,
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
@@ -1113,7 +1126,7 @@ export class OrchestrationService {
             reported = this.registry.reportedKeys(
               lead,
               lane,
-              turns.map(({ turnId }) => turnId),
+              turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
             );
           } catch (error) {
             traceWorkerFailure(
@@ -1137,7 +1150,8 @@ export class OrchestrationService {
             // A long DeepSeek Harness turn can begin before the history it is read from.
             const since = turn.startedAt === null ? ended : started;
             if (
-              reported.has(turn.turnId) ||
+              (reported.has(turn.turnId) &&
+                (turn.reportTurnIds ?? []).every((id) => reported.has(id))) ||
               this.isUpgradeInterruption(lane.sessionId, turn.turnId) ||
               (lane.agent === "devin" && turn.startedAt === null) ||
               !(since >= joined) ||
@@ -1158,6 +1172,7 @@ export class OrchestrationService {
               turn.replyText,
               ended,
               skipEmpty,
+              turn.reportTurnIds,
             );
             if (report && !this.isUpgradeInterruption(lane.sessionId, turn.turnId))
               reports.push(report);
@@ -1551,21 +1566,33 @@ export class OrchestrationService {
             .filter((lane) => this.#inAssignedWorkspace(lane))
             .map((lane) => [lane.id, lane]),
         );
-        const pending = (waiting?.reports ?? []).filter(({ laneId, key }) => {
-          const lane = lanes.get(laneId);
-          return lane && !keys.has(lane, key);
-        });
+        const pending: LaneReport[] = [];
         const ready: LaneReport[] = [];
         let until = waiting?.until ?? Infinity;
-        for (const report of reports) {
+        for (const report of [...(waiting?.reports ?? []), ...reports]) {
           const lane = lanes.get(report.laneId);
-          if (!lane || keys.has(lane, report.key)) continue;
+          if (!lane) continue;
+          const turnKeys =
+            report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+          if (turnKeys?.some((key) => keys.has(lane, key))) {
+            keys.rememberTurn(lane, turnKeys);
+            continue;
+          }
+          if (keys.has(lane, report.key)) continue;
           if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
-            if (!pending.some(({ laneId, key }) => laneId === report.laneId && key === report.key))
-              pending.push(report);
+            const index = pending.findIndex(
+              (item) =>
+                item.laneId === report.laneId &&
+                (item.key === report.key || item.turnKeys?.some((key) => turnKeys?.includes(key))),
+            );
+            if (index === -1) pending.push({ ...report, turnKeys });
+            else if (turnKeys)
+              pending[index]!.turnKeys = [
+                ...new Set([...turnKeys, ...(pending[index]!.turnKeys ?? [])]),
+              ];
             until = Math.min(until, report.coalesceUntil);
           } else {
-            ready.push(report);
+            ready.push({ ...report, turnKeys });
           }
         }
         if (ready.some(({ text }) => text !== null) || lead.paused || hold || now >= until)
@@ -1586,11 +1613,27 @@ export class OrchestrationService {
         }
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
-          const { laneId, key, text, reply, occurredAt, meta } = report;
+          const { laneId, key, text, reply, occurredAt, meta, turnKeys } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
-          if (key !== null && !keys.remember(lane, key)) continue;
+          const turnId = turnKeys?.[0];
+          if (
+            turnKeys
+              ? !keys.rememberTurn(lane, turnKeys)
+              : key !== null && !keys.remember(lane, key)
+          )
+            continue;
           if (text === null) continue;
+          const content =
+            turnId && meta
+              ? attributeTurnReport(
+                  lane,
+                  text,
+                  meta,
+                  turnId,
+                  keys.taskSources(lane, turnId).map(({ requestId }) => requestId),
+                )
+              : { text, ...(meta && { meta }) };
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {
               at: new Date().toISOString(),
@@ -1598,13 +1641,12 @@ export class OrchestrationService {
             };
             previews.add(laneId);
           }
-          addLeadRecord(lead, "report", laneId, held ? null : reportId, key ?? "notice");
+          addLeadRecord(lead, "report", laneId, held ? null : reportId, turnId ?? key ?? "notice");
           parts.push({
-            text,
+            ...content,
             occurredAt,
             sourceLaneIds: [laneId],
             urgent: report.coalesceUntil === undefined,
-            ...(meta && { meta }),
           });
         }
         recordReports(lead, reportId, parts, held);
@@ -2449,10 +2491,7 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    if (title)
-      preserveWorkerOutcome(() =>
-        this.registry.rememberTaskTitle(lead.sessionId, lane.id, request.requestId, title),
-      );
+    this.registry.rememberWorkerTask(lead.sessionId, lane.id, request.requestId, title);
     const reply = await workerControl(this.registry.dataDir, request, () =>
       defer
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
@@ -2461,6 +2500,10 @@ export class OrchestrationService {
           : this.lanes.control(request),
     );
     const { result } = reply;
+    if (result.controlOutcome === "not-dispatched")
+      preserveWorkerOutcome(() =>
+        this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
+      );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);

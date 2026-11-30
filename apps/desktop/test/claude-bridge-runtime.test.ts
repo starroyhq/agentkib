@@ -2596,25 +2596,34 @@ describe.skipIf(process.platform !== "darwin")(
             sourceBytes += title;
             const headerReading = Promise.withResolvers<number>();
             const releaseHeader = Promise.withResolvers<void>();
-            const open = nativeLogs.openSessionLog;
-            const held = vi.spyOn(nativeLogs, "openSessionLog").mockImplementation(async (file) => {
-              const log = await open(file);
-              if (file !== source) return log;
-              return {
-                ...log,
-                readCurrent: async (buffer, offset, length, position) => {
-                  if (position === 0) {
-                    headerReading.resolve(length);
-                    await releaseHeader.promise;
-                  }
-                  return log.readCurrent(buffer, offset, length, position);
-                },
-              };
-            });
+            const verify = terminalTurnEvidence.verifyClaudeManagedCompletionModel;
+            const held = vi
+              .spyOn(terminalTurnEvidence, "verifyClaudeManagedCompletionModel")
+              .mockImplementation((file, native, turn, checkBudget, verifyIdentity) => {
+                if (file !== source || !verifyIdentity)
+                  return verify(file, native, turn, checkBudget, verifyIdentity);
+                // Hold only the ownership proof's header, even if the detail view also reads history.
+                return verify(file, native, turn, checkBudget, (log, version, budget) =>
+                  verifyIdentity(
+                    {
+                      ...log,
+                      readCurrent: async (buffer, offset, length, position) => {
+                        if (position === 0) {
+                          headerReading.resolve(length);
+                          await releaseHeader.promise;
+                        }
+                        return log.readCurrent(buffer, offset, length, position);
+                      },
+                    },
+                    version,
+                    budget,
+                  ),
+                );
+              });
             const reading = claude("settings-state", { sessionId });
             try {
               expect(
-                await awaitBridgeEvent(headerReading.promise, "the first transcript header read"),
+                await awaitBridgeEvent(headerReading.promise, "the handover identity header read"),
               ).toBe(64 * 1024);
               // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });

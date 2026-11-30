@@ -2246,7 +2246,53 @@ describe("Worker completion report identities", () => {
     expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
   });
 
-  it("reports only a settled, started task once even when its real result arrives after reboot", async () => {
+  it.each(["external-turn", "idle-grace"] as const)(
+    "requires two settled Worker scans before reporting an unknown terminal (%s)",
+    async (variant) => {
+      const { lanes, lives } = host({ endedTurns: async () => [] });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      await assignWorker(orchestration);
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+      orchestration.registry.taskStarted(WORKER, "started-task", "native-turn");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.now();
+      const idle = {
+        status: "idle",
+        runtimeBootId: "boot",
+        turnId: null,
+        executionMode: variant === "external-turn" ? "codex-follower" : "codex-managed",
+        ...(variant === "external-turn" && {
+          externalTurn: { status: "running", turnId: "native-turn" },
+        }),
+      };
+      lives.set(WORKER, idle);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 14_999);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 16_000);
+      if (variant === "external-turn") {
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+      } else {
+        lives.set(WORKER, { ...idle, status: "running", turnId: "next-turn" });
+        await orchestration.catchUp();
+        lives.set(WORKER, idle);
+        vi.setSystemTime(now + 17_000);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(now + 33_000);
+        await orchestration.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("reports a settled task as unknown once and still reports its late result after reboot", async () => {
     const root = directory();
     const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
     let ended: Array<ReturnType<typeof completion> & { taskTurnId?: string }> = [];
@@ -2320,7 +2366,12 @@ describe("Worker completion report identities", () => {
     await after.laneTurnEnded(WORKER, turnId, late.outcome, 1_000, undefined, late.replyText);
     ended = [{ ...late, turnId: "distinct-history-marker", taskTurnId: turnId }];
     await tick(after, 120_000);
-    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain("turn ended: completed");
+    expect(send.mock.calls[1]?.[2]).toContain(late.replyText);
+    expect(send.mock.calls[0]?.[2]).toContain("Recorded:");
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-unknown:${started}`);
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-terminal:${started}`);
     expect(calls).toEqual([]);
 
     const proved = "original-task-with-history";
@@ -2335,11 +2386,11 @@ describe("Worker completion report identities", () => {
     ];
     // A just-written native end does not trigger recovery during the ordinary catch-up grace.
     await tick(after, 126_000);
-    expect(send).toHaveBeenCalledOnce();
-    await tick(after, 150_000);
     expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls[1]?.[2]).toContain(proved);
-    expect(send.mock.calls[1]?.[2]).toContain("turn ended: completed");
+    await tick(after, 150_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2]?.[2]).toContain(proved);
+    expect(send.mock.calls[2]?.[2]).toContain("turn ended: completed");
   });
 
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {

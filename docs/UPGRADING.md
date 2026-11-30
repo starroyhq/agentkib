@@ -20,6 +20,8 @@ Only the latest stable release is actively supported. Back up the AgentKib appli
 
 For a Claude Code turn managed by AgentKib, the running desktop version prepares continuation before quit or update. It can continue a long session when it verifies the interrupted turn and the transcript. If the process stopped but AgentKib cannot verify continuation, Home offers to open the session and the Project Agent receives the interruption result. When upgrading from a version without this check, let active turns finish before installing the update.
 
+The first Worker catch-up after upgrading may report an earlier task from v0.37.3 whose turn ended without a recorded outcome. The report shows when it was recorded and includes the original task request ID. A confirmed outcome can still arrive later.
+
 ### macOS signing and historical packages
 
 macOS releases starting with v0.3.2 are signed with the AgentKib Developer ID Application certificate and notarized by Apple. After verifying the checksum, drag AgentKib to Applications and open it normally.
@@ -60,6 +62,8 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 项目只主动支持最新正式版本。跨越多个版本或测试 Preview 包前，请备份 AgentKib 应用数据目录。不要把隔离的 `ai.agentkib.dev` 开发数据复制或合并到正式版 `ai.agentkib` 目录。
 
 托管 Claude Code 轮次由退出或更新前正在运行的桌面版本准备续跑。能核实被中断的轮次和转录时，长会话也可续跑。已经停下但无法核实续跑时，首页会提供打开会话的入口，项目 Agent 会收到中断结果。从尚无这项检查的版本升级时，请等当前轮次结束后再安装更新。
+
+升级后首次补查 Worker 时，项目 Agent 可能收到 v0.37.3 里已结束、结果未记录的旧任务汇报。汇报显示补记时间和原任务请求 ID，后续核实到的结果仍会送达。
 
 ### macOS 签名与历史包
 

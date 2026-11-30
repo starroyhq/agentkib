@@ -33,6 +33,10 @@ import {
 } from "./agents/claude/claude-question-history";
 import { claudeInsertedInput } from "./agents/claude/claude-inserted-input";
 import {
+  nativeClaudeBlockIdentity,
+  type ClaudeBlockSource,
+} from "./agents/claude/claude-block-identity";
+import {
   codexQuestionnaire,
   codexQuestionnaireInput,
   codexQuestionnaireOutput,
@@ -96,6 +100,7 @@ const questionHistory: Partial<Record<HistoryFormat, ToolQuestionHistory>> = {
 
 export interface EventState {
   format: HistoryFormat;
+  claudeBlockSource?: ClaudeBlockSource;
   pending: ConversationEvent[];
   sequence: number;
   mirrors: Map<string, Mirror[]>;
@@ -1155,6 +1160,15 @@ function parseRecord(
     // The file is read newest-first and the page is reversed before return.
     // Queue this row in reverse block order so text and tool items retain the
     // exact order of the native content array after that final reversal.
+    if (rowEvents.length === 1) {
+      const { event } = rowEvents[0]!;
+      const identity = nativeClaudeBlockIdentity(
+        state.claudeBlockSource,
+        row,
+        event.kind === "agent-message" ? "text" : "tool-use",
+      );
+      if (identity) event.block_identity = identity;
+    }
     rowEvents.sort((left, right) => right.index - left.index);
     state.pending.push(...rowEvents.map(({ event }) => event));
     return;

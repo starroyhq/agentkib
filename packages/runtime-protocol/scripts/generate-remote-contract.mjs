@@ -81,6 +81,7 @@ const constants = {
   REMOTE_CAPABILITIES: capabilities,
   SESSION_MESSAGE_LIMITS: contract.sessionMessageLimits,
   REMOTE_CONVERSATION_EVENTS: conversationEvents,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT: contract.conversationBlockIdentity,
   REMOTE_HEADERS: headers,
   REMOTE_CONTROL_OUTCOMES: controlOutcomes,
   REMOTE_NOTIFICATION_POLICY_CONTRACT: contract.notificationPolicy,
@@ -164,6 +165,7 @@ const tsTypes =
     SessionQuestionOption: contract.sessionQuestion.option,
     SessionQuestionReplyFields: contract.sessionQuestion.reply,
     ConversationReadStateMark: contract.readStateUpdate.properties.mark,
+    ConversationBlockIdentity: contract.conversationBlockIdentity.schema,
     ...contract.sessionState.schema.$defs,
     SessionState: contract.sessionState.schema,
   })

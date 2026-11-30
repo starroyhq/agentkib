@@ -37,6 +37,7 @@ import {
   assertClaudeEffortSelection,
   prepareClaudeSettingsRevision,
   projectClaudeCatalogDefaults,
+  projectClaudeManagedLiveSource,
   projectClaudeModelOptions,
   projectClaudeQueue,
   projectClaudeWritableEffort,
@@ -1701,6 +1702,7 @@ export class ClaudeManagedReadOwner {
         onTaskStarted: (requestId) =>
           this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
         beforeStart: () => this.#beforeRunnerStart(id),
+        blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#hostState.peek(id)?.nativeHandoverModel && { requireExplicitEffortModel: true }),
         ...(this.#version?.value ? { cliVersion: this.#version.value } : {}),
@@ -5117,10 +5119,10 @@ export class ClaudeManagedReadOwner {
       readIdentitySalt: () => this.store.sessions.identitySalt(),
     });
     if (live.turnOrigin !== "self") live.turnOrigin = "host";
-    live.sourceSessionId = record.nativeId;
-    live.workspaceId = record.workspaceId;
-    live.runtimeBootId = this.bootId;
-    live.executionMode = "claude-managed";
+    Object.assign(
+      live,
+      projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
+    );
     live.permissionMode = "cli-configured";
     live.cliVersion = version;
     if (!runner?.hasWorker && isObject(live.usage))
@@ -5232,10 +5234,7 @@ export class ClaudeManagedReadOwner {
         : {}),
       revision: snapshot.revision + host.revision,
       sessionId: id,
-      sourceSessionId: record?.nativeId ?? null,
-      workspaceId: record?.workspaceId ?? null,
-      runtimeBootId: this.bootId,
-      executionMode: "claude-managed",
+      ...projectClaudeManagedLiveSource(record, this.bootId, this.sessions.claudeBlockScope),
       executionLocation:
         this.#runners.get(id)?.hasWorker || this.#starting.has(id) ? "agentkib" : null,
       ownershipReason: this.#ownershipCache.get(id)?.reason ?? null,
@@ -6531,6 +6530,7 @@ export class ClaudeManagedReadOwner {
               ...pending.filter((item) => item.kind === "agent-message"),
             ].slice(-count),
             warnings: history.warnings,
+            ...(history.block_source_scope && { block_source_scope: history.block_source_scope }),
           };
         runner?.forgetFirstTurnItems();
       }

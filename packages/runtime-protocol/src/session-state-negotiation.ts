@@ -1,4 +1,6 @@
 import {
+  REMOTE_CAPABILITIES,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
   REMOTE_SESSION_STATE_CONTRACT,
   parseSessionState,
@@ -18,6 +20,9 @@ export interface SessionStateLiveFields {
   state?: SessionState;
   /** Claude managed reconciliation on the legacy live snapshot and state patches. */
   reconciliation?: SessionReconciliation | null;
+  /** Managed Claude renders individual proven blocks. Legacy aggregate text stays on the wire. */
+  [REMOTE_CAPABILITIES.live
+    .blockIdentityProjection]?: typeof REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.projection.value;
 }
 
 type Coverage = Partial<Record<keyof SessionStateAccessFields, unknown>>;

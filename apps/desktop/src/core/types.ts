@@ -1396,11 +1396,10 @@ export interface ConversationEvent {
   /** Text the CLI wrote itself (a local command's output, an API or failed-turn error). */
   cli_output?: boolean;
 }
-export interface ConversationEventPage {
-  events: ConversationEvent[];
-  next_cursor?: string;
-  warnings: string[];
-}
+export type ConversationEventPage = Omit<
+  import("@agentkib/web-client").ConversationEventPage,
+  "events"
+> & { events: ConversationEvent[] };
 export type HandoffFormat = "markdown" | "json";
 export type SessionContinuationMode = "native-session" | "handoff-file";
 export type SessionWindowStrategy = "full" | "windowed";

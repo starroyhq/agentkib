@@ -126,6 +126,35 @@ describe("explicit desktop quit work", () => {
     expect(deps.report).toHaveBeenCalledTimes(1);
   });
 
+  it("holds only the session with a pending or dispatching automatic continuation", async () => {
+    const { boot, deps } = fixture();
+    const before = boot();
+    const preview = await before.prepare();
+    await before.stop({ ticket: preview.ticket, resume: true });
+
+    const dispatchEntered = Promise.withResolvers<void>();
+    const allowDispatch = Promise.withResolvers<void>();
+    deps.dispatch.mockImplementationOnce(async () => {
+      dispatchEntered.resolve();
+      await allowDispatch.promise;
+      return "continued";
+    });
+    const runtime = boot();
+    expect(runtime.continuationPending(session.sessionId)).toBe(true);
+    expect(runtime.continuationPending(unmanaged.sessionId)).toBe(false);
+    runtime.start();
+    try {
+      await dispatchEntered.promise;
+      expect(runtime.continuationPending(session.sessionId)).toBe(true);
+      expect(runtime.continuationPending(unmanaged.sessionId)).toBe(false);
+    } finally {
+      allowDispatch.resolve();
+    }
+    await runtime.list();
+    expect(runtime.continuationPending(session.sessionId)).toBe(false);
+    expect(deps.dispatch).toHaveBeenCalledOnce();
+  });
+
   it("reports the unchecked choice, then allows only one manual continuation", async () => {
     const { boot, deps } = fixture();
     deps.resumeByDefault.mockReturnValue(false);

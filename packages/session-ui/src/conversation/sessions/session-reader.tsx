@@ -8,10 +8,11 @@ import {
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
-import { useRef, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { SessionActivities } from "../../session-activities";
+import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
 import {
@@ -206,7 +207,24 @@ export function SessionReader({
       ? selectedLive?.turnStartError
       : null;
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
+  const [resumingDelegation, setResumingDelegation] = useState(false);
+  const [delegationFailure, setDelegationFailure] = useState<string>();
   if (!access || !selected) return null;
+  // The same operation as the Project Agent panel's resume; the host checks the device.
+  const mayResumeDelegation =
+    kind === "desktop" || (access.device?.accessMode === "full" && access.device?.manage === true);
+  const resumeDelegation = () => {
+    if (resumingDelegation) return;
+    setResumingDelegation(true);
+    setDelegationFailure(undefined);
+    void client
+      .manageProjectAgent({ sessionId: selected, operation: "resume" })
+      .then(
+        () => session.refresh(true, true),
+        (error: unknown) => setDelegationFailure(extractProjectAgentFailure(error, locale).phrase),
+      )
+      .finally(() => setResumingDelegation(false));
+  };
   const composerSurface = sessionComposerSurface(current, access);
   const writeLockLabel = claudeComposerWriteLock(
     selected,
@@ -341,6 +359,11 @@ export function SessionReader({
             sourceTitle={session.sourceTitle}
             banner={inlineBanner}
             executionMode={selectedLive?.executionMode}
+            delegation={{
+              onResume: mayResumeDelegation ? resumeDelegation : undefined,
+              busy: resumingDelegation,
+              failure: delegationFailure,
+            }}
           />
         }
         composer={

@@ -7,12 +7,12 @@ const MAX_CACHED_LOGS = 8;
 const MAX_LOG_VERSIONS = 128;
 const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
-let nextGeneration = 0;
 
 type Block = { position: number; bytes: Buffer };
+export type SessionLogGeneration = { anchor: string; fileVersion: string };
 type Version = {
   stat: BigIntStats;
-  generation: number;
+  generation: SessionLogGeneration;
   blocks: Map<number, Block>;
   ready: Promise<void>;
   reads: Map<string, Promise<Buffer>>;
@@ -22,8 +22,8 @@ type Version = {
 
 export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
-  generation(): Promise<number>;
-  currentGeneration(): Promise<number | undefined>;
+  generation(): Promise<SessionLogGeneration>;
+  currentGeneration(): Promise<SessionLogGeneration | undefined>;
   stat(): Promise<Stats>;
   stat(options: { bigint: true }): Promise<BigIntStats>;
   read(
@@ -168,9 +168,11 @@ class SessionLog {
   #select(fd: FileHandle, stat: BigIntStats): Version {
     const previous = this.#version;
     if (previous && sameVersion(previous.stat, stat)) return previous;
+    // Reopening an unchanged file must give the same witness even after reader eviction.
+    const fileVersion = `${this.id}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
     const version: Version = {
       stat,
-      generation: ++nextGeneration,
+      generation: { anchor: fileVersion, fileVersion },
       blocks: new Map(),
       reads: new Map(),
       ready: Promise.resolve(),
@@ -193,7 +195,7 @@ class SessionLog {
           readBytes(fd, last.position, last.bytes.length),
         ]);
         if (first.bytes.equals(headNow) && last.bytes.equals(tailNow)) {
-          version.generation = previous.generation;
+          version.generation.anchor = previous.generation.anchor;
           version.first = first;
           version.last = last;
           if (this.cached && this.#version === version)

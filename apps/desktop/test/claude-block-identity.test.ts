@@ -16,6 +16,14 @@ import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/cl
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { historyBeforeRefresh } from "../../../packages/session-ui/src/session-controller-history";
+import {
+  applyHistoryPagination,
+  beginHistoryPagination,
+  createHistoryPagination,
+  recordLatestHistoryPage,
+  type NativeCoverage,
+} from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 
 const io = vi.hoisted(() => ({
@@ -346,6 +354,84 @@ it("keeps the generation and older cursor after byte-cache eviction and further 
   expect((await read()).events[3]?.block_identity?.scope).toBe(originalIdentity?.scope);
   expect(proof?.isCurrent()).toBe(true);
 });
+
+it.each(["reader", "reader after a verified append", "reader and source proof"])(
+  "keeps the verified scope and expanded pages after cache eviction: %s",
+  async (eviction) => {
+    const rows = [assistant(uuid(2), text, 0), assistant(uuid(3), text, 1)];
+    const { dir, file, paging, read } = setup(rows);
+    const original = await read();
+    if (eviction === "reader after a verified append") {
+      rows.push(assistant(uuid(4), text, 2));
+      appendFileSync(file, encode(rows.at(-1)!));
+    }
+    const head = await read("fixture", file, 1);
+    expect(head.block_source_scope).toEqual(expect.any(String));
+    expect(head.block_source_scope).toBe(original.block_source_scope);
+    const earlier = await read("fixture", file, 1, head.next_cursor);
+    const pagination = createHistoryPagination();
+    const coverage: NativeCoverage = {
+      historyPagination: pagination,
+      items: [],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+    };
+    historyBeforeRefresh(coverage, undefined, head, true);
+    recordLatestHistoryPage(pagination, head, 1);
+    expect(
+      applyHistoryPagination(
+        pagination,
+        beginHistoryPagination(pagination, head.next_cursor!)!,
+        earlier,
+      ),
+    ).toBe(true);
+    const displayed = { ...head, events: [...earlier.events, ...head.events] };
+    const proof = await paging.claudeBlocks.prove("fixture");
+    expect(proof?.scope).toBe(head.block_source_scope);
+
+    // Opening 128 distinct files evicts the target from the reader's version cache.
+    for (let index = 0; index < 128; index++) {
+      const other = join(dir, `evict-${index}.jsonl`);
+      writeFileSync(other, "{}\n");
+      if (eviction === "reader and source proof") {
+        await read(`other-${index}`, other);
+      } else {
+        const reader = await openSessionLog(other);
+        await reader.close();
+      }
+    }
+    if (eviction !== "reader and source proof")
+      expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(head.block_source_scope);
+    else expect(proof?.isCurrent()).toBe(false);
+    const refreshed = await read("fixture", file, 1);
+    expect(refreshed.block_source_scope).toBe(head.block_source_scope);
+    expect(proof?.isCurrent()).toBe(true);
+    expect(historyBeforeRefresh(coverage, displayed, refreshed, true)).toMatchObject({
+      changedSource: false,
+      previousItems: expect.arrayContaining(earlier.events),
+    });
+
+    // Keep the UUID and file length, but replace the inode and the newest reply.
+    renameSync(file, join(dir, "original.jsonl"));
+    rows[rows.length - 1] = assistant(
+      rows.at(-1)!.uuid,
+      { ...text, text: "New reply here" },
+      rows.length - 1,
+    );
+    writeFileSync(file, encode(...rows));
+    expect(await proof?.revalidate()).toBe(false);
+    await expect(read("fixture", file, 1, head.next_cursor)).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+    const replaced = await read("fixture", file, 1);
+    expect(replaced.events[0]).toMatchObject({ id: head.events[0]?.id, content: "New reply here" });
+    expect(replaced.block_source_scope).not.toBe(head.block_source_scope);
+    expect(historyBeforeRefresh(coverage, displayed, replaced, true)).toMatchObject({
+      changedSource: true,
+      previousItems: [],
+    });
+  },
+);
 
 it("replaces only the text preview named by a verified singleton block position", async () => {
   const first = assistant(uuid(2), { ...text, text: "Same prefix for block one" }, 1);

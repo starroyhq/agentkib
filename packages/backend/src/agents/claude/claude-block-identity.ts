@@ -3,6 +3,7 @@ import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import {
   isSessionLogVersion,
   openSessionLog,
+  type SessionLogGeneration,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
 import { frameOrigin, isClaudeToolItemId } from "./claude-frame-policy";
@@ -83,7 +84,7 @@ export function nativeClaudeBlockIdentity(
 type ObservedSource = ClaudeBlockSource & {
   key: string;
   file: string;
-  generation: number;
+  generation: SessionLogGeneration;
   namespace: string;
   request: number;
   retiredScope?: string;
@@ -95,6 +96,12 @@ export type ClaudeBlockScopeProof = {
   isCurrent(): boolean;
   revalidate(): Promise<boolean>;
 };
+
+function sameGeneration(previous: SessionLogGeneration, current: SessionLogGeneration): boolean {
+  // After a verified append, a cold reader can reconstruct the exact last version
+  // without having its append history. The source proof still knows that version.
+  return previous.anchor === current.anchor || previous.fileVersion === current.fileVersion;
+}
 
 /** Scope proofs come from a normal history read. The runner only reopens a known file. */
 export class ClaudeBlockSources {
@@ -117,12 +124,12 @@ export class ClaudeBlockSources {
     const request = ++this.#nextRequest;
     const generation = await log.generation();
     const previous = this.#sources.get(key);
-    const retiredScope =
-      previous?.generation === generation
-        ? previous.invalidated
-          ? previous.scope
-          : previous.retiredScope
-        : undefined;
+    const sameSource = previous && sameGeneration(previous.generation, generation);
+    const retiredScope = sameSource
+      ? previous.invalidated
+        ? previous.scope
+        : previous.retiredScope
+      : undefined;
     return {
       key,
       nativeId: nativeId.toLowerCase(),
@@ -131,7 +138,10 @@ export class ClaudeBlockSources {
       namespace,
       request,
       retiredScope,
-      scope: sign("claude-main", key, String(generation), namespace, retiredScope ?? ""),
+      scope:
+        sameSource && !previous.invalidated
+          ? previous.scope
+          : sign("claude-main", key, generation.anchor, namespace, retiredScope ?? ""),
     };
   }
 
@@ -160,7 +170,11 @@ export class ClaudeBlockSources {
 
   async verify(source: ObservedSource, log: SessionLogSnapshot): Promise<boolean> {
     try {
-      if ((await log.currentGeneration()) === source.generation) return true;
+      const current = await log.currentGeneration();
+      if (current && sameGeneration(source.generation, current)) {
+        source.generation = current;
+        return true;
+      }
     } catch {
       // Missing or changing history withdraws the last proof of this source.
     }
@@ -185,7 +199,9 @@ export class ClaudeBlockSources {
       try {
         const log = await openSessionLog(source.file);
         try {
-          if ((await this.verify(source, log)) && isCurrent()) return log.opened;
+          const current = this.#sources.get(key);
+          if (current && isCurrent() && (await this.verify(current, log)) && isCurrent())
+            return log.opened;
         } finally {
           await log.close();
         }

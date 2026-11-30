@@ -48,6 +48,10 @@ export interface McpManagedEntry {
 export interface McpManagementState {
   revision: string;
   servers: McpManagedEntry[];
+  /** A registered workspace resolves to the same scope as Global. */
+  scopeAlias?: "mcp-scope-is-global";
+  /** Incomplete management reads omit invalid entries and their input values. */
+  diagnostics?: { reason: "mcp-invalid-server"; count: number }[];
 }
 export type McpSecretOperation =
   | { action: "keep" }

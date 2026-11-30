@@ -25,7 +25,7 @@ const isMcpCredentialHeader = (name: string) =>
 type PrivateValueRecorder = (value: string) => void;
 
 const MAX_PRIVATE_VALUES = 1024;
-class McpRedactionLimitError extends Error {
+export class McpRedactionLimitError extends Error {
   constructor(context: "migration preview" | "configuration") {
     super(
       `MCP ${context} exceeds the redaction complexity limit; simplify the configuration and preview again`,

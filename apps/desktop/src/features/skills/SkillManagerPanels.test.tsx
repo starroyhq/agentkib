@@ -709,7 +709,8 @@ describe("Skill deployment workflow", () => {
         onChanged={vi.fn()}
       />,
     );
-    expect(await screen.findByText(/Preview token expired/)).toBeTruthy();
+    expect(await screen.findByText("Could not read Skills")).toBeTruthy();
+    expect(screen.queryByText(/Preview token expired/)).toBeNull();
     expect(screen.getByRole("button", { name: "Generate a new plan" })).toBeTruthy();
     expect(mocks.readSkillDetailFile).not.toHaveBeenCalled();
   });

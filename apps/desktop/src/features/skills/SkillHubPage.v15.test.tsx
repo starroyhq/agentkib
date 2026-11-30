@@ -141,7 +141,8 @@ describe("v15 Skill library", () => {
   it("does not derive an empty-library destination from a failed inventory", async () => {
     mocks.skillInventory.mockRejectedValue(new Error("Inventory unavailable"));
     mount();
-    expect(await screen.findByText(/Inventory unavailable/)).toBeVisible();
+    expect(await screen.findByText("Could not read Skills")).toBeVisible();
+    expect(screen.queryByText(/Inventory unavailable/)).toBeNull();
     expect(screen.getByRole("tab", { name: /Skill library 0/ })).toHaveAttribute(
       "aria-selected",
       "true",

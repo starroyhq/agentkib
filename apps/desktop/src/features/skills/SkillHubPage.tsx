@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { queryDefaults, useOptionalQueryClient } from "@/features/home/home-query";
 import {
   skillKeys,
+  summarizeSkillErrors,
   useSkillLibrary,
   useSkillInventory,
   useSkillDeployments,
@@ -102,6 +103,7 @@ const librarySuccessKeys = {
 } as const;
 const noInstalledSkills: InstalledSkill[] = [];
 const noRemovedSkills: RemovedSkill[] = [];
+const skillWarningClass = "rounded-xl border border-amber-500/30 p-3 text-sm text-amber-700";
 
 interface SkillHubPageProps {
   section?: SkillHubSection;
@@ -165,7 +167,7 @@ export function SkillHubPage({
   onOpen,
   onReload,
 }: SkillHubPageProps) {
-  const { localizeMessage, tr, formatDateTime } = useI18n();
+  const { localizeMessage, localizeError, tr, formatDateTime } = useI18n();
   const displayPath = usePathDisplay();
   const dialogs = useAppDialogs();
   const [localSection, setLocalSection] = useState<SkillHubSection>();
@@ -185,7 +187,10 @@ export function SkillHubPage({
   const removed = libraryQuery.data?.removed ?? noRemovedSkills;
   const inventoryQuery = useSkillInventory();
   const deploymentsQuery = useSkillDeployments();
+  const libraryCount = libraryQuery.data?.installed.length;
+  const usageLoaded = inventoryQuery.data !== undefined && deploymentsQuery.data !== undefined;
   const inventory = inventoryQuery.data ?? { observations: [], warnings: [] };
+  const usageTotalKnown = usageLoaded && inventory.warnings.length === 0;
   const deployments = deploymentsQuery.data ?? [];
   const activeDeployments = deployments.filter((item) => item.status !== "inactive");
   const workspaceUsageCount =
@@ -199,6 +204,11 @@ export function SkillHubPage({
   const importableCount = skillImportGroups(inventory, deployments).filter((group) =>
     group.observations.some(canReadSkillObservation),
   ).length;
+  const libraryLabel = tr("skills.library");
+  const usageLabel = tr("skills.workspaceUsage");
+  const importLabel = usageTotalKnown
+    ? tr("skills.imports.countedTitle", { count: importableCount })
+    : tr("skills.imports.title");
   // Resolve the first automatic destination only from complete successful snapshots.
   // A user choice or an explicit URL always wins and survives later refreshes.
   if (
@@ -303,19 +313,13 @@ export function SkillHubPage({
   const [deploymentAction, setDeploymentAction] = useState<SkillDeploymentAction>();
   const [success, setSuccess] = useState<SkillLibrarySuccess>();
   const [operationWarnings, setOperationWarnings] = useState<string[]>([]);
-  const visibleErrors = [
-    ...new Set([
-      ...errors,
-      ...[
-        libraryQuery.error,
-        inventoryQuery.error,
-        deploymentsQuery.error,
-        catalogQuery.error,
-        syncQuery.error,
-      ].filter(Boolean),
-    ]),
-  ];
-  const error = visibleErrors.map(localizeMessage).join(" · ");
+  const error = summarizeSkillErrors(
+    errors,
+    [libraryQuery, inventoryQuery, deploymentsQuery, catalogQuery, syncQuery].map(
+      (query) => query.error,
+    ),
+    localizeError,
+  );
 
   const loadLibrary = async () => {
     await libraryQuery.refetch({ throwOnError: true });
@@ -425,10 +429,7 @@ export function SkillHubPage({
       setOperationWarnings(
         checked
           .filter((skill) => skill.update_check === "failed")
-          .map(
-            (skill) =>
-              `${skill.display_name}: ${tr("skills.sync.checkFailed")} · ${skill.update_error ?? ""}`,
-          ),
+          .map((skill) => `${skill.display_name}: ${tr("skills.sync.checkFailed")}`),
       );
     });
 
@@ -539,20 +540,26 @@ export function SkillHubPage({
             <TabsTrigger
               className="segmented-control-item h-9 gap-2"
               value="library"
-              aria-label={`${tr("skills.library")} ${installed.length}`}
+              aria-label={
+                libraryCount === undefined ? libraryLabel : `${libraryLabel} ${libraryCount}`
+              }
             >
               <Library size={15} />
-              {tr("skills.library")}
-              <span className="text-muted-foreground tabular-nums">{installed.length}</span>
+              {libraryLabel}
+              {libraryCount !== undefined && (
+                <span className="text-muted-foreground tabular-nums">{libraryCount}</span>
+              )}
             </TabsTrigger>
             <TabsTrigger
               className="segmented-control-item h-9 gap-2"
               value="workspace"
-              aria-label={`${tr("skills.workspaceUsage")} ${workspaceUsageCount}`}
+              aria-label={usageTotalKnown ? `${usageLabel} ${workspaceUsageCount}` : usageLabel}
             >
               <Sparkles size={15} />
-              {tr("skills.workspaceUsage")}
-              <span className="text-muted-foreground tabular-nums">{workspaceUsageCount}</span>
+              {usageLabel}
+              {usageTotalKnown && (
+                <span className="text-muted-foreground tabular-nums">{workspaceUsageCount}</span>
+              )}
             </TabsTrigger>
             <TabsTrigger className="segmented-control-item h-9 gap-2" value="discover">
               <Search size={15} />
@@ -594,11 +601,8 @@ export function SkillHubPage({
         </div>
       )}
       {syncStatus.data?.state === "failed" && (
-        <p
-          role="alert"
-          className="rounded-xl border border-amber-500/30 p-3 text-sm text-amber-700"
-        >
-          {tr("skills.sync.checkFailed")} · {syncStatus.data.error}
+        <p role="alert" className={skillWarningClass}>
+          {localizeError(syncStatus.data.error, "skills.sync.checkFailed")}
         </p>
       )}
       {error && (
@@ -607,14 +611,11 @@ export function SkillHubPage({
           <span>{error}</span>
         </div>
       )}
-      {inventory.warnings.map((warning) => (
-        <p
-          key={warning}
-          className="rounded-xl border border-amber-500/30 p-3 text-sm text-amber-700"
-        >
-          {warning}
+      {inventory.warnings.length > 0 && (
+        <p role="status" className={skillWarningClass}>
+          {tr("skills.manager.inventoryPartial")}
         </p>
-      ))}
+      )}
       {success && (
         <div
           role="status"
@@ -652,12 +653,8 @@ export function SkillHubPage({
         </div>
       )}
       {operationWarnings.map((warning) => (
-        <p
-          key={warning}
-          role="status"
-          className="rounded-xl border border-amber-500/30 p-3 text-sm text-amber-700"
-        >
-          {warning}
+        <p key={warning} role="status" className={skillWarningClass}>
+          {localizeMessage(warning)}
         </p>
       ))}
 
@@ -699,11 +696,11 @@ export function SkillHubPage({
                 </Button>
               )}
               <Button
-                disabled={Boolean(busy) || managerLoading || importableCount === 0}
+                disabled={Boolean(busy) || !usageLoaded || importableCount === 0}
                 onClick={() => setImportOpen(true)}
               >
                 <Download size={15} />
-                {tr("skills.imports.countedTitle", { count: importableCount })}
+                {importLabel}
               </Button>
               <Button
                 variant="outline"
@@ -747,11 +744,11 @@ export function SkillHubPage({
             onSync={setSyncRequest}
             pendingDeploymentIds={pendingOnly ? pendingDeploymentIds : undefined}
             emptyMessage={
-              pendingOnly
-                ? unavailablePending.length
-                  ? null
-                  : tr("skills.sync.noPending")
-                : undefined
+              !usageTotalKnown || (pendingOnly && unavailablePending.length > 0)
+                ? null
+                : pendingOnly
+                  ? tr("skills.sync.noPending")
+                  : undefined
             }
           />
         </div>
@@ -769,11 +766,11 @@ export function SkillHubPage({
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant="outline"
-                    disabled={Boolean(busy) || managerLoading || importableCount === 0}
+                    disabled={Boolean(busy) || !usageLoaded || importableCount === 0}
                     onClick={() => setImportOpen(true)}
                   >
                     <Download size={15} />
-                    {tr("skills.imports.countedTitle", { count: importableCount })}
+                    {importLabel}
                   </Button>
                   <Button
                     variant="outline"
@@ -891,18 +888,23 @@ export function SkillHubPage({
               <div className="grid justify-items-center gap-3">
                 <Library className="text-muted-foreground" size={24} />
                 <h2 className="font-semibold">{tr("skills.libraryEmpty")}</h2>
-                <p className="text-sm text-muted-foreground">
-                  {tr(importableCount > 0 ? "skills.libraryEmptyHint" : "skills.libraryEmptyNone", {
-                    count: importableCount,
-                  })}
-                </p>
+                {usageTotalKnown && (
+                  <p className="text-sm text-muted-foreground">
+                    {tr(
+                      importableCount > 0 ? "skills.libraryEmptyHint" : "skills.libraryEmptyNone",
+                      {
+                        count: importableCount,
+                      },
+                    )}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <Button
-                    disabled={Boolean(busy) || managerLoading || importableCount === 0}
+                    disabled={Boolean(busy) || !usageLoaded || importableCount === 0}
                     onClick={() => setImportOpen(true)}
                   >
                     <Download size={15} />
-                    {tr("skills.imports.countedTitle", { count: importableCount })}
+                    {importLabel}
                   </Button>
                   <Button variant="link" onClick={() => setSection("discover")}>
                     {tr("skills.browseCurated")}
@@ -970,15 +972,17 @@ export function SkillHubPage({
                       >
                         {tr("skills.manager.deploy")}
                       </Button>
-                      <Badge variant="secondary">
-                        {tr("skills.manager.usageCount", {
-                          count: activeDeployments.filter(
-                            (item) =>
-                              item.source_is_current_library === true &&
-                              item.library_id === skill.name,
-                          ).length,
-                        })}
-                      </Badge>
+                      {deploymentsQuery.data !== undefined && (
+                        <Badge variant="secondary">
+                          {tr("skills.manager.usageCount", {
+                            count: activeDeployments.filter(
+                              (item) =>
+                                item.source_is_current_library === true &&
+                                item.library_id === skill.name,
+                            ).length,
+                          })}
+                        </Badge>
+                      )}
                       <DropdownMenu>
                         <DropdownMenuTrigger
                           render={<Button size="icon-sm" variant="outline" />}

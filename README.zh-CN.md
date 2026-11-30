@@ -13,7 +13,7 @@
 </p>
 
 - **用原来的会话接着做。** AgentKib 自动找到 Codex App、Claude Code 终端和 DeepSeek Harness 留在本机的会话。符合续接条件时，直接在原会话发下一条消息。[会话发现](docs/sessions/discovery.md)
-- **让项目 Agent 派工、收汇报。** 在 macOS 主机上，把已有会话指派为 Worker，例如让 Claude Code 协调、Codex 执行。项目 Agent 可以分任务，并收到各个 Worker 的汇报。符合条件的 Claude Code 主控在终端退出后，仍有任务或汇报时可由 AgentKib 接管。[项目 Agent 指南](docs/agents/project-agent.md)
+- **让项目 Agent 派工、收汇报。** 在 macOS 主机上，把已有会话指派为 Worker，例如让 Claude Code 协调、Codex 执行。项目 Agent 可以分任务，并收到各个 Worker 的汇报。[项目 Agent 指南](docs/agents/project-agent.md)
 - **离开电脑也能跟进。** 用配对的手机或浏览器查看进度。完整控制设备可在支持的会话里发消息、处理请求。Claude Code 原终端发出的审批和提问由原终端处理。兼容的 iPhone 可从锁屏处理符合条件的审批。官方远程服务可连回正在运行的电脑，无需配置路由器端口转发。[手机访问](docs/remote/phone-access.md)
 
 ## 支持的平台和 Agent
@@ -26,8 +26,8 @@
 
 Windows 和 Linux 的 ARM64 安装包为预览版。macOS 正式包已签名并通过公证。Windows 直装包目前未签名，可能出现 SmartScreen 提示。[安装指南](docs/INSTALL.md#简体中文)
 
-- **Codex** 在 macOS、Windows 和 Linux 支持新建及符合条件的续接。跟随 Codex App 里正在运行的线程需要 macOS 和兼容的连接。[Codex 指南](docs/agents/codex-managed.md)
-- **Claude Code** 在 macOS 和 Linux 支持符合条件的托管会话。在 Windows 上可查看本机历史，或回原生终端继续。在 macOS 上检测到兼容的 Claude Code 后，默认安装桥接插件以连接终端。[托管会话](docs/agents/claude-code-managed.md) · [终端连接](docs/agents/claude-code-terminal.md)
+- **Codex** 在 macOS 和 Windows 支持新建及符合条件的续接。跟随 Codex App 里正在运行的线程需要 macOS 和兼容的连接。[Codex 指南](docs/agents/codex-managed.md)
+- **Claude Code** 在 macOS 和 Linux 支持符合条件的托管会话。在 Windows 上可查看本机历史。在 macOS 上检测到兼容的 Claude Code 后，默认安装桥接插件以连接终端。[托管会话](docs/agents/claude-code-managed.md) · [终端连接](docs/agents/claude-code-terminal.md)
 - **DeepSeek Harness** 在 macOS 上提供 Beta 续接支持。[DeepSeek Harness 指南](docs/agents/deepseek-harness.md)
 - **Devin** 在 macOS 可通过已登录的兼容 CLI 新建和继续会话。Windows 和 Linux 续接待验收。项目 Agent 和 Worker 两种角色待真实账号验收。[Devin 指南](docs/agents/devin.md)
 - **Antigravity** 可只读查看本机 App 和 IDE 的可用会话历史，也可把历史导入受支持的其他 Agent。[Antigravity 指南](docs/agents/antigravity.md)
@@ -92,7 +92,7 @@ Worker 写入会话记录时，目录只更新受影响的条目，减轻后台�
 
 电脑分别限制实时连接、线路检测和普通请求，让手机远程访问更稳定，并在触发限流时告诉手机多久后再试。[手机访问指南](docs/remote/phone-access.md)
 
-使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 通知」选择提醒类别、设置勿扰时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
+使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 通知」选择提醒类别、设置安静时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
 
 iPhone 实时活动的会话标题只放在加密载荷中。[手机访问指南](docs/remote/phone-access.md)
 

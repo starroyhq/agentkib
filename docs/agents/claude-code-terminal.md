@@ -1,6 +1,6 @@
 # 连接 Claude Code 终端
 
-终端连接通过 Mods 插件观察和控制用户已经启动的 Claude Code。桌面与 Web 共用会话界面，读取 [Claude Code 的 SessionProvider](../../packages/backend/src/agents/claude/session-provider.ts) 返回的执行归属与能力。已连接时由终端执行。空闲会话发送时也可由 AgentKib 自动启动后台 CLI。每次启动都核对占用、身份、指纹、版本与权限。
+终端连接通过桥接插件观察和控制用户已经启动的 Claude Code。桌面与 Web 共用会话界面，读取 [Claude Code 的 SessionProvider](../../packages/backend/src/agents/claude/session-provider.ts) 返回的执行归属与能力。已连接时由终端执行。空闲会话发送时也可由 AgentKib 自动启动后台 CLI。每次启动都核对占用、身份、指纹、版本与权限。
 
 ## 首次连接
 

@@ -17,6 +17,9 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   claudeBridgeFeatures,
   CLAUDE_BRIDGE_PATHS,
+  CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
   claudeBridgeCompatibility,
   type ClaudeBridgeConnectionFailure,
   type ClaudeBridgeIdentity,
@@ -56,6 +59,7 @@ import {
   type AcquireClaudeTerminal,
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
+import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
 import {
   claudeTerminalSettings,
@@ -107,7 +111,7 @@ const terminalAttachmentInputSchema = z.tuple([
   z.strictObject({
     type: z.literal("claude-terminal-attachments"),
     cwd: z.string().min(1).max(4096),
-    text: z.string().max(16_000),
+    text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
   }),
 ]);
 const targetSchema = z
@@ -193,6 +197,7 @@ type Connection = {
   wake?: () => void;
   pollActive: boolean;
   completed: Map<string, boolean>;
+  workerStarts: ClaudeBridgeWorkerStarts;
   turnTools: Map<string, ClaudeBridgeTool>;
   publishedTools: Map<string, ClaudeBridgeTool>;
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
@@ -1383,6 +1388,11 @@ export class ClaudeBridge {
       workspaceId: row.target.workspaceId,
       runtimeBootId: this.options.bootId,
       executionMode: "claude-follower",
+      messageTextLimitBytes: connection?.identity.clientFeatures?.includes(
+        CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+      )
+        ? SESSION_MESSAGE_LIMITS.bytes
+        : SESSION_MESSAGE_LIMITS.legacyBytes,
       executionLocation: online ? "terminal" : null,
       execution: projectSessionExecution({ executionLocation: online ? "terminal" : null }),
       ownershipReason: null,
@@ -1825,8 +1835,7 @@ export class ClaudeBridge {
       if (
         typeof text !== "string" ||
         !text.trim() ||
-        text.length > 16_000 ||
-        Buffer.byteLength(text) > 16_384
+        !sessionMessageFits(text, Number(live.messageTextLimitBytes))
       )
         throw new Error("invalid-text-input");
       return text;
@@ -2733,6 +2742,7 @@ export class ClaudeBridge {
             const offered = lead();
             pending.receipt.dispatch();
             pending.delivered = true;
+            connection.workerStarts.remember(pending.command);
             reply(200, { commands: [pending.command], ...offered });
           } else reply(200, { commands: [], ...lead() });
         } finally {
@@ -2838,11 +2848,9 @@ export class ClaudeBridge {
               (Array.isArray(completedTurns) && completedTurns.includes(input.turnId));
             if (completed) row.inflight = null;
             this.#save();
-            finishManagedCommand(
-              this.options.dataDir,
-              requestId,
-              this.#result(row, requestId, "accepted", completed),
-            );
+            const result = this.#result(row, requestId, "accepted", completed);
+            finishManagedCommand(this.options.dataDir, requestId, result);
+            this.#workerObserver?.taskStarted?.(row.target.sessionId, requestId);
           } else if (input.status === "rejected") {
             const requestId = row.inflight!.requestId;
             row.inflight = null;
@@ -2890,6 +2898,8 @@ export class ClaudeBridge {
               : "unknown";
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
+        if (outcome === "accepted" && pending.command.kind === "send")
+          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -2933,6 +2943,7 @@ export class ClaudeBridge {
       returnedReports,
       pollActive: false,
       completed: new Map(),
+      workerStarts: new ClaudeBridgeWorkerStarts(identity),
       turnTools: new Map(),
       publishedTools: new Map(),
     };
@@ -2948,6 +2959,7 @@ export class ClaudeBridge {
     const id = row.target.sessionId;
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "gap") {
+      connection.workerStarts.forgetTurn();
       connection.gap = true;
       connection.revision = ++this.#revision;
       this.invalidate(undefined, id);
@@ -3059,6 +3071,8 @@ export class ClaudeBridge {
         }
       }
     }
+    const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
+    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     this.#publish(id);

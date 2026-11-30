@@ -7,7 +7,7 @@ import type { RemoteCatalog, RemoteConnection } from "@/core/remote-types";
 import type { ConversationEventPage, ConversationSessionSummary } from "@/core/types";
 import { subscribeRemoteStatus, useRemoteStore } from "./remote-store";
 import { isRemoteViewActive } from "./visible-polling";
-import { parseRemoteCatalog, parseRemoteEvents } from "./remote-payload";
+import { parseRemoteCatalogResponse, parseRemoteEvents } from "./remote-payload";
 import { withAsyncCleanup } from "@/lib/utils";
 
 interface CachedCatalog extends RemoteCatalog {
@@ -82,19 +82,35 @@ export async function refreshRemoteCatalog(id: string, force = false): Promise<v
   const current = () => epoch === (epochs.get(id) ?? 0) && retained(connection(id));
   const task = (async () => {
     try {
-      const result = parseRemoteCatalog(await api.remoteRequest({ operation: "catalog", id }));
-      if (!current()) return;
-      const readable = new Set(
-        result.sessions
-          .filter((session) => session.availability === "readable")
-          .map((session) => session.id),
+      const version = useRemoteCatalogStore.getState().catalogs[id]?.catalogVersion;
+      const response = parseRemoteCatalogResponse(
+        await api.remoteRequest({
+          operation: "catalog",
+          id,
+          ...(version && { ifCatalogVersion: version }),
+        }),
       );
+      if (!current()) return;
+      let result: RemoteCatalog;
       let removedHistory = false;
-      for (const key of history.keys()) {
-        const [hostId, sessionId] = JSON.parse(key) as string[];
-        if (hostId === id && !readable.has(sessionId)) {
-          history.delete(key);
-          removedHistory = true;
+      if ("notModified" in response) {
+        const cached = useRemoteCatalogStore.getState().catalogs[id];
+        if (!cached || response.catalogVersion !== version || cached.catalogVersion !== version)
+          throw new Error("REMOTE_INVALID_RESPONSE");
+        result = cached;
+      } else {
+        result = response;
+        const readable = new Set(
+          result.sessions
+            .filter((session) => session.availability === "readable")
+            .map((session) => session.id),
+        );
+        for (const key of history.keys()) {
+          const [hostId, sessionId] = JSON.parse(key) as string[];
+          if (hostId === id && !readable.has(sessionId)) {
+            history.delete(key);
+            removedHistory = true;
+          }
         }
       }
       failures.delete(id);

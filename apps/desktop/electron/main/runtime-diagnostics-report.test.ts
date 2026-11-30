@@ -24,6 +24,59 @@ afterEach(async () => {
 });
 
 describe("local runtime diagnostics report", () => {
+  it("exports fixed catalog dimensions and per-minute delays without storing identifiers", async () => {
+    const [current, previous] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const meta = {
+      sessionId: "private-session",
+      workspace: "/private/workspace",
+      deviceId: "private-device",
+    };
+    const delay = row("event-loop-delay", { samples: 600, p50Ms: 1, p99Ms: 4, at: AT + 60_000 });
+    await writeFile(
+      current!,
+      ndjson(
+        row("catalog-read-stage", { stage: "git", durationMs: 10, ...meta }),
+        row("catalog-read-stage", { stage: meta.sessionId, durationMs: 1 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "full", count: 3, ...meta }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "reconcile", count: 2 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: meta.deviceId, count: 1 }),
+        row("catalog-read", { caller: "remote", count: 4, ...meta }),
+        row("catalog-read", { caller: meta.deviceId, count: 1 }),
+        row("request", {
+          method: RUNTIME_METHODS.sessionRequest,
+          operation: "schedule-list",
+          stage: "runtime-dispatch",
+          outcome: "completed",
+          durationMs: 6,
+          ...meta,
+        }),
+        { ...delay, ...meta },
+        row("event-loop-delay", { samples: 600, p50Ms: 5, p99Ms: 4 }),
+      ),
+    );
+    await writeFile(
+      previous!,
+      ndjson(
+        row("catalog-read-stage", { stage: "git", durationMs: 2 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "full", count: 7 }),
+        row("catalog-invalidation", { reason: "session-publish", mode: "reconcile", count: 11 }),
+        row("catalog-read", { caller: "remote", count: 1 }),
+      ),
+    );
+
+    const result = await readRuntimeDiagnostics(directory);
+    expect(result.trace.catalog).toEqual({
+      stages: [{ stage: "git", count: 2, totalDurationMs: 12, maxDurationMs: 10 }],
+      invalidations: { full: { "session-publish": 10 }, reconcile: { "session-publish": 13 } },
+      reads: { remote: 5 },
+    });
+    expect(result.trace.requests).toMatchObject([{ operation: "schedule-list", count: 1 }]);
+    expect(result.recentEventLoopDelays).toEqual([delay]);
+    expect(result.trace.ignoredLines).toBe(4);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   it("exports read deadlines and late settlement with fixed fields", async () => {
     const [current] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });

@@ -15,7 +15,7 @@ import {
 import { nativeApprovalRules } from "@agentkib/backend/approval-rule-providers";
 import { LocalRuntimeTrace } from "@agentkib/backend/local-runtime-trace";
 import { webAdminReply } from "./web/admin-errors";
-import { attachHostScopeReplica } from "./web/scope-runtime";
+import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime";
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
@@ -363,6 +363,7 @@ async function startApplication(): Promise<void> {
   });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
+    observeVisibleWorker();
     startupBenchmark.setRuntimePid(handshake.pid);
     startupBenchmark.mark("runtime-handshake");
     refreshCoordinator?.setRuntimeAvailable(true);
@@ -456,6 +457,7 @@ async function startApplication(): Promise<void> {
       ),
     sessionRequest: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
     supportsCatalogScope: true,
+    catalogRegistry: () => catalogScopeReader(runtimeHandshake, scopeReplica()),
     verifiedCodex: process.platform === "darwin",
     verifiedClaudeManaged: process.platform === "darwin",
     enableClaudeScheduler: process.platform === "darwin",
@@ -574,7 +576,9 @@ async function startApplication(): Promise<void> {
     open: (id) => openMainWindowAt({ page: "sessions", session_id: id }),
     handle,
     observeSession: (event, id) => {
-      if (event.sender === mainWindow?.webContents) viewingSession = id;
+      if (event.sender !== mainWindow?.webContents) return;
+      viewingSession = id;
+      observeVisibleWorker();
     },
     refreshCatalog: () => traySessions?.refresh(0),
   });
@@ -624,6 +628,7 @@ async function startApplication(): Promise<void> {
   applyRuntimeClientRole();
 
   const updatePowerActivity = () => {
+    observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
     costObservation.setActive(
       !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
@@ -1302,6 +1307,21 @@ async function requestWhenRuntimeReady<TResult = unknown>(
   return requireRuntime().request<TResult>(method, params);
 }
 
+function observeVisibleWorker(): void {
+  const sessionId =
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized() &&
+    !screenLocked &&
+    !systemSuspended
+      ? viewingSession
+      : null;
+  void requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, {
+    host: { request: { operation: "observe-worker", sessionId } },
+  }).catch(() => undefined);
+}
+
 function requireRefreshCoordinator(): ElectronRefreshCoordinator {
   if (!refreshCoordinator) throw new Error("AgentKib refresh coordinator is not ready");
   return refreshCoordinator;
@@ -1363,6 +1383,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
     void showFirstClosePrompt(window);
   });
   const updateWindowActivity = () => {
+    if (mainWindow === window) observeVisibleWorker();
     refreshCoordinator?.activityChanged();
     costObservation.setActive(
       !systemSuspended && !screenLocked && window.isVisible() && !window.isMinimized(),
@@ -1393,6 +1414,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
     if (mainWindow === window) {
       pendingQuitTicket = undefined;
       viewingSession = null;
+      observeVisibleWorker();
     }
     costObservation.forget(window.webContents.id);
     nativeMemoryObservation.forget(window.webContents.id);
@@ -1408,7 +1430,10 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   });
   window.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
-      if (mainWindow === window) viewingSession = null;
+      if (mainWindow === window) {
+        viewingSession = null;
+        observeVisibleWorker();
+      }
       costObservation.forget(costOwnerId);
       nativeMemoryObservation.forget(costOwnerId);
     }
@@ -1430,6 +1455,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
     if (mainWindow === window) {
       mainWindow = undefined;
       viewingSession = null;
+      observeVisibleWorker();
       pendingQuitTicket = undefined;
     }
   });

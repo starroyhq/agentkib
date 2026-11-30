@@ -19,6 +19,7 @@ import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
   RUNTIME_METHODS,
+  SESSION_MESSAGE_LIMITS,
   SESSION_EVENT_NOTIFICATION,
   sessionProviderCapabilities,
   type DshBridgeHistoryRecord,
@@ -34,8 +35,10 @@ import {
 import {
   createDshWorker,
   DshLaneWatch,
+  dshTaskStarts,
   type DshLaneBridge,
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
+import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -1832,6 +1835,41 @@ describe("DeepSeek Harness bridge", () => {
       );
     },
   );
+
+  it.each([
+    ["native UTF-8 limit", "中", Math.floor(SESSION_MESSAGE_LIMITS.legacyBytes / 3)],
+    ["native character limit", "a", SESSION_MESSAGE_LIMITS.legacyCharacters],
+  ] as const)("keeps DSH's %s for plain and attached text", async (_limit, character, count) => {
+    const f = await fixture();
+    const file = path.join(f.root, "shot.png");
+    writeFileSync(file, PNG);
+    const image = {
+      type: "image",
+      path: file,
+      sha256: createHash("sha256").update(PNG).digest("hex"),
+      size: PNG.length,
+      mediaType: "image/png",
+      name: "shot.png",
+    };
+    const oversized = character.repeat(count + 1);
+    const content = (text: string) => [{ type: "text", text }, image];
+    await expect(f.control("send", { text: oversized })).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "invalid-text-input",
+    });
+    await expect(f.control("send", { input: content(oversized) })).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "invalid-managed-control",
+    });
+    expect(f.dsh.prompts).toHaveLength(0);
+
+    const accepted = character.repeat(count);
+    await expect(f.control("send", { input: content(accepted) })).resolves.toMatchObject({
+      controlOutcome: "accepted",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+    expect(f.dsh.prompts[0].content[0]).toEqual({ type: "text", text: accepted });
+  });
 
   it("refuses images DSH cannot take, whether AgentKib or DSH finds out", async () => {
     const f = await fixture();
@@ -5130,6 +5168,64 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     await until(() => f.bridge.live("ak-session-a", true).status === "idle");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(ended).toHaveLength(1);
+  });
+
+  it("observes DSH Worker task starts from processed native prompts, not queue acceptance", async () => {
+    const sessionId = "ak-session-a";
+    const requestId = randomUUID();
+    const pendingTaskTitles = [{ requestId, title: "Next task" }];
+    const registry = {
+      leadOfLane: () => ({ lane: { pendingTaskTitles } }),
+    } as unknown as LeadRegistry;
+    const record = (rpcId: string, seq: number): DshBridgeHistoryRecord => ({
+      kind: "user",
+      id: null,
+      seq,
+      time: null,
+      text: "Identical task text",
+      truncated: false,
+      images: [],
+      files: 0,
+      rpcId,
+    });
+    const nativeHistory = [record(randomUUID(), 1)];
+    const events = vi.fn(async () => ({
+      events: dshConversationEvents(nativeHistory),
+      next_cursor: null,
+    }));
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [{ clientUserMessageId: requestId }] })
+      .mockResolvedValue({ data: [] });
+    const observedStart = Promise.withResolvers<void>();
+    const started = vi.fn((id: string, observedRequestId: string) => {
+      if (id === sessionId && observedRequestId === requestId) observedStart.resolve();
+    });
+    const taskStarts = dshTaskStarts(
+      { nativeId: () => "session-a", request, events },
+      () => registry,
+      started,
+    );
+    expect(await taskStarts.read(sessionId)).toEqual([]);
+    expect(events).not.toHaveBeenCalled();
+    expect(await taskStarts.read(sessionId)).toEqual([]);
+    expect(started).not.toHaveBeenCalled();
+
+    const watch = new DshLaneWatch({
+      isLane: () => true,
+      endedTurns: async () => [],
+      turnEnded: async () => undefined,
+      waiting: async () => undefined,
+      taskStarts,
+    });
+    try {
+      nativeHistory.push(record(requestId, 2));
+      watch.observeTasks(sessionId, ["history"]);
+      await observedStart.promise;
+      expect(started).toHaveBeenCalledExactlyOnceWith(sessionId, requestId);
+    } finally {
+      watch.close();
+    }
   });
 
   it("waits for a turn's end to reach DSH's history, and reports waiting states once", async () => {

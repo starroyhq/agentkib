@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import { observeCatalogReadTrace } from "./catalog-read-trace";
 import {
   isTraceMethod,
   isTraceSessionOperation,
@@ -22,6 +23,8 @@ import type { RuntimeMethodTracePolicy } from "./runtime-methods";
 import { observeSqliteLockAcquisition } from "./sqlite-lock-timing";
 
 const HEARTBEAT_MS = 100;
+const TRACE_WINDOW_MS = 60_000;
+const MAX_HEARTBEAT_SAMPLES = TRACE_WINDOW_MS / HEARTBEAT_MS + 1;
 const STALL_THRESHOLD_MS = 2_000;
 const STALL_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED_REQUESTS = 128;
@@ -47,16 +50,21 @@ export class LocalRuntimeActivity {
   #stalls: { at: number; durationMs: number }[] = [];
   #activeCount = 0;
   #nextHeartbeat = performance.now() + HEARTBEAT_MS;
+  #lastHeartbeat = this.#nextHeartbeat - HEARTBEAT_MS;
+  #windowStart = this.#lastHeartbeat;
+  #heartbeatDelays: number[] = [];
   #timer: NodeJS.Timeout;
   #closed = false;
 
   constructor(
     private readonly trace: Pick<LocalRuntimeTrace, "record">,
     private readonly methodPolicy?: TraceMethodPolicy,
+    private readonly onTraceWindow?: () => void,
   ) {
     this.#timer = setInterval(() => {
       const now = performance.now();
       this.#checkStall(now);
+      this.#sampleHeartbeat(now);
       this.#nextHeartbeat = now + HEARTBEAT_MS;
     }, HEARTBEAT_MS).unref();
   }
@@ -93,7 +101,12 @@ export class LocalRuntimeActivity {
     )
       context.operation = operation;
     const sessionId = request?.sessionId;
-    if (typeof sessionId === "string" && sessionId.length > 0 && sessionId.length <= 256)
+    if (
+      context.operation !== "schedule-list" &&
+      typeof sessionId === "string" &&
+      sessionId.length > 0 &&
+      sessionId.length <= 256
+    )
       context.session = createHmac("sha256", this.#sessionKey)
         .update(sessionId)
         .digest("hex")
@@ -154,6 +167,26 @@ export class LocalRuntimeActivity {
     this.trace.record({ kind: "stall", durationMs, active, activeCount: this.#activeCount });
   }
 
+  #sampleHeartbeat(now: number) {
+    // Sample the timer independently of request-triggered stall reports, which may
+    // notice a late heartbeat before its callback runs.
+    const delayMs = Math.max(0, now - this.#lastHeartbeat - HEARTBEAT_MS);
+    this.#lastHeartbeat = now;
+    if (this.#heartbeatDelays.length < MAX_HEARTBEAT_SAMPLES) this.#heartbeatDelays.push(delayMs);
+    if (now - this.#windowStart < TRACE_WINDOW_MS) return;
+    this.#windowStart = now;
+    const delays = this.#heartbeatDelays.sort((left, right) => left - right);
+    const samples = delays.length;
+    this.trace.record({
+      kind: "event-loop-delay",
+      samples,
+      p50Ms: delays[Math.ceil(samples * 0.5) - 1]!,
+      p99Ms: delays[Math.ceil(samples * 0.99) - 1]!,
+    });
+    this.#heartbeatDelays.length = 0;
+    this.onTraceWindow?.();
+  }
+
   #expireStalls(now: number) {
     // Each stall restarts the heartbeat, bounding this window without retaining request data.
     while (this.#stalls[0] && now - this.#stalls[0].at > STALL_WINDOW_MS) this.#stalls.shift();
@@ -195,7 +228,8 @@ export function recentLocalRuntimeStalls(): StallSummary {
 
 export function startLocalRuntimeDiagnostics(dataDir: string, methodPolicy?: TraceMethodPolicy) {
   const trace = new LocalRuntimeTrace(dataDir);
-  const activity = new LocalRuntimeActivity(trace, methodPolicy);
+  const catalogTrace = observeCatalogReadTrace((event) => trace.record(event));
+  const activity = new LocalRuntimeActivity(trace, methodPolicy, catalogTrace.flush);
   runtimeActivity = activity;
   const stopSqliteTrace = observeSqliteLockAcquisition((event) => trace.record(event));
   trace.record({ kind: "runtime", state: "started" });
@@ -205,6 +239,7 @@ export function startLocalRuntimeDiagnostics(dataDir: string, methodPolicy?: Tra
       activity.close();
       if (runtimeActivity === activity) runtimeActivity = undefined;
       stopSqliteTrace();
+      catalogTrace.close();
       return trace.close().catch(() => undefined);
     },
   };

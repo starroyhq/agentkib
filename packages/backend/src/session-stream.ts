@@ -202,7 +202,7 @@ export class SessionStreamHub {
     private readonly onSubscribed?: (sessionId: string) => void,
     private readonly catalogScope?: () => ScopeStamp,
     private readonly patchCatalog?: (
-      updates: readonly CatalogContinuationUpdate[],
+      updates: readonly CatalogContinuationUpdate[] | null,
       scope?: ScopeStamp,
     ) => void,
   ) {
@@ -318,7 +318,9 @@ export class SessionStreamHub {
         replay: [],
         replayBytes: 0,
         nextPollAt: Date.now() + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS),
-        ...(!sessionId && { catalog: new SessionCatalogStream(snapshot.live, scope) }),
+        ...(!sessionId && {
+          catalog: new SessionCatalogStream(snapshot.live, scope, () => this.patchCatalog?.(null)),
+        }),
         removedItemIds: new Set(),
         removedTurnIds: new Set(),
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
@@ -533,7 +535,10 @@ export class SessionStreamHub {
 
   catalogContinuation(sessionId: string, live: Record<string, unknown>): boolean {
     const source = this.#sources.get("");
-    if (!source) return false;
+    if (!source) {
+      this.patchCatalog?.(null);
+      return false;
+    }
     const transition = source.catalog?.update(
       source.snapshot.live,
       sessionId,
@@ -834,7 +839,7 @@ export class SessionStreamHub {
     continuationOnly?: true,
   ): void {
     source.snapshot = { ...source.snapshot, live: change.live };
-    if (continuationOnly) this.patchCatalog?.(change.continuations, this.catalogScope?.());
+    this.patchCatalog?.(change.continuations, this.catalogScope?.());
     if (!change.payload) return;
     source.historyRevision += 1;
     this.#append("", source, "invalidate", change.payload);

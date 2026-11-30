@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SESSION_MESSAGE_LIMITS, sessionMessageFits } from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
 import { admitControlReceipt } from "./control-receipts";
@@ -43,7 +44,7 @@ const managedControlFields = z
     turnId: z.string().min(1).max(256).optional(),
     text: z
       .string()
-      .max(128 * 1024)
+      .refine((text) => sessionMessageFits(text, SESSION_MESSAGE_LIMITS.bytes))
       .optional(),
     input: z.array(z.unknown()).max(11).optional(),
     historyReferences: z.array(historyReferenceSchema).max(5).optional(),

@@ -1,3 +1,4 @@
+import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import { projectCatalogSourceIssues, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import {
   conversationCatalogPatch,
@@ -9,6 +10,14 @@ import {
 const MAX_CATALOG_UPDATES = 256;
 // Leave room for the surrounding SSE frame and payload envelope.
 const MAX_CATALOG_PATCH_BYTES = 4 * 1024 * 1024 - 1024;
+
+export function catalogReadRequest(catalogCaller: CatalogReadCaller) {
+  return { operation: "catalog", catalogCaller };
+}
+
+export function canShareCatalogRequest(params: object) {
+  return Object.keys(params).every((key) => key === "operation" || key === "catalogCaller");
+}
 
 /** Retain only the latest change for each row while the subscriber is backpressured. */
 export class CatalogChanges {
@@ -144,4 +153,24 @@ export function projectRemoteCatalog(catalog: unknown): unknown {
       .filter((session) => snapshotField(session, "origin") !== "auxiliary")
       .map(projectRemoteRow),
   };
+}
+
+/** The backend's completeness flag spans all workspaces; clients see their own projection. */
+export function projectCatalogForClient(result: unknown, remote: boolean): unknown {
+  const value = remote ? projectRemoteCatalog(result) : result;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const catalog = { ...value } as Record<string, unknown>;
+  delete catalog.taskSummarySourceCoverage;
+  if (remote) delete catalog.orchestrationUnavailable;
+  return catalog;
+}
+
+export function catalogNeedsRegistration(result: unknown, lan: boolean, shared = false) {
+  const incomplete = snapshotField(result, "incompleteSources");
+  return (
+    !lan ||
+    shared ||
+    snapshotField(result, "sourceIssues") !== undefined ||
+    (Array.isArray(incomplete) && incomplete.length > 0)
+  );
 }

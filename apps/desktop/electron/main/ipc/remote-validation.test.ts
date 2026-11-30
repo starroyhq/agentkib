@@ -39,6 +39,7 @@ describe("remote IPC allowlist", () => {
       operation: "catalog",
       id: "host",
       accepts: PEER_RESPONSE_CAPABILITIES,
+      ifCatalogVersion: null,
     });
     expect(
       requireRemoteRequest({ operation: "events", id: "host", sessionId: "session" }),
@@ -48,6 +49,18 @@ describe("remote IPC allowlist", () => {
     );
     expect(() => requireRemoteRequest({ operation: "catalog", id: "host", accepts: {} })).toThrow(
       "Unexpected remote request field",
+    );
+  });
+
+  it("passes the validated directory version to the runtime", () => {
+    const base = { operation: "catalog", id: "host" };
+    const catalogVersion = "ab".repeat(32);
+    expect(requireRemoteRequest({ ...base, ifCatalogVersion: catalogVersion })).toMatchObject({
+      ifCatalogVersion: catalogVersion,
+    });
+    expect(requireRemoteRequest({ ...base, ifCatalogVersion: null })).toHaveProperty(
+      "ifCatalogVersion",
+      null,
     );
   });
 
@@ -78,6 +91,11 @@ describe("remote IPC allowlist", () => {
     { operation: "events", id: "host", sessionId: "session", path: "/private" },
     { operation: "events", id: "host", sessionId: "session", limit: 101 },
     { operation: "events", id: "host", sessionId: "session", cursor: "x".repeat(1025) },
+    { operation: "events", id: "host", sessionId: "session", ifCatalogVersion: "a".repeat(64) },
+    { operation: "catalog", id: "host", ifCatalogVersion: "a".repeat(63) + "\n" },
+    { operation: "catalog", id: "host", ifCatalogVersion: "A".repeat(64) },
+    { operation: "catalog", id: "host", ifCatalogVersion: "a".repeat(65) },
+    { operation: "catalog", id: "host", ifCatalogVersion: 1 },
   ])("rejects unsafe or unsupported request %j", (input) => {
     expect(() => requireRemoteRequest(input)).toThrow(TypeError);
   });

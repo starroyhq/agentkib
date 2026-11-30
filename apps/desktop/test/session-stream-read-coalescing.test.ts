@@ -685,6 +685,219 @@ describe("session stream snapshot reads", () => {
     ]);
   });
 
+  it("reuses one reconciled projection for display, while authorization still reads fresh", async () => {
+    vi.useFakeTimers();
+    const first = { sessions: [{ id: "one", title: "Original" }] };
+    const second = { sessions: [{ id: "one", title: "Changed" }] };
+    const reader = vi.fn().mockResolvedValueOnce(first).mockResolvedValue(second);
+    const catalog = new SessionCatalogRead();
+    await expect(catalog.read(reader)).resolves.toBe(first);
+    await expect(catalog.read(reader, { display: true })).resolves.toBe(first);
+    expect(reader).toHaveBeenCalledOnce();
+
+    await expect(catalog.read(reader)).resolves.toBe(second);
+    await expect(catalog.read(reader, { display: true, fresh: true })).resolves.toBe(second);
+    expect(reader).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(14_999);
+    await expect(catalog.read(reader, { display: true })).resolves.toBe(second);
+    expect(reader).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(1);
+    await expect(catalog.read(reader, { display: true })).resolves.toBe(second);
+    expect(reader).toHaveBeenCalledTimes(4);
+  });
+
+  it("proves a reused projection and computes read state separately for each reader", async () => {
+    const scope = { boot: "boot", registry: 2, attribution: 3 };
+    const catalog = new SessionCatalogRead(() => scope);
+    const result = { sessions: [{ id: "session" }] };
+    const load = vi.fn().mockResolvedValue(result);
+    const project = (rows: unknown[], readerScope: string) =>
+      rows.map((row) => ({ row, readerScope }));
+    await catalog.read(load);
+    for (const readerScope of ["local", "account:fixture"]) {
+      await expect(
+        catalog.readProjection(
+          load,
+          { catalogDisplay: true, catalogProof: true, assignmentScopeCheck: false, readerScope },
+          project,
+        ),
+      ).resolves.toEqual({
+        result: { sessions: [{ row: result.sessions[0], readerScope }] },
+        scope,
+      });
+    }
+    expect(load).toHaveBeenCalledOnce();
+    await expect(catalog.read(load, { display: true })).resolves.toBe(result);
+  });
+
+  it.each(["registry", "attribution"] as const)(
+    "rejects a marked projection whose %s changes before it completes",
+    async (key) => {
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const catalog = new SessionCatalogRead(() => scope);
+      const started = deferred<void>();
+      const pending = deferred<{ sessions: unknown[] }>();
+      const result = catalog.readProjection(
+        () => {
+          started.resolve();
+          return pending.promise;
+        },
+        { catalogProof: true, assignmentScopeCheck: false },
+        (rows) => rows,
+      );
+      await started.promise;
+      scope = { ...scope, [key]: scope[key] + 1 };
+      pending.resolve({ sessions: [] });
+      await expect(result).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
+    },
+  );
+
+  it("proves a catalog projection even when its directory revision changed during the read", async () => {
+    const scope = { boot: "boot", registry: 1, attribution: 1 };
+    const catalog = new SessionCatalogRead(() => scope);
+    const started = deferred<void>();
+    const pending = deferred<{ sessions: unknown[] }>();
+    const result = catalog.readProjection(
+      () => {
+        started.resolve();
+        return pending.promise;
+      },
+      { catalogProof: true, assignmentScopeCheck: false },
+      (rows) => rows,
+    );
+    await started.promise;
+    catalog.invalidate();
+    pending.resolve({ sessions: [] });
+    await expect(result).resolves.toEqual({ result: { sessions: [] }, scope });
+  });
+
+  it.each(["registry", "attribution", "index", "mutation"] as const)(
+    "drops the completed projection and retires older reads when %s advances",
+    async (change) => {
+      let stamp = { boot: "boot", registry: 1, attribution: 1 };
+      let index = 1n;
+      const catalog = new SessionCatalogRead(
+        () => stamp,
+        () => index,
+      );
+      const first = { sessions: [{ id: "one" }] };
+      const current = { sessions: [] };
+      const pending = deferred<{ sessions: { id: string }[] }>();
+      const reader = vi
+        .fn()
+        .mockResolvedValueOnce(first)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(current);
+      await catalog.read(reader);
+      const earlier = catalog.read(reader);
+      if (change === "index") index += 1n;
+      else if (change === "mutation") catalog.invalidate();
+      else stamp = { ...stamp, [change]: stamp[change] + 1 };
+      const after = catalog.read(reader, { display: true });
+      pending.resolve({ sessions: [{ id: "retired" }] });
+      await earlier;
+      await expect(after).resolves.toBe(current);
+      await expect(catalog.read(reader, { display: true })).resolves.toBe(current);
+      expect(reader).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("patches the cached activity without prolonging the full projection's lifetime", async () => {
+    vi.useFakeTimers();
+    const row = {
+      id: "session",
+      workspace_id: "workspace",
+      agent: "claude-code",
+      activityVersion: nextCatalogActivityVersion(),
+      continuation: { status: "idle" },
+    };
+    const reader = vi.fn().mockResolvedValue({ sessions: [row] });
+    const read = new SessionCatalogRead();
+    await read.read(reader);
+    vi.advanceTimersByTime(14_999);
+    read.continuationChanged([
+      {
+        sessionId: row.id,
+        workspaceId: row.workspace_id,
+        agent: row.agent,
+        auxiliary: false,
+        activityVersion: nextCatalogActivityVersion(),
+        continuation: { status: "running" },
+      },
+    ]);
+    await expect(read.read(reader, { display: true })).resolves.toMatchObject({
+      sessions: [{ continuation: { status: "running" } }],
+    });
+    expect(reader).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(1);
+    await read.read(reader, { display: true });
+    expect(reader).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires a cached projection when there is no subscribed catalog to reconcile the activity", async () => {
+    const catalog = new SessionCatalogRead();
+    const reader = vi
+      .fn()
+      .mockResolvedValueOnce({ sessions: [{ id: "one", continuation: { status: "idle" } }] })
+      .mockResolvedValueOnce({ sessions: [{ id: "one", continuation: { status: "running" } }] });
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "boot",
+      async () => catalogSnapshot([]),
+      notify,
+      undefined,
+      undefined,
+      (updates, scope) => catalog.continuationChanged(updates, scope),
+    );
+    hubs.push(hub);
+    await catalog.read(reader, { display: true });
+    hub.catalogContinuation("one", { status: "running" });
+    await expect(catalog.read(reader, { display: true })).resolves.toMatchObject({
+      sessions: [{ continuation: { status: "running" } }],
+    });
+    expect(reader).toHaveBeenCalledTimes(2);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each(["scope", "workspace", "external turn", "overflow"])(
+    "retires a cached projection before activity reconciliation for %s",
+    async (change) => {
+      vi.useFakeTimers();
+      let scope = { boot: "boot", registry: 1, attribution: 1 };
+      const rows = Array.from({ length: change === "overflow" ? 258 : 1 }, (_, index) => ({
+        id: `session-${index}`,
+        agent: "claude-code",
+        workspace_id: "workspace",
+        continuation: { status: "idle" },
+        ...(change === "external turn" && { externalTurn: { turnId: "native" } }),
+      }));
+      const catalog = new SessionCatalogRead();
+      const reader = vi.fn().mockResolvedValue({ sessions: rows });
+      const hub = new SessionStreamHub(
+        "boot",
+        async () => catalogSnapshot(rows),
+        vi.fn(),
+        undefined,
+        () => scope,
+        (updates) => catalog.continuationChanged(updates),
+      );
+      hubs.push(hub);
+      await hub.subscribe("");
+      await catalog.read(reader);
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledOnce();
+      if (change === "scope") scope = { ...scope, attribution: 2 };
+      for (const row of rows) {
+        hub.catalogContinuation(row.id, {
+          status: "running",
+          workspaceId: change === "workspace" ? "moved" : row.workspace_id,
+        });
+      }
+      await catalog.read(reader, { display: true });
+      expect(reader).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("shares a catalog read until a mutation, then waits for a fresh serialized projection", async () => {
     const first = deferred<string>();
     const second = deferred<string>();
@@ -724,8 +937,8 @@ describe("session stream snapshot reads", () => {
       });
     const catalog = new SessionCatalogRead();
     const earlier = catalog.read(reader);
-    const firstCheck = catalog.read(reader, true);
-    const secondCheck = catalog.read(reader, true);
+    const firstCheck = catalog.read(reader, { fresh: true });
+    const secondCheck = catalog.read(reader, { fresh: true });
     first.resolve("stale scope");
     await expect(earlier).resolves.toBe("stale scope");
     await checking.promise;
@@ -752,12 +965,12 @@ describe("session stream snapshot reads", () => {
       notify,
       undefined,
       undefined,
-      (updates, scope) => read.continuationChanged(updates, scope),
+      (updates, scope) => updates && read.continuationChanged(updates, scope),
     );
     hubs.push(hub);
     await hub.subscribe("");
     await hub.subscribe("");
-    const before = read.read(reader, true);
+    const before = read.read(reader, { fresh: true });
     await Promise.resolve();
     hub.catalogContinuation(row.id, { workspaceId: row.workspace_id, status: "running" });
     expect(notify).toHaveBeenCalledTimes(2);
@@ -827,14 +1040,14 @@ describe("session stream snapshot reads", () => {
       })
       .mockResolvedValueOnce("current");
     const catalog = new SessionCatalogRead();
-    const verified = catalog.read(reader, true);
+    const verified = catalog.read(reader, { fresh: true });
     const normal = catalog.read(reader);
     await checking.promise;
     catalog.invalidate();
     stale.resolve("stale scope");
     await expect(verified).rejects.toThrow(REMOTE_ERROR_CODES.catalogStaleDetail);
     await expect(normal).resolves.toBe("stale scope");
-    await expect(catalog.read(reader, true)).resolves.toBe("current");
+    await expect(catalog.read(reader, { fresh: true })).resolves.toBe("current");
   });
 
   it("shares only the in-flight read while keeping concurrent subscriptions independent", async () => {

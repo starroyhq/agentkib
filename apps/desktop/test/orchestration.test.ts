@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -469,11 +470,14 @@ describe("Worker roles", () => {
     const root = directory();
     const before = service(lanes, root);
     await assignWorker(before);
-    await before.call(LEAD, "worker_send", {
-      ...worker,
-      text: "Check the branch",
-      title: "Checks",
-    });
+    const sent = parse(
+      await before.call(LEAD, "worker_send", {
+        ...worker,
+        text: "Check the branch",
+        title: "Checks",
+      }),
+    );
+    before.registry.taskStarted(WORKER, sent.requestId);
     expect(parse(await before.call(LEAD, "worker_read", worker))).not.toHaveProperty("role");
     expect(() => before.setWorkerRole(LEAD, WORKER, role, ["w2"], "w1")).toThrow(
       "workspace_not_authorized",
@@ -3638,6 +3642,7 @@ describe("orchestration service", () => {
       }),
     );
     expect(sent).toMatchObject({ accepted: true, operation: "send" });
+    orchestration.registry.taskStarted(session, sent.requestId);
     expect(calls.at(-1)).toMatchObject({
       kind: "control",
       operation: "send",
@@ -3718,6 +3723,74 @@ describe("orchestration service", () => {
       "send:accepted",
       "stop:accepted",
     ]);
+  });
+
+  it("keeps the current task title until the exact queued Claude request starts", async () => {
+    const root = directory();
+    const hostState = new ClaudeHostStateStore(root, "boot");
+    const scheduled = new Map<string, string>();
+    const { lanes, lives } = host({
+      managed: async () => true,
+      control: async (request) => {
+        if (request.operation === "queue-add") {
+          const taskId = randomUUID();
+          scheduled.set(String(request.requestId), taskId);
+          hostState.update(String(request.sessionId), (state) => {
+            state.work.push({
+              id: randomUUID(),
+              requestId: taskId,
+              originRequestId: String(request.requestId),
+              deviceId: DEVICE,
+              originDeviceId: DEVICE,
+              kind: "queue",
+              status: "pending",
+              input: request.text,
+              requiresAttachments: false,
+              createdAt: new Date().toISOString(),
+              report: null,
+              usage: null,
+            });
+          });
+        }
+        return { accepted: true, controlOutcome: "accepted" };
+      },
+    });
+    const orchestration = service(lanes, root);
+    orchestration.designate(OWNER);
+    const session = await assignWorker(orchestration, "claude-other");
+    const send = async (title: string) =>
+      parse(
+        await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: title, title }),
+      );
+    const notify = (id: string, requestId: string) =>
+      orchestration.registry.taskStarted(id, requestId);
+    const first = await send("Current task");
+    expect(first).toMatchObject({ accepted: true, operation: "send" });
+    hostState.observeTaskStart(session, first.requestId, notify);
+    lives.set(session, {
+      status: "running",
+      turnId: first.requestId,
+      queueEnabled: true,
+      revision: 5,
+      runtimeBootId: "boot",
+    });
+    const removed = await send("Removed task");
+    const next = await send("Next task");
+    expect(removed).toMatchObject({ accepted: true, operation: "queue-add" });
+    expect(next).toMatchObject({ accepted: true, operation: "queue-add" });
+    hostState.update(session, (state) => {
+      state.work = state.work.filter((entry) => entry.originRequestId !== removed.requestId);
+    });
+    hostState.observeTaskStart(session, scheduled.get(removed.requestId)!, notify);
+    hostState.observeTaskStart(session, randomUUID(), notify);
+    const read = async () => parse(await orchestration.call(LEAD, "worker_list", {})).workers[0];
+    expect(await read()).toMatchObject({ title: "Current task" });
+
+    const resumed = new LeadRegistry(root, "boot-2");
+    hostState.observeTaskStart(session, scheduled.get(next.requestId)!, (id, requestId) =>
+      resumed.taskStarted(id, requestId),
+    );
+    expect(await read()).toMatchObject({ title: "Next task" });
   });
 
   it("does not dispatch a send after the person removes its worker during the live read", async () => {

@@ -1,0 +1,536 @@
+import {
+  appendFileSync,
+  lstatSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { ClaudeStreamBlocks } from "../../../packages/backend/src/agents/claude/claude-block-identity";
+import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
+import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
+import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { historyBeforeRefresh } from "../../../packages/session-ui/src/session-controller-history";
+import {
+  applyHistoryPagination,
+  beginHistoryPagination,
+  createHistoryPagination,
+  recordLatestHistoryPage,
+  type NativeCoverage,
+} from "@agentkib/conversation-state";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+
+const io = vi.hoisted(() => ({
+  beforePageStat: undefined as { file: string; replace: () => void } | undefined,
+  appendProbe: undefined as { file: string; release: Promise<void> } | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    lstat: (async (...args: Parameters<typeof fs.lstat>) =>
+      args[0] === io.appendProbe?.file ? lstatSync(...args) : fs.lstat(...args)) as typeof fs.lstat,
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const handle = await fs.open(...args);
+      const probe = io.appendProbe;
+      if (probe && args[0] === probe.file) {
+        const read = handle.read.bind(handle);
+        handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+          await probe.release;
+          return read(buffer, offset, length, position);
+        }) as FileHandle["read"];
+      }
+      if (args[0] !== io.beforePageStat?.file) return handle;
+      const stat = handle.stat.bind(handle);
+      let calls = 0;
+      handle.stat = ((...params: Parameters<FileHandle["stat"]>) => {
+        if (++calls === 2) {
+          io.beforePageStat?.replace();
+          io.beforePageStat = undefined;
+        }
+        return stat(...params);
+      }) as FileHandle["stat"];
+      return handle;
+    },
+  };
+});
+
+const directories: string[] = [];
+const pagers: SessionPaging[] = [];
+afterEach(() => {
+  io.beforePageStat = undefined;
+  io.appendProbe = undefined;
+  for (const paging of pagers.splice(0)) paging.clear();
+  for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const nativeId = "00000000-0000-4000-8000-000000000001";
+const messageId = "msg_fixture_synthetic";
+const text = { type: "text", text: "Synthetic note" };
+const tool = { type: "tool_use", id: "toolu_fixture_use", name: "Read", input: {} };
+const encode = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row) + "\n").join("");
+const assistant = (uuid: string, block: unknown, index: unknown) => ({
+  type: "assistant",
+  entrypoint: "sdk-cli",
+  sessionId: nativeId,
+  uuid,
+  apiBlockIndex: index,
+  message: { role: "assistant", id: messageId, content: [block] },
+});
+const uuid = (id: number) => `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`;
+const stream = (event: object) => ({ type: "stream_event", event, parent_tool_use_id: null });
+
+function setup(rows: unknown[]) {
+  const dir = mkdtempSync(join(tmpdir(), "agentkib-claude-blocks-"));
+  directories.push(dir);
+  const file = join(dir, "transcript.jsonl");
+  writeFileSync(file, encode(...rows));
+  const paging = new SessionPaging();
+  pagers.push(paging);
+  const read = (scope = "fixture", path = file, limit = 20, cursor: string | null = null) =>
+    paging.readTranscript(path, cursor, limit, "claude-code", {}, true, scope, undefined, nativeId);
+  return { dir, file, paging, read };
+}
+
+it("uses the original SDK block index and retains the native row order and legacy IDs", async () => {
+  const { paging, read } = setup([
+    assistant(uuid(2), tool, 2),
+    assistant(uuid(3), text, 1),
+    assistant(uuid(4), text, undefined),
+  ]);
+  const { events } = await read();
+  expect(events.map(({ id }) => id)).toEqual([tool.id, uuid(3), uuid(4)]);
+  expect(events[0]?.block_identity).toMatchObject({ index: 2, kind: "tool-use" });
+  expect(events[1]?.block_identity).toMatchObject({ index: 1, kind: "text" });
+  expect(events[2]).not.toHaveProperty("block_identity");
+
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(proof?.scope).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  const preview = new ClaudeStreamBlocks();
+  const turn = "fixture-turn";
+  await preview.observe(
+    stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
+    turn,
+    () => paging.claudeBlocks.prove("fixture"),
+  );
+  preview.observe(stream({ type: "content_block_start", index: 1, content_block: text }), turn);
+  preview.observe(stream({ type: "content_block_start", index: 2, content_block: tool }), turn);
+  const delta = stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta" } });
+  expect(preview.textDelta(delta, turn)).toEqual(events[1]?.block_identity);
+  const toolConfirm = assistant(uuid(2), tool, undefined);
+  expect(preview.confirm(toolConfirm, turn, 0, "tool-use")).toEqual(events[0]?.block_identity);
+  expect(preview.confirm(assistant(uuid(3), text, undefined), turn, 0, "text")).toBeUndefined();
+  expect(
+    preview.confirm(
+      { ...toolConfirm, message: { ...toolConfirm.message, id: "msg_other_response" } },
+      turn,
+      0,
+      "tool-use",
+    ),
+  ).toBeUndefined();
+  expect(preview.textDelta({ ...delta, parent_tool_use_id: tool.id }, turn)).toBeNull();
+  expect(preview.textDelta(stream({ type: "content_block_delta", index: 7 }), turn)).toBeNull();
+});
+
+it("keeps ordinary appends and continued pages in one scope, and rotates on replacement or a separate fork", async () => {
+  const { dir, file, paging, read } = setup([
+    assistant(uuid(2), text, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const initial = await read("fixture", file, 1);
+  const identity = initial.events[0]?.block_identity;
+  expect(identity?.scope).toEqual(expect.any(String));
+  expect(initial.block_source_scope).toBe(identity?.scope);
+  expect(initial.next_cursor).toEqual(expect.any(String));
+
+  const appended = assistant(uuid(4), text, 2);
+  appendFileSync(file, encode(appended));
+  const continued = await read("fixture", file, 1, initial.next_cursor);
+  const afterAppend = await read();
+  expect(continued.block_source_scope).toBe(initial.block_source_scope);
+  expect(afterAppend.block_source_scope).toBe(initial.block_source_scope);
+  expect(continued.events[0]?.block_identity?.scope).toBe(identity?.scope);
+  expect(afterAppend.events[1]?.block_identity).toEqual(identity);
+  expect(afterAppend.events[2]?.block_identity?.scope).toBe(identity?.scope);
+  expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(identity?.scope);
+
+  const fork = join(dir, "fork.jsonl");
+  writeFileSync(fork, encode(appended));
+  const forked = await read("fork", fork);
+  expect(forked.block_source_scope).not.toBe(initial.block_source_scope);
+  expect(forked.events[0]?.block_identity?.scope).not.toBe(identity?.scope);
+  expect(forked.events[0]?.block_identity?.message).not.toBe(identity?.message);
+
+  renameSync(file, join(dir, "original.jsonl"));
+  writeFileSync(file, encode(assistant(uuid(3), { ...text, text: "Different generation" }, 1)));
+  expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+  const replaced = await read();
+  expect(replaced.events[0]?.id).toBe(uuid(3));
+  expect(replaced.block_source_scope).toBe(replaced.events[0]?.block_identity?.scope);
+  expect(replaced.block_source_scope).not.toBe(initial.block_source_scope);
+  expect(replaced.events[0]?.block_identity?.scope).not.toBe(identity?.scope);
+  expect(replaced.events[0]?.block_identity?.message).not.toBe(identity?.message);
+  const replacedScope = replaced.events[0]?.block_identity?.scope;
+  paging.clear();
+  expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+  expect((await read()).events[0]?.block_identity?.scope).not.toBe(replacedScope);
+});
+
+it("proves the replaced transcript scope without block identity or even a history row", async () => {
+  const { dir, file, paging, read } = setup([
+    assistant(uuid(2), text, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const initial = await read("fixture", file, 1);
+  expect(initial.block_source_scope).toBe(initial.events[0]?.block_identity?.scope);
+  expect(initial.next_cursor).toEqual(expect.any(String));
+
+  renameSync(file, join(dir, "previous.jsonl"));
+  writeFileSync(file, encode(assistant(uuid(3), { ...text, text: "Replaced text" }, undefined)));
+  await expect(read("fixture", file, 1, initial.next_cursor)).rejects.toThrow(
+    REMOTE_ERROR_CODES.transcriptCursorStale,
+  );
+  const current = await read();
+  expect(current.events).toMatchObject([{ id: uuid(3), content: "Replaced text" }]);
+  expect(current.events[0]).not.toHaveProperty("block_identity");
+  expect(current.block_source_scope).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(current.block_source_scope).not.toBe(initial.block_source_scope);
+  expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(current.block_source_scope);
+
+  renameSync(file, join(dir, "without-index.jsonl"));
+  writeFileSync(file, "");
+  const empty = await read();
+  expect(empty.events).toEqual([]);
+  expect(empty.block_source_scope).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(empty.block_source_scope).not.toBe(current.block_source_scope);
+  expect(
+    await paging.readTranscript(file, null, 1, "claude-code", {}, true, "unverified-source"),
+  ).not.toHaveProperty("block_source_scope");
+});
+
+it("keeps older and ambiguous source rows readable without taking an API identity", async () => {
+  const { read } = setup([
+    { ...assistant(uuid(2), text, 1), entrypoint: "cli" },
+    { ...assistant(uuid(3), text, 1), sessionId: uuid(99) },
+    { ...assistant(uuid(4), text, 1), parentToolUseId: tool.id },
+    { ...assistant(uuid(5), text, 1), isSidechain: true },
+    assistant(uuid(6), text, -1),
+    assistant(uuid(7), text, Number.MAX_SAFE_INTEGER + 1),
+    {
+      ...assistant(uuid(8), text, 1),
+      message: { role: "assistant", id: messageId, model: "<synthetic>", content: [text] },
+    },
+    {
+      ...assistant(uuid(9), text, 1),
+      message: { role: "assistant", id: messageId, content: [tool, text] },
+    },
+  ]);
+  const { events } = await read();
+  expect(events.length).toBeGreaterThan(0);
+  expect(events.every((item) => item.block_identity === undefined)).toBe(true);
+});
+
+it("retires an active proof when a known same-length rewrite keeps the inode and message ID", async () => {
+  const first = assistant(uuid(2), { ...text, text: "Generation A" }, 1);
+  const second = assistant(uuid(2), { ...text, text: "Generation B" }, 1);
+  const { file, paging, read } = setup([first]);
+  const old = (await read()).events[0]?.block_identity;
+  expect(old?.scope).toEqual(expect.any(String));
+  const preview = new ClaudeStreamBlocks();
+  const turn = "fixture-turn";
+  await preview.observe(
+    stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
+    turn,
+    () => paging.claudeBlocks.prove("fixture"),
+  );
+  preview.observe(stream({ type: "content_block_start", index: 1, content_block: text }), turn);
+  const item = { id: "live:fixture-turn:assistant:1", text: text.text, turnId: turn };
+  const delta = stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta" } });
+  expect(preview.textDeltaPayload(delta, item, 0, true).block_identity).toEqual(old);
+  const neighbor = assistant(uuid(3), tool, 2);
+  const unrelated = { ...neighbor, message: { ...neighbor.message, id: "msg_other_tool" } };
+  await preview.observe(unrelated, turn);
+  expect(preview.textUpsertPayload(item, true).block_identity).toEqual(old);
+  expect(preview.textUpsertPayload(item, false)).not.toHaveProperty("block_identity");
+  expect(preview.confirm(first, turn, 0, "text")).toEqual(old);
+  expect(Buffer.byteLength(encode(first))).toBe(Buffer.byteLength(encode(second)));
+  writeFileSync(file, encode(second));
+  utimesSync(file, 0, 1);
+  await preview.observe(unrelated, turn);
+  expect(preview.textUpsertPayload(item, true).block_identity).toBeNull();
+  expect(preview.textDelta(delta, turn)).toBeNull();
+  expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+  const replaced = (await read()).events[0];
+  expect(replaced?.id).toBe(uuid(2));
+  expect(replaced?.block_identity?.scope).not.toBe(old?.scope);
+  expect(preview.textDelta(delta, turn)).toBeNull();
+  expect(preview.confirm(first, turn, 0, "text")).toBeUndefined();
+});
+
+it.each(["stream", "history"])(
+  "withdraws a proved scope when its path disappears before a %s read",
+  async (caller) => {
+    const { dir, file, paging, read } = setup([assistant(uuid(2), text, 1)]);
+    const first = (await read()).events[0]?.block_identity;
+    const proof = await paging.claudeBlocks.prove("fixture");
+    expect(proof?.isCurrent()).toBe(true);
+    const moved = join(dir, "detached.jsonl");
+    renameSync(file, moved);
+    if (caller === "stream") expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+    else await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.historyReadMissing);
+    expect(proof?.isCurrent()).toBe(false);
+    renameSync(moved, file);
+    expect((await read()).events[0]?.block_identity?.scope).not.toBe(first?.scope);
+    expect(proof?.isCurrent()).toBe(false);
+  },
+);
+
+it("rejects a same-length replacement between opening and the first page stat", async () => {
+  const { file, read } = setup([assistant(uuid(2), { ...text, text: "Generation A" }, 1)]);
+  io.beforePageStat = {
+    file,
+    replace: () => {
+      writeFileSync(file, encode(assistant(uuid(2), { ...text, text: "Generation B" }, 1)));
+      utimesSync(file, 0, 1);
+    },
+  };
+  await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+  const current = (await read()).events[0];
+  expect(current?.content).toBe("Generation B");
+  expect(current?.block_identity).toBeDefined();
+});
+
+it("retires an observed same-inode truncation that retains the opening record", async () => {
+  const first = assistant(uuid(2), { ...text, text: "Surviving first row" }, 0);
+  const removed = assistant(uuid(3), { ...text, text: "Truncated row" }, 1);
+  const { file, paging, read } = setup([first, removed]);
+  const initial = await read("fixture", file, 1);
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(initial.block_source_scope).toBe(proof?.scope);
+  const inode = lstatSync(file, { bigint: true }).ino;
+  truncateSync(file, Buffer.byteLength(encode(first)));
+  expect(lstatSync(file, { bigint: true }).ino).toBe(inode);
+  expect(await proof?.revalidate()).toBe(false);
+  await expect(read("fixture", file, 1, initial.next_cursor)).rejects.toThrow(
+    REMOTE_ERROR_CODES.transcriptCursorStale,
+  );
+  const current = await read();
+  expect(current.events.map(({ content }) => content)).toEqual(["Surviving first row"]);
+  expect(current.block_source_scope).not.toBe(initial.block_source_scope);
+  appendFileSync(file, encode(assistant(uuid(4), text, 2)));
+  expect((await read()).block_source_scope).toBe(current.block_source_scope);
+});
+
+it("keeps history readable when the first record exceeds the source fingerprint budget", async () => {
+  const { paging, read } = setup([
+    assistant(uuid(2), { ...text, text: "x".repeat(20 * 1024) }, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const page = await read("fixture", undefined, 1);
+  expect(page.block_source_scope).toEqual(expect.any(String));
+  expect(page.events).toMatchObject([{ id: uuid(3), content: text.text }]);
+  expect(page.events[0]).not.toHaveProperty("block_identity");
+  expect(await paging.claudeBlocks.prove("fixture")).toBeUndefined();
+});
+
+it("checks the path after a pending append witness has finished", async () => {
+  const row = assistant(uuid(2), text, 1);
+  const { dir, file, read } = setup([row]);
+  expect((await read()).events[0]?.block_identity).toBeDefined();
+  appendFileSync(file, encode(assistant(uuid(3), text, 2)));
+  const probe = Promise.withResolvers<void>();
+  io.appendProbe = { file, release: probe.promise };
+  const opened = await openSessionLog(file);
+  try {
+    const verified = opened.currentGeneration();
+    renameSync(file, join(dir, "detached.jsonl"));
+    writeFileSync(file, encode(row));
+    probe.resolve();
+    expect(await verified).toBeUndefined();
+  } finally {
+    probe.resolve();
+    await opened.close();
+  }
+});
+
+it("keeps the generation and older cursor after byte-cache eviction and further appends", async () => {
+  const { dir, file, paging, read } = setup([
+    assistant(uuid(2), text, 0),
+    assistant(uuid(3), text, 1),
+  ]);
+  const first = await read("fixture", file, 1);
+  const originalIdentity = first.events[0]?.block_identity;
+  expect(originalIdentity).toBeDefined();
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(proof?.scope).toBe(originalIdentity?.scope);
+  appendFileSync(file, encode(assistant(uuid(4), text, 2)));
+  expect((await read()).events[1]?.block_identity).toEqual(originalIdentity);
+  for (let index = 0; index < 8; index++) {
+    const other = join(dir, `other-${index}.jsonl`);
+    writeFileSync(other, encode(assistant(uuid(90 + index), text, 0)));
+    await read(`other-${index}`, other);
+  }
+  expect(proof?.isCurrent()).toBe(true);
+  appendFileSync(file, encode(assistant(uuid(5), text, 3)));
+  expect(await proof?.revalidate()).toBe(true);
+  const reopened = await read();
+  expect(reopened.events[1]?.block_identity).toEqual(originalIdentity);
+  const continued = await read("fixture", file, 1, first.next_cursor);
+  expect(continued.events[0]?.block_identity?.scope).toBe(originalIdentity?.scope);
+  expect((await read()).events[3]?.block_identity?.scope).toBe(originalIdentity?.scope);
+  expect(proof?.isCurrent()).toBe(true);
+});
+
+it.each([
+  { eviction: "reader", appended: false, sourceEvicted: false },
+  { eviction: "reader after a verified append", appended: true, sourceEvicted: false },
+  { eviction: "reader and source proof", appended: false, sourceEvicted: true },
+  {
+    eviction: "reader and source proof after a verified append",
+    appended: true,
+    sourceEvicted: true,
+  },
+])(
+  "keeps the verified scope and expanded pages after cache eviction: $eviction",
+  async ({ appended, sourceEvicted }) => {
+    const rows = [assistant(uuid(2), text, 0), assistant(uuid(3), text, 1)];
+    const { dir, file, paging, read } = setup(rows);
+    const original = await read();
+    if (appended) {
+      rows.push(assistant(uuid(4), text, 2));
+      appendFileSync(file, encode(rows.at(-1)!));
+    }
+    const head = await read("fixture", file, 1);
+    expect(head.block_source_scope).toEqual(expect.any(String));
+    expect(head.block_source_scope).toBe(original.block_source_scope);
+    const earlier = await read("fixture", file, 1, head.next_cursor);
+    const pagination = createHistoryPagination();
+    const coverage: NativeCoverage = {
+      historyPagination: pagination,
+      items: [],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+    };
+    historyBeforeRefresh(coverage, undefined, head, true);
+    recordLatestHistoryPage(pagination, head, 1);
+    expect(
+      applyHistoryPagination(
+        pagination,
+        beginHistoryPagination(pagination, head.next_cursor!)!,
+        earlier,
+      ),
+    ).toBe(true);
+    const displayed = { ...head, events: [...earlier.events, ...head.events] };
+    const proof = await paging.claudeBlocks.prove("fixture");
+    expect(proof?.scope).toBe(head.block_source_scope);
+
+    // Opening 128 distinct files evicts the target from the reader's version cache.
+    for (let index = 0; index < 128; index++) {
+      const other = join(dir, `evict-${index}.jsonl`);
+      writeFileSync(other, "{}\n");
+      if (sourceEvicted) {
+        await read(`other-${index}`, other);
+      } else {
+        const reader = await openSessionLog(other);
+        await reader.close();
+      }
+    }
+    if (!sourceEvicted)
+      expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(head.block_source_scope);
+    else expect(proof?.isCurrent()).toBe(false);
+    const refreshed = await read("fixture", file, 1);
+    expect(refreshed.block_source_scope).toBe(head.block_source_scope);
+    expect(proof?.isCurrent()).toBe(true);
+    expect(historyBeforeRefresh(coverage, displayed, refreshed, true)).toMatchObject({
+      changedSource: false,
+      previousItems: expect.arrayContaining(earlier.events),
+    });
+
+    // Keep the UUID and file length, but replace the inode and the newest reply.
+    renameSync(file, join(dir, "original.jsonl"));
+    rows[rows.length - 1] = assistant(
+      rows.at(-1)!.uuid,
+      { ...text, text: "New reply here" },
+      rows.length - 1,
+    );
+    writeFileSync(file, encode(...rows));
+    expect(await proof?.revalidate()).toBe(false);
+    await expect(read("fixture", file, 1, head.next_cursor)).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+    const replaced = await read("fixture", file, 1);
+    expect(replaced.events[0]).toMatchObject({ id: head.events[0]?.id, content: "New reply here" });
+    expect(replaced.block_source_scope).not.toBe(head.block_source_scope);
+    expect(historyBeforeRefresh(coverage, displayed, replaced, true)).toMatchObject({
+      changedSource: true,
+      previousItems: [],
+    });
+  },
+);
+
+it("replaces only the text preview named by a verified singleton block position", async () => {
+  const first = assistant(uuid(2), { ...text, text: "Same prefix for block one" }, 1);
+  const { paging, read } = setup([first]);
+  const canonical = (await read()).events[0]?.block_identity;
+  expect(canonical).toBeDefined();
+  const preview = new ClaudeStreamBlocks();
+  const state = new ClaudeRunnerState(nativeId);
+  state.initialized = true;
+  const turn = uuid(9);
+  state.begin("Synthetic request", turn);
+  const message = stream({ type: "message_start", message: { id: messageId, role: "assistant" } });
+  await preview.observe(message, turn, () => paging.claudeBlocks.prove("fixture"));
+  state.frame(message);
+  for (const index of [1, 2]) {
+    const block = stream({
+      type: "content_block_start",
+      index,
+      content_block: { ...text, text: "Same prefix" },
+    });
+    await preview.observe(block, turn);
+    state.frame(block);
+  }
+  const firstPreview = state.textBlocks.get(1)?.id;
+  const secondPreview = state.textBlocks.get(2)?.id;
+  expect(firstPreview).toEqual(expect.any(String));
+  expect(secondPreview).toEqual(expect.any(String));
+  await preview.observe(first, turn);
+  const identity = preview.confirm(first, turn, 0, "text");
+  expect(identity).toEqual(canonical);
+  state.frame(first, identity?.index);
+  const projected = claudeAssistantSnapshot(
+    state.finalizedTextBlocks,
+    [],
+    turn,
+    {},
+    () => identity,
+  );
+  expect(projected.replaceItemIds).toEqual([firstPreview, uuid(2)]);
+  expect(state.textBlocks.get(2)?.id).toBe(secondPreview);
+});
+
+it("marks a temporary text block without a verified file as unconfirmed", async () => {
+  const { paging } = setup([]);
+  const preview = new ClaudeStreamBlocks();
+  const turn = "fixture-turn";
+  await preview.observe(
+    stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
+    turn,
+    () => paging.claudeBlocks.prove("fixture"),
+  );
+  preview.observe(stream({ type: "content_block_start", index: 1, content_block: text }), turn);
+  expect(
+    preview.textDelta(
+      stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta" } }),
+      turn,
+    ),
+  ).toBeNull();
+});

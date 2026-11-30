@@ -31,6 +31,7 @@ import type { NativeHistoryWork } from "./native-history-work";
 import type { CursorBridge } from "./cursor-bridge";
 import { readOpenClawSqliteDocument, readOpenClawSqliteEvents } from "./openclaw-sqlite-sessions";
 import { SessionPaging } from "./session-paging";
+import type { ClaudeBlockScopeProof } from "./agents/claude/claude-block-identity";
 import {
   SessionSubagents,
   type CodexSubagentSource,
@@ -875,7 +876,18 @@ export class SessionReaders {
     }
     throw new Error(REMOTE_ERROR_CODES.sessionImageUnavailable);
   }
-  #imageScope(native: NativeSession, workspace: string) {
+  claudeBlockScope(
+    nativeId: string,
+    workspace: string,
+  ): () => Promise<ClaudeBlockScopeProof | undefined> {
+    try {
+      const key = this.#imageScope({ agent: "claude-code", native_ref: nativeId }, workspace);
+      return () => this.#paging.claudeBlocks.prove(key);
+    } catch {
+      return async () => undefined;
+    }
+  }
+  #imageScope(native: Pick<NativeSession, "agent" | "native_ref">, workspace: string) {
     return JSON.stringify([
       native.agent,
       native.native_ref.toLowerCase(),

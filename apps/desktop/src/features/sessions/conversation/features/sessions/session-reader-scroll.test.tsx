@@ -278,6 +278,51 @@ it.each(["live-first", "history-first"])(
   },
 );
 
+it("keeps unproved managed output out of the transcript when block projection is advertised", () => {
+  const text = "A synthetic preview without a block identity";
+  state = {
+    ...state,
+    current: { ...state.current!, agent: "claude-code" },
+    live: {
+      ...state.live!,
+      status: "running",
+      turnId: "managed-turn",
+      executionMode: "claude-managed",
+      executionLocation: "agentkib",
+      blockIdentityProjection: true,
+      streamText: text,
+    },
+  };
+  const view = reader();
+  expect(screen.queryByText(text)).toBeNull();
+  expect(view.container.querySelector('[data-event-id^="session-live:"]')).toBeNull();
+
+  state = {
+    ...state,
+    page: {
+      ...state.page!,
+      events: [...state.page!.events, { ...item("native-reply", text), turn_id: "managed-turn" }],
+    },
+  };
+  view.update();
+  expect(screen.getAllByText(text)).toHaveLength(1);
+  expect(view.container.querySelector('[data-event-id="native-reply"]')).toBeTruthy();
+
+  // A state patch after handover can retain the optional flag from the old mode.
+  state = {
+    ...state,
+    live: {
+      ...state.live!,
+      executionMode: "claude-follower",
+      executionLocation: "terminal",
+      transcriptTurnId: "terminal-turn",
+      streamText: "Fresh synthetic terminal output",
+    },
+  };
+  view.update();
+  expect(screen.getByText("Fresh synthetic terminal output")).toBeVisible();
+});
+
 it("replaces only the matching pending terminal input after the send boundary", () => {
   const text = "Repeat this prompt";
   state = {

@@ -90,6 +90,9 @@ abstract final class AgentKibRemoteContract {
       "disabledSessionProviders": "disabledSessionProviders",
       "directConnection": "directConnection",
     },
+    "live": {
+      "blockIdentityProjection": "blockIdentityProjection",
+    },
     "device": {
       "send": "send",
       "approve": "approve",
@@ -162,6 +165,66 @@ abstract final class AgentKibRemoteContract {
         "manual",
         "unknown",
       ],
+    },
+  };
+
+  static const remoteConversationBlockIdentityContract = {
+    "field": "block_identity",
+    "optional": true,
+    "locations": [
+      "history.events",
+      "snapshot.items",
+      "item-upsert",
+      "text-delta",
+    ],
+    "nullMeaning": "Unverified preview. Identity-aware readers withdraw the matching preview.",
+    "absentMeaning": "Use legacy reconciliation for this item or delta.",
+    "sourceScope": {
+      "field": "block_source_scope",
+      "snapshotField": "blockSourceScope",
+      "optional": true,
+      "location": "history",
+      "description": "Verified primary transcript generation, even when no history event has a block identity. A snapshot's proof also scopes its native deletion marks.",
+    },
+    "projection": {
+      "value": true,
+      "executionMode": "claude-managed",
+      "description": "Render the individual blocks. Older readers can still display streamText.",
+    },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "message",
+        "index",
+        "kind",
+      ],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}\$",
+          "description": "Opaque transcript generation within this runtime.",
+        },
+        "message": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}\$",
+          "description": "Opaque API message identity scoped to the transcript generation.",
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Zero-based position in the API message's content.",
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "text",
+            "tool-use",
+          ],
+        },
+      },
     },
   };
 

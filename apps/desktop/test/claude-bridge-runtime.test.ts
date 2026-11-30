@@ -35,6 +35,7 @@ import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/cl
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -3128,6 +3129,90 @@ describe.skipIf(process.platform !== "darwin")(
         await client.close();
       }
     }, 20_000);
+
+    it("keeps cleanup failures unconfirmed on paired live reads and the active stream", async () => {
+      const cli = installScriptedCli("ak-claude-cleanup-projection-");
+      cli.setPlan({ noResult: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+
+      async function control(operation: string, fields: Record<string, unknown> = {}) {
+        const before = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      }
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      const stream = await fetch(
+        `http://127.0.0.1:${port}/api/web/v1/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`,
+        { headers: { Cookie: cookie }, signal: abort.signal },
+      );
+      expect(stream.status).toBe(200);
+      const chunks = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buffered = "";
+      async function stateFrame(status: string) {
+        for (;;) {
+          const boundary = buffered.indexOf("\n\n");
+          if (boundary === -1) {
+            const chunk = await chunks.read();
+            if (chunk.done) throw new Error(`Stream ended before ${status}`);
+            buffered += chunk.value;
+            continue;
+          }
+          const frame = buffered.slice(0, boundary);
+          buffered = buffered.slice(boundary + 2);
+          const data = frame.split("\n").find((line) => line.startsWith("data: "));
+          if (!data) continue;
+          const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
+          if (event.type === "state" && event.payload.status === status) return event.payload;
+        }
+      }
+
+      let runner: ClaudeManagedRunnerProcess | undefined;
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        runner = this;
+        return send.apply(this, args);
+      });
+      try {
+        expect(await control("send", { text: "Keep the synthetic writer running" })).toMatchObject({
+          accepted: true,
+        });
+        const running = { status: "running", stopEnabled: true, reconciliation: null };
+        expect(await stateFrame("running")).toMatchObject(running);
+        expect(await live()).toMatchObject(running);
+        expect(runner?.hasWorker).toBe(true);
+
+        vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockRejectedValueOnce(
+          new Error("fixture owned process tree could not be verified"),
+        );
+        await expect(runner!.shutdown()).rejects.toThrow("Claude process cleanup unconfirmed");
+        expect(runner?.hasWorker).toBe(true);
+        const unconfirmed = {
+          status: "outcome-unknown",
+          sendEnabled: false,
+          reconciliation: { phase: "unconfirmed" },
+        };
+        const frame = await stateFrame("outcome-unknown");
+        expect.soft(frame).toMatchObject(unconfirmed);
+        expect(await live()).toMatchObject(unconfirmed);
+      } finally {
+        abort.abort();
+        await runner?.shutdown();
+      }
+    });
 
     it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
       await connect({ pluginVersion: "0.5.17", handover: true });

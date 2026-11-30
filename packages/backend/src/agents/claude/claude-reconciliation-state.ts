@@ -193,7 +193,8 @@ export class ClaudeReconciliationState {
   ): SessionReconciliation | null {
     if (!record || record.released) return null;
     if (this.#pending.get(id)?.live) return { phase: "reconciling" };
-    if (pending) return { phase: "unconfirmed" };
+    if (pending || (live.status === "outcome-unknown" && claudeOwnedWriterUnconfirmed(record)))
+      return { phase: "unconfirmed" };
     const failure = record.reconcileFailure;
     return failure &&
       failure.revision === Number(record.snapshot.revision ?? 0) &&

@@ -2382,6 +2382,11 @@ export const REMOTE_ERROR_CODES = {
   ownerOpenedElsewhere: "owner-opened-elsewhere",
   ownerRequired: "owner_required",
   pauseOriginalGoalBeforeHandoff: "pause-original-goal-before-handoff",
+  peerPairingAttemptsExhausted: "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED",
+  peerPairingMismatch: "REMOTE_PAIRING_MISMATCH",
+  peerPairingTimedOut: "REMOTE_PAIRING_TIMED_OUT",
+  peerPairingUpdateRequired: "REMOTE_PAIRING_UPDATE_REQUIRED",
+  peerPairingWrongCode: "REMOTE_PAIRING_WRONG_CODE",
   pendingLimit: "pending_limit",
   pendingStorageUnavailable: "pending_storage_unavailable",
   permissionDenied: "permission_denied",
@@ -6252,6 +6257,51 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "pause-original-goal-before-handoff",
+    },
+  },
+  peerPairingAttemptsExhausted: {
+    code: "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED",
+    retry: "after-user-action",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED",
+    },
+  },
+  peerPairingMismatch: {
+    code: "REMOTE_PAIRING_MISMATCH",
+    retry: "after-user-action",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "REMOTE_PAIRING_MISMATCH",
+    },
+  },
+  peerPairingTimedOut: {
+    code: "REMOTE_PAIRING_TIMED_OUT",
+    retry: "after-user-action",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "REMOTE_PAIRING_TIMED_OUT",
+    },
+  },
+  peerPairingUpdateRequired: {
+    code: "REMOTE_PAIRING_UPDATE_REQUIRED",
+    retry: "after-user-action",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "REMOTE_PAIRING_UPDATE_REQUIRED",
+    },
+  },
+  peerPairingWrongCode: {
+    code: "REMOTE_PAIRING_WRONG_CODE",
+    retry: "after-user-action",
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "REMOTE_PAIRING_WRONG_CODE",
     },
   },
   pendingLimit: {

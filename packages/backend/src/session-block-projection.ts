@@ -1,5 +1,5 @@
 import {
-  conversationBlockIdentity,
+  CLAUDE_FOLLOWER_TOOL_PREFIX,
   conversationBlockKey,
   duplicateConversationBlocks,
   mergeConversationBlocks,
@@ -7,15 +7,17 @@ import {
 
 type Item = Record<string, unknown>;
 
-export function authoritativeBlockScope(items: readonly Item[]): string | undefined {
-  let scope: string | undefined;
-  for (const item of items) {
-    if (item.ephemeral === true || !conversationBlockKey(item)) continue;
-    const current = conversationBlockIdentity(item.block_identity)?.scope;
-    if (scope !== undefined && scope !== current) return;
-    scope = current;
-  }
-  return scope;
+export function bindNativeBlockRemovals(
+  source: { nativeRemovalScope?: string; removedItemIds: Set<string>; removedTurnIds: Set<string> },
+  scope: string | undefined,
+): void {
+  if (!scope || scope === source.nativeRemovalScope) return;
+  // Absence in the old file does not prove absence in a new bounded page.
+  for (const id of source.removedItemIds)
+    if (!id.startsWith("live:") && !id.startsWith(CLAUDE_FOLLOWER_TOOL_PREFIX))
+      source.removedItemIds.delete(id);
+  source.removedTurnIds.clear();
+  source.nativeRemovalScope = scope;
 }
 
 export class SessionBlockProjection {

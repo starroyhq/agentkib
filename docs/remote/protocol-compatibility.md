@@ -67,6 +67,8 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
 
+出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

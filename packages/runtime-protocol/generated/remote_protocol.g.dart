@@ -181,9 +181,10 @@ abstract final class AgentKibRemoteContract {
     "absentMeaning": "Use legacy reconciliation for this item or delta.",
     "sourceScope": {
       "field": "block_source_scope",
+      "snapshotField": "blockSourceScope",
       "optional": true,
       "location": "history",
-      "description": "Verified primary transcript generation, even when no history event has a block identity.",
+      "description": "Verified primary transcript generation, even when no history event has a block identity. A snapshot's proof also scopes its native deletion marks.",
     },
     "projection": {
       "value": true,

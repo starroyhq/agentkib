@@ -2,6 +2,7 @@ import {
   REMOTE_ERROR_CODES,
   conversationBlockIdentity,
   conversationBlockKey,
+  conversationBlockSourceScope,
   sessionMessageFits,
 } from "@agentkib/runtime-protocol";
 import {
@@ -122,6 +123,7 @@ export interface NativeCoverage {
   authoritativeTurnIds: string[];
   /** Witnesses carried by the snapshot that declared this coverage. */
   authoritativeBlockScopes?: NativeBlockScopes;
+  snapshotBlockSourceScope?: string;
   removedTurnIds: string[];
   removedItemIds?: string[];
   preserveItemsOutsideCoverage?: boolean;
@@ -146,9 +148,16 @@ export function observeNativeHistorySource(
 export function reconcileHistoryCoverage(coverage: NativeCoverage, previous?: string): boolean {
   const current = coverage.historyPagination?.blockSourceScope;
   if (current === previous) return false;
-  if (current && (previous || foreignConversationSnapshot(coverage.items, current))) {
+  const witness = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
+  if (
+    current &&
+    (witness
+      ? witness !== current
+      : previous || foreignConversationSnapshot(coverage.items, current))
+  ) {
     coverage.authoritativeTurnIds = [];
     coverage.authoritativeBlockScopes = undefined;
+    coverage.snapshotBlockSourceScope = undefined;
     coverage.removedTurnIds = [];
     coverage.removedItemIds = undefined;
   }
@@ -189,11 +198,15 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   const pagination = coverage.historyPagination;
   const scope = pagination?.nativeBlockScopes;
   const source = pagination?.blockSourceScope;
+  const snapshotSource = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
   history = retainHistoryForSource(history, pagination);
   // A later item upsert cannot add proof to an earlier complete-turn assertion.
   const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
     const current = source ?? scope?.get(turn);
-    return current === undefined || coverage.authoritativeBlockScopes?.get(turn) === current;
+    return (
+      current === undefined ||
+      (snapshotSource ?? coverage.authoritativeBlockScopes?.get(turn)) === current
+    );
   });
   const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
   const removed = new Set(coverage.removedTurnIds);

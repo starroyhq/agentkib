@@ -68,6 +68,7 @@ export type SessionStreamEvent<Live extends object = Record<string, unknown>> = 
           removedItemIds?: string[];
           /** Changes only when bounded deletion records require a full history reread. */
           historyCacheEpoch?: string;
+          blockSourceScope?: string;
           removedTurnIds?: string[];
           authoritativeTurnIds?: string[];
         };
@@ -202,7 +203,12 @@ export function reduceSessionStreamEvent<Live extends object>(
     const sameRuntime =
       state.runtimeBootId === undefined || state.runtimeBootId === event.runtimeBootId;
     const foreignSource =
-      sameRuntime && foreignConversationSnapshot(event.payload.items ?? [], blockSourceScope);
+      sameRuntime &&
+      foreignConversationSnapshot(
+        event.payload.items ?? [],
+        blockSourceScope,
+        event.payload.blockSourceScope,
+      );
     const blockHistoryEpoch = foreignSource
       ? state.blockHistoryEpoch
       : (event.payload.historyCacheEpoch ?? (sameEpoch ? state.blockHistoryEpoch : undefined));

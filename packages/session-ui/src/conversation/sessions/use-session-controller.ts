@@ -1325,7 +1325,7 @@ export function useSessionController<Words extends ControllerWords>(
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
               const sameDelivery = delivered === liveDelivery.current;
-              const { changedSource, previousItems } = historyBeforeRefresh(
+              const { changedSource, previousItems, direction } = historyBeforeRefresh(
                 coverage,
                 previous,
                 history,
@@ -1341,7 +1341,7 @@ export function useSessionController<Words extends ControllerWords>(
                       events: mergeOrderedPersistedHistory(
                         previousItems,
                         history.events,
-                        coverage.historyPagination?.persisted.size ? "latest" : "older",
+                        direction,
                         nativeCoverage.current.preserveItemsOutsideCoverage,
                       ),
                       warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),

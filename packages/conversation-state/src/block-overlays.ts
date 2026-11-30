@@ -1,5 +1,6 @@
 import {
   conversationBlockIdentity,
+  conversationBlockSourceScope,
   conversationBlockKey,
   duplicateConversationBlocks,
   mergeConversationBlocks,
@@ -77,8 +78,11 @@ export function removeForeignConversationStreamRows(
 export function foreignConversationSnapshot(
   items: readonly ConversationItem[],
   scope?: string,
+  witness?: unknown,
 ): boolean {
   if (!scope) return false;
+  const proved = conversationBlockSourceScope(witness);
+  if (proved !== undefined) return proved !== scope;
   let foreign = false;
   for (const item of items) {
     const source = conversationBlockIdentity(item.block_identity)?.scope;

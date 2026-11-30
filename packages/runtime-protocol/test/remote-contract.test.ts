@@ -270,6 +270,7 @@ test("Claude body identity examples keep fields optional and preserve the legacy
       block_identity?: ConversationBlockIdentity | null;
     };
     history: ConversationEventPage;
+    snapshot: { blockSourceScope?: string; items: unknown[] };
   };
   const { legacy, managed } = JSON.parse(
     readFileSync(new URL("./fixtures/conversation-block-identity.json", import.meta.url), "utf8"),
@@ -286,8 +287,11 @@ test("Claude body identity examples keep fields optional and preserve the legacy
   assert.equal(sourceScope.optional, true);
   assert.equal(sourceScope.location, "history");
   assert.equal(legacy.history[sourceScope.field], undefined);
+  assert.equal(legacy.snapshot[sourceScope.snapshotField], undefined);
   assert.ok(managed.history[sourceScope.field]);
   assert.match(managed.history[sourceScope.field], new RegExp(schema.properties.scope.pattern));
+  assert.equal(managed.snapshot[sourceScope.snapshotField], managed.history[sourceScope.field]);
+  assert.deepEqual(managed.snapshot.items, []);
   assert.equal(managed.live[capability], projection.value);
   assert.equal(managed.live.executionMode, projection.executionMode);
   assert.equal(managed.live.streamText, legacy.live.streamText);

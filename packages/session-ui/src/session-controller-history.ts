@@ -51,9 +51,13 @@ export function historyBeforeRefresh(
     previous?.events ?? [],
     sameDelivery ? incoming.events : [],
   );
+  const pagination = coverage.historyPagination;
+  const previousItems = retainHistoryForSource(items, pagination, incoming.events);
+  const anchored = previousItems.some(({ id }) => pagination?.rawHistoryIds?.has(id));
   return {
     changedSource,
-    previousItems: retainHistoryForSource(items, coverage.historyPagination, incoming.events),
+    previousItems,
+    direction: pagination?.persisted.size || anchored ? ("latest" as const) : ("older" as const),
   };
 }
 

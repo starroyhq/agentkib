@@ -734,6 +734,10 @@ export function useSessionLive({
                   event.type === "snapshot"
                     ? rememberNativeBlockScopes(undefined, event.payload.items ?? [])
                     : nativeCoverage.current.authoritativeBlockScopes,
+                snapshotBlockSourceScope:
+                  event.type === "snapshot"
+                    ? event.payload.blockSourceScope
+                    : nativeCoverage.current.snapshotBlockSourceScope,
                 removedTurnIds: [
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],

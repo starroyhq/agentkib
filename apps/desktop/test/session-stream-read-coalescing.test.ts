@@ -7,6 +7,7 @@ import {
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import {
   afterCatalogMutation,
   nextCatalogActivityVersion,
@@ -142,12 +143,67 @@ describe("session stream snapshot reads", () => {
     };
     const read = vi.fn().mockResolvedValue({ live, items: [provisional], completeItems: false });
     const { hub, notify } = createHub(read);
-    await hub.subscribe(live.sessionId);
-    read.mockResolvedValue({ live, items: [authoritative], completeItems: false });
+    const subscription = await hub.subscribe(live.sessionId);
+    expect(subscription.events[0]?.payload).not.toHaveProperty("blockSourceScope");
+    read.mockResolvedValue({
+      live,
+      items: [authoritative],
+      completeItems: false,
+      blockSourceScope: authoritative.block_identity.scope,
+    });
     await vi.advanceTimersByTimeAsync(250);
     expect(notify.mock.calls[0]?.[0].payload).toMatchObject({
       items: [authoritative],
       removedItemIds: [provisional.id],
+      blockSourceScope: authoritative.block_identity.scope,
+    });
+  });
+
+  it("stamps an empty native snapshot and does not carry its removals into a new bounded scope", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "idle", blockIdentityProjection: true };
+    const initialScope = "c".repeat(22);
+    const oldScope = "a".repeat(22);
+    const newScope = "b".repeat(22);
+    const old = { id: "reused-native", turn_id: "reused-turn", kind: "agent-message" };
+    const replacement = { id: "new-tail", turn_id: "new-turn", kind: "agent-message" };
+    const previewId = "claude-follower-tool:fixture";
+    const page = (scope: string, events: unknown[], next_cursor: string | null = null) => ({
+      live,
+      ...snapshotHistoryFromPage({ events, next_cursor, block_source_scope: scope }, "", sessionId),
+    });
+    const read = vi.fn().mockResolvedValue(page(initialScope, [old]));
+    const { hub, notify } = createHub(read);
+    const initial = await hub.subscribe(sessionId);
+    expect(initial.events[0]?.payload.blockSourceScope).toBe(initialScope);
+    read.mockResolvedValue(page(oldScope, []));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      blockSourceScope: oldScope,
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: false,
+      removedItemIds: [old.id],
+      removedTurnIds: [old.turn_id],
+    });
+
+    hub.publish(sessionId, "snapshot", {
+      live,
+      items: [],
+      replaceItemIds: [previewId],
+      completeItems: false,
+    });
+    expect(notify.mock.lastCall?.[0].payload).not.toHaveProperty("blockSourceScope");
+    expect(notify.mock.lastCall?.[0].payload.removedItemIds).toContain(previewId);
+    read.mockResolvedValue(page(newScope, [replacement], "older-native"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      blockSourceScope: newScope,
+      items: [replacement],
+      preserveItemsOutsideCoverage: true,
+      removedItemIds: [previewId],
+      removedTurnIds: [],
     });
   });
 

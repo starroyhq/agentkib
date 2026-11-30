@@ -13,7 +13,8 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { authoritativeBlockScope, SessionBlockProjection } from "./session-block-projection";
+import { bindNativeBlockRemovals, SessionBlockProjection } from "./session-block-projection";
+import type { SnapshotHistory } from "./session-snapshot-history";
 import {
   CATALOG_RECONCILE_MS,
   type CatalogContinuationUpdate,
@@ -34,10 +35,8 @@ const SNAPSHOT_INTERVAL_MS = 250;
 const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
 
-interface Snapshot {
+interface Snapshot extends SnapshotHistory {
   live: Record<string, unknown>;
-  items: Record<string, unknown>[];
-  completeItems: boolean;
   authoritativeTurnIds?: string[];
   stateOnly?: true;
 }
@@ -109,6 +108,7 @@ interface Source {
   pollFailures?: number;
   removedItemIds: Set<string>;
   removedTurnIds: Set<string>;
+  nativeRemovalScope?: string;
   blocks: SessionBlockProjection;
   completeHistory?: CompleteHistoryCoverage;
   historyCacheEpoch?: string;
@@ -330,6 +330,7 @@ export class SessionStreamHub {
         }),
         removedItemIds,
         removedTurnIds: new Set(),
+        nativeRemovalScope: snapshot.blockSourceScope,
         blocks,
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
       };
@@ -1187,6 +1188,8 @@ export class SessionStreamHub {
 
   #reconcileSnapshot(source: Source, next: Snapshot): Snapshot {
     if (next.stateOnly) return { ...source.snapshot, live: next.live };
+    const blockScope = next.blockSourceScope;
+    bindNativeBlockRemovals(source, blockScope);
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;
     const previous = new Map(source.snapshot.items.map((item) => [item.id, item]));
@@ -1218,8 +1221,6 @@ export class SessionStreamHub {
       next.live.status !== "idle" && typeof next.live.transcriptTurnId === "string"
         ? next.live.transcriptTurnId
         : null;
-    const blockScope =
-      next.live.blockIdentityProjection === true ? authoritativeBlockScope(next.items) : undefined;
     for (const item of source.snapshot.items) {
       const previewScope =
         item.ephemeral === true && blockScope !== undefined
@@ -1277,7 +1278,7 @@ export class SessionStreamHub {
     if (!retainedAll) completeItems = false;
     this.#recordCompleteCoverage(source, next.items, next.completeItems, items);
     return {
-      live: next.live,
+      ...next,
       items,
       completeItems,
       authoritativeTurnIds: retainedCoverage(next.authoritativeTurnIds, next.items, items),
@@ -1394,6 +1395,9 @@ export class SessionStreamHub {
       ],
       removedItemIds: [...source.removedItemIds],
       removedTurnIds: [...source.removedTurnIds],
+      ...(source.snapshot.blockSourceScope && {
+        blockSourceScope: source.snapshot.blockSourceScope,
+      }),
       ...(source.historyCacheEpoch ? { historyCacheEpoch: source.historyCacheEpoch } : {}),
     };
   }

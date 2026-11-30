@@ -8,6 +8,7 @@ import {
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
   recordLatestHistoryPage,
+  reconcileHistoryCoverage,
   rememberNativeBlockScopes,
   retainHistoryForSource,
   type HistoryPaginationTicket,
@@ -40,6 +41,7 @@ type ReadSnapshot = {
   items: Record<string, unknown>[];
   completeItems: boolean;
   authoritativeTurnIds?: string[];
+  blockSourceScope?: string;
 };
 type Coverage = Omit<NativeCoverage, "items">;
 
@@ -52,6 +54,7 @@ function coverageOf(event: Extract<ConversationStreamEvent, { type: "snapshot" }
   return {
     authoritativeTurnIds: payload.authoritativeTurnIds ?? [],
     authoritativeBlockScopes: rememberNativeBlockScopes(undefined, payload.items ?? []),
+    snapshotBlockSourceScope: payload.blockSourceScope,
     removedTurnIds: payload.removedTurnIds ?? [],
     removedItemIds: payload.removedItemIds,
     preserveItemsOutsideCoverage: payload.preserveItemsOutsideCoverage,
@@ -152,10 +155,17 @@ it.each(replay.cases as Scenario[])(
                 items: [...omitted, ...items],
                 completeItems,
                 authoritativeTurnIds: payload.authoritativeTurnIds as string[] | undefined,
+                blockSourceScope: payload.blockSourceScope as string | undefined,
               };
               snapshots.set(sessionId, snapshot);
               if (subscription) {
-                hub.publish(sessionId, type, { ...payload, ...snapshot });
+                if (snapshot.blockSourceScope) {
+                  // A verified scope comes from the provider read, not from a push.
+                  await vi.advanceTimersByTimeAsync(250);
+                  expect(delivered.at(-1)?.payload.blockSourceScope).toBe(
+                    snapshot.blockSourceScope,
+                  );
+                } else hub.publish(sessionId, type, { ...payload, ...snapshot });
               } else {
                 const opened = await hub.subscribe(sessionId);
                 subscription = opened.subscriptionId;
@@ -196,7 +206,15 @@ it.each(replay.cases as Scenario[])(
                 );
               break;
             }
+            const previousSource = pagination.blockSourceScope;
             recordLatestHistoryPage(pagination, step.page);
+            const nextCoverage = {
+              ...coverage,
+              historyPagination: pagination,
+              items: store.getSnapshot().items,
+            };
+            reconcileHistoryCoverage(nextCoverage, previousSource);
+            coverage = nextCoverage;
             history = mergeOrderedPersistedHistory(
               retainHistoryForSource(history, pagination, step.page.events),
               step.page.events,

@@ -6,6 +6,7 @@
       "streamText": "Synthetic draft"
     },
     "delta": { "itemId": "draft", "offset": 0, "text": "Synthetic draft", "ephemeral": true },
+    "snapshot": { "items": [] },
     "history": {
       "events": [
         {
@@ -45,6 +46,7 @@
       "ephemeral": true,
       "block_identity": null
     },
+    "snapshot": { "blockSourceScope": "aaaaaaaaaaaaaaaaaaaaaa", "items": [] },
     "history": {
       "block_source_scope": "aaaaaaaaaaaaaaaaaaaaaa",
       "events": [

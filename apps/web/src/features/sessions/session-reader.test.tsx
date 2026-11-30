@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
@@ -271,6 +271,60 @@ describe("conversation reading position", () => {
     view.rerender(<SessionReader />);
     expect(view.container.querySelectorAll('[data-message-role="user"]')).toHaveLength(2);
     expect(view.container.querySelector('[data-event-id="session-pending:user"]')).toBeNull();
+  });
+
+  it("labels only the identified outbound message and clears its receipt status immediately", () => {
+    vi.useFakeTimers();
+    try {
+      const userMessage = (id: string) => ({
+        ...message(id, "Repeated text"),
+        kind: "user-message" as const,
+      });
+      state.page = {
+        events: [userMessage("old-user"), message("anchor", "Answer")],
+        warnings: [],
+      };
+      const pending = { sessionId: "first", requestId: "submission", kind: "send" as const };
+      state.pendingMessagePreviews = [
+        { requestId: pending.requestId, text: "Repeated text", afterEventId: "anchor" },
+      ];
+      state.selectedOutcomes = [
+        pending,
+        { ...pending, requestId: "old-user", sessionId: "second" },
+        { ...pending, requestId: "anchor" },
+        { ...pending, requestId: "settings", kind: "settings" },
+      ];
+      state.canContinueOutcome = () => false;
+      const view = render(<SessionReader />);
+      const status = () => view.container.querySelector("[data-message-receipt-status]");
+      act(() => vi.advanceTimersByTime(299));
+      expect(status()).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      expect(status()).toHaveTextContent("核对中");
+      expect(status()?.closest('[data-message-role="user"]')).toContainElement(
+        view.container.querySelector('[data-event-id="submission"]'),
+      );
+      expect(view.container.querySelectorAll("[data-message-receipt-status]")).toHaveLength(1);
+      expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+
+      state.canContinueOutcome = () => true;
+      state.page = {
+        ...state.page,
+        events: [...state.page.events, { ...userMessage("submission"), content: "Native text" }],
+      };
+      view.rerender(<SessionReader />);
+      expect(view.container.querySelectorAll('[data-event-id="submission"]')).toHaveLength(1);
+      expect(status()).toHaveTextContent("结果未确认");
+
+      state.selectedOutcomes = state.selectedOutcomes.filter((entry) => entry !== pending);
+      state.pendingMessagePreviews = [];
+      view.rerender(<SessionReader />);
+      expect(status()).toBeNull();
+      expect(screen.getByText("Native text")).toBeVisible();
+      expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("places an empty-history pending user before the live stream fallback", () => {

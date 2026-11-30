@@ -336,8 +336,9 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
+  const controlProjection = useRef<Live | undefined>(undefined);
   const setLive = useCallback(
-    (value: SetStateAction<Live | undefined>, display?: Live) => {
+    (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
       sessionImages.noteSessionImageBoot(client, next?.runtimeBootId);
       if (!next) entryNotice.current = undefined;
@@ -357,6 +358,7 @@ export function useSessionController<Words extends ControllerWords>(
         )
           next = { ...next, continuationNotice: null };
       }
+      if (!observationOnly) controlProjection.current = next;
       liveValue.current = next;
       publishLive(next);
       retention?.publishLive(canRetainPage() ? (display ?? next) : undefined);
@@ -484,6 +486,7 @@ export function useSessionController<Words extends ControllerWords>(
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
   const [pendingSend, setPendingSend] = useState<{
     sessionId: string;
+    requestId?: string;
     text: string;
     afterEventId?: string;
   }>();
@@ -1282,6 +1285,7 @@ export function useSessionController<Words extends ControllerWords>(
           const anchorId = anchor?.dataset.eventId;
           const anchorTop = anchor?.getBoundingClientRect().top;
           const delivered = liveDelivery.current;
+          const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
           const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
@@ -1399,7 +1403,7 @@ export function useSessionController<Words extends ControllerWords>(
               !hasAppliedNewerHistory(nativeCoverage.current, historyRead.attempt))
           )
             return;
-          if (delivered === liveDelivery.current) {
+          if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
             setLive(state);
           }
@@ -1778,11 +1782,16 @@ export function useSessionController<Words extends ControllerWords>(
   }, [fail, reconcilePending, refresh]);
   useSessionForegroundRefresh(selected, foregroundRefresh);
   const selectedOutcomes =
-    pendingScopeKey === durableScope.current
+    pendingScopeKey && pendingScopeKey === durableScope.current
       ? pendingOutcomes.filter(
           (entry) => entry.sessionId === selected && !awaitsReceiptResponse(entry.requestId),
         )
       : [];
+  // A local preview is owned by the original submission and is never persisted as history.
+  const pendingMessagePreviews = selectedOutcomes.flatMap(({ requestId }) => {
+    const draft = outcomeDrafts.current.get(requestId);
+    return draft?.scope === pendingScopeKey && draft?.preview ? [draft.preview] : [];
+  });
   const canContinueOutcome = (entry: PendingControl) =>
     entry.createdAt !== undefined &&
     outcomeClock - entry.createdAt >= SESSION_OUTCOME_GRACE_MS &&
@@ -1950,7 +1959,7 @@ export function useSessionController<Words extends ControllerWords>(
         const wake = refreshWake.current;
         let historyScope: { epoch?: string } | undefined;
         try {
-          const delivered = liveDelivery.current;
+          const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
           const epoch = readinessEpoch.current;
@@ -2008,7 +2017,7 @@ export function useSessionController<Words extends ControllerWords>(
             epoch !== readinessEpoch.current
           )
             return;
-          if (delivered === liveDelivery.current) {
+          if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
             setLive(state);
           }
@@ -2877,6 +2886,7 @@ export function useSessionController<Words extends ControllerWords>(
     forkContinuation,
     takeContinuationDraft,
     pendingSend,
+    pendingMessagePreviews: pendingMessagePreviews.length ? pendingMessagePreviews : undefined,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

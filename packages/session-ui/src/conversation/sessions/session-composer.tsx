@@ -324,7 +324,7 @@ export function SessionComposer({
     (session.settingsNotice?.target ?? session.settingsNotice?.group) === "permissions"
       ? session.settingsNotice
       : undefined;
-  const planWriteStatus = composerSettingsStatus(locale, settingsNotice, reason, t.notDispatched);
+  const planWriteStatus = composerSettingsStatus(settingsNotice, reason, t.notDispatched);
   const planWriting = settingsNotice?.status === "writing";
   const canChooseAttachments = uploadPermission && !busy && !submitted;
   const canOpenAddMenu = canChooseAttachments || canChangeLimitedPlan;
@@ -1114,12 +1114,8 @@ export function SessionComposer({
         )}
         {planWriteStatus && !session.blocksOutcome?.("settings") && (
           <div
-            role={settingsNotice?.status === "uncertain" ? "status" : "alert"}
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background ${
-              settingsNotice?.status === "uncertain"
-                ? "text-muted-foreground"
-                : "text-destructive-text"
-            }`}
+            role="alert"
+            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
           >
             <span>{planWriteStatus}</span>
             {settingsNotice?.status === "notDispatched" && (

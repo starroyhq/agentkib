@@ -1,11 +1,16 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
-import type { OutcomeDraftItems, OutcomeDraftPayload } from "../../session-control";
+import type {
+  OutcomeDraftItems,
+  OutcomeDraftPayload,
+  PendingSendPreview,
+} from "../../session-control";
 import { newestPendingInputIds, type PendingControl } from "./pending-controls";
 
 export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   scope: string;
   text: string;
+  preview?: PendingSendPreview;
 }
 
 export interface DetachedOutcomeDraft extends Pick<
@@ -90,10 +95,14 @@ export function useOutcomeDrafts(
       scope: string,
       text?: string,
       payload?: Partial<OutcomeDraftPayload>,
+      preview?: PendingSendPreview,
     ) => {
       latestInput.current.set(sessionId, requestId);
       if (text !== undefined || payload)
-        drafts.current.set(requestId, createOutcomeDraftRecord(scope, text ?? "", payload));
+        drafts.current.set(requestId, {
+          ...createOutcomeDraftRecord(scope, text ?? "", payload),
+          preview,
+        });
     },
     [],
   );

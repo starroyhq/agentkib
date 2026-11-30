@@ -4,7 +4,8 @@ import { ChevronRight, CircleAlert } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
-import { MessageActions, messageActionGroups } from "./message-actions";
+import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
+import type { PendingSendPreview } from "./session-control";
 import {
   ConversationImages,
   conversationImageCopy,
@@ -386,10 +387,12 @@ function EventRow({
 function MessageRows({
   events,
   beforeActions,
+  receiptPhase,
   ...rowProps
 }: Omit<ComponentProps<typeof EventRow>, "event"> & {
   events: ConversationEvent[];
   beforeActions?: ReactNode;
+  receiptPhase?: MessageReceiptPhase;
 }) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
@@ -399,7 +402,7 @@ function MessageRows({
     .join("\n\n");
   return (
     <div
-      className={`group/message flex min-w-0 max-w-full flex-col ${isUser ? "items-end" : "gap-1"}`}
+      className={`group/message relative flex min-w-0 max-w-full flex-col ${isUser ? "items-end" : "gap-1"}`}
     >
       {events.map((event) => (
         <EventRow event={event} {...rowProps} key={event.id} />
@@ -412,6 +415,7 @@ function MessageRows({
         text={text}
         role={isUser ? "user" : "assistant"}
         align={isUser ? "end" : "start"}
+        receiptPhase={isUser ? receiptPhase : undefined}
       />
     </div>
   );
@@ -419,6 +423,7 @@ function MessageRows({
 
 function MessageBlock({
   message,
+  messageReceiptPhases,
   labels,
   locale,
   imageLoader,
@@ -431,6 +436,7 @@ function MessageBlock({
   onOpenSession,
 }: {
   message: TranscriptMessage;
+  messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
@@ -529,6 +535,7 @@ function MessageBlock({
                     events={group.events}
                     key={group.events[0].id}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
+                    receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
@@ -654,7 +661,9 @@ function MessageBlock({
 
 export interface SessionTranscriptProps {
   events: ConversationEvent[];
-  pendingMessage?: { text: string; afterEventId?: string };
+  pendingMessage?: { text: string; requestId?: string; afterEventId?: string };
+  pendingMessagePreviews?: readonly PendingSendPreview[];
+  messageReceiptPhases?: ReadonlyMap<string, MessageReceiptPhase>;
   streamText?: string;
   streamTextTruncated?: boolean;
   liveTurnId?: string;
@@ -678,6 +687,8 @@ export interface SessionTranscriptProps {
 export function SessionTranscript({
   events,
   pendingMessage,
+  pendingMessagePreviews,
+  messageReceiptPhases,
   streamText,
   streamTextTruncated = false,
   liveTurnId,
@@ -757,24 +768,35 @@ export function SessionTranscript({
         continue;
       projected.push({ ...event, turn_meta: undefined });
     }
-    if (pendingMessage) {
-      const anchor = pendingMessage.afterEventId
-        ? events.findIndex((item) => item.id === pendingMessage.afterEventId) + 1
+    const previews = [
+      ...(pendingMessage ? [pendingMessage] : []),
+      ...(pendingMessagePreviews ?? []).filter(
+        (preview) => preview.requestId !== pendingMessage?.requestId,
+      ),
+    ];
+    for (const preview of previews) {
+      const anchor = preview.afterEventId
+        ? projected.findIndex((item) => item.id === preview.afterEventId) + 1
         : 0;
       // Native replies can precede persistence of their user message. Keep the
       // temporary row at the send-time boundary, rather than after those replies.
       if (
-        !events
+        !projected.some(
+          (event) => event.kind === "user-message" && event.id === preview.requestId,
+        ) &&
+        !projected
           .slice(anchor)
           .some(
             (item) =>
-              item.kind === "user-message" && item.content?.trim() === pendingMessage.text.trim(),
+              item.kind === "user-message" &&
+              !item.ephemeral &&
+              item.content?.trim() === preview.text.trim(),
           )
       ) {
         projected.splice(anchor, 0, {
-          id: "session-pending:user",
+          id: preview.requestId ?? "session-pending:user",
           kind: "user-message",
-          content: pendingMessage.text,
+          content: preview.text,
           attachment_count: 0,
           truncated: false,
           ephemeral: true,
@@ -801,6 +823,7 @@ export function SessionTranscript({
     liveTurnId,
     observesTerminalQuestions,
     pendingMessage,
+    pendingMessagePreviews,
     streamText,
     streamTextTruncated,
   ]);
@@ -852,6 +875,7 @@ export function SessionTranscript({
         <Fragment key={message.id}>
           <MessageBlock
             message={message}
+            messageReceiptPhases={messageReceiptPhases}
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}

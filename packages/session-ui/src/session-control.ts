@@ -36,6 +36,12 @@ export interface OutcomeDraftPayload extends OutcomeDraftItems {
   attachmentIds: readonly string[];
 }
 
+export interface PendingSendPreview {
+  text: string;
+  requestId: string;
+  afterEventId?: string;
+}
+
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
@@ -194,12 +200,13 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     scope: string,
     text?: string,
     payload?: OutcomeDraftPayload,
+    preview?: PendingSendPreview,
   ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
-  setPendingSend: (pending?: { sessionId: string; text: string; afterEventId?: string }) => void;
+  setPendingSend: (pending?: PendingSendPreview & { sessionId: string }) => void;
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
@@ -383,11 +390,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const g = generation.current,
       id = selected;
     const requestId = crypto.randomUUID();
-    if (
+    const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
-    )
-      setPendingSend({ sessionId: id, text, afterEventId: page?.events.at(-1)?.id });
+        ? { requestId, text, afterEventId: page?.events.at(-1)?.id }
+        : undefined;
+    if (preview) setPendingSend({ sessionId: id, ...preview });
     const durableReceipt = needsDurableReceipt(
       sessions.find((session) => session.id === id)?.agent,
       live.executionMode,
@@ -435,6 +443,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 resourceSelections: extra?.resourceSelections ?? [],
                 historyReferences,
               },
+              command === undefined ? preview : undefined,
             );
           durablePending.current = readPending(scope);
         } catch {

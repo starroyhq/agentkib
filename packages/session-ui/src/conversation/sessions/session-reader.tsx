@@ -27,10 +27,12 @@ import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
+import type { MessageReceiptPhase } from "../../message-actions";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
+import { isSessionInputControl } from "./pending-controls";
 import {
   isSessionCodexFollowUnavailable,
   SessionUnavailableSlot,
@@ -74,6 +76,7 @@ type ReaderSession = ReadState["session"] &
     liveContentVersion?: number;
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
+    pendingMessagePreviews?: History["pendingMessagePreviews"];
     actionUnavailableReason?: string | null;
   };
 
@@ -94,7 +97,7 @@ type SessionReaderProps = {
     setActionsOpen: (open: boolean) => void;
     terminalOpen?: boolean;
   } | null;
-  banner?: { title: string; body: string; reconcileOutcome?: true } | null;
+  banner?: { title: string; body: string } | null;
   composerBanner: boolean;
   connectionNoticeInToolbar?: boolean;
   displayLive?: History["turnLive"];
@@ -246,11 +249,15 @@ export function SessionReader({
             else if (composerSurface === "basic") await control("send");
           }
         : undefined;
-  const slotUncertain =
-    !turnStartError &&
-    notice === "uncertain" &&
-    !session.selectedOutcomes?.length &&
-    !noticeExternallyHandled;
+  const messageReceiptPhases = new Map<string, MessageReceiptPhase>();
+  for (const outcome of session.selectedOutcomes ?? []) {
+    if (outcome.sessionId === selected && isSessionInputControl(outcome.kind)) {
+      messageReceiptPhases.set(
+        outcome.requestId,
+        session.canContinueOutcome?.(outcome) === true ? "unconfirmed" : "checking",
+      );
+    }
+  }
   return (
     <ArtifactWorkspace
       browser={
@@ -287,6 +294,8 @@ export function SessionReader({
           externalTurn: current?.id === selected ? current.externalTurn : undefined,
           liveContentVersion,
           pending: pendingMessage,
+          pendingMessagePreviews: session.pendingMessagePreviews,
+          messageReceiptPhases,
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,
           loadEarlier: earlier,
@@ -336,17 +345,12 @@ export function SessionReader({
                 controlReady={session.controlReady}
                 busy={busy}
                 locale={locale}
-                bannerReconcileOutcome={banner?.reconcileOutcome === true}
                 notice={notice}
                 noticeReason={noticeReason}
                 actionUnavailableReason={session.actionUnavailableReason}
-                selectedOutcomes={session.selectedOutcomes}
-                canContinueOutcome={session.canContinueOutcome}
-                continueOutcome={session.continueOutcome}
                 notDispatchedText={slotNotDispatchedText}
                 notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
                 showNotDispatched={slotNotDispatched}
-                showUncertain={slotUncertain}
                 onRetrySend={retryNotDispatched}
                 blocksOutcome={session.blocksOutcome}
                 revision={selectedLive?.revision}
@@ -358,11 +362,7 @@ export function SessionReader({
             <SessionDetailComposerNotices
               agent={current?.agent}
               accessMode={access.device?.accessMode}
-              banner={
-                composerBanner && !banner?.reconcileOutcome && !session.pendingSend
-                  ? banner?.body
-                  : undefined
-              }
+              banner={composerBanner && !session.pendingSend ? banner?.body : undefined}
               interactions={
                 <SessionInteractionDock
                   session={session}
@@ -378,11 +378,9 @@ export function SessionReader({
                   ? "notDispatched"
                   : codexFollowUnavailable && notice === "notDispatched"
                     ? undefined
-                    : slotNotDispatched || slotUncertain
+                    : slotNotDispatched || notice === "uncertain"
                       ? undefined
-                      : notice === "uncertain" && session.selectedOutcomes?.length
-                        ? undefined
-                        : notice
+                      : notice
               }
               noticeSource={session.noticeSource}
               noticeReason={turnStartError?.reason ?? noticeReason}
@@ -401,9 +399,7 @@ export function SessionReader({
             />
             {composerSurface === "managed" ? (
               <Composer
-                connectionStatusInBanner={
-                  !!banner && (!composerBanner || banner.reconcileOutcome === true)
-                }
+                connectionStatusInBanner={!!banner && !composerBanner}
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
                 retryRef={retrySendRef}
                 key={selected}

@@ -666,7 +666,6 @@
   "settings.quotaAutoRefresh": "自動取得額度",
   "settings.shortcutsTitle": "鍵盤快速鍵",
   "settings.shortcuts": "快速鍵說明",
-  "settings.viewShortcuts": "查看快速鍵",
   "settings.accentTheme": "主題色",
   "settings.accentTheme.description": "為操作、焦點、選取狀態、介面及側邊欄套用統一配色。",
   "settings.accentTheme.darkHint": "目前已在操作、介面及側邊欄套用所選主題的深色配色。",

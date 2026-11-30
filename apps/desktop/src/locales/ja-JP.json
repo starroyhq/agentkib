@@ -666,7 +666,6 @@
   "settings.quotaAutoRefresh": "クォータを自動取得",
   "settings.shortcutsTitle": "キーボードショートカット",
   "settings.shortcuts": "ショートカットのヘルプ",
-  "settings.viewShortcuts": "ショートカットを表示",
   "settings.accentTheme": "アクセントテーマ",
   "settings.accentTheme.description": "操作、フォーカス、選択状態、サーフェス、サイドバーに統一された配色を適用します。",
   "settings.accentTheme.darkHint": "選択したテーマのダーク配色を操作、サーフェス、サイドバーに適用しています。",

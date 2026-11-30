@@ -666,7 +666,6 @@
   "settings.quotaAutoRefresh": "自动获取额度",
   "settings.shortcutsTitle": "键盘快捷键",
   "settings.shortcuts": "快捷键帮助",
-  "settings.viewShortcuts": "查看快捷键",
   "settings.accentTheme": "主题色",
   "settings.accentTheme.description": "为操作、焦点、选中状态、界面和侧边栏应用统一配色。",
   "settings.accentTheme.darkHint": "当前已在操作、界面和侧边栏中应用所选主题的深色配色。",

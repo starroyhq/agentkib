@@ -157,7 +157,13 @@ function fixture(
     configuredHome = path.join(aliasParent, "home-alias");
     symlinkSync(home, configuredHome, "junction");
   }
-  const environment = { CODEX_HOME: configuredHome, HOME: root, USERPROFILE: root, PATH: "" };
+  const environment = {
+    CODEX_HOME: configuredHome,
+    CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+    HOME: root,
+    USERPROFILE: root,
+    PATH: "",
+  };
   const readers = new SessionReaders(store.sessions, commands, environment, {} as CursorBridge);
   cleanups.push(() => readers.close());
   const index = new SessionIndex(store.sessions, readers, () => true);

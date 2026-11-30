@@ -34,7 +34,10 @@ import {
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
-import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
+import {
+  previewText,
+  register as registerPlugin,
+} from "../../../packages/claude-bridge-plugin/hooks/register.js";
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
@@ -500,6 +503,25 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(taskStarted).not.toHaveBeenCalled();
     await f.events({ type: "snapshot", snapshot: { ...snapshot, revision: 1, outbox: [item] } });
     expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+  });
+
+  it("shows the complete task when a terminal outbox preview clips only Worker context", async () => {
+    const f = await fixture();
+    const body = "Review the fixture. ".repeat(90).trimEnd();
+    const native = expectedWorkerTask(body);
+    const input = previewText(native, 2 * 1024);
+    expect(input).not.toBe(native);
+    expect(input).toContain("<agentkib-worker-context>");
+    await f.events({
+      type: "snapshot",
+      snapshot: {
+        ...f.snapshot,
+        outbox: [{ id: randomUUID(), kind: "queue", text: input, status: "pending", createdAt: 1 }],
+      },
+    });
+    expect(
+      await f.bridge.request({ operation: "queue-list", sessionId: f.target.sessionId }),
+    ).toMatchObject({ data: [{ input: [{ type: "text", text: body }] }] });
   });
 
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {

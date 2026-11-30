@@ -11,6 +11,7 @@ import { sanitizeSessionText } from "../../../packages/backend/src/session-hando
 import { MAX_SESSION_IMAGE_BYTES } from "../../../packages/backend/src/session-images";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
 import { AttachmentStore } from "../electron/main/web/attachments";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHxoAAAAASUVORK5CYII=";
@@ -71,6 +72,36 @@ describe("sent message attachment projection", () => {
   function read(imageId: string, session = sessionId) {
     return reader.image({ operation: "session-image", sessionId: session, imageId });
   }
+
+  it("shows the original Worker task in history, live and queue without changing native text", async () => {
+    const body = "Inspect fixture status.";
+    const native = expectedWorkerTask(body, {
+      label: "Fixture reviewer",
+      description: "Review the synthetic data.",
+    });
+    const raw = event(native);
+    const quoted = event(native, "agent-message");
+    const rendered = { ...raw, content: body };
+    const page = { events: [raw, quoted], next_cursor: null };
+    await expect(reader.response({ operation: "events", sessionId }, page)).resolves.toEqual({
+      ...page,
+      events: [rendered, quoted],
+    });
+    await expect(
+      reader.response({ operation: "desktop-events", sessionId }, { handled: true, page }),
+    ).resolves.toEqual({ handled: true, page: { ...page, events: [rendered, quoted] } });
+    expect(reader.projectConversation(sessionId, { items: [raw, quoted] })).toEqual({
+      items: [rendered, quoted],
+    });
+    expect(reader.projectConversation(sessionId, raw)).toEqual(rendered);
+
+    const queued = { data: [{ id: "task", input: [{ type: "text", text: native }] }] };
+    await expect(reader.response({ operation: "queue-list", sessionId }, queued)).resolves.toEqual({
+      data: [{ id: "task", input: [{ type: "text", text: body }] }],
+    });
+    expect(raw.content).toBe(native);
+    expect(queued.data[0]?.input[0]?.text).toBe(native);
+  });
 
   it("projects a terminal upload the same way in pages, live snapshots and individual items", async () => {
     const image = await upload("screenshot.png", "image/png", png);

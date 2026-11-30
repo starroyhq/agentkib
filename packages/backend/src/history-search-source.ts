@@ -29,6 +29,7 @@ import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
 import { belongsToWorkspace, jsonTimestamp, stableNativeRef } from "./session-history";
 import { userHome } from "./mcp-config-read";
+import { workerTaskDisplayText } from "./orchestration-worker-text";
 import type { SessionDocument } from "./session-model";
 import { historySourceIdentity } from "./history-search-source-identity";
 import { readJsonlSearchSource } from "./history-search-source-jsonl";
@@ -188,7 +189,9 @@ export async function readHistorySearchSource(
         return;
       }
       seen.set(recordId, originalHash);
-      const content = sanitizeHistorySourceText(record.content);
+      const display =
+        record.kind === "user" ? workerTaskDisplayText(record.content) : record.content;
+      const content = sanitizeHistorySourceText(display);
       if (!content.trim()) return;
       const call = record.recordId.replace(/:(?:input|output)$/, ""),
         name = record.toolName;

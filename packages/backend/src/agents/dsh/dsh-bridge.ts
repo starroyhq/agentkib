@@ -78,6 +78,7 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
+import { workerTaskDisplayTitle } from "../../orchestration-worker-text";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -1531,7 +1532,7 @@ export class DshBridge {
       sessions.push({
         native_ref: row.id,
         agent: "deepseek-harness",
-        title: row.title,
+        title: row.title === null ? null : workerTaskDisplayTitle(row.title),
         created_at: null,
         updated_at: updated,
         message_count: null,

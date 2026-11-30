@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   rmSync,
   writeFileSync,
@@ -30,6 +31,7 @@ import {
   readJsonlSearchSource,
 } from "../../../packages/backend/src/history-search-source-jsonl";
 import { HistorySearchStore } from "../../../packages/backend/src/history-search-store";
+import { workerTaskWithRole } from "../../../packages/backend/src/orchestration-worker-role";
 import { sessionIdentity, type NativeSession } from "../../../packages/backend/src/session-store";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { GrokSessions } from "../../../packages/backend/src/grok-sessions";
@@ -138,6 +140,73 @@ const codexMirror = (role: string, text: string) => ({
 });
 
 describe("complete history search source extraction", () => {
+  it("indexes only the Worker task body and withdraws older cached search text", async () => {
+    const f = fixture("codex");
+    f.resolve();
+    const body = "Validate the release archive";
+    const envelope = workerTaskWithRole(body, {
+      label: "Release",
+      description: "Verify the archive before tagging.",
+      updatedBy: "project-agent",
+      updatedAt: timestamp,
+    });
+    const contextTag = "agentkib-worker-context";
+    expect(envelope).toContain(contextTag);
+    const ordinary = "What does <agentkib-worker-context> mean?";
+    f.write([
+      codexText("user_message", envelope),
+      codexText("user_message", ordinary),
+      codexText("agent_message", envelope),
+    ]);
+    const native = readFileSync(f.file);
+    const result = await f.read();
+    expect(result.records.map(({ kind, content }) => ({ kind, content }))).toEqual([
+      { kind: "user", content: body },
+      { kind: "user", content: ordinary },
+      { kind: "assistant", content: envelope },
+    ]);
+    const { sessionId } = f.input;
+    const filename = path.join(f.root, "search.sqlite");
+    const session = {
+      sessionId,
+      workspaceId: f.input.summary.workspace_id,
+      agent: f.input.summary.agent,
+      title: f.native.title,
+      updatedAt: f.native.updated_at,
+      archived: false,
+      ownerKey: "synthetic-worker-search",
+    };
+    const write = (store: HistorySearchStore, records: HistorySourceRecord[]) => {
+      const generation = store.begin(session);
+      for (const record of records) store.append(sessionId, generation, record, () => {});
+      store.finish(sessionId, generation, result.sourceRevision, result.status, result.limitations);
+    };
+    const previous = new HistorySearchStore(filename, true);
+    try {
+      write(previous, [{ ...result.records[0]!, content: envelope }]);
+      expect(previous.query({ query: contextTag }, [sessionId], () => {}).hits).toHaveLength(1);
+      previous.db.prepare("UPDATE metadata SET value='2' WHERE key='sanitizer_version'").run();
+    } finally {
+      previous.close();
+    }
+    expect(() => new HistorySearchStore(filename, false)).toThrow(
+      "Obsolete content search sanitizer",
+    );
+    const rebuilt = new HistorySearchStore(filename, true);
+    close.push(() => rebuilt.close());
+    expect(rebuilt.query({ query: contextTag }, [sessionId], () => {}).hits).toEqual([]);
+    write(rebuilt, result.records);
+    const matches = (query: string) =>
+      rebuilt
+        .query({ query }, [sessionId], () => {})
+        .hits.map(({ location }) => rebuilt.locate(location, [sessionId]).content);
+    expect(matches(contextTag)).toEqual(expect.arrayContaining([ordinary, envelope]));
+    expect(matches(contextTag)).toHaveLength(2);
+    expect(matches(body)).toEqual(expect.arrayContaining([body, envelope]));
+    expect(matches(body)).toHaveLength(2);
+    expect(readFileSync(f.file)).toEqual(native);
+  });
+
   function hermesFixture() {
     const f = fixture("hermes");
     const home = path.join(f.root, ".hermes");

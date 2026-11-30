@@ -25,6 +25,7 @@ import { compareUtf8 } from "../../workspaces";
 import { timestamp } from "../../timestamps";
 import type { NativeSession } from "../../session-store";
 import { isReparseOrSymlink } from "../../native-files";
+import { workerTaskDisplayTitle } from "../../orchestration-worker-text";
 
 export type { CodexHistoricalSettings } from "./codex-historical-fields";
 
@@ -692,6 +693,7 @@ export class CodexSessions {
           first(["agent_nickname"]),
           first(["project_id"]),
           first(["git_origin_url"]),
+          columns.has("name") ? "NULLIF(TRIM(name), '')" : "NULL",
         ];
         const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
         return selection.nativeRef === undefined
@@ -776,7 +778,9 @@ export class CodexSessions {
           continue;
         }
         const title =
-          sessionTitle(row.k3) ??
+          sessionTitle(
+            typeof row.k3 === "string" && row.k16 == null ? workerTaskDisplayTitle(row.k3) : row.k3,
+          ) ??
           (m.origin === "auxiliary"
             ? ((agentPath
                 ? sessionTitle(

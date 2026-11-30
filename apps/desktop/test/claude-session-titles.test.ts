@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
+import { workerTaskWithContext } from "../../../packages/backend/src/orchestration-worker-text";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -46,6 +47,26 @@ function fixture() {
 }
 
 describe("Claude native session title discovery", () => {
+  it("uses the delegated task for native and indexed first-prompt titles without rewriting records or chosen names", () => {
+    const f = fixture();
+    const task = "/review the worktree";
+    const envelope = workerTaskWithContext(task, "");
+    f.write([f.row([{ type: "text", text: envelope }])]);
+    const input = readFileSync(f.file);
+    expect(f.list()[0].session.title).toBe(task);
+
+    const preview = envelope.replace(/\s+/gu, " ");
+    f.writeIndex({ firstPrompt: preview.slice(0, preview.indexOf("Worker task") + 8) });
+    const index = readFileSync(f.index);
+    expect(f.list()[0].session.title).toBe(task);
+    expect(readFileSync(f.index)).toEqual(index);
+    expect(readFileSync(f.file)).toEqual(input);
+
+    const customTitle = "Exact name <agentkib-worker-context>";
+    f.write([f.row(envelope), { type: "custom-title", sessionId: f.sessionId, customTitle }]);
+    expect(f.list()[0].session.title).toBe(customTitle);
+  });
+
   it("derives the first user title without an index and leaves native bytes unchanged", () => {
     const f = fixture();
     f.write([f.row("  你好\n 请检查项目  "), f.row("Later question")]);

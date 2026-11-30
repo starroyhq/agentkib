@@ -14,10 +14,16 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
+import type { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import {
+  CodexTitleThreads,
+  THREAD_TITLE_MODEL,
+} from "../../../packages/backend/src/agents/codex/codex-thread-title";
 import { codexRollouts } from "../../../packages/backend/src/agents/codex/codex-rollout-files";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import * as documents from "../../../packages/backend/src/session-document-providers";
+import { workerTaskWithContext } from "../../../packages/backend/src/orchestration-worker-text";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { Sql } from "../../../packages/backend/src/sql";
@@ -114,6 +120,70 @@ function trackThreadRows() {
 }
 
 describe("Codex single-thread resolution", () => {
+  it("keeps the task in catalog previews and preserves a native thread name", () => {
+    const f = fixture();
+    const task = "Review the workspace";
+    const envelope = workerTaskWithContext(task, "");
+    const preview = envelope.replace(/\s+/gu, " ");
+    const truncated = preview.slice(0, preview.indexOf("Worker task") + 8);
+    f.db.exec(
+      "ALTER TABLE threads ADD COLUMN preview TEXT; ALTER TABLE threads ADD COLUMN name TEXT",
+    );
+    f.db.prepare("UPDATE threads SET title=NULL, preview=?").run(truncated);
+    const title = () => f.codex.list(f.workspace).sessions[0]?.session.title;
+    expect(title()).toBe(task);
+    expect(f.db.prepare("SELECT preview FROM threads").get()?.preview).toBe(truncated);
+    f.db.prepare("UPDATE threads SET title=?, preview=NULL").run(envelope);
+    expect(title()).toBe(task);
+
+    const name = "Exact name <agentkib-worker-context>";
+    f.db.prepare("UPDATE threads SET name=?").run(name);
+    expect(title()).toBe(name);
+  });
+
+  it.each([true, false])(
+    "feeds only the task to the title model (native preview: %s)",
+    async (hasPreview) => {
+      const task = "Review the workspace";
+      const envelope = workerTaskWithContext(task, "");
+      const flattened = envelope.replace(/\s+/gu, " ");
+      const preview = flattened.slice(0, flattened.indexOf("Worker task") + 8);
+      const titles = new CodexTitleThreads();
+      const generate = vi.spyOn(titles, "generate").mockResolvedValue("Review workspace");
+      const done = Promise.withResolvers<void>();
+      const request = vi.fn(async (method: string) => {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id: "thread-0", name: null, preview: hasPreview ? preview : null } };
+          case "model/list":
+            return {
+              data: [
+                {
+                  model: THREAD_TITLE_MODEL,
+                  supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+                },
+              ],
+            };
+          case "thread/name/set":
+            return {};
+          default:
+            throw new Error(`Unexpected title request ${method}`);
+        }
+      });
+      const session = { request } as unknown as CodexAppServerSession;
+      titles.nameIfUntitled(session, "thread-0", "/workspace", envelope, () => false, done.resolve);
+      await done.promise;
+      expect(generate).toHaveBeenCalledExactlyOnceWith(
+        session,
+        expect.objectContaining({ message: task }),
+      );
+      expect(request).toHaveBeenLastCalledWith("thread/name/set", {
+        threadId: "thread-0",
+        name: "Review workspace",
+      });
+    },
+  );
+
   it("uses a bound native ID after the first opaque lookup without changing directory lists", async () => {
     const f = fixture(40);
     const id = f.store.sessions.id("codex", "thread-17");

@@ -510,7 +510,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           {
             id: expect.any(String),
             status: "pending",
-            text: expectedWorkerTask("Queued by the project Agent"),
+            text: "Queued by the project Agent",
           },
         ],
       },

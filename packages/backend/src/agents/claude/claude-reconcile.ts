@@ -7,6 +7,7 @@ import {
   openManagedLedger,
   readPendingManagedCommands,
   withManagedLedgerReader,
+  type UnknownManagedCommands,
 } from "../../managed-ledger";
 import type { UsageLimitHit } from "../../usage-limit";
 import {
@@ -19,7 +20,7 @@ import type { bindControlReceipt } from "../../sessions/control-receipts";
 import { claudeCommandKind } from "./claude-receipt-scope";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
 import { terminationCodeOf } from "./claude-frame-policy";
-import { validClaudeDeviceId } from "./claude-host-state";
+import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeRunnerSnapshot } from "./claude-managed-runner";
 import { uuidPattern } from "./claude-quit-evidence";
@@ -313,10 +314,14 @@ function coldOrphanedReceipt(
   );
 }
 
+export type ClaudeRecoveryObservation = { commands: UnknownManagedCommands; host: ClaudeHostState };
+
 export function claudeHasColdRecovery(
   dataDir: string,
   record: ClaudeRecord | null,
   bootId: string,
+  pendingScheduled?: () => boolean,
+  commands?: UnknownManagedCommands,
 ) {
   if (!record || record.released) return false;
   if (process.platform === "win32") return hasProvenClaudeSteeringReceipts(dataDir, record);
@@ -326,13 +331,17 @@ export function claudeHasColdRecovery(
     (record.snapshot.status !== "idle" && !record.fresh)
   )
     return true;
-  return readPendingManagedCommands(dataDir, record.id).some(
-    ({ evidence }) =>
-      claudeCommandKind(evidence) === "unclassified" ||
-      coldOrphanedReceipt(evidence, record, bootId) ||
-      (evidence?.executionMode === "claude-managed" &&
-        evidence.workspaceId === record.workspaceId &&
-        claudeCommandKind(evidence) !== "lease"),
+  return (
+    (commands ?? readPendingManagedCommands(dataDir, record.id)).some(
+      ({ evidence }) =>
+        claudeCommandKind(evidence) === "unclassified" ||
+        coldOrphanedReceipt(evidence, record, bootId) ||
+        (evidence?.executionMode === "claude-managed" &&
+          evidence.workspaceId === record.workspaceId &&
+          claudeCommandKind(evidence) !== "lease"),
+    ) ||
+    ((process.platform === "darwin" || process.platform === "linux") &&
+      pendingScheduled?.() === true)
   );
 }
 
@@ -772,7 +781,7 @@ export async function runClaudeReconcile(
   recover: (live: Record<string, unknown>) => Promise<boolean>,
   hasPending: () => boolean,
   started: (live: Record<string, unknown>) => void,
-  settled: (live: Record<string, unknown>, reason: string | null) => void,
+  settled: (live: Record<string, unknown>, reason: string | null, recovered?: boolean) => void,
 ) {
   let live = await readLive();
   const prior = receipt.claim(sessionId, deviceId, {
@@ -788,8 +797,9 @@ export async function runClaudeReconcile(
   try {
     started(live);
     let reason: string | undefined;
+    let recovered = false;
     if (live.status === "outcome-unknown" || hasPending()) {
-      const recovered = await recover(live).catch((error: unknown) => {
+      recovered = await recover(live).catch((error: unknown) => {
         if (
           !(error instanceof Error) ||
           ![
@@ -802,12 +812,13 @@ export async function runClaudeReconcile(
         reason = error.message;
         return false;
       });
-      if (recovered) live = await readLive();
+      live = recovered ? await readLive() : await readLive().catch(() => live);
     }
-    const reconciled = live.status === "idle" && !hasPending();
+    const pending = hasPending();
+    const reconciled = live.status === "idle" && !pending;
     const failure = reconciled ? null : (reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     settling = true;
-    settled(live, failure);
+    settled(live, pending || live.status === "outcome-unknown" ? failure : null, recovered);
     const result = {
       ...identity,
       accepted: true,

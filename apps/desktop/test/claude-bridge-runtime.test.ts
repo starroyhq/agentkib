@@ -2653,6 +2653,10 @@ describe.skipIf(process.platform !== "darwin")(
             expect(await readSettings()).toMatchObject({
               body: { selected: { modelId: selectedModel, effort: "max" } },
             });
+            // Keep the detail open so idle cleanup cannot retire the runner we are testing.
+            const wakeView = nativeWakePending
+              ? await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, { sessionId })
+              : undefined;
             const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
             const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
             const capture = vi
@@ -2692,7 +2696,7 @@ describe.skipIf(process.platform !== "darwin")(
             const pid = runner.processId;
             expect(pid).not.toBeNull();
             await readRestorableRevision();
-            if (nativeWakePending) {
+            if (wakeView) {
               // The native scheduler can wake before AgentKib sends another input.
               runner.state.backgroundTasksEnabled = true;
               runner.state.pendingWakes = 1;
@@ -2735,6 +2739,9 @@ describe.skipIf(process.platform !== "darwin")(
               expect(runner.state.turnId).not.toBe(explicitInput.uuid);
               expect(runner.optionsSnapshot.settings).toEqual(observed);
               expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(3);
+              await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+                subscriptionId: wakeView.subscriptionId,
+              });
               return;
             }
             const shutdownEntered = Promise.withResolvers<void>();

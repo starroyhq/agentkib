@@ -40,6 +40,7 @@ export interface PendingSend {
   text: string;
   requestId?: string;
   afterEventId?: string;
+  /** Earlier sends at the same boundary, newest first. */
   precedingRequestIds?: readonly string[];
 }
 export type PendingSendPreview = PendingSend & { requestId: string };
@@ -421,7 +422,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
               scope,
             )
               ?.filter((earlier) => earlier.afterEventId === preview.afterEventId)
-              .map((earlier) => earlier.requestId),
+              .map((earlier) => earlier.requestId)
+              .reverse(),
           }
         : undefined;
     if (preview) setPendingSend({ sessionId: id, ...(identifiedPreview ?? preview) });

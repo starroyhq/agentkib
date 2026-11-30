@@ -786,7 +786,7 @@ export function SessionTranscript({
           : undefined;
       const previous = insertedAfter.get(boundary) ?? boundary;
       // A settled preview exits the pending list, but its exact native row remains an anchor.
-      const verified = preview.precedingRequestIds?.findLast((id) => nativeUserIds.has(id));
+      const verified = preview.precedingRequestIds?.find((id) => nativeUserIds.has(id));
       const index =
         Math.max(
           previous ? projected.findIndex((item) => item.id === previous) : -1,

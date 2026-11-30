@@ -15,7 +15,7 @@ function panel(session: SessionReceiptRecoveryProps["session"], open = true) {
 }
 
 it.each(["adopt", "release", "reconcile"] as const)(
-  "offers Continue for a saved %s only once the grace period ends and the panel is open",
+  "never renders a manual Continue button for a saved %s",
   (kind) => {
     const saved = { requestId: crypto.randomUUID(), sessionId: "session", kind };
     const continueOutcome = vi.fn();
@@ -34,13 +34,9 @@ it.each(["adopt", "release", "reconcile"] as const)(
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
 
     view.rerender(panel(expired));
-    const choice = screen.getByRole("button", { name: "Continue" });
-    expect(choice).toHaveAttribute("title", "Previous result unconfirmed");
-    fireEvent.click(choice);
-    expect(continueOutcome).toHaveBeenCalledExactlyOnceWith(saved.requestId);
-
-    view.rerender(panel({ ...expired, selectedOutcomes: [] }));
+    expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(continueOutcome).not.toHaveBeenCalled();
   },
 );
 

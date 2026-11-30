@@ -236,7 +236,7 @@ describe("desktop approval oversight", () => {
     });
     await act(async () => finish(respond({ error: "approval-rule-write-unconfirmed" }, 409)));
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "Revocation could not be confirmed",
+      "Revocation outcome unconfirmed",
     );
     expect(await screen.findByText("Read(src/**)")).toBeTruthy();
   });

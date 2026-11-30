@@ -4,13 +4,9 @@ import { readClaudeTranscriptObservation } from "./claude-context-usage";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import type { ClaudeTranscriptProofs } from "./claude-transcript-proof";
 
-export async function readClaudeHandoverSettings(
-  transcript: string,
-  nativeId: string,
-  liveModel?: string,
-) {
-  const model = liveModel ?? (await readClaudeTerminalMainModel(transcript, nativeId));
-  if (!model) throw new Error("claude-terminal-handover-model-unconfirmed");
+export type LiveHandover = { liveModel?: string };
+
+export function readClaudeHandoverPermission(transcript: string, nativeId: string) {
   const { permissionMode } = readClaudeTranscriptObservation(
     transcript,
     nativeId,
@@ -18,7 +14,22 @@ export async function readClaudeHandoverSettings(
   );
   if (!isClaudePermissionMode(permissionMode))
     throw new Error("claude-terminal-handover-permission-unconfirmed");
-  return { model, permissionMode };
+  return permissionMode;
+}
+
+export async function readClaudeHandoverSettings(
+  transcript: string,
+  nativeId: string,
+  active?: LiveHandover,
+) {
+  const model = active?.liveModel ?? (await readClaudeTerminalMainModel(transcript, nativeId));
+  // A remote terminal exit immediately starts a continuation. A stopped terminal can
+  // be adopted without starting Claude or relying on an unconfirmed model.
+  if (!model && active) throw new Error("claude-terminal-handover-model-unconfirmed");
+  return {
+    ...(model ? { model } : {}),
+    permissionMode: readClaudeHandoverPermission(transcript, nativeId),
+  };
 }
 
 export async function proveClaudeHandoverSettings(
@@ -32,7 +43,7 @@ export async function proveClaudeHandoverSettings(
     confirm: () => {
       const after = resume();
       if (after.version !== before.version) throw new Error("claude-session-fingerprint-changed");
-      return after.fingerprint;
+      return { fingerprint: after.fingerprint, terminalHandoverTranscript: after.transcript };
     },
   };
 }

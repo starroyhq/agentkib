@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EmbeddedConversation as Conversation,
   type EmbeddedConversationProps,
+  type EmbeddedConversationHandle,
 } from "./conversation/desktop-embedded-conversation";
 
 import {
@@ -22,8 +23,10 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  subscribePending,
 } from "@agentkib/session-ui";
 import { conversationWords } from "@/core/i18n";
+import { deferred } from "@/test/deferred";
 import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/conversation-state";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import {
@@ -646,6 +649,16 @@ describe("desktop embedded conversation", () => {
         initial = { ...initial, terminalSend: true };
       const listeners = new Set<(event: SessionStreamEvent<Live>) => void>();
       const unavailableListeners = new Set<() => void>();
+      const controlListeners = new Set<(sessionId: string) => void>();
+      let catalogRow: ConversationCatalog["sessions"][number] = {
+        id: "claude-session",
+        workspace_id: "workspace",
+        agent: "claude-code",
+        title: "Native Claude conversation",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+      };
       const access: Access = {
         protocolVersion: 2,
         status: "approved",
@@ -672,17 +685,7 @@ describe("desktop embedded conversation", () => {
               body: {
                 indexEnabled: true,
                 workspaces: [{ id: "workspace", name: "Project", path: "/isolated/project" }],
-                sessions: [
-                  {
-                    id: "claude-session",
-                    workspace_id: "workspace",
-                    agent: "claude-code",
-                    title: "Native Claude conversation",
-                    availability: "readable",
-                    archived: false,
-                    sidechain: false,
-                  },
-                ],
+                sessions: [catalogRow],
               },
             };
           if (operation === "events")
@@ -749,9 +752,15 @@ describe("desktop embedded conversation", () => {
             unavailableListeners.delete(listener);
           };
         },
-        onControlChanged: () => () => {},
+        onControlChanged: (listener) => {
+          controlListeners.add(listener);
+          return () => {
+            controlListeners.delete(listener);
+          };
+        },
       };
       let seq = 0;
+      let catalogSeq = 0;
       const patch = (payload: Partial<Live>) =>
         act(() => {
           seq += 1;
@@ -772,6 +781,35 @@ describe("desktop embedded conversation", () => {
         bridge,
         patch,
         disconnect: () => act(() => unavailableListeners.forEach((listener) => listener())),
+        controlChanged: () => controlListeners.forEach((listener) => listener(initial.sessionId)),
+        changeAvailability(availability: "readable" | "metadata-only") {
+          catalogRow = { ...catalogRow, availability };
+          const payload = {
+            domains: ["catalog"],
+            catalogPatch: {
+              updates: [
+                {
+                  sessionId: catalogRow.id,
+                  workspaceId: catalogRow.workspace_id,
+                  auxiliary: false,
+                  row: catalogRow,
+                },
+              ],
+            },
+          };
+          const event: SessionStreamEvent<Live> = {
+            protocolVersion: 2,
+            sessionId: "",
+            subscriptionId: "claude-subscription",
+            runtimeBootId: "runtime",
+            epoch: "epoch",
+            seq: ++catalogSeq,
+            cursor: `catalog-${catalogSeq}`,
+            type: "invalidate",
+            payload,
+          };
+          listeners.forEach((listener) => listener(event));
+        },
       };
     }
     const live = (permission?: Live["permission"]): Live => ({
@@ -786,10 +824,10 @@ describe("desktop embedded conversation", () => {
       ...(permission ? { permission } : {}),
     });
 
-    it("checks an unconfirmed Claude session without replaying the pending settings command", async () => {
+    it("keeps an unconfirmed Claude session free of manual verify buttons without replaying the pending settings command", async () => {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
-      let current = {
+      const current = {
         ...live(),
         status: "outcome-unknown",
         sendEnabled: false,
@@ -801,12 +839,6 @@ describe("desktop embedded conversation", () => {
       const scope = pendingScope("", "local");
       const sessionId = current.sessionId;
       rememberPending(scope, { agent: "claude-code", kind: "settings", requestId, sessionId });
-      let reconciled = false;
-      let completeFirst: (reconciled: boolean) => void = () => {};
-      const first = new Promise<boolean>((resolve) => {
-        completeFirst = resolve;
-      });
-      let attempt = 0;
       vi.mocked(bridge.request).mockImplementation(async (path, body) => {
         const operation = path.split("?")[0];
         if (operation === "managed/capabilities")
@@ -834,28 +866,8 @@ describe("desktop embedded conversation", () => {
               executionMode: "claude-managed",
               status: "unknown",
               completionObserved: false,
-              ...(reconciled
-                ? {
-                    ack: { recovery: "orphaned-claude-command", accepted: false, completed: false },
-                  }
-                : {}),
             },
           };
-        if (operation === "managed/reconcile") {
-          reconciled = ++attempt === 1 ? await first : true;
-          if (reconciled)
-            current = { ...current, status: "idle", reason: "", sendEnabled: true, revision: 2 };
-          return {
-            status: 200,
-            body: {
-              accepted: true,
-              completed: true,
-              reconciled,
-              sessionId,
-              ...(!reconciled ? { reason: "claude-owner-busy" } : {}),
-            },
-          };
-        }
         return original(path, body);
       });
       const client = new WebClient(
@@ -873,60 +885,52 @@ describe("desktop embedded conversation", () => {
           />,
         );
       });
-      const action = screen.getByRole("button", { name: "核对" });
-      expect(action).toBeEnabled();
-      expect(screen.getByText("结果未确认")).toBeVisible();
-      expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-      await act(async () => fireEvent.click(action));
-      expect(action).toBeDisabled();
-      await act(async () => completeFirst(false));
-      expect(action).toBeEnabled();
-      expect(screen.getByText("Claude Code 仍在运行")).toBeVisible();
-      expect(screen.queryByText("退出 Claude Code 后再核对")).toBeNull();
+      expect(
+        screen.getAllByText("结果未确认").some((item) => item.getAttribute("role") === "status"),
+      ).toBe(true);
+      expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
       expect(readPending(scope)).toContainEqual(expect.objectContaining({ requestId }));
-
-      await act(async () => fireEvent.click(action));
-      expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-      expect(readPending(scope)).toEqual([]);
       const mutations = vi
         .mocked(bridge.request)
         .mock.calls.filter(([, body]) => body !== undefined);
-      expect(mutations.map(([path]) => path)).toEqual(["managed/reconcile", "managed/reconcile"]);
-      expect(mutations.map(([, body]) => body)).toEqual([
-        { agent: "claude-code", bootId: "boot", sessionId, requestId: expect.any(String) },
-        { agent: "claude-code", bootId: "boot", sessionId, requestId: expect.any(String) },
-      ]);
-      expect(mutations[0]?.[1]).not.toEqual(mutations[1]?.[1]);
-      fireEvent.change(screen.getByRole("textbox", { name: "发送消息" }), {
-        target: { value: "新消息" },
-      });
-      expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+      expect(mutations).toEqual([]);
       sessionStorage.clear();
     });
 
     it.each([
       {
         reason: "claude-owner-check-unavailable",
-        label: "进程退出未确认，仅供查看",
+        liveReason: "claude-owner-check-unavailable",
+        label: "结果未确认",
+        manage: true,
+      },
+      {
+        reason: "claude-owner-check-unavailable",
+        liveReason: "writer-unconfirmed",
+        label: "占用中",
+        scope: "后台进程",
+        hasDisabledEndProcess: true,
         manage: true,
       },
       { reason: "claude-protocol-violation", label: "会话已停止，仅供查看", manage: true },
       { reason: undefined, label: "结果未确认", manage: true },
       { reason: undefined, label: "结果未确认", manage: false },
     ])(
-      "offers only read-only recovery for $label with manage=$manage",
-      async ({ reason, label, manage }) => {
+      "renders status for $label with manage=$manage (liveReason=$liveReason)",
+      async ({ reason, liveReason, label, scope, hasDisabledEndProcess, manage }) => {
         vi.spyOn(window, "scrollTo").mockImplementation(() => {});
         const current = {
           ...live(),
           status: "outcome-unknown",
           sendEnabled: false,
-          reason: "control-outcome-unconfirmed",
+          reason: liveReason ?? "control-outcome-unconfirmed",
         };
         const { bridge } = claudeBridge(current);
         const original = vi.mocked(bridge.request).getMockImplementation()!;
-        let available = !manage;
+        const available = !manage;
         vi.mocked(bridge.request).mockImplementation(async (path, body) => {
           const response = await original(path, body);
           switch (path.split("?")[0]) {
@@ -970,27 +974,18 @@ describe("desktop embedded conversation", () => {
         expect(
           screen.getAllByText(label).some((item) => item.getAttribute("role") === "status"),
         ).toBe(true);
-        const registered = reason !== undefined || !manage;
-        if (registered) {
-          const disabledVerify = screen.getByRole("button", { name: "核对" });
-          expect(disabledVerify).toBeDisabled();
-          expect(disabledVerify).not.toHaveAttribute("title");
-          expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
-          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+        if (scope) expect(screen.getByText(scope)).toBeVisible();
+        if (hasDisabledEndProcess) {
+          const endBtn = screen.getByRole("button", { name: "结束进程" });
+          expect(endBtn).toBeDisabled();
+          expect(endBtn).not.toHaveAttribute("title");
         } else {
-          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-          const refresh = screen.getByRole("button", { name: "刷新状态" });
-          await act(async () => fireEvent.click(refresh));
-          expect(refresh).toBeEnabled();
-          expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-
-          available = true;
-          await act(async () => fireEvent.click(refresh));
-          const verify = screen.queryByRole("button", { name: "核对" });
-          if (manage) expect(verify).toBeEnabled();
-          else expect(verify).not.toBeInTheDocument();
+          expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
         }
+        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);
@@ -1002,7 +997,8 @@ describe("desktop embedded conversation", () => {
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
       configure?: (fixture: ReturnType<typeof claudeBridge>) => void,
-      initialPanel?: "terminal",
+      initialPanel?: "terminal" | "actions",
+      controlsRef?: { current: EmbeddedConversationHandle | null },
     ) {
       vi.spyOn(window, "scrollTo").mockImplementation(() => {});
       sessionStorage.clear();
@@ -1019,6 +1015,7 @@ describe("desktop embedded conversation", () => {
           }
           sessionId="claude-session"
           initialPanel={initialPanel}
+          controlsRef={controlsRef}
           locale={locale}
           onSessionChange={vi.fn()}
         />,
@@ -1075,7 +1072,7 @@ describe("desktop embedded conversation", () => {
         ...live(),
         revision: 7,
         status: "outcome-unknown",
-        reason: "control-outcome-unconfirmed",
+        reason: "writer-unconfirmed",
         sendEnabled: false,
       };
       const recover = vi.fn(async (_body: ManagedActionBody) => ({
@@ -1114,6 +1111,767 @@ describe("desktop embedded conversation", () => {
         requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
       });
     });
+
+    it("does not block sending or settings writes on ordinary outcome-unknown and hides process-recovery actions", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+        sendEnabled: true,
+      };
+      const writes: Array<{ path: string; body: unknown }> = [];
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "send" || path === "managed/action") {
+            writes.push({ path, body });
+            return { status: 200, body: { accepted: true } };
+          }
+          if (path.startsWith("managed/settings?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                available: true,
+                revision: 7,
+                applicationStatus: "confirmed",
+                current: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                selected: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                defaults: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                options: {
+                  models: [
+                    {
+                      id: "claude-sonnet-4-6",
+                      displayName: "Sonnet 4.6",
+                      efforts: [],
+                    },
+                  ],
+                  policies: [],
+                  permissionModes: [{ id: "default" }, { id: "acceptEdits" }, { id: "auto" }],
+                },
+                writable: {
+                  model: { available: true },
+                  effort: { available: true },
+                  permissionMode: { available: true },
+                  policy: { available: false },
+                },
+              },
+            };
+          }
+          if (path.startsWith("managed/capabilities?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                reason: initial.reason,
+                features: {
+                  send: { available: true },
+                  settings: { available: true },
+                  "settings-state": { available: true },
+                  reconcile: { available: true },
+                  "end-process": { available: true },
+                  "recovery-fork": { available: true },
+                },
+              },
+            };
+          }
+          return original(path, body);
+        });
+      });
+
+      expect(screen.getByText("结果未确认")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+
+      // Permission change dispatches a real settings write despite ordinary outcome-unknown.
+      const permissionTrigger = await screen.findByRole("button", { name: /工具权限/ });
+      expect(permissionTrigger).toBeEnabled();
+      fireEvent.click(permissionTrigger);
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动接受编辑/ }));
+      await waitFor(() =>
+        expect(writes).toContainEqual(
+          expect.objectContaining({
+            path: "managed/action",
+            body: expect.objectContaining({
+              operation: "settings",
+              permissionMode: "acceptEdits",
+            }),
+          }),
+        ),
+      );
+
+      // Typing and clicking Send dispatches a real send despite ordinary outcome-unknown.
+      const input = screen.getByRole("textbox");
+      expect(input).not.toHaveAttribute("readonly");
+      fireEvent.change(input, { target: { value: "Next message while outcome unknown" } });
+      const sendBtn = screen.getByRole("button", { name: "发送" });
+      expect(sendBtn).toBeEnabled();
+      fireEvent.click(sendBtn);
+      await waitFor(() =>
+        expect(writes).toContainEqual(
+          expect.objectContaining({
+            path: "send",
+            body: expect.objectContaining({
+              text: "Next message while outcome unknown",
+            }),
+          }),
+        ),
+      );
+    });
+
+    it("allows a follow-up explicit settings write with a new requestId after a 504 unknown settings receipt", async () => {
+      let permissionMode = "default";
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "idle",
+        sendEnabled: true,
+      };
+      const settingsRequests: Array<{
+        operation?: string;
+        permissionMode?: string;
+        requestId?: string;
+      }> = [];
+      let attempt = 0;
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "managed/action") {
+            const payload = body as {
+              operation?: string;
+              permissionMode?: string;
+              requestId?: string;
+            };
+            if (payload.operation === "settings") {
+              settingsRequests.push(payload);
+              attempt += 1;
+              if (attempt === 1) {
+                return { status: 504, body: { error: "gateway_timeout" } };
+              }
+              permissionMode = payload.permissionMode ?? permissionMode;
+              return {
+                status: 200,
+                body: {
+                  accepted: true,
+                  completed: true,
+                  requestId: payload.requestId,
+                  sessionId: initial.sessionId,
+                },
+              };
+            }
+          }
+          if (path.startsWith("managed/settings?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                available: true,
+                revision: 7,
+                applicationStatus: "confirmed",
+                current: { permissionMode, modelId: "claude-sonnet-4-6" },
+                selected: { permissionMode, modelId: "claude-sonnet-4-6" },
+                defaults: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                options: {
+                  models: [
+                    {
+                      id: "claude-sonnet-4-6",
+                      displayName: "Sonnet 4.6",
+                      efforts: [],
+                    },
+                  ],
+                  policies: [],
+                  permissionModes: [{ id: "default" }, { id: "acceptEdits" }, { id: "auto" }],
+                },
+                writable: {
+                  model: { available: true },
+                  effort: { available: true },
+                  permissionMode: { available: true },
+                  policy: { available: false },
+                },
+              },
+            };
+          }
+          if (path.startsWith("managed/capabilities?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                features: {
+                  send: { available: true },
+                  settings: { available: true },
+                  "settings-state": { available: true },
+                },
+              },
+            };
+          }
+          return original(path, body);
+        });
+      });
+
+      const permissionTrigger = await screen.findByRole("button", { name: /工具权限/ });
+      fireEvent.click(permissionTrigger);
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动接受编辑/ }));
+
+      // First settings write returns 504 -> shows concise unknown status without reload button.
+      await waitFor(() => expect(screen.getByText("结果未确认")).toBeVisible());
+      expect(settingsRequests).toHaveLength(1);
+      expect(screen.queryByRole("button", { name: "重新载入" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "刷新" })).not.toBeInTheDocument();
+
+      // Second explicit settings write is NOT blocked by the prior unknown receipt and uses a fresh requestId.
+      fireEvent.click(screen.getByRole("button", { name: /工具权限/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动批准/ }));
+
+      await waitFor(() => expect(settingsRequests).toHaveLength(2));
+      expect(settingsRequests[1].permissionMode).toBe("auto");
+      expect(settingsRequests[1].requestId).toBeTruthy();
+      expect(settingsRequests[1].requestId).not.toBe(settingsRequests[0].requestId);
+      await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
+    });
+
+    it("retries only the refused queue-delete action without submitting an unrelated composer draft", async () => {
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "running",
+        turnId: "turn-1",
+        sendEnabled: true,
+      };
+      const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
+      let deleteAttempts = 0;
+      await open(
+        initial,
+        "zh-CN",
+        false,
+        ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              return {
+                status: 200,
+                body: {
+                  sessionId: initial.sessionId,
+                  executionMode: initial.executionMode,
+                  status: initial.status,
+                  features: {
+                    send: { available: true },
+                    steer: { available: true },
+                    queue: { available: true },
+                    "queue-list": { available: true },
+                    "queue-delete": { available: true },
+                  },
+                },
+              };
+            }
+            if (path.startsWith("managed/queue?")) {
+              return {
+                status: 200,
+                body: {
+                  paused: false,
+                  requiresResume: false,
+                  data: [
+                    {
+                      id: "q-42",
+                      text: "Queued follow-up to remove",
+                      status: "pending",
+                      actions: { delete: { available: true } },
+                    },
+                  ],
+                },
+              };
+            }
+            if (path === "managed/action") {
+              const payload = body as Record<string, unknown>;
+              actions.push({ operation: String(payload.operation), body: payload });
+              if (payload.operation === "queue-delete" && deleteAttempts === 0) {
+                deleteAttempts++;
+                return {
+                  status: 409,
+                  body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                };
+              }
+              return { status: 200, body: { accepted: true } };
+            }
+            return original(path, body);
+          });
+        },
+        "actions",
+      );
+
+      // Keep an unrelated draft in the composer while Session operations is open.
+      const input = document.querySelector("textarea") as HTMLTextAreaElement;
+      expect(input).not.toBeNull();
+      fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
+
+      // Delete queue item q-42 from the Session operations dialog.
+      fireEvent.click(await screen.findByRole("button", { name: "移除" }));
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+
+      // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
+      expect(await screen.findByText("未执行")).toBeVisible();
+      expect(screen.queryByText("未发送")).not.toBeInTheDocument();
+      expect(input.value).toBe("Unrelated composer draft");
+
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(actions).toHaveLength(2));
+      expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
+      expect(actions[1].body).toMatchObject({
+        operation: "queue-delete",
+        queuedSubmissionId: "q-42",
+      });
+      expect(input.value).toBe("Unrelated composer draft");
+    });
+
+    it("keeps Slot B silent during initial send wait and for <300ms after 504 before showing checking", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "idle",
+          sendEnabled: true,
+        };
+        let rejectSend!: (value: { status: number; body: Record<string, unknown> }) => void;
+        await open(initial, "zh-CN", false, ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path === "send") {
+              return new Promise((resolve) => {
+                rejectSend = resolve;
+              });
+            }
+            if (path.startsWith("requests/")) {
+              return { status: 200, body: { found: false } };
+            }
+            return original(path, body);
+          });
+        });
+
+        const input = screen.getByRole("textbox");
+        fireEvent.change(input, { target: { value: "Wait for first ack silently" } });
+        fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+        // Even past 400ms while waiting on the initial send response, Slot B must stay empty.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(450);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        // Once the initial send fails with 504, auto-reconciliation begins: stay silent <300ms.
+        await act(async () => {
+          rejectSend({ status: 504, body: { error: "outcome_unknown" } });
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        // After 300ms in auto-reconciliation, Slot B displays 核对中 with zero buttons.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(150);
+        });
+        expect(screen.getByText("核对中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps draft B text and screenshot intact when a delayed receipt for earlier request A settles as accepted", async () => {
+      const createObjectURL = vi.fn((file: Blob) => `blob:${(file as File).name}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "idle",
+          sendEnabled: true,
+        };
+        let reqA: string | undefined;
+        let acceptA = false;
+        await open(initial, "zh-CN", false, ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.upload).mockImplementation(async () => ({
+            status: 200,
+            body: {
+              id: "att-b",
+              name: "b.png",
+              mime: "image/png",
+              size: 3,
+              version: "v1",
+            },
+          }));
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path.split("?")[0] === "access") {
+              const res = await original(path, body);
+              const resBody = res.body as { device?: Record<string, unknown> };
+              return {
+                ...res,
+                body: {
+                  ...resBody,
+                  device: { ...(resBody.device ?? {}), attachments: true },
+                },
+              };
+            }
+            if (path.startsWith("managed/capabilities")) {
+              const res = await original(path, body);
+              const resBody = res.body as { features?: Record<string, unknown> };
+              return {
+                ...res,
+                body: {
+                  ...resBody,
+                  features: {
+                    ...(resBody.features ?? {}),
+                    attachments: { available: true },
+                  },
+                },
+              };
+            }
+            if (path === "send") {
+              const payload = body as { requestId?: string };
+              reqA = payload.requestId;
+              return { status: 504, body: { error: "outcome_unknown" } };
+            }
+            if (reqA && path === `requests/${reqA}`) {
+              return acceptA
+                ? {
+                    status: 200,
+                    body: {
+                      found: true,
+                      requestId: reqA,
+                      sessionId: initial.sessionId,
+                      operation: "send",
+                      status: "accepted",
+                      ack: { accepted: true, requestId: reqA, sessionId: initial.sessionId },
+                    },
+                  }
+                : { status: 200, body: { found: false } };
+            }
+            return original(path, body);
+          });
+        });
+
+        // Send draft A and receive 504 (outcome unknown).
+        const input = screen.getByRole("textbox");
+        fireEvent.change(input, { target: { value: "Draft A" } });
+        fireEvent.click(screen.getByRole("button", { name: "发送" }));
+        await waitFor(() => expect(reqA).toBeTruthy());
+
+        // User writes draft B and attaches screenshot b.png while A is still unresolved.
+        fireEvent.change(input, { target: { value: "Draft B" } });
+        const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+        expect(fileInput).not.toBeNull();
+        fireEvent.change(fileInput, {
+          target: { files: [new File(["bbb"], "b.png", { type: "image/png" })] },
+        });
+        expect(await screen.findByRole("button", { name: "预览附件: b.png" })).toBeVisible();
+
+        // Delayed receipt for A now settles as accepted on the next automatic poll.
+        acceptA = true;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+
+        // B's draft text and screenshot preview must remain intact after A settles.
+        expect(screen.getByRole("textbox")).toHaveValue("Draft B");
+        const previewB = screen.getByRole("button", { name: "预览附件: b.png" });
+        expect(previewB).toBeVisible();
+        expect(previewB.querySelector("img")).toHaveAttribute("src", "blob:b.png");
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each([false, true])(
+      "keeps reselected draft items when an earlier send settles (reader remount: %s)",
+      async (remount) => {
+        const initial = { ...live(), revision: 7, status: "idle", sendEnabled: true };
+        const controlsRef: { current: EmbeddedConversationHandle | null } = { current: null };
+        const content = "probe body";
+        const ref = {
+          sessionId: "claude-session",
+          recordId: "history",
+          chunkId: "chunk",
+          sourceRevision: "rev",
+          start: 0,
+          end: content.length,
+          contentHash: "hash",
+        };
+        const located = {
+          location: ref,
+          workspaceId: "workspace",
+          agent: "claude-code" as const,
+          title: "Probe history",
+          timestamp: null,
+          kind: "assistant" as const,
+          toolName: null,
+          content,
+          contentHash: "hash",
+          before: null,
+          after: null,
+        };
+        const coverage = {
+          total: 1,
+          ready: 1,
+          building: 0,
+          partial: 0,
+          stale: 0,
+          unavailable: 0,
+          limitations: [],
+        };
+        const status = {
+          enabled: true,
+          generation: "index",
+          bytes: 0,
+          limitBytes: 10000,
+          budgetExceeded: false,
+          coverage,
+          sources: [
+            {
+              agent: "claude-code" as const,
+              body: "supported" as const,
+              tools: "supported" as const,
+              coverage,
+            },
+          ],
+        };
+        vi.spyOn(WebClient.prototype, "historyStatus").mockResolvedValue(status);
+        vi.spyOn(WebClient.prototype, "historySearch").mockResolvedValue({
+          status,
+          hits: [
+            {
+              ...located,
+              snippet: content,
+              matchRanges: [[0, 5]],
+              stale: false,
+              indexedAt: "2026-11-30T04:00:00Z",
+            },
+          ],
+          nextCursor: null,
+          limited: false,
+        });
+        vi.spyOn(WebClient.prototype, "historyLocate").mockResolvedValue(located);
+        vi.spyOn(WebClient.prototype, "historyReferences").mockImplementation(async (refs) => ({
+          references: refs.map((reference) => ({ ...located, reference })),
+          text: content,
+        }));
+        const posted = deferred<void>();
+        const unknownReply = deferred<DesktopConversationResponse>();
+        const receiptRequested = deferred<void>();
+        const receiptReply = deferred<DesktopConversationResponse>();
+        let settling = false;
+        let uploads = 0;
+        const sends: Array<{ requestId: string }> = [];
+        const resource = {
+          id: "resource-fixture",
+          name: "parity.md",
+          kind: "file",
+          available: true,
+        };
+        const fixture = await open(
+          initial,
+          "en-US",
+          false,
+          ({ bridge }) => {
+            const original = vi.mocked(bridge.request).getMockImplementation()!;
+            vi.mocked(bridge.upload).mockImplementation(async () => ({
+              status: 200,
+              body: {
+                id: `attachment-${++uploads}`,
+                name: "same.png",
+                mime: "image/png",
+                size: 3,
+                version: "v1",
+              },
+            }));
+            vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+              const operation = path.split("?")[0];
+              if (operation === "access") {
+                const response = await original(path, body);
+                const access = response.body as Access;
+                return {
+                  status: 200,
+                  body: {
+                    ...access,
+                    device: { ...access.device, attachments: true },
+                    historySearch: true,
+                    historySearchScope: "scope",
+                  },
+                };
+              }
+              if (operation === "managed/capabilities")
+                return {
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    executionMode: initial.executionMode,
+                    status: "idle",
+                    features: {
+                      send: { available: true },
+                      resources: { available: true },
+                      context: { available: true },
+                      attachments: { available: true },
+                    },
+                  },
+                };
+              if (operation === "managed/resources")
+                return {
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    revision: 7,
+                    available: true,
+                    resources: [resource],
+                  },
+                };
+              if (path === "send") {
+                sends.push(body as { requestId: string });
+                posted.resolve();
+                return unknownReply.promise;
+              }
+              if (sends[0] && path === `requests/${sends[0].requestId}`) {
+                if (!settling) return { status: 200, body: { found: false } };
+                receiptRequested.resolve();
+                return receiptReply.promise;
+              }
+              return original(path, body);
+            });
+          },
+          undefined,
+          controlsRef,
+        );
+        async function pickReference() {
+          await act(async () => controlsRef.current!.openPanel("search"));
+          const search = screen.getByRole<HTMLInputElement>("textbox", {
+            name: "Search messages and tool records",
+          });
+          fireEvent.change(search, { target: { value: "probe" } });
+          await act(async () => fireEvent.submit(search.form!));
+          await act(async () =>
+            fireEvent.click(screen.getByRole("button", { name: /Probe history/ })),
+          );
+          expect(screen.getByRole("region", { name: "Source" })).toBeVisible();
+          await act(async () =>
+            fireEvent.click(
+              screen.getByRole("button", { name: "Reference in current conversation" }),
+            ),
+          );
+          expect(screen.getByTitle("Reference added to the current draft")).toBeVisible();
+          fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+        }
+        async function pickResource() {
+          await act(async () =>
+            fireEvent.click(screen.getByRole("button", { name: "Add context" })),
+          );
+          const panel = within(screen.getByRole("dialog", { name: "Add context" }));
+          await act(async () =>
+            fireEvent.click(panel.getByRole("button", { name: "Files and folders" })),
+          );
+          fireEvent.click(panel.getByRole("checkbox", { name: /parity\.md/ }));
+          fireEvent.click(panel.getByRole("button", { name: "Done" }));
+        }
+        const editor = { name: "Send a message" };
+        const preview = { name: "Preview attachment: same.png" };
+        const removeResource = { name: /Remove.*parity\.md/ };
+        async function attachScreenshot() {
+          const screenshot = Object.assign(new File(["png"], "same.png", { type: "image/png" }), {
+            arrayBuffer: async () => new TextEncoder().encode("png").buffer,
+          });
+          await act(async () =>
+            fireEvent.change(document.querySelector('input[type="file"]')!, {
+              target: { files: [screenshot] },
+            }),
+          );
+          expect(screen.getByRole("button", preview)).toBeVisible();
+        }
+        await pickReference();
+        await pickResource();
+        await attachScreenshot();
+        const textbox = screen.getByRole("textbox", editor);
+        const send = screen.getByRole("button", { name: "Send" });
+        fireEvent.change(textbox, { target: { value: "Draft A" } });
+        expect(send).toBeEnabled();
+        const scope = pendingScope("", "local");
+        await act(async () => {
+          fireEvent.click(send);
+          await posted.promise;
+        });
+        expect(readPending(scope)).toHaveLength(1);
+        expect(sends[0]).toMatchObject({
+          text: "Draft A",
+          historyReferences: [ref],
+          resourceIds: [resource.id],
+          attachmentIds: ["attachment-1"],
+        });
+        expect(sends[0]).not.toHaveProperty("resourceSelections");
+        await act(async () =>
+          unknownReply.resolve({
+            status: 504,
+            body: { error: "outcome_unknown", controlOutcome: "unknown" },
+          }),
+        );
+        expect(screen.queryByRole("region", { name: "History references" })).toBeNull();
+        expect(screen.queryByRole("button", removeResource)).toBeNull();
+        expect(screen.queryByRole("button", preview)).toBeNull();
+        expect(textbox).toBeEnabled();
+        fireEvent.change(textbox, { target: { value: "Draft B" } });
+        await pickReference();
+        await pickResource();
+        await attachScreenshot();
+        expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        if (remount) {
+          await act(async () => fixture.changeAvailability("metadata-only"));
+          expect(screen.queryByRole("textbox", editor)).toBeNull();
+          await act(async () => fixture.changeAvailability("readable"));
+          expect(screen.getByRole("textbox", editor)).toBeVisible();
+          // The replacement composer owns fresh resource and upload selections.
+          await pickResource();
+          await attachScreenshot();
+        }
+        const { requestId } = sends[0]!;
+        const settled = deferred<void>();
+        const unsubscribe = subscribePending(() => {
+          if (!readPending(scope).some((entry) => entry.requestId === requestId)) settled.resolve();
+        });
+        try {
+          await act(async () => {
+            settling = true;
+            fixture.controlChanged();
+            await receiptRequested.promise;
+            receiptReply.resolve({
+              status: 200,
+              body: {
+                found: true,
+                requestId,
+                sessionId: initial.sessionId,
+                operation: "send",
+                status: "accepted",
+                ack: { accepted: true, requestId, sessionId: initial.sessionId },
+              },
+            });
+            await settled.promise;
+          });
+        } finally {
+          unsubscribe();
+        }
+        expect(readPending(scope)).toHaveLength(0);
+        expect(screen.getByRole("textbox", editor)).toHaveValue("Draft B");
+        expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(screen.getByRole("button", preview)).toBeVisible();
+        expect(sends).toHaveLength(1);
+      },
+    );
 
     it.each([undefined, false])(
       "does not release an old or unavailable Claude terminal handover (%s)",
@@ -1184,44 +1942,116 @@ describe("desktop embedded conversation", () => {
       expect(release).not.toHaveBeenCalled();
     });
 
-    it("checks only the original receipt when the return to terminal response is lost", async () => {
-      const release = vi.fn(async (_body: ManagedActionBody) => ({
-        status: 504,
-        body: { error: "outcome_unknown", controlOutcome: "unknown" },
-      }));
-      let correct = false;
-      const receipt = vi.fn(async () => {
-        const { sessionId, requestId, expectedRevision } = release.mock.calls[0]![0];
-        return {
-          status: 200,
-          body: {
-            found: true,
-            requestId,
-            sessionId,
-            operation: "release",
-            executionMode: "claude-managed",
-            runtimeBootId: "runtime",
-            expectedRevision: correct ? expectedRevision : 6,
-            status: "accepted",
-            completionObserved: false,
-            ack: { accepted: true, completed: true, requestId, sessionId },
-          },
+    it("automatically reconciles only the original receipt without a manual check button when return to terminal response is lost", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const release = vi.fn(async (_body: ManagedActionBody) => ({
+          status: 504,
+          body: { error: "outcome_unknown", controlOutcome: "unknown" },
+        }));
+        let correct = false;
+        const receipt = vi.fn(async () => {
+          const { sessionId, requestId, expectedRevision } = release.mock.calls[0]![0];
+          return {
+            status: 200,
+            body: {
+              found: true,
+              requestId,
+              sessionId,
+              operation: "release",
+              executionMode: "claude-managed",
+              runtimeBootId: "runtime",
+              expectedRevision: correct ? expectedRevision : 6,
+              status: "accepted",
+              completionObserved: false,
+              ack: { accepted: true, completed: true, requestId, sessionId },
+            },
+          };
+        });
+        await returnToTerminal(true, release, receipt);
+        fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
+
+        // No manual check button; automatic receipt check runs for the original request ID.
+        await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
+        expect(screen.getByText("交还结果未确认")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "核对交还结果" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
+        expect(release).toHaveBeenCalledTimes(1);
+
+        // Next automatic poll confirms the original request without re-sending release.
+        correct = true;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_000);
+        });
+        expect(await screen.findByText("已交还终端")).toBeVisible();
+        const path = `requests/${release.mock.calls[0]![0].requestId}`;
+        expect(receipt.mock.calls).toEqual([[path], [path]]);
+        expect(release).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("projects host idle reconciliation phases in Slot B on cold open while keeping composer controls enabled and omitting retry without the original draft", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const unconfirmedReconciliation: NonNullable<Live["reconciliation"]> = {
+          phase: "unconfirmed",
         };
-      });
-      await returnToTerminal(true, release, receipt);
-      fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
-      const check = await screen.findByRole("button", { name: "核对交还结果" });
-      await waitFor(() => expect(check).toBeEnabled());
-      expect(receipt).not.toHaveBeenCalled();
-      await act(async () => fireEvent.click(check));
-      expect(screen.getByText("交还结果未确认")).toBeVisible();
-      expect(release).toHaveBeenCalledTimes(1);
-      correct = true;
-      await act(async () => fireEvent.click(check));
-      expect(await screen.findByText("已交还终端")).toBeVisible();
-      const path = `requests/${release.mock.calls[0]![0].requestId}`;
-      expect(receipt.mock.calls).toEqual([[path], [path]]);
-      expect(release).toHaveBeenCalledTimes(1);
+        const initial: Live = {
+          ...live(),
+          status: "idle",
+          sendEnabled: true,
+          reconciliation: { phase: "reconciling" },
+        };
+        const { patch } = await open(initial, "zh-CN", false);
+
+        // Controls stay enabled immediately and no Retry button appears on a cold-opened peer.
+        const input = screen.getByRole("textbox");
+        expect(input).toBeEnabled();
+        fireEvent.change(input, { target: { value: "Peer can still type" } });
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+
+        // Silent before 300ms, then shows 核对中 at 300ms with zero buttons in Slot B.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(150);
+        });
+        expect(screen.getByText("核对中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+
+        // Host transitions idle reconciliation phase -> unconfirmed.
+        act(() => {
+          patch({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: unconfirmedReconciliation,
+          });
+        });
+        expect(await screen.findByText("结果未确认")).toBeVisible();
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+
+        // Host clears reconciliation with null -> Slot B collapses automatically.
+        act(() => {
+          patch({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: null,
+          });
+        });
+        await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([

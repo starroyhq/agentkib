@@ -10,6 +10,7 @@ import {
   type SessionProviderCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
+import { hasManagedPreparedSettings } from "./agents/session-model-settings";
 
 /** A displayed model is scoped evidence, with no permission to use it as a write selection. */
 export function useComposerModelDisplay({
@@ -57,6 +58,15 @@ export function useComposerModelDisplay({
     access?.status === "approved" &&
     access.device?.accessMode === "full" &&
     access.device.advancedControl === true;
+  // A resolved managed settings read without model evidence clears the previous owner's label.
+  const unconfirmedManagedModel =
+    catalog?.available &&
+    catalog.applicationStatus === "pending" &&
+    hasManagedPreparedSettings(catalog) &&
+    !catalog.current.modelId &&
+    !catalog.selected?.modelId &&
+    !catalog.historicalSettings?.modelId &&
+    !catalog.defaults.modelId;
   const authorizedDisplay = useRef<
     | {
         client: WebClient;
@@ -68,17 +78,22 @@ export function useComposerModelDisplay({
   >(undefined);
   useEffect(() => {
     const previous = authorizedDisplay.current;
-    if (allowed) authorizedDisplay.current = { client, access, sessionId, agent };
-    else {
+    if (allowed) {
+      authorizedDisplay.current = { client, access, sessionId, agent };
+      if (unconfirmedManagedModel) forgetSessionModelDisplay(client, access, sessionId, agent);
+    } else {
       if (denied) forgetSessionModelDisplay(client, access, sessionId, agent);
       if (previous?.client === client && previous.sessionId === sessionId)
         forgetSessionModelDisplay(client, previous.access, sessionId, previous.agent);
       authorizedDisplay.current = undefined;
     }
-  }, [access, agent, allowed, client, denied, sessionId]);
-  const cached = allowed ? readSessionModelDisplay(client, access, sessionId, agent) : undefined;
+  }, [access, agent, allowed, client, denied, sessionId, unconfirmedManagedModel]);
+  const cached =
+    allowed && !unconfirmedManagedModel
+      ? readSessionModelDisplay(client, access, sessionId, agent)
+      : undefined;
   const preservesCache = holdCache && !!cached;
-  const id = observed?.modelId;
+  const id = unconfirmedManagedModel ? undefined : observed?.modelId;
   const option = findOption(id);
   const name = observed?.name ?? option?.name;
   const effort = observed?.effort;
@@ -129,7 +144,10 @@ export function useComposerModelDisplay({
     !!id ||
     !!cached;
   return {
-    displayFallback: sessionModelDisplayFallback(historicalDisplay, cached, defaults, holdCache),
+    canShowDefaultModel: !denied && !unconfirmedManagedModel,
+    displayFallback: unconfirmedManagedModel
+      ? undefined
+      : sessionModelDisplayFallback(historicalDisplay, cached, defaults, holdCache),
     retainedEffortOptions: cached?.effortOptions,
     canBrowseModelSettings:
       !denied && modelVisible && (reservesSlot || settingsReadable || !!cached),

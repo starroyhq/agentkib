@@ -39,6 +39,7 @@ export type ClaudeRecord = {
   terminalHandoverLeaseId?: string;
   terminalHandoverInstanceId?: string;
   terminalHandoverAt?: string;
+  terminalHandoverTranscript?: string;
   terminalAutoAdoptedAt?: string;
   released: boolean;
   fresh: boolean;
@@ -53,7 +54,7 @@ export type ClaudeRecord = {
 
 export type ClaudeAdoptionTarget = Pick<
   ClaudeRecord,
-  "workspaceId" | "workspace" | "nativeId" | "fingerprint"
+  "workspaceId" | "workspace" | "nativeId" | "fingerprint" | "terminalHandoverTranscript"
 >;
 
 export function claudeAdoptedRecord(
@@ -90,6 +91,7 @@ export function claudeAdoptedRecord(
     terminalHandoverLeaseId: existing?.terminalHandoverLeaseId,
     terminalHandoverInstanceId: existing?.terminalHandoverInstanceId,
     terminalHandoverAt: existing?.terminalHandoverAt,
+    terminalHandoverTranscript: target.terminalHandoverTranscript,
     ...(existing?.terminalAutoAdoptedAt
       ? { terminalAutoAdoptedAt: existing.terminalAutoAdoptedAt }
       : {}),
@@ -236,6 +238,9 @@ export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
     (row.terminalHandoverInstanceId !== undefined &&
       (typeof row.terminalHandoverInstanceId !== "string" ||
         !uuidPattern.test(row.terminalHandoverInstanceId))) ||
+    (row.terminalHandoverTranscript !== undefined &&
+      (typeof row.terminalHandoverTranscript !== "string" ||
+        !path.isAbsolute(row.terminalHandoverTranscript))) ||
     (row.terminalHandoverAt !== undefined &&
       (typeof row.terminalHandoverAt !== "string" ||
         !Number.isFinite(Date.parse(row.terminalHandoverAt)))) ||

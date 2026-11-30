@@ -8,7 +8,7 @@ import {
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
-import type { ComponentProps, ComponentType, ReactNode } from "react";
+import { useRef, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { SessionActivities } from "../../session-activities";
@@ -18,6 +18,7 @@ import {
   BasicSessionComposer,
   SessionDetailComposerNotices,
   SessionDetailReadOnlyFooter,
+  noticeHandledExternally,
 } from "../../session-detail-composer";
 import { SessionDetailHeader } from "../../session-detail-header";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
@@ -65,6 +66,8 @@ type ReaderSession = ReadState["session"] &
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
     runSessionAction?: (action: SessionAction) => Promise<unknown>;
+    canRetryNotDispatchedAction?: boolean;
+    retryNotDispatchedAction?: () => Promise<unknown>;
     blocksOutcome?: (action: SessionAction) => boolean;
     refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
     forkContinuation?: () => Promise<unknown>;
@@ -105,6 +108,7 @@ type SessionReaderProps = {
   Composer: ComponentType<{
     connectionStatusInBanner: boolean;
     connectionNoticeInToolbar?: boolean;
+    retryRef?: { current: (() => Promise<unknown> | void) | null };
   }>;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
 };
@@ -197,6 +201,7 @@ export function SessionReader({
       (notice === "notDispatched" && session.noticeSource === "send" && !noticeReason))
       ? selectedLive?.turnStartError
       : null;
+  const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
   if (!access || !selected) return null;
   const composerSurface = sessionComposerSurface(current, access);
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
@@ -207,6 +212,47 @@ export function SessionReader({
     noticeReason,
     actionUnavailableReason: session.actionUnavailableReason,
   });
+  const noticeExternallyHandled = noticeHandledExternally({
+    agent: current?.agent,
+    accessMode: access.device?.accessMode,
+    live: selectedLive,
+    notice,
+    noticeSource: session.noticeSource,
+    noticeReason,
+    hasSeparateBanner: !!banner,
+  });
+  const slotNotDispatched =
+    !turnStartError &&
+    !codexFollowUnavailable &&
+    notice === "notDispatched" &&
+    noticeReason !== "antigravity-acp-disabled" &&
+    !noticeExternallyHandled;
+  const slotNotDispatchedIsSend =
+    session.noticeSource === "send" ||
+    session.noticeSource === "steer" ||
+    session.noticeSource === "queue-add";
+  const slotNotDispatchedText =
+    slotNotDispatched && (session.actionUnavailableReason || noticeReason)
+      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+      : slotNotDispatched && slotNotDispatchedIsSend
+        ? t.notDispatched
+        : undefined;
+  const retryNotDispatched =
+    slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
+      ? async () => {
+          await session.retryNotDispatchedAction?.();
+        }
+      : slotNotDispatched && session.noticeSource === "send"
+        ? async () => {
+            if (composerSurface === "managed") await retrySendRef.current?.();
+            else if (composerSurface === "basic") await control("send");
+          }
+        : undefined;
+  const slotUncertain =
+    !turnStartError &&
+    notice === "uncertain" &&
+    !session.selectedOutcomes?.length &&
+    !noticeExternallyHandled;
   return (
     <ArtifactWorkspace
       browser={
@@ -283,27 +329,37 @@ export function SessionReader({
           />
         }
         composer={
-          <>
-            <SessionUnavailableSlot
-              sessionId={selected}
-              access={access}
-              live={selectedLive}
-              capabilities={session.capabilities}
-              client={client}
-              online={online}
-              controlReady={session.controlReady}
-              busy={busy}
-              locale={locale}
-              bannerReconcileOutcome={banner?.reconcileOutcome === true}
-              notice={notice}
-              noticeReason={noticeReason}
-              actionUnavailableReason={session.actionUnavailableReason}
-              blocksOutcome={session.blocksOutcome}
-              revision={selectedLive?.revision}
-              fork={session.forkContinuation}
-              refresh={() => session.refresh(true, true)}
-              runSessionAction={session.runSessionAction}
-            />
+          <div className="relative flex flex-col gap-2">
+            <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
+              <SessionUnavailableSlot
+                sessionId={selected}
+                access={access}
+                live={selectedLive}
+                capabilities={session.capabilities}
+                client={client}
+                online={online}
+                controlReady={session.controlReady}
+                busy={busy}
+                locale={locale}
+                bannerReconcileOutcome={banner?.reconcileOutcome === true}
+                notice={notice}
+                noticeReason={noticeReason}
+                actionUnavailableReason={session.actionUnavailableReason}
+                selectedOutcomes={session.selectedOutcomes}
+                canContinueOutcome={session.canContinueOutcome}
+                continueOutcome={session.continueOutcome}
+                notDispatchedText={slotNotDispatchedText}
+                notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
+                showNotDispatched={slotNotDispatched}
+                showUncertain={slotUncertain}
+                onRetrySend={retryNotDispatched}
+                blocksOutcome={session.blocksOutcome}
+                revision={selectedLive?.revision}
+                fork={session.forkContinuation}
+                refresh={() => session.refresh(true, true)}
+                runSessionAction={session.runSessionAction}
+              />
+            </div>
             <SessionDetailComposerNotices
               agent={current?.agent}
               accessMode={access.device?.accessMode}
@@ -327,9 +383,11 @@ export function SessionReader({
                   ? "notDispatched"
                   : codexFollowUnavailable && notice === "notDispatched"
                     ? undefined
-                    : notice === "uncertain" && session.selectedOutcomes?.length
+                    : slotNotDispatched || slotUncertain
                       ? undefined
-                      : notice
+                      : notice === "uncertain" && session.selectedOutcomes?.length
+                        ? undefined
+                        : notice
               }
               noticeSource={session.noticeSource}
               noticeReason={turnStartError?.reason ?? noticeReason}
@@ -352,6 +410,7 @@ export function SessionReader({
                   !!banner && (!composerBanner || banner.reconcileOutcome === true)
                 }
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
+                retryRef={retrySendRef}
                 key={selected}
               />
             ) : composerSurface === "basic" ? (
@@ -439,7 +498,7 @@ export function SessionReader({
                 }
               />
             )}
-          </>
+          </div>
         }
       />
     </ArtifactWorkspace>

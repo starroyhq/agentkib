@@ -204,7 +204,7 @@ describe("composer drafts across connection changes", () => {
     expectNoDispatch();
   });
 
-  it("keeps a pending or unconfirmed send locked until a not-dispatched outcome allows offline editing", async () => {
+  it("unlocks editing immediately after an in-flight send settles as unconfirmed while staying offline", async () => {
     const pending = deferred<boolean | undefined>();
     doubles.control.mockReturnValueOnce(pending.promise);
     const { input, form, rerender } = renderComposer();
@@ -218,7 +218,7 @@ describe("composer drafts across connection changes", () => {
     await act(async () => pending.resolve(undefined));
     doubles.session.notice = "uncertain";
     rerender(<SessionComposer />);
-    expect(input).toBeDisabled();
+    expect(input).toBeEnabled();
     attemptSend(input, form);
     expect(doubles.control).toHaveBeenCalledTimes(1);
     doubles.session.notice = "notDispatched";

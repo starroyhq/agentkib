@@ -521,7 +521,7 @@ describe("SessionHubPage", () => {
     hub = { ...hub, selected: readable, selectedWorkspace: workspace };
     vi.mocked(api.sessionEvents).mockRejectedValueOnce(new Error("History could not be read"));
     render(sessionSurface());
-    expect(await screen.findByRole("alert")).toHaveTextContent("Action incomplete");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Action not completed");
     expect(screen.queryByText("History could not be read")).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });

@@ -27,6 +27,15 @@ import { answerRequestBody } from "./interaction-model";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
 
+export interface OutcomeDraftItems {
+  resourceSelections: readonly symbol[];
+  historyReferences: readonly ResolvedHistoryReference[];
+}
+
+export interface OutcomeDraftPayload extends OutcomeDraftItems {
+  attachmentIds: readonly string[];
+}
+
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
@@ -120,7 +129,7 @@ export function isWaitingForOwnerAcknowledgement(
 }
 
 export function clearNoticeOnHealthyRefresh<
-  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: ControlKind },
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
 >(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
   const clear =
     previous.notice === "uncertain" ||
@@ -179,7 +188,13 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
-  keepOutcomeDraft: (sessionId: string, requestId: string, scope: string, text?: string) => void;
+  keepOutcomeDraft: (
+    sessionId: string,
+    requestId: string,
+    scope: string,
+    text?: string,
+    payload?: OutcomeDraftPayload,
+  ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
@@ -252,6 +267,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     extra?: {
       attachmentIds?: string[];
       resourceIds?: string[];
+      resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
       nativeDecision?: unknown;
       answerNotes?: Record<string, string>;
@@ -281,6 +297,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const command = kind === "send" ? extra?.command : undefined;
     const prompt = kind === "send" && command === undefined ? extra?.prompt : undefined;
     const text = command ?? prompt ?? message.trim();
+    const historyReferences =
+      command === undefined && prompt === undefined ? historyReferencesValue.current : [];
     const messageLimit = sessionMessageLimit(
       access.messageTextLimitBytes,
       live.messageTextLimitBytes,
@@ -298,7 +316,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               !!extra?.attachmentIds?.length ||
               !!extra?.resourceIds?.length
             : !isValidMessage(
-                historyMessageText(message, historyReferencesValue.current),
+                historyMessageText(message, historyReferences),
                 !!extra?.attachmentIds?.length,
                 messageLimit,
               )))
@@ -390,12 +408,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           (extra.resourceIds?.length && !checked?.features.context?.available) ||
           (extra.requiresGoal && !canSubmitGoalDraft(checked))
         ) {
-          if (
-            blocksOutcome(id, kind) ||
-            liveValue.current?.status === "outcome-unknown" ||
-            liveValue.current?.reason === "control-outcome-unconfirmed" ||
-            checked?.reason === "control-outcome-unconfirmed"
-          ) {
+          if (blocksOutcome(id, kind)) {
             if (g === generation.current && selection.current === id) {
               refreshRequired.current = true;
               setControlReady(false);
@@ -417,6 +430,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
               requestId,
               scope,
               command === undefined ? message || text : undefined,
+              {
+                attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
+                resourceSelections: extra?.resourceSelections ?? [],
+                historyReferences,
+              },
             );
           durablePending.current = readPending(scope);
         } catch {
@@ -431,12 +449,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         ...(kind === "send"
           ? {
               text,
-              ...(command === undefined &&
-              prompt === undefined &&
-              historyReferencesValue.current.length
-                ? {
-                    historyReferences: historyReferencesValue.current.map((item) => item.reference),
-                  }
+              ...(historyReferences.length
+                ? { historyReferences: historyReferences.map((item) => item.reference) }
                 : {}),
               ...(extra?.attachmentIds?.length ? { attachmentIds: extra.attachmentIds } : {}),
               ...(extra?.resourceIds?.length ? { resourceIds: extra.resourceIds } : {}),

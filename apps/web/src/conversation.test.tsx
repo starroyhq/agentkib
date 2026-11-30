@@ -32,6 +32,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  subscribePending,
   catalogCopy,
   webLayoutCopy,
 } from "@agentkib/session-ui";
@@ -1449,6 +1450,7 @@ describe("history pagination refresh compatibility", () => {
     });
 
     await waitFor(() => expect(view.result.current.page?.events[0]?.id).toBe("first-history"));
+    expect(view.result.current.selectedOutcomes).toMatchObject([{ requestId }]);
     expect(view.result.current.canSend).toBe(true);
     await act(async () => {
       pending.resolve({ found: false, requestId });
@@ -2525,6 +2527,7 @@ describe("event-driven refresh completion", () => {
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
       });
       await waitFor(() => expect(view.result.current.sessions[1].title).toBe("Updated elsewhere"));
+      expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2583,6 +2586,7 @@ describe("event-driven refresh completion", () => {
         revision: 2,
       });
       expect(view.result.current.error).toBe(false);
+      expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.canSend).toBe(true);
       expect(readPending(pendingScope("", "local"))).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2667,6 +2671,7 @@ describe("event-driven refresh completion", () => {
       await refreshing;
     });
     emitSession(streams.get("first")!, 2, "state", { revision: 2 });
+    expect(view.result.current.notice).toBe("uncertain");
     expect(view.result.current.canSend).toBe(true);
     expect(events).toHaveBeenCalledTimes(readsAfterAutomaticRecovery);
     expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
@@ -2879,10 +2884,13 @@ describe("session refresh ownership", () => {
       expect(view.result.current.canSend).toBe(true);
       await act(async () => view.result.current.choose("first"));
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh());
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       await act(async () => view.result.current.refresh(true));
       expect(view.result.current.canSend).toBe(true);
+      expect(view.result.current.selectedOutcomes).toHaveLength(durable ? 1 : 0);
       expect(readPending(scope)).toEqual(pending);
       expect(requests.mock.calls.filter(([path]) => path === "send")).toHaveLength(1);
     },
@@ -4150,6 +4158,250 @@ async function quoteHistoryResult(title = "Read-only history") {
   await screen.findByTitle("Reference added to the current draft");
 }
 describe("history references through the shared conversation provider", () => {
+  it.each([false, true])(
+    "preserves reselected draft items when an earlier send settles (reader remount: %s)",
+    async (remount) => {
+      const independent = {
+        ...historyReference,
+        title: "Independent history item",
+        reference: { ...historyReference.reference, recordId: "independent" },
+      };
+      const { client, request, sessions, bridge } = historyFixture({
+        references: [historyReference, independent],
+      });
+      sessions[0].agent = "codex";
+      const original = request.getMockImplementation()!;
+      const sends: Array<{ requestId: string }> = [];
+      const resource = { id: "resource", kind: "file", name: "workspace.md", available: true };
+      const sendRequested = deferred<void>();
+      const sendResponse = deferred<never>();
+      const receiptReturned = deferred<void>();
+      let catalogReturned: ReturnType<typeof deferred<void>> | undefined;
+      let settled = false;
+      let uploads = 0;
+      vi.mocked(bridge.uploadAttachment).mockImplementation(async (_sessionId, file) => ({
+        id: `attachment-${++uploads}`,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "v1",
+      }));
+      request.mockImplementation(async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        const route = path.split("?")[0];
+        if (route === "access") {
+          const access = (await original(path, body, signal)) as Awaited<
+            ReturnType<WebClient["access"]>
+          >;
+          return {
+            ...access,
+            device: {
+              ...access.device,
+              accessMode: "full",
+              advancedControl: true,
+              attachments: true,
+            },
+          } as T;
+        }
+        if (route === "codex/capabilities" || route === "managed/capabilities")
+          return {
+            sessionId: "first",
+            executionMode: "codex-managed",
+            status: "idle",
+            features: { context: { available: true }, attachments: { available: true } },
+          } as T;
+        if (route === "codex/context-options")
+          return { sessionId: "first", revision: 1, resources: [resource], available: true } as T;
+        if (route === "send") {
+          sends.push(body as { requestId: string });
+          sendRequested.resolve(undefined);
+          return sendResponse.promise;
+        }
+        if (route === `requests/${sends[0]?.requestId}`) {
+          if (settled) receiptReturned.resolve(undefined);
+          return {
+            found: settled,
+            requestId: sends[0].requestId,
+            ...(settled && {
+              sessionId: "first",
+              operation: "send",
+              status: "accepted",
+              completionObserved: true,
+            }),
+          } as T;
+        }
+        const response = await original(path, body, signal);
+        if (route === "catalog") catalogReturned?.resolve(undefined);
+        return response as T;
+      });
+      function whenRendered<T>(read: () => T | null): Promise<T> {
+        return new Promise((resolve) => {
+          const observer = new MutationObserver(check);
+          function check() {
+            const value = read();
+            if (value === null) return;
+            observer.disconnect();
+            resolve(value);
+          }
+          observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+          check();
+        });
+      }
+      async function pickReference(title = historyReference.title!) {
+        fireEvent.click(screen.getAllByRole("button", { name: "Search conversation content" })[0]);
+        const query = screen.getByRole<HTMLInputElement>("textbox", {
+          name: "Search messages and tool records",
+        });
+        fireEvent.change(query, { target: { value: "private" } });
+        const form = query.form!;
+        await whenRendered(() => {
+          const submit = within(form).queryByRole<HTMLButtonElement>("button", { name: "Search" });
+          return submit && !submit.disabled ? submit : null;
+        });
+        fireEvent.submit(form);
+        const hit = await whenRendered(() =>
+          screen.queryByRole("button", { name: new RegExp(title) }),
+        );
+        fireEvent.click(hit);
+        await whenRendered(() => screen.queryByRole("region", { name: "Source" }));
+        fireEvent.click(screen.getByRole("button", { name: "Reference in current conversation" }));
+        await whenRendered(() => screen.queryByTitle("Reference added to the current draft"));
+        fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+      }
+      async function pickResource() {
+        fireEvent.click(screen.getByRole("button", { name: "Add context" }));
+        const add = within(
+          await whenRendered(() => screen.queryByRole("dialog", { name: "Add context" })),
+        );
+        fireEvent.click(add.getByRole("button", { name: "Files and folders" }));
+        fireEvent.click(
+          await whenRendered(() => add.queryByRole("checkbox", { name: /workspace\.md/ })),
+        );
+        fireEvent.click(add.getByRole("button", { name: "Done" }));
+      }
+      const editorOptions = { name: "Send a message" };
+      const editor = () => screen.getByRole("textbox", editorOptions);
+      const references = () => screen.getByRole("region", { name: "History references" });
+      const removeResource = { name: /Remove.*workspace\.md/ };
+      const previewAttachment = { name: /Preview attachment.*same\.png/i };
+      async function pickAttachment() {
+        fireEvent.paste(editor(), {
+          clipboardData: { files: [new File(["same bytes"], "same.png", { type: "image/png" })] },
+        });
+        await whenRendered(() => screen.queryByRole("button", previewAttachment));
+      }
+      const onSessionChange = vi.fn();
+      const conversation = (refreshRevision: number) => (
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={onSessionChange}
+          refreshRevision={refreshRevision}
+        />
+      );
+      const view = render(conversation(0));
+      await whenRendered(() => screen.queryByText("first history"));
+      await pickReference();
+      await pickResource();
+      await pickAttachment();
+      fireEvent.change(editor(), { target: { value: "Draft A" } });
+      const send = await whenRendered(() => {
+        const button = screen.queryByRole<HTMLButtonElement>("button", { name: "Send" });
+        return button && !button.disabled ? button : null;
+      });
+      await act(async () => {
+        fireEvent.click(send);
+        await sendRequested.promise;
+      });
+      const scope = pendingScope("", "local");
+      expect(readPending(scope).map(({ requestId }) => requestId)).toEqual([sends[0]?.requestId]);
+      expect(sends).toEqual([
+        expect.objectContaining({
+          text: "Draft A",
+          historyReferences: [historyReference.reference],
+          resourceIds: [resource.id],
+          attachmentIds: ["attachment-1"],
+        }),
+      ]);
+      const detached = whenRendered(() => {
+        const input = screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions);
+        return input &&
+          !input.disabled &&
+          !screen.queryByRole("region", { name: "History references" }) &&
+          !screen.queryByRole("button", removeResource) &&
+          !screen.queryByRole("button", previewAttachment)
+          ? true
+          : null;
+      });
+      await act(async () => {
+        sendResponse.reject(new ApiError(504, "outcome_unknown", "unknown"));
+      });
+      await detached;
+      expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+
+      fireEvent.change(editor(), { target: { value: "Draft B" } });
+      await pickReference();
+      await pickResource();
+      await pickAttachment();
+      expect(references()).toHaveTextContent("Read-only history");
+      expect(screen.getByRole("button", removeResource)).toBeVisible();
+
+      if (remount) {
+        await pickReference(independent.title);
+        // A transient metadata-only catalog entry removes the reader, but the same
+        // session and history-search scope remain selected in the controller.
+        async function refreshCatalog(
+          availability: "readable" | "metadata-only",
+          revision: number,
+        ) {
+          const returned = deferred<void>();
+          const reader = whenRendered(() => {
+            const input = screen.queryByRole("textbox", editorOptions);
+            return !!input === (availability === "readable") ? true : null;
+          });
+          catalogReturned = returned;
+          sessions[0].availability = availability;
+          view.rerender(conversation(revision));
+          await act(async () => {
+            await returned.promise;
+          });
+          await reader;
+          catalogReturned = undefined;
+        }
+        await refreshCatalog("metadata-only", 1);
+        expect(readPending(scope)).toHaveLength(1);
+        await refreshCatalog("readable", 2);
+        // Resources and uploads belong to the mounted composer. Reselect them
+        // before releasing the older receipt.
+        expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", previewAttachment)).not.toBeInTheDocument();
+        await pickResource();
+        await pickAttachment();
+      }
+      const receiptApplied = deferred<void>();
+      const unsubscribe = subscribePending(() => {
+        if (!readPending(scope).length) receiptApplied.resolve(undefined);
+      });
+      try {
+        settled = true;
+        await act(async () => {
+          publishSessionInvalidation(client, "first", ["receipts"]);
+          await receiptReturned.promise;
+          await receiptApplied.promise;
+        });
+      } finally {
+        unsubscribe();
+      }
+      expect(sends).toHaveLength(1);
+      expect(editor()).toHaveValue("Draft B");
+      if (remount) expect(references()).toHaveTextContent(independent.title);
+      expect(screen.getByRole("button", removeResource)).toBeVisible();
+      expect(screen.getByRole("button", previewAttachment)).toBeVisible();
+      expect(uploads).toBe(remount ? 3 : 2);
+      expect(references()).toHaveTextContent("Read-only history");
+    },
+  );
+
   it.each([
     {
       name: "CRLF before the selected line",

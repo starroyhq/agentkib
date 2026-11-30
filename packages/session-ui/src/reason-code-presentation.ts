@@ -28,7 +28,7 @@ interface ReasonCodeEntry {
 export const UNKNOWN_REASON_PHRASE: LocalizedText = {
   "zh-CN": "操作未完成",
   "zh-Hant": "操作未完成",
-  "en-US": "Action incomplete",
+  "en-US": "Action not completed",
   "ja-JP": "操作を完了できませんでした",
 };
 

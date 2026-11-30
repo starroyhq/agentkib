@@ -27,7 +27,7 @@ describe("session display state", () => {
         ...compacting,
         live: { ...compacting.live, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果待确认");
+    ).toBe("结果未确认");
     expect(
       sessionDisplayState({
         ...compacting,
@@ -55,13 +55,13 @@ describe("session display state", () => {
     };
     expect(sessionDisplayState(settings)).toMatchObject({ label: "", reason: "" });
     expect(sessionDisplayState({ ...settings, online: false }).label).toBe("已断线");
-    expect(sessionDisplayState({ ...settings, notice: "uncertain" }).label).toBe("结果待确认");
+    expect(sessionDisplayState({ ...settings, notice: "uncertain" }).label).toBe("结果未确认");
     expect(
       sessionDisplayState({
         ...settings,
         live: { ...settings.live!, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果待确认");
+    ).toBe("结果未确认");
     expect(
       sessionDisplayState({
         ...settings,
@@ -73,13 +73,13 @@ describe("session display state", () => {
           features: { send: { available: true } },
         },
       }).label,
-    ).toBe("结果待确认");
+    ).toBe("结果未确认");
     expect(
       sessionDisplayState({
         ...settings,
         live: { ...settings.live!, status: "outcome-unknown" },
       }).label,
-    ).toBe("结果待确认");
+    ).toBe("结果未确认");
   });
   it("never describes SSE alone as controllable", () => {
     expect(
@@ -100,7 +100,7 @@ describe("session display state", () => {
         online: false,
         live: { ...state.live!, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果待确认");
+    ).toBe("结果未确认");
   });
   it("does not present stale approval as currently actionable offline", () => {
     expect(

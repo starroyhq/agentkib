@@ -259,3 +259,25 @@ function reportTime(value: unknown) {
   const date = typeof value === "string" ? new Date(value) : undefined;
   return date && Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
+
+/** Native result usage is aggregate consumption, unlike the live context occupancy report. */
+export function claudeTurnTokens(usage: Record<string, unknown> | null): number | null {
+  if (
+    !usage ||
+    !Number.isSafeInteger(usage.input_tokens) ||
+    !Number.isSafeInteger(usage.output_tokens)
+  )
+    return null;
+  let total = 0;
+  for (const key of [
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+  ]) {
+    const value = usage[key] ?? 0;
+    if (!Number.isSafeInteger(value) || Number(value) < 0) return null;
+    total += Number(value);
+  }
+  return Number.isSafeInteger(total) ? total : null;
+}

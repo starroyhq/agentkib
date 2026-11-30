@@ -5,11 +5,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ClaudeHostStateStore,
-  claudeTurnTokens,
   scheduleRequiresReconcile,
   type ClaudeHostGoal,
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudeTurnTokens } from "../../../packages/backend/src/agents/claude/claude-context-usage";
+import {
+  commitClaudeSettings,
+  displayNativeHandoverModel,
+} from "../../../packages/backend/src/agents/claude/claude-handover-model-state";
 import { resumeClaudeScheduleQueue } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
@@ -36,6 +40,32 @@ async function fixture() {
   const store = new ClaudeHostStateStore(directory, randomUUID());
   return { directory, sessionId, store };
 }
+
+it("only accepts native model evidence from a new turn in the current setting generation", async () => {
+  const { directory, sessionId, store } = await fixture();
+  store.importTerminalHandover(sessionId, { permissionMode: "plan" }, [], undefined);
+  const old = store.read(sessionId).nativeHandoverModel!;
+  expect(store.confirmNativeHandoverModel(sessionId, old.generation, "A", "model-a")).toBe(true);
+  expect(displayNativeHandoverModel(store.read(sessionId))).toBe("model-a");
+  store.update(sessionId, (state) => commitClaudeSettings(state, { model: "model-b" }, "A", false));
+  store.update(sessionId, (state) => commitClaudeSettings(state, {}, "B", true));
+
+  const restarted = new ClaudeHostStateStore(directory, randomUUID());
+  const current = restarted.read(sessionId).nativeHandoverModel!;
+  expect(current).toMatchObject({ baselineTurnId: "B" });
+  expect(displayNativeHandoverModel(restarted.read(sessionId))).toBeNull();
+  expect(restarted.confirmNativeHandoverModel(sessionId, old.generation, "A", "model-a")).toBe(
+    false,
+  );
+  expect(restarted.confirmNativeHandoverModel(sessionId, current.generation, "B", "model-b")).toBe(
+    false,
+  );
+  expect(restarted.confirmNativeHandoverModel(sessionId, current.generation, "C", "model-c")).toBe(
+    true,
+  );
+  expect(restarted.read(sessionId).settings.model).toBeUndefined();
+  expect(displayNativeHandoverModel(restarted.read(sessionId))).toBe("model-c");
+});
 function goal(overrides: Partial<ClaudeHostGoal> = {}): ClaudeHostGoal {
   return {
     id: randomUUID(),

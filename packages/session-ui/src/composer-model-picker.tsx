@@ -442,6 +442,7 @@ export function ComposerModelPicker({
   const fastWritable = tierWritable && fastSupported;
   const effortWritable =
     writable && !fallback && !retainedScale && settings?.writable.effort?.available;
+  const effortNeedsModel = settings?.writable.effort?.reason === "native-model-unconfirmed";
   const restoresDefaults = settings?.writable.restoreDefaults?.available === true;
   const clearsEffort = !restoresDefaults && clearEffort && !!selection?.effort;
   const resetLabel = clearsEffort ? copy.useDefaultEffort : copy.reset;
@@ -724,7 +725,7 @@ export function ComposerModelPicker({
                                 item.serviceTierIds?.length
                               )
                                 setPage("effort");
-                              if (model?.id === item.id) return;
+                              if (model?.id === item.id && !effortNeedsModel) return;
                               if (nativeVariants) {
                                 void change({ model: item.id });
                                 return;
@@ -734,7 +735,7 @@ export function ComposerModelPicker({
                               void change({
                                 model: item.id,
                                 // A default effort stays the default of the model chosen.
-                                ...(settings.writable.effort?.available &&
+                                ...((settings.writable.effort?.available || effortNeedsModel) &&
                                 !followsDefault &&
                                 !item.efforts?.includes(selection?.effort ?? "") &&
                                 (nextEffort !== undefined || clearEffort || !effortDefault)

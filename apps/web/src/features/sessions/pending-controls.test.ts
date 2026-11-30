@@ -21,10 +21,15 @@ describe("pending Codex identities", () => {
       const identity = { requestId: crypto.randomUUID(), sessionId: "session", kind };
       rememberPending(scope, identity);
       expect(readPending(scope)).toEqual([{ ...identity, createdAt: expect.any(Number) }]);
-      expect(() => rememberPending(scope, { ...identity, requestId: crypto.randomUUID() })).toThrow(
-        "control_outcome_unconfirmed",
-      );
+      expect(() => rememberPending(scope, identity)).toThrow("control_outcome_unconfirmed");
+      const next = { ...identity, requestId: crypto.randomUUID() };
+      rememberPending(scope, next);
+      expect(readPending(scope)).toEqual([
+        { ...identity, createdAt: expect.any(Number) },
+        { ...next, createdAt: expect.any(Number) },
+      ]);
       forgetPending(scope, identity.requestId);
+      forgetPending(scope, next.requestId);
       expect(readPending(scope)).toEqual([]);
       rememberPending(scope, { ...identity, kind: "send" });
       expect(readPending(scope)[0].kind).toBe("send");
@@ -65,6 +70,7 @@ describe("pending Codex identities", () => {
     expect(sessionStorage.getItem(scope)).not.toContain("never store");
     forgetPending(scope, identity.requestId);
     expect(readPending(scope)).toMatchObject([{ requestId: next.requestId }]);
+    expect(() => rememberPending(scope, next)).toThrow("control_outcome_unconfirmed");
   });
   it("permits native reconciliation while preserving an unknown send identity", () => {
     const scope = pendingScope("", "device");
@@ -134,6 +140,7 @@ describe("pending Codex identities", () => {
       const nextStop = { ...retained, requestId: crypto.randomUUID() };
       rememberPending(scope, nextStop);
       expect(readPending(scope)).toMatchObject([retained, next, nextStop]);
+      expect(() => rememberPending(scope, retained)).toThrow("control_outcome_unconfirmed");
     } finally {
       unsubscribe();
     }

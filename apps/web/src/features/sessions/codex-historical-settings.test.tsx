@@ -173,9 +173,7 @@ it("retains a scoped model and Fast setting when an unconfirmed settings write o
   fireEvent.click(entry);
   const dialog = within(await screen.findByRole("dialog"));
   expect(dialog.getByRole("button", { name: "Reset default model" })).toBeDisabled();
-  expect(
-    screen.getAllByText("Settings outcome needs checking. Wait before retrying."),
-  ).toHaveLength(1);
+  expect(screen.getAllByText("Outcome unconfirmed")).toHaveLength(1);
   expect(state.runSessionAction).not.toHaveBeenCalled();
 });
 

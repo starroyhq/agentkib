@@ -57,8 +57,7 @@ export const pairingErrorCopy: Record<Locale, typeof zh> = {
     invalid_input:
       "ペアリングコードとブラウザ名を確認してください。名前は 80 文字以内で、制御文字は使用できません。",
     csrf_rejected: "接続の検証が失効しました。再接続してからペアリングをリクエストしてください。",
-    request_failed:
-      "ペアリングのリクエストに失敗しました。ネットワークとパソコンのリモートアクセス状態を確認してから再試行してください。",
+    request_failed: "ペアリングのリクエストに失敗しました。",
   },
 };
 

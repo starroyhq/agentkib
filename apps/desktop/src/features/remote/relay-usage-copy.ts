@@ -8,7 +8,7 @@ export const relayUsageCopy = {
     warning: "本月中继额度已使用 80% 以上",
     almost: "本月中继额度即将用完",
     exhausted: "本月中继额度已用完，官方中继已暂停。有效授权下的局域网直连和本地任务仍可继续",
-    unavailable: "暂时无法读取中继用量，请刷新重试",
+    unavailable: "暂时无法读取中继用量",
   },
   "zh-Hant": {
     title: "本月中繼流量",
@@ -19,7 +19,7 @@ export const relayUsageCopy = {
     warning: "本月中繼額度已使用 80% 以上",
     almost: "本月中繼額度即將用盡",
     exhausted: "本月中繼額度已用盡，官方中繼已暫停。有效授權下的區域網路直連和本機工作仍可繼續",
-    unavailable: "暫時無法讀取中繼用量，請重新整理後重試",
+    unavailable: "暫時無法讀取中繼用量",
   },
   "en-US": {
     title: "Monthly relay traffic",
@@ -31,7 +31,7 @@ export const relayUsageCopy = {
     almost: "This month’s relay allowance is almost used up",
     exhausted:
       "This month’s allowance is used up. Official relay access is paused. Authorized local connections and local tasks can continue",
-    unavailable: "Relay usage is temporarily unavailable. Refresh to retry",
+    unavailable: "Relay usage temporarily unavailable",
   },
   "ja-JP": {
     title: "今月の中継通信量",
@@ -43,6 +43,6 @@ export const relayUsageCopy = {
     almost: "今月の中継通信枠がまもなく上限に達します",
     exhausted:
       "今月の枠を使い切ったため公式中継を停止しました。有効な許可によるLAN直接接続とローカルタスクは継続できます",
-    unavailable: "中継通信量を取得できません。更新して再試行してください",
+    unavailable: "中継通信量を取得できません",
   },
 };

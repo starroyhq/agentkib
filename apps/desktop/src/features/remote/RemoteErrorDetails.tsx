@@ -11,6 +11,7 @@ const errorKeys: Record<string, string> = {
   REMOTE_SHARING_DISABLED: "remote.error.sharing",
   REMOTE_INDEX_DISABLED: "remote.error.index",
   REMOTE_PROTOCOL_MISMATCH: "remote.error.protocol",
+  REMOTE_CATALOG_TOO_LARGE: "remote.error.catalogTooLarge",
   REMOTE_LIMIT: "remote.error.limit",
   REMOTE_REQUEST_FAILED: "remote.error.request",
 };

@@ -88,7 +88,7 @@ describe("Devin composer notices", () => {
       expect(
         screen.queryByRole("button", { name: /continue automatically/i }),
       ).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+      expect(screen.getByRole("button", { name: /^Send$/ })).toBeEnabled();
     },
   );
 

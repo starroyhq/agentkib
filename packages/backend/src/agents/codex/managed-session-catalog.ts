@@ -142,26 +142,31 @@ export function managedCatalogProjection(
     if (!native) continue;
     owners.set(native, owners.has(native) ? null : record);
   }
+  const candidatesToCheck: Array<[string, ManagedCatalogRecord]> = [];
+  for (const [native, record] of owners) {
+    if (selection && (!record || !selection.workspaces.has(record.workspace_id))) {
+      hidden.add(native);
+      continue;
+    }
+    if (record && path.isAbsolute(record.home) && hasManagedCatalogWorkspace(store, record))
+      candidatesToCheck.push([native, record]);
+  }
+  if (candidatesToCheck.length === 0 && hidden.size === 0) return projection;
+
   let home: string;
   try {
     home = canonicalize(readers.codexHome());
   } catch {
-    return projection;
+    return { ...projection, complete: false };
   }
   const homeIdentity = pathIdentity(home);
   type Candidate = { native: string; record: ManagedCatalogRecord; session: NativeSession };
   type WorkspaceScope = { identity: string; candidates: Map<string, Candidate> };
   const workspaces = new Map<string, WorkspaceScope>();
   const eligible = new Map<string, { record: ManagedCatalogRecord; workspace: WorkspaceScope }>();
-  for (const [native, record] of owners) {
-    if (selection && (!record || !selection.workspaces.has(record.workspace_id))) {
-      hidden.add(native);
-      continue;
-    }
-    if (!record || !hasManagedCatalogWorkspace(store, record)) continue;
+  for (const [native, record] of candidatesToCheck) {
     try {
-      if (!path.isAbsolute(record.home) || pathIdentity(canonicalize(record.home)) !== homeIdentity)
-        continue;
+      if (pathIdentity(canonicalize(record.home)) !== homeIdentity) continue;
     } catch {
       continue;
     }
@@ -227,9 +232,10 @@ export function managedCatalogProjection(
     home,
   );
   try {
-    if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity) return projection;
+    if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity)
+      return { ...projection, complete: false };
   } catch {
-    return projection;
+    return { ...projection, complete: false };
   }
   // The alias ID helper can create a salt. A directory only projects existing
   // index identities, which always have their salt already recorded.

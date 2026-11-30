@@ -657,8 +657,10 @@ export class CodexSessions {
     const acrossScopes = ids !== undefined && workspace === null && !!selection.matchesScope;
     const ownership = new CodexSessionOwnership(home, this.environment);
     const workspaceIdentity = workspace === null ? null : pathIdentity(workspace);
-    let incomplete = false;
-    for (const file of this.#stateDatabases(home)) {
+    const databases = this.#stateDatabases(home);
+    // A targeted ownership read needs a native source before it can attest no match.
+    let incomplete = acrossScopes && databases.length === 0;
+    for (const file of databases) {
       const rows = this.#state.read(file, 5000, (database) => {
         const columns = new Set(
           database.sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),

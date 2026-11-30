@@ -15,8 +15,9 @@
 会话和开发服务器在同一台电脑上，页面直接放进 iframe，热更新照常。
 
 - iframe 的 sandbox 为 `allow-scripts allow-same-origin allow-forms allow-modals`：页面保留自己的 `localhost` 源，碰不到 AgentKib；不能导航窗口、打开新窗口或下载。`target=_blank` 链接不会打开，可用「在浏览器中打开」。
-- 渲染进程 CSP 的 `frame-src` 允许 `http(s)://localhost:*`。页面跳到其他网站时被拦截。
-- Django、Rails 等默认发送 `X-Frame-Options`。主窗口直接嵌入的 `localhost` 页面会去掉它和 CSP 的 `frame-ancestors`；这个页面里再嵌的框架、其他窗口和 `127.0.0.1` 上 AgentKib 自己的服务不受影响（`apps/desktop/electron/main/live-preview-frames.ts`）。
+- 打包版由主进程为用户打开的地址签发预览票据。每张票据的预览页只嵌入选中的本机地址及端口。Vite 开发窗口直接嵌入本机页面。
+- 打包版的制品预览使用独立且固定的来源。主进程把票据请求转到当前的制品监听器，监听恢复后可以在同一个窗口打开预览。制品的图片、HTML 和媒体都通过这条路径。
+- Django、Rails 等默认发送 `X-Frame-Options`。预览页直接嵌入的所选本机源会去掉它和 CSP 的 `frame-ancestors`；预览内容里的子框架、其他窗口和 AgentKib 自己的监听器不受这条规则影响（`apps/desktop/electron/main/live-preview-frames.ts`）。
 - 「重新加载」回到最初打开的地址。
 
 ## 远程浏览器

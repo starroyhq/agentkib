@@ -52,15 +52,21 @@ export function workspaceFileScope(
 }
 
 export async function startFilePreviewServer(
-  artifactService: () => ArtifactService,
+  artifactService: () => ArtifactService | undefined,
   live: LivePreviewService | undefined,
   json: (res: ServerResponse, status: number, body: unknown) => void,
+  existing?: Server,
 ) {
+  if (existing) return { server: existing, previewOrigin: filePreviewOrigin(existing) };
   const server = createServer((req, res) => {
     const handled =
       live && LivePreviewService.owns(req.url)
         ? live.handle(req, res)
-        : artifactService().handle(req, res);
+        : artifactService()?.handle(req, res);
+    if (!handled) {
+      json(res, 503, { error: REMOTE_ERROR_CODES.previewFailed });
+      return;
+    }
     void handled.catch((error: unknown) => {
       const known =
         error instanceof ArtifactError || error instanceof LivePreviewError ? error : undefined;
@@ -80,9 +86,13 @@ export async function startFilePreviewServer(
       resolve();
     });
   });
+  return { server, previewOrigin: filePreviewOrigin(server) };
+}
+
+function filePreviewOrigin(server: Server): string {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("preview_start_failed");
-  return { server, previewOrigin: `http://127.0.0.1:${address.port}` };
+  return `http://127.0.0.1:${address.port}`;
 }
 
 /** AgentKib's own listeners must stay outside the live preview proxy. */

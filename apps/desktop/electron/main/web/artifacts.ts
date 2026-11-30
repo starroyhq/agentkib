@@ -18,6 +18,7 @@ import {
   privateFilePathPart,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
+import { DESKTOP_ARTIFACT_ORIGIN } from "../desktop-artifact-protocol";
 import { HttpError } from "./http-error";
 import type { WorkspaceFileLease } from "./workspace-file-scope";
 
@@ -907,7 +908,7 @@ export class ArtifactService {
       active: new Set(),
     });
     return {
-      url: `${this.previewOrigin}/p/${id}/${toUrlPath(entryPath)}`,
+      url: `${this.presentationOrigin(kind, input.download)}/p/${id}/${toUrlPath(entryPath)}`,
       expiresAt,
       revision,
       // HTML revision identifies the complete frozen bundle; callers compare the
@@ -925,6 +926,14 @@ export class ArtifactService {
         : {}),
     };
   }
+  private presentationOrigin(kind: ArtifactPreviewKind, download?: boolean): string {
+    return this.options.desktopAppOrigin === "app://bundle" &&
+      !download &&
+      ["html", "image", "video", "audio"].includes(kind)
+      ? DESKTOP_ARTIFACT_ORIGIN
+      : this.previewOrigin;
+  }
+
   /** Only already-issued desktop tickets may open a native download dialog. */
   ownsTicketUrl(deviceId: string, input: string): boolean {
     try {
@@ -1015,16 +1024,23 @@ export class ArtifactService {
     const lease = this.options.workspaceLease ? await this.options.workspaceLease() : undefined;
     await this.check(ticket, lease);
     const origin = req.headers.origin;
+    const presentationOrigin = this.presentationOrigin(ticket.kind, ticket.download);
     if (
       origin &&
-      !["null", this.appOrigin, this.previewOrigin, ...this.additionalAppOrigins].includes(origin)
+      ![
+        "null",
+        this.appOrigin,
+        this.previewOrigin,
+        presentationOrigin,
+        ...this.additionalAppOrigins,
+      ].includes(origin)
     )
       reject(403, REMOTE_ERROR_CODES.artifactInvalidOrigin);
     const bundleFile = ticket.bundle?.get(path);
     if (ticket.bundle ? !bundleFile : path !== ticket.entryPath)
       reject(404, REMOTE_ERROR_CODES.artifactNotFound);
     const mime = bundleFile?.mime ?? ticket.mime;
-    const base = `${this.previewOrigin}/p/${match[1]}/`;
+    const base = `${presentationOrigin}/p/${match[1]}/`;
     const ancestors = this.frameAncestors().join(" ");
     const headers: Record<string, string> = {
       "Cache-Control": "no-store",

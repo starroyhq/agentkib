@@ -632,6 +632,30 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const remoteSessionActivitiesContract = {
+    "container": "live",
+    "field": "activities",
+    "optional": true,
+    "kinds": [
+      "background-task",
+      "subagent",
+      "terminal",
+    ],
+    "activeStatuses": [
+      "starting",
+      "running",
+      "waiting-input",
+      "waiting-approval",
+    ],
+    "finishedStatuses": [
+      "completed",
+      "failed",
+      "stopped",
+    ],
+    "unprovenStatus": "unknown",
+    "unnamedTitle": "",
+  };
+
   static const remoteSessionStateContract = {
     "container": "live",
     "field": "state",

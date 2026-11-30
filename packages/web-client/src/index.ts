@@ -512,6 +512,7 @@ export interface Live extends SessionStateLiveFields {
   feedback?: readonly SessionFeedback[];
   /** Public child summaries already projected onto the parent stream. */
   subagents?: SubagentCatalog & { available?: false };
+  /** Host-ordered activity rows. An explicit array replaces the previous projection. */
   activities?: readonly SessionActivity[];
   /** Backend incarnation captured by this state, distinct from the access boot id. */
   runtimeBootId?: string;

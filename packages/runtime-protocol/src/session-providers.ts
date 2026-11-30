@@ -1,6 +1,7 @@
 import type { ProjectAgentWorkerAction } from "./project-agent-eligibility";
 import type { ManagedAgent } from "./agents";
 import type { ApprovalRuleCapability } from "./approval-oversight";
+import type { REMOTE_SESSION_ACTIVITIES_CONTRACT } from "./generated/remote-contract";
 import type { SubagentStatus } from "./subagents";
 import { claudeModelIdentity, claudeModelOption } from "./claude-models";
 
@@ -72,7 +73,7 @@ export type SessionCommandMenu =
   | { state: "unverified" }
   | { state: "ready"; entries: readonly SessionCommandEntry[] };
 
-export type SessionActivityKind = "background-task" | "subagent" | "terminal";
+export type SessionActivityKind = (typeof REMOTE_SESSION_ACTIVITIES_CONTRACT.kinds)[number];
 
 export interface SessionActivity {
   /** Opaque identity scoped to the parent session. */
@@ -80,7 +81,9 @@ export interface SessionActivity {
   kind: SessionActivityKind;
   /** Localizable host event, separate from the title reported by an Agent. */
   event?: "terminal-auto-adopted";
+  /** Host-selected label. Empty uses the client's localized activity kind. */
   title: string;
+  /** Unknown means the host has no current status evidence. */
   status: SubagentStatus;
   startedAt?: string | null;
   endedAt?: string | null;

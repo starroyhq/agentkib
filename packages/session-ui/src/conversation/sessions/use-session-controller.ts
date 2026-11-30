@@ -2,6 +2,7 @@ import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
   type OutcomeDraftItems,
+  type PendingSend,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
   type ControlKind,
@@ -343,8 +344,9 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
+  const controlProjection = useRef<Live | undefined>(undefined);
   const setLive = useCallback(
-    (value: SetStateAction<Live | undefined>, display?: Live) => {
+    (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
       sessionImages.noteSessionImageBoot(client, next?.runtimeBootId);
       if (!next) entryNotice.current = undefined;
@@ -364,6 +366,7 @@ export function useSessionController<Words extends ControllerWords>(
         )
           next = { ...next, continuationNotice: null };
       }
+      if (!observationOnly) controlProjection.current = next;
       liveValue.current = next;
       publishLive(next);
       retention?.publishLive(canRetainPage() ? (display ?? next) : undefined);
@@ -489,11 +492,7 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const [pendingSend, setPendingSend] = useState<{
-    sessionId: string;
-    text: string;
-    afterEventId?: string;
-  }>();
+  const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -580,6 +579,7 @@ export function useSessionController<Words extends ControllerWords>(
     detachedOutcomeDraft,
     drafts: outcomeDrafts,
     latestInput,
+    previews: inputPreviews,
     detach: detachOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
@@ -1300,6 +1300,7 @@ export function useSessionController<Words extends ControllerWords>(
           const anchorId = anchor?.dataset.eventId;
           const anchorTop = anchor?.getBoundingClientRect().top;
           const delivered = liveDelivery.current;
+          const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
           const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
@@ -1407,7 +1408,7 @@ export function useSessionController<Words extends ControllerWords>(
               !hasAppliedNewerHistory(nativeCoverage.current, historyRead.attempt))
           )
             return;
-          if (delivered === liveDelivery.current) {
+          if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
             setLive(state);
           }
@@ -1786,7 +1787,7 @@ export function useSessionController<Words extends ControllerWords>(
   }, [fail, reconcilePending, refresh]);
   useSessionForegroundRefresh(selected, foregroundRefresh);
   const selectedOutcomes =
-    pendingScopeKey === durableScope.current
+    pendingScopeKey && pendingScopeKey === durableScope.current
       ? pendingOutcomes.filter(
           (entry) => entry.sessionId === selected && !awaitsReceiptResponse(entry.requestId),
         )
@@ -1959,6 +1960,7 @@ export function useSessionController<Words extends ControllerWords>(
         let historyScope: { epoch?: string } | undefined;
         try {
           const delivered = liveDelivery.current;
+          const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
           const epoch = readinessEpoch.current;
@@ -2019,7 +2021,7 @@ export function useSessionController<Words extends ControllerWords>(
             epoch !== readinessEpoch.current
           )
             return;
-          if (delivered === liveDelivery.current) {
+          if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
             setLive(state);
           }
@@ -2592,8 +2594,6 @@ export function useSessionController<Words extends ControllerWords>(
       setBusy(false);
     }
   }
-  const retryNotDispatchedAction = () =>
-    retryAction.runCurrent(selection.current, generation.current, runSessionAction);
   const control = createSessionControl({
     client,
     access,
@@ -2622,6 +2622,7 @@ export function useSessionController<Words extends ControllerWords>(
     receipt,
     verifyCapabilities,
     blocksOutcome,
+    inputPreviews,
     keepOutcomeDraft,
     detachOutcomeDraft,
     settleResources,
@@ -2882,7 +2883,8 @@ export function useSessionController<Words extends ControllerWords>(
     actionUnavailableReason,
     runSessionAction,
     canRetryNotDispatchedAction,
-    retryNotDispatchedAction,
+    retryNotDispatchedAction: () =>
+      retryAction.runCurrent(selection.current, generation.current, runSessionAction),
     dropDeletedSession,
     applySessionReadState: (id: string, readState: ConversationSessionSummary["readState"]) =>
       applyCatalogReadState(catalogRecords, catalogSessions, setSessions, id, readState),
@@ -2890,6 +2892,7 @@ export function useSessionController<Words extends ControllerWords>(
     forkContinuation,
     takeContinuationDraft,
     pendingSend,
+    pendingMessagePreviews: inputPreviews(selectedOutcomes, pendingScopeKey),
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

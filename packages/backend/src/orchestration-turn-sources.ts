@@ -6,7 +6,7 @@ export const WORKER_TURN_SOURCES_TABLES = `
     lead_id TEXT NOT NULL REFERENCES orchestration_leads(session_id) ON DELETE CASCADE,
     lane_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('worker-send','host-forwarded')),
+    source TEXT NOT NULL,
     turn_id TEXT,
     UNIQUE (lead_id, lane_id, request_id)
   );
@@ -72,6 +72,7 @@ export function pendingWorkerTaskRequestIds(
     .map((row) => row.request_id as string);
 }
 
+// Compatibility: Older ledgers may lack the worker task table until the first write.
 function hasWorkerTasksTable(database: DatabaseSync): boolean {
   return (
     database

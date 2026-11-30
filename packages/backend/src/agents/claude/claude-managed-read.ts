@@ -1035,9 +1035,9 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
-    // The report's permit binds its idle turn. Native status frames can advance the display revision.
+    // A schedule permit binds its idle turn. Native status frames can advance the display revision.
     const staleRevision =
-      operation === "send" && report && typeof scheduled.turnId === "string"
+      operation === "send" && scheduled
         ? scheduled.revision !== value.expectedRevision || scheduled.turnId !== live.turnId
         : value.expectedRevision !== live.revision;
     if (
@@ -1106,7 +1106,10 @@ export class ClaudeManagedReadOwner {
     let executable: string | null | undefined;
     let newlyAcquiredOwnerLock = false;
     if (operation === "send" || operation === "steer") {
-      if (operation === "send" && live.sendEnabled !== true)
+      if (
+        operation === "send" &&
+        (live.sendEnabled !== true || (scheduled && live.status !== "idle"))
+      )
         throw new Error(
           typeof live.ownershipReason === "string" ? live.ownershipReason : "session-busy",
         );
@@ -2716,7 +2719,7 @@ export class ClaudeManagedReadOwner {
     const live = await this.#live(id, true);
     if (
       !Number.isSafeInteger(value.expectedRevision) ||
-      (permit?.item.kind !== "report" && value.expectedRevision !== live.revision)
+      (!dispatch && value.expectedRevision !== live.revision)
     )
       throw new Error("stale-Claude-revision");
     if (dispatch) {

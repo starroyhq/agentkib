@@ -42,6 +42,7 @@ import {
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { Commands } from "../../../packages/backend/src/commands";
@@ -4506,7 +4507,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual([]);
     });
 
-    it.each(["expired permit", "stale revision"] as const)(
+    it.each(["expired permit", "changed revision echo"] as const)(
       "retries an undispatched queued input after a %s",
       async (failure) => {
         let complete!: () => void;
@@ -4529,7 +4530,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               ...permit,
               expectedRevision: permit.expectedRevision + (expired ? 0 : 1),
             }),
-          ).rejects.toThrow(expired ? "schedule-permit-unavailable" : "stale-Claude-revision");
+          ).rejects.toThrow("schedule-permit-unavailable");
         } finally {
           expired?.mockRestore();
         }
@@ -4591,20 +4592,66 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
 
-    it.each(["persisted before restart", "queued after restart"] as const)(
-      "dispatches a recovered report once after an idle native frame advances the revision (%s)",
-      async (timing) => {
+    it.each([
+      ["revoked device", "schedule-permit-unavailable"],
+      ["different idle turn", "stale-Claude-revision"],
+      ["busy same turn", "session-busy"],
+    ] as const)("rejects a prepared permit after %s", async (change, reason) => {
+      const firstId = randomUUID();
+      const done = deferred<void>();
+      const f = fixture("2.1.286", 0, undefined, (live) => {
+        if (live.status === "idle" && live.turnId === firstId) done.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      await control(f.owner, sessionId, "send", {
+        requestId: firstId,
+        text: "Initialize the lead",
+      });
+      await done.promise;
+      const deviceId = "browser-device-a";
+      f.owner.queueReport(sessionId, deviceId, "One report", randomUUID());
+      const captured = deferred<ClaudeManagedRunnerProcess>();
+      const nativePrepare = ClaudeManagedRunnerProcess.prototype.prepare;
+      const spy = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "prepare")
+        .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, executable) {
+          captured.resolve(this);
+          return nativePrepare.call(this, executable);
+        });
+      const permit = await prepare(f.owner, sessionId);
+      const runner = await captured.promise;
+      spy.mockRestore();
+      if (change === "revoked device") {
+        await f.owner.request({ operation: "schedule-invalidate", deviceId });
+      } else {
+        if (change === "different idle turn") runner.state.turnId = randomUUID();
+        else runner.state.status = "running";
+        runner.state.revision++;
+      }
+      await expect(dispatch(f.owner, permit)).rejects.toThrow(reason);
+      expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([{ uuid: firstId }]);
+    });
+
+    it.each([
+      ["report", "persisted before restart"],
+      ["report", "queued after restart"],
+      ["queue", "persisted before restart"],
+      ["continue", "persisted before restart"],
+      ["goal", "resumed after restart"],
+    ] as const)(
+      "dispatches recovered %s work once after an idle native frame advances the revision (%s)",
+      async (kind, timing) => {
         const initialInput = randomUUID();
         const initialDone = deferred<void>();
-        const reportDone = deferred<void>();
+        const workDone = deferred<void>();
         const advanced = deferred<void>();
-        let reportInput: string | undefined;
+        let workInput: string | undefined;
         let prepared: Record<string, unknown> | undefined;
         const f = fixture("2.1.286", 0, "schedule-revision", (live) => {
           if (live.status !== "idle") return;
           if (live.lastOutcome === "succeeded") {
             if (live.turnId === initialInput) initialDone.resolve();
-            if (live.turnId === reportInput) reportDone.resolve();
+            if (live.turnId === workInput) workDone.resolve();
           }
           if (
             prepared &&
@@ -4619,16 +4666,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           text: "First turn of the managed lead",
         });
         await initialDone.promise;
-        const text = "Recovered Worker report";
-        const reportId = randomUUID();
         const deviceId = "agentkib-local-owner";
-        if (timing === "persisted before restart")
+        const text = {
+          report: "Recovered Worker report",
+          queue: "Recovered user input",
+          continue: AUTO_CONTINUE_TEXT["claude-code"],
+          goal: "Recovered goal objective",
+        }[kind];
+        const reportId = randomUUID();
+        if (kind === "report" && timing === "persisted before restart")
           f.owner.queueReport(sessionId, deviceId, text, reportId);
+        if (kind === "queue") await control(f.owner, sessionId, "queue-add", { deviceId, text });
+        if (kind === "continue") {
+          const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+          host.complete(sessionId, initialInput, {
+            success: false,
+            usage: null,
+            deviceId,
+            usageLimit: {
+              kind: "five-hour",
+              scope: null,
+              message: "Synthetic rate limit",
+              resetsAt: Date.now() + 60_000,
+            },
+          });
+          const due = host.read(sessionId).usageLimit?.continueAt;
+          expect(due).toEqual(expect.any(Number));
+          expect(host.continueAfterLimit(sessionId, text, due!)).toBe("continued");
+          expect(host.next(sessionId)).toMatchObject({ kind, status: "pending", input: text });
+        }
+        if (kind === "goal")
+          await control(f.owner, sessionId, "goal-set", { deviceId, goal: { objective: text } });
         await f.owner.shutdown();
 
         const restarted = f.makeOwner();
         if (timing === "queued after restart")
           restarted.queueReport(sessionId, deviceId, text, reportId);
+        if (kind === "goal") {
+          expect(await next(restarted, sessionId)).toMatchObject({ next: null });
+          expect(await restarted.live(sessionId, true)).toMatchObject({
+            goal: { status: "paused", reason: "host-stopped" },
+          });
+          await control(restarted, sessionId, "goal-resume", { deviceId });
+        }
         expect(await restarted.live(sessionId, true)).toMatchObject({ status: "idle" });
         expect(f.frames().filter(({ args }) => args)).toHaveLength(1);
         const listed = (await restarted.request({ operation: "schedule-list" })) as {
@@ -4638,18 +4718,22 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const selected = listed.sessions[0]!;
         expect(selected).toMatchObject({
           sessionId,
-          next: { kind: "report", deviceId },
+          next: { kind, deviceId },
         });
-        reportInput = selected.next.requestId;
-        const permit = (await restarted.request({
+        workInput = selected.next.requestId;
+        const request = {
           operation: "schedule-prepare",
           sessionId,
           itemId: selected.next.itemId,
-          requestId: reportInput,
+          requestId: workInput,
           deviceId,
           runtimeBootId: restarted.bootId,
           expectedRevision: selected.revision,
-        })) as Record<string, any>;
+        };
+        await expect(
+          restarted.request({ ...request, expectedRevision: Number(selected.revision) + 1 }),
+        ).rejects.toThrow("stale-Claude-revision");
+        const permit = (await restarted.request(request)) as Record<string, any>;
         expect(permit).toMatchObject({ accepted: true });
         expect(f.frames().filter(({ args }) => args)).toHaveLength(2);
         await f.waitForResultGate("schedule-revision");
@@ -4674,14 +4758,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           dispatch(restarted, { ...permit, expectedRevision: afterFrame.revision }),
         ).rejects.toThrow("schedule-permit-unavailable");
         await expect(dispatch(restarted, permit)).resolves.toMatchObject({ accepted: true });
-        await reportDone.promise;
+        await workDone.promise;
         expect(await next(restarted, sessionId)).toMatchObject({ next: null });
         expect(await restarted.request({ operation: "schedule-list" })).toEqual({ sessions: [] });
-        const input = { type: "user", uuid: reportInput, message: { content: text } };
-        expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([
-          { uuid: initialInput },
-          input,
-        ]);
+        const frames = f.frames().filter(({ type }) => type === "user");
+        const nativeContent = frames[1]?.message.content;
+        if (kind === "goal") {
+          expect(nativeContent).toContain(text);
+          expect(nativeContent).toContain(`report_goal_step MCP tool for step ${permit.itemId}`);
+        } else expect(nativeContent).toBe(text);
+        const input = { type: "user", uuid: workInput, message: { content: nativeContent } };
+        expect(frames).toMatchObject([{ uuid: initialInput }, input]);
         expect(
           readFileSync(f.transcript(sourceSessionId), "utf8")
             .trim()

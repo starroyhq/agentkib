@@ -138,10 +138,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
        ...(['effort-models','stage-next-settings'].includes(process.env.PARITY_MODE)?[{value:'fixture-low-model',displayName:'Low effort fixture',supportedEffortLevels:['low']}]:[])]),commands:[{name:'fixture-skill',description:'Project fixture'},{name:'not-installed'}],
     current_permission_mode:startupPermission}:{}}}),frame.request.subtype==='initialize'?Number(process.env.PARITY_INIT_DELAY):0);
  } else if(frame.type==='user') {
-  if(mode==='steer-exit' && frame.priority) {
+  if(mode.startsWith('steer-exit') && frame.priority) {
    lifecycle(frame.uuid,'queued');
-   result([firstSteerTurn]);
-   lifecycle(firstSteerTurn,'completed');
+   if(mode==='steer-exit') {
+    result([firstSteerTurn]);
+    lifecycle(firstSteerTurn,'completed');
+   }
    finishWithoutResult(frame.uuid);
    return;
   }
@@ -157,7 +159,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    finishWithoutResult(frame.uuid);
    return;
   }
-  const steering = mode==='steer' || mode==='steer-rollover' || mode==='steer-exit';
+  const steering = mode==='steer' || mode==='steer-rollover' || mode.startsWith('steer-exit');
   if(steering) {
    lifecycle(frame.uuid,'queued');
    if(!frame.priority) {
@@ -3244,6 +3246,84 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             .filter((frame) => frame.type === "user")
             .map((frame) => frame.uuid),
         ).toEqual([requestId]);
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "reconciles a queued opener and an unstarted steer separately after writer exit",
+      async () => {
+        const exited = deferred<void>();
+        const f = fixture("2.1.332", 0, "steer-exit-with-open-opener", (live) => {
+          if (live.reason === "control-outcome-unconfirmed") exited.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Queue the opener" });
+        const remaining = await control(f.owner, sessionId, "queue-add", { text: "Wait in queue" });
+        const permit = await prepare(f.owner, sessionId);
+        const { requestId: opener, deviceId } = permit;
+        const steer = randomUUID();
+        const record = () =>
+          JSON.parse(
+            readFileSync(path.join(f.root, "claude-managed", `${sessionId}.json`), "utf8"),
+          );
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const work = () => host.read(sessionId).work;
+        const receipt = (requestId: string) => readControlReceipt(f.root, { requestId, deviceId });
+        expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true, completed: false });
+        expect(
+          await control(f.owner, sessionId, "steer", {
+            requestId: steer,
+            turnId: opener,
+            text: "Queue a steer in the current turn",
+          }),
+        ).toMatchObject({ accepted: true, completed: false });
+        await f.waitForResultGate(steer);
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId: opener, status: "dispatched" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        f.releaseResult(steer);
+        await exited.promise;
+
+        expect(record()).toMatchObject({
+          completedRequests: [],
+          snapshot: {
+            exitedForegroundTurnId: opener,
+            turnId: "",
+            terminalResult: null,
+            pendingSteeringIds: [steer],
+            steeringRecovery: { version: 1, inputIds: [steer] },
+          },
+        });
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId: opener, status: "unknown" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        expect((await next(f.owner, sessionId)).next).toBeNull();
+        expect(receipt(opener)).toMatchObject({ status: "accepted", completionObserved: false });
+        expect(receipt(steer)).toMatchObject({ status: "accepted", completionObserved: false });
+
+        expect(
+          await f.owner.request({
+            operation: "reconcile",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId,
+          }),
+        ).toMatchObject({ reconciled: true });
+        expect(work()).toMatchObject([
+          { id: queued.queuedSubmission.id, requestId: opener, status: "cancelled" },
+          { id: remaining.queuedSubmission.id, status: "pending" },
+        ]);
+        expect(receipt(opener)).toMatchObject({ status: "accepted", completionObserved: false });
+        expect(receipt(steer)).toMatchObject({ status: "unknown", completionObserved: false });
+        expect(record().completedRequests).toEqual([]);
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([opener, steer]);
       },
     );
 

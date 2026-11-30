@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   existsSync,
   mkdirSync,
@@ -32,7 +33,45 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture(mode = "ordinary", options: ClaudeRunnerOptions = {}, fresh = true) {
+async function fixtureDescendantControl() {
+  const connected = Promise.withResolvers<Socket>();
+  const completion = Promise.withResolvers<string>();
+  let connection: Socket | undefined;
+  const server = createServer((socket) => {
+    if (connection) return socket.destroy();
+    connection = socket;
+    let reply = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (part) => (reply += part));
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => completion.resolve(reply));
+    connected.resolve(socket);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  cleanups.push(async () => {
+    connection?.destroy();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    connected: connected.promise,
+    async stop() {
+      const socket = await connected.promise;
+      socket.write("stop");
+      return await completion.promise;
+    },
+  };
+}
+
+function fixture(
+  mode = "ordinary",
+  options: ClaudeRunnerOptions = {},
+  fresh = true,
+  descendantPort?: number,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-runner-parity-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -138,6 +177,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       // The CLI queues the steer during the current stream, then starts it after the first result.
       steers.push(frame.uuid);
       lifecycle(frame.uuid, 'queued');
+      if(mode === 'steer-rollover-exit-with-open-opener') {
+        closeForegroundStream(1);
+        return;
+      }
       const batch = mode === 'steer-rollover-batch' || mode.startsWith('steer-rollover-partial-result') ||
         mode.startsWith('steer-rollover-no-start');
       if(batch && steers.length < 2) return;
@@ -203,12 +246,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
           api_error_status:429,result:'Synthetic 5-hour limit reached',user_message_uuid:frame.uuid});
         if(mode.endsWith('-descendant')) {
           const child = require('node:child_process').spawn(process.execPath, ['-e',
-            "const fs=require('node:fs'), file=process.argv[1];" +
-            "setInterval(()=>{if(fs.existsSync(file)){fs.writeFileSync(file+'.done','');process.exit(0)}},20);" +
-            "setTimeout(()=>process.exit(0),10000);", process.env.PARITY_DESCENDANT_STOP],
+            "const socket=require('node:net').createConnection({host:'127.0.0.1',port:Number(process.argv[1])});" +
+            "socket.setEncoding('utf8');let input='';" +
+            "socket.on('data',part=>{input+=part;if(input==='stop')socket.end('stopped')});" +
+            "socket.on('error',()=>process.exit(1));socket.on('close',()=>process.exit(0));",
+            process.env.PARITY_DESCENDANT_PORT],
             {detached:true,stdio:'ignore'});
           child.unref();
-          log({descendantPid:child.pid});
         }
         if(mode.startsWith('foreground-limit-native-exit')) process.stdout.write('', () => process.exit(1));
         return;
@@ -277,7 +321,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       PARITY_MODE: mode,
       PARITY_REPLY_IDS: JSON.stringify(nativeReplyIds),
       PARITY_ROLLOVER_GATE: path.join(root, "continue-steer"),
-      PARITY_DESCENDANT_STOP: path.join(root, "stop-descendant"),
+      ...(descendantPort !== undefined && { PARITY_DESCENDANT_PORT: String(descendantPort) }),
     },
     (snapshot) => {
       for (const listener of listeners) listener(snapshot);
@@ -327,11 +371,6 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     events,
     nativeReplyIds,
     expectUnconfirmedCleanup: () => (permitUnconfirmedCleanup = true),
-    async releaseDescendant() {
-      const file = path.join(root, "stop-descendant");
-      writeFileSync(file, "");
-      await expect.poll(() => existsSync(`${file}.done`)).toBe(true);
-    },
     releaseRollover: () => writeFileSync(path.join(root, "continue-steer"), ""),
     waitForSnapshot,
     waitForResult,
@@ -1059,8 +1098,12 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
     it.skipIf(process.platform !== "darwin").each([false, true])(
       "retains the quota result after real macOS process.exit while tree proof is absent (descendant: %s)",
       async (descendant) => {
+        const control = descendant ? await fixtureDescendantControl() : undefined;
         const f = fixture(
           descendant ? "foreground-limit-native-exit-descendant" : "foreground-limit-native-exit",
+          {},
+          true,
+          control?.port,
         );
         f.expectUnconfirmedCleanup();
         const terminate = MacOwnedProcessTree.prototype.terminate;
@@ -1101,43 +1144,51 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
           ).rejects.toBeInstanceOf(ClaudeUndispatchedError);
           expect(f.results).toHaveLength(1);
           expect(f.frames().filter((row) => row.args)).toHaveLength(1);
-          if (descendant) {
-            const id = f.frames().find((row) => row.descendantPid)?.descendantPid;
-            expect(id).toBeTypeOf("number");
-            expect(() => process.kill(id, 0)).not.toThrow();
+          if (control) {
+            expect((await control.connected).destroyed).toBe(false);
+            expect(await control.stop()).toBe("stopped");
           }
         } finally {
           cleanup.mockRestore();
-          if (descendant && f.frames().some((row) => row.descendantPid))
-            await f.releaseDescendant();
         }
       },
       15_000,
     );
 
-    it("keeps an unstarted steering input after the previous turn completed and the writer exited", async () => {
-      const f = fixture("steer-rollover-exit-before-start");
-      const first = randomUUID();
-      const next = randomUUID();
-      const ready = f.waitForSnapshot((snapshot) => snapshot.streamText === "First reply");
-      const completed = f.waitForResult(first);
-      await f.runner.send(f.executable, "opener", first, 0);
-      await ready;
-      const exited = f.waitForSnapshot((row) => row.steeringRecovery !== undefined);
-      await f.runner.steer("next input", next, first, f.runner.snapshot().revision);
-      await completed;
-      expect(await exited).toMatchObject({
-        turnId: first,
-        status: "outcome-unknown",
-        reason: "claude-steering-start-unconfirmed",
-        lastOutcome: "succeeded",
-        terminalResult: { turnId: first, success: true },
-        pendingSteeringIds: [next],
-        steeringRecovery: { version: 1, inputIds: [next] },
-      });
-      expect(f.results.map(({ turnId }) => turnId)).toEqual([first]);
-      expect(f.runner.hasWorker).toBe(false);
-    });
+    it.each([true, false])(
+      "keeps an unstarted steering input separate from its opener on writer exit (opener completed: %s)",
+      async (completed) => {
+        const f = fixture(
+          completed ? "steer-rollover-exit-before-start" : "steer-rollover-exit-with-open-opener",
+        );
+        const first = randomUUID();
+        const next = randomUUID();
+        const ready = f.waitForSnapshot((snapshot) => snapshot.streamText === "First reply");
+        await f.runner.send(f.executable, "opener", first, 0);
+        await ready;
+        const exited = f.waitForSnapshot((row) => row.steeringRecovery !== undefined);
+        await f.runner.steer("next input", next, first, f.runner.snapshot().revision);
+        const snapshot = await exited;
+        expect(snapshot).toMatchObject({
+          turnId: completed ? first : "",
+          status: "outcome-unknown",
+          reason: "claude-steering-start-unconfirmed",
+          lastOutcome: completed ? "succeeded" : null,
+          terminalResult: completed ? { turnId: first, success: true } : null,
+          pendingSteeringIds: [next],
+          steeringRecovery: { version: 1, inputIds: [next] },
+        });
+        expect(snapshot.exitedForegroundTurnId).toBe(completed ? undefined : first);
+        expect(f.results.map(({ turnId }) => turnId)).toEqual(completed ? [first] : []);
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([first, next]);
+        expect(f.runner.hasWorker).toBe(false);
+      },
+    );
 
     it("releases a foreground turn after verified process exit without confirming its receipt", async () => {
       const f = fixture("foreground-exit");

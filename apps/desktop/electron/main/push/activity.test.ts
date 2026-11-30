@@ -53,7 +53,7 @@ it("uses explicit native turn identity and does not substitute catalog timestamp
 });
 
 describe("notification activity snapshot", () => {
-  it("excludes Worker turns from activity counts, priority, and the lead's activity version", () => {
+  it("counts a running Worker for its Project Agent, never its requests or the priority", () => {
     const worker = (id: string, status: string) =>
       session(id, status, { orchestration: { role: "worker", leadId: "lead" } });
     const workers = [worker("working", "running"), worker("approval", "awaiting-approval")];
@@ -65,13 +65,17 @@ describe("notification activity snapshot", () => {
     const lead = session("lead", "waiting-input", { orchestration: { role: "lead" } });
     const active = projectNotificationActivity([lead, ...workers], scope, NOW);
     const finished = projectNotificationActivity([lead, worker("working", "idle")], scope, NOW);
-    expect(active).toEqual(finished);
     expect(active.snapshot).toMatchObject({
       waiting: 1,
-      running: 0,
+      running: 1,
       priority: { sessionId: "lead", category: "question" },
     });
-    expect([...active.work]).toEqual([["lead", "waiting"]]);
+    expect([...active.work].sort()).toEqual([
+      ["lead", "waiting"],
+      ["working", "running"],
+    ]);
+    expect(finished.snapshot).toMatchObject({ waiting: 1, running: 0 });
+    expect(finished.snapshot.version).not.toBe(active.snapshot.version);
   });
 
   it("chooses the newest approval ahead of a later question and counts each active session once", () => {

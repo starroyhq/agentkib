@@ -18,11 +18,28 @@ export type NotificationActivityObservation = {
   work: ReadonlyMap<string, "running" | "waiting">;
 };
 
-/** Worker turns do not start or extend the computer's Live Activity. */
-export function notificationActivitySessions<T extends NotificationActivitySession>(
+/**
+ * A running Worker is work for its Project Agent, so it keeps the Live Activity going and counts
+ * once per Worker. Its approvals and questions still reach the person through that Project Agent
+ * (U90), so they are not counted as waiting or picked as the priority; a Worker whose Project
+ * Agent is not listed counts as nothing.
+ */
+export function notificationActivityGroups<T extends NotificationActivitySession>(
+  groups: HomeSessionGroups<T>,
   sessions: readonly T[],
-): T[] {
-  return sessions.filter((session) => session?.orchestration?.role !== "worker");
+): HomeSessionGroups<T> {
+  const leads = new Set(
+    sessions.filter((session) => session?.orchestration?.role === "lead").map(({ id }) => id),
+  );
+  return {
+    ...groups,
+    running: groups.running.filter(({ session }) =>
+      session.orchestration?.role === "worker"
+        ? leads.has(session.orchestration.leadId ?? "")
+        : true,
+    ),
+    needsYou: groups.needsYou.filter(({ session }) => session.orchestration?.role !== "worker"),
+  };
 }
 
 const MAX_MISSING_WORK = 4096;
@@ -153,7 +170,7 @@ export function projectNotificationActivity(
   now = Date.now(),
 ): NotificationActivityObservation {
   const workspaceIds = new Set(scope.workspaceIds);
-  const visible = notificationActivitySessions(sessions).filter(
+  const visible = sessions.filter(
     (row) =>
       row &&
       typeof row.id === "string" &&
@@ -161,11 +178,14 @@ export function projectNotificationActivity(
       workspaceIds.has(row.workspace_id) &&
       !row.sidechain,
   );
-  const groups = homeSessionGroups(visible, {
-    recent: 0,
-    pinnedFirst: false,
-    unconfirmed: scope.unconfirmed,
-  });
+  const groups = notificationActivityGroups(
+    homeSessionGroups(visible, {
+      recent: 0,
+      pinnedFirst: false,
+      unconfirmed: scope.unconfirmed,
+    }),
+    visible,
+  );
   const waiting = groups.needsYou.length;
   const running = groups.running.length;
   const priority = selectPriority(groups.needsYou);

@@ -4,10 +4,9 @@
  *
  * The continue follows Claude Code's own "Continue automatically at usage limit" (2.1.323, on by
  * default for claude.ai subscriptions, interactive sessions only, so a host driving `claude -p`
- * has to do it): it arms only when the reset is at most 24 hours away, fires 30–90 s after the
- * reset, backs off 60 s and then 300 s when the limit is still in force, stops after three
- * continues the person did not ask for, and does not fire when the computer slept or AgentKib
- * was closed long past the time. A message the person sends meanwhile takes over.
+ * has to do it): it fires 30–90 s after the reset or when the computer wakes past it, backs off
+ * 60 s and then 300 s if still limited, and stops after three continues the person did not ask
+ * for. A message the person sends meanwhile takes over.
  *
  * Codex sessions get the same continue, and Devin sessions once Devin's `/usage` named the reset
  * (`devin-usage.ts`). DeepSeek Harness reports no reset time, so its sessions only say what
@@ -60,13 +59,41 @@ export type UsageLimit = UsageLimitHit & {
   bootId: string;
 };
 
-const DAY_MS = 24 * 60 * 60_000;
-/** Claude Code's grace: past the continue time by more than this, the person continues. */
-export const USAGE_LIMIT_GRACE_MS = 30 * 60_000;
+const MAX_TIMER_DELAY_MS = 24 * 60 * 60_000;
 const STILL_LIMITED_BACKOFF_MS = [60_000, 300_000] as const;
 const MAX_AUTO_CONTINUES = 3;
 const JITTER_MIN_MS = 30_000;
 const JITTER_SPAN_MS = 60_000;
+
+/** Recheck longer deadlines in daily chunks to stay below Node's timer limit. */
+export function usageLimitTimerDelay(continueAt: number, now = Date.now()): number {
+  return Math.min(MAX_TIMER_DELAY_MS, Math.max(0, continueAt - now));
+}
+
+/** A sleeping computer can wake with many expired deadlines despite the original jitter. */
+export class UsageLimitResumeSpacing {
+  #nextAt = 0;
+
+  deferUntil(now = Date.now()): number | null {
+    if (now < this.#nextAt) return this.#nextAt;
+    this.#nextAt = now + JITTER_MIN_MS;
+    return null;
+  }
+
+  plan(
+    limit: UsageLimit,
+    host: { dataDir: string; runtimeBootId: string },
+  ): "never" | "due" | UsageLimit {
+    const due = usageLimitContinue(limit, host.runtimeBootId);
+    if (due !== "due") return due === "wait" ? limit : due;
+    if (!usageLimitAutoContinue(host.dataDir)) return { ...limit, continueAt: null, manual: "off" };
+    const deferred = this.deferUntil();
+    return deferred === null ? "due" : { ...limit, continueAt: deferred };
+  }
+}
+
+const usageLimitCostsMoney = (limit: UsageLimitHit): boolean =>
+  limit.kind === "credits" || limit.kind === "quota";
 
 /**
  * What AgentKib sends when it continues: Claude Code's own text (2.1.323), and the same words for
@@ -115,8 +142,8 @@ export function holdUsageLimit(
   // DeepSeek Harness never says when a limit resets.
   if (agent === "deepseek-harness" || hit.resetsAt === null) return manual("reset-unknown");
   if (context.autoContinue === false) return manual("off");
+  if (usageLimitCostsMoney(hit)) return { ...base, continueAt: null, manual: null };
   if (autoContinues >= MAX_AUTO_CONTINUES) return manual("repeated");
-  if (hit.resetsAt - now > DAY_MS) return manual("reset-too-far");
   if (hit.resetsAt <= now) {
     // Still limited at or after the time the agent gave: try again a little later.
     const backoff = STILL_LIMITED_BACKOFF_MS[Math.min(Math.max(autoContinues - 1, 0), 1)];
@@ -127,18 +154,16 @@ export function holdUsageLimit(
 }
 
 /**
- * Whether the continue `limit` armed should be sent now: `due`, `wait`, `stale` (the time passed
- * long ago, so the person continues), or `never` (nothing armed, or armed by an earlier run).
+ * Whether the continue `limit` armed should be sent now. Holds from earlier boots stay manual.
  */
 export function usageLimitContinue(
   limit: UsageLimit | null | undefined,
   bootId: string,
   now = Date.now(),
-): "due" | "wait" | "stale" | "never" {
+): "due" | "wait" | "never" {
   if (!limit || limit.continueAt === null || limit.manual !== null) return "never";
-  if (limit.bootId !== bootId) return "never";
-  if (now < limit.continueAt) return "wait";
-  return now - limit.continueAt > USAGE_LIMIT_GRACE_MS ? "stale" : "due";
+  if (limit.bootId !== bootId || usageLimitCostsMoney(limit)) return "never";
+  return now < limit.continueAt ? "wait" : "due";
 }
 
 /** The hold as clients see it: no device or run identity. */
@@ -180,6 +205,7 @@ export function usageLimitArmable(
   const view = usageLimitView(limit, bootId);
   return (
     !!view &&
+    !usageLimitCostsMoney(view) &&
     view.continueAt === null &&
     view.resetsAt !== null &&
     view.resetsAt > now &&
@@ -325,14 +351,14 @@ export function codexUsageLimitHit(read: unknown, message: string): UsageLimitHi
   const reached = stringOrNull(object(response?.rateLimits)?.rateLimitReachedType);
   return {
     resetsAt: found?.resetsAt ?? null,
-    kind: found?.scope
-      ? "model"
-      : found?.minutes != null && found.minutes <= 5 * 60
-        ? "five-hour"
-        : found?.minutes != null && found.minutes >= 7 * 24 * 60
-          ? "weekly"
-          : reached?.includes("credits")
-            ? "credits"
+    kind: reached?.toLowerCase().includes("credits")
+      ? "credits"
+      : found?.scope
+        ? "model"
+        : found?.minutes != null && found.minutes <= 5 * 60
+          ? "five-hour"
+          : found?.minutes != null && found.minutes >= 7 * 24 * 60
+            ? "weekly"
             : null,
     scope: found?.scope ?? null,
     message,

@@ -11,7 +11,8 @@ import {
   holdUsageLimit,
   usageLimitArmable,
   usageLimitAutoContinue,
-  usageLimitContinue,
+  UsageLimitResumeSpacing,
+  usageLimitTimerDelay,
   usageLimitView,
   type UsageLimit,
   type UsageLimitView,
@@ -61,6 +62,7 @@ export class CodexUsageLimits {
   #senders = new Map<string, { deviceId: string; restrictNativePolicy: boolean }>();
   #credentialVersion?: string;
   #refreshing?: Promise<boolean>;
+  #resumeSpacing = new UsageLimitResumeSpacing();
 
   constructor(private readonly dependencies: CodexUsageLimitDependencies) {}
 
@@ -282,7 +284,7 @@ export class CodexUsageLimits {
           ? undefined
           : setTimeout(
               () => void this.#fireContinue(sessionId).catch(() => undefined),
-              Math.max(0, limit.continueAt - Date.now()),
+              usageLimitTimerDelay(limit.continueAt),
             );
       timer?.unref?.();
       this.#limits.set(sessionId, {
@@ -306,11 +308,9 @@ export class CodexUsageLimits {
   async #fireContinue(sessionId: string): Promise<void> {
     const held = this.#limits.get(sessionId);
     if (!held || this.dependencies.isShuttingDown()) return;
-    const due = usageLimitContinue(held.limit, this.dependencies.runtimeBootId);
-    if (due === "never") return;
-    if (due === "wait") return this.#arm(sessionId, held.limit);
-    if (due === "stale")
-      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "stale" });
+    const next = this.#resumeSpacing.plan(held.limit, this.dependencies);
+    if (next === "never") return;
+    if (next !== "due") return this.#arm(sessionId, next);
     const requestId = randomUUID();
     this.#arm(
       sessionId,
@@ -319,6 +319,8 @@ export class CodexUsageLimits {
     );
     const live = await this.dependencies.readLive(sessionId).catch(() => null);
     if (this.#limits.get(sessionId)?.continuing !== requestId) return;
+    if (!usageLimitAutoContinue(this.dependencies.dataDir))
+      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle") {
       // Something else runs: look again shortly.
       return this.#arm(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
@@ -390,7 +392,7 @@ export class CodexUsageLimits {
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
       if (held.pendingRead) held.pendingRead.cancelled = true;
-      else if (held.limit.continueAt !== null)
+      else if (held.limit.continueAt !== null || held.continuing)
         this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
     }
   }

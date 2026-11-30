@@ -25,7 +25,9 @@ import type {
 } from "./claude-managed-runner";
 import {
   holdUsageLimit,
+  usageLimitAutoContinue,
   usageLimitContinue,
+  UsageLimitResumeSpacing,
   type UsageLimit,
   type UsageLimitHit,
 } from "../../usage-limit";
@@ -531,6 +533,8 @@ export function assertClaudeHostRevision(
 
 /** Claude orchestration never enters managed_sessions: that catalog belongs to Codex. */
 export class ClaudeHostStateStore {
+  #resumeSpacing = new UsageLimitResumeSpacing();
+
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
@@ -1222,24 +1226,29 @@ export class ClaudeHostStateStore {
   /**
    * Continues a session its usage limit held once the continue is due (`usage-limit.ts`): the
    * queue resumes, a goal the limit paused resumes, and when neither has anything to send,
-   * AgentKib queues `text` in the name of the device whose turn met the limit. Past the time by
-   * more than the grace, the person continues instead.
+   * AgentKib queues `text` in the name of the device whose turn met the limit.
    */
   continueAfterLimit(
     sessionId: string,
     text: string,
     now = Date.now(),
-  ): "continued" | "stale" | "wait" | "never" {
+  ): "continued" | "off" | "wait" | "never" {
     return this.#transaction(sessionId, (state) => {
       const limit = state.usageLimit;
       if (!limit) return "never";
       const due = usageLimitContinue(limit, state.bootId, now);
       if (due === "wait" || due === "never") return due;
       if (!state.paused || state.reason !== "usage-limit") return "never";
-      if (due === "stale") {
-        state.usageLimit = { ...limit, continueAt: null, manual: "stale" };
+      if (!usageLimitAutoContinue(this.dataDir)) {
+        state.usageLimit = { ...limit, continueAt: null, manual: "off" };
         state.revision++;
-        return "stale";
+        return "off";
+      }
+      const deferred = this.#resumeSpacing.deferUntil(now);
+      if (deferred !== null) {
+        state.usageLimit = { ...limit, continueAt: deferred };
+        state.revision++;
+        return "wait";
       }
       clearClaudeSchedulePause(state);
       const goal = state.goal;
@@ -1346,8 +1355,10 @@ export class ClaudeHostStateStore {
           autoContinue: result.autoContinue,
         });
         // Nothing queued goes out into the limit; the scheduler resumes at the continue time.
-        state.paused = true;
-        state.reason = "usage-limit";
+        if (!state.paused) {
+          state.paused = true;
+          state.reason = "usage-limit";
+        }
         if (state.goal?.status === "active") {
           state.goal.status = "paused";
           state.goal.reason = "usage-limit";

@@ -2650,7 +2650,7 @@ export class ClaudeManagedReadOwner {
     if (!record || record.released) throw new Error("session-unavailable");
     this.#validate(record);
     const outcome = this.#hostState.continueAfterLimit(id, AUTO_CONTINUE_TEXT["claude-code"]);
-    if (outcome === "continued" || outcome === "stale") this.#catalogChanged?.();
+    if (outcome === "continued" || outcome === "off") this.#catalogChanged?.();
     return { accepted: outcome === "continued", outcome };
   }
 

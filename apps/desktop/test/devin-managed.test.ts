@@ -600,10 +600,10 @@ describe("Devin usage limits", () => {
       continueAt: now + 3_600_000 + 30_000,
       manual: null,
     });
-    // A weekly reset days away is the person's to continue, as for the other agents.
+    // A weekly reset days away still arms the continue.
     expect(
       holdUsageLimit("devin", { ...hit, resetsAt: now + 3 * 86_400_000 }, context),
-    ).toMatchObject({ continueAt: null, manual: "reset-too-far" });
+    ).toMatchObject({ continueAt: now + 3 * 86_400_000 + 30_000, manual: null });
   });
 });
 

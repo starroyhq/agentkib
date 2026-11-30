@@ -7470,6 +7470,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
 
   it("reports a weekly limit once after retiring and reading a Worker and denying delegated sends", async () => {
     vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
     const f = fixture(true);
     const provider = f.web.codexSessionProvider() as CodexSessionProvider;
     const resetSeconds = Math.floor(Date.now() / 1000) + 2 * 86_400;
@@ -7516,13 +7517,13 @@ describe("a managed Codex turn that meets the usage limit", () => {
     expect(await f.send()).toMatchObject({ accepted: true });
     const runner = f.servers.at(-1)!;
     meetLimit(f);
-    const usageLimit = { kind: "weekly", resetsAt, continueAt: null, manual: "reset-too-far" };
+    const usageLimit = { kind: "weekly", resetsAt, continueAt: resetsAt + 30_000, manual: null };
     await vi.waitFor(async () =>
       expect(await provider.workerLive(workerId, false)).toMatchObject({ usageLimit }),
     );
     await lead.catchUp();
     expect(reports).toHaveLength(1);
-    expect(reports[0]).toContain("Requires user action (reset-too-far).");
+    expect(reports[0]).toContain("AgentKib will continue at");
 
     f.leave();
     await vi.advanceTimersByTimeAsync(1000);
@@ -7538,7 +7539,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
         controlOutcome: "not-dispatched",
         reason: "worker-usage-limited",
         resetsAt,
-        continueAt: null,
+        continueAt: usageLimit.continueAt,
       });
       expect(quotaReads()).toHaveLength(1 + attempt);
       await lead.catchUp();
@@ -7682,6 +7683,53 @@ describe("a managed Codex turn that meets the usage limit", () => {
     // The continue went through: the limit is over.
     f.servers.at(-1)!.complete();
     await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull());
+  });
+
+  it("chunks long deadlines and staggers overdue resumes after sleep", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.setSystemTime(Date.UTC(2026, 10, 30));
+    const home = mkdtempSync(path.join(tmpdir(), "agentkib-codex-usage-wake-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const day = 86_400_000;
+    const resetsAt = Date.now() + 40 * day;
+    const deadline = resetsAt + 30_000;
+    const control = vi.fn(async (_request: Record<string, unknown>) => ({ accepted: true }));
+    const limits = new CodexUsageLimits({
+      dataDir: home,
+      runtimeBootId: "boot",
+      isShuttingDown: () => false,
+      readLive: async () => ({ status: "idle", runtimeBootId: "boot", revision: 1 }),
+      controlSession: control,
+      publishLimit: () => {},
+      limitEnded: () => {},
+      home: () => home,
+      readAccountLimit: async () => null,
+      reloadIdleRunner: async () => {},
+    });
+    cleanups.push(() => limits.stopTimers());
+    const server = { request: async () => windows(resetsAt / 1000) };
+    for (const sessionId of ["first", "second"])
+      limits.onTurnCompleted(sessionId, server, { turnId: "turn", message }, { id: "turn" });
+    await vi.advanceTimersByTimeAsync(1);
+    for (const sessionId of ["first", "second"])
+      expect(limits.view(sessionId)?.continueAt).toBe(deadline);
+    // A timer larger than Node supports fires at 1 ms, then spins. Run one chunk instead.
+    await vi.advanceTimersToNextTimerAsync();
+    expect(Date.now()).toBe(resetsAt - 39 * day);
+    expect(control).not.toHaveBeenCalled();
+
+    // Wall time advances during sleep while the pending timer is delivered only on wake.
+    vi.setSystemTime(deadline + 31 * 60_000 - day);
+    await vi.advanceTimersByTimeAsync(day);
+    expect(control).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ sessionId: "first", text: AUTO_CONTINUE_TEXT.codex }),
+      false,
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(control.mock.calls.map(([request]) => request.sessionId)).toEqual(["first", "second"]);
+    await vi.advanceTimersByTimeAsync(day);
+    expect(control).toHaveBeenCalledTimes(2);
   });
 
   it("gives way to the person's message, and can be turned off", async () => {

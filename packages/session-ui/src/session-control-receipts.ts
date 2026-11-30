@@ -16,9 +16,14 @@ import {
   type SessionCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
-import type { SessionControlPending } from "./session-control";
+import { sessionControlRefusalReason, type SessionControlPending } from "./session-control";
 import { sessionQueuePanel } from "./agents/session-queue";
-import type { PendingControl } from "./conversation/sessions/pending-controls";
+import {
+  forgetPending,
+  readPending,
+  type PendingControl,
+} from "./conversation/sessions/pending-controls";
+import type { useInteractionOutcomes } from "./interaction-outcomes";
 import { retryBusyRead } from "./session-read-retry";
 
 export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
@@ -163,6 +168,36 @@ export type SettingsFeedback = {
   reason?: string;
 };
 
+export function receiptRefusalReason(
+  result: Extract<ControlReceipt, { found: true }>,
+  agent: string | undefined,
+) {
+  if (
+    result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+    !isLegacyPreparedReceipt(result, result.requestId)
+  )
+    return sessionControlRefusalReason(agent, result.ack?.reason, result.ack?.error);
+}
+
+export function settleWebSettingsFeedback(
+  previous: SettingsFeedback | undefined,
+  result: Extract<ControlReceipt, { found: true }>,
+  scope: string,
+  sessionId: string,
+  reason: string | undefined,
+): SettingsFeedback | undefined {
+  if (previous?.requestId && previous.requestId !== result.requestId) return previous;
+  if (result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) return;
+  return {
+    scope,
+    sessionId,
+    requestId: result.requestId,
+    target: previous?.sessionId === sessionId ? previous.target : "settings",
+    status: "notDispatched",
+    reason,
+  };
+}
+
 export function reconciledSettingsFeedback(
   previous: SettingsFeedback | undefined,
   input: {
@@ -261,6 +296,43 @@ export async function readPendingControlReceipt(client: WebClient, entry: Sessio
     receipt.ack.completed === false
   )
     return receipt;
+}
+
+export async function reconcileControlReceipt(
+  client: WebClient,
+  scope: string,
+  entry: PendingControl,
+  current: () => boolean,
+  record?: ReturnType<typeof useInteractionOutcomes>["record"],
+) {
+  const result = await readPendingControlReceipt(client, entry).catch((error: unknown) => {
+    if (
+      !entry.interaction ||
+      (error instanceof ApiError && (error.status === 401 || error.status === 403))
+    )
+      throw error;
+    return undefined;
+  });
+  if (!result && !entry.interaction) return;
+  // Continue or a late original response may have settled the entry during the read.
+  if (!current() || !readPending(scope).some((item) => item.requestId === entry.requestId)) return;
+  if (!entry.interaction) return result;
+  if (
+    !result ||
+    (result.status !== "accepted" && result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) ||
+    (result.sessionId != null && result.sessionId !== entry.sessionId) ||
+    (result.operation != null && result.operation !== entry.kind) ||
+    (result.turnId != null && result.turnId !== entry.interaction.turnId) ||
+    (entry.runtimeBootId &&
+      "runtimeBootId" in result &&
+      result.runtimeBootId &&
+      result.runtimeBootId !== entry.runtimeBootId)
+  ) {
+    record?.(entry, "unconfirmed");
+    return;
+  }
+  forgetPending(scope, entry.requestId, result.status);
+  return result;
 }
 
 export function completedForkReceipt(

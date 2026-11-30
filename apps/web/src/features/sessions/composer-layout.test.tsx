@@ -127,6 +127,54 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("responsive composer behavior", () => {
+  it("keeps a running DSH preset writable after a fresh host settings read", async () => {
+    state.locale = "en-US";
+    state.t = dictionaries["en-US"];
+    state.current = { ...state.current!, agent: "deepseek-harness" };
+    state.live = {
+      ...state.live!,
+      executionMode: "dsh-follower",
+      status: "running",
+      turnId: "turn",
+    };
+    state.capabilities!.features = {
+      settings: { available: true },
+      "settings-state": { available: true },
+    };
+    const preset = settings();
+    preset.current.policyId = "workspace-write";
+    preset.writable.model = { available: false, reason: "session-busy" };
+    preset.writable.effort = { available: false, reason: "session-busy" };
+    preset.writable.policy = { available: true };
+    preset.options.policies = [
+      { id: "read-only", name: "Read Only" },
+      { id: "workspace-write", name: "Workspace Write" },
+    ];
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(preset);
+    const view = render(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: /Execution policy: Workspace Write/ })).toBeEnabled();
+
+    vi.mocked(state.client.sessionSettings).mockResolvedValue({
+      ...preset,
+      revision: 2,
+      current: { ...preset.current, policyId: "read-only" },
+    });
+    state.live = { ...state.live, revision: 2 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /Test Model/ })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ }));
+    await userEvent.click(
+      within(screen.getByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
+    );
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+      policyId: "workspace-write",
+    });
+  });
+
   it("locks model and permission controls during a turn, then uses each field grant when idle", async () => {
     state.locale = "en-US";
     state.t = dictionaries["en-US"];
@@ -993,6 +1041,25 @@ describe("idle conversation revision calibration", () => {
     await waitFor(() => expect(state.client.sessionSettings).toHaveBeenCalledTimes(2));
     expect(state.client.codexGoals).toHaveBeenCalledTimes(2);
     expect(state.client.codexContextOptions).toHaveBeenCalledOnce();
+  });
+
+  it("retries the failed first settings read on another observation of the same revision", async () => {
+    vi.mocked(state.client.sessionSettings).mockRejectedValueOnce(new Error("unavailable"));
+    const view = render(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: /Test Model/ })).not.toBeInTheDocument();
+
+    state = { ...state, settingsObservation: 1 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /Test Model/ })).toBeVisible();
+
+    state = { ...state, settingsObservation: 2 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
   });
 
   it("retains settings after a failed calibration without retrying until another idle event", async () => {

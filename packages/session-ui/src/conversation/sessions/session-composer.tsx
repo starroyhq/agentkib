@@ -44,7 +44,11 @@ import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
 import { composerDraftUnavailableReason } from "../../session-composer-access";
 import { existingSessionComposerCapabilities } from "../../session-composer-capabilities";
-import { ComposerPrimaryAction, SessionComposerInput } from "../../session-composer-input";
+import {
+  ComposerPrimaryAction,
+  ComposerPrimaryStatus,
+  SessionComposerInput,
+} from "../../session-composer-input";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
@@ -128,6 +132,7 @@ export type SessionComposerProps = {
   display: ComposerDisplay;
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
+  writeLockLabel?: string;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
@@ -148,6 +153,7 @@ export function SessionComposer({
   display,
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
+  writeLockLabel,
   retryRef,
   Controls,
   TurnNotice,
@@ -313,7 +319,7 @@ export function SessionComposer({
     (session.settingsNotice?.target ?? session.settingsNotice?.group) === "permissions"
       ? session.settingsNotice
       : undefined;
-  const planWriteStatus = composerSettingsStatus(locale, settingsNotice, reason, t.notDispatched);
+  const planWriteStatus = composerSettingsStatus(settingsNotice, reason, t.notDispatched);
   const planWriting = settingsNotice?.status === "writing";
   const canChooseAttachments = uploadPermission && !busy && !submitted;
   const canOpenAddMenu = canChooseAttachments || canChangeLimitedPlan;
@@ -827,6 +833,8 @@ export function SessionComposer({
   const showSending = useDelayedBusy(submitted);
   const standardPrimaryAction = stopping ? (
     <ComposerPrimaryAction kind="stop" label={t.stop} onStop={() => void control("stop")} />
+  ) : writeLockLabel ? (
+    <ComposerPrimaryStatus label={writeLockLabel} />
   ) : (
     <ComposerPrimaryAction
       label={runningReady ? runningLabel : t.send}
@@ -1079,12 +1087,8 @@ export function SessionComposer({
         )}
         {planWriteStatus && !session.blocksOutcome?.("settings") && (
           <div
-            role={settingsNotice?.status === "uncertain" ? "status" : "alert"}
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background ${
-              settingsNotice?.status === "uncertain"
-                ? "text-muted-foreground"
-                : "text-destructive-text"
-            }`}
+            role="alert"
+            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
           >
             <span>{planWriteStatus}</span>
             {settingsNotice?.status === "notDispatched" && (

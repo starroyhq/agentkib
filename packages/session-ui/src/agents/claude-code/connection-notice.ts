@@ -16,7 +16,6 @@ type BannerState = {
 type Banner = {
   title: string;
   body: string;
-  reconcileOutcome?: true;
   connection?: true;
   notice?: "owner-opened-elsewhere" | "background-limit" | "lead-turn-limit";
 };
@@ -49,20 +48,12 @@ export function claudeReconnectFailureReason(
 
 /** Normal ownership is shown in the header; only transitions and safety notices need a banner. */
 export function claudeSessionBanner(
-  { locale, live, online, notice, t, access }: BannerState,
+  { locale, live, online, access }: BannerState,
   surface: SessionSurface = "desktop",
   markConnection = surface === "desktop",
 ): Banner | null {
   const copy = claudeConnectionCopyForSurface(locale, surface);
   const continuation = sessionContinuationCopy(locale);
-  if (
-    notice === "uncertain" ||
-    live?.status === "outcome-unknown" ||
-    live?.reason === "control-outcome-unconfirmed"
-  )
-    return live?.executionMode === "claude-managed"
-      ? { title: "", body: copy.managedUnconfirmed, reconcileOutcome: true }
-      : { title: t.controlUnconfirmed, body: copy.connectionUnconfirmed };
   if (!online && live?.executionMode === "claude-follower")
     return {
       title: copy.hostDisconnected,

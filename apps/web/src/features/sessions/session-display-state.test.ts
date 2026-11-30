@@ -19,7 +19,7 @@ const state = {
   live: { status: "idle", sendEnabled: true, approvals: [] },
 } as unknown as SessionController;
 describe("session display state", () => {
-  it("shows compaction after actionable approvals and never over an unknown outcome", () => {
+  it("shows compaction after actionable approvals while an unidentified outcome stays quiet", () => {
     const compacting = { ...state, live: { ...state.live!, activity: "compacting" as const } };
     expect(sessionDisplayState(compacting).label).toBe("正在压缩上下文");
     expect(
@@ -27,7 +27,7 @@ describe("session display state", () => {
         ...compacting,
         live: { ...compacting.live, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果未确认");
+    ).toBe("");
     expect(
       sessionDisplayState({
         ...compacting,
@@ -55,13 +55,13 @@ describe("session display state", () => {
     };
     expect(sessionDisplayState(settings)).toMatchObject({ label: "", reason: "" });
     expect(sessionDisplayState({ ...settings, online: false }).label).toBe("已断线");
-    expect(sessionDisplayState({ ...settings, notice: "uncertain" }).label).toBe("结果未确认");
+    expect(sessionDisplayState({ ...settings, notice: "uncertain" }).label).toBe("");
     expect(
       sessionDisplayState({
         ...settings,
         live: { ...settings.live!, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果未确认");
+    ).toBe("");
     expect(
       sessionDisplayState({
         ...settings,
@@ -73,13 +73,13 @@ describe("session display state", () => {
           features: { send: { available: true } },
         },
       }).label,
-    ).toBe("结果未确认");
+    ).toBe("");
     expect(
       sessionDisplayState({
         ...settings,
         live: { ...settings.live!, status: "outcome-unknown" },
       }).label,
-    ).toBe("结果未确认");
+    ).toBe("");
   });
   it("never describes SSE alone as controllable", () => {
     expect(
@@ -93,14 +93,37 @@ describe("session display state", () => {
       }).label,
     ).toBe("权限不足");
   });
-  it("prioritizes unconfirmed results even when the connection drops", () => {
+  it("keeps an unidentified outcome out of session status while disconnected", () => {
     expect(
       sessionDisplayState({
         ...state,
         online: false,
         live: { ...state.live!, reason: "control-outcome-unconfirmed" },
       }).label,
-    ).toBe("结果未确认");
+    ).toBe("");
+  });
+  it("keeps current Claude running status when older capabilities show an unconfirmed receipt", () => {
+    expect(
+      sessionDisplayState({
+        ...state,
+        selected: "claude",
+        current: { ...state.current!, id: "claude", agent: "claude-code" },
+        live: {
+          ...state.live!,
+          sessionId: "claude",
+          status: "running",
+          executionMode: "claude-managed",
+          executionLocation: "agentkib",
+        },
+        capabilities: {
+          sessionId: "claude",
+          status: "outcome-unknown",
+          reason: "control-outcome-unconfirmed",
+          executionMode: "claude-managed",
+          features: {},
+        },
+      }),
+    ).toMatchObject({ continuation: "running", label: sessionContinuationCopy("zh-CN").running });
   });
   it("does not present stale approval as currently actionable offline", () => {
     expect(

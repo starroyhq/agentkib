@@ -8,6 +8,12 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import {
+  annotateManagedInputMessage,
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
 import { observeReadHistory } from "../../../packages/backend/src/read-state-history";
 import {
   conversationReadKey,
@@ -269,6 +275,36 @@ function terminalFixture() {
       undefined,
       epoch + completedAt,
     );
+  const bindReceipt = (
+    service: OrchestrationService,
+    turn: TerminalTurn,
+    workspaceId = owner.workspaceId,
+  ) => {
+    const requestId = randomUUID();
+    const commandId = randomUUID();
+    const bindingId = randomUUID();
+    const lane = service.registry.leadOfLane(worker)!.lane;
+    service.registry.rememberWorkerTask(owner.sessionId, lane.id, requestId);
+    service.registry.taskStarted(worker, requestId, turn.hook);
+    claimManagedCommand(root, requestId, worker, requestId, owner.deviceId, {
+      operation: "send",
+      executionMode: "claude-follower",
+      commandId,
+      bindingId,
+      nativeId,
+      workspaceId,
+    });
+    dispatchManagedCommand(root, requestId);
+    annotateManagedInputMessage(root, {
+      requestId,
+      sessionId: worker,
+      commandId,
+      bindingId,
+      nativeId,
+      messageId: turn.prompt,
+    });
+    finishManagedCommand(root, requestId, { accepted: true, controlOutcome: "accepted" });
+  };
   const position = () => observeReadHistory(ledger, key, "claude-code", transcript);
   const scan = (service: OrchestrationService, offset: number) => {
     time(offset);
@@ -289,6 +325,7 @@ function terminalFixture() {
     save,
     observe,
     report,
+    bindReceipt,
     position,
     project,
     time,
@@ -422,6 +459,7 @@ it("delivers an independent native reply even when its body and timing match an 
 
     // This is a different turn with its own prompt, reply and completion marker.
     const native = terminalTurn(body, 100, 1_000);
+    f.bindReceipt(service, { ...opaque, prompt: native.prompt }, "previous-workspace");
     f.save([native]);
     expect(f.project()).toMatchObject([
       {
@@ -476,3 +514,48 @@ it.each([
     rmSync(f.root, { recursive: true, force: true });
   }
 });
+
+it.each(["bridge-first", "history-first"] as const)(
+  "uses confirmed terminal input receipts to report each turn once after restart (%s)",
+  async (order) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = terminalFixture();
+    f.time(0);
+    let service = f.open("first");
+    try {
+      service.designate(f.owner);
+      await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+      const first = terminalTurn("First receipt-bound reply", 100, 300);
+      const second = terminalTurn("Second receipt-bound reply", 400, 600);
+      const turns = [first, second];
+      const publishBridge = async () => {
+        for (const turn of turns) {
+          expect(f.observe(turn, turn.endedAt, true)).toBe(true);
+          await f.report(service, turn);
+        }
+      };
+      if (order === "bridge-first") {
+        f.time(700);
+        await publishBridge();
+      } else {
+        f.save(turns);
+        await f.scan(service, 30_000);
+      }
+      expect(turns.map(({ body }) => f.count(body))).toEqual([1, 1]);
+      for (const turn of turns) f.bindReceipt(service, turn);
+      await service.close();
+      service = f.open("restarted");
+      if (order === "bridge-first") f.save(turns);
+      else {
+        f.time(60_000);
+        await publishBridge();
+      }
+      await f.scan(service, 90_000);
+      expect(turns.map(({ body }) => f.count(body))).toEqual([1, 1]);
+    } finally {
+      await service.close();
+      vi.useRealTimers();
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  },
+);

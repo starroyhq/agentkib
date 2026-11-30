@@ -10,7 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
-| `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Import the old per-binding queue and acknowledgements together` | 把旧版每次写下的待发批次及受理回执合入账本。先提交账本，再按队列、回执的顺序清掉旧文件，之后才开放领取。迁移可承接两代积压的全部批次，正常入队上限不变。 | 0.37.2 及更早宿主写入的桥接报告文件，含降级后再升级 | 按 U45 保留至 0.38.0，并核对受支持的升级或降级路径均不会再写入旧文件。 |
+| `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Import the old per-binding queue and acknowledgements together` | 把旧版每次写下的待发批次及受理回执合入账本。先提交账本，再按队列、回执的顺序清掉旧文件，之后才开放领取。迁移可承接两代积压的全部批次。跨版本重叠只按成员 ID 和正文指纹核验，不明批次原样隔离，随后可继续领取其他批次。 | 0.37.2 及更早宿主写入的桥接报告文件，含降级后再升级 | 按 U45 保留至 0.38.0，并核对受支持的升级或降级路径均不会再写入旧文件。 |
 | `packages/backend/src/agents/claude/claude-report-delivery-ledger.ts` | `Compatibility: A managed admission written before the shared ledger is also authoritative` | 读取旧托管的入队回执，防止换投递路径后重投同一个报告。 | 0.37.x 及更早宿主写入的托管账本 | 按 U45 保留至 0.38.0，并验证旧回执均已转换或不再会重放。 |
 | `packages/backend/src/agents/claude/claude-report-delivery-ledger.ts` | `legacy` | 回放曾将桥接报告 ID 同时存作托管条目 ID 和请求 ID 的旧交接。 | 旧托管汇报队列和已接管转录 | 按 U45 保留至 0.38.0，核对旧交接的待发及已确认条目均由共享账本覆盖后删除。 |
 | `packages/backend/src/agents/claude/claude-worker-turns.ts` | `Compatibility: Older bridge timing only delays reporting while a native anchor may arrive.` | 旧桥接没有原生锚点时，时间重叠只触发 45 秒宽限。正文和时间相同也不能认领另一轮，宽限结束后一律按已核验的轮次身份分别汇报。 | 不含可核验原生轮次证据的受支持桥接插件 | 支持范围内的插件和保留记录都提供原生锚点时移除。 |

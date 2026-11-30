@@ -126,6 +126,57 @@ function canonicalTurn(
   );
 }
 
+/** The bridge receipt and the Worker start identify the same dispatched native input. */
+export function terminalWorkerTurnReceiptIds(
+  database: DatabaseSync,
+  leadId: string,
+  lane: { id: string; sessionId: string; workspaceId: string },
+  ids: readonly string[],
+): string[] {
+  const matches = database
+    .prepare(
+      `WITH receipts AS (
+         SELECT task.turn_id AS hook, command.evidence AS evidence, command.result AS result
+         FROM orchestration_worker_tasks task
+         JOIN managed_commands command ON command.request_id=task.request_id
+         WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NOT NULL
+           AND command.session_id=? AND command.phase='resolved'
+       ), terminal AS (
+         SELECT hook, json_extract(evidence, '$.nativeMessageId') AS prompt
+         FROM receipts
+         WHERE CASE WHEN json_valid(evidence) AND json_valid(result) THEN
+           json_extract(evidence, '$.executionMode')='claude-follower'
+           AND json_extract(evidence, '$.operation')='send'
+           AND json_extract(evidence, '$.workspaceId')=?
+           AND json_type(result, '$.accepted')='true'
+           AND coalesce(json_extract(result, '$.controlOutcome'), 'accepted')='accepted'
+         ELSE 0 END
+       ), requested AS (SELECT value AS id FROM json_each(?)),
+       known AS (
+         SELECT DISTINCT hook, prompt FROM terminal
+         WHERE typeof(prompt)='text' AND length(prompt)=36
+       ), matches AS (
+         SELECT hook, prompt FROM known
+         WHERE EXISTS (SELECT 1 FROM requested WHERE id=known.hook OR id=known.prompt)
+       )
+       SELECT hook, prompt FROM known
+       WHERE EXISTS (
+         SELECT 1 FROM matches WHERE matches.hook=known.hook OR matches.prompt=known.prompt
+       )
+       LIMIT 2`,
+    )
+    .all(leadId, lane.id, lane.sessionId, lane.workspaceId, JSON.stringify(ids)) as Array<{
+    hook: string;
+    prompt: string;
+  }>;
+  const match = matches[0];
+  return matches.length === 1 &&
+    match &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(match.prompt)
+    ? [match.hook, match.prompt]
+    : [];
+}
+
 /** Link identities only when the provider proves they refer to the same native turn. */
 export function linkWorkerTurn(
   database: DatabaseSync,

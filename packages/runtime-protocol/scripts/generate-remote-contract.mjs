@@ -79,6 +79,7 @@ const constants = {
   REMOTE_VERSIONS: versions,
   REMOTE_FEATURE_VERSIONS: versions.features,
   REMOTE_CAPABILITIES: capabilities,
+  SESSION_MESSAGE_LIMITS: contract.sessionMessageLimits,
   REMOTE_CONVERSATION_EVENTS: conversationEvents,
   REMOTE_HEADERS: headers,
   REMOTE_CONTROL_OUTCOMES: controlOutcomes,
@@ -90,6 +91,7 @@ const constants = {
   REMOTE_SESSION_QUESTION_CONTRACT: contract.sessionQuestion,
   REMOTE_READ_STATE_UPDATE_CONTRACT: contract.readStateUpdate,
   REMOTE_SESSION_STATE_CONTRACT: contract.sessionState,
+  SESSION_HISTORY_LIMITS: { pageBytes: contract.sessionHistoryLimits.pageBytes },
   REMOTE_ROUTE_BASE: routes.basePath,
   REMOTE_ROUTE: paths,
   REMOTE_REQUEST_PATH: Object.fromEntries(
@@ -215,6 +217,16 @@ const dart = `${header}\nabstract final class AgentKibRemoteContract {\n${Object
 for (const [path, output] of [
   [tsPath, formatter.stdout],
   [dartPath, dart],
+  [
+    fileURLToPath(
+      new URL("../../claude-bridge-plugin/hooks/message-limits.generated.js", import.meta.url),
+    ),
+    `${header}export const SESSION_MESSAGE_LIMITS = Object.freeze({\n${Object.entries(
+      contract.sessionMessageLimits,
+    )
+      .map(([key, value]) => `  ${key}: ${JSON.stringify(value)},`)
+      .join("\n")}\n});\n`,
+  ],
 ]) {
   if (values.check) {
     if (readFileSync(path, "utf8") !== output) {

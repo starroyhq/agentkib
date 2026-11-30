@@ -85,6 +85,34 @@ export async function managedCatalogAliases(
   return (await managedCatalogProjection(store, readers, catalog)).aliases;
 }
 
+export async function indexedCodexIdentity(
+  dataDir: string,
+  store: BackendStore,
+  readers: SessionReaders,
+  sessionId: string,
+  purpose: "catalog" | "events",
+  resolve = () => readers.resolve(sessionId),
+): Promise<"distinct" | "alias" | "unverified"> {
+  const catalog = readManagedCatalog(dataDir);
+  // An incomplete ledger cannot attest that the indexed ID is safe to open directly.
+  if (!catalog.complete || catalog.records.some((record) => record.id === sessionId))
+    return "unverified";
+  if (catalog.records.some((record) => record.native_id)) {
+    const source = await resolve();
+    const ref = source.native.native_ref.toLowerCase();
+    const candidates = catalog.records.filter((record) => record.native_id?.toLowerCase() === ref);
+    if (purpose === "catalog" && candidates.length > 1) return "unverified";
+    if (candidates.length) {
+      const aliases = await managedCatalogAliases(store, readers, {
+        records: candidates,
+        complete: true,
+      });
+      if ([...aliases.values()].some((owned) => owned.has(sessionId))) return "alias";
+    }
+  }
+  return "distinct";
+}
+
 export function managedCatalogProjection(
   store: BackendStore,
   readers: SessionReaders,
@@ -246,10 +274,11 @@ export async function projectPairedManagedSessions(
   readers: SessionReaders,
   dataDir: string,
   sessions: IndexedSession[],
-): Promise<IndexedSession[]> {
+): Promise<{ sessions: IndexedSession[]; complete: boolean }> {
   if (!sessions.some((session) => session.agent === "codex" && session.origin !== "auxiliary"))
-    return sessions;
+    return { sessions, complete: true };
   const catalog = readManagedCatalog(dataDir);
+  if (!catalog.complete) return { sessions, complete: false };
   const aliases = await managedCatalogAliases(store, readers, catalog);
   const owners = new Map<string, string>();
   for (const record of catalog.records)
@@ -257,14 +286,17 @@ export async function projectPairedManagedSessions(
       owners.set(JSON.stringify([record.workspace_id, alias]), record.id);
   // Finish all fallible ownership reads before producing the changed catalog.
   const seen = new Set<string>();
-  return sessions.flatMap((session) => {
-    if (session.agent !== "codex" || session.origin === "auxiliary") return [session];
-    const owner = owners.get(JSON.stringify([session.workspace_id, session.id]));
-    if (!owner) return [session];
-    if (seen.has(owner)) return [];
-    seen.add(owner);
-    return [session.origin === "execution" ? { ...session, origin: "interactive" } : session];
-  });
+  return {
+    complete: true,
+    sessions: sessions.flatMap((session) => {
+      if (session.agent !== "codex" || session.origin === "auxiliary") return [session];
+      const owner = owners.get(JSON.stringify([session.workspace_id, session.id]));
+      if (!owner) return [session];
+      if (seen.has(owner)) return [];
+      seen.add(owner);
+      return [session.origin === "execution" ? { ...session, origin: "interactive" } : session];
+    }),
+  };
 }
 
 /** Peer admission verifies only the requested index identity and any owners of that identity. */

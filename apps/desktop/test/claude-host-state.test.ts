@@ -83,6 +83,70 @@ function pendingReport(stepId: string, outcome: "continue" | "complete" | "block
   };
 }
 
+describe("Claude scheduling candidates", () => {
+  it("keeps live work, active goals and resumable pauses without reading unrelated records", async () => {
+    const { directory, store } = await fixture();
+    expect(store.scheduleCandidateIds()).toEqual([]);
+    for (const status of ["pending", "claimed", "dispatched", "unknown"] as const)
+      store.update(status, (state) => state.work.push(queued({ status })));
+    store.update("goal", (state) => (state.goal = goal()));
+    store.update("repairable", (state) => {
+      state.paused = true;
+      state.reason = "scheduled-outcome-unknown";
+    });
+    const continueAt = Date.now() - 60 * 60_000;
+    for (const id of ["armed-limit", "manual-limit", "previous-boot"]) {
+      store.update(id, (state) => {
+        state.paused = true;
+        state.reason = "usage-limit";
+        state.usageLimit = {
+          agent: "claude-code",
+          kind: "five-hour",
+          scope: null,
+          message: "Synthetic rate limit",
+          resetsAt: continueAt,
+          continueAt,
+          manual: id === "manual-limit" ? "off" : null,
+          autoContinues: 0,
+          deviceId: "device-a",
+          bootId: id === "previous-boot" ? randomUUID() : store.bootId,
+        };
+      });
+    }
+    store.update("settled", (state) => state.work.push(queued({ status: "succeeded" })));
+    store.update("user-paused", (state) => {
+      state.paused = true;
+      state.reason = "user-paused";
+    });
+    store.update("serial-session-queue:other:fixture", (state) => state.work.push(queued()));
+    const database = openManagedLedger(directory)!;
+    try {
+      const insert = database.prepare("INSERT INTO claude_host_states VALUES (?, ?)");
+      insert.run("bad-json", "{");
+      insert.run("bad-work", JSON.stringify({ version: 1, work: ["malformed item"] }));
+      const armed = store.peek("armed-limit")!;
+      insert.run(
+        "missing-manual",
+        JSON.stringify({ ...armed, usageLimit: { ...armed.usageLimit, manual: undefined } }),
+      );
+      expect(store.scheduleCandidateIds()).toEqual([
+        "armed-limit",
+        "claimed",
+        "dispatched",
+        "goal",
+        "pending",
+        "repairable",
+        "unknown",
+      ]);
+      // Listing is read-only. A stale arm and a recoverable pause still reach their normal handlers.
+      expect(store.peek("armed-limit")?.usageLimit?.continueAt).toBe(continueAt);
+      expect(store.peek("repairable")?.paused).toBe(true);
+    } finally {
+      database.close();
+    }
+  });
+});
+
 describe("terminal Project Agent report import", () => {
   it("binds each imported report to the managed user message that receives its text", async () => {
     const { directory, sessionId, store } = await fixture();

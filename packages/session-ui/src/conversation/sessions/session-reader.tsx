@@ -1,4 +1,4 @@
-import { MAX_MESSAGE_LENGTH } from "@agentkib/conversation-state";
+import { sessionMessageLimit } from "@agentkib/web-client";
 import {
   isLiveSessionAgent,
   sessionProviderCapabilities,
@@ -367,10 +367,17 @@ export function SessionReader({
                   !busy &&
                   canSend &&
                   selectedLive?.activity !== "compacting" &&
-                  validHistoryMessage(message, historyReferences)
+                  validHistoryMessage(
+                    message,
+                    historyReferences,
+                    false,
+                    sessionMessageLimit(
+                      access?.messageTextLimitBytes,
+                      selectedLive?.messageTextLimitBytes,
+                    ),
+                  )
                 }
                 canStop={canStop}
-                maxLength={MAX_MESSAGE_LENGTH}
                 onChange={setMessage}
                 onSend={async () => control("send")}
                 onStop={() => void control("stop")}

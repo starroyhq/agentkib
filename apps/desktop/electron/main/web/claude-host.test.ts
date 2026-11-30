@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebAccessService, type WebDevice } from "./service";
+import { projectClaudeCapabilities } from "./session-capability-projection";
 import { AttachmentStore } from "./attachments";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { ArtifactListing } from "./artifacts";
@@ -794,6 +795,23 @@ describe("Claude host control boundary", () => {
         await settings({ model: typed, effort: model === "haiku" ? undefined : "high" }),
       ).toMatchObject({ status: 200 });
       expect(forwarded()).toEqual([expect.objectContaining({ model })]);
+    });
+
+    it("validates an effort-only request for the selected alias against a concrete catalog ID", async () => {
+      const implementation = runtime.getMockImplementation()!;
+      runtime.mockImplementation(async (value) => {
+        const result = await implementation(value);
+        return (value as Record<string, unknown>).operation === "settings-state"
+          ? {
+              ...(result as Record<string, unknown>),
+              selected: { model: "fable" },
+              models: [{ id: "claude-fable-5-2", efforts: ["max"] }],
+            }
+          : result;
+      });
+      expect(await settings({ effort: "max" })).toMatchObject({ status: 200 });
+      expect(forwarded()).toEqual([expect.objectContaining({ effort: "max" })]);
+      expect(forwarded()[0]).not.toHaveProperty("model");
     });
 
     it.each([
@@ -1776,21 +1794,7 @@ describe("Claude host control boundary", () => {
         ]),
       ),
     );
-    const lan = new WebAccessService({
-      mode: "lan",
-      dataDir: join(directory, "lan"),
-      staticDir: directory,
-      runtimeRequest: runtime,
-      verifiedClaudeManaged: true,
-    });
-    const view = lan as unknown as {
-      projectClaudeCapabilities(
-        value: unknown,
-        device: WebDevice,
-        sessionId: string,
-      ): { features: Record<string, { available: boolean; reason?: string }> };
-    };
-    const caps = view.projectClaudeCapabilities(
+    const caps = projectClaudeCapabilities(
       { features },
       {
         id: "lan-phone",
@@ -1802,7 +1806,8 @@ describe("Claude host control boundary", () => {
         files: true,
         attachments: true,
       },
-      "claude-session",
+      { lan: true, controlsEnabled: true, fullAccess: false },
+      true,
     );
     expect(caps.features.attachments).toEqual({ available: false, reason: "same_origin_required" });
     expect(caps.features.files).toEqual({ available: false, reason: "same_origin_required" });

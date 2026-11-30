@@ -25,6 +25,7 @@ if (mode === "restart-once") {
   }
 }
 const lines = readline.createInterface({ input: process.stdin });
+let heldShadow;
 const respond = (request, result) => process.stdout.write(JSON.stringify({
   jsonrpc: "2.0",
   id: request.id,
@@ -48,6 +49,13 @@ lines.on("line", (line) => {
     if (mode === "record-quit-work") fs.writeFileSync(process.env.FAKE_RUNTIME_MARKER, JSON.stringify(request.params));
     respond(request, null);
     process.exit(0);
+  }
+  if (mode === "hold-shadow" && request.method === "localRuntime.scopeShadow" && !heldShadow) {
+    heldShadow = request;
+    return;
+  }
+  if (mode === "hold-shadow" && request.method === "release-shadow") {
+    respond(heldShadow, { old: true });
   }
   if (request.method === "crash") process.exit(14);
   else if (request.method === "hold") return;
@@ -244,6 +252,48 @@ describe("DesktopRuntimeHost", () => {
     });
     await expect(host.request("echo", {})).rejects.toBeInstanceOf(RuntimeUnavailableError);
     expect(host.status.state).toBe("failed");
+  });
+
+  it("drops shadow requests before readiness or during a foreground request and contains send failure", async () => {
+    const host = createHost(() => "ready", 0);
+    await expect(host.requestScopeShadow({})).resolves.toBeNull();
+    await host.start();
+    const writes = vi.spyOn(children[0].stdin, "write");
+    const foreground = host.request("echo", { foreground: true });
+    await expect(host.requestScopeShadow({})).resolves.toBeNull();
+    await expect(foreground).resolves.toEqual({ foreground: true });
+    expect(writes).toHaveBeenCalledTimes(1);
+
+    writes.mockImplementationOnce(() => {
+      throw new Error("shadow send failed");
+    });
+    await expect(host.requestScopeShadow({})).rejects.toBeInstanceOf(RuntimeUnavailableError);
+    expect(host.status).toMatchObject({ state: "ready", restartCount: 0 });
+    await expect(host.request("echo", { recovered: true })).resolves.toEqual({ recovered: true });
+  });
+
+  it("forgets a discarded shadow reply and ignores it if it arrives late", async () => {
+    const host = createHost(() => "hold-shadow", 0);
+    await host.start();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = expect(host.requestScopeShadow({ old: true })).rejects.toThrow("timed out");
+      await vi.advanceTimersToNextTimerAsync();
+      await pending;
+
+      // A second probe can send, which proves the first pending ID was released.
+      await expect(host.requestScopeShadow({ fresh: true })).resolves.toEqual({ fresh: true });
+      const protocolError = vi.fn();
+      host.on("protocol-error", protocolError);
+      await expect(host.request("release-shadow", { foreground: true })).resolves.toEqual({
+        foreground: true,
+      });
+      expect(host.status).toMatchObject({ state: "ready", restartCount: 0 });
+      expect(protocolError).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("cancels startup waiters when stopped", async () => {

@@ -1,5 +1,7 @@
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { tmpdir, type NetworkInterfaceInfo } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
@@ -29,7 +31,11 @@ type RequestObserver = (
 
 const peerWire = vi.hoisted(() => ({
   address: "192.168.20.10:39091",
+  interfaceAddresses: ["192.168.20.10"],
+  interfacesWithoutMac: new Set<string>(),
   hasInterface: true,
+  browsers: new Map<EventEmitter, EventEmitter>(),
+  advertisements: new Map<string, unknown[]>(),
   endpoints: new Map<string, string>(),
   beforeListen: undefined as ((address: string) => void | Promise<void>) | undefined,
   beforeRequest: undefined as
@@ -40,31 +46,77 @@ const peerWire = vi.hoisted(() => ({
     | ((operation: unknown, outcome: HandlerOutcome) => void | Promise<void>)
     | undefined,
   afterExchange: undefined as
-    | ((request: Record<string, unknown>, outcome: HandlerOutcome) => void)
+    | ((request: Record<string, unknown>, outcome: HandlerOutcome, address: string) => void)
     | undefined,
 }));
 export { peerWire };
 
+function fixtureInterfaces(): Record<string, NetworkInterfaceInfo[]> {
+  return {
+    fixture: peerWire.hasInterface
+      ? peerWire.interfaceAddresses.map((address) => ({
+          address,
+          family: "IPv4",
+          internal: false,
+          mac: peerWire.interfacesWithoutMac.has(address)
+            ? "00:00:00:00:00:00"
+            : "01:23:45:67:89:ab",
+          netmask: "255.255.255.0",
+          cidr: `${address}/24`,
+        }))
+      : [],
+  };
+}
+
 vi.mock("node:os", async (original) => ({
   ...(await original<typeof import("node:os")>()),
-  networkInterfaces: () => ({
-    fixture: peerWire.hasInterface
-      ? [{ family: "IPv4", internal: false, address: "192.168.20.10" }]
-      : [],
-  }),
+  networkInterfaces: fixtureInterfaces,
 }));
 
-vi.mock("bonjour-service", () => ({
-  default: class {
-    find() {
-      return { on() {}, start() {}, stop() {}, update() {} };
-    }
-    publish() {
-      return { on() {}, stop() {} };
-    }
-    destroy() {}
-  },
-}));
+vi.mock("../../../../packages/backend/node_modules/bonjour-service", async (original) => {
+  const { default: Bonjour } =
+    await original<typeof import("../../../../packages/backend/node_modules/bonjour-service")>();
+  const os = createRequire(import.meta.url)("node:os") as typeof import("node:os");
+  return {
+    default: class {
+      #browser: InstanceType<typeof Bonjour.Browser> | undefined;
+
+      find(options: ConstructorParameters<typeof Bonjour.Browser>[1]) {
+        const mdns = Object.assign(new EventEmitter(), { query() {} });
+        const browser = new Bonjour.Browser(mdns, options);
+        this.#browser = browser;
+        peerWire.browsers.set(browser, mdns);
+        return browser;
+      }
+
+      publish(options: ConstructorParameters<typeof Bonjour.Service>[0]) {
+        const id = options.txt?.id;
+        const service = new Bonjour.Service(
+          options,
+          () => undefined,
+          () => {
+            if (typeof id === "string") peerWire.advertisements.delete(id);
+          },
+        );
+        if (typeof id === "string") {
+          const interfaces = vi
+            .spyOn(os, "networkInterfaces")
+            .mockImplementation(fixtureInterfaces);
+          try {
+            peerWire.advertisements.set(id, service.records());
+          } finally {
+            interfaces.mockRestore();
+          }
+        }
+        return service;
+      }
+
+      destroy() {
+        if (this.#browser) peerWire.browsers.delete(this.#browser);
+      }
+    },
+  };
+});
 
 vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
   const tls = await original<typeof import("../../../../packages/backend/src/remote-tls")>();
@@ -122,10 +174,10 @@ vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
           ...options,
           allowLoopback: true,
         });
-        peerWire.afterExchange?.(body, { result: exchanged.result });
+        peerWire.afterExchange?.(body, { result: exchanged.result }, address);
         return exchanged;
       } catch (error) {
-        peerWire.afterExchange?.(body, { error });
+        peerWire.afterExchange?.(body, { error }, address);
         throw error;
       }
     },
@@ -134,6 +186,8 @@ vi.mock("../../../../packages/backend/src/remote-tls", async (original) => {
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
+  peerWire.interfaceAddresses = ["192.168.20.10"];
+  peerWire.interfacesWithoutMac.clear();
   peerWire.hasInterface = true;
   peerWire.beforeListen = undefined;
   peerWire.beforeRequest = undefined;
@@ -143,8 +197,28 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  peerWire.browsers.clear();
+  peerWire.advertisements.clear();
   peerWire.endpoints.clear();
 });
+
+export function announcePeer(id: string, address: string) {
+  const [host, port] = address.split(":");
+  for (const browser of peerWire.browsers.keys())
+    browser.emit("up", {
+      fqdn: `fixture-peer-${id}.local`,
+      addresses: [host],
+      port: Number(port),
+      txt: { id, name: "Discovered fixture" },
+    });
+}
+
+export function announcePublishedPeer(id: string) {
+  const answers = peerWire.advertisements.get(id);
+  if (!answers) throw new Error("Missing fixture advertisement");
+  for (const mdns of peerWire.browsers.values())
+    mdns.emit("response", { answers, additionals: [] });
+}
 
 export const message = "Synthetic peer history";
 export const workspaceId = "fixture-workspace";
@@ -170,7 +244,7 @@ export interface PeerStatus {
   pairing_expires_at: number | null;
   pending: { id: string; device_id: string; status: string; verification: string }[];
   authorized: { id: string; grant_id: string }[];
-  connections: { id: string; status: string; error: string | null }[];
+  connections: { id: string; address: string; status: string; error: string | null }[];
 }
 
 export function peerStatus(agent: RemoteAgent) {
@@ -345,6 +419,13 @@ export async function peerFixture({
         enabled: boolean;
         address: string | null;
         authorized: Record<string, { grant_id: string }>;
+      };
+    },
+    readViewerConfig() {
+      return JSON.parse(
+        readFileSync(path.join(viewerDirectory, "remote", "devices.json"), "utf8"),
+      ) as {
+        connections: Record<string, PeerStatus["connections"][number]>;
       };
     },
     catalog: () => exchange({ op: "catalog" }),

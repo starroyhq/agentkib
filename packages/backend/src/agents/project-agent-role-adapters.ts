@@ -4,11 +4,15 @@ import {
   type ProjectAgentExecutionSide,
   type ProjectAgentRoleReason,
 } from "@agentkib/runtime-protocol";
+import { z } from "zod";
+import type { LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
+import { parameters } from "../rpc";
 import type { WebReadRequests } from "../web-read";
 import type { ClaudeBridge } from "./claude/claude-bridge";
 import { claudeExecutionSource } from "./claude/claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
+import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
 import type { DshBridge } from "./dsh/dsh-bridge";
 
@@ -16,6 +20,26 @@ export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
   toolsReady?: boolean | null;
+}
+
+const openedWorker = z.strictObject({
+  operation: z.literal("observe-worker"),
+  sessionId: z.string().min(1).max(256).nullable(),
+});
+
+export function observeOpenedWorker(
+  request: Record<string, unknown>,
+  registry: LeadRegistry | undefined,
+  provider: ClaudeSessionProvider | undefined,
+) {
+  const { sessionId } = parameters(openedWorker, request);
+  if (!provider) return false;
+  const assigned = sessionId && registry?.leadOfLane(sessionId)?.lane;
+  if (!sessionId || !assigned) return provider.closeOpenedWorker();
+  return provider.adoptOpenedWorker(sessionId, assigned.workspaceId, () => {
+    const current = registry?.leadOfLane(sessionId)?.lane;
+    return current?.id === assigned.id && current.workspaceId === assigned.workspaceId;
+  });
 }
 
 type RoleProviders = {

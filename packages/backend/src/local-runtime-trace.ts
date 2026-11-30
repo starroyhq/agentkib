@@ -8,9 +8,22 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_ROUTE,
   RUNTIME_METHODS,
+  SESSION_SCOPE_REFUSAL_REASONS,
   type RemoteErrorCode,
+  type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
-import { LOCAL_RUNTIME_IDENTITY, LOCAL_RUNTIME_PRESENCE } from "./local-runtime-ipc";
+import {
+  catalogInvalidationReasons,
+  catalogInvalidationModes,
+  catalogReadCaller,
+  catalogReadStages,
+  type CatalogReadTraceEvent,
+} from "./catalog-read-trace";
+import {
+  LOCAL_RUNTIME_IDENTITY,
+  LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
+} from "./local-runtime-ipc";
 import { acquirePortableFileLease } from "./managed-session-lock";
 import {
   BACKEND_DEFAULT_MANIFEST,
@@ -26,6 +39,8 @@ import {
 } from "./migration";
 import { isReparseOrSymlinkAsync } from "./native-files";
 import { isSessionOperation } from "./sessions/routing";
+
+export type { CatalogReadCaller } from "./catalog-read-trace";
 
 export const LOCAL_RUNTIME_TRACE_FILE_BYTES = 4 * 1024 * 1024;
 export const LOCAL_RUNTIME_TRACE_MAX_ACTIVE = 8;
@@ -167,6 +182,35 @@ export interface RuntimeReadDeadlineTrace {
   durationMs: number;
 }
 
+const sessionScopeShadowOperations = [
+  "read-state",
+  "live",
+  "capabilities",
+  "events",
+  "session-image",
+] as const;
+const sessionScopeShadowOutcomes = [
+  "match",
+  "shadow-wider",
+  "current-wider",
+  "skipped",
+  "window",
+  "inconclusive",
+] as const;
+const sessionScopeShadowTiers = ["full", "allowlist", "lan"] as const;
+
+export interface SessionScopeShadowTrace {
+  kind: "session-scope-shadow";
+  operation: (typeof sessionScopeShadowOperations)[number];
+  outcome: (typeof sessionScopeShadowOutcomes)[number];
+  tier?: (typeof sessionScopeShadowTiers)[number];
+  refusal?: SessionScopeRefusalReason;
+}
+
+function scopeShadowMismatch(outcome: SessionScopeShadowTrace["outcome"]): boolean {
+  return outcome === "shadow-wider" || outcome === "current-wider";
+}
+
 const shellEnvironmentFailures = [
   "timeout",
   "spawn-failed",
@@ -199,7 +243,10 @@ export type LocalRuntimeTraceEvent =
     }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
+  | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
+  | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
 export type LocalRuntimeTraceRow = { v: 1; at: number } & (
@@ -212,6 +259,7 @@ const traceMethods = new Set<string>([
   ...Object.values(HISTORY_SEARCH_METHODS),
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -252,6 +300,7 @@ const traceSessionOperations = new Set<string>([
   "read-state-update",
   "resources",
   "resume-command",
+  "schedule-list",
   "session-directory",
   "session-image",
   "session-pin",
@@ -318,6 +367,7 @@ function duration(value: unknown): value is number {
 function context(value: Record<string, unknown> | undefined): LocalRuntimeTraceContext | undefined {
   if (!value || !isTraceMethod(value.method)) return;
   const { method, operation, session, lane } = value;
+  if (method === LOCAL_RUNTIME_SCOPE_SHADOW) return { method };
   const isOperation =
     method === LOCAL_RUNTIME_TRACE_HOST_METHOD
       ? isTraceHostOperation
@@ -357,6 +407,48 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "catalog-read-stage": {
+      const stage = catalogReadStages.find((entry) => entry === value.stage);
+      if (stage && duration(value.durationMs))
+        return { kind: "catalog-read-stage", stage, durationMs: value.durationMs };
+      break;
+    }
+    case "catalog-invalidation": {
+      const reason = catalogInvalidationReasons.find((entry) => entry === value.reason);
+      const mode = catalogInvalidationModes.find((entry) => entry === value.mode);
+      if (reason && mode && counter(value.count) && value.count > 0)
+        return { kind: "catalog-invalidation", reason, mode, count: value.count };
+      break;
+    }
+    case "catalog-read": {
+      const caller = catalogReadCaller(value.caller);
+      if (caller && counter(value.count) && value.count > 0)
+        return { kind: "catalog-read", caller, count: value.count };
+      break;
+    }
+    case "event-loop-delay": {
+      const { samples, p50Ms, p99Ms } = value;
+      if (counter(samples) && samples > 0 && duration(p50Ms) && duration(p99Ms) && p99Ms >= p50Ms)
+        return { kind: "event-loop-delay", samples, p50Ms, p99Ms };
+      break;
+    }
+    case "session-scope-shadow": {
+      const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
+      const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
+      const tier = sessionScopeShadowTiers.find((entry) => entry === value.tier);
+      const refusal = SESSION_SCOPE_REFUSAL_REASONS.find((entry) => entry === value.refusal);
+      if (operation && outcome)
+        return {
+          kind: "session-scope-shadow",
+          operation,
+          outcome,
+          ...(tier && { tier }),
+          ...(tier &&
+            refusal &&
+            (outcome === "match" || outcome === "current-wider") && { refusal }),
+        };
+      break;
+    }
     case "read-deadline": {
       const { method, phase, durationMs } = value;
       if (
@@ -543,7 +635,8 @@ export class LocalRuntimeTrace {
     if (
       this.#queue.length >= QUEUE_LIMIT &&
       event.kind !== "stall" &&
-      event.kind !== "delegation-pause"
+      event.kind !== "delegation-pause" &&
+      !(event.kind === "session-scope-shadow" && scopeShadowMismatch(event.outcome))
     ) {
       this.#addDropped(1);
       return;
@@ -552,7 +645,11 @@ export class LocalRuntimeTrace {
     if (!safe) return;
     if (this.#queue.length >= QUEUE_LIMIT) {
       const routine = this.#queue.findIndex(
-        (row) => row.kind === "request" || row.kind === "sqlite" || row.kind === "push",
+        (row) =>
+          row.kind === "request" ||
+          row.kind === "sqlite" ||
+          row.kind === "push" ||
+          (row.kind === "session-scope-shadow" && !scopeShadowMismatch(row.outcome)),
       );
       this.#queue.splice(Math.max(0, routine), 1);
       this.#addDropped(1);

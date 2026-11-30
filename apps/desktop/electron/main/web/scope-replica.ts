@@ -46,6 +46,13 @@ export class HostScopeReplica {
     this.#state = { kind: "empty" };
   }
 
+  watermark(): ScopeStamp | undefined {
+    const connection = this.#connection;
+    if (!connection?.registry || !connection.attribution) return;
+    const { boot, registry, attribution } = connection;
+    return { boot, registry, attribution };
+  }
+
   observe(stamp: ScopeStamp): boolean {
     const connection = this.#connection;
     if (!connection || stamp.boot !== connection.boot) return false;
@@ -53,6 +60,15 @@ export class HostScopeReplica {
     const advanced = this.#remember(connection, stamp);
     if (registrationNotice) this.#checkNotice(connection);
     return advanced;
+  }
+
+  observeProof(stamp: ScopeStamp): void {
+    const connection = this.#connection;
+    if (!connection || stamp.boot !== connection.boot) return;
+    // The first proof seeds a watermark. No registration snapshot has been
+    // leased on this connection yet, so there is no previous digest to confirm.
+    if (!connection.registry) this.#remember(connection, stamp);
+    else this.observe(stamp);
   }
 
   get pendingRegistrationNotice() {
@@ -98,7 +114,16 @@ export class HostScopeReplica {
   }
 
   /** Authorization without a backend proof must check the version after its last awaited read. */
-  async verifiedCurrent(): Promise<ScopeRegistry> {
+  verifiedCurrent(): Promise<ScopeRegistry> {
+    return this.#verifiedRegistry(false);
+  }
+
+  /** Match catalog proofs against the current attribution even when registrations have not changed. */
+  verifiedCatalogScope(): Promise<ScopeRegistry> {
+    return this.#verifiedRegistry(true);
+  }
+
+  async #verifiedRegistry(includeAttribution: boolean): Promise<ScopeRegistry> {
     const connection = this.#connection;
     if (!connection || !(await this.#readVersion(connection))) throw unavailable();
     if (connection !== this.#connection) throw unavailable();
@@ -109,7 +134,7 @@ export class HostScopeReplica {
       this.#state.snapshot !== snapshot
     )
       throw unavailable();
-    return snapshot;
+    return includeAttribution ? { ...snapshot, attribution: connection.attribution } : snapshot;
   }
 
   async #readVersion(connection: Connection): Promise<ScopeVersion | undefined> {

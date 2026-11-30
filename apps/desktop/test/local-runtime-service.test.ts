@@ -16,15 +16,21 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { TLSSocket } from "node:tls";
+import { TypeScriptBackend } from "@agentkib/backend";
 import {
   connectLocalRuntime,
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
   localRuntimePaths,
   type LocalRuntimePresence,
 } from "@agentkib/backend/local-runtime-ipc";
-import { serveLocalRuntime } from "@agentkib/backend/local-runtime-service";
+import {
+  LocalRuntimeScopeShadow,
+  serveLocalRuntime,
+} from "@agentkib/backend/local-runtime-service";
 import {
   BACKEND_INITIALIZE,
   BACKEND_PLAN_DISCOVERY,
@@ -41,6 +47,7 @@ import {
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { Git } from "../../../packages/backend/src/git";
@@ -55,7 +62,6 @@ import {
 } from "../../../packages/backend/src/session-stream";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { BackendStore } from "../../../packages/backend/src/store";
-import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import type {
   DiscoveryPlan,
   DiscoverySnapshot,
@@ -762,6 +768,17 @@ describe("shared local runtime service", () => {
     const runtime = await fixture();
     const desktop = await runtime.attach("private-device-name");
     await desktop.request(RUNTIME_METHODS.listScanRoots);
+    await desktop.request(RUNTIME_METHODS.sessionRequest, {
+      host: {
+        request: {
+          operation: "catalog",
+          readerScope: "account:private-reader",
+          catalogCaller: "remote",
+        },
+      },
+    });
+    await desktop.request(RUNTIME_METHODS.sessionsSubscribe, { sessionId: "" });
+    await desktop.request(RUNTIME_METHODS.claudeManaged, { operation: "schedule-list" });
     await expect(
       desktop.request(RUNTIME_METHODS.sessionRequest, {
         operation: "live",
@@ -777,10 +794,33 @@ describe("shared local runtime service", () => {
     expect(rows).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ kind: "runtime", state: "started" }),
+        expect.objectContaining({ kind: "catalog-read", caller: "remote", count: 1 }),
+        expect.objectContaining({ kind: "catalog-read", caller: "stream-reconcile", count: 1 }),
+        ...[
+          "ledger",
+          "index-rows",
+          "aliases",
+          "external-turns",
+          "claude-records",
+          "projection",
+          "serialization",
+        ].map((stage) =>
+          expect.objectContaining({
+            kind: "catalog-read-stage",
+            stage,
+            durationMs: expect.any(Number),
+          }),
+        ),
         expect.objectContaining({
           kind: "request",
           method: RUNTIME_METHODS.listScanRoots,
           lane: "read",
+          outcome: "completed",
+        }),
+        expect.objectContaining({
+          kind: "request",
+          method: RUNTIME_METHODS.claudeManaged,
+          operation: "schedule-list",
           outcome: "completed",
         }),
         expect.objectContaining({
@@ -793,7 +833,12 @@ describe("shared local runtime service", () => {
         }),
       ]),
     );
-    for (const value of ["private-device-name", "synthetic-missing-session", runtime.dataDir])
+    for (const value of [
+      "private-device-name",
+      "private-reader",
+      "synthetic-missing-session",
+      runtime.dataDir,
+    ])
       expect(contents).not.toContain(value);
     expect(rows.filter((row) => row.kind === "request").every((row) => !row.session)).toBe(true);
   });
@@ -835,6 +880,194 @@ describe("shared local runtime service", () => {
     ]);
     await second.request(RUNTIME_METHODS.workspaceSessions, params);
     expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps an in-flight shadow outside the foreground IPC limit and stall aliases", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const disconnected = desktop.closed().then(() => {
+      throw new Error("The desktop IPC socket was closed by a shadow probe");
+    });
+    const startedShadow = Promise.withResolvers<unknown>();
+    const releaseShadow = Promise.withResolvers<void>();
+    const startedForeground = Promise.withResolvers<void>();
+    const releaseForeground = Promise.withResolvers<void>();
+    const original = TypeScriptBackend.prototype.handleAsync;
+    const sessionId = "fixture-private-shadow-session";
+    const input = {
+      host: {
+        request: { operation: "catalog-scope", sessionId },
+        scope: { workspaces: "registered" },
+      },
+    };
+    let waiting = 0;
+    let shadows = 0;
+    vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+      function (this: TypeScriptBackend, frame, onAbort) {
+        const rpc = frame as { id: unknown; method: string };
+        if (rpc.method === RUNTIME_METHODS.sessionRequest) {
+          shadows++;
+          startedShadow.resolve(frame);
+          return releaseShadow.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: true }));
+        }
+        if (rpc.method === RUNTIME_METHODS.workspaceSessions) {
+          if (++waiting === 127) startedForeground.resolve();
+          return releaseForeground.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: [] }));
+        }
+        return original.call(this, frame, onAbort);
+      },
+    );
+
+    // Observe the real admission result even when the daemon drops the optional
+    // reply to keep it out of the foreground output buffer.
+    const decisions = new EventEmitter();
+    const decide = LocalRuntimeScopeShadow.prototype.request;
+    vi.spyOn(LocalRuntimeScopeShadow.prototype, "request").mockImplementation(function (
+      this: LocalRuntimeScopeShadow,
+      ...args
+    ) {
+      const decision = decide.apply(this, args);
+      decisions.emit("decision", decision);
+      return decision;
+    });
+    const probe = (params: unknown) => {
+      const decision = once(decisions, "decision").then(([result]) => result);
+      const received = desktop
+        .request(LOCAL_RUNTIME_SCOPE_SHADOW, params)
+        .then((result) => ({ result }));
+      return Promise.race([decision, received, disconnected]);
+    };
+
+    // Receiving a required reply does not guarantee the server's write has
+    // completed, in particular when using a Windows named pipe.
+    const flushForeground = async () => {
+      const sent = Promise.withResolvers<void>();
+      const write = TLSSocket.prototype.write;
+      const observer = vi.spyOn(TLSSocket.prototype, "write").mockImplementation(function (
+        this: TLSSocket,
+        ...args
+      ) {
+        const [frame] = args;
+        if (
+          this !== desktop.socket &&
+          typeof frame === "string" &&
+          frame.includes('"app_version":')
+        )
+          return write.call(this, frame, (error) => (error ? sent.reject(error) : sent.resolve()));
+        return Reflect.apply(write, this, args);
+      });
+      try {
+        await Promise.race([
+          Promise.all([desktop.request(RUNTIME_METHODS.runtimeInfo), sent.promise]),
+          disconnected,
+        ]);
+      } finally {
+        observer.mockRestore();
+      }
+    };
+    await flushForeground();
+    await expect(
+      probe({
+        host: { ...input.host, request: { ...input.host.request, operation: "events" } },
+      }),
+    ).resolves.toMatchObject({ error: { code: -32602, message: "Invalid parameters" } });
+    expect(shadows).toBe(0);
+    await flushForeground();
+
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const shadow = probe(input);
+    const foreground: Promise<unknown>[] = [];
+    try {
+      expect(await Promise.race([startedShadow.promise, shadow, disconnected])).toMatchObject({
+        method: RUNTIME_METHODS.sessionRequest,
+        params: input,
+      });
+
+      // The next foreground request records a stall while the shadow probe is active.
+      now += 2_201;
+      const batch: string[] = [];
+      for (let index = 0; index < 127; index++) {
+        foreground.push(
+          desktop.request(RUNTIME_METHODS.workspaceSessions, {}, (line) => batch.push(line)),
+        );
+      }
+      desktop.socket.write(batch.join(""));
+      await Promise.race([startedForeground.promise, disconnected]);
+
+      const skipped = probe(input);
+      const foregroundAtLimit = desktop.request(RUNTIME_METHODS.runtimeInfo);
+      await expect(skipped).resolves.toMatchObject({ result: null });
+      await expect(Promise.race([foregroundAtLimit, disconnected])).resolves.toMatchObject({
+        boot: desktop.handshake.boot,
+      });
+      releaseShadow.resolve();
+      await expect(shadow).resolves.toMatchObject({ result: true });
+      // Once the probe settles, existing foreground work still prevents a second probe.
+      await expect(probe(input)).resolves.toMatchObject({ result: null });
+      expect(shadows).toBe(1);
+    } finally {
+      releaseShadow.resolve();
+      releaseForeground.resolve();
+    }
+    await Promise.race([Promise.all(foreground), disconnected]);
+    await runtime.daemon.close();
+    const diagnostics = await readRuntimeDiagnostics(runtime.dataDir);
+    expect(diagnostics.recentStalls.flatMap(({ active }) => active)).toContainEqual({
+      method: LOCAL_RUNTIME_SCOPE_SHADOW,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain(sessionId);
+    expect(
+      diagnostics.recentStalls.flatMap(({ active }) => active).every(({ session }) => !session),
+    ).toBe(true);
+  });
+
+  it("drops a shadow reply behind foreground TLS write backlog", async () => {
+    const runtime = await fixture();
+    const desktop = await runtime.attach("desktop");
+    const accepted = Promise.withResolvers<unknown>();
+    const release = Promise.withResolvers<void>();
+    const checkedOutput = Promise.withResolvers<void>();
+    const original = TypeScriptBackend.prototype.handleAsync;
+    vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+      function (this: TypeScriptBackend, frame, onAbort) {
+        const rpc = frame as { id: unknown; method: string };
+        if (rpc.method !== RUNTIME_METHODS.sessionRequest)
+          return original.call(this, frame, onAbort);
+        accepted.resolve(rpc.id);
+        return release.promise.then(() => ({ jsonrpc: "2.0", id: rpc.id, result: true }));
+      },
+    );
+    const replies = vi.fn();
+    desktop.frames.on("frame", replies);
+    const shadow = desktop.request(LOCAL_RUNTIME_SCOPE_SHADOW, {
+      host: {
+        request: { operation: "catalog-scope", sessionId: "outbound-backlog-fixture" },
+        scope: { workspaces: "registered" },
+      },
+    });
+    try {
+      const id = await Promise.race([accepted.promise, shadow]);
+      expect(id).toEqual(expect.any(Number));
+      const backlog = vi
+        .spyOn(TLSSocket.prototype, "writableLength", "get")
+        .mockImplementation(() => {
+          checkedOutput.resolve();
+          return 64;
+        });
+      try {
+        release.resolve();
+        await checkedOutput.promise;
+      } finally {
+        backlog.mockRestore();
+      }
+      await expect(desktop.request(RUNTIME_METHODS.runtimeInfo)).resolves.toMatchObject({
+        boot: desktop.handshake.boot,
+      });
+      expect(replies).not.toHaveBeenCalledWith(expect.objectContaining({ id }));
+    } finally {
+      release.resolve();
+    }
   });
 
   it("serves the host workspace lookup when the read lane is full", async () => {

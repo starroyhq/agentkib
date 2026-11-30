@@ -17,6 +17,18 @@ import path from "node:path";
 import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  catalogReadTraceEnabled,
+  finishCatalogReadStage,
+  observeCatalogReadTrace,
+  recordCatalogInvalidation,
+  recordCatalogRead,
+  startCatalogReadStage,
+  type CatalogInvalidationMode,
+  type CatalogInvalidationReason,
+  type CatalogReadCaller,
+  type CatalogReadTraceEvent,
+} from "../../../packages/backend/src/catalog-read-trace";
+import {
   LOCAL_RUNTIME_TRACE_FILE_BYTES,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -49,6 +61,83 @@ function rows(contents: string) {
     .split("\n")
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
+
+it("does not read the clock for catalog observation when diagnostics are inactive", () => {
+  const now = vi.spyOn(performance, "now");
+  try {
+    expect(catalogReadTraceEnabled()).toBe(false);
+    recordCatalogRead("ui-refresh");
+    recordCatalogInvalidation("registration", "full");
+    finishCatalogReadStage("ledger", startCatalogReadStage());
+    expect(now).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it("flushes fixed catalog counters and records stage delays without identifiers", async () => {
+  const { files, trace } = await fixture();
+  const subscription = observeCatalogReadTrace((event) => trace.record(event));
+  const now = vi.spyOn(performance, "now").mockReturnValue(1);
+  try {
+    expect(catalogReadTraceEnabled()).toBe(true);
+    recordCatalogRead("remote");
+    recordCatalogRead("remote");
+    recordCatalogRead("private-device" as CatalogReadCaller);
+    recordCatalogInvalidation("session-publish", "full");
+    recordCatalogInvalidation("session-publish", "reconcile");
+    recordCatalogInvalidation("session-publish", "reconcile");
+    recordCatalogInvalidation("private-workspace" as CatalogInvalidationReason, "full");
+    recordCatalogInvalidation("session-publish", "private-mode" as CatalogInvalidationMode);
+    const ledger = startCatalogReadStage();
+    now.mockReturnValue(3);
+    finishCatalogReadStage("ledger", ledger);
+    const git = startCatalogReadStage();
+    now.mockReturnValue(7);
+    finishCatalogReadStage("git", git);
+    subscription.flush();
+
+    recordCatalogRead("ui-refresh");
+    trace.record({
+      kind: "catalog-read",
+      caller: "pin",
+      count: 2,
+      sessionId: "private-session",
+      deviceId: "private-device",
+      workspaceId: "private-workspace",
+    } as CatalogReadTraceEvent);
+  } finally {
+    subscription.close();
+    now.mockRestore();
+    await trace.close();
+  }
+  expect(catalogReadTraceEnabled()).toBe(false);
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private");
+  expect(rows(output).map((row) => row && { ...row, at: 0 })).toEqual([
+    { v: 1, at: 0, kind: "catalog-read-stage", stage: "ledger", durationMs: 2 },
+    { v: 1, at: 0, kind: "catalog-read-stage", stage: "git", durationMs: 4 },
+    { v: 1, at: 0, kind: "catalog-read", caller: "remote", count: 2 },
+    {
+      v: 1,
+      at: 0,
+      kind: "catalog-invalidation",
+      reason: "session-publish",
+      mode: "full",
+      count: 1,
+    },
+    {
+      v: 1,
+      at: 0,
+      kind: "catalog-invalidation",
+      reason: "session-publish",
+      mode: "reconcile",
+      count: 2,
+    },
+    { v: 1, at: 0, kind: "catalog-read", caller: "pin", count: 2 },
+    { v: 1, at: 0, kind: "catalog-read", caller: "ui-refresh", count: 1 },
+  ]);
+});
 
 it("bounds foreground enqueue work and preserves stalls and delegation pauses on overflow", async () => {
   const { files, trace } = await fixture();
@@ -296,6 +385,51 @@ it("writes only allowlisted push metadata to the trace", async () => {
       retryAt: 1_762_900_060_000,
       count: 1,
     },
+  ]);
+});
+
+it("records only fixed shadow scope operations and outcomes", async () => {
+  const { trace, files } = await fixture();
+  const event = {
+    kind: "session-scope-shadow",
+    operation: "session-image",
+    outcome: "shadow-wider",
+  } as const;
+  const privateFields = {
+    workspaceId: "private workspace",
+    sessionId: "private session",
+    deviceId: "private device",
+    input: "private input",
+    result: "private result",
+  };
+  trace.record({ ...event, ...privateFields } as LocalRuntimeTraceEvent);
+  for (const invalid of [{ operation: "private operation" }, { outcome: "private outcome" }])
+    trace.record({ ...event, ...invalid } as LocalRuntimeTraceEvent);
+  await trace.close();
+
+  const stored = await readFile(files[0]!, "utf8");
+  expect(stored).not.toContain("private");
+  expect(rows(stored)).toEqual([{ v: 1, at: expect.any(Number), ...event }]);
+  const asRow = { v: 1, at: 1, ...event };
+  expect(parseLocalRuntimeTraceRow({ ...asRow, ...privateFields })).toEqual(asRow);
+  expect(parseLocalRuntimeTraceRow({ ...asRow, operation: "unknown" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...asRow, outcome: "unknown" })).toBeUndefined();
+});
+
+it("keeps shadow mismatches ahead of routine comparisons when the trace queue is full", async () => {
+  const { trace, files } = await fixture();
+  for (let index = 0; index < 256; index++)
+    trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "match" });
+  trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "shadow-wider" });
+  trace.record({ kind: "session-scope-shadow", operation: "events", outcome: "current-wider" });
+  await trace.close();
+
+  const stored = rows(await readFile(files[0]!, "utf8"));
+  expect(stored).toHaveLength(257);
+  expect(stored).toContainEqual(expect.objectContaining({ kind: "dropped", count: 2 }));
+  expect(stored.slice(-2)).toMatchObject([
+    { kind: "session-scope-shadow", outcome: "shadow-wider" },
+    { kind: "session-scope-shadow", outcome: "current-wider" },
   ]);
 });
 

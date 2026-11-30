@@ -1,6 +1,7 @@
 import { isIPv4 } from "node:net";
 import {
   isConversationReadStateMark,
+  isPeerCatalogVersion,
   PEER_RESPONSE_CAPABILITIES,
 } from "@agentkib/runtime-protocol";
 import type { RemoteRequest } from "../../../src/core/remote-types";
@@ -69,11 +70,20 @@ export function requireRemoteRequest(
     case "revoke":
       only("id");
       return { operation: input.operation, id: text("id", 256) };
-    case "catalog":
-      only("id");
+    case "catalog": {
+      only("id", "ifCatalogVersion");
+      const version = input.ifCatalogVersion;
+      if (version != null && !isPeerCatalogVersion(version))
+        throw new TypeError("Invalid remote catalog version");
       // The renderer and its IPC handler ship together. A shared runtime may
       // also serve an older control desktop whose request omits the declaration.
-      return { operation: "catalog", id: text("id", 256), accepts: PEER_RESPONSE_CAPABILITIES };
+      return {
+        operation: "catalog",
+        id: text("id", 256),
+        accepts: PEER_RESPONSE_CAPABILITIES,
+        ifCatalogVersion: version ?? null,
+      };
+    }
     case "read-state":
       only("id", "sessionId");
       return { operation: "read-state", id: text("id", 256), sessionId: text("sessionId", 256) };

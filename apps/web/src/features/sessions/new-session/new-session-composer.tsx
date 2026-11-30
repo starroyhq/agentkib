@@ -66,7 +66,7 @@ import { cn } from "@/features/conversation/lib/utils";
 import { useSession } from "@/features/conversation/web-session-context";
 import { sessionCopyForSurface, sessionReason } from "@/features/conversation/session-copy";
 import { composerLayoutCopy, DelayedSpinner } from "@agentkib/session-ui";
-import { MAX_MESSAGE_LENGTH } from "@agentkib/conversation-state";
+import { sessionMessageFits, sessionMessageLimit } from "@agentkib/web-client";
 import type { Locale } from "@/features/conversation/i18n";
 import { failureOf, useNewSession } from "./use-new-session";
 
@@ -249,6 +249,10 @@ export function NewSessionComposer({
   const sendLabel = goal && !hasMessage ? conversationCopy.goalCreate : copy.send;
   const canSend =
     !disabled &&
+    sessionMessageFits(
+      text.trim(),
+      sessionMessageLimit(access?.messageTextLimitBytes, options?.messageTextLimitBytes),
+    ) &&
     session.ready &&
     !!options?.available &&
     !!workspace &&
@@ -454,7 +458,6 @@ export function NewSessionComposer({
           "aria-label": copy.message,
           autoFocus,
           value: text,
-          maxLength: MAX_MESSAGE_LENGTH,
           placeholder: planning ? conversationCopy.planPlaceholder : copy.placeholder,
           disabled: locked || session.providerDisabled,
           onChange: (event) => setText(event.currentTarget.value),

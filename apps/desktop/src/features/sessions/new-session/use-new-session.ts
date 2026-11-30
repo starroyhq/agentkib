@@ -341,6 +341,7 @@ export function useNewSession({
 
   return {
     ready: controls && !providerDisabled,
+    messageTextLimitBytes: access?.messageTextLimitBytes,
     disabledSessionProviders,
     providerDisabled,
     client,

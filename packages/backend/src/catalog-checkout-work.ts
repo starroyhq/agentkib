@@ -1,4 +1,11 @@
-import type { CatalogCheckoutInput } from "./git-checkouts";
+import {
+  catalogCheckoutDirectories,
+  checkoutCodexHome,
+  type CatalogCheckoutInput,
+  type CatalogCheckoutRead,
+  type CatalogCheckoutStore,
+  type CheckoutWorkspace,
+} from "./git-checkouts";
 import { HandoffWork } from "./handoff-work";
 import { BackendTaskError, BoundedTaskQueue, currentTask } from "./task-executor";
 
@@ -40,5 +47,66 @@ export class CatalogCheckoutWork {
   async close() {
     await this.#queue.close();
     await this.#worker.close();
+  }
+}
+
+/** The directory can still be read when Git work is unavailable or beyond its budget. */
+export async function catalogCheckoutFacts(
+  store: CatalogCheckoutStore,
+  environment: NodeJS.ProcessEnv,
+  registrations: readonly CheckoutWorkspace[],
+  rows: readonly unknown[],
+  read: CatalogCheckoutRead,
+  deadlineAt = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS,
+) {
+  currentTask()?.checkpoint();
+  if (Date.now() >= deadlineAt) return;
+  return readCatalogCheckoutWithinBudget(
+    catalogCheckoutInput(store, environment, registrations, rows),
+    read,
+    deadlineAt,
+  );
+}
+
+export function catalogCheckoutInput(
+  store: CatalogCheckoutStore,
+  environment: NodeJS.ProcessEnv,
+  registrations: readonly CheckoutWorkspace[],
+  rows: readonly unknown[],
+): CatalogCheckoutInput {
+  return {
+    workspaces: registrations,
+    directories: catalogCheckoutDirectories(store, rows),
+    codexHome: checkoutCodexHome(environment),
+  };
+}
+
+export async function readCatalogCheckoutWithinBudget(
+  input: CatalogCheckoutInput,
+  read: CatalogCheckoutRead,
+  deadlineAt: number,
+) {
+  currentTask()?.checkpoint();
+  if (Date.now() >= deadlineAt) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expired = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), Math.max(0, deadlineAt - Date.now()));
+      timer.unref();
+    });
+    // The worker holds its queue slot until it stops, even after this deadline.
+    return await Promise.race([expired, read(input, deadlineAt)]);
+  } catch (error) {
+    currentTask()?.checkpoint();
+    if (
+      error instanceof BackendTaskError &&
+      (error.reason === "worker-failed" ||
+        error.reason === "queue-full" ||
+        error.reason === "deadline-exceeded")
+    )
+      return;
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }

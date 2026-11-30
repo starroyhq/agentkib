@@ -1,7 +1,9 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
   HISTORY_SEARCH_METHODS,
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
 } from "@agentkib/runtime-protocol";
@@ -61,9 +63,9 @@ class Host extends EventEmitter implements RuntimeHost {
     this.calls.push(method);
     return (await this.handler(method, params)) as T;
   }
-  ready() {
+  ready(result = handshake) {
     this.status.state = "ready";
-    this.emit("ready", handshake);
+    this.emit("ready", result);
   }
   crash() {
     this.status = { state: "restarting", restartCount: this.status.restartCount + 1 };
@@ -326,6 +328,115 @@ describe("RuntimeRouter session controls", () => {
     expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(result);
     expect(received).toHaveBeenCalledExactlyOnceWith(RUNTIME_METHODS.sessionRequest, params);
     expect(received.mock.calls[0]?.[1]).toBe(params);
+    await router.stop();
+  });
+
+  it("keeps catalog reads compatible with shared backends that lack caller metadata", async () => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    const oldHandshake = { ...handshake, runtime: { ...handshake.runtime, version: "0.37.1" } };
+    const modernHandshake = { ...handshake, capabilities: [...REMOTE_CAPABILITIES.runtime] };
+    host.start.mockImplementationOnce(async () => {
+      host.ready(oldHandshake);
+      return oldHandshake;
+    });
+    await router.start();
+
+    const untaggedRequests = [
+      { operation: "catalog" },
+      { operation: "catalog", readerScope: "account:fixture", assignmentScopeCheck: true },
+    ];
+    const catalog = { sessions: [{ id: "fixture-session" }] };
+    let rejectsCatalogCaller = true;
+    const receive = vi.fn((request: Record<string, unknown>) => {
+      if (rejectsCatalogCaller) {
+        // 0.37.1 strips these two fields before validating the strict catalog request.
+        const { readerScope: _scope, assignmentScopeCheck: _scopeCheck, ...unscoped } = request;
+        expect(unscoped).toEqual({ operation: "catalog" });
+      }
+      return catalog;
+    });
+    const defaultHandler = host.handler;
+    host.handler = (method, params) =>
+      method === RUNTIME_METHODS.sessionRequest
+        ? receive((params as { host: { request: Record<string, unknown> } }).host.request)
+        : defaultHandler(method, params);
+
+    try {
+      for (const request of untaggedRequests) {
+        const tagged = { ...request, catalogCaller: "remote" };
+        expect(
+          await router.request(RUNTIME_METHODS.sessionRequest, { host: { request: tagged } }),
+        ).toBe(catalog);
+        expect(receive).toHaveBeenLastCalledWith(request);
+        expect(tagged.catalogCaller).toBe("remote");
+      }
+
+      const params = { host: { request: { ...untaggedRequests[1], catalogCaller: "remote" } } };
+      for (const next of [modernHandshake, oldHandshake]) {
+        rejectsCatalogCaller = next === oldHandshake;
+        host.crash();
+        const ready = once(router, "ready");
+        host.ready(next);
+        await ready;
+        expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(catalog);
+        expect(receive).toHaveBeenLastCalledWith(
+          rejectsCatalogCaller ? untaggedRequests[1] : params.host.request,
+        );
+      }
+    } finally {
+      await router.stop();
+    }
+  });
+
+  it("negotiates catalog display, scope proof and caller metadata independently", async () => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    await router.start();
+    const request = { operation: "catalog", readerScope: "local" };
+    const tagged = { ...request, catalogCaller: "ui-refresh" };
+    const params = { host: { request: tagged, catalogDisplay: true, catalogProof: true } };
+    const result = { sessions: [] };
+    const received = vi.fn((_params: unknown) => result);
+    const handle = host.handler;
+    host.handler = (method, values) =>
+      method === RUNTIME_METHODS.sessionRequest ? received(values) : handle(method, values);
+
+    expect(await router.request(RUNTIME_METHODS.sessionRequest, params)).toBe(result);
+    expect(received).toHaveBeenNthCalledWith(1, { host: { request } });
+
+    const handshakes = [
+      {
+        capabilities: ["catalog-display-cache"],
+        expected: { host: { request, catalogDisplay: true } },
+      },
+      { capabilities: ["catalog-read-caller"], expected: { host: { request: tagged } } },
+      {
+        capabilities: [CATALOG_SCOPE_PROOF_CAPABILITY],
+        expected: { host: { request, catalogProof: true } },
+      },
+      {
+        capabilities: ["catalog-display-cache", CATALOG_SCOPE_PROOF_CAPABILITY],
+        expected: { host: { request, catalogDisplay: true, catalogProof: true } },
+      },
+      {
+        capabilities: [
+          "catalog-display-cache",
+          "catalog-read-caller",
+          CATALOG_SCOPE_PROOF_CAPABILITY,
+        ],
+        expected: params,
+      },
+    ];
+    for (const { capabilities, expected } of handshakes) {
+      host.crash();
+      const waiting = router.request(RUNTIME_METHODS.sessionRequest, params);
+      host.ready({ ...handshake, capabilities });
+      expect(await waiting).toBe(result);
+      expect(received).toHaveBeenLastCalledWith(expected);
+    }
+    expect(received.mock.lastCall?.[0]).toBe(params);
+    expect(received).toHaveBeenCalledTimes(6);
     await router.stop();
   });
 

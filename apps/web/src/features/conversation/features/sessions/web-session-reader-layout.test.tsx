@@ -125,6 +125,27 @@ it("uses the same reader status slot for execution and compaction", () => {
   expect(status()).toBeNull();
 });
 
+it("says the connection is lost in Slot A after two seconds and clears on return", () => {
+  vi.useFakeTimers();
+  try {
+    const view = reader();
+    const lost = webLayoutCopy["en-US"].connectionLost;
+    expect(screen.queryByText(lost)).toBeNull();
+    state = { ...state, online: false };
+    view.update();
+    expect(screen.queryByText(lost)).toBeNull();
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.getByText(lost)).toBeVisible();
+    // Fixed above the transcript, not scrolled with it.
+    expect(view.viewport.contains(screen.getByText(lost))).toBe(false);
+    state = { ...state, online: true };
+    view.update();
+    expect(screen.queryByText(lost)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("shows the return-to-bottom control on Web before new output arrives", () => {
   const view = reader();
   fireEvent.wheel(view.viewport, { deltaY: -200 });

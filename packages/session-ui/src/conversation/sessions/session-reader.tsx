@@ -21,7 +21,9 @@ import {
   SessionDetailReadOnlyFooter,
   noticeHandledExternally,
 } from "../../session-detail-composer";
+import { useDelayedBusy } from "../../delayed-busy";
 import { SessionDetailHeader } from "../../session-detail-header";
+import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
@@ -209,6 +211,10 @@ export function SessionReader({
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
   const [resumingDelegation, setResumingDelegation] = useState(false);
   const [delegationFailure, setDelegationFailure] = useState<string>();
+  // A lost connection to the computer, after this page had it: Slot A says so until it returns.
+  const wasOnline = useRef(false);
+  if (online) wasOnline.current = true;
+  const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   if (!access || !selected) return null;
   // The same operation as the Project Agent panel's resume; the host checks the device.
   const mayResumeDelegation =
@@ -350,6 +356,18 @@ export function SessionReader({
             live={selectedLive}
             client={client}
           />
+        }
+        statusBar={
+          connectionLost && (
+            <SessionStatusSlot
+              slot="A"
+              tone="amber"
+              busy
+              busyImmediate
+              className="mx-auto w-full max-w-3xl"
+              label={webLayoutCopy[locale].connectionLost}
+            />
+          )
         }
         beforeTranscript={
           <SessionDetailHeader

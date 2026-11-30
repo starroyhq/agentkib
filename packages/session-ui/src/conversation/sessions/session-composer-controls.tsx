@@ -1,3 +1,4 @@
+import type { OutcomeDraftItems } from "../../session-control";
 import {
   useCallback,
   useEffect,
@@ -95,6 +96,7 @@ type ComposerControlsSession = {
   runSessionAction: (
     action: SessionAction,
     fields?: Partial<SessionActionBody>,
+    draftItems?: OutcomeDraftItems,
   ) => Promise<unknown>;
   capabilities?: SessionCapabilities;
   usageEpoch: string;

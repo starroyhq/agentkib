@@ -523,7 +523,11 @@ describe("Codex composer", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: [], resourceIds: ["opaque-resource-id"] },
+        {
+          attachmentIds: [],
+          resourceIds: ["opaque-resource-id"],
+          resourceSelections: [expect.any(Symbol)],
+        },
       ),
     );
     expect(JSON.stringify(vi.mocked(state.control).mock.calls)).not.toContain("notes.md");

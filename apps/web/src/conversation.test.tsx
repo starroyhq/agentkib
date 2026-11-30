@@ -4157,6 +4157,149 @@ async function quoteHistoryResult(title = "Read-only history") {
   await screen.findByTitle("Reference added to the current draft");
 }
 describe("history references through the shared conversation provider", () => {
+  it.each([false, true])(
+    "preserves reselected draft items when an earlier send settles (reader remount: %s)",
+    async (remount) => {
+      const independent = {
+        ...historyReference,
+        title: "Independent history item",
+        reference: { ...historyReference.reference, recordId: "independent" },
+      };
+      const { client, request, sessions } = historyFixture({
+        references: [historyReference, independent],
+      });
+      sessions[0].agent = "codex";
+      const original = request.getMockImplementation()!;
+      const sends: Array<{ requestId: string }> = [];
+      const resource = { id: "resource", kind: "file", name: "workspace.md", available: true };
+      let settled = false;
+      request.mockImplementation(async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        const route = path.split("?")[0];
+        if (route === "access") {
+          const access = (await original(path, body, signal)) as Awaited<
+            ReturnType<WebClient["access"]>
+          >;
+          return {
+            ...access,
+            device: { ...access.device, accessMode: "full", advancedControl: true },
+          } as T;
+        }
+        if (route === "codex/capabilities" || route === "managed/capabilities")
+          return {
+            sessionId: "first",
+            executionMode: "codex-managed",
+            status: "idle",
+            features: { context: { available: true } },
+          } as T;
+        if (route === "codex/context-options")
+          return { sessionId: "first", revision: 1, resources: [resource], available: true } as T;
+        if (route === "send") {
+          sends.push(body as { requestId: string });
+          throw new ApiError(504, "outcome_unknown", "unknown");
+        }
+        if (route === `requests/${sends[0]?.requestId}`)
+          return {
+            found: settled,
+            requestId: sends[0].requestId,
+            ...(settled && {
+              sessionId: "first",
+              operation: "send",
+              status: "accepted",
+              completionObserved: true,
+            }),
+          } as T;
+        return original(path, body, signal) as Promise<T>;
+      });
+      async function pickReference(title?: string) {
+        await openHistorySearch();
+        await quoteHistoryResult(title);
+        fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+      }
+      async function pickResource() {
+        fireEvent.click(await screen.findByRole("button", { name: "Add context" }));
+        const add = within(await screen.findByRole("dialog", { name: "Add context" }));
+        fireEvent.click(add.getByRole("button", { name: "Files and folders" }));
+        fireEvent.click(await add.findByRole("checkbox", { name: /workspace\.md/ }));
+        fireEvent.click(add.getByRole("button", { name: "Done" }));
+      }
+      const editor = () => screen.getByRole("textbox", { name: "Send a message" });
+      const references = () => screen.getByRole("region", { name: "History references" });
+      const removeResource = { name: /Remove.*workspace\.md/ };
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+      await screen.findByText("first history");
+      await pickReference();
+      await pickResource();
+      fireEvent.change(editor(), { target: { value: "Draft A" } });
+      const send = screen.getByRole("button", { name: "Send" });
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.click(send);
+      const scope = pendingScope("", "local");
+      await waitFor(() => expect(readPending(scope)).toHaveLength(1));
+      expect(sends).toEqual([
+        expect.objectContaining({
+          text: "Draft A",
+          historyReferences: [historyReference.reference],
+          resourceIds: [resource.id],
+        }),
+      ]);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("region", { name: "History references" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+
+      fireEvent.change(editor(), { target: { value: "Draft B" } });
+      await pickReference();
+      await pickResource();
+      expect(references()).toHaveTextContent("Read-only history");
+      expect(screen.getByRole("button", removeResource)).toBeVisible();
+
+      if (remount) {
+        await pickReference(independent.title);
+        // A transient metadata-only catalog entry removes the reader, but the same
+        // session and history-search scope remain selected in the controller.
+        const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+        const clock = vi.spyOn(performance, "now");
+        try {
+          sessions[0].availability = "metadata-only";
+          clock.mockReturnValue(1000);
+          fireEvent.focus(window);
+          await waitFor(() =>
+            expect(
+              screen.queryByRole("textbox", { name: "Send a message" }),
+            ).not.toBeInTheDocument(),
+          );
+          expect(readPending(scope)).toHaveLength(1);
+          sessions[0].availability = "readable";
+          settled = true;
+          clock.mockReturnValue(2000);
+          fireEvent.focus(window);
+          await screen.findByRole("textbox", { name: "Send a message" });
+        } finally {
+          clock.mockRestore();
+          visibility.mockRestore();
+        }
+      } else {
+        settled = true;
+        act(() => publishSessionInvalidation(client, "first", ["receipts"]));
+      }
+      await waitFor(() => expect(readPending(scope)).toHaveLength(0));
+      expect(sends).toHaveLength(1);
+      expect(editor()).toHaveValue("Draft B");
+      if (remount) expect(references()).toHaveTextContent(independent.title);
+      else expect(screen.getByRole("button", removeResource)).toBeVisible();
+      expect(references()).toHaveTextContent("Read-only history");
+    },
+  );
+
   it.each([
     {
       name: "CRLF before the selected line",

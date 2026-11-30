@@ -90,6 +90,18 @@ function sameTurn(previous: RunningTurn, current: RunningTurn | undefined): curr
   );
 }
 
+async function quitOwnershipFailure(
+  sources: ClaudeQuitObservation,
+  turn: RunningTurn,
+  probe?: ClaudeSessionOwnerProbe,
+) {
+  try {
+    await sources.verifyOwner(turn, probe);
+  } catch (error) {
+    return quitWorkReason(error) ?? REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable;
+  }
+}
+
 async function beforeStop(sources: ClaudeQuitObservation, { record, snapshot }: RunningTurn) {
   try {
     const transcript = sources.transcript(record);
@@ -113,19 +125,19 @@ export async function inspectClaudeQuitCandidate(
   try {
     const candidate = sources.current();
     if (!candidate) return;
-    await sources.verifyOwner(candidate);
+    const ownerFailure = await quitOwnershipFailure(sources, candidate);
     const verified = sources.current();
     if (!sameTurn(candidate, verified)) return;
-    const before = await beforeStop(sources, verified);
+    const before = ownerFailure ? undefined : await beforeStop(sources, verified);
     const current = sources.current();
-    if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
+    if (!sameTurn(candidate, current)) return;
     const turnId = current.snapshot.turnId;
     return current.automatic && before?.observation.state === "open"
       ? { turnId }
       : quitWorkBlocked(
           { turnId, manualOnly: true as const },
           note,
-          REMOTE_ERROR_CODES.quitWorkCandidateUnavailable,
+          ownerFailure ?? REMOTE_ERROR_CODES.quitWorkCandidateUnavailable,
         );
   } catch (error) {
     return quitWorkBlocked(
@@ -145,17 +157,20 @@ export async function interruptClaudeForQuit(
     if (!candidate || candidate.snapshot.turnId !== turnId) return;
     // Shutdown already closed the shared command supervisor as it drained pending RPCs.
     const commands = sources.quitCommands() ?? new Commands();
+    let ownerFailure;
     try {
       const probe = new ClaudeSessionOwnerProbe(commands, sources.environment);
-      await sources.verifyOwner(candidate, probe);
+      ownerFailure = await quitOwnershipFailure(sources, candidate, probe);
     } finally {
       commands.close();
     }
     const verified = sources.current();
     if (!sameTurn(candidate, verified)) return;
-    const before = await beforeStop(sources, verified);
+    // Retirement only touches the owned runner. An unverified external owner
+    // prevents automatic continuation but does not prevent recording retirement.
+    const before = ownerFailure ? undefined : await beforeStop(sources, verified);
     const current = sources.current();
-    if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
+    if (!sameTurn(candidate, current)) return;
     const { record, runner, snapshot } = current;
     const automatic = before?.observation.state === "open" ? current.automatic : undefined;
     let resumeQueue = false;
@@ -173,14 +188,21 @@ export async function interruptClaudeForQuit(
       workspaceId: record.workspaceId,
       createdAt: record.createdAt,
     } satisfies QuitIdentity;
-    // Flushes during process exit must not turn a completed native round into a replay.
+    // A finish observed while the runner was still active is conflicting evidence.
+    // Only a finish newly observed while stopping can disqualify the interruption.
     const after =
-      before &&
-      (await observeClaudeQuitStop(before.transcript, record.nativeId, turnId, before.observation));
+      before && before.observation.state !== "finished"
+        ? await observeClaudeQuitStop(
+            before.transcript,
+            record.nativeId,
+            turnId,
+            before.observation,
+          )
+        : undefined;
     const manual = {
       ...identity,
       manualOnly: true,
-      reason: REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+      reason: ownerFailure ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
     };
     try {
       await sources.recordStop();

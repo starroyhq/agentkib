@@ -354,6 +354,33 @@ it("accepts the zero-offset admission mark of a newly created transcript", async
   expect(await f.observe(mark)).toMatchObject({ state: "open" });
 });
 
+it.each([
+  [16 * MiB, "open"],
+  [16 * MiB + 1, "unknown"],
+] as const)("bounds an image tool-result line of %i bytes", async (size, state) => {
+  const f = fixture();
+  const mark = f.mark();
+  const imageResult = (data: string) =>
+    f.row({
+      type: "user",
+      uuid: randomUUID(),
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "synthetic-tool",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }],
+          },
+        ],
+      },
+    });
+  const result = imageResult("A".repeat(size - Buffer.byteLength(imageResult("")) + 1));
+  expect(Buffer.byteLength(result) - 1).toBe(size);
+  appendFileSync(f.file, f.input(f.turnId) + result);
+  expect(await f.observe(mark)).toMatchObject({ state });
+});
+
 it("still captures a bounded checkpoint when the marked suffix exceeds the read budget", async () => {
   const f = fixture();
   const before = f.mark();

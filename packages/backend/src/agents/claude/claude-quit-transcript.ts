@@ -22,11 +22,11 @@ import {
   type ClaudeInputReadBudget,
 } from "./claude-transcript-mark";
 
-// Quit reads at most 64 MiB after admission, in 64 KiB blocks, with a 512 KiB
+// Quit reads at most 64 MiB after admission, in 64 KiB blocks, with a 16 MiB
 // per-record parse limit and a one-second deadline including open and stat.
 // The checkpoint hashes the last 64 KiB at its offset, regardless of log size.
 const MAX_SUFFIX_BYTES = 64 * 1024 * 1024;
-const MAX_ROW_BYTES = 512 * 1024;
+const MAX_ROW_BYTES = 16 * 1024 * 1024;
 const MAX_STEERING_IDS = 128;
 const TAIL_BYTES = SESSION_LOG_BLOCK_BYTES;
 const DEADLINE_MS = 1_000;

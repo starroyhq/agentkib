@@ -59,6 +59,7 @@ function fixture(
     registerWorkers?: boolean;
     quitSettings?: boolean;
     quitTranscript?: "long" | "invalid" | "steered";
+    quitProbeUnavailable?: () => boolean;
     changeHistoryDuringResume?: boolean;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
@@ -257,7 +258,10 @@ child.on("exit", (code) => process.exit(code ?? 1));
         },
         alias: () => undefined,
       },
-      { ...options, quitCommands: () => makeCommands(() => false) },
+      {
+        ...options,
+        quitCommands: () => makeCommands(options.quitProbeUnavailable ?? (() => false)),
+      },
     );
   let owner = openOwner();
   cleanups.push(() => owner.shutdown());
@@ -562,8 +566,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return transcript;
     }
 
-    async function startTurnWithQuitTranscript(quitTranscript: "long" | "invalid" | "steered") {
-      const f = fixture({ quitSettings: true, quitTranscript });
+    async function startTurnWithQuitTranscript(
+      quitTranscript: "long" | "invalid" | "steered",
+      quitProbeUnavailable?: () => boolean,
+    ) {
+      const f = fixture({ quitSettings: true, quitTranscript, quitProbeUnavailable });
       const { id, nativeId } = f.create();
       const transcript = path.join(f.root, "home", ".claude", `${nativeId}.jsonl`);
       const warmup = randomUUID();
@@ -690,14 +697,40 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
     });
 
-    it("records a stopped turn with invalid history as manual and never sends a continuation", async () => {
-      const { f, id, nativeId, warmup, turnId } = await startTurnWithQuitTranscript("invalid");
+    it.each([
+      ["invalid history", codes.quitWorkEvidenceChanged],
+      ["an unavailable stop-time owner probe", codes.claudeOwnerCheckUnavailable],
+      ["history that disagrees with the running turn", codes.quitWorkEvidenceChanged],
+    ] as const)("journals a manual stop with %s", async (failure, reason) => {
+      let unavailable = false;
+      const { f, id, nativeId, transcript, warmup, turnId } = await startTurnWithQuitTranscript(
+        failure === "invalid history" ? "invalid" : "steered",
+        () => unavailable,
+      );
+      if (failure === "history that disagrees with the running turn") {
+        appendFileSync(
+          transcript,
+          `${JSON.stringify({
+            type: "user",
+            sessionId: nativeId,
+            uuid: randomUUID(),
+            entrypoint: "sdk-cli",
+            message: { role: "user", content: "A later native input" },
+          })}\n`,
+        );
+      }
       const terminal = vi.fn();
       f.owner.observeWorkers({ isWorker: () => true, waiting: vi.fn(), turnEnded: terminal });
+      expect(f.runner(nativeId).snapshot()).toMatchObject({ status: "running", turnId });
       const report = vi.fn();
       const before = quitJournal(f, id, report);
       const preview = await before.prepare();
-      expect(preview.work).toMatchObject([{ resumable: false, reason: expect.any(String) }]);
+      unavailable = failure === "an unavailable stop-time owner probe";
+      expect(preview.work).toMatchObject(
+        unavailable
+          ? [{ resumable: true }]
+          : [{ resumable: false, reason: codes.quitWorkCandidateUnavailable }],
+      );
       const requestId = preview.work[0]!.id;
       await before.stop({ ticket: preview.ticket, resume: true });
       expect(f.runner(nativeId).hasWorker).toBe(false);
@@ -705,7 +738,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const journal = JSON.parse(readFileSync(path.join(f.root, "quit-work.json"), "utf8"));
       expect(journal).toMatchObject({
         version: 1,
-        entries: [{ id: requestId, turnId, phase: "manual", evidence: { manualOnly: true } }],
+        entries: [
+          { id: requestId, turnId, phase: "manual", reason, evidence: { manualOnly: true } },
+        ],
       });
 
       await f.reopen();
@@ -714,9 +749,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(after.list()).resolves.toMatchObject([
         { id: requestId, status: "interrupted", openSession: true, resumable: false },
       ]);
-      await expect(after.resume(requestId)).resolves.toMatchObject({ outcome: "manual-required" });
+      await expect(after.resume(requestId)).resolves.toMatchObject({
+        outcome: "manual-required",
+        reason,
+      });
       expect(report).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ id: requestId, turnId }),
+        expect.objectContaining({ id: requestId, turnId, reason }),
         assignment,
         "not-continued",
       );

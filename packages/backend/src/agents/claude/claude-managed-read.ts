@@ -16,6 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   prepareClaudeSettingsRevision,
+  projectClaudeCatalogDefaults,
   projectClaudeModelOptions,
   projectClaudeQueue,
   projectManagedClaudeSettings,
@@ -67,7 +68,9 @@ import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-ow
 import {
   currentClaudeHandoverSource,
   proveClaudeHandoverSettings,
+  readClaudeHandoverPermission,
   readClaudeHandoverSettings,
+  type LiveHandover,
 } from "./claude-terminal-handover-settings";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import { claudeResumeCommand } from "./claude-resume-command";
@@ -3060,7 +3063,7 @@ export class ClaudeManagedReadOwner {
     if (reason) {
       if (remote && supportsClaudeManagedRunner()) {
         try {
-          await this.#terminalHandoverSettings(source, source.model);
+          await this.#terminalHandoverSettings(source, { liveModel: source.model });
           if (
             (await this.#installationVersion()) &&
             (await this.#ownership.foregroundProcess(
@@ -3076,7 +3079,8 @@ export class ClaudeManagedReadOwner {
       return { available: false, reason };
     }
     try {
-      await this.#terminalHandoverSettings(source);
+      const { nativeId } = source.target;
+      readClaudeHandoverPermission(this.#terminalHandoverTranscript(source), nativeId);
       return { available: true };
     } catch (error) {
       return {
@@ -3104,16 +3108,16 @@ export class ClaudeManagedReadOwner {
     return readClaudeTerminalMainModel(transcript, source.target.nativeId);
   }
 
-  #terminalHandoverSettings(source: ClaudeTerminalHandoverSource, liveModel?: string) {
+  #terminalHandoverSettings(source: ClaudeTerminalHandoverSource, active?: LiveHandover) {
     const transcript = this.#terminalHandoverTranscript(source);
-    return readClaudeHandoverSettings(transcript, source.target.nativeId, liveModel);
+    return readClaudeHandoverSettings(transcript, source.target.nativeId, active);
   }
 
-  #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, liveModel?: string) {
+  #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, active?: LiveHandover) {
     const { nativeId, workspace } = source.target;
     return proveClaudeHandoverSettings(
       () => this.#transcriptProofs.resume(nativeId, workspace),
-      () => this.#terminalHandoverSettings(source, liveModel),
+      () => this.#terminalHandoverSettings(source, active),
     );
   }
 
@@ -3255,7 +3259,9 @@ export class ClaudeManagedReadOwner {
             terminal.turnId !== (turnId ?? null)
           )
             throw new Error("stale-Claude-revision");
-          const settings = await this.#terminalHandoverSettings(source, source.model);
+          const settings = await this.#terminalHandoverSettings(source, {
+            liveModel: source.model,
+          });
           if (settings.permissionMode === "auto") autoModelAtAdmission = settings.model;
           const autoReady =
             autoModelAtAdmission === undefined ||
@@ -3331,7 +3337,7 @@ export class ClaudeManagedReadOwner {
         try {
           settingsProof = await this.#terminalHandoverSettingsProof(
             handoverSource,
-            remote ? (handoverSource.model ?? modelAtAdmission) : undefined,
+            remote ? { liveModel: handoverSource.model ?? modelAtAdmission } : undefined,
           );
         } catch (error) {
           if (autoModelAtAdmission === undefined) throw error;
@@ -6942,11 +6948,12 @@ export class ClaudeManagedReadOwner {
       native !== undefined &&
       stableJson(state.lastConfirmedOptions?.selection) === stableJson(state.settings);
     const current = native?.settings ?? { model: null, effort: null, permissionMode: null };
+    const missingHandoverModel = record?.terminalHandover && !model && !current.model;
     const historicalModel =
-      !runner?.hasWorker && !current.model ? this.#savedTranscriptModel(id) : undefined;
-    const reportedDefault = importedCatalog?.settings.model;
-    const defaultModel = reportedDefault ? claudeModelOption(models, reportedDefault) : undefined;
-    const defaultEffort = importedCatalog?.settings.effort;
+      !missingHandoverModel && !runner?.hasWorker && !current.model
+        ? this.#savedTranscriptModel(id)
+        : undefined;
+    const defaults = missingHandoverModel ? undefined : importedCatalog?.settings;
     const mutable =
       inactiveDraft ||
       (!settingsBlocked &&
@@ -6955,7 +6962,7 @@ export class ClaudeManagedReadOwner {
         !live.ownershipReason &&
         ((live.status === "idle" && live.activity !== "compacting") ||
           this.#canStageRunningSettings(id, live)));
-    const autoModel = selected.model ?? current.model ?? historicalModel ?? reportedDefault;
+    const autoModel = selected.model ?? current.model ?? historicalModel ?? defaults?.model;
     const autoOption = claudeModelOption(models, autoModel ?? "default");
     const autoAvailable =
       mutable &&
@@ -6975,14 +6982,7 @@ export class ClaudeManagedReadOwner {
       selected,
       ...(historicalModel ? { historicalSettings: { model: historicalModel } } : {}),
       settings: selected,
-      defaults: {
-        model: defaultModel?.value ?? null,
-        effort:
-          defaultEffort && defaultModel?.supportedEffortLevels?.includes(defaultEffort)
-            ? defaultEffort
-            : null,
-        permissionMode: null,
-      },
+      defaults: projectClaudeCatalogDefaults(models, defaults),
       applicationStatus: confirmed ? "confirmed" : "pending",
       models: projectClaudeModelOptions(models),
       permissionModes: [

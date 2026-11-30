@@ -109,6 +109,19 @@ export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["m
   }));
 }
 
+export function projectClaudeCatalogDefaults(
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  settings?: ClaudeRunnerOptionsSnapshot["settings"],
+) {
+  const model = settings?.model ? claudeModelOption(models, settings.model) : undefined;
+  const effort = settings?.effort;
+  return {
+    model: model?.value ?? null,
+    effort: effort && model?.supportedEffortLevels?.includes(effort) ? effort : null,
+    permissionMode: null,
+  };
+}
+
 export function projectManagedClaudeSettings(
   host: ClaudeHostState,
   status: unknown,

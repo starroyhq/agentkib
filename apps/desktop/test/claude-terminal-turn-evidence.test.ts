@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeTerminalDisplay } from "../../../packages/backend/src/agents/claude/claude-terminal-display";
 import * as transcriptProof from "../../../packages/backend/src/agents/claude/claude-transcript-proof";
+import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import {
   MAX_CLAUDE_TAIL_BYTES,
@@ -22,6 +23,7 @@ import {
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -143,7 +145,10 @@ it("rechecks the main-thread model after equal-length writes within one filesyst
   // Model a filesystem reporting the same timestamps for successive writes to this inode.
   vi.spyOn(transcriptProof, "sameClaudeTranscript").mockImplementation(
     (left, right) =>
-      right.isFile() && left.dev === right.dev && left.ino === right.ino && left.size === right.size,
+      right.isFile() &&
+      left.dev === right.dev &&
+      left.ino === right.ino &&
+      left.size === right.size,
   );
   const { transcript, sessionId, prompt, answer, write } = fixture();
   const main = prompt();
@@ -208,7 +213,37 @@ it("reads the proved model in the main segment after a native compaction", async
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
 });
 
-it("withholds the model when the earlier main chain is outside the read window", async () => {
+it.each(["chain root", "latest prompt"] as const)(
+  "proves the terminal model in a 10 MB transcript with the %s outside the tail",
+  async (outside) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { transcript, sessionId, prompt, answer, end, write } = fixture();
+    const root = prompt();
+    const older = answer(root.uuid, { model: "claude-haiku-5-5" });
+    const latest = prompt(older.uuid);
+    const reply = answer(latest.uuid, { model: "claude-fable-5-2" });
+    const padding = Array.from({ length: 153 }, () => ({
+      sessionId,
+      type: "api-request-blob",
+      data: "x".repeat(64 * 1024),
+    }));
+    write(
+      root,
+      older,
+      ...(outside === "chain root" ? padding : []),
+      latest,
+      ...(outside === "latest prompt" ? padding : []),
+      reply,
+      end(reply.uuid),
+      { ...answer(latest.uuid, { model: "claude-haiku-5-5" }), isSidechain: true },
+    );
+    expect(statSync(transcript).size).toBeGreaterThan(10_000_000);
+    expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+  },
+);
+
+it("withholds the model when the earlier main chain is outside the bounded backread", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const { transcript, sessionId, prompt, answer, end, write } = fixture();
   const user = prompt();
   const reply = answer(user.uuid, { model: "claude-haiku-5-5" });
@@ -217,12 +252,74 @@ it("withholds the model when the earlier main chain is outside the read window",
   write(
     user,
     reply,
-    { type: "api-request-blob", data: "a".repeat(MAX_CLAUDE_TAIL_BYTES) },
+    { type: "api-request-blob", data: "a".repeat(16 * 1024 * 1024) },
     marker,
     next,
     answer(next.uuid, { model: "claude-fable-5-2" }),
   );
+  const open = sessionLog.openSessionLog;
+  let totalBytes = 0;
+  let largestBlock = 0;
+  vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+    const log = await open(path);
+    return {
+      ...log,
+      readCurrent: async (...args) => {
+        largestBlock = Math.max(largestBlock, args[2]);
+        const result = await log.readCurrent(...args);
+        totalBytes += result.bytesRead;
+        return result;
+      },
+    };
+  });
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+  expect(totalBytes).toBe(16 * 1024 * 1024);
+  expect(totalBytes).toBeLessThan(statSync(transcript).size);
+  expect(largestBlock).toBe(64 * 1024);
+});
+
+it("returns unknown on a stalled read and does not start another block after the deadline", async () => {
+  const { transcript, sessionId, prompt, answer, write } = fixture();
+  const user = prompt();
+  write(
+    user,
+    { type: "api-request-blob", data: "x".repeat(128 * 1024) },
+    answer(user.uuid, { model: "claude-fable-5-2" }),
+  );
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const open = sessionLog.openSessionLog;
+  let reads = 0;
+  vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+    const log = await open(path);
+    return {
+      ...log,
+      readCurrent: async (...args) => {
+        reads++;
+        started.resolve();
+        await resume.promise;
+        return log.readCurrent(...args);
+      },
+      close: async () => {
+        await log.close();
+        closed.resolve();
+      },
+    };
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const model = readClaudeTerminalMainModel(transcript, sessionId);
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(model).resolves.toBeUndefined();
+    resume.resolve();
+    await closed.promise;
+    expect(reads).toBe(1);
+  } finally {
+    resume.resolve();
+    vi.useRealTimers();
+  }
 });
 
 it.each(["detached", "competing", "incomplete"] as const)(

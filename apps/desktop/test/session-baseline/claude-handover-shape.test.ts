@@ -8,6 +8,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   MAX_CLAUDE_TAIL_BYTES,
   readClaudeManagedCompletion,
+  readClaudeTerminalMainModel,
   readClaudeTerminalTurnEvidence,
 } from "../../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { Commands } from "../../../../packages/backend/src/commands";
@@ -162,6 +163,9 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
         promptId: terminalTurnId,
         completed: true,
       });
+      await expect(readClaudeTerminalMainModel(transcriptPath, nativeId)).resolves.toBe(
+        "claude-fable-5-2",
+      );
     }
     const transcriptHash = () =>
       createHash("sha256").update(readFileSync(transcriptPath)).digest("hex");

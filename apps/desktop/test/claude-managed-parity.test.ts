@@ -1117,7 +1117,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("finds newly observed model evidence when reading terminal handover availability again", async () => {
+    it("adopts a stopped terminal without model evidence and finds a later native model", async () => {
       const f = handoverFixture();
       const transcript = f.transcript(f.id);
       writeFileSync(
@@ -1132,9 +1132,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const live = await f.owner.live(f.id, true);
       await expect(f.owner.terminalHandoverAvailability(f.id, live, f.source)).resolves.toEqual({
-        available: false,
-        reason: "claude-terminal-handover-model-unconfirmed",
+        available: true,
       });
+      await expect(f.owner.terminalHandoverModel(f.source)).resolves.toBeUndefined();
 
       const prior = readFileSync(transcript, "utf8")
         .trim()
@@ -1176,6 +1176,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(f.owner.terminalHandoverAvailability(f.id, live, f.source)).resolves.toEqual({
         available: true,
       });
+      await expect(f.owner.terminalHandoverModel(f.source)).resolves.toBe("observed-native-model");
       expect(f.bridge.requestTerminalExit).not.toHaveBeenCalled();
     });
 

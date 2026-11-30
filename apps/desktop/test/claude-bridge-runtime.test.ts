@@ -1401,6 +1401,8 @@ describe.skipIf(process.platform !== "darwin")(
       "still open after a backend restart",
       "opened after terminal exit and later resumed in the terminal",
       "opened after terminal exit and resumed during a Worker live read",
+      "opened after a long terminal turn and later resumed in the terminal",
+      "opened after a long terminal turn without a proved model",
     ] as const)(
       "takes over a disconnected assigned Claude Worker when %s",
       async (scenario) => {
@@ -1483,8 +1485,111 @@ describe.skipIf(process.platform !== "darwin")(
             const result = await client.callTool({ name, arguments: input });
             return JSON.parse(result.content[0].text);
           };
+          const send = (text: string) => call("worker_send", { ...target, text });
+          const waitForCommand = async (sent: ReturnType<typeof send>) => {
+            const offered = commands(2_000);
+            const result = await Promise.race([
+              offered,
+              sent.then((result) => {
+                expect(result, JSON.stringify(result)).toMatchObject({ accepted: true });
+                return offered;
+              }),
+            ]);
+            expect(result).toHaveLength(1);
+            return result[0]!;
+          };
           expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
-          await disconnectTerminalForAdoption();
+          const unprovedModel =
+            scenario === "opened after a long terminal turn without a proved model";
+          const longTerminalTurn =
+            unprovedModel ||
+            scenario === "opened after a long terminal turn and later resumed in the terminal";
+          const selectedModel = unprovedModel ? "selected-fixture-model" : "loopback-model";
+          if (longTerminalTurn) {
+            const baseline = "One terminal delegation before exit";
+            const sent = send(baseline);
+            const command = await waitForCommand(sent);
+            expect(command).toMatchObject({ kind: "send", text: baseline });
+            const { uuid: promptId } = JSON.parse(sourceBytes) as { uuid: string };
+            await events({ type: "turn-start", turnId: promptId, revision: 2 });
+            await accept(command, promptId, 2);
+            expect(await sent).toMatchObject({
+              accepted: true,
+              operation: "send",
+              requestId: command.requestId,
+            });
+            expect(await commands()).toEqual([]);
+            expect(received.splice(0)).toEqual([
+              expect.objectContaining({ kind: "send", text: baseline }),
+            ]);
+            await events({
+              type: "turn-complete",
+              turnId: promptId,
+              text: "Synthetic original reply",
+              aborted: false,
+              revision: 3,
+            });
+
+            // The terminal records the original turn on both sides of the tail limit.
+            // The request blobs contain no parent-chain or compact boundary evidence.
+            // In the unproved variant the only reply belongs to a detached branch.
+            const terminal = {
+              sessionId: nativeId,
+              cwd: workspace,
+              entrypoint: "cli",
+              timestamp: "2026-10-16T00:00:00Z",
+            };
+            const replyId = randomUUID();
+            const fixturePadding = "x".repeat(64 * 1024);
+            sourceBytes = [
+              {
+                ...terminal,
+                type: "user",
+                uuid: promptId,
+                parentUuid: null,
+                message: { role: "user", content: baseline },
+              },
+              ...Array.from({ length: 153 }, () => ({
+                ...terminal,
+                type: "api-request-blob",
+                fixturePadding,
+              })),
+              {
+                ...terminal,
+                type: "assistant",
+                uuid: replyId,
+                parentUuid: unprovedModel ? randomUUID() : promptId,
+                message: {
+                  role: "assistant",
+                  model: "loopback-model",
+                  stop_reason: "end_turn",
+                  content: [{ type: "text", text: "Synthetic original reply" }],
+                },
+              },
+              {
+                ...terminal,
+                type: "system",
+                subtype: "turn_duration",
+                uuid: randomUUID(),
+                parentUuid: replyId,
+                durationMs: 1200,
+              },
+              { ...terminal, type: "permission-mode", permissionMode: "plan" },
+            ]
+              .map((row) => JSON.stringify(row) + "\n")
+              .join("");
+            expect(Buffer.byteLength(sourceBytes)).toBeGreaterThan(10_000_000);
+            writeFileSync(source, sourceBytes);
+            expect(
+              sourceBytes
+                .slice(-terminalTurnEvidence.MAX_CLAUDE_TAIL_BYTES)
+                .includes(`"uuid":"${promptId}"`),
+            ).toBe(false);
+            expect(sourceBytes.includes("compact_boundary")).toBe(false);
+            await events({ type: "invalidated", reason: "native-session-ended", revision: 4 });
+          } else {
+            await disconnectTerminalForAdoption();
+          }
 
           const disconnected = {
             status: "unavailable",
@@ -1520,6 +1625,54 @@ describe.skipIf(process.platform !== "darwin")(
             expect(await observe()).toBe(true);
             expect(await observe()).toBe(false);
             expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+            if (unprovedModel) {
+              cli.setPlan({
+                lifecycle: true,
+                afterInitialize: [
+                  {
+                    type: "system",
+                    subtype: "init",
+                    model: "fixture-model",
+                    permissionMode: "plan",
+                  },
+                ],
+                controlResponses: {
+                  initialize: {
+                    current_permission_mode: "plan",
+                    models: [
+                      { value: "fixture-model", displayName: "Fixture default" },
+                      { value: selectedModel, displayName: "Explicit choice" },
+                    ],
+                  },
+                },
+              });
+              expect(await call("worker_settings", target)).toMatchObject({
+                settings: { model: null, editable: true },
+                writable: { modelId: true },
+                options: {
+                  models: expect.arrayContaining([
+                    expect.objectContaining({ id: selectedModel, label: "Explicit choice" }),
+                  ]),
+                },
+              });
+              const settings = await http(`/managed/settings?sessionId=${sessionId}`);
+              expect(settings).toMatchObject({
+                status: 200,
+                body: { selected: { permissionMode: "plan" } },
+              });
+              for (const field of ["current", "selected", "defaults"])
+                expect(settings.body).not.toHaveProperty(`${field}.modelId`);
+              expect(
+                await call("worker_settings", { ...target, modelId: selectedModel }),
+              ).toMatchObject({ accepted: true });
+              expect(await call("worker_settings", target)).toMatchObject({
+                settings: { model: { id: selectedModel } },
+              });
+            } else if (longTerminalTurn) {
+              expect(await call("worker_settings", target)).toMatchObject({
+                settings: { model: { id: "loopback-model" } },
+              });
+            }
           } else {
             expect(existsSync(managedRecord)).toBe(false);
           }
@@ -1540,7 +1693,7 @@ describe.skipIf(process.platform !== "darwin")(
                   !args.includes("--no-session-persistence"),
               )?.args,
           ).toEqual(
-            expect.arrayContaining(["--model", "loopback-model", "--permission-mode", "plan"]),
+            expect.arrayContaining(["--model", selectedModel, "--permission-mode", "plan"]),
           );
           expect(
             cli
@@ -1552,12 +1705,12 @@ describe.skipIf(process.platform !== "darwin")(
             scenario === "opened after terminal exit and resumed during a Worker live read";
           if (
             !switchDuringRead &&
+            !longTerminalTurn &&
             scenario !== "opened after terminal exit and later resumed in the terminal"
           )
             return;
 
           const text = "One terminal delegation after resuming";
-          const send = (text: string) => call("worker_send", { ...target, text });
           const sampledManaged = Promise.withResolvers<LiveState>();
           const resumeRead = Promise.withResolvers<void>();
           const native = ClaudeSessionProvider.prototype.native;
@@ -1621,18 +1774,6 @@ describe.skipIf(process.platform !== "darwin")(
             holdLive?.mockRestore();
             resumeRead.resolve();
           }
-          const waitForCommand = async (sent: ReturnType<typeof send>) => {
-            const offered = commands(2_000);
-            const result = await Promise.race([
-              offered,
-              sent.then((result) => {
-                expect(result, JSON.stringify(result)).toMatchObject({ accepted: true });
-                return offered;
-              }),
-            ]);
-            expect(result).toHaveLength(1);
-            return result[0]!;
-          };
           const terminal = duringRead ?? send(text);
           const command = await waitForCommand(terminal);
           expect(command).toMatchObject({ kind: "send", text });
@@ -1657,7 +1798,7 @@ describe.skipIf(process.platform !== "darwin")(
           expect(await commands()).toEqual([]);
           expect(received).toEqual([expect.objectContaining({ kind: "send", text })]);
           expect(cli.frames().some(({ message }) => message?.content === text)).toBe(false);
-          if (switchDuringRead) return;
+          if (switchDuringRead || longTerminalTurn) return;
 
           await events({
             type: "turn-complete",
@@ -1987,8 +2128,9 @@ describe.skipIf(process.platform !== "darwin")(
             expectedRevision: before.revision,
             experimentalEnabled: true,
           });
+        expect(await adopt()).toMatchObject({ accepted: true });
+        expect(host.read(sessionId).lastConfirmedOptions).toBeUndefined();
         if (proved) {
-          expect(await adopt()).toMatchObject({ accepted: true });
           expect(await settings()).toMatchObject({
             status: 200,
             body: {
@@ -1996,7 +2138,6 @@ describe.skipIf(process.platform !== "darwin")(
               selected: { modelId: model, permissionMode: "plan" },
             },
           });
-          expect(host.read(sessionId).lastConfirmedOptions).toBeUndefined();
 
           const cli = createFakeClaude("ak-claude-adopted-settings-");
           onTestFinished(() => rmSync(cli.root, { recursive: true, force: true }));
@@ -2076,8 +2217,11 @@ describe.skipIf(process.platform !== "darwin")(
           });
           expect(host.read(sessionId).settings.model).toBe("fable");
         } else {
-          await expect(adopt()).rejects.toThrow("claude-terminal-handover-model-unconfirmed");
-          expect(host.read(sessionId).settings.model).toBe(old.model);
+          expect(await settings()).toMatchObject({
+            status: 200,
+            body: { executionMode: "claude-managed", selected: { permissionMode: "plan" } },
+          });
+          expect(host.read(sessionId).settings.model).toBeUndefined();
         }
       },
     );

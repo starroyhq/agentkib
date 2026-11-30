@@ -13,6 +13,11 @@ import { claudeNativeFailure } from "./claude-native-failure";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
 export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
+// Model inheritance may follow a main-thread chain beyond the normal 4 MiB
+// tail. Read at most 16 MiB in 64 KiB blocks and wait at most one second for
+// the proof. Leave display, delivery and completion evidence on the 4 MiB tail.
+const MAX_CLAUDE_MODEL_LOOKBACK_BYTES = 16 * 1024 * 1024;
+const CLAUDE_MODEL_LOOKBACK_MS = 1_000;
 const MAX_CACHED_TURNS = 32;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const claudeHistory = nativeHistoryRules["claude-code"]!;
@@ -40,8 +45,12 @@ function uuid(value: unknown): string | undefined {
 export async function* completeClaudeTail(
   log: SessionLogSnapshot,
   size: number,
+  {
+    maxBytes = MAX_CLAUDE_TAIL_BYTES,
+    checkBudget,
+  }: { maxBytes?: number; checkBudget?: () => void } = {},
 ): AsyncGenerator<Buffer> {
-  const floor = Math.max(0, size - MAX_CLAUDE_TAIL_BYTES);
+  const floor = Math.max(0, size - maxBytes);
   let fragments: Buffer[] = [];
   for (let end = size; end > floor;) {
     const start = Math.max(
@@ -51,6 +60,7 @@ export async function* completeClaudeTail(
     const block = Buffer.allocUnsafe(end - start);
     let filled = 0;
     while (filled < block.length) {
+      checkBudget?.();
       // Share the descriptor with other readers, while proving this version from its current bytes.
       const { bytesRead } = await log.readCurrent(
         block,
@@ -65,6 +75,7 @@ export async function* completeClaudeTail(
     if (end === size && block.at(-1) !== 10) return;
     let boundary = block.length;
     while (boundary > 0) {
+      checkBudget?.();
       const newline = block.lastIndexOf(10, boundary - 1);
       if (newline < 0) break;
       const line = block.subarray(newline + 1, boundary);
@@ -323,13 +334,32 @@ async function latestMainModel(
   return proof?.ancestorId === null ? proof.model : undefined;
 }
 
-/** The actual model of the last complete main-thread response in a stable native tail. */
-export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
-  return readVerifiedClaudeTail(transcript, (log, version) => {
+/** The actual model of the last complete main-thread response in a stable native transcript. */
+export async function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
+  const deadline = performance.now() + CLAUDE_MODEL_LOOKBACK_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const read = readVerifiedClaudeTail(transcript, (log, version) => {
     // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
     const size = Number(version.size);
-    return latestMainModel(completeClaudeTail(log, size), nativeId, size <= MAX_CLAUDE_TAIL_BYTES);
+    const checkBudget = () => {
+      if (performance.now() >= deadline) throw new Error("Claude model evidence read deadline");
+    };
+    return latestMainModel(
+      completeClaudeTail(log, size, { maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES, checkBudget }),
+      nativeId,
+      size <= MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+    );
   });
+  try {
+    return await Promise.race([
+      read.then((model) => (performance.now() < deadline ? model : undefined)),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, CLAUDE_MODEL_LOOKBACK_MS, undefined);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */

@@ -1604,7 +1604,7 @@ export class ClaudeManagedReadOwner {
       record.fresh,
       Number(record.snapshot.revision ?? 0),
       this.environment,
-      (snapshot: ClaudeRunnerSnapshot) => {
+      (snapshot: ClaudeRunnerSnapshot, deferPublish) => {
         const current = this.#load(id);
         if (!current || current.released) throw new Error("Claude session unavailable");
         if (snapshot.status === "idle" && !snapshot.activity && !snapshot.backgroundTasks.length)
@@ -1670,6 +1670,7 @@ export class ClaudeManagedReadOwner {
           !quitting
         )
           this.#reportWorkerTurn(id, turnId, "cancelled", null);
+        if (deferPublish) return;
         const streamLive = this.#streamLive(id, snapshot, current);
         this.#publishConversationEvent?.(id, "state", streamLive, streamLive);
       },
@@ -1833,22 +1834,16 @@ export class ClaudeManagedReadOwner {
   }
 
   /** A new selection needs a fresh worker; restoring native defaults also fences self-turns. */
-  async #retireForSelectedSettings(id: string, expectedHostRevision?: number): Promise<boolean> {
-    const reset = expectedHostRevision !== undefined;
+  async #retireForSelectedSettings(id: string, revalidate?: () => void): Promise<boolean> {
     const runner = this.#runners.get(id);
     if (!runner) return false;
-    const selection = !reset && this.#hostState.read(id).settings;
+    const selection = !revalidate && this.#hostState.read(id).settings;
     if (selection && !this.#runnerSelectionPending(runner, selection)) return false;
-    if (runner.hasWorker) {
-      if (this.#goalEndpoints.has(id)) throw new Error("session-busy");
-      if (
-        !(await runner.retireIfInactive(reset, () => {
-          if (this.#hostState.peek(id)?.revision !== expectedHostRevision)
-            throw new Error("stale-Claude-revision");
-        }))
-      )
-        throw new Error("session-busy");
-    }
+    if (
+      runner.hasWorker &&
+      (this.#goalEndpoints.has(id) || !(await runner.retireIfInactive(!!revalidate, revalidate)))
+    )
+      throw new Error("session-busy");
     await this.#retireGoalRunner(id);
     return true;
   }
@@ -2086,6 +2081,7 @@ export class ClaudeManagedReadOwner {
       claudeCommandFingerprintInput(value),
     );
     if (receipt.previous) return receipt.previous;
+    const generation = this.#scheduleGeneration(id, value.deviceId);
     if (operation === "rename" && !this.managedWorkspace(id)) {
       const live = await this.#live(id, true);
       if (this.managedWorkspace(id)) throw new Error("stale-Claude-revision");
@@ -2152,6 +2148,11 @@ export class ClaudeManagedReadOwner {
     const idle = live.status === "idle" && live.activity !== "compacting";
     const settingsRunner = this.#runners.get(id);
     const resumeNativeDefaults = value.resetDefaults === true && Boolean(state.nativeHandoverModel);
+    const checkRestoreAuthorization = () => {
+      if (this.#scheduleGeneration(id, value.deviceId) !== generation)
+        throw new Error(REMOTE_ERROR_CODES.authorizationChanged);
+      this.#validate(record);
+    };
     const stageSettings =
       operation === "settings" &&
       settingsRunner &&
@@ -2246,7 +2247,11 @@ export class ClaudeManagedReadOwner {
         !(await this.#autoPermissionAvailable(record.workspace, model, true))
       )
         throw new Error("unsupported-permission-mode");
-      if (resumeNativeDefaults) await this.#retireForSelectedSettings(id, state.revision);
+      if (resumeNativeDefaults)
+        await this.#retireForSelectedSettings(id, () => {
+          checkRestoreAuthorization();
+          assertStagedSettingsRevision(state, this.#hostState.peek(id), true);
+        });
       else if (!stageSettings && (value.resetDefaults === true || value.effort === null)) {
         claimExternalEffect();
         // Native effortLevel:null selects CLI defaults rather than inherited host settings.
@@ -2344,6 +2349,7 @@ export class ClaudeManagedReadOwner {
     const commands = ["queue-add", "queue-update", "goal-set"].includes(operation)
       ? this.#commandCatalog(id)
       : [];
+    if (resumeNativeDefaults) checkRestoreAuthorization();
     const result = this.#hostState.command(
       id,
       value,

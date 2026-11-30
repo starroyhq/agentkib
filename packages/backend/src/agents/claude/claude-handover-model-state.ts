@@ -25,11 +25,11 @@ export function beginNativeHandoverModel(host: ClaudeHostState, turnId?: unknown
 
 export function assertStagedSettingsRevision(
   before: ClaudeHostState,
-  current: ClaudeHostState,
+  current: ClaudeHostState | null,
   restoringNativeDefaults: boolean,
 ): void {
-  if (before.revision === current.revision) return;
-  if (!restoringNativeDefaults) throw new Error("stale-Claude-revision");
+  if (current?.revision === before.revision) return;
+  if (!current || !restoringNativeDefaults) throw new Error("stale-Claude-revision");
   // Report delivery can enqueue or merge pending reports while an idle runner retires.
   // They do not modify native work or the selection being applied to the replacement.
   const settingsScope = ({ revision: _revision, work, ...state }: ClaudeHostState) => ({

@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../src/test/deferred";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
+import { ClaudeDurableJobs } from "../../../packages/backend/src/agents/claude/claude-durable-jobs";
 import {
   ClaudeManagedReadOwner,
   ClaudeHostControlPreflightError,
@@ -2441,96 +2442,129 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each([false, true])(
-      "checks a change during native default restoration (competing settings: %s)",
-      async (competingSettings) => {
-        const turnId = randomUUID();
-        const finished = deferred<void>();
-        const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
-          if (live.status === "idle" && live.turnId === turnId) finished.resolve();
-        });
-        const initial = await f.owner.live(f.id, true);
-        expect(
-          await f.take({
-            operation: "adopt-terminal",
-            deviceId: "desktop-local",
-            requestId: randomUUID(),
-            expectedRevision: initial.revision,
-          }),
-        ).toMatchObject({ accepted: true });
-        let runner: ClaudeManagedRunnerProcess | undefined;
-        const send = ClaudeManagedRunnerProcess.prototype.send;
-        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
-          this: ClaudeManagedRunnerProcess,
-          ...args
-        ) {
-          runner = this;
-          return send.apply(this, args);
-        });
-        expect(
-          await control(f.owner, f.id, "send", {
-            requestId: turnId,
-            text: "Finish the opening turn",
-          }),
-        ).toMatchObject({
-          accepted: true,
-        });
-        await finished.promise;
-        expect(runner?.hasWorker).toBe(true);
-        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
-        const before = host.read(f.id);
-        expect(before.settings.model).toBe("fixture-model");
+    it.each([
+      "report during verification",
+      "report during exit",
+      "settings",
+      "authorization",
+      "exit failure",
+    ])("checks concurrent activity during native default restoration (%s)", async (change) => {
+      const turnId = randomUUID();
+      const finished = deferred<void>();
+      const publications: Record<string, unknown>[] = [];
+      const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
+        publications.push(live);
+        if (live.status === "idle" && live.turnId === turnId) finished.resolve();
+      });
+      const initial = await f.owner.live(f.id, true);
+      expect(
+        await f.take({
+          operation: "adopt-terminal",
+          deviceId: "desktop-local",
+          requestId: randomUUID(),
+          expectedRevision: initial.revision,
+        }),
+      ).toMatchObject({ accepted: true });
+      let runner: ClaudeManagedRunnerProcess | undefined;
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        runner = this;
+        return send.apply(this, args);
+      });
+      expect(
+        await control(f.owner, f.id, "send", {
+          requestId: turnId,
+          text: "Finish the opening turn",
+        }),
+      ).toMatchObject({
+        accepted: true,
+      });
+      await finished.promise;
+      expect(runner?.hasWorker).toBe(true);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const before = host.read(f.id);
+      expect(before.settings.model).toBe("fixture-model");
 
-        const shutdownEntered = deferred<void>();
-        const releaseShutdown = deferred<void>();
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const wait = async () => {
+        entered.resolve();
+        await release.promise;
+      };
+      if (change === "report during verification") {
+        const verifyEmpty = ClaudeDurableJobs.prototype.verifyEmpty;
+        vi.spyOn(ClaudeDurableJobs.prototype, "verifyEmpty").mockImplementationOnce(
+          async function (this: ClaudeDurableJobs) {
+            await wait();
+            return verifyEmpty.call(this);
+          },
+        );
+      } else {
         const shutdown = runner!.shutdown.bind(runner);
         vi.spyOn(runner!, "shutdown").mockImplementationOnce(async () => {
-          shutdownEntered.resolve();
-          await releaseShutdown.promise;
+          await wait();
+          if (change === "exit failure") throw new Error("Claude process cleanup unconfirmed");
           await shutdown();
         });
-        const resetting = control(f.owner, f.id, "settings", { resetDefaults: true });
-        try {
-          await Promise.race([
-            shutdownEntered.promise,
-            resetting.then(() => {
-              throw new Error("Settings reset finished before runner retirement");
-            }),
-          ]);
-          if (competingSettings)
-            host.update(f.id, (state) => {
-              state.settings.effort = "low";
-            });
-          else f.owner.queueReport(f.id, "lead-owner", "A concurrent Worker report", randomUUID());
-        } finally {
-          releaseShutdown.resolve();
-        }
-
-        if (competingSettings) {
-          await expect(resetting).rejects.toMatchObject({
-            message: "stale-Claude-revision",
-            result: { accepted: false, controlOutcome: "not-dispatched" },
+      }
+      const resetting = control(f.owner, f.id, "settings", { resetDefaults: true });
+      const reportId = randomUUID();
+      try {
+        await Promise.race([
+          entered.promise,
+          resetting.then(() => {
+            throw new Error("Settings reset finished before the retirement barrier");
+          }),
+        ]);
+        publications.length = 0;
+        if (change === "settings")
+          host.update(f.id, (state) => {
+            state.settings.effort = "low";
           });
-          expect(host.read(f.id).settings).toMatchObject({ model: "fixture-model", effort: "low" });
-        } else {
-          await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
-          expect(host.read(f.id).settings.model).toBeUndefined();
-          expect(
-            host
-              .read(f.id)
-              .work.map(({ input }) => input)
-              .join("\n"),
-          ).toContain("A concurrent Worker report");
+        if (change === "authorization")
+          await f.owner.request({ operation: "schedule-invalidate", deviceId: "browser-device-a" });
+        if (change.startsWith("report")) {
+          f.owner.queueReport(f.id, "lead-owner", "A concurrent Worker report", reportId);
+          // Invalidating a different device is independent of the requesting device.
+          await f.owner.request({ operation: "schedule-invalidate", deviceId: "other-device" });
         }
-        expect(runner?.hasWorker).toBe(false);
+      } finally {
+        release.resolve();
+      }
+
+      if (change.startsWith("report")) {
+        await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
+        const after = host.read(f.id);
+        expect(after.settings.model).toBeUndefined();
         expect(
-          f
-            .frames()
-            .filter((frame) => frame.type === "user")
-            .map((frame) => frame.uuid),
-        ).toEqual([turnId]);
-      },
-    );
+          after.work.filter(({ workerReportIds }) => workerReportIds?.includes(reportId)),
+        ).toEqual([expect.objectContaining({ status: "pending" })]);
+        expect(publications).toHaveLength(1);
+      } else {
+        await expect(resetting).rejects.toMatchObject({
+          message:
+            change === "settings"
+              ? "stale-Claude-revision"
+              : change === "authorization"
+                ? "authorization-changed"
+                : "Claude process cleanup unconfirmed",
+          result: { accepted: false, controlOutcome: "not-dispatched" },
+        });
+        expect(host.read(f.id).settings).toEqual(
+          change === "settings" ? { ...before.settings, effort: "low" } : before.settings,
+        );
+      }
+      expect(runner?.hasWorker).toBe(change === "exit failure");
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([turnId]);
+    });
 
     it("applies effort to a resolved inherited model without selecting model or permissions", async () => {
       const f = fixture("2.1.286", 0, "model-alias");

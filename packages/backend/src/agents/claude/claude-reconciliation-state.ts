@@ -11,12 +11,29 @@ export type ClaudeConversationPublisher = (
   observationOnly?: true,
 ) => void;
 
+export function publishClaudeLive(
+  publish: ClaudeConversationPublisher | undefined,
+  sessionId: string,
+  current: () => Live,
+): void {
+  if (!publish) return;
+  try {
+    const live = current();
+    publish(sessionId, "state", live, live);
+  } catch {
+    // A failed observation cannot change an already dispatched control.
+  }
+}
+
 function publishClaudeReconciliation(
   publish: ClaudeConversationPublisher | undefined,
   sessionId: string,
   live: Live,
+  recovered = false,
 ): void {
-  publish?.(sessionId, "state", live, live, true);
+  if (recovered && live.status === "idle" && live.executionLocation === null)
+    publishClaudeLive(publish, sessionId, () => live);
+  else publish?.(sessionId, "state", { reconciliation: live.reconciliation }, live, true);
   publish?.(sessionId, "invalidate", { domains: ["capabilities"] });
 }
 
@@ -101,12 +118,14 @@ export class ClaudeReconciliationState {
   ): Promise<boolean> {
     const result = await this.run(id, "automatic", async () => {
       publishClaudeReconciliation(publish, id, this.start(id, await read()));
+      let recovered = false;
       try {
-        return await recover();
+        recovered = await recover();
+        return recovered;
       } finally {
         this.finish(id);
         const live = await read().catch(() => undefined);
-        if (live) publishClaudeReconciliation(publish, id, live);
+        if (live) publishClaudeReconciliation(publish, id, live, recovered);
       }
     });
     return result === true;
@@ -118,12 +137,13 @@ export class ClaudeReconciliationState {
     store: { load: () => ClaudeRecord | null; save: (record: ClaudeRecord) => void },
   ) {
     let observation: Live | undefined;
+    let recovered = false;
     return {
       started: (live: Live) => {
         observation = live;
         publishClaudeReconciliation(publish, id, this.start(id, live));
       },
-      settled: (live: Live, failure: string | null) => {
+      settled: (live: Live, failure: string | null, recoveredState = false) => {
         const current = store.load();
         if (current && (failure || current.reconcileFailure)) {
           current.reconcileFailure = failure
@@ -134,9 +154,10 @@ export class ClaudeReconciliationState {
         this.finish(id);
         live.reconciliation = this.project(id, current, live);
         observation = live;
+        recovered = recoveredState;
       },
       publishSettled: () => {
-        if (observation) publishClaudeReconciliation(publish, id, observation);
+        if (observation) publishClaudeReconciliation(publish, id, observation, recovered);
       },
     };
   }
@@ -172,7 +193,8 @@ export class ClaudeReconciliationState {
   ): SessionReconciliation | null {
     if (!record || record.released) return null;
     if (this.#pending.get(id)?.live) return { phase: "reconciling" };
-    if (pending) return { phase: "unconfirmed" };
+    if (pending || (live.status === "outcome-unknown" && claudeOwnedWriterUnconfirmed(record)))
+      return { phase: "unconfirmed" };
     const failure = record.reconcileFailure;
     return failure &&
       failure.revision === Number(record.snapshot.revision ?? 0) &&

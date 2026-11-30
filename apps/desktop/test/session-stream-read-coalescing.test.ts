@@ -7,6 +7,7 @@ import {
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { ClaudeReconciliationState } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import {
   afterCatalogMutation,
@@ -1329,6 +1330,89 @@ describe("session stream snapshot reads", () => {
     ]);
     expect(subscription.events[0]?.epoch).not.toBe(inherited.events[0]?.epoch);
     history.resolve(snapshot());
+  });
+
+  it("keeps a new running turn when an older reconciliation starts or settles", async () => {
+    const idle = {
+      sessionId: "session",
+      workspaceId: "workspace",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      status: "idle",
+      revision: 10,
+      stopEnabled: false,
+      reconciliation: null,
+    };
+    const history = deferred<Snapshot>();
+    const read = vi.fn(() => history.promise).mockResolvedValueOnce({ ...snapshot(), live: idle });
+    const { hub, notify } = createHub(read);
+    const current = await hub.subscribe("session");
+    const phase = (reconciliation: unknown) =>
+      hub.publish(
+        "session",
+        "state",
+        { reconciliation },
+        { ...idle, reconciliation },
+        undefined,
+        true,
+      );
+
+    phase({ phase: "reconciling" });
+    const running = { ...idle, status: "running", stopEnabled: true, revision: 12, turnId: "next" };
+    hub.publish("session", "state", running, running);
+    const opening = hub.subscribe("session");
+    phase({ phase: "reconciling" });
+    phase(null);
+    expect(notify.mock.calls.map(([event]) => event.payload)).toEqual([
+      { reconciliation: { phase: "reconciling" } },
+      running,
+      { reconciliation: { phase: "reconciling" } },
+      { reconciliation: null },
+    ]);
+    expect((await opening).events[0]?.payload.live).toEqual(running);
+    expect(hub.hasSubscribers(current.events[0]!.sessionId)).toBe(true);
+    history.resolve({ ...snapshot(), live: idle });
+  });
+
+  it("publishes the new controls after verified cold recovery without a history reread", async () => {
+    let live: Record<string, unknown> = {
+      ...snapshot().live,
+      executionMode: "claude-managed",
+      executionLocation: null,
+      status: "outcome-unknown",
+      sendEnabled: false,
+      reconciliation: null,
+    };
+    const read = vi.fn().mockResolvedValueOnce({ ...snapshot(), live });
+    read.mockRejectedValue(new Error("history temporarily unavailable"));
+    const { hub, notify } = createHub(read);
+    const stream = await hub.subscribe("session");
+    const state = new ClaudeReconciliationState();
+    expect(
+      await state.automatic(
+        "session",
+        async () => live,
+        async () => {
+          live = { ...live, status: "idle", sendEnabled: true };
+          return true;
+        },
+        (id, type, patch, seed, phaseOnly) =>
+          hub.publish(id, type, patch, seed, undefined, phaseOnly),
+      ),
+    ).toBe(true);
+    expect(
+      notify.mock.calls.filter(([event]) => event.type === "state").map(([event]) => event),
+    ).toMatchObject([
+      {
+        subscriptionId: stream.subscriptionId,
+        payload: { reconciliation: { phase: "reconciling" } },
+      },
+      {
+        subscriptionId: stream.subscriptionId,
+        payload: { status: "idle", sendEnabled: true, reconciliation: null },
+      },
+    ]);
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it.each(["revoked", "moved"] as const)(

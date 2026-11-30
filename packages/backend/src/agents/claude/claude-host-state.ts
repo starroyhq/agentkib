@@ -1091,8 +1091,7 @@ export class ClaudeHostStateStore {
     });
   }
 
-  unknownScheduleRequestIds(sessionId: string): ReadonlySet<string> {
-    const state = this.peek(sessionId);
+  unknownScheduleRequestIds(sessionId: string, state = this.peek(sessionId)): ReadonlySet<string> {
     return new Set(
       state?.work.flatMap((work) =>
         work.status === "unknown" || (state.bootId !== this.bootId && work.status === "dispatched")

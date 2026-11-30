@@ -129,6 +129,7 @@
   "sessions.processFailed": "{{count}} 项失败",
   "sessions.recordTime": "记录时间",
   "sessions.partialTurn": "轮次不完整 · 展示已加载记录",
+  "remote.error.unavailable": "电脑间连接不可用",
   "remote.error.pairing": "配对码无效、已过期或已使用。请在对方电脑上生成新配对码后重试。",
   "remote.error.offline": "无法连接对方电脑。请检查电脑地址、局域网连接及共享设置。",
   "remote.error.disconnected": "连接已断开，请重新连接对方电脑。",

@@ -129,6 +129,7 @@
   "sessions.processFailed": "失敗 {{count}} 件",
   "sessions.recordTime": "記録日時",
   "sessions.partialTurn": "不完全なターン · 読み込み済みの記録を表示",
+  "remote.error.unavailable": "コンピューター間の接続を利用できません",
   "remote.error.pairing": "ペアリングコードが無効、期限切れ、または使用済みです。コンピューターで新しいコードを生成して再試行してください。",
   "remote.error.offline": "コンピューターに接続できません。アドレス、ローカルネットワーク接続、共有設定を確認してください。",
   "remote.error.disconnected": "接続が切断されました。コンピューターに再接続してください。",

@@ -129,6 +129,7 @@
   "sessions.processFailed": "{{count}} 項失敗",
   "sessions.recordTime": "記錄時間",
   "sessions.partialTurn": "輪次不完整 · 顯示已載入記錄",
+  "remote.error.unavailable": "電腦間連線無法使用",
   "remote.error.pairing": "配對碼無效、已過期或已使用。請在對方電腦上產生新配對碼後重試。",
   "remote.error.offline": "無法連線至對方電腦。請檢查電腦位址、區域網路連線及共享設定。",
   "remote.error.disconnected": "連線已中斷，請重新連線至對方電腦。",

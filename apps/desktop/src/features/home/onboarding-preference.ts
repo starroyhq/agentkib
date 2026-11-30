@@ -71,6 +71,13 @@ export function useOnboardingDismissedLocally(version: number | undefined): bool
   );
 }
 
+export function useOnboardingPending(onboarding: RuntimeInfo["onboarding"] | undefined): boolean {
+  const dismissedLocally = useOnboardingDismissedLocally(onboarding?.version);
+  return Boolean(
+    onboarding && onboarding.acknowledged_version < onboarding.version && !dismissedLocally,
+  );
+}
+
 /**
  * Exits first-minute onboarding once the user enters or resumes a session.
  * Persists via the existing `dismissed` runtime event when available without blocking navigation.

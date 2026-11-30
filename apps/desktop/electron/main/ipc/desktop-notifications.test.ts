@@ -19,6 +19,7 @@ const platform = {
   openSettings: vi.fn(),
 };
 const onChanged = vi.fn();
+const onStartupReady = vi.fn();
 const onSessionObserved = vi.fn();
 let directory: string;
 
@@ -34,6 +35,7 @@ beforeEach(async () => {
     policy,
     platform,
     onChanged,
+    onStartupReady,
     onSessionObserved,
   });
 });
@@ -44,11 +46,15 @@ afterEach(async () => {
 
 it("keeps the local toggle saved while displaying the current system permission", async () => {
   await expect(invoke("status")).resolves.toMatchObject({
-    desktopEnabled: false,
+    desktopEnabled: true,
     permission: "not-determined",
     policy: { enabled: true, workerResults: false },
   });
   expect(platform.requestPermission).not.toHaveBeenCalled();
+  await expect(invoke("update", { desktopEnabled: false })).resolves.toMatchObject({
+    desktopEnabled: false,
+    permission: "not-determined",
+  });
   await expect(invoke("update", { desktopEnabled: true })).resolves.toMatchObject({
     desktopEnabled: true,
     permission: "not-determined",
@@ -64,7 +70,7 @@ it("keeps the local toggle saved while displaying the current system permission"
     desktopEnabled: true,
     permission: "authorized",
   });
-  expect(onChanged).toHaveBeenCalledTimes(2);
+  expect(onChanged).toHaveBeenCalledTimes(3);
 });
 
 it("supports a shared row edit locally and rejects attempts to combine the desktop and mobile writes", async () => {
@@ -73,10 +79,25 @@ it("supports a shared row edit locally and rejects attempts to combine the deskt
   );
   expect(onChanged).not.toHaveBeenCalled();
   await expect(invoke("update", { categories: { approval: false } })).resolves.toMatchObject({
-    desktopEnabled: false,
+    desktopEnabled: true,
     policy: { enabled: true, categories: { approval: false, question: true } },
   });
   expect(onChanged).toHaveBeenCalledOnce();
+});
+
+it("accepts only a main-frame boolean for the startup readiness signal", () => {
+  const startup = handlers.get("agentkib:notifications:startup-ready")!;
+  expect(() => startup({ ...event, senderFrame: {} } as IpcMainInvokeEvent, true)).toThrow(
+    "Desktop notifications require the main frame",
+  );
+  expect(() => invoke("startup-ready", "true")).toThrow();
+  expect(onStartupReady).not.toHaveBeenCalled();
+  invoke("startup-ready", false);
+  invoke("startup-ready", true);
+  expect(onStartupReady.mock.calls).toEqual([
+    [event.sender, false],
+    [event.sender, true],
+  ]);
 });
 
 it("reports bounded session identities only from a main frame", () => {

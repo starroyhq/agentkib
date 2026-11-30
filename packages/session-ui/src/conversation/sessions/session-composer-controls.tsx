@@ -243,7 +243,6 @@ export function SessionComposerControls({
   >(undefined);
   const contextGeneration = useRef(0);
   const resourceScope = useRef({
-    selected,
     client,
     bootId: access?.bootId,
     deviceId: access?.device?.id,
@@ -683,18 +682,7 @@ export function SessionComposerControls({
     setContextNames([]);
     setContextLoading(false);
 
-    // The composer owns selection resets and may have just restored a fork draft.
-    // A host/device replacement still invalidates previously resolved context IDs.
-    const previousScope = resourceScope.current;
-    if (
-      previousScope.selected !== selected ||
-      previousScope.client !== client ||
-      previousScope.bootId !== access?.bootId ||
-      previousScope.deviceId !== access?.device?.id
-    )
-      setResources([]);
     resourceScope.current = {
-      selected,
       client,
       bootId: access?.bootId,
       deviceId: access?.device?.id,
@@ -724,7 +712,7 @@ export function SessionComposerControls({
       contextGeneration.current++;
       contextAbort.current?.abort();
     };
-  }, [selected, setResources, client, access?.bootId, access?.device?.id, desktop, resetScope]);
+  }, [selected, client, access?.bootId, access?.device?.id, desktop, resetScope]);
 
   const webAdvancedControl = desktop ? undefined : access?.device?.advancedControl;
   useEffect(() => {

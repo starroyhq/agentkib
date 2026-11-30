@@ -2003,15 +2003,13 @@ describe.skipIf(process.platform !== "darwin")(
                 },
               };
             });
-            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
             const reading = claude("settings-state", { sessionId });
             try {
               expect(await headerReading.promise).toBe(64 * 1024);
-              await vi.advanceTimersByTimeAsync(1_000);
+              // The real model-evidence deadline must settle this read while the header is held.
               expect(await reading).toMatchObject({ current: { model: null } });
             } finally {
               releaseHeader.resolve();
-              vi.useRealTimers();
               held.mockRestore();
             }
 

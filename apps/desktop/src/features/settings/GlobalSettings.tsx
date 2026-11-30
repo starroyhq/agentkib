@@ -530,8 +530,8 @@ function DiscoveryDiagnostics({ discovery }: { discovery?: DiscoveryReport }) {
                 </span>
                 <span className="min-w-0 flex-1">
                   <strong className="block truncate text-sm font-medium">
+                    {/* The internal source name (such as state-db) stays in the export. */}
                     {source.agent ? agentLabels[source.agent] : tr("agents.capability.unknown")}
-                    {` · ${source.source}`}
                   </strong>
                   <small className="mt-1 block truncate text-xs text-muted-foreground">
                     {source.path ?? tr("settings.discoveryPathUnavailable")}
@@ -544,7 +544,10 @@ function DiscoveryDiagnostics({ discovery }: { discovery?: DiscoveryReport }) {
                       ? "text-emerald-600 dark:text-emerald-400"
                       : source.status === "partial"
                         ? "text-amber-700 dark:text-amber-300"
-                        : "text-destructive-text",
+                        : // An agent that is not installed has no source: not an error.
+                          source.status === "missing"
+                          ? "text-muted-foreground"
+                          : "text-destructive-text",
                   )}
                 >
                   {discoverySourceStatusLabel(source.status, tr)}

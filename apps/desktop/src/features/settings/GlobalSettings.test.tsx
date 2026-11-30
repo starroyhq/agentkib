@@ -364,11 +364,12 @@ describe("GlobalSettings diagnostics health", () => {
     );
 
     expect(screen.getByRole("heading", { name: "Discovery sources" })).toBeTruthy();
-    expect(screen.getByText("OpenClaw · sessions")).toBeTruthy();
+    expect(screen.getByText("OpenClaw")).toBeTruthy();
+    expect(screen.queryByText(/· sessions/)).toBeNull();
     expect(screen.getByText("Partial")).toBeTruthy();
     expect(screen.getByText("/Users/example/.open-claw/very/deep/sessions.jsonl")).toBeTruthy();
     expect(screen.queryByText("source-read-failed")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /OpenClaw · sessions/ }));
+    fireEvent.click(screen.getByRole("button", { name: /OpenClaw/ }));
     expect(screen.getAllByText("/Users/example/.open-claw/very/deep/sessions.jsonl").length).toBe(
       2,
     );

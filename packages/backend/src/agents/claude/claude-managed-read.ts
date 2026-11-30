@@ -2316,6 +2316,7 @@ export class ClaudeManagedReadOwner {
           state.title ??
           record.title,
         nativeTitle: undefined,
+        terminalReturn: undefined,
         fresh: true,
         fingerprint: null,
         forkSourceNativeId: record.nativeId,

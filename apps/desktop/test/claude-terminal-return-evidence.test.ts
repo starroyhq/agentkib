@@ -1,11 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ClaudeTerminalHandoverSource } from "../../../packages/backend/src/agents/claude/claude-bridge";
-import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import {
+  listClaudeRecords,
+  readClaudeRecord,
+  verifyClaudeRecordDirectory,
+  writeClaudeRecord,
+  type ClaudeRecord,
+} from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import {
   adoptExitedClaudeTerminal,
+  automaticClaudeHandoverRefusal,
   installReturnedClaudeTerminal,
 } from "../../../packages/backend/src/agents/claude/claude-terminal-auto-adoption";
 import { readClaudeTerminalReturnEvidence } from "../../../packages/backend/src/agents/claude/claude-terminal-return-evidence";
@@ -176,6 +183,35 @@ const released: ClaudeRecord = {
 };
 
 describe("Claude terminal return publication", () => {
+  it("lists records with a newer terminal return marker without falling back to legacy evidence", () => {
+    const dataDir = ledger([followerSend]);
+    const directory = path.join(realpathSync(dataDir), "claude-managed");
+    verifyClaudeRecordDirectory(directory, true);
+    const unknownReturn = {
+      ...released,
+      nativeId: "1a493fc8-a92c-41f1-bbc3-395e73da3695",
+      terminalReturn: "future-owner",
+    };
+    const other = {
+      ...released,
+      id: "other-worker",
+      nativeId: "ae24ddfe-6ce6-4305-adfa-aa8c94ea5ea0",
+    };
+    const unknownFile = path.join(directory, `${worker}.json`);
+    writeClaudeRecord(unknownFile, unknownReturn);
+    writeClaudeRecord(path.join(directory, `${other.id}.json`), other);
+
+    const loaded = readClaudeRecord(unknownFile, worker);
+    expect(loaded).toEqual(unknownReturn);
+    expect(listClaudeRecords(directory)).toEqual(expect.arrayContaining([other, unknownReturn]));
+    expect(
+      automaticClaudeHandoverRefusal(dataDir, { ...unknownReturn, terminalReturn: undefined }),
+    ).toBeUndefined();
+    expect(automaticClaudeHandoverRefusal(dataDir, loaded)).toBe(
+      "claude-terminal-handover-resume-unconfirmed",
+    );
+  });
+
   it("leaves an unissued handover lease absent when the verified return cannot be saved", () => {
     const accept = vi.fn();
     const save = vi.fn(() => {

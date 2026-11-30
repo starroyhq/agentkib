@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import {
   ProjectAgentPanel,
   SessionPlatformProvider,
@@ -24,11 +25,11 @@ const client = { projectAgent, manageProjectAgent };
 const components = { Button, Input, NativeCheckbox, mergeClassNames: cn };
 type DeviceGrants = Partial<NonNullable<Access["device"]>>;
 
-function DesktopPanel() {
+function DesktopPanel({ locale = "en-US" }: { locale?: string }) {
   return (
     <SessionPlatformProvider platform={{ kind: "desktop", components } as SessionPlatform}>
       <ProjectAgentPanel
-        locale="en-US"
+        locale={locale}
         selected="lead-1"
         choose={choose}
         formatCatalogTime={() => "3 min ago"}
@@ -143,16 +144,114 @@ it.each([
   },
 );
 
-it.each([
-  ["claude-terminal-handover-not-resumed", "Terminal not reopened"],
-  ["claude-terminal-handover-resume-unconfirmed", "Terminal resume unverified"],
-])("shows the specific Claude Worker refusal %s", async (reason, label) => {
-  request.mockResolvedValueOnce(
-    agent({
-      workers: [
-        {
-          name: "api",
-          sessionId: "worker-1",
+const claudeWorkerRefusals = [
+  {
+    reasons: [
+      codes.claudeOwnerBusy,
+      codes.claudeBackgroundSessionRunning,
+      codes.ownerOpenedElsewhere,
+    ],
+    "zh-CN": "使用中",
+    "zh-Hant": "使用中",
+    "en-US": "In use",
+    "ja-JP": "使用中",
+  },
+  {
+    reasons: [codes.claudeOwnerCheckUnavailable],
+    "zh-CN": "状态未确认",
+    "zh-Hant": "狀態未確認",
+    "en-US": "Status unconfirmed",
+    "ja-JP": "状態未確認",
+  },
+  {
+    reasons: [codes.controlOutcomeUnconfirmed, codes.claudeTerminalReportUnconfirmed],
+    "zh-CN": "结果未确认",
+    "zh-Hant": "結果未確認",
+    "en-US": "Outcome unconfirmed",
+    "ja-JP": "結果未確認",
+  },
+  {
+    reasons: [
+      codes.workerTerminalDisconnected,
+      codes.claudeTerminalHandoverUnavailable,
+      codes.claudeTerminalHandoverPermissionUnconfirmed,
+      codes.claudeTerminalHandoverModelUnconfirmed,
+      codes.claudeTerminalHandoverWorkspaceUnavailable,
+      codes.claudeTerminalReportOwnerUnavailable,
+      codes.sessionAlreadyManaged,
+      codes.sessionManagedByAnotherRuntime,
+      codes.unverifiedSessionIdentity,
+      codes.claudeSessionFingerprintChanged,
+      codes.nativeSessionWorkspaceMismatch,
+      codes.sessionUnavailable,
+    ],
+    "zh-CN": "未连接",
+    "zh-Hant": "未連線",
+    "en-US": "Disconnected",
+    "ja-JP": "未接続",
+  },
+  {
+    reasons: [codes.claudeTerminalHandoverNotResumed],
+    "zh-CN": "交还后未重开终端",
+    "zh-Hant": "交還後未重開終端",
+    "en-US": "Terminal not reopened",
+    "ja-JP": "引き渡し後に未再開",
+  },
+  {
+    reasons: [codes.claudeTerminalHandoverResumeUnconfirmed],
+    "zh-CN": "终端续跑未核实",
+    "zh-Hant": "終端續跑未核實",
+    "en-US": "Terminal resume unverified",
+    "ja-JP": "ターミナルの再開を未確認",
+  },
+  {
+    reasons: [codes.claudeCliUnavailable],
+    "zh-CN": "未安装",
+    "zh-Hant": "未安裝",
+    "en-US": "Not installed",
+    "ja-JP": "未インストール",
+  },
+  {
+    reasons: [codes.claudeCliTooOld],
+    "zh-CN": "版本过低",
+    "zh-Hant": "版本過低",
+    "en-US": "Version too old",
+    "ja-JP": "バージョンが古い",
+  },
+  {
+    reasons: [codes.platformUnsupported],
+    "zh-CN": "平台不支持",
+    "zh-Hant": "平台不支援",
+    "en-US": "Unsupported platform",
+    "ja-JP": "プラットフォーム非対応",
+  },
+  {
+    reasons: [codes.staleClaudeRevision],
+    "zh-CN": "状态已变化",
+    "zh-Hant": "狀態已變更",
+    "en-US": "State changed",
+    "ja-JP": "状態変更済み",
+  },
+  {
+    reasons: [codes.sessionBusy],
+    "zh-CN": "会话忙碌",
+    "zh-Hant": "對話忙碌",
+    "en-US": "Session busy",
+    "ja-JP": "処理中",
+  },
+];
+
+it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
+  "localizes Claude Worker refusal reasons in the panel for %s",
+  async (locale) => {
+    const refusals = claudeWorkerRefusals.flatMap(({ reasons, ...labels }) =>
+      reasons.map((reason) => ({ reason, label: labels[locale] })),
+    );
+    request.mockResolvedValueOnce(
+      agent({
+        workers: refusals.map(({ reason }, index) => ({
+          name: `fixture-${index}`,
+          sessionId: `worker-${index}`,
           status: "unavailable",
           title: null,
           lastReportAt: null,
@@ -160,13 +259,18 @@ it.each([
             executionSide: "terminal",
             availability: { available: false, reason },
           },
-        },
-      ],
-    }),
-  );
-  render(<DesktopPanel />);
-  expect(await screen.findByText(label)).toBeInTheDocument();
-});
+        })),
+      }),
+    );
+    const { container } = render(<DesktopPanel locale={locale} />);
+    await screen.findByText(/^fixture-0 · /);
+    expect(
+      [...container.querySelectorAll("[data-worker-availability-reason]")].map(
+        (chip) => chip.textContent,
+      ),
+    ).toEqual(refusals.map(({ label }) => label));
+  },
+);
 
 it("renders unified Worker status marks: no mark for idle, grey dot for unavailable, amber for waiting, and ring for running", async () => {
   request.mockResolvedValueOnce(

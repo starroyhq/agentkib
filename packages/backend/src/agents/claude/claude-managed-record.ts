@@ -39,7 +39,8 @@ export type ClaudeRecord = {
   terminalHandoverLeaseId?: string;
   terminalHandoverInstanceId?: string;
   terminalHandoverAt?: string;
-  terminalReturn?: "manual" | "terminal";
+  // Values from a newer writer stay readable but cannot establish current ownership.
+  terminalReturn?: unknown;
   terminalHandoverTranscript?: string;
   terminalAutoAdoptedAt?: string;
   released: boolean;
@@ -251,9 +252,6 @@ export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {
     (row.terminalHandoverAt !== undefined &&
       (typeof row.terminalHandoverAt !== "string" ||
         !Number.isFinite(Date.parse(row.terminalHandoverAt)))) ||
-    (row.terminalReturn !== undefined &&
-      row.terminalReturn !== "manual" &&
-      row.terminalReturn !== "terminal") ||
     (row.terminalAutoAdoptedAt !== undefined &&
       (typeof row.terminalAutoAdoptedAt !== "string" ||
         !Number.isFinite(Date.parse(row.terminalAutoAdoptedAt)))) ||

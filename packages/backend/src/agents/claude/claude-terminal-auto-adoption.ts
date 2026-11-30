@@ -11,7 +11,10 @@ export function automaticClaudeHandoverRefusal(
 ): string | undefined {
   if (!record?.released || record.terminalReturn === "terminal") return;
   if (record.terminalReturn === "manual") return codes.claudeTerminalHandoverNotResumed;
-  if (!readClaudeTerminalReturnEvidence(dataDir, record.id, record.terminalHandoverAt))
+  if (
+    record.terminalReturn !== undefined ||
+    !readClaudeTerminalReturnEvidence(dataDir, record.id, record.terminalHandoverAt)
+  )
     return codes.claudeTerminalHandoverResumeUnconfirmed;
 }
 

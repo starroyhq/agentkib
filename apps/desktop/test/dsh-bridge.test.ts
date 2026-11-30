@@ -3577,17 +3577,19 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
       f.bridge.request({ operation: "goal", sessionId: "ak-session-a" }) as Promise<
         Record<string, any>
       >;
-    // Each goal change reaches AgentKib as a goal invalidation; the next change names its result.
-    const notices = () =>
-      f.publish.mock.calls.filter(
-        ([id, type, payload]) =>
-          id === "ak-session-a" && type === "invalidate" && payload.domains.includes("goal"),
-      ).length;
-    const reported = async (step: Promise<Record<string, any>>) => {
-      const before = notices();
-      const result = await step;
-      if (result.accepted) await until(() => notices() > before);
-      return result;
+    const nextGoalReport = () => {
+      const report = Promise.withResolvers<void>();
+      f.publish.mockImplementation((id, type, payload) => {
+        if (id === "ak-session-a" && type === "invalidate" && payload.domains.includes("goal"))
+          report.resolve();
+      });
+      return report.promise;
+    };
+    const reported = async (operation: string, extra?: Record<string, unknown>) => {
+      const report = nextGoalReport();
+      const result = await f.control(operation, extra);
+      expect(result, result.reason).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await report;
     };
     await until(() => features(f).goal.available);
     const empty = await goal();
@@ -3609,11 +3611,7 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
     ).toMatchObject({ controlOutcome: "not-dispatched", reason: "goal-token-budget-unavailable" });
     expect(f.dsh.goals.size).toBe(0);
 
-    expect(
-      await reported(
-        f.control("goal-set", { goal: { objective: " Ship the release ", intent: "start" } }),
-      ),
-    ).toMatchObject({ accepted: true });
+    await reported("goal-set", { goal: { objective: " Ship the release ", intent: "start" } });
     expect(await goal()).toMatchObject({
       goal: { objective: "Ship the release", status: "active", rounds: { used: 0, limit: 256 } },
       actions: {
@@ -3622,38 +3620,38 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
         clear: { available: true },
       },
     });
-    expect(await reported(f.control("goal-pause"))).toMatchObject({ accepted: true });
+    await reported("goal-pause");
     expect(await goal()).toMatchObject({
       goal: { status: "paused" },
       actions: { resume: { available: true } },
     });
-    expect(await reported(f.control("goal-resume"))).toMatchObject({ accepted: true });
+    await reported("goal-resume");
     // A goal that exists is edited, as DSH's own `/goal edit` does.
-    expect(
-      await reported(f.control("goal-set", { goal: { objective: "Ship 1.0", intent: "update" } })),
-    ).toMatchObject({ accepted: true });
+    await reported("goal-set", { goal: { objective: "Ship 1.0", intent: "update" } });
     expect(f.dsh.goals.get("session-a")).toMatchObject({ objective: "Ship 1.0", revision: 4 });
 
     // A session DSH resumed keeps its goal active but does not continue it by itself.
+    const disarmed = nextGoalReport();
     f.dsh.disarmGoal("session-a");
-    expect(
-      await eventually(async () => {
-        const value = await goal();
-        return value.goal?.status === "paused" && value.actions.resume.available === true;
-      }),
-    ).toBe(true);
+    // The goal read goes directly to DSH. Wait for its separate report to reach AgentKib.
+    await disarmed;
+    expect(await goal()).toMatchObject({
+      goal: { status: "paused" },
+      actions: { resume: { available: true } },
+    });
 
     // A goal changed in DSH's window changes what AgentKib decides on; an older control is stale.
     const before = f.bridge.live("ak-session-a", true).revision;
     const stale = { ...f.lastBody(), operation: "goal-clear", expectedRevision: before };
+    const edited = nextGoalReport();
     f.dsh.editGoalInDsh("session-a", "Ship 1.1");
-    await until(() => f.bridge.live("ak-session-a", true).revision !== before);
+    await edited;
     expect(await f.bridge.request({ ...stale, requestId: randomUUID() })).toMatchObject({
       controlOutcome: "not-dispatched",
       reason: "stale-dsh-revision",
     });
     expect(f.dsh.goals.has("session-a")).toBe(true);
-    expect(await reported(f.control("goal-clear"))).toMatchObject({ accepted: true });
+    await reported("goal-clear");
     expect(f.dsh.goals.has("session-a")).toBe(false);
     expect(await f.control("goal-pause")).toMatchObject({
       controlOutcome: "not-dispatched",

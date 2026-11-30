@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -9,10 +9,32 @@ import {
   SessionPlatformProvider,
   SessionTranscript,
   WorkerReportCard,
-  exceedsMarkdownLimits,
   sanitizeLocalPathForCopy,
   type SessionPlatform,
 } from "@agentkib/session-ui";
+
+import { parseMarkdownTree } from "../../../../../packages/session-ui/src/markdown-parse";
+
+class MarkdownWorker {
+  static requests: Array<{ worker: MarkdownWorker; id: number; text: string; literal: boolean }> =
+    [];
+  onmessage?: (event: { data: unknown }) => void;
+  postMessage(request: { id: number; text: string; literal: boolean }) {
+    MarkdownWorker.requests.push({ ...request, worker: this });
+  }
+  terminate() {}
+}
+
+async function completeMarkdownWorker() {
+  await act(async () => {
+    // Subscriptions enqueue the request after the initial plain-text commit.
+    await Promise.resolve();
+    const request = MarkdownWorker.requests.shift();
+    expect(request).toBeDefined();
+    const { worker, id, text, literal } = request!;
+    worker.onmessage?.({ data: { id, value: parseMarkdownTree(text, literal) } });
+  });
+}
 
 // Replies CLI 2.1.311 wrote for bare commands, run offline against a local API stub. /context is
 // shortened to two table rows.
@@ -29,7 +51,13 @@ const outputs = {
 const rendered = (text: string, literal: boolean) =>
   render(<SafeMarkdown text={text} literal={literal} />).container;
 
-afterEach(cleanup);
+afterEach(async () => {
+  cleanup();
+  await Promise.resolve();
+  const abandoned = MarkdownWorker.requests.shift();
+  if (abandoned) abandoned.worker.onmessage?.({ data: { id: abandoned.id, value: null } });
+  vi.unstubAllGlobals();
+});
 
 describe("conversation code blocks", () => {
   it("highlights fenced code, keeps wrap during streaming, and copies the original text", async () => {
@@ -75,13 +103,15 @@ describe("conversation code blocks", () => {
     expect(container.querySelector("[data-syntax]")).toBeNull();
   });
 
-  it("folds fenced code blocks longer than 30 lines and toggles expansion", () => {
+  it("folds fenced code blocks longer than 30 lines and toggles expansion", async () => {
+    vi.stubGlobal("Worker", MarkdownWorker);
     const lines = Array.from({ length: 35 }, (_, idx) => `const line${idx + 1} = ${idx + 1};`).join(
       "\n",
     );
     const { container } = render(
       <SafeMarkdown text={`\`\`\`ts\n${lines}\n\`\`\``} locale="zh-CN" />,
     );
+    await completeMarkdownWorker();
     expect(container.querySelector('[data-code-collapsed="true"]')).not.toBeNull();
     const toggle = screen.getByRole("button", { name: "展开全部（35 行）" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -233,7 +263,7 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     },
   );
 
-  it("falls back to plain text for oversized inputs and additional deep nesting shapes without false positives", () => {
+  it("falls back to plain text for oversized inputs and does not synchronously parse long bodies", async () => {
     const oversized = "a".repeat(MAX_MARKDOWN_LENGTH + 1);
     const oversizedView = render(<SafeMarkdown text={oversized} locale="zh-CN" />);
     expect(oversizedView.container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(
@@ -245,7 +275,6 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
       Array.from({ length: 80 }, (_, i) => `${"  ".repeat(i)}- x`).join("\n"),
       "1. ".repeat(80) + "x",
       "*".repeat(130) + "x" + "*".repeat(130),
-      "[".repeat(80) + "x" + "](https://example.test)".repeat(80),
     ];
     for (const payload of pathological) {
       const { container, unmount } = render(<SafeMarkdown text={payload} locale="zh-CN" />);
@@ -253,6 +282,7 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
       unmount();
     }
 
+    vi.stubGlobal("Worker", MarkdownWorker);
     // Normal Markdown structures must continue rendering as rich Markdown.
     const normal = [
       Array.from({ length: 50 }, (_, i) => `**item_${i}_name**`).join(", "),
@@ -266,16 +296,16 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
       "```",
     ].join("\n");
     const normalView = render(<SafeMarkdown text={normal} locale="zh-CN" />);
+    await completeMarkdownWorker();
     expect(normalView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(normalView.container.querySelectorAll("strong")).toHaveLength(50);
     expect(normalView.container.querySelectorAll("li")).toHaveLength(100);
     expect(normalView.container.querySelector("pre")).not.toBeNull();
   });
 
-  it("matches parser line endings, container ownership, code spans, indented code, tables, and sibling lists", () => {
+  it("renders ordinary dividers, indented code, GFM tables, and sibling lists", async () => {
     // 1. Spaced horizontal rule (70 spaced hyphens) with heading and bold summary stays rich Markdown.
     const spacedRule = `# Meeting notes\n\n${"- ".repeat(70).trimEnd()}\n\n**Summary**`;
-    expect(exceedsMarkdownLimits(spacedRule)).toBe(false);
     const ruleView = render(<SafeMarkdown text={spacedRule} locale="zh-CN" />);
     expect(ruleView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(ruleView.container.querySelector("h1")?.textContent).toBe("Meeting notes");
@@ -285,7 +315,6 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
 
     // 2. Indented code block containing > prompt markers stays rich Markdown.
     const indentedCode = `# Prompt example\n\n    ${">".repeat(70)} prompt\n\n**Summary**`;
-    expect(exceedsMarkdownLimits(indentedCode)).toBe(false);
     const codeView = render(<SafeMarkdown text={indentedCode} locale="zh-CN" />);
     expect(codeView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(codeView.container.querySelector("h1")?.textContent).toBe("Prompt example");
@@ -296,44 +325,22 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
     // 3. 65-row GFM keybinding table with unclosed [ inside cells does not accumulate brackets across rows.
     const keyRows = Array.from({ length: 65 }, (_, idx) => `| [ | Row ${idx + 1} |`).join("\n");
     const gfmTable = `| Key | Action |\n| --- | --- |\n${keyRows}`;
-    expect(exceedsMarkdownLimits(gfmTable)).toBe(false);
+    vi.stubGlobal("Worker", MarkdownWorker);
     const tableView = render(<SafeMarkdown text={gfmTable} locale="zh-CN" />);
+    if (tableView.container.querySelector("[data-markdown-plain-text]"))
+      await completeMarkdownWorker();
     expect(tableView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(tableView.container.querySelectorAll("tbody tr")).toHaveLength(65);
     cleanup();
 
     // 4. Flat sibling list items and sibling nested items pop before counting.
     const siblingList = "- a\n- b\n- c";
-    expect(exceedsMarkdownLimits(siblingList, MAX_MARKDOWN_LENGTH, 1)).toBe(false);
-    expect(exceedsMarkdownLimits("- p\n  - a\n  - b", MAX_MARKDOWN_LENGTH, 2)).toBe(false);
     const listView = render(<SafeMarkdown text={siblingList} locale="zh-CN" />);
     expect(listView.container.querySelector("[data-markdown-plain-text]")).toBeNull();
     expect(listView.container.querySelectorAll("li")).toHaveLength(3);
     cleanup();
 
-    // Paired pathological counterexamples must all be caught:
-    // - Nested blockquote and sublist inside a list item (depth 3 > maxDepth 2)
-    expect(exceedsMarkdownLimits("- a\n  > - b", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
-    // - Indented code showing triple backticks does NOT open a fenced code block (depth 3 > maxDepth 2)
-    expect(exceedsMarkdownLimits("    ```\n> > > hi", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
-    // - Lone CR nested list
-    expect(exceedsMarkdownLimits("- a\r  - b", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
-    // - Standalone unclosed backtick does not mask following emphasis nesting
-    expect(exceedsMarkdownLimits("foo ` **__bar__**", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
-    // - Properly closed code span IS skipped
-    expect(exceedsMarkdownLimits("foo `**__bar__**` baz", MAX_MARKDOWN_LENGTH, 1)).toBe(false);
-    // - Fenced code block inside a blockquote closes when the blockquote ends
-    expect(exceedsMarkdownLimits("> ```\n> code\n\n> > > deep", MAX_MARKDOWN_LENGTH, 2)).toBe(true);
-    expect(exceedsMarkdownLimits("> ```\n> code\n\n**__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(
-      true,
-    );
-    expect(exceedsMarkdownLimits("> ```\n> code\n**__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(
-      true,
-    );
-    // - Indented continuation of an open paragraph is NOT an indented code block
-    expect(exceedsMarkdownLimits("hello\n    **__nested__**", MAX_MARKDOWN_LENGTH, 1)).toBe(true);
-
-    // Hard workload budget bounds quadratic emphasis/bracket backtracking payloads.
+    // Long tokens and backtracking shapes are shown as text before worker results arrive.
     const backtrackingPayloads = [
       "a*".repeat(10_000),
       "a**a*".repeat(5_000),
@@ -343,11 +350,72 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
       Array.from({ length: 80 }, (_, idx) => `${"  ".repeat(idx)}- x`).join("\r"),
     ];
     for (const payload of backtrackingPayloads) {
-      expect(exceedsMarkdownLimits(payload)).toBe(true);
       const { container, unmount } = render(<SafeMarkdown text={payload} locale="zh-CN" />);
       expect(container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(payload);
       unmount();
     }
+  });
+
+  it.each([
+    ["review", 121, 240, 120, 120],
+    ["sources", 0, 129, 0, 0],
+    ["migration", 1, 501, 501, 0],
+    ["inline code", 0, 0, 0, 129],
+  ] as const)(
+    "renders the ordinary long %s after the worker parses it",
+    async (name, h, a, strong, code) => {
+      vi.stubGlobal("Worker", MarkdownWorker);
+      const source = (n: number) => `[Source](https://example.test/review/${n})`;
+      const texts = {
+        review:
+          "# Review findings\n\n" +
+          Array.from(
+            { length: 120 },
+            (_, i) =>
+              `## Finding ${i}\n\n**Verified** the return value. See ${source(i)} and ${source(i + 120)}.\n\n\`\`\`ts\nconst result = compute(value);\nif (result.ok) return result.data;\n\`\`\`\n`,
+          ).join("\n"),
+        sources: Array.from({ length: 129 }, (_, i) => source(i)).join(", "),
+        migration:
+          "# Migration review\n\n" +
+          Array.from(
+            { length: 501 },
+            (_, i) => `- **Item ${i}** compares behavior and coverage. ${source(i)}.`,
+          ).join("\n"),
+        "inline code": Array.from({ length: 129 }, (_, i) => `\`setting${i}\``).join(", "),
+      };
+      const text = texts[name];
+      const view = render(<SafeMarkdown text={text} />);
+      expect(view.container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(text);
+      await completeMarkdownWorker();
+      expect(view.container.querySelector("[data-markdown-plain-text]")).toBeNull();
+      expect(view.container.querySelectorAll("h1, h2")).toHaveLength(h);
+      expect(view.container.querySelectorAll("a")).toHaveLength(a);
+      expect(view.container.querySelectorAll("strong")).toHaveLength(strong);
+      expect(view.container.querySelectorAll("code")).toHaveLength(code);
+    },
+  );
+
+  it("keeps neighbouring Markdown when a literal block would expand beyond the renderer tree budget", async () => {
+    vi.stubGlobal("Worker", MarkdownWorker);
+    const lines = Array.from({ length: 4_000 }, (_, i) => `literal line ${i}`).join("\n");
+    const view = render(<SafeMarkdown literal text={`# Before\n\n${lines}\n\n**After**`} />);
+    await completeMarkdownWorker();
+    expect(view.container.querySelector("h1")?.textContent).toBe("Before");
+    expect(view.container.querySelector("strong")?.textContent).toBe("After");
+    expect(view.container.querySelector("[data-markdown-plain-text]")?.textContent).toBe(lines);
+    expect(view.container.querySelectorAll("br")).toHaveLength(0);
+  });
+
+  it("keeps source text after a generated separator exhausts the total render budget", () => {
+    const text = [
+      "---",
+      ...Array.from({ length: 3_332 }, (_, i) => `# Heading ${i}`),
+      "## The end must still be visible",
+    ].join("\n\n");
+    const children = parseMarkdownTree(text, false)!.tree.children;
+    const last = children.at(-1);
+    expect(last?.properties).toHaveProperty("dataMarkdownPlainText");
+    expect(last?.children?.[0].value).toContain("## The end must still be visible");
   });
 
   it("isolates a render exception to plain text without explanatory notices and recovers when text changes", () => {
@@ -385,6 +453,7 @@ describe("SafeMarkdown render guards and message-level error boundary", () => {
 
 describe("SafeMarkdown local path chip sanitization and remote gating", () => {
   it("rejects file and relative links containing encoded or literal newlines and never copies newlines", async () => {
+    vi.stubGlobal("Worker", MarkdownWorker);
     const writeText = vi.fn().mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -411,6 +480,7 @@ describe("SafeMarkdown local path chip sanitization and remote gating", () => {
           <SafeMarkdown text={text} locale="zh-CN" allowLocalPathCopy />
         </SessionPlatformProvider>,
       );
+      await completeMarkdownWorker();
       expect(container.querySelectorAll("button")).toHaveLength(0);
       expect(container.querySelectorAll("[data-local-path]")).toHaveLength(0);
       fireEvent.click(screen.getByText("README.md"));

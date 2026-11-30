@@ -1,16 +1,17 @@
 import { Check, Copy } from "lucide-react";
-import { createContext, memo, useContext, useMemo, type ReactNode } from "react";
-import Markdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
-import { CodeBlock } from "./code-block";
 import {
-  MAX_MARKDOWN_AST_NODES,
-  MAX_MARKDOWN_NESTING_DEPTH,
-  exceedsMarkdownLimits,
-  extractSafeLocalPath,
-  sanitizeLocalPathForCopy,
-} from "./markdown-guard";
+  createContext,
+  memo,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import Markdown, { type Components } from "react-markdown";
+import { CodeBlock } from "./code-block";
+import { getMarkdownTree } from "./markdown-content";
+import { extractSafeLocalPath, sanitizeLocalPathForCopy } from "./markdown-guard";
+import { reuseParsedMarkdownTree } from "./markdown-parse";
 import { MessageBodyErrorBoundary, PlainTextMessageBody } from "./message-body-error-boundary";
 import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
@@ -42,14 +43,6 @@ const localPathCopy = {
     copied: "パスをコピーしました",
   },
 } as const;
-
-const sanitizeSchema = {
-  ...defaultSchema,
-  protocols: {
-    ...defaultSchema.protocols,
-    href: [...(defaultSchema.protocols?.href ?? []), "file"],
-  },
-};
 
 function normalizeLocale(locale?: string): keyof typeof localPathCopy {
   if (locale === "zh-Hant") return "zh-Hant";
@@ -161,82 +154,6 @@ const markdownComponents: Components = {
   },
 };
 
-/** A Markdown tree node, as far as `remarkLiteral` and the AST budget guard read it. */
-interface MarkdownNode {
-  type: string;
-  value?: string;
-  children?: MarkdownNode[];
-}
-// Nodes whose children are blocks: an HTML block there becomes a paragraph of its text.
-const FLOW_PARENTS = new Set(["root", "blockquote", "listItem", "footnoteDefinition"]);
-const MAX_MARKDOWN_AST_DEPTH = MAX_MARKDOWN_NESTING_DEPTH * 2 + 16;
-
-/**
- * Iterative second-line AST guard before recursive rehype-sanitize / React rendering runs.
- * Aborts cleanly into MessageBodyErrorBoundary's plain-text view if depth or node count spikes.
- */
-function remarkAstBudgetGuard() {
-  return (tree: MarkdownNode) => {
-    const stack: Array<{ node: MarkdownNode; depth: number }> = [{ node: tree, depth: 0 }];
-    let visited = 0;
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      visited += 1;
-      if (current.depth > MAX_MARKDOWN_AST_DEPTH || visited > MAX_MARKDOWN_AST_NODES) {
-        throw new RangeError("Markdown AST budget exceeded");
-      }
-      const children = current.node.children;
-      if (!children) continue;
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        stack.push({ node: children[i], depth: current.depth + 1 });
-      }
-    }
-  };
-}
-
-/**
- * For text Claude Code wrote itself: HTML shows as written, so a usage line keeps `<name>`
- * rather than losing it to the sanitizer, and each line break stays one. Code, tables and
- * headings still render.
- */
-function remarkLiteral() {
-  return (tree: MarkdownNode) => keepAsWritten(tree);
-}
-function keepAsWritten(root: MarkdownNode): void {
-  const stack: MarkdownNode[] = [root];
-  const order: MarkdownNode[] = [];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (!node.children) continue;
-    node.children = node.children.map((child) => {
-      if (child.type !== "html") return child;
-      const text = { type: "text", value: child.value ?? "" };
-      return FLOW_PARENTS.has(node.type) ? { type: "paragraph", children: [text] } : text;
-    });
-    order.push(node);
-    for (let i = node.children.length - 1; i >= 0; i -= 1) {
-      stack.push(node.children[i]);
-    }
-  }
-  for (let i = order.length - 1; i >= 0; i -= 1) {
-    const node = order[i];
-    if (!node.children) continue;
-    node.children = node.children.flatMap((child) =>
-      child.type === "text" && child.value?.includes("\n")
-        ? child.value
-            .split("\n")
-            .flatMap((line, index) => [
-              ...(index ? [{ type: "break" }] : []),
-              { type: "text", value: line },
-            ])
-        : [child],
-    );
-  }
-}
-
-const remarkPlugins = [remarkGfm, remarkAstBudgetGuard];
-const literalRemarkPlugins = [remarkGfm, remarkAstBudgetGuard, remarkLiteral];
-
 function safeUrlTransform(url: string): string {
   const leadingTrimmed = url.trimStart();
   if (/^https?:\/\//i.test(leadingTrimmed)) return url.trim();
@@ -265,21 +182,23 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     () => ({ locale, allowLocalPathCopy }),
     [locale, allowLocalPathCopy],
   );
-  if (exceedsMarkdownLimits(text)) {
-    return <PlainTextMessageBody text={text} />;
-  }
-  return (
-    <MessageBodyErrorBoundary text={text} resetKey={literal ? "literal" : "markdown"}>
-      <SafeMarkdownContext.Provider value={contextValue}>
+  const source = useMemo(() => getMarkdownTree(text, literal), [text, literal]);
+  const parsed = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const rich = useMemo(
+    () =>
+      parsed ? (
         <Markdown
-          remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
-          rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
+          rehypePlugins={reuseParsedMarkdownTree(parsed.tree)}
           urlTransform={safeUrlTransform}
           components={markdownComponents}
-        >
-          {text}
-        </Markdown>
-      </SafeMarkdownContext.Provider>
+        />
+      ) : null,
+    [parsed],
+  );
+  if (!rich) return <PlainTextMessageBody text={text} />;
+  return (
+    <MessageBodyErrorBoundary text={text} resetKey={literal ? "literal" : "markdown"}>
+      <SafeMarkdownContext.Provider value={contextValue}>{rich}</SafeMarkdownContext.Provider>
     </MessageBodyErrorBoundary>
   );
 });

@@ -5,10 +5,16 @@ import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import {
+  markdownWorkerBuild,
+  markdownWorkerDevelopmentDecoder,
+} from "../../scripts/markdown-worker-vite.mts";
 export default defineConfig(({ mode }) => ({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: { outDir: mode === "hosted" ? "dist-hosted" : "dist" },
+  worker: markdownWorkerBuild,
   plugins: [
+    markdownWorkerDevelopmentDecoder(),
     tanstackRouter({ target: "react", autoCodeSplitting: mode !== "test" }),
     tailwindcss(),
     react(),

@@ -426,14 +426,9 @@ export {
 
 export { toolStatusLabel } from "./tool-status";
 export {
-  MAX_DOCUMENT_INLINE_DELIMITERS,
   MAX_MARKDOWN_AST_NODES,
   MAX_MARKDOWN_LENGTH,
   MAX_MARKDOWN_NESTING_DEPTH,
-  MAX_PARAGRAPH_BACKTICK_RUNS,
-  MAX_PARAGRAPH_BRACKETS,
-  MAX_PARAGRAPH_INLINE_DELIMITERS,
-  exceedsMarkdownLimits,
   extractSafeLocalPath,
   sanitizeLocalPathForCopy,
 } from "./markdown-guard";

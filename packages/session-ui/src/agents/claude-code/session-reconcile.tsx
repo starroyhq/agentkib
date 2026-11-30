@@ -74,9 +74,7 @@ export function isWriterUnconfirmed(
     (sendControl?.state === "disabled" && sendControl.reason === "writer-unconfirmed") ||
     executionLeaseReason(selectedLive?.execution) === "writer-unconfirmed" ||
     executionLeaseReason(selectedCaps?.execution) === "writer-unconfirmed" ||
-    selectedLive?.reason === "writer-unconfirmed" ||
-    selectedLive?.reason === "claude-owner-check-unavailable" ||
-    selectedCaps?.features.reconcile?.reason === "claude-owner-check-unavailable"
+    selectedLive?.reason === "writer-unconfirmed"
   );
 }
 

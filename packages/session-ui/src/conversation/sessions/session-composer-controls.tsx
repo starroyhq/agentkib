@@ -851,7 +851,7 @@ export function SessionComposerControls({
       permitted: full && !compacting && (!changesSettings || !turnActive),
       settingsAllowed:
         !!settings?.available &&
-        (desktop ? !settingsUnknown : settingsScopeMatches && !settingsReceiptUncertain) &&
+        (desktop || settingsScopeMatches) &&
         !settingsReadStale &&
         (capabilities?.sessionId !== selected || feature("settings")?.available === true),
       readRevision: changesSettings ? settings?.revision : goal?.revision,

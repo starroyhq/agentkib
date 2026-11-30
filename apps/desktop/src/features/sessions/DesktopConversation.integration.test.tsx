@@ -865,6 +865,13 @@ describe("desktop embedded conversation", () => {
     it.each([
       {
         reason: "claude-owner-check-unavailable",
+        liveReason: "claude-owner-check-unavailable",
+        label: "结果未确认",
+        manage: true,
+      },
+      {
+        reason: "claude-owner-check-unavailable",
+        liveReason: "writer-unconfirmed",
         label: "占用中",
         scope: "后台进程",
         hasDisabledEndProcess: true,
@@ -874,14 +881,14 @@ describe("desktop embedded conversation", () => {
       { reason: undefined, label: "结果未确认", manage: true },
       { reason: undefined, label: "结果未确认", manage: false },
     ])(
-      "renders status for $label with manage=$manage",
-      async ({ reason, label, scope, hasDisabledEndProcess, manage }) => {
+      "renders status for $label with manage=$manage (liveReason=$liveReason)",
+      async ({ reason, liveReason, label, scope, hasDisabledEndProcess, manage }) => {
         vi.spyOn(window, "scrollTo").mockImplementation(() => {});
         const current = {
           ...live(),
           status: "outcome-unknown",
           sendEnabled: false,
-          reason: "control-outcome-unconfirmed",
+          reason: liveReason ?? "control-outcome-unconfirmed",
         };
         const { bridge } = claudeBridge(current);
         const original = vi.mocked(bridge.request).getMockImplementation()!;
@@ -1025,7 +1032,7 @@ describe("desktop embedded conversation", () => {
         ...live(),
         revision: 7,
         status: "outcome-unknown",
-        reason: "control-outcome-unconfirmed",
+        reason: "writer-unconfirmed",
         sendEnabled: false,
       };
       const recover = vi.fn(async (_body: ManagedActionBody) => ({
@@ -1104,7 +1111,7 @@ describe("desktop embedded conversation", () => {
                   permissionModes: [
                     { id: "default" },
                     { id: "acceptEdits" },
-                    { id: "bypassPermissions" },
+                    { id: "auto" },
                   ],
                 },
                 writable: {
@@ -1177,6 +1184,122 @@ describe("desktop embedded conversation", () => {
           }),
         ),
       );
+    });
+
+    it("allows a follow-up explicit settings write with a new requestId after a 504 unknown settings receipt", async () => {
+      let permissionMode = "default";
+      const initial: Live = {
+        ...live(),
+        revision: 7,
+        status: "idle",
+        sendEnabled: true,
+      };
+      const settingsRequests: Array<{
+        operation?: string;
+        permissionMode?: string;
+        requestId?: string;
+      }> = [];
+      let attempt = 0;
+      await open(initial, "zh-CN", false, ({ bridge }) => {
+        const original = vi.mocked(bridge.request).getMockImplementation()!;
+        vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+          if (path === "managed/action") {
+            const payload = body as {
+              operation?: string;
+              permissionMode?: string;
+              requestId?: string;
+            };
+            if (payload.operation === "settings") {
+              settingsRequests.push(payload);
+              attempt += 1;
+              if (attempt === 1) {
+                return { status: 504, body: { error: "gateway_timeout" } };
+              }
+              permissionMode = payload.permissionMode ?? permissionMode;
+              return {
+                status: 200,
+                body: {
+                  accepted: true,
+                  completed: true,
+                  requestId: payload.requestId,
+                  sessionId: initial.sessionId,
+                },
+              };
+            }
+          }
+          if (path.startsWith("managed/settings?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                available: true,
+                revision: 7,
+                applicationStatus: "confirmed",
+                current: { permissionMode, modelId: "claude-sonnet-4-6" },
+                selected: { permissionMode, modelId: "claude-sonnet-4-6" },
+                defaults: { permissionMode: "default", modelId: "claude-sonnet-4-6" },
+                options: {
+                  models: [
+                    {
+                      id: "claude-sonnet-4-6",
+                      displayName: "Sonnet 4.6",
+                      efforts: [],
+                    },
+                  ],
+                  policies: [],
+                  permissionModes: [
+                    { id: "default" },
+                    { id: "acceptEdits" },
+                    { id: "auto" },
+                  ],
+                },
+                writable: {
+                  model: { available: true },
+                  effort: { available: true },
+                  permissionMode: { available: true },
+                  policy: { available: false },
+                },
+              },
+            };
+          }
+          if (path.startsWith("managed/capabilities?")) {
+            return {
+              status: 200,
+              body: {
+                sessionId: initial.sessionId,
+                executionMode: initial.executionMode,
+                status: initial.status,
+                features: {
+                  send: { available: true },
+                  settings: { available: true },
+                  "settings-state": { available: true },
+                },
+              },
+            };
+          }
+          return original(path, body);
+        });
+      });
+
+      const permissionTrigger = await screen.findByRole("button", { name: /工具权限/ });
+      fireEvent.click(permissionTrigger);
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动接受编辑/ }));
+
+      // First settings write returns 504 -> shows concise unknown status without reload button.
+      await waitFor(() => expect(screen.getByText("结果未确认")).toBeVisible());
+      expect(settingsRequests).toHaveLength(1);
+      expect(screen.queryByRole("button", { name: "重新载入" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "刷新" })).not.toBeInTheDocument();
+
+      // Second explicit settings write is NOT blocked by the prior unknown receipt and uses a fresh requestId.
+      fireEvent.click(screen.getByRole("button", { name: /工具权限/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /自动批准/ }));
+
+      await waitFor(() => expect(settingsRequests).toHaveLength(2));
+      expect(settingsRequests[1].permissionMode).toBe("auto");
+      expect(settingsRequests[1].requestId).toBeTruthy();
+      expect(settingsRequests[1].requestId).not.toBe(settingsRequests[0].requestId);
+      await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
     });
 
     it("retries only the refused queue-delete action without submitting an unrelated composer draft", async () => {

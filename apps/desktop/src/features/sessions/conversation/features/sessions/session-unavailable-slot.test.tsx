@@ -493,6 +493,42 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
 
+    // Owner-probe failure (claude-owner-check-unavailable) without writer-unconfirmed evidence
+    // must NOT be classified as physical background-process occupancy.
+    view.rerender(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          reason: "claude-owner-check-unavailable",
+          revision: 7,
+        })}
+        capabilities={baseCaps({
+          features: {
+            reconcile: { available: false, reason: "claude-owner-check-unavailable" },
+            "end-process": { available: false },
+            "recovery-fork": { available: true },
+          },
+        })}
+        client={{ managedAction } as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome
+        revision={7}
+        fork={fork}
+        refresh={refresh}
+      />,
+    );
+
+    expect(screen.getByText("结果未确认")).toBeVisible();
+    expect(screen.queryByText("占用中")).not.toBeInTheDocument();
+    expect(screen.queryByText("后台进程")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+
     // writer-unconfirmed with missing process identity keeps End process visible and disabled in place (U16).
     const writerLive = {
       ...baseLive({

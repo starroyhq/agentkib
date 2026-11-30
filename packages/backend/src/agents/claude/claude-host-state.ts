@@ -391,7 +391,10 @@ export class ClaudeHostStateStore {
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
-    private readonly quitContinuationPending?: (sessionId: string) => boolean,
+    private readonly scheduling: {
+      requireQueueConfirmation?: true;
+      quitContinuationPending?: (sessionId: string) => boolean;
+    } = {},
   ) {}
 
   renameLocalTitle(value: Record<string, unknown>, scope: ClaudeLocalTitleScope) {
@@ -476,7 +479,8 @@ export class ClaudeHostStateStore {
       recoverClaudeScheduleBoot(
         state,
         this.bootId,
-        () => this.quitContinuationPending?.(sessionId) === true,
+        () => this.scheduling.quitContinuationPending?.(sessionId) === true,
+        this.scheduling.requireQueueConfirmation,
       );
       state.settledRequests ??= [];
       recoverGoalUsage(state);
@@ -967,7 +971,10 @@ export class ClaudeHostStateStore {
 
   pause(sessionId: string, reason: string): void {
     this.update(sessionId, (state) => {
-      if (!setClaudeSchedulePause(state, reason)) return;
+      if (this.scheduling.requireQueueConfirmation) {
+        state.paused = true;
+        state.reason = reason;
+      } else if (!setClaudeSchedulePause(state, reason)) return;
       for (const item of state.work) if (item.status === "claimed") item.status = "pending";
       if (state.goal?.status === "active") {
         state.goal.status = "paused";
@@ -993,14 +1000,14 @@ export class ClaudeHostStateStore {
   needsSchedulePauseObservation(sessionId: string): boolean {
     return claudeSchedulePauseNeedsOwnership(
       this.peek(sessionId),
-      this.quitContinuationPending?.(sessionId) === false,
+      this.scheduling.quitContinuationPending?.(sessionId) === false,
     );
   }
 
   /** The owner verified that this managed session has no competing native writer. */
   recoverObservedPause(sessionId: string): boolean {
     return this.#transaction(sessionId, (state, database) => {
-      const quitFinished = this.quitContinuationPending?.(sessionId) === false;
+      const quitFinished = this.scheduling.quitContinuationPending?.(sessionId) === false;
       if (!claudeSchedulePauseNeedsOwnership(state, quitFinished)) return false;
       normalizeSchedulePause(database, sessionId, state);
       if (!canRecoverClaudeSchedulePause(database, sessionId, state, quitFinished)) return false;
@@ -1320,8 +1327,20 @@ export class ClaudeHostStateStore {
       )
         state.settledRequests.push(item.originRequestId);
       state.revision++;
-      if (!result.unknown && !limited && !result.cancelled)
+      if (
+        this.scheduling.requireQueueConfirmation &&
+        !limited &&
+        (result.unknown || !result.success)
+      ) {
+        state.paused = true;
+        state.reason = result.unknown
+          ? "control-outcome-unconfirmed"
+          : result.cancelled
+            ? "cancelled"
+            : "turn-failed";
+      } else if (!result.unknown && !limited && !result.cancelled) {
         noteClaudeAutomaticWorkCompletion(state, item.kind, result.success);
+      }
       if (!belongsToGoal || !goal) return;
       accountUsage();
       if (!result.unknown && item.dispatchedAt !== undefined)

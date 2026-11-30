@@ -423,11 +423,9 @@ export class ClaudeManagedReadOwner {
     },
     readonly continuation: ClaudeContinuationOptions = {},
   ) {
-    this.#hostState = new ClaudeHostStateStore(
-      dataDir,
-      bootId,
-      continuation.quitContinuationPending,
-    );
+    this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
+      quitContinuationPending: continuation.quitContinuationPending,
+    });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
     this.#aliasConversationItem = publishers?.alias;

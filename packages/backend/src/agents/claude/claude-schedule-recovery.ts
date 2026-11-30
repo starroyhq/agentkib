@@ -146,18 +146,33 @@ export function recoverClaudeScheduleBoot(
   state: ClaudeHostState,
   bootId: string,
   quitContinuationPending: () => boolean,
+  requireQueueConfirmation = false,
 ): void {
   if (state.bootId === bootId) return;
+  const unfinished = state.work.some(active) || state.goal?.status === "active";
   for (const item of state.work) {
     if (item.status === "claimed") item.status = "pending";
     if (item.status === "dispatched") item.status = "unknown";
   }
-  if (state.goal?.status === "active") {
-    state.goal.status = "paused";
-    state.goal.reason = "host-stopped";
+  if (requireQueueConfirmation) {
+    if (unfinished && !state.work.some(({ status }) => status === "unknown")) {
+      if (!state.paused) {
+        state.paused = true;
+        state.reason = "restart-confirmation-required";
+      }
+      if (state.goal?.status === "active") {
+        state.goal.status = "paused";
+        state.goal.reason = "restart-confirmation-required";
+      }
+    }
+  } else {
+    if (state.goal?.status === "active") {
+      state.goal.status = "paused";
+      state.goal.reason = "host-stopped";
+    }
+    if (claudeScheduleQuitPaused(state) && !quitContinuationPending())
+      clearClaudeSchedulePause(state);
   }
-  if (claudeScheduleQuitPaused(state) && !quitContinuationPending())
-    clearClaudeSchedulePause(state);
   state.bootId = bootId;
   state.revision++;
 }

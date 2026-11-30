@@ -58,7 +58,7 @@ function RootLayout() {
         value={{ app, history, searchOpen, onOpenSearch: () => setSearchOpen(true) }}
       >
         <ShortcutHelpProvider openShortcutHelp={() => setShortcutHelpOpen(true)}>
-          <AppRuntimeBridge />
+          <AppRuntimeBridge atHome={route.kind === "global" && route.page === "home"} />
           <RemoteCatalogBridge />
           <SidebarPanelProvider>
             <DesktopConversationWindowProvider>

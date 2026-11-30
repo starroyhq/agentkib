@@ -105,6 +105,30 @@ export class NotificationPolicyStore {
     return this.#desktopEnabled;
   }
 
+  async requestDesktopPermissionOnce(
+    ready: () => boolean,
+    request: () => Promise<void>,
+  ): Promise<boolean> {
+    const allowed = () => this.#desktopEnabled && ready();
+    if (!allowed()) return false;
+    const marker = join(this.directory, "notification-desktop-permission-requested");
+    try {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      if (!allowed()) return false;
+      // Record the attempt before calling the OS, including across quit or a native timeout.
+      await writeFile(marker, "", { flag: "wx", mode: 0o600 });
+      if (!allowed()) {
+        await rm(marker);
+        return false;
+      }
+    } catch {
+      // An existing marker or unwritable storage must not cause a repeated prompt.
+      return true;
+    }
+    await request();
+    return true;
+  }
+
   desktopDelivery(kind: NotificationCategory, at = Date.now()): boolean {
     const { categories, quietHours } = this.#policy;
     return (
@@ -198,8 +222,9 @@ export class NotificationPolicyStore {
     try {
       const text = await readFile(this.#desktopEnabledFile, "utf8");
       this.#desktopEnabled = desktopEnabledSchema.parse(JSON.parse(text)).enabled;
-    } catch {
-      // Desktop delivery requires a readable local opt-in.
+    } catch (error) {
+      // Only an absent setting gets the new default. Unreadable preferences stay off.
+      this.#desktopEnabled = (error as NodeJS.ErrnoException).code === "ENOENT";
     }
   }
 

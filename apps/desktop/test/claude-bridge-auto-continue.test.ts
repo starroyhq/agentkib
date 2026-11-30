@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { CLAUDE_BRIDGE_PATHS } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { request } from "node:http";
 import {
@@ -22,6 +23,7 @@ import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import {
@@ -31,7 +33,7 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import type { Commands } from "../../../packages/backend/src/commands";
-import type { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -126,7 +128,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   const ownership = vi
     .spyOn(ClaudeSessionOwnerProbe.prototype, "check")
     .mockResolvedValue({ kind: "idle" });
-  const verifyBridgeWorktree = vi.fn();
+  const verifyBridgeWorktree = vi.fn(() => transcript);
   let bridge: ClaudeBridge;
   const continuation = {
     idleTimeoutMs: options.idleTimeoutMs ?? 600_000,
@@ -164,6 +166,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         transcript,
       }),
       claudeControlWorkspace: () => workspace,
+      verifiedClaudeBridgeTranscript: SessionReaders.prototype.verifiedClaudeBridgeTranscript,
       verifyClaudeBridgeWorktree: verifyBridgeWorktree,
     } as unknown as SessionReaders,
     {
@@ -266,14 +269,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
       socketPath: string;
       ticket: string;
     };
-    const paired = await new Promise<{ status: number; body: Record<string, unknown> }>(
-      (resolve, reject) => {
+    const instanceId = randomUUID();
+    const post = (route: string, value: Record<string, unknown>, token?: string) =>
+      new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
         const req = request(
           {
             socketPath: ticket.socketPath,
-            path: "/v1/pair",
+            path: route,
             method: "POST",
-            headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+            headers: {
+              Host: "localhost",
+              "Content-Type": "application/json",
+              Connection: "close",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
           },
           (response) => {
             const chunks: Buffer[] = [];
@@ -287,32 +296,41 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
           },
         );
         req.on("error", reject);
-        req.end(
-          JSON.stringify({
-            protocol: 1,
-            nativeId,
-            cwd: workspace,
-            cliVersion: "2.1.301",
-            pluginVersion: "0.4.0",
-            nativeCapabilities: {
-              version: 1 as const,
-              available: [
-                "session-identity",
-                "session-messages",
-                "session-usage",
-                "credential-store",
-                "credential-read",
-              ],
-            },
-            instanceId: randomUUID(),
-            ticket: ticket.ticket,
-          }),
-        );
+        req.end(JSON.stringify(value));
+      });
+    const paired = await post(CLAUDE_BRIDGE_PATHS.pair, {
+      protocol: 1,
+      nativeId,
+      cwd: workspace,
+      cliVersion: "2.1.301",
+      pluginVersion: "0.4.0",
+      nativeCapabilities: {
+        version: 1,
+        available: [
+          "session-identity",
+          "session-messages",
+          "session-usage",
+          "credential-store",
+          "credential-read",
+        ],
       },
-    );
+      instanceId,
+      ticket: ticket.ticket,
+    });
     expect(paired.status, JSON.stringify(paired.body)).toBe(200);
     expect(bridge.handles(sessionId)).toBe(true);
-    return paired.body as { bindingId: string };
+    const { bindingId, leaseId, token } = paired.body as {
+      bindingId: string;
+      leaseId: string;
+      token: string;
+    };
+    const report = (value: Record<string, unknown>) =>
+      post(
+        CLAUDE_BRIDGE_PATHS.results,
+        { bindingId, leaseId, nativeId, cwd: workspace, instanceId, ...value },
+        token,
+      );
+    return { bindingId, report };
   };
   return {
     root,
@@ -725,63 +743,111 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
-    it("rejects bridge admission while a prior dispatched command is unresolved", async () => {
-      const f = fixture();
-      const id = randomUUID();
-      claimManagedCommand(f.root, id, f.target.sessionId, "a".repeat(64), "agentkib-local-owner", {
-        operation: "send",
-      });
-      dispatchManagedCommand(f.root, id);
-      await expect(
-        f.owner.nativeBridgeTarget(f.target.sessionId, f.target.nativeId),
-      ).rejects.toThrow();
-      expect(() => f.owner.validateNativeBridgeTarget(f.target, true)).toThrow();
-      expect(f.frames()).toEqual([]);
-    });
+    it.each(["send", "release"] as const)(
+      "distinguishes a pending %s receipt from an active managed writer",
+      async (operation) => {
+        const f = fixture();
+        const id = randomUUID();
+        claimManagedCommand(
+          f.root,
+          id,
+          f.target.sessionId,
+          "a".repeat(64),
+          "agentkib-local-owner",
+          {
+            operation,
+            executionMode: "claude-managed",
+            nativeId: f.target.nativeId,
+            workspaceId: f.target.workspaceId,
+          },
+        );
+        dispatchManagedCommand(f.root, id);
+        const target = f.owner.nativeBridgeTarget(f.target.sessionId, f.target.nativeId);
+        const validate = () => f.owner.validateNativeBridgeTarget(f.target, true);
+        if (operation === "release") {
+          await expect(target).rejects.toThrow("control-outcome-unconfirmed");
+          expect(validate).toThrow("control-outcome-unconfirmed");
+        } else {
+          await expect(target).resolves.toEqual(f.target);
+          expect(validate).not.toThrow();
+        }
+        expect(readUnknownManagedCommands(f.root, f.target.sessionId)).toEqual([
+          expect.objectContaining({ requestId: id }),
+        ]);
+        expect(f.frames()).toEqual([]);
+      },
+    );
 
     it("allows only the authenticated binding to report its matching unresolved terminal command", async () => {
       const f = fixture();
       const binding = await f.connect();
       const id = randomUUID();
+      const commandId = randomUUID();
       claimManagedCommand(f.root, id, f.target.sessionId, "d".repeat(64), "agentkib-local-owner", {
         operation: "send",
         executionMode: "claude-follower",
         nativeId: f.target.nativeId,
         workspaceId: f.target.workspaceId,
         bindingId: binding.bindingId,
+        commandId,
+        runtimeBootId: f.owner.bootId,
       });
       dispatchManagedCommand(f.root, id);
-      expect(() =>
-        f.owner.validateNativeBridgeTarget(f.target, false, binding.bindingId),
-      ).not.toThrow();
-      expect(() => f.owner.validateNativeBridgeTarget(f.target, false, randomUUID())).toThrow(
-        "control-outcome-unconfirmed",
-      );
-      expect(() => f.owner.validateNativeBridgeTarget(f.target, false)).toThrow(
-        "control-outcome-unconfirmed",
-      );
-      await expect(
-        f.owner.nativeBridgeTarget(f.target.sessionId, f.target.nativeId),
-      ).rejects.toThrow("control-outcome-unconfirmed");
-    });
-
-    it("never treats a managed command as a terminal binding's recovery evidence", async () => {
-      const f = fixture();
-      const binding = await f.connect();
-      const id = randomUUID();
-      claimManagedCommand(f.root, id, f.target.sessionId, "e".repeat(64), "agentkib-local-owner", {
-        operation: "send",
-        executionMode: "claude-managed",
-        nativeId: f.target.nativeId,
-        workspaceId: f.target.workspaceId,
-        bindingId: binding.bindingId,
+      const lookup = () =>
+        readControlReceipt(f.root, { requestId: id, deviceId: "agentkib-local-owner" });
+      const ack = { commandId, status: "accepted", turnId: randomUUID(), revision: 1 };
+      await expect(binding.report({ ...ack, bindingId: randomUUID() })).resolves.toMatchObject({
+        status: 401,
       });
-      dispatchManagedCommand(f.root, id);
-      expect(() => f.owner.validateNativeBridgeTarget(f.target, false, binding.bindingId)).toThrow(
-        "control-outcome-unconfirmed",
-      );
+      await expect(binding.report({ ...ack, leaseId: randomUUID() })).resolves.toMatchObject({
+        status: 410,
+      });
+      await expect(binding.report({ ...ack, commandId: randomUUID() })).resolves.toMatchObject({
+        status: 200,
+      });
+      expect(lookup()).toMatchObject({ status: "unknown", ack: null, requestId: id });
+      await expect(binding.report(ack)).resolves.toMatchObject({ status: 200 });
+      expect(lookup()).toMatchObject({ status: "accepted", requestId: id });
       expect(f.frames()).toEqual([]);
     });
+
+    it.each(["managed", "other workspace"] as const)(
+      "never treats a command from %s as this terminal binding's recovery evidence",
+      async (scope) => {
+        const f = fixture();
+        const binding = await f.connect();
+        const id = randomUUID();
+        const commandId = randomUUID();
+        claimManagedCommand(
+          f.root,
+          id,
+          f.target.sessionId,
+          "e".repeat(64),
+          "agentkib-local-owner",
+          {
+            operation: "send",
+            executionMode: scope === "managed" ? "claude-managed" : "claude-follower",
+            nativeId: f.target.nativeId,
+            workspaceId: scope === "other workspace" ? "another-workspace" : f.target.workspaceId,
+            bindingId: binding.bindingId,
+            commandId,
+            runtimeBootId: f.owner.bootId,
+          },
+        );
+        dispatchManagedCommand(f.root, id);
+        await expect(
+          binding.report({ commandId, status: "accepted", turnId: randomUUID(), revision: 1 }),
+        ).resolves.toMatchObject({ status: 200 });
+        expect(
+          readControlReceipt(f.root, { requestId: id, deviceId: "agentkib-local-owner" }),
+        ).toMatchObject({
+          status: "unknown",
+          ack: null,
+          requestId: id,
+        });
+        expect(f.frames()).toEqual([]);
+      },
+    );
 
     it("does not start another worker when a terminal bridge already owns the session", async () => {
       const f = fixture();
@@ -881,20 +947,41 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toThrow("session-already-managed");
     });
 
-    it("rejects indexed-alias bridge admission when another managed alias has unknown control", async () => {
-      const f = fixture({ managedAliasOnly: true });
-      const id = randomUUID();
-      claimManagedCommand(f.root, id, f.target.sessionId, "b".repeat(64), "agentkib-local-owner", {
-        operation: "send",
-      });
-      dispatchManagedCommand(f.root, id);
-      await expect(f.owner.nativeBridgeTarget(f.indexedId, f.target.nativeId)).rejects.toThrow(
-        "control-outcome-unconfirmed",
-      );
-      expect(() =>
-        f.owner.validateNativeBridgeTarget({ ...f.target, sessionId: f.indexedId }, true),
-      ).toThrow("control-outcome-unconfirmed");
-    });
+    it.each(["send", "release"] as const)(
+      "applies the pending %s receipt rules across aliases of the same native session",
+      async (operation) => {
+        const f = fixture({ managedAliasOnly: true });
+        const id = randomUUID();
+        claimManagedCommand(
+          f.root,
+          id,
+          f.target.sessionId,
+          "b".repeat(64),
+          "agentkib-local-owner",
+          {
+            operation,
+            executionMode: "claude-managed",
+            nativeId: f.target.nativeId,
+            workspaceId: f.target.workspaceId,
+          },
+        );
+        dispatchManagedCommand(f.root, id);
+        const indexed = { ...f.target, sessionId: f.indexedId };
+        const target = f.owner.nativeBridgeTarget(f.indexedId, f.target.nativeId);
+        const validate = () => f.owner.validateNativeBridgeTarget(indexed, true);
+        if (operation === "release") {
+          await expect(target).rejects.toThrow("control-outcome-unconfirmed");
+          expect(validate).toThrow("control-outcome-unconfirmed");
+        } else {
+          await expect(target).resolves.toEqual(indexed);
+          expect(validate).not.toThrow();
+        }
+        expect(readUnknownManagedCommands(f.root, f.target.sessionId)).toEqual([
+          expect.objectContaining({ requestId: id }),
+        ]);
+        expect(f.frames()).toEqual([]);
+      },
+    );
 
     it("does not start the indexed alias while the same native session is bound through a managed alias", async () => {
       const f = fixture({ managedAliasOnly: true });

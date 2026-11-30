@@ -24,6 +24,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
@@ -763,6 +764,119 @@ describe.skipIf(process.platform !== "darwin")(
           subscriptionId: subscription.subscriptionId,
         });
       }
+    });
+
+    it("admits fresh input after verified terminal idle without rewriting an older receipt", async () => {
+      await connect();
+      const initial = await live();
+      const earlier = randomUUID();
+      const pollEarlier = commands(2_000);
+      const earlierSend = http("/send", {
+        sessionId,
+        bootId,
+        requestId: earlier,
+        expectedRevision: initial.revision,
+        text: "Previous message with an unknown acknowledgement",
+      });
+      const [oldCommand] = await pollEarlier;
+      expect(oldCommand).toMatchObject({ kind: "send", requestId: earlier });
+      const earlierCommand = oldCommand!.commandId;
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: false });
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.results, {
+          ...lease(),
+          commandId: earlierCommand,
+          status: "unknown",
+          revision: 1,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect((await earlierSend).body).toMatchObject({ controlOutcome: "unknown" });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
+      const turnId = randomUUID();
+      await events({ type: "turn-start", turnId, revision: 2 });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        stopEnabled: true,
+      });
+      await events({
+        type: "turn-complete",
+        turnId,
+        text: "Synthetic reply",
+        aborted: false,
+        revision: 3,
+      });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
+      await events({ type: "snapshot", snapshot: { ...snapshot, revision: 4 } });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
+      await events({ type: "gap", revision: 5 });
+      expect(await live()).toMatchObject({ status: "unsupported", sendEnabled: false });
+      await events({
+        type: "snapshot",
+        snapshot: { ...snapshot, revision: 6, status: "running", currentTurnId: randomUUID() },
+      });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        steerEnabled: true,
+        stopEnabled: true,
+        queueEnabled: true,
+      });
+      await events({ type: "snapshot", snapshot: { ...snapshot, revision: 7 } });
+      const current = await live();
+      const body = {
+        sessionId,
+        bootId,
+        expectedRevision: current.revision,
+        requestId: randomUUID(),
+        text: "A different user message",
+      };
+      const pendingCommands = commands(2_000);
+      const sent = http("/send", body);
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", text: body.text, requestId: body.requestId });
+      const nextTurn = randomUUID();
+      await events({ type: "turn-start", turnId: nextTurn, revision: 8 });
+      await accept(command!, nextTurn, 8);
+      expect((await sent).status).toBe(200);
+      expect((await http(`/requests/${earlier}`)).body).toMatchObject({
+        status: "unknown",
+        ack: null,
+      });
+      expect(await live()).toMatchObject({
+        status: "running",
+        turnId: nextTurn,
+        stopEnabled: true,
+      });
+      const late = await plugin(CLAUDE_BRIDGE_PATHS.results, {
+        ...lease(),
+        commandId: earlierCommand,
+        status: "accepted",
+        turnId,
+        revision: 3,
+      });
+      expect(late.status).toBe(200);
+      expect((await http(`/requests/${earlier}`)).body).toMatchObject({ status: "accepted" });
+      expect(await live()).toMatchObject({
+        status: "running",
+        sendEnabled: false,
+        turnId: nextTurn,
+      });
+      await events({
+        type: "turn-complete",
+        turnId: nextTurn,
+        text: "Reply",
+        aborted: false,
+        revision: 9,
+      });
+      expect((await http(`/requests/${body.requestId}`)).body).toMatchObject({
+        completionObserved: true,
+      });
+      expect(await commands()).toEqual([]);
+      expect(received).toMatchObject([
+        { kind: "send", requestId: earlier },
+        { kind: "send", requestId: body.requestId },
+      ]);
     });
 
     it("dispatches one original-terminal send, replays its receipt, and cancels that exact turn", async () => {
@@ -2092,6 +2206,98 @@ describe.skipIf(process.platform !== "darwin")(
       });
     }
 
+    it("settles an abandoned remote takeover after startup without a subscriber", async () => {
+      const deviceId = "agentkib-local-owner";
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const dataDir = join(directory, "data");
+      const { runtimeBootId } = await live();
+      const requestId = randomUUID();
+      claimManagedCommand(dataDir, requestId, sessionId, requestId, deviceId, {
+        operation: "handover-terminal",
+        executionMode: "claude-follower",
+        workspaceId: "workspace",
+        bindingId: binding.bindingId,
+        nativeId,
+        runtimeBootId,
+      });
+      dispatchManagedCommand(dataDir, requestId);
+      const resolved = Promise.withResolvers<void>();
+      const unsubscribe = observeManagedCommandResolutions(dataDir, (id) => {
+        if (id === requestId) resolved.resolve();
+      });
+      try {
+        const environment = backend.environment;
+        await backend.close();
+        backend = new TypeScriptBackend(environment);
+        await rpc("backend.initialize", { dataDir });
+        await resolved.promise;
+      } finally {
+        unsubscribe();
+      }
+      expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+        status: "unknown",
+        ack: { accepted: false, completed: false, reason: "control-outcome-unconfirmed" },
+      });
+      expect(await live()).toMatchObject({ sendEnabled: true });
+      expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+    }, 20_000);
+
+    it("checks the exact terminal input after the writer exits and restores takeover", async () => {
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      const previous = await live();
+      const requestId = randomUUID();
+      const dataDir = join(directory, "data");
+      const text = "Message recorded by the terminal before exit";
+      const pendingCommands = commands(2_000);
+      const sent = http("/send", {
+        sessionId,
+        bootId,
+        requestId,
+        expectedRevision: previous.revision,
+        text,
+      });
+      const [command] = await pendingCommands;
+      expect(command).toMatchObject({ kind: "send", requestId, text });
+      expect(
+        await plugin(CLAUDE_BRIDGE_PATHS.results, {
+          ...lease(),
+          commandId: command!.commandId,
+          status: "unknown",
+          revision: 1,
+        }),
+      ).toMatchObject({ status: 200 });
+      expect((await sent).body).toMatchObject({ controlOutcome: "unknown" });
+      const resolved = Promise.withResolvers<void>();
+      const unsubscribe = observeManagedCommandResolutions(dataDir, (id) => {
+        if (id === requestId) resolved.resolve();
+      });
+      try {
+        await disconnectTerminalForAdoption();
+        sourceBytes +=
+          JSON.stringify({
+            type: "user",
+            uuid: randomUUID(),
+            sessionId: nativeId,
+            entrypoint: "cli",
+            cwd: workspace,
+            message: { role: "user", content: text },
+          }) + "\n";
+        writeFileSync(source, sourceBytes);
+        await live();
+        await resolved.promise;
+        expect(await rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId })).toMatchObject({
+          status: "accepted",
+          completionObserved: false,
+        });
+        expect(await live()).toMatchObject({ sendEnabled: true });
+        expect(received).toHaveLength(1);
+        expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+      } finally {
+        unsubscribe();
+      }
+    }, 20_000);
+
     it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
       await connect({ pluginVersion: "0.5.17", handover: true });
       await disconnectTerminalForAdoption();
@@ -2117,7 +2323,6 @@ describe.skipIf(process.platform !== "darwin")(
         turnOrigin: "host",
         sendEnabled: false,
       };
-      writeFileSync(recordPath, JSON.stringify(record));
 
       await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
         workspaceId: "workspace",
@@ -2128,6 +2333,21 @@ describe.skipIf(process.platform !== "darwin")(
       expect(JSON.stringify(warm.events[0]?.payload.items)).toContain("Synthetic original history");
       await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId: warm.subscriptionId });
       expect(readHistory).toHaveBeenCalledTimes(1);
+      writeFileSync(recordPath, JSON.stringify(record));
+      claimManagedCommand(
+        join(directory, "data"),
+        record.snapshot.turnId,
+        sessionId,
+        "synthetic-orphaned-send",
+        "agentkib-local-owner",
+        {
+          operation: "send",
+          executionMode: "claude-managed",
+          workspaceId: "workspace",
+          runtimeBootId: "previous-runtime",
+        },
+      );
+      dispatchManagedCommand(join(directory, "data"), record.snapshot.turnId);
       const refreshSearch = vi.spyOn(HistorySearch.prototype, "refresh");
 
       let entered!: () => void;
@@ -2203,13 +2423,13 @@ describe.skipIf(process.platform !== "darwin")(
         }
         const initial = await nextEvent((event) => event.type === "snapshot");
         expect(initial.payload).toMatchObject({
-          live: { reconciliation: { phase: "reconciling" }, sendEnabled: false },
+          live: { reconciliation: { phase: "reconciling" }, sendEnabled: true },
           items: [],
           replaceItems: false,
         });
 
         release();
-        const failed = { phase: "reconcile-failed", reason: "writer-unconfirmed" };
+        const failed = { phase: "unconfirmed" };
         expect(await attempt).toMatchObject({
           status: 200,
           body: { reconciled: false, live: { reconciliation: failed } },
@@ -2229,7 +2449,7 @@ describe.skipIf(process.platform !== "darwin")(
         });
         expect(await live()).toMatchObject({
           reconciliation: failed,
-          settings: { available: false, applicationStatus: "unknown" },
+          settings: { applicationStatus: "pending" },
         });
         const history = await nextEvent(
           (event) =>
@@ -2471,12 +2691,11 @@ describe.skipIf(process.platform !== "darwin")(
       cold.snapshot = { ...cold.snapshot, status: "running", turnOrigin: "host" };
       writeFileSync(managedRecord, JSON.stringify(cold));
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
       expect(await catalogRow()).toMatchObject({
         continuation: {
-          status: "outcome-unknown",
-          reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+          status: "idle",
         },
       });
       writeFileSync(managedRecord, idleBytes);
@@ -2508,7 +2727,7 @@ describe.skipIf(process.platform !== "darwin")(
       };
       writeFileSync(managedRecord, JSON.stringify(unknown));
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
       sourceBytes += sdkRows([
         input,
@@ -2538,7 +2757,7 @@ describe.skipIf(process.platform !== "darwin")(
         sourceBytes + sdkRows([{ ...input, uuid: randomUUID(), parentUuid: finishedReply }]),
       );
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
       writeFileSync(source, sourceBytes);
       claimManagedCommand(data, finishedTurn, sessionId, "c".repeat(64), local, {
@@ -2554,11 +2773,11 @@ describe.skipIf(process.platform !== "darwin")(
         executionMode: "claude-managed",
       });
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
       dispatchManagedCommand(data, unrelated);
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
       finishManagedCommand(data, unrelated, { accepted: false, controlOutcome: "not-dispatched" });
 
@@ -2587,9 +2806,9 @@ describe.skipIf(process.platform !== "darwin")(
         }),
       );
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       expect(
         await rpc(RUNTIME_METHODS.controlReceipt, { requestId: pendingSteer, deviceId: local }),
       ).toMatchObject({ status: "accepted", completionObserved: false });
@@ -2611,9 +2830,9 @@ describe.skipIf(process.platform !== "darwin")(
         }),
       );
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
 
       // Return to the case with no pending input to verify ordinary cold recovery still works.
       finishManagedCommand(data, pendingSteer, {
@@ -2623,7 +2842,7 @@ describe.skipIf(process.platform !== "darwin")(
       writeFileSync(managedRecord, JSON.stringify(unknown));
       await expectWorker("agentkib");
 
-      // An unresolved settings command from the current boot requires explicit reconciliation.
+      // An unresolved settings command does not block assignment or input.
       const settingsId = randomUUID();
       const claim = (id: string, operation: string, runtimeBootId: string) =>
         claimManagedCommand(data, id, sessionId, "e".repeat(64), local, {
@@ -2647,19 +2866,15 @@ describe.skipIf(process.platform !== "darwin")(
         }),
       );
       expect(await assignment()).toMatchObject({
-        candidates: [{ sessionId, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }],
+        candidates: [{ sessionId, reason: null }],
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       const receipt = (requestId: string) =>
         rpc(RUNTIME_METHODS.controlReceipt, { requestId, deviceId: local });
       expect(await receipt(settingsId)).toMatchObject({ status: "unknown", ack: null });
       expect(await capabilities()).toMatchObject({
         body: { features: { reconcile: { available: true } } },
       });
-      writeFileSync(source, sourceBytes + sdkRows([{ ...input, uuid: randomUUID() }]));
-      expect(await reconcile()).toMatchObject({ reconciled: false });
-      expect(await receipt(settingsId)).toMatchObject({ status: "unknown", ack: null });
-      writeFileSync(source, sourceBytes);
       const reconcileId = randomUUID();
       const reconciled = await reconcile(reconcileId);
       expect(reconciled).toMatchObject({ reconciled: true, live: { status: "idle" } });
@@ -2724,7 +2939,7 @@ describe.skipIf(process.platform !== "darwin")(
         status: "accepted",
         completionObserved: false,
       });
-      expect(await live()).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+      expect(await live()).toMatchObject({ status: "idle", sendEnabled: true });
       expect(await reconcile()).toMatchObject({ reconciled: true, live: { status: "idle" } });
       expect(await receipt(steerId)).toMatchObject({
         status: "unknown",
@@ -2830,13 +3045,6 @@ describe.skipIf(process.platform !== "darwin")(
           usage: null,
         });
       });
-      expect(await capabilities()).toMatchObject({
-        body: { returnToTerminal: true, features: { release: { available: false } } },
-      });
-      await expect(release()).rejects.toThrow("control-outcome-unconfirmed");
-      host.update(sessionId, (state) => {
-        state.work = state.work.filter((work) => work.id !== item);
-      });
       const releaseSettingsId = randomUUID();
       claim(releaseSettingsId, "settings", before.runtimeBootId);
       dispatchManagedCommand(data, releaseSettingsId);
@@ -2844,6 +3052,10 @@ describe.skipIf(process.platform !== "darwin")(
         body: { returnToTerminal: true, features: { release: { available: true } } },
       });
       expect(await release()).toMatchObject({ accepted: true, completed: true });
+      expect(host.read(sessionId).work.find((entry) => entry.id === item)).toMatchObject({
+        status: "cancelled",
+        outcomeUnconfirmed: true,
+      });
       expect(await receipt(releaseSettingsId)).toMatchObject({
         status: "unknown",
         completionObserved: false,
@@ -2972,7 +3184,11 @@ describe.skipIf(process.platform !== "darwin")(
       ).toMatchObject({
         status: "unknown",
         completionObserved: false,
-        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+        ack: {
+          requestId: settingsId,
+          controlOutcome: "unknown",
+          recovery: "orphaned-claude-command",
+        },
       });
       await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId: local });
 
@@ -2991,21 +3207,17 @@ describe.skipIf(process.platform !== "darwin")(
           bindingId: binding.bindingId,
           instanceId: resumedInstance,
         });
-      expect(await reconnect()).toMatchObject({
-        status: 409,
-        body: { error: "bridge-lease-expired", reason: "held:input-pending" },
-      });
-      expect(JSON.parse(readFileSync(managedRecord, "utf8"))).toMatchObject({ released: false });
-      expect(
-        await rpc(RUNTIME_METHODS.controlReceipt, { requestId: inputId, deviceId: local }),
-      ).toMatchObject({ status: "unknown", ack: null });
-
-      finishManagedCommand(data, inputId, { accepted: false, controlOutcome: "not-dispatched" });
       const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
       const host = new ClaudeHostStateStore(data, before.runtimeBootId);
       const report = { id: randomUUID(), text: "One synthetic pending Worker report" };
       host.addReport(sessionId, local, report.text, report.id);
       const resumed = await reconnect();
+      expect(
+        await rpc(RUNTIME_METHODS.controlReceipt, { requestId: inputId, deviceId: local }),
+      ).toMatchObject({
+        status: "unknown",
+        ack: { recovery: "orphaned-claude-command", controlOutcome: "unknown" },
+      });
       expect(resumed.status).toBe(200);
       expect(resumed.body.bindingId).toBe(binding.bindingId);
       expect(resumed.body.leaseId).not.toBe(binding.leaseId);
@@ -3152,7 +3364,7 @@ describe.skipIf(process.platform !== "darwin")(
       });
     });
 
-    it("keeps unknown command outcomes fenced when binding status cannot validate the current target", async () => {
+    it("keeps the original receipt readable after the bound terminal disconnects", async () => {
       await connect();
       const initial = await live();
       const requestId = randomUUID();
@@ -3174,10 +3386,9 @@ describe.skipIf(process.platform !== "darwin")(
         });
       expect(await manage("bridge-status")).toMatchObject({
         connected: false,
-        hasBinding: false,
-        reason: "claude-bridge-session-unavailable",
+        hasBinding: true,
+        reason: "claude-bridge-not-connected",
       });
-      await expect(manage("bridge-challenge")).rejects.toThrow("claude-bridge-session-unavailable");
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({ status: "unknown" });
       await manage("bridge-disconnect");
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({ status: "unknown" });
@@ -3194,17 +3405,14 @@ describe.skipIf(process.platform !== "darwin")(
         text: "Must remain undispatched",
       });
       await expect
-        .poll(
-          async () =>
-            (
-              await rpc<LiveState>("claude.managed", {
-                operation: "live",
-                sessionId,
-                experimentalEnabled: true,
-              })
-            ).status,
+        .poll(() =>
+          rpc<LiveState>("claude.managed", {
+            operation: "live",
+            sessionId,
+            experimentalEnabled: true,
+          }),
         )
-        .toBe("outcome-unknown");
+        .toMatchObject({ status: "idle", sendEnabled: false });
       await service.request({ operation: "revoke", id: deviceId });
       expect(await commands()).toEqual([]);
       const response = await sent;

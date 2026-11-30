@@ -133,7 +133,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       timestamp,
       message: { role: "assistant", content: sourceBody },
     };
-  await fs.writeFile(sourceFile, JSON.stringify(source) + "\n");
+  const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
+  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
   const store = new BackendStore(path.join(dataDir, "agentkib.db"));
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES(?,?,?,?,?,?)",
@@ -151,7 +152,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       title: "Source decision",
       created_at: timestamp,
       updated_at: timestamp,
-      message_count: 1,
+      message_count: null,
+      cwd: workspace,
       git_branch: null,
       archived: false,
       sidechain: false,
@@ -251,27 +253,31 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const access = await local<{ bootId: string }>("/access"),
     bootId = access.body.bootId;
   expect(await local("/history/configure", { enabled: true })).toMatchObject({ status: 200 });
-  const found = await vi.waitFor(
+  const { reference, preview } = await vi.waitFor(
     async () => {
       const response = await local<HistorySearchResult>("/history/search", {
         query: "native-marker-73ad",
       });
       expect(response.status).toBe(200);
       expect(response.body.hits).toHaveLength(1);
-      return response.body.hits[0]!;
+      // Startup discovery can replace the indexed generation between these read-only requests.
+      const location = response.body.hits[0]!.location;
+      const located = await local<HistoryLocatedRecord>("/history/locate", location);
+      expect(located).toMatchObject({ status: 200, body: { content: sourceBody } });
+      const reference: HistoryReference = {
+        ...location,
+        start: 0,
+        end: sourceBody.length,
+        contentHash: located.body.contentHash,
+      };
+      const preview = await local<{ text: string }>("/history/references", {
+        references: [reference],
+      });
+      expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+      return { reference, preview };
     },
     { timeout: 10_000, interval: 25 },
   );
-  const located = await local<HistoryLocatedRecord>("/history/locate", found.location);
-  expect(located).toMatchObject({ status: 200, body: { content: sourceBody } });
-  const reference: HistoryReference = {
-    ...found.location,
-    start: 0,
-    end: sourceBody.length,
-    contentHash: located.body.contentHash,
-  };
-  const preview = await local<{ text: string }>("/history/references", { references: [reference] });
-  expect(preview.status).toBe(200);
   expect(preview.body.text).toContain(
     "[History reference: Source decision · claude-code · assistant]",
   );
@@ -322,7 +328,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const receipt = (requestId: string) => local(`/requests/${requestId}`);
   const rewriteSource = async () => {
     source.message.content = "rewritten source must never replace frozen accepted input";
-    await fs.writeFile(sourceFile, JSON.stringify(source) + "\n");
+    const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
+  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
   };
   return {
     root,
@@ -483,9 +490,11 @@ describe("history references through the real Backend and native protocol", () =
       body: { status: "unknown", historyInputHash: expect.any(String) },
     });
     const fresh = await f.input();
+    // This writer exited after receiving the previous input. The missing transport,
+    // rather than the old receipt, makes an independent native write unavailable.
     expect(await f.local("/send", fresh)).toMatchObject({
       status: 409,
-      body: { error: "outcome_unknown", controlOutcome: "not-dispatched" },
+      body: { error: "control_unavailable", controlOutcome: "not-dispatched" },
     });
     expect(await f.receipt(fresh.requestId)).toMatchObject({
       status: 200,

@@ -675,7 +675,7 @@ describe("hosted LAN transport", () => {
     expect(access.data.bearerToken).toBeUndefined();
     expect((await http("/catalog")).status).toBe(200);
   });
-  it("honors shared request and unconfirmed fences before dispatch", async () => {
+  it("preserves shared request identity without blocking a distinct LAN send", async () => {
     await service.shutdown();
     service = new WebAccessService({
       mode: "lan",
@@ -714,21 +714,36 @@ describe("hosted LAN transport", () => {
       text: "hello",
     });
     expect(duplicate.data.error).toBe("duplicate_request");
-    shared.outcomeFences.record({
-      requestId: "request-from-loopback",
-      sessionId: "session",
-      deviceId: paired.data.pending.id,
-      operation: "send",
-    });
-    const uncertain = await http("/send", {}, "POST", {
+    expect(runtime).not.toHaveBeenCalled();
+    shared.receiptObservation.observe(
+      {
+        requestId: "request-from-loopback",
+        sessionId: "session",
+        deviceId: paired.data.pending.id,
+        operation: "send",
+      },
+      async () => false,
+    );
+    const current = {
+      events: [],
+      runtimeBootId: "runtime",
+      revision: 1,
+      status: "idle",
+      sendEnabled: true,
+      accepted: true,
+    };
+    runtime.mockResolvedValueOnce(current).mockResolvedValueOnce(current);
+    const next = await http("/send", {}, "POST", {
       bootId,
       sessionId: "session",
       requestId: "another-request",
       expectedRevision: 1,
       text: "hello",
     });
-    expect(uncertain.data.error).toBe("outcome_unknown");
-    expect(runtime).not.toHaveBeenCalled();
+    expect(next.status).toBe(200);
+    expect(runtime).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "send", requestId: "another-request" }),
+    );
   });
   it.each([false, true])(
     "coordinates two paired transports across preflight (revoked: %s)",
@@ -743,7 +758,7 @@ describe("hosted LAN transport", () => {
       });
       let first = true;
       const owner = vi.fn(async (input: unknown): Promise<unknown> => {
-        const params = input as { operation: string };
+        const params = input as { operation: string; requestId?: string };
         if (params.operation === "catalog")
           return {
             workspaces: [{ id: "workspace", name: "Workspace", path: dir }],
@@ -762,8 +777,8 @@ describe("hosted LAN transport", () => {
             sendEnabled: true,
           };
         }
-        // An ambiguous reply must leave the shared unknown-outcome fence in place.
-        return { accepted: false };
+        // A new request has a separate outcome, even after an ambiguous reply.
+        return { accepted: params.requestId !== "first-local" };
       });
       const reservation = createServer();
       await new Promise<void>((resolve) => reservation.listen(0, "127.0.0.1", resolve));
@@ -881,15 +896,16 @@ describe("hosted LAN transport", () => {
             await http("/live?sessionId=shared-session"),
           ]) {
             expect(live.data.status).toBe("idle");
-            expect(live.data.sendEnabled).toBe(false);
+            expect(live.data.sendEnabled).toBe(true);
           }
           for (const reply of [
             await localHttp("/send", { ...body, requestId: "local-next", bootId: localBoot }),
             await http("/send", {}, "POST", { ...body, requestId: "lan-next", bootId }),
           ]) {
-            expect(reply.data.error).toBe("outcome_unknown");
+            expect(reply.status).toBe(200);
           }
         }
+        if (!revoke) expect(shared.receiptObservation.get(body.requestId)).toBeDefined();
       } finally {
         releasePreflight();
         await local.shutdown();

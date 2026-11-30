@@ -21,6 +21,7 @@ import {
   SessionCatalogStream,
   type SessionCatalogChange,
 } from "./session-catalog-stream";
+import { invalidatesContent } from "./session-history-invalidation";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -47,13 +48,6 @@ function isReconciling(live: Record<string, unknown>): boolean {
 
 export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
   if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
-}
-
-export function invalidatesContent(type: SessionStreamEvent["type"], domains: unknown): boolean {
-  return (
-    type === "invalidate" &&
-    !(Array.isArray(domains) && domains.length === 1 && domains[0] === "capabilities")
-  );
 }
 
 interface HistoryPrefix {

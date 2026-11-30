@@ -20,7 +20,12 @@ import {
 } from "./orchestration-assignment";
 import type { AssignmentProject, AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal, leadDesignationWireReason } from "./project-agent-refusal";
-import { readControlReceipt } from "./control-receipt";
+import {
+  recoverWorkerRestartLeases,
+  settledWorkerRestart,
+  unknownWorkerRestart,
+  type WorkerRestartLease,
+} from "./orchestration-worker-restart-recovery";
 import { recordDelegationAuthorizationPause } from "./local-runtime-activity";
 import type { DelegationAuthorizationSource } from "./local-runtime-trace";
 import {
@@ -124,6 +129,8 @@ import {
   reasonCode,
   ACCESS_REASONS,
   offlineState,
+  observedTurn,
+  visibleWorkerLimit,
   workerCommands,
   workerIsRunning,
   workerLimit,
@@ -204,6 +211,7 @@ export type LaneHost = {
     interaction?: Record<string, unknown>,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
+  reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;
   deferCodexSend?(
     request: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
@@ -403,26 +411,6 @@ function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): num
     return parts?.length ? visibleParts(parts) : sources.length > 0;
   }).length;
   return held + queued;
-}
-
-function observedTurn(live: Record<string, unknown> | null): string | null {
-  const external = codexExternalTurn(live);
-  const turnId =
-    live?.turnId ??
-    external?.turnId ??
-    (typeof external?.startedAt === "string" && Number.isFinite(Date.parse(external.startedAt))
-      ? `external:${external.startedAt}`
-      : null);
-  if (
-    !live ||
-    workerStatus(live) !== "running" ||
-    live.activity === "compacting" ||
-    live.reason === "claude-terminal-permission-unconfirmed" ||
-    (Array.isArray(live.approvals) && live.approvals.length > 0) ||
-    (Array.isArray(live.questions) && live.questions.length > 0)
-  )
-    return null;
-  return typeof turnId === "string" && turnId ? turnId : null;
 }
 
 export class OrchestrationService {
@@ -1215,6 +1203,13 @@ export class OrchestrationService {
 
   async #scanWorkers(now: number): Promise<void> {
     try {
+      await recoverWorkerRestartLeases(
+        this.registry.dataDir,
+        this.registry.bootId,
+        this.lanes.reconcileWorkerRestart,
+        (id) => this.#closed || this.#workerRestarts.has(id),
+        () => this.delegationChanged(),
+      );
       const leads = this.registry.list();
       const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
       for (const id of this.#workerWatch.keys())
@@ -2365,7 +2360,7 @@ export class OrchestrationService {
   async #healthView(lane: Lane, live: Record<string, unknown> | null) {
     if (!this.#inAssignedWorkspace(lane, live)) return {};
     const watch = this.#workerWatch.get(lane.id);
-    const limit = workerLimit(live);
+    const limit = visibleWorkerLimit(live, Date.now());
     const offline =
       offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
     const turnId = offline || limit ? null : observedTurn(live);
@@ -2389,7 +2384,7 @@ export class OrchestrationService {
       progress?.turnId === turnId &&
       observed &&
       observedTurn(observed) === turnId &&
-      !workerLimit(observed) &&
+      !visibleWorkerLimit(observed, now) &&
       !offlineState(observed) &&
       this.#inAssignedWorkspace(lane, observed) &&
       workerCommands(observed)?.length === 0 &&
@@ -2919,10 +2914,6 @@ export class OrchestrationService {
     return refuse("worker-restart-rate-limit", { retryAt });
   }
 
-  #restartUnknown(requestId: string): EndpointResult {
-    return refuse("worker-restart-outcome-unknown", { outcome: "unknown", requestId });
-  }
-
   async #restart(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     const { live, reason: stateReason } = await this.#readState(lane.sessionId);
@@ -2948,24 +2939,15 @@ export class OrchestrationService {
       return workerControlUnavailable(stateReason);
     if (this.#workerRestarts.has(lane.sessionId)) return refuse("worker-restart-in-progress");
 
-    const previous = this.registry.workerRestartWindow(lane.sessionId);
-    if (previous.pending) {
-      const pending = previous.pending;
-      const receipt = readControlReceipt(this.registry.dataDir, pending);
-      if (
-        !receipt.found ||
-        !("sessionId" in receipt) ||
-        receipt.sessionId !== lane.sessionId ||
-        // A prepared claim has no final acknowledgement. Its owner may still dispatch it.
-        receipt.ack == null ||
-        (receipt.status !== "accepted" && receipt.status !== "not-dispatched")
-      )
-        return this.#restartUnknown(pending.requestId);
-      this.registry.finishWorkerRestart(lead.sessionId, lane, pending.requestId, receipt.status);
+    const { pending, retryAt: initialRetryAt } = this.registry.workerRestartWindow(lane.sessionId);
+    if (pending) {
+      const settled = settledWorkerRestart(this.registry.dataDir, pending, lane);
+      if (!settled) return unknownWorkerRestart(pending.requestId);
+      this.registry.finishWorkerRestart(lead.sessionId, lane, pending.requestId, settled);
     }
-    const { retryAt } = previous.pending
-      ? this.registry.workerRestartWindow(lane.sessionId)
-      : previous;
+    const retryAt = pending
+      ? this.registry.workerRestartWindow(lane.sessionId).retryAt
+      : initialRetryAt;
     if (retryAt !== null) return this.#restartRateLimit(lead, lane, retryAt);
 
     const request: WorkerRestartRequest = {
@@ -3015,7 +2997,7 @@ export class OrchestrationService {
       this.#workerRestarts.delete(lane.sessionId);
     }
     if (laterRetry !== null) return this.#restartRateLimit(lead, lane, laterRetry);
-    if (pendingRequestId) return this.#restartUnknown(pendingRequestId);
+    if (pendingRequestId) return unknownWorkerRestart(pendingRequestId);
     if (outcome.reason === "worker-restart-user-only") return this.#restartUserOnly(lead, lane);
     const result = outcome.controlOutcome;
     const reason = workerToolReason(outcome.reason);
@@ -3027,7 +3009,7 @@ export class OrchestrationService {
         result === "accepted"
           ? "restart action accepted. Check the Worker before sending further work."
           : result === "unknown"
-            ? "restart outcome is unknown. Requires user action to verify the session before another attempt."
+            ? "restart outcome is unknown. AgentKib will verify the writer before another attempt."
             : `restart was refused${reason ? ` (${reason})` : ""}.`;
       preserveWorkerOutcome(() =>
         this.#report(
@@ -3038,7 +3020,7 @@ export class OrchestrationService {
           {
             kind: "restart-result",
             outcome: result,
-            requiresUser: result === "unknown",
+            requiresUser: false,
             reasonCode: reason ?? undefined,
           },
         ),
@@ -3051,12 +3033,12 @@ export class OrchestrationService {
           "restart:unconfirmed-control",
           workerReport(
             lane,
-            "has an unconfirmed control outcome. Requires user action to verify the session.",
+            "has an unconfirmed control outcome. AgentKib will check the session owner.",
           ),
           {
             kind: "restart-result",
             outcome: "unconfirmed-control",
-            requiresUser: true,
+            requiresUser: false,
             reasonCode: "control-outcome-unconfirmed",
           },
         ),

@@ -33,6 +33,8 @@ function deferred<T>() {
 
 async function fixture(delayBusy = false) {
   const directory = await mkdtemp(join(tmpdir(), "agentkib-catalog-recovery-"));
+  const originalRequestId = crypto.randomUUID();
+  const unknownReceipts = new Set<string>();
   const command = deferred<{ accepted: boolean }>();
   const busyResponse = deferred<void>();
   const commandStarted = vi.fn();
@@ -63,15 +65,17 @@ async function fixture(delayBusy = false) {
     staticDir: directory,
     verifiedClaudeManaged: true,
     workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: directory }],
-    receiptRequest: async ({ requestId }) => ({
-      found: true,
-      requestId,
-      sessionId: "first",
-      operation: "send",
-      status: "unknown",
-    }),
+    receiptRequest: async ({ requestId }) =>
+      unknownReceipts.has(requestId)
+        ? { found: true, requestId, sessionId: "first", operation: "send", status: "unknown" }
+        : { found: false, requestId },
     runtimeRequest: async (params) => {
-      const input = params as { operation: string; sessionId: string };
+      const input = params as {
+        operation: string;
+        sessionId: string;
+        requestId: string;
+        text: string;
+      };
       if (input.operation === "catalog")
         return {
           indexEnabled: true,
@@ -80,8 +84,8 @@ async function fixture(delayBusy = false) {
         };
       if (input.operation === "live") return live(input.sessionId);
       if (input.operation === "send") {
-        commandStarted();
-        return command.promise;
+        commandStarted(input.requestId, input.text);
+        return input.requestId === originalRequestId ? command.promise : { accepted: true };
       }
       if (input.operation === "events") return { events: [], warnings: [] };
       return { available: false };
@@ -111,8 +115,7 @@ async function fixture(delayBusy = false) {
         if (closed) return;
         handlers.open();
         if (id) {
-          // A manual refresh replaces the subscription. Its baseline must carry
-          // the service's current command fence, just like the production stream.
+          // A manual refresh replaces the subscription and reads a fresh baseline.
           const response = await service.localRequest(`live?sessionId=${id}`);
           if (closed) return;
           expect(response.status).toBe(200);
@@ -149,6 +152,9 @@ async function fixture(delayBusy = false) {
   let pending: ReturnType<typeof service.localRequest> | undefined;
   return {
     view,
+    client,
+    originalRequestId,
+    recordUnknownReceipt: (requestId: string) => unknownReceipts.add(requestId),
     catalogResponses,
     commandStarted,
     settled,
@@ -162,7 +168,7 @@ async function fixture(delayBusy = false) {
       pending = service.localRequest("send", {
         sessionId: "first",
         text: "Isolated native command",
-        requestId: crypto.randomUUID(),
+        requestId: originalRequestId,
         expectedRevision: 1,
         bootId: view.result.current.access!.bootId,
       });
@@ -170,9 +176,11 @@ async function fixture(delayBusy = false) {
       sessions[1].title = "Updated native catalog";
     },
     async settle(accepted = true) {
+      if (!accepted) unknownReceipts.add(originalRequestId);
       command.resolve({ accepted });
       const response = await pending;
       expect(response).toMatchObject({ status: accepted ? 200 : 502 });
+      if (!accepted) expect(response?.body).toMatchObject({ controlOutcome: "unknown" });
       await waitFor(() => expect(settled).toHaveBeenCalledWith("first"));
     },
     releaseBusy: () => busyResponse.resolve(),
@@ -186,6 +194,37 @@ async function fixture(delayBusy = false) {
       await rm(directory, { recursive: true, force: true });
     },
   };
+}
+
+async function expectIndependentSend(
+  host: Awaited<ReturnType<typeof fixture>>,
+  unresolvedId: string,
+) {
+  expect(host.view.result.current.live).toMatchObject({ status: "idle", sendEnabled: true });
+  await waitFor(() => {
+    expect(host.view.result.current.online).toBe(true);
+    expect(host.view.result.current.canSend).toBe(true);
+  });
+  expect(host.commandStarted.mock.calls).toEqual([
+    [host.originalRequestId, "Isolated native command"],
+  ]);
+  act(() => host.view.result.current.setMessage("Independent native command"));
+  await act(async () => {
+    expect(await host.view.result.current.control("send")).toBe(true);
+  });
+  expect(host.commandStarted.mock.calls).toEqual([
+    [host.originalRequestId, "Isolated native command"],
+    [expect.any(String), "Independent native command"],
+  ]);
+  const nextId = host.commandStarted.mock.calls[1]?.[0];
+  expect(nextId).not.toBe(host.originalRequestId);
+  expect(nextId).not.toBe(unresolvedId);
+  expect(await host.client.receipt(unresolvedId)).toMatchObject({
+    found: true,
+    requestId: unresolvedId,
+    sessionId: "first",
+    status: "unknown",
+  });
 }
 
 describe("catalog recovery across native command admission", () => {
@@ -229,18 +268,21 @@ describe("catalog recovery across native command admission", () => {
   );
 
   it.each(["host-unknown", "durable"])(
-    "retains the %s command fence after the catalog recovers",
-    async (fence) => {
+    "preserves the %s receipt and permits another send after the catalog recovers",
+    async (source) => {
       const host = await fixture();
       const scope = pendingScope("", "desktop-local");
       const pending = { requestId: crypto.randomUUID(), sessionId: "first", kind: "send" as const };
       try {
         await host.startCommand();
-        if (fence === "durable") act(() => rememberPending(scope, pending));
+        if (source === "durable") {
+          host.recordUnknownReceipt(pending.requestId);
+          act(() => rememberPending(scope, pending));
+        }
         act(host.invalidate);
         await waitFor(() => expect(host.catalogResponses).toContain(409));
         await act(async () => {
-          await host.settle(fence !== "host-unknown");
+          await host.settle(source !== "host-unknown");
         });
         act(host.invalidate);
         await waitFor(() =>
@@ -248,14 +290,13 @@ describe("catalog recovery across native command admission", () => {
             host.view.result.current.sessions.find((session) => session.id === "second")?.title,
           ).toBe("Updated native catalog"),
         );
-        if (fence === "host-unknown")
-          expect(host.view.result.current.live).toMatchObject({
-            status: "idle",
-            sendEnabled: false,
-          });
-        else expect(readPending(scope)).toEqual([{ ...pending, createdAt: expect.any(Number) }]);
-        expect(host.view.result.current.canSend).toBe(false);
-        expect(host.commandStarted).toHaveBeenCalledOnce();
+        expect(host.catalogResponses.at(-1)).toBe(200);
+        await expectIndependentSend(
+          host,
+          source === "durable" ? pending.requestId : host.originalRequestId,
+        );
+        if (source === "durable")
+          expect(readPending(scope)).toEqual([{ ...pending, createdAt: expect.any(Number) }]);
       } finally {
         await host.dispose();
       }
@@ -306,25 +347,28 @@ describe("full refresh recovery across native command admission", () => {
   );
 
   it.each([
-    { manual: false, fence: "host-unknown" },
-    { manual: true, fence: "host-unknown" },
-    { manual: false, fence: "durable" },
-    { manual: true, fence: "durable" },
+    { manual: false, source: "host-unknown" },
+    { manual: true, source: "host-unknown" },
+    { manual: false, source: "durable" },
+    { manual: true, source: "durable" },
   ])(
-    "retains the $fence fence after retrying a busy refresh (manual: $manual)",
-    async ({ manual, fence }) => {
+    "preserves the $source receipt and permits another send after a busy refresh (manual: $manual)",
+    async ({ manual, source }) => {
       const host = await fixture(true);
       const scope = pendingScope("", "desktop-local");
       const pending = { requestId: crypto.randomUUID(), sessionId: "first", kind: "send" as const };
       try {
         await host.startCommand();
-        if (fence === "durable") act(() => rememberPending(scope, pending));
+        if (source === "durable") {
+          host.recordUnknownReceipt(pending.requestId);
+          act(() => rememberPending(scope, pending));
+        }
         let refreshing!: Promise<void>;
         act(() => {
           refreshing = host.view.result.current.refresh(manual);
         });
         await waitFor(() => expect(host.catalogResponses.at(-1)).toBe(409));
-        await act(async () => host.settle(fence !== "host-unknown"));
+        await act(async () => host.settle(source !== "host-unknown"));
         await act(async () => {
           host.releaseBusy();
           await refreshing;
@@ -336,20 +380,12 @@ describe("full refresh recovery across native command admission", () => {
         );
         expect(host.catalogResponses.at(-1)).toBe(200);
         expect(host.view.result.current.error).toBe(false);
-        if (fence === "host-unknown")
-          expect(host.view.result.current.live).toMatchObject({
-            status: "idle",
-            sendEnabled: false,
-          });
-        else {
-          expect(host.view.result.current.live).toMatchObject({
-            status: "idle",
-            sendEnabled: true,
-          });
+        await expectIndependentSend(
+          host,
+          source === "durable" ? pending.requestId : host.originalRequestId,
+        );
+        if (source === "durable")
           expect(readPending(scope)).toEqual([{ ...pending, createdAt: expect.any(Number) }]);
-        }
-        expect(host.view.result.current.canSend).toBe(false);
-        expect(host.commandStarted).toHaveBeenCalledOnce();
       } finally {
         await host.dispose();
       }

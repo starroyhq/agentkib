@@ -1262,7 +1262,109 @@ describe("session stream snapshot reads", () => {
     },
   );
 
-  it.each([{ phase: "reconcile-failed", reason: "writer-unconfirmed" }, null])(
+  it("opens a guarded reconciliation seed without reading or sharing an unscoped baseline", async () => {
+    const history = deferred<Snapshot>();
+    const read = vi.fn(() => history.promise).mockResolvedValueOnce(snapshot());
+    const { hub } = createHub(read);
+    const inherited = await hub.subscribe("session");
+    const guard = {
+      workspaceId: "approved-workspace",
+      current: vi.fn(() => true),
+      check: vi.fn(async () => true),
+    };
+    const opened = hub.subscribe("session", inherited.cursor, guard);
+    const state = { status: "idle", reconciliation: { phase: "reconciling" } };
+    hub.publish("session", "state", {
+      ...state,
+      sessionId: "another",
+      workspaceId: guard.workspaceId,
+    });
+    hub.publish("session", "state", { ...state, sessionId: "session" });
+    await Promise.resolve();
+    expect(guard.check).not.toHaveBeenCalled();
+    const checking = { ...state, sessionId: "session", workspaceId: guard.workspaceId };
+    hub.publish("session", "state", checking);
+    const subscription = await opened;
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(guard.check).toHaveBeenCalledOnce();
+    expect(subscription.events).toMatchObject([
+      { type: "snapshot", payload: { live: checking, items: [], replaceItems: false } },
+    ]);
+    expect(subscription.events[0]?.epoch).not.toBe(inherited.events[0]?.epoch);
+    history.resolve(snapshot());
+  });
+
+  it.each(["revoked", "moved"] as const)(
+    "does not expose a guarded reconciliation seed when scope is %s during recheck",
+    async (change) => {
+      const history = deferred<Snapshot>();
+      const validating = deferred<void>();
+      const check = deferred<boolean>();
+      const { hub, observed } = createHub(() => history.promise);
+      const guard = {
+        workspaceId: "approved-workspace",
+        current: vi.fn(() => true),
+        release: vi.fn(),
+        check: vi.fn(() => {
+          validating.resolve();
+          return check.promise;
+        }),
+      };
+      const opened = hub.subscribe("session", undefined, guard);
+      const state = {
+        sessionId: "session",
+        workspaceId: guard.workspaceId,
+        reconciliation: { phase: "reconciling" },
+      };
+      hub.publish("session", "state", state);
+      await validating.promise;
+      if (change === "moved") {
+        hub.publish("session", "state", { ...state, workspaceId: "unapproved" });
+        hub.publish("session", "state", state);
+      } else guard.current.mockReturnValue(false);
+      check.resolve(true);
+      expect((await opened).events).toMatchObject([
+        {
+          type: "invalidate",
+          payload: { terminal: true, reason: REMOTE_ERROR_CODES.sessionScopeChanged },
+        },
+      ]);
+      expect(guard.release).toHaveBeenCalledOnce();
+      expect(observed).not.toHaveBeenCalled();
+      history.resolve(snapshot());
+    },
+  );
+
+  it("includes a guarded reconciliation ending that arrives while its scope is checked", async () => {
+    const history = deferred<Snapshot>();
+    const validating = deferred<void>();
+    const validated = deferred<boolean>();
+    const { hub } = createHub(() => history.promise);
+    const guard = {
+      workspaceId: "approved-workspace",
+      current: () => true,
+      check: () => {
+        validating.resolve();
+        return validated.promise;
+      },
+    };
+    const opened = hub.subscribe("session", undefined, guard);
+    const identity = { sessionId: "session", workspaceId: guard.workspaceId };
+    hub.publish("session", "state", { ...identity, reconciliation: { phase: "reconciling" } });
+    await validating.promise;
+    const settled = { ...identity, reconciliation: { phase: "unconfirmed" } };
+    hub.publish("session", "state", settled);
+    hub.publish("session", "invalidate", { domains: ["capabilities"] });
+    validated.resolve(true);
+    const subscription = await opened;
+    expect(subscription.events).toMatchObject([
+      { type: "snapshot", payload: { live: settled, items: [], replaceItems: false } },
+      { type: "invalidate", payload: { domains: ["capabilities"] } },
+    ]);
+    history.reject(new Error("transcript unavailable"));
+  });
+
+  it.each([{ phase: "unconfirmed" }, null])(
     "delivers the end of reconciliation to concurrent cold subscribers with broken history (%j)",
     async (reconciliation) => {
       vi.useFakeTimers();

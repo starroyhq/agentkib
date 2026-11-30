@@ -679,7 +679,7 @@ abstract final class AgentKibRemoteContract {
               "const": null,
             },
           ],
-          "description": "Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state.",
+          "description": "Automatic receipt reconciliation. Null clears the earlier observation.",
         },
         "unknownCommands": {
           "\$ref": "#/\$defs/SessionStateUnknownCommands",
@@ -791,14 +791,6 @@ abstract final class AgentKibRemoteContract {
             },
           },
         },
-        "SessionReconciliationFailureReason": {
-          "type": "string",
-          "enum": [
-            "writer-unconfirmed",
-            "outcome-unknown",
-            "state-unknown",
-          ],
-        },
         "SessionReconciliation": {
           "oneOf": [
             {
@@ -815,19 +807,15 @@ abstract final class AgentKibRemoteContract {
               },
             },
             {
-              "title": "SessionReconciliationFailed",
+              "title": "SessionReconciliationUnconfirmed",
               "type": "object",
               "additionalProperties": false,
               "required": [
                 "phase",
-                "reason",
               ],
               "properties": {
                 "phase": {
-                  "const": "reconcile-failed",
-                },
-                "reason": {
-                  "\$ref": "#/\$defs/SessionReconciliationFailureReason",
+                  "const": "unconfirmed",
                 },
               },
             },
@@ -891,7 +879,6 @@ abstract final class AgentKibRemoteContract {
             "no-active-turn",
             "awaiting-approval",
             "awaiting-answer",
-            "reconciling",
             "outcome-unknown",
             "command-outcome-unknown",
             "worker-ineligible",
@@ -908,9 +895,7 @@ abstract final class AgentKibRemoteContract {
         "SessionRecoveryAction": {
           "type": "string",
           "enum": [
-            "reconcile",
             "reconnect",
-            "retry",
             "takeover",
             "configure-handover",
             "stop",
@@ -933,7 +918,7 @@ abstract final class AgentKibRemoteContract {
             "control-readiness",
             "ownership-change",
             "receipt-reconciled",
-            "reconcile-ready",
+            "state-probe",
             "lease-change",
             "queue-change",
             "connection-change",
@@ -1028,7 +1013,7 @@ abstract final class AgentKibRemoteContract {
                   "items": {
                     "\$ref": "#/\$defs/SessionControlRecovery",
                   },
-                  "description": "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled.",
+                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
                 },
                 "detail": {
                   "type": "string",
@@ -1137,7 +1122,6 @@ abstract final class AgentKibRemoteContract {
             "steer",
             "queue",
             "handback",
-            "reconcile",
             "resumeQueue",
             "report",
             "approve",
@@ -1168,9 +1152,6 @@ abstract final class AgentKibRemoteContract {
               "\$ref": "#/\$defs/SessionControlAvailability",
             },
             "handback": {
-              "\$ref": "#/\$defs/SessionControlAvailability",
-            },
-            "reconcile": {
               "\$ref": "#/\$defs/SessionControlAvailability",
             },
             "resumeQueue": {
@@ -1309,7 +1290,7 @@ abstract final class AgentKibRemoteContract {
               "enum": [
                 null,
                 "user-paused",
-                "scheduled-outcome-unknown",
+                "scheduled-input-unconfirmed",
                 "scheduled-dispatch-unconfirmed",
                 "authorization-or-prepare-failed",
                 "system-paused",
@@ -1829,7 +1810,6 @@ abstract final class AgentKibRemoteContract {
       "resume-queue": "resumeQueue",
       "stop": "stop",
       "takeover": "takeover",
-      "reconcile": "reconcile",
       "approve": "approve",
       "answer": "answer",
       "end-process": "endProcess",
@@ -1839,6 +1819,7 @@ abstract final class AgentKibRemoteContract {
 
   static const sessionHistoryLimits = {
     "pageBytes": 2097152,
+    "cacheBytes": 33554432,
   };
 
   static const remoteRouteBase = "/api/web/v1";
@@ -2790,6 +2771,8 @@ abstract final class AgentKibRemoteContract {
     "workerTerminalDisconnected": "worker-terminal-disconnected",
     "workerRestartFailed": "worker-restart-failed",
     "workerRestartInProgress": "worker-restart-in-progress",
+    "workerRestartNativeInputPending": "worker-restart-native-input-pending",
+    "workerRestartNotReady": "worker-restart-not-ready",
     "workerRestartOutcomeUnknown": "worker-restart-outcome-unknown",
     "workerRestartRateLimit": "worker-restart-rate-limit",
     "workerRestartUnsupported": "worker-restart-unsupported",
@@ -8106,6 +8089,26 @@ abstract final class AgentKibRemoteContract {
         "kind": "none",
       },
     },
+    "workerRestartNativeInputPending": {
+      "code": "worker-restart-native-input-pending",
+      "retry": "after-backoff",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerRestartNotReady": {
+      "code": "worker-restart-not-ready",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
     "workerRestartOutcomeUnknown": {
       "code": "worker-restart-outcome-unknown",
       "retry": "reconcile-only",
@@ -8438,23 +8441,6 @@ final class SessionStateTurn {
   }
 }
 
-enum SessionReconciliationFailureReason {
-  writerUnconfirmed("writer-unconfirmed"),
-  outcomeUnknown("outcome-unknown"),
-  stateUnknown("state-unknown");
-
-  const SessionReconciliationFailureReason(this.value);
-
-  final String value;
-
-  static SessionReconciliationFailureReason fromJson(Object? value) {
-    for (final option in values) {
-      if (option.value == value) return option;
-    }
-    throw FormatException("Invalid SessionReconciliationFailureReason", value);
-  }
-}
-
 sealed class SessionReconciliation {
   const SessionReconciliation();
 
@@ -8465,8 +8451,8 @@ sealed class SessionReconciliation {
       switch (json["phase"]) {
       case "reconciling":
         return SessionReconciliationInProgress.fromJson(json);
-      case "reconcile-failed":
-        return SessionReconciliationFailed.fromJson(json);
+      case "unconfirmed":
+        return SessionReconciliationUnconfirmed.fromJson(json);
       }
     }
     throw FormatException("Invalid SessionReconciliation", json);
@@ -8488,23 +8474,18 @@ final class SessionReconciliationInProgress extends SessionReconciliation {
   }
 }
 
-final class SessionReconciliationFailed extends SessionReconciliation {
-  const SessionReconciliationFailed({
-    required this.reason,
-  });
+final class SessionReconciliationUnconfirmed extends SessionReconciliation {
+  const SessionReconciliationUnconfirmed();
 
   @override
-  final String phase = "reconcile-failed";
-  final SessionReconciliationFailureReason reason;
+  final String phase = "unconfirmed";
 
-  factory SessionReconciliationFailed.fromJson(Object? json) {
-    final fields = _sessionStateFields(json, const ["phase", "reason"]);
-    if (fields["phase"] is! String || fields["phase"] != "reconcile-failed") {
-      throw const FormatException("Invalid SessionReconciliationFailed.phase");
+  factory SessionReconciliationUnconfirmed.fromJson(Object? json) {
+    final fields = _sessionStateFields(json, const ["phase"]);
+    if (fields["phase"] is! String || fields["phase"] != "unconfirmed") {
+      throw const FormatException("Invalid SessionReconciliationUnconfirmed.phase");
     }
-    return SessionReconciliationFailed(
-      reason: SessionReconciliationFailureReason.fromJson(fields["reason"]),
-    );
+    return const SessionReconciliationUnconfirmed();
   }
 }
 
@@ -8569,7 +8550,6 @@ enum SessionControlReason {
   noActiveTurn("no-active-turn"),
   awaitingApproval("awaiting-approval"),
   awaitingAnswer("awaiting-answer"),
-  reconciling("reconciling"),
   outcomeUnknown("outcome-unknown"),
   commandOutcomeUnknown("command-outcome-unknown"),
   workerIneligible("worker-ineligible"),
@@ -8595,9 +8575,7 @@ enum SessionControlReason {
 }
 
 enum SessionRecoveryAction {
-  reconcile("reconcile"),
   reconnect("reconnect"),
-  retry("retry"),
   takeover("takeover"),
   configureHandover("configure-handover"),
   stop("stop"),
@@ -8629,7 +8607,7 @@ enum SessionRecoverySignal {
   controlReadiness("control-readiness"),
   ownershipChange("ownership-change"),
   receiptReconciled("receipt-reconciled"),
-  reconcileReady("reconcile-ready"),
+  stateProbe("state-probe"),
   leaseChange("lease-change"),
   queueChange("queue-change"),
   connectionChange("connection-change");
@@ -8809,7 +8787,6 @@ final class SessionStateControls {
     required this.steer,
     required this.queue,
     required this.handback,
-    required this.reconcile,
     required this.resumeQueue,
     required this.report,
     required this.approve,
@@ -8826,7 +8803,6 @@ final class SessionStateControls {
   final SessionControlAvailability steer;
   final SessionControlAvailability queue;
   final SessionControlAvailability handback;
-  final SessionControlAvailability reconcile;
   final SessionControlAvailability resumeQueue;
   final SessionControlAvailability report;
   final SessionControlAvailability approve;
@@ -8835,7 +8811,7 @@ final class SessionStateControls {
   final SessionControlAvailability fork;
 
   factory SessionStateControls.fromJson(Object? json) {
-    final fields = _sessionStateFields(json, const ["send", "stop", "settings", "assign", "takeover", "steer", "queue", "handback", "reconcile", "resumeQueue", "report", "approve", "answer", "endProcess", "fork"]);
+    final fields = _sessionStateFields(json, const ["send", "stop", "settings", "assign", "takeover", "steer", "queue", "handback", "resumeQueue", "report", "approve", "answer", "endProcess", "fork"]);
     return SessionStateControls(
       send: SessionControlAvailability.fromJson(fields["send"]),
       stop: SessionControlAvailability.fromJson(fields["stop"]),
@@ -8845,7 +8821,6 @@ final class SessionStateControls {
       steer: SessionControlAvailability.fromJson(fields["steer"]),
       queue: SessionControlAvailability.fromJson(fields["queue"]),
       handback: SessionControlAvailability.fromJson(fields["handback"]),
-      reconcile: SessionControlAvailability.fromJson(fields["reconcile"]),
       resumeQueue: SessionControlAvailability.fromJson(fields["resumeQueue"]),
       report: SessionControlAvailability.fromJson(fields["report"]),
       approve: SessionControlAvailability.fromJson(fields["approve"]),
@@ -8961,7 +8936,7 @@ final class SessionStateQueue {
     final fields = _sessionStateFields(json, const ["state", "reason"]);
     return SessionStateQueue(
       state: _sessionStateString(fields["state"], const ["running", "paused", "unknown"]),
-      reason: fields["reason"] == null ? null : _sessionStateString(fields["reason"], const ["user-paused", "scheduled-outcome-unknown", "scheduled-dispatch-unconfirmed", "authorization-or-prepare-failed", "system-paused"]),
+      reason: fields["reason"] == null ? null : _sessionStateString(fields["reason"], const ["user-paused", "scheduled-input-unconfirmed", "scheduled-dispatch-unconfirmed", "authorization-or-prepare-failed", "system-paused"]),
     );
   }
 }

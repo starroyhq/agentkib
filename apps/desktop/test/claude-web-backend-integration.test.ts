@@ -2058,7 +2058,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toEqual(["second", "first"]);
     });
 
-    it("exposes reconciliation for a cold prepared schedule through desktop and paired Web", async () => {
+    it("automatically settles a cold prepared schedule through desktop and paired Web", async () => {
       const sessionId = await create();
       const original = await live(sessionId);
       const host = new ClaudeHostStateStore(data, original.runtimeBootId);
@@ -2078,64 +2078,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
       const livePath = `/live?sessionId=${sessionId}`;
       const capsPath = `/managed/capabilities?agent=claude-code&sessionId=${sessionId}`;
-      const schedule = {
-        paused: true,
-        reason: "restart-confirmation-required",
-        requiresReconcile: true,
-      };
-      async function expectQueueView(
-        read: (path: string) => Promise<{ status: number; body: unknown }>,
-      ) {
+      const schedule = { paused: false, reason: null };
+      for (const read of [(path: string) => service.localRequest(path), http]) {
         expect(await read(livePath)).toMatchObject({
           status: 200,
           body: { status: "idle", schedule },
         });
         expect(await read(capsPath)).toMatchObject({
           status: 200,
-          body: {
-            status: "idle",
-            schedule,
-            features: {
-              reconcile: { available: true },
-              "queue-resume": { available: false, reason: "control-outcome-unconfirmed" },
-            },
-          },
+          body: { status: "idle", schedule },
         });
       }
-      await expectQueueView((path) => service.localRequest(path));
-      await expectQueueView(http);
-
       const originalReceipt = { requestId: item.requestId, deviceId };
-      const ledger = openManagedLedger(data)!;
-      try {
-        expect(
-          ledger
-            .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
-            .get(item.requestId),
-        ).toMatchObject({ phase: "prepared" });
-      } finally {
-        ledger.close();
-      }
-      expect(await rpc("control.receipt", originalReceipt)).toMatchObject({ status: "unknown" });
-      expect(
-        await http("/managed/reconcile", {
-          agent: "claude-code",
-          bootId,
-          sessionId,
-          requestId: randomUUID(),
-        }),
-      ).toMatchObject({ status: 200, body: { reconciled: true } });
-
       const latest = await live(sessionId);
-      expect(latest).toMatchObject({
-        status: "idle",
-        schedule: { paused: true, reason: "restart-confirmation-required" },
-      });
       expect(latest.schedule).not.toHaveProperty("requiresReconcile");
-      expect(await http(capsPath)).toMatchObject({
-        status: 200,
-        body: { schedule: latest.schedule, features: { "queue-resume": { available: true } } },
-      });
       expect(await rpc("control.receipt", originalReceipt)).toMatchObject({
         status: "not-dispatched",
         sessionId,
@@ -2148,6 +2104,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         status: "pending",
         deviceId,
       });
+      expect(
+        new ClaudeHostStateStore(data, latest.runtimeBootId).read(sessionId).work[0]?.requestId,
+      ).not.toBe(item.requestId);
       expect(frames().filter((frame) => frame.type === "user")).toHaveLength(0);
     });
 
@@ -3999,7 +3958,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       try {
         await shared.claudeScheduler!.tick();
         await outcomeUnknown;
-        expect((await live(sessionId)).status).toBe("outcome-unknown");
+        // The queue pauses independently of the input fence. Keep the fence only
+        // where the platform cannot yet establish that the process tree exited.
+        expect((await live(sessionId)).status).toBe(
+          expectUnknownCleanup ? "outcome-unknown" : "idle",
+        );
         await shared.claudeScheduler!.tick();
         expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
         expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);

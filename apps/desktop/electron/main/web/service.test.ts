@@ -335,7 +335,7 @@ describe("WebAccessService loopback security boundary", () => {
   afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    await service.shutdown();
+    await service.dispose();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -785,16 +785,10 @@ describe("WebAccessService loopback security boundary", () => {
     const otherId = crypto.randomUUID();
     receiptQuery.mockResolvedValueOnce({ ...proof, requestId: otherId });
     expect((await http(`/api/web/v1/requests/${otherId}`)).status).toBe(200);
-    expect(
-      (
-        await http("/api/web/v1/send", {
-          method: "POST",
-          body: { ...body, requestId: crypto.randomUUID() },
-        })
-      ).json(),
-    ).toMatchObject({ error: "outcome_unknown" });
+    expect(control.receiptObservation.get(requestId)).toBeDefined();
     receiptQuery.mockResolvedValueOnce({ ...proof, requestId });
     expect((await http(`/api/web/v1/requests/${requestId}`)).status).toBe(200);
+    expect(control.receiptObservation.get(requestId)).toBeUndefined();
     // Receipt recovery itself must not issue the original control a second time.
     expect(
       runtime.mock.calls.filter(
@@ -2266,7 +2260,139 @@ describe("WebAccessService loopback security boundary", () => {
           body: { ...dispatched, requestId: "new" },
         })
       ).json(),
-    ).toMatchObject({ error: "outcome_unknown", controlOutcome: "not-dispatched" });
+    ).toMatchObject({ error: "request_failed", controlOutcome: "unknown" });
+    expect(control.receiptObservation.get(dispatched.requestId)).toBeDefined();
+  });
+  it("checks a lost reply by original identity at 5s, 15s and 60s after backend restart", async () => {
+    await bootstrap();
+    const deviceId = await pair(true);
+    const requestId = randomUUID();
+    const body = { sessionId: "s", text: "x", requestId, bootId, expectedRevision: 4 };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "send") throw new Error("receipt lost");
+      return { runtimeBootId: "r", revision: 4, sendEnabled: true, workspaceId: "workspace" };
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    expect((await http("/api/web/v1/send", { method: "POST", body })).json()).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    const settled = deferred<void>();
+    const stop = service.onControlChanged((sessionId) => {
+      if (sessionId === "s" && !control.receiptObservation.get(requestId)) settled.resolve();
+    });
+    try {
+      const receipt = {
+        found: true,
+        requestId,
+        sessionId: "s",
+        operation: "send",
+        status: "accepted",
+      };
+      service.runtimeUnavailable();
+      receiptQuery.mockClear();
+      receiptQuery.mockResolvedValueOnce({ ...receipt, workspaceId: "elsewhere" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(receiptQuery).toHaveBeenCalledExactlyOnceWith({ requestId, deviceId });
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(receiptQuery).toHaveBeenCalledTimes(1);
+      receiptQuery.mockResolvedValueOnce({
+        ...receipt,
+        status: "unknown",
+        workspaceId: "workspace",
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(receiptQuery).toHaveBeenCalledTimes(2);
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
+
+      receiptQuery.mockResolvedValueOnce({
+        ...receipt,
+        status: "unknown",
+        workspaceId: "workspace",
+        executionMode: "claude-managed",
+        completionObserved: false,
+        ack: {
+          requestId,
+          sessionId: "s",
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          recovery: "orphaned-claude-command",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await settled.promise;
+      expect(control.receiptObservation.get(requestId)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(receiptQuery.mock.calls).toEqual(
+        Array.from({ length: 3 }, () => [{ requestId, deviceId }]),
+      );
+      expect(control.requests.has(requestId)).toBe(true);
+      expect(
+        runtime.mock.calls.filter(
+          ([params]) => (params as { operation: string }).operation === "send",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+  it("admits a distinct send immediately after a 20s host deadline without replaying the original", async () => {
+    await bootstrap();
+    await pair(true);
+    const requestId = randomUUID();
+    const nextId = randomUUID();
+    const firstAccepted = deferred<unknown>();
+    const firstReachedBackend = deferred<void>();
+    const secondAccepted = deferred<unknown>();
+    const secondReachedBackend = deferred<void>();
+    runtime.mockImplementation(async (raw) => {
+      const input = raw as { operation: string; requestId?: string };
+      if (input.operation !== "send")
+        return { runtimeBootId: "r", revision: 4, sendEnabled: true, workspaceId: "workspace" };
+      if (input.requestId === requestId) {
+        firstReachedBackend.resolve();
+        return firstAccepted.promise;
+      }
+      secondReachedBackend.resolve();
+      return secondAccepted.promise;
+    });
+    const send = (id: string) =>
+      http("/api/web/v1/send", {
+        method: "POST",
+        body: { sessionId: "s", text: "x", bootId, requestId: id, expectedRevision: 4 },
+      });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const first = send(requestId);
+      await firstReachedBackend.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await first).json()).toMatchObject({ controlOutcome: "unknown" });
+      expect((await send(requestId)).json()).toMatchObject({
+        error: "duplicate_request",
+        controlOutcome: "unknown",
+      });
+      const second = send(nextId);
+      await secondReachedBackend.promise;
+      firstAccepted.resolve({ accepted: true, requestId });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await send(randomUUID())).json()).toMatchObject({
+        error: "operation_busy",
+        controlOutcome: "not-dispatched",
+      });
+      secondAccepted.resolve({ accepted: true, requestId: nextId });
+      expect((await second).status).toBe(200);
+      const sent = runtime.mock.calls.map(
+        ([raw]) => raw as { operation: string; requestId: string },
+      );
+      expect(
+        sent.filter((input) => input.operation === "send").map((input) => input.requestId),
+      ).toEqual([requestId, nextId]);
+    } finally {
+      firstAccepted.resolve({ accepted: true, requestId });
+      secondAccepted.resolve({ accepted: true, requestId: nextId });
+    }
   });
   it.each(["send", "approve"])(
     "releases the fence for a correlated bridge %s preflight rejection",
@@ -2366,10 +2492,9 @@ describe("WebAccessService loopback security boundary", () => {
       expect(result.status).toBe(502);
       expect(result.json()).toMatchObject({ error: "outcome_unknown", controlOutcome: "unknown" });
       const live = (await http("/api/web/v1/live?sessionId=s")).json();
-      expect(live.sendEnabled).toBe(operation !== "send");
-      expect(live.approvals).toMatchObject([
-        { requestId: "a", supported: operation !== "approve" },
-      ]);
+      expect(live.sendEnabled).toBe(true);
+      expect(live.approvals).toMatchObject([{ requestId: "a", supported: true }]);
+      expect(control.receiptObservation.get(body.requestId)).toBeDefined();
       expect(
         (
           await http(`/api/web/v1/${operation}`, {
@@ -2377,7 +2502,7 @@ describe("WebAccessService loopback security boundary", () => {
             body: { ...body, requestId: "fresh" },
           })
         ).json(),
-      ).toMatchObject({ error: "outcome_unknown", controlOutcome: "not-dispatched" });
+      ).toMatchObject({ error: "outcome_unknown", controlOutcome: "unknown" });
     },
   );
   it("streams native deltas without periodic live reads, including a large baseline", async () => {
@@ -4631,6 +4756,83 @@ describe("WebAccessService loopback security boundary", () => {
     return snapshot;
   }
 
+  it("does not forward the same or opposite decision after a lost approval response", async () => {
+    const snapshot = await pendingInteractionSnapshot({
+      executionMode: "claude-managed",
+      approvals: [
+        {
+          requestId: "one-native-approval",
+          turnId: "turn",
+          supported: true,
+          availableDecisions: ["allow", "deny"],
+        },
+      ],
+    });
+    await pair(true, true);
+    const otherOperations = runtime.getMockImplementation()!;
+    const decisions: unknown[] = [];
+    runtime.mockImplementation(async (input) => {
+      const params = input as { operation: string; decision?: string };
+      if (params.operation !== "approve") return otherOperations(input);
+      decisions.push(params.decision);
+      snapshot.approvals = [];
+      snapshot.status = "running";
+      throw new Error("approval response lost");
+    });
+    const approve = (decision: string, requestId: string) =>
+      http("/api/web/v1/approve", {
+        method: "POST",
+        body: {
+          sessionId: "s",
+          requestId,
+          bootId,
+          expectedRevision: snapshot.revision,
+          turnId: "turn",
+          approvalId: "one-native-approval",
+          decision,
+        },
+      });
+    const original = randomUUID();
+    expect((await approve("allow", original)).json()).toMatchObject({ controlOutcome: "unknown" });
+    for (const decision of ["allow", "deny"])
+      expect((await approve(decision, randomUUID())).json()).toMatchObject({
+        reason: REMOTE_ERROR_CODES.interactionNoLongerPending,
+        controlOutcome: "not-dispatched",
+      });
+    expect(decisions).toEqual(["allow"]);
+  });
+
+  it("admits a distinct stop for the same active turn with an older stop pending", async () => {
+    await bootstrap();
+    await pair(true);
+    const first = randomUUID();
+    const second = randomUUID();
+    const stops: string[] = [];
+    runtime.mockImplementation(async (input) => {
+      const { operation, requestId } = input as { operation: string; requestId: string };
+      if (operation !== "stop")
+        return {
+          runtimeBootId: "runtime-one",
+          revision: 4,
+          status: "running",
+          turnId: "turn",
+          stopEnabled: true,
+        };
+      stops.push(requestId);
+      if (requestId === first) throw new Error("stop response lost");
+      return { accepted: true, requestId };
+    });
+    const stop = (requestId: string) =>
+      http("/api/web/v1/stop", {
+        method: "POST",
+        body: { sessionId: "s", requestId, bootId, expectedRevision: 4, turnId: "turn" },
+      });
+    expect((await stop(first)).json()).toMatchObject({ controlOutcome: "unknown" });
+    expect((await stop(second)).status).toBe(200);
+    expect(control.receiptObservation.get(first)).toBeDefined();
+    expect(stops).toEqual([first, second]);
+  });
+
   const pendingCommand = (command: string) => ({
     requestId: 7,
     turnId: "turn",
@@ -5202,14 +5404,22 @@ describe("WebAccessService loopback security boundary", () => {
       const sendStarted = new Promise<void>((resolve) => {
         notifySendStarted = resolve;
       });
-      runtime.mockImplementation(async (p) =>
-        (p as { operation: string }).operation === "send"
+      runtime.mockImplementation(async (p) => {
+        const { operation, requestId } = p as { operation: string; requestId?: string };
+        return operation === "send" && requestId === "r"
           ? new Promise((resolve) => {
               finish = resolve;
               notifySendStarted();
             })
-          : { runtimeBootId: "r", revision: 4, status: "idle", sendEnabled: true, approvals: [] },
-      );
+          : {
+              accepted: true,
+              runtimeBootId: "r",
+              revision: 4,
+              status: "idle",
+              sendEnabled: true,
+              approvals: [],
+            };
+      });
       const body = { sessionId: "s", text: "x", requestId: "r", bootId, expectedRevision: 4 };
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const timeoutRequest = http("/api/web/v1/send", { method: "POST", body });
@@ -5221,7 +5431,7 @@ describe("WebAccessService loopback security boundary", () => {
       expect(
         (await http("/api/web/v1/send", { method: "POST", body: { ...body, requestId: "r2" } }))
           .status,
-      ).toBe(409);
+      ).toBe(200);
       finish(receipt);
       expect((await http("/api/web/v1/send", { method: "POST", body })).status).toBe(409);
       service.runtimeUnavailable();
@@ -5230,17 +5440,17 @@ describe("WebAccessService loopback security boundary", () => {
         method: "POST",
         body: { ...body, requestId: "after-restart", bootId: access.json().bootId },
       });
-      expect(next.status).toBe(409);
-      expect(next.json().error).toBe("outcome_unknown");
+      expect(next.status).toBe(200);
+      expect(control.receiptObservation.get(body.requestId)).toBeDefined();
       const live = await http("/api/web/v1/live?sessionId=s");
       expect(live.json()).toMatchObject({
         status: "idle",
-        sendEnabled: false,
+        sendEnabled: true,
         approvals: [],
       });
       expect(
         runtime.mock.calls.filter(([p]) => (p as { operation: string }).operation === "send"),
-      ).toHaveLength(1);
+      ).toHaveLength(3);
     },
     30_000,
   );
@@ -5280,7 +5490,7 @@ describe("WebAccessService loopback security boundary", () => {
         .status,
     ).toBe(200);
   }, 30_000);
-  it("retains failed dispatch protection when the runtime recovers with a fresh idle snapshot", async () => {
+  it("retains the original failed dispatch while a fresh idle snapshot permits new input", async () => {
     await bootstrap();
     await pair(true, true);
     runtime.mockImplementation(async (p) => {
@@ -5302,9 +5512,10 @@ describe("WebAccessService loopback security boundary", () => {
       method: "POST",
       body: { ...body, bootId: freshBoot, requestId: "next-send" },
     });
-    expect(result.status).toBe(409);
-    expect(result.json().error).toBe("outcome_unknown");
-    expect((await http("/api/web/v1/live?sessionId=s")).json().sendEnabled).toBe(false);
+    expect(result.status).toBe(500);
+    expect(result.json()).toMatchObject({ error: "request_failed", controlOutcome: "unknown" });
+    expect(control.receiptObservation.get(body.requestId)).toBeDefined();
+    expect((await http("/api/web/v1/live?sessionId=s")).json().sendEnabled).toBe(true);
     expect((await http("/api/web/v1/live?sessionId=other")).json().sendEnabled).toBe(true);
     const stream = await new Promise<string>((resolve, reject) => {
       const req = request(
@@ -5325,7 +5536,7 @@ describe("WebAccessService loopback security boundary", () => {
       req.end();
     });
     expect(stream).toContain('"status":"idle"');
-    expect(stream).toContain('"sendEnabled":false');
+    expect(stream).toContain('"sendEnabled":true');
   });
   it("routes local abandon requests to the same input validation", async () => {
     const result = await service.localRequest(REMOTE_ROUTE.abandonRequest, {
@@ -5395,7 +5606,7 @@ describe("WebAccessService loopback security boundary", () => {
     });
 
     expect((await send()).status).toBe(500);
-    const fence = control.outcomeFences.get(original)!;
+    const fence = control.receiptObservation.get(original)!;
     expect(fence).toMatchObject({ ...body, deviceId: sender, operation: "send" });
     const clock = vi
       .spyOn(Date, "now")
@@ -5403,10 +5614,11 @@ describe("WebAccessService loopback security boundary", () => {
     const premature = await abandon();
     expect(premature.status).toBe(409);
     expect(premature.json()).toMatchObject({ error: REMOTE_ERROR_CODES.outcomeGracePeriod });
-    expect((await send(randomUUID())).status).toBe(409);
+    const next = randomUUID();
+    expect((await send(next)).status).toBe(200);
     expect((await http("/api/web/v1/live?sessionId=s")).json()).toMatchObject({
       status: "running",
-      sendEnabled: false,
+      sendEnabled: true,
       stopEnabled: true,
     });
     const stopId = randomUUID();
@@ -5415,7 +5627,7 @@ describe("WebAccessService loopback security boundary", () => {
       body: { ...body, requestId: stopId, bootId, expectedRevision: 4, turnId: "turn" },
     });
     expect(stopped.status).toBe(200);
-    expect(control.outcomeFences.blocks("s", "send")).toBe(true);
+    expect(control.receiptObservation.get(original)).toBeDefined();
 
     clock.mockReturnValue(fence.createdAt + SESSION_OUTCOME_GRACE_MS);
     cookie = "";
@@ -5446,10 +5658,11 @@ describe("WebAccessService loopback security boundary", () => {
     const abandoned = await abandon();
     expect(abandoned.status).toBe(200);
     expect(abandoned.json()).toEqual({ abandoned: true });
-    expect(control.outcomeFences.get(original)).toBeUndefined();
+    expect(control.receiptObservation.get(original)).toBeUndefined();
     expect((await send()).status).toBe(409);
     expect(operations()).toEqual([
       { operation: "send", requestId: original },
+      { operation: "send", requestId: next },
       { operation: "stop", requestId: stopId },
     ]);
     expect((await http("/api/web/v1/live?sessionId=s")).json().sendEnabled).toBe(true);
@@ -5478,7 +5691,7 @@ describe("WebAccessService loopback security boundary", () => {
     }
     expect((await http("/api/web/v1/live?sessionId=s")).json().sendEnabled).toBe(true);
   });
-  it("keeps the fence when the browser disconnects before a late acknowledgement", async () => {
+  it("keeps tracking only the lost request when a late acknowledgement misses the browser", async () => {
     await bootstrap();
     await pair(true);
     // Client close only confirms the local socket closed. Wait for the server
@@ -5498,13 +5711,16 @@ describe("WebAccessService loopback security boundary", () => {
       return result;
     });
     let finish!: (value: unknown) => void;
-    runtime.mockImplementation(async (p) =>
-      (p as { operation: string }).operation === "send"
-        ? new Promise((resolve) => {
-            finish = resolve;
-          })
-        : { runtimeBootId: "r", revision: 4, status: "idle", sendEnabled: true },
-    );
+    runtime.mockImplementation(async (p) => {
+      const { operation, requestId } = p as { operation: string; requestId?: string };
+      if (operation === "send")
+        return requestId === "lost"
+          ? new Promise((resolve) => {
+              finish = resolve;
+            })
+          : { accepted: true, requestId };
+      return { runtimeBootId: "r", revision: 4, status: "idle", sendEnabled: true };
+    });
     const req = request({
       hostname: "127.0.0.1",
       port,
@@ -5530,21 +5746,22 @@ describe("WebAccessService loopback security boundary", () => {
     await disconnected;
     finish({ accepted: true });
     const live = await http("/api/web/v1/live?sessionId=s");
-    expect(live.json()).toMatchObject({ status: "idle", sendEnabled: false });
-    const next = await http("/api/web/v1/send", {
-      method: "POST",
-      body: {
-        sessionId: "s",
-        text: "x",
-        requestId: "new",
-        bootId,
-        expectedRevision: 4,
-      },
-    });
-    expect(next.status).toBe(409);
+    expect(live.json()).toMatchObject({ status: "idle", sendEnabled: true });
+    const send = (requestId: string) =>
+      http("/api/web/v1/send", {
+        method: "POST",
+        body: { sessionId: "s", text: "x", requestId, bootId, expectedRevision: 4 },
+      });
+    const duplicate = await send("lost");
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.json()).toMatchObject({ controlOutcome: "unknown" });
+    expect((await send("new")).status).toBe(200);
     expect(
-      runtime.mock.calls.filter(([p]) => (p as { operation: string }).operation === "send"),
-    ).toHaveLength(1);
+      runtime.mock.calls
+        .map(([p]) => p as { operation: string; requestId?: string })
+        .filter((p) => p.operation === "send")
+        .map((p) => p.requestId),
+    ).toEqual(["lost", "new"]);
   });
   it("limits local acceptance controls to one session and rejects remote configuration", async () => {
     await service.shutdown();

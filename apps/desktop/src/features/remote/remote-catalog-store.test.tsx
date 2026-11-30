@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   RemoteCatalog,
@@ -414,6 +415,105 @@ describe("remote catalog and history isolation", () => {
     const { result } = renderHook(useRemoteCatalogEntries);
     expect(result.current.sessions[0].remote?.online).toBe(false);
     await expect(readRemoteHistory(session, "uncached-page")).rejects.toThrow("REMOTE_OFFLINE");
+  });
+
+  it("caps 300 large pages across hosts by bytes and evicts the oldest", async () => {
+    useRemoteStore.setState({ snapshot: snapshot([host(), host("host-b")]) });
+    await Promise.all([refreshRemoteCatalog("host-a", true), refreshRemoteCatalog("host-b", true)]);
+    const pageContent = "界".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3));
+    const largePage = {
+      events: Array.from({ length: 3 }, (_, index) => ({
+        ...page.events[0],
+        id: `event-${index}`,
+        content: pageContent,
+      })),
+      warnings: ["synthetic-history-warning"],
+    };
+    const inputs = Array.from({ length: 300 }, (_, index) => {
+      const source =
+        index % 2 === 0
+          ? session
+          : {
+              ...session,
+              id: remoteRecordId("host-b", session.remote.original_id),
+              remote: { ...session.remote, host_id: "host-b" },
+            };
+      const cursor = `cursor-${index.toString().padStart(3, "0")}`;
+      const key = JSON.stringify([source.remote.host_id, source.remote.original_id, cursor]);
+      return { source, cursor, key };
+    });
+    request.mockResolvedValue(largePage);
+    for (const { source, cursor } of inputs) await readRemoteHistory(source, cursor);
+
+    useRemoteStore.setState({
+      snapshot: snapshot([host("host-a", "offline"), host("host-b", "offline")]),
+    });
+    request.mockClear();
+    const reads = await Promise.allSettled(
+      inputs.map(({ source, cursor }) => readRemoteHistory(source, cursor)),
+    );
+    const encoder = new TextEncoder();
+    const pageBytes = encoder.encode(JSON.stringify(largePage)).byteLength;
+    const entryBytes = pageBytes + encoder.encode(inputs[0]!.key).byteLength;
+    const retainedCount = Math.floor(SESSION_HISTORY_LIMITS.cacheBytes / entryBytes);
+    const firstRetained = inputs.length - retainedCount;
+    expect(reads.map(({ status }) => status)).toEqual(
+      inputs.map((_, index) => (index < firstRetained ? "rejected" : "fulfilled")),
+    );
+    const retainedBytes = reads.reduce((bytes, read, index) => {
+      if (read.status === "rejected") {
+        expect(read.reason).toMatchObject({ message: "REMOTE_OFFLINE" });
+        return bytes;
+      }
+      return (
+        bytes +
+        encoder.encode(inputs[index]!.key).byteLength +
+        encoder.encode(JSON.stringify(read.value)).byteLength
+      );
+    }, 0);
+    expect(retainedBytes).toBeLessThanOrEqual(SESSION_HISTORY_LIMITS.cacheBytes);
+    expect(retainedBytes + entryBytes).toBeGreaterThan(SESSION_HISTORY_LIMITS.cacheBytes);
+    expect(request).not.toHaveBeenCalled();
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index)!;
+      expect([key, localStorage.getItem(key)].join(" ")).not.toMatch(/host-[ab]|remote:/);
+    }
+
+    useRemoteStore.setState({ snapshot: snapshot([host(), host("host-b")]) });
+    request.mockResolvedValueOnce({ ...catalog, catalogVersion, sessions: [] });
+    await refreshRemoteCatalog("host-b", true);
+    request.mockResolvedValueOnce(largePage);
+    await readRemoteHistory(session, "cursor-new");
+
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    const oldestRemaining = inputs.slice(firstRetained).find(({ source }) => source === session)!;
+    await expect(readRemoteHistory(session, oldestRemaining.cursor)).resolves.toEqual(largePage);
+  });
+
+  it("lets newer pages use space freed by replacing entries at the same cursor", async () => {
+    await refreshRemoteCatalog("host-a", true);
+    const largePage = {
+      events: Array.from({ length: 3 }, (_, index) => ({
+        ...page.events[0],
+        id: `event-${index}`,
+        content: "x".repeat(SESSION_MESSAGE_LIMITS.bytes),
+      })),
+      warnings: [],
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(largePage)).byteLength;
+    const pages = Math.floor(SESSION_HISTORY_LIMITS.cacheBytes / (bytes + 128));
+    request.mockResolvedValue(largePage);
+    for (let index = 0; index < pages; index++) {
+      await readRemoteHistory(session, `cursor-${index}`);
+    }
+    request.mockResolvedValueOnce(page);
+    await readRemoteHistory(session, "cursor-0");
+    await readRemoteHistory(session, "new-page");
+
+    useRemoteStore.setState({ snapshot: snapshot([host("host-a", "offline")]) });
+    await expect(readRemoteHistory(session, "cursor-0")).resolves.toEqual(page);
+    await expect(readRemoteHistory(session, "cursor-1")).resolves.toEqual(largePage);
+    await expect(readRemoteHistory(session, "new-page")).resolves.toEqual(largePage);
   });
 
   it.each(["removed", "metadata"])(

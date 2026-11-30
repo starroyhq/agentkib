@@ -2,6 +2,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { api } from "@/core/api";
 import { DEFAULT_SESSION_PAGE_SIZE } from "@/core/session-history";
+import { SESSION_HISTORY_LIMITS } from "@agentkib/runtime-protocol";
 import type { ConversationReadState } from "@agentkib/web-client";
 import type { RemoteCatalog, RemoteConnection } from "@/core/remote-types";
 import type { ConversationEventPage, ConversationSessionSummary } from "@/core/types";
@@ -27,7 +28,18 @@ const epochs = new Map<string, number>();
 const pending = new Map<string, Promise<void>>();
 const retryAt = new Map<string, number>();
 const failures = new Map<string, number>();
-const history = new Map<string, ConversationEventPage>();
+interface CachedHistoryPage {
+  hostId: string;
+  sessionId: string;
+  page: ConversationEventPage;
+  bytes: number;
+}
+
+const history = new Map<string, CachedHistoryPage>();
+const historyEncoder = new TextEncoder();
+let historyBytes = 0;
+// Bound the per-entry overhead for empty or very small pages as well.
+const historyPageLimit = 200;
 const blocked = new Set([
   "revoked",
   "sharing-disabled",
@@ -41,6 +53,35 @@ const historyKey = (host: string, id: string, cursor?: string) =>
   JSON.stringify([host, id, cursor ?? null]);
 export const remoteRecordId = (host: string, id: string) => `remote:${JSON.stringify([host, id])}`;
 
+function removeHistoryPage(key: string): void {
+  const entry = history.get(key);
+  if (!entry) return;
+  history.delete(key);
+  historyBytes -= entry.bytes;
+}
+
+function cacheHistoryPage(
+  key: string,
+  hostId: string,
+  sessionId: string,
+  page: ConversationEventPage,
+) {
+  const bytes =
+    historyEncoder.encode(key).byteLength + historyEncoder.encode(JSON.stringify(page)).byteLength;
+  removeHistoryPage(key);
+  if (bytes > SESSION_HISTORY_LIMITS.cacheBytes) return;
+  for (const oldest of history.keys()) {
+    if (
+      historyBytes + bytes <= SESSION_HISTORY_LIMITS.cacheBytes &&
+      history.size < historyPageLimit
+    )
+      break;
+    removeHistoryPage(oldest);
+  }
+  history.set(key, { hostId, sessionId, page, bytes });
+  historyBytes += bytes;
+}
+
 function connection(id: string) {
   return useRemoteStore.getState().snapshot?.connections.find((host) => host.id === id);
 }
@@ -51,8 +92,7 @@ export function invalidateRemoteHost(id: string) {
   epochs.set(id, (epochs.get(id) ?? 0) + 1);
   retryAt.delete(id);
   failures.delete(id);
-  for (const key of history.keys())
-    if ((JSON.parse(key) as string[])[0] === id) history.delete(key);
+  for (const [key, entry] of history) if (entry.hostId === id) removeHistoryPage(key);
   useRemoteCatalogStore.setState((state) => {
     const catalogs = { ...state.catalogs };
     const errors = { ...state.errors };
@@ -105,10 +145,9 @@ export async function refreshRemoteCatalog(id: string, force = false): Promise<v
             .filter((session) => session.availability === "readable")
             .map((session) => session.id),
         );
-        for (const key of history.keys()) {
-          const [hostId, sessionId] = JSON.parse(key) as string[];
-          if (hostId === id && !readable.has(sessionId)) {
-            history.delete(key);
+        for (const [key, entry] of history) {
+          if (entry.hostId === id && !readable.has(entry.sessionId)) {
+            removeHistoryPage(key);
             removedHistory = true;
           }
         }
@@ -160,7 +199,7 @@ export async function readRemoteHistory(session: ConversationSessionSummary, cur
   const key = historyKey(source.host_id, source.original_id, cursor);
   if (host?.status !== "online") {
     const cached = history.get(key);
-    if (cached) return cached;
+    if (cached) return cached.page;
     throw new Error("REMOTE_OFFLINE");
   }
   const epoch = epochs.get(source.host_id) ?? 0;
@@ -177,9 +216,7 @@ export async function readRemoteHistory(session: ConversationSessionSummary, cur
     if (epoch !== (epochs.get(source.host_id) ?? 0) || !retained(connection(source.host_id)))
       throw new Error("REMOTE_REVOKED");
     if (!stillReadable()) throw new Error("REMOTE_SESSION_NOT_FOUND");
-    // Bound controller-only memory; no transcript or remote path is persisted.
-    if (history.size >= 200) history.delete(history.keys().next().value!);
-    history.set(key, result);
+    cacheHistoryPage(key, source.host_id, source.original_id, result);
     return result;
   } catch (error) {
     if (denied.test(String(error)) && epoch === (epochs.get(source.host_id) ?? 0))

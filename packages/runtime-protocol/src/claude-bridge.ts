@@ -84,6 +84,8 @@ export const CLAUDE_BRIDGE_PATHS = {
  *   input joined its existing turn, independently of the command's queue receipt.
  * - `terminal-transcript-history`: the host gets durable history from the transcript and live tools
  *   from events, so the plugin may leave the snapshot's message and tool previews empty.
+ * - `input-message-ids`: an input result may return its native transcript UUID as `messageId`
+ *   with the original `inputRequestId`. It is distinct from the engine turn ID.
  */
 export const CLAUDE_BRIDGE_FEATURES = [
   "lead-tools",
@@ -99,6 +101,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "terminal-handover",
   "terminal-transcript-history",
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+  "input-message-ids",
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
@@ -114,9 +117,14 @@ const PROJECT_AGENT_FEATURES: ReadonlySet<string> = new Set([
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ]);
 
-export function claudeBridgeFeatures(projectAgent: boolean): string[] {
+export function claudeBridgeFeatures(
+  projectAgent: boolean,
+  clientFeatures?: readonly string[],
+): string[] {
   return CLAUDE_BRIDGE_FEATURES.filter(
-    (feature) => projectAgent || !PROJECT_AGENT_FEATURES.has(feature),
+    (feature) =>
+      (projectAgent || !PROJECT_AGENT_FEATURES.has(feature)) &&
+      (feature !== "input-message-ids" || clientFeatures?.includes(feature) === true),
   );
 }
 

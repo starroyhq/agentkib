@@ -37,8 +37,12 @@ export function projectClaudeManagedLiveSource(
 }
 
 export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
+  const unconfirmedItemIds = state.work
+    .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
+    .map((item) => item.id);
   return {
     available: true,
+    ...(unconfirmedItemIds.length ? { unconfirmedItemIds } : {}),
     revision: state.revision,
     paused: state.paused,
     requiresResume: state.paused,

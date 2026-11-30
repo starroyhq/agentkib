@@ -132,16 +132,18 @@ describe("managed Claude authentication failures", () => {
     other.frame(failedResult("API Error: 500 overloaded", 500));
     expect(other.snapshot()).toMatchObject({
       status: "idle",
+      sendEnabled: true,
       lastOutcome: "failed",
       reason: "Claude turn failed: API Error: 500 overloaded",
     });
     expect(other.retireRequested).toBe(false);
-
+    // A sub-agent's rejected request does not make the main turn's failure an auth failure.
     const sub = running();
     sub.frame(rejection(invalidKey, 401, "toolu_agent"));
     sub.frame(failedResult("API Error: 500", 500));
     expect(sub.snapshot()).toMatchObject({
       status: "idle",
+      sendEnabled: true,
       lastOutcome: "failed",
       reason: "Claude turn failed: API Error: 500",
     });

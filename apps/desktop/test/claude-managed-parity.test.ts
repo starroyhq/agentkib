@@ -138,12 +138,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
        ...(['effort-models','stage-next-settings'].includes(process.env.PARITY_MODE)?[{value:'fixture-low-model',displayName:'Low effort fixture',supportedEffortLevels:['low']}]:[])]),commands:[{name:'fixture-skill',description:'Project fixture'},{name:'not-installed'}],
     current_permission_mode:startupPermission}:{}}}),frame.request.subtype==='initialize'?Number(process.env.PARITY_INIT_DELAY):0);
  } else if(frame.type==='user') {
-  if(mode.startsWith('steer-exit') && frame.priority) {
+  if(mode==='completed-opener-steer-exit' && frame.priority) {
    lifecycle(frame.uuid,'queued');
-   if(mode==='steer-exit') {
-    result([firstSteerTurn]);
-    lifecycle(firstSteerTurn,'completed');
-   }
+   result([firstSteerTurn]);
+   lifecycle(firstSteerTurn,'completed');
    finishWithoutResult(frame.uuid);
    return;
   }
@@ -159,7 +157,30 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    finishWithoutResult(frame.uuid);
    return;
   }
-  const steering = mode==='steer' || mode==='steer-rollover' || mode.startsWith('steer-exit');
+  if(mode==='completed-opener-steer-exit') {
+   lifecycle(frame.uuid,'queued');
+   firstSteerTurn=frame.uuid;
+   lifecycle(frame.uuid,'started');
+   return;
+  }
+  const steering = mode==='steer' || mode==='steer-rollover';
+  if(mode==='steer-exit') {
+   lifecycle(frame.uuid,'queued');
+   if(!frame.priority) {
+    lifecycle(frame.uuid,'started');
+    return;
+   }
+   const gate = process.env.PARITY_RESULT_GATE+'.'+frame.uuid;
+   const exit = () => {
+    if(!fs.existsSync(gate)) return;
+    watcher.close();
+    process.stdout.end();
+   };
+   const watcher = fs.watch(require('node:path').dirname(gate),{persistent:false},exit);
+   fs.writeFileSync(gate+'.ready','ready');
+   exit();
+   return;
+  }
   if(steering) {
    lifecycle(frame.uuid,'queued');
    if(!frame.priority) {
@@ -3253,7 +3274,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "reconciles a queued opener and an unstarted steer separately after writer exit",
       async () => {
         const exited = deferred<void>();
-        const f = fixture("2.1.332", 0, "steer-exit-with-open-opener", (live) => {
+        const f = fixture("2.1.332", 0, "steer-exit", (live) => {
           if (live.reason === "control-outcome-unconfirmed") exited.resolve();
         });
         const { sessionId } = await create(f.owner);
@@ -3331,7 +3352,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "retains the accepted %s until reconciliation when its opener finishes before exit",
       async (operation) => {
         const exited = deferred<void>();
-        const f = fixture("2.1.332", 0, "steer-exit", (live) => {
+        const f = fixture("2.1.332", 0, "completed-opener-steer-exit", (live) => {
           if (live.reason === "control-outcome-unconfirmed") exited.resolve();
         });
         const { sessionId } = await create(f.owner);

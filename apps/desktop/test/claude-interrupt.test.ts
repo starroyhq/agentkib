@@ -199,8 +199,10 @@ describe("stopping a managed Claude turn with interrupt", () => {
     });
     expect(state.snapshot()).toMatchObject({
       status: "idle",
+      sendEnabled: true,
       lastOutcome: "failed",
-      terminalResult: { turnId: turn, success: false },
+      reason: "Claude turn failed: unknown execution error",
+      terminalResult: { turnId: turn, success: false, subtype: "error_during_execution" },
     });
   });
 });

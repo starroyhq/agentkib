@@ -226,23 +226,24 @@ describe("a managed Claude turn that meets the usage limit", () => {
     expect(state.usageLimit).toMatchObject({ resetsAt: resetsAt * 1000, kind: "weekly" });
   });
 
-  it("settles a native 500 without inheriting a sub-agent's limit or an allowed event", () => {
+  it("does not classify an ordinary failed turn as an account limit", () => {
     const sub = running();
     sub.frame(rejection(info(resetsAt), "toolu_agent"));
     const other = running();
+    // An allowed event says nothing about this turn.
     other.frame({
       type: "rate_limit_event",
       rate_limit_info: info(resetsAt, "five_hour", "allowed"),
     });
     for (const state of [sub, other]) {
       state.frame(limitedResult({ api_error_status: 500, result: "API Error: 500" }));
-      expect(state.usageLimit).toBeNull();
       expect(state.snapshot()).toMatchObject({
         status: "idle",
         sendEnabled: true,
-        reason: "Claude turn failed: API Error: 500",
         lastOutcome: "failed",
+        reason: "Claude turn failed: API Error: 500",
       });
+      expect(state.usageLimit).toBeNull();
     }
   });
 });

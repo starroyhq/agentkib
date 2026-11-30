@@ -17,6 +17,7 @@ import { dictionaries } from "@/features/conversation/i18n";
 import { sessionCopyForSurface, sessionReason } from "@/features/conversation/session-copy";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import { useSessionResourceDraft } from "../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("@/features/conversation/web-session-context", () => ({
   useSession: vi.fn(),
@@ -73,7 +74,15 @@ beforeEach(() => {
     online: true,
     controlReady: true,
   } as unknown as ReturnType<typeof useSession>;
-  sessionMock.mockImplementation(() => state);
+  sessionMock.mockImplementation(() => ({
+    ...state,
+    resourceDraft: useSessionResourceDraft(
+      state.client,
+      state.access,
+      state.selected,
+      state.current?.workspace_id,
+    ),
+  }));
 });
 afterEach(() => {
   cleanup();
@@ -469,11 +478,12 @@ describe("Codex composer", () => {
   it("sends opaque host resource IDs and never exposes the control to a legacy credential", async () => {
     const fullAccess = {
       ...state.access!,
-      device: { ...state.access!.device!, accessMode: "full" as const },
+      device: { ...state.access!.device!, id: "device", send: true, accessMode: "full" as const },
     };
     state = {
       ...state,
       access: fullAccess,
+      current: { ...state.current!, workspace_id: "workspace" },
       capabilities: {
         ...state.capabilities!,
         features: {

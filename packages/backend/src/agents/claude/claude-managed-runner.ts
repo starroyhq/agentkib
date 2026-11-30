@@ -76,6 +76,7 @@ import {
 import {
   MAX_LINE,
   MAX_TEXT,
+  claudeAssistantSnapshot,
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
@@ -84,6 +85,7 @@ import {
   type JsonObject,
 } from "./claude-managed-io";
 import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
+import { ClaudeStreamBlocks, type ClaudeBlockScopeProof } from "./claude-block-identity";
 
 export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
 export { normalizeObservedPermissionMode } from "./claude-runner-options";
@@ -200,6 +202,8 @@ export type ClaudeRunnerOptions = {
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
+  /** Fresh proof from the last verified history source, independent of control admission. */
+  blockScope?: () => Promise<ClaudeBlockScopeProof | undefined>;
   /** Persist cleanup proof before an undispatched startup publishes a retryable state. */
   onUndispatchedStartup?: (proof: ClaudeStartupCleanupProof) => void;
   /** `claude --version` output; only used to explain a failure when the CLI is newer than verified. */
@@ -901,7 +905,7 @@ export class ClaudeRunnerState {
     this.revision++;
   }
 
-  frame(frame: unknown): JsonObject | null {
+  frame(frame: unknown, verifiedTextIndex?: number): JsonObject | null {
     if (!object(frame) || typeof frame.type !== "string")
       throw new Error("Claude frame missing type");
     this.finalizedTextBlocks = [];
@@ -1036,11 +1040,12 @@ export class ClaudeRunnerState {
             this.#observeWorkerBlock(block);
           }
         if (hasText && nativeId && Array.isArray(blocks)) {
-          const textBlocks = finalizeClaudeTextBlocks(blocks, nativeId, frame.message?.id, {
+          const preview = {
             messageId: this.streamMessageId,
             activeIndex: this.activeTextBlockIndex,
             blocks: this.textBlocks,
-          });
+          };
+          const textBlocks = finalizeClaudeTextBlocks(frame, nativeId, preview, verifiedTextIndex);
           this.finalizedTextBlocks = textBlocks;
           for (const block of textBlocks)
             if (!block.temporaryId) this.#appendOutputText(block.text);
@@ -1983,6 +1988,7 @@ export class ClaudeManagedRunnerProcess {
   #firstUserItem?: Record<string, unknown>;
   #firstReplyItem?: Record<string, unknown>;
   #subagentEpoch = randomUUID();
+  readonly #blockEvidence = new ClaudeStreamBlocks();
 
   constructor(
     readonly workspace: string,
@@ -2722,6 +2728,7 @@ export class ClaudeManagedRunnerProcess {
     }
     this.#child = child;
     this.#subagentEpoch = randomUUID();
+    this.#blockEvidence.reset();
     try {
       this.#tree =
         child.ownedProcessTree ??
@@ -2944,9 +2951,18 @@ export class ClaudeManagedRunnerProcess {
         const previousItemId = this.state.streamItemId;
         const previousItemText = this.state.streamItemText;
         const origin = frameOrigin(frame);
+        const blockScope = this.options.blockScope;
+        if (frame.type === "assistant") {
+          const proof = this.#blockEvidence.observe(frame, previousTurnId, blockScope);
+          if (proof) {
+            await proof;
+            if (!this.#acceptsFrames(child)) return;
+          }
+        }
+        const verifiedText = this.#blockEvidence.confirm(frame, previousTurnId, 0, "text");
         let response: JsonObject | null;
         try {
-          response = inbound(() => this.state.frame(frame));
+          response = inbound(() => this.state.frame(frame, verifiedText?.index));
           if (this.#interruptEnded && this.state.interrupting === null) this.#interruptEnded();
         } finally {
           this.#logDiagnostics();
@@ -3020,6 +3036,14 @@ export class ClaudeManagedRunnerProcess {
         }
         if (frame.type === "system" && frame.subtype === "commands_changed")
           this.#commands = projectCommands(frame.commands);
+        if (frame.type !== "assistant") {
+          // A streamed message can itself start an autonomous turn.
+          const proof = this.#blockEvidence.observe(frame, this.state.turnId, blockScope);
+          if (proof) {
+            await proof;
+            if (!this.#acceptsFrames(child)) return;
+          }
+        }
         const conversationItems = this.#conversationItems(frame);
         const live = this.state.snapshot();
         const itemId = this.state.streamItemId;
@@ -3032,37 +3056,15 @@ export class ClaudeManagedRunnerProcess {
           ? { cli_output: true as const }
           : {};
         if (frame.type === "assistant" && hasFinalizedText) {
-          const ordered = [
-            ...this.state.finalizedTextBlocks.map((block) => {
-              const clipped = truncateUtf8(block.text);
-              return {
-                index: block.index,
-                previousId: block.temporaryId,
-                item: {
-                  id: block.id,
-                  kind: "agent-message",
-                  turn_id: this.state.turnId,
-                  content: clipped.content,
-                  attachment_count: 0,
-                  truncated: clipped.truncated,
-                  ephemeral: false,
-                  ...cliOutput,
-                } satisfies Record<string, unknown>,
-              };
-            }),
-            ...conversationItems.map(({ index, item }) => ({ index, previousId: "", item })),
-          ].sort((left, right) => left.index - right.index);
           this.#emit(
             "snapshot",
-            {
-              items: ordered.map(({ item }) => item),
-              replaceItemIds: [
-                ...ordered.flatMap(({ previousId, item }) =>
-                  previousId ? [previousId, String(item.id)] : [String(item.id)],
-                ),
-              ],
-              completeItems: false,
-            },
+            claudeAssistantSnapshot(
+              this.state.finalizedTextBlocks,
+              conversationItems,
+              this.state.turnId,
+              cliOutput,
+              (index) => this.#blockEvidence.confirm(frame, this.state.turnId, index, "text"),
+            ),
             live,
           );
         } else {
@@ -3093,17 +3095,13 @@ export class ClaudeManagedRunnerProcess {
           itemText.startsWith(previousItemText) &&
           itemText.length > previousItemText.length
         ) {
-          this.#emit(
-            "text-delta",
-            {
-              itemId,
-              turnId: this.state.turnId,
-              text: itemText.slice(previousItemText.length),
-              offset: previousItemText.length,
-              ephemeral: itemId.startsWith("live:"),
-            },
-            live,
+          const delta = this.#blockEvidence.textDeltaPayload(
+            frame,
+            { id: itemId, text: itemText, turnId: this.state.turnId },
+            previousItemText.length,
+            !!this.options.blockScope,
           );
+          this.#emit("text-delta", delta, live);
         }
         if (
           frame.type === "assistant" &&
@@ -3115,13 +3113,10 @@ export class ClaudeManagedRunnerProcess {
           this.#emit(
             "item-upsert",
             {
-              id: itemId,
-              kind: "agent-message",
-              turn_id: this.state.turnId,
-              content: itemText,
-              attachment_count: 0,
-              truncated: false,
-              ephemeral: itemId.startsWith("live:"),
+              ...this.#blockEvidence.textUpsertPayload(
+                { id: itemId, text: itemText, turnId: this.state.turnId },
+                !!blockScope,
+              ),
               ...cliOutput,
             },
             live,
@@ -3343,7 +3338,7 @@ export class ClaudeManagedRunnerProcess {
         }
       }
     } else if (frame.type === "assistant") {
-      for (const block of blocks) {
+      for (const [index, block] of blocks.entries()) {
         const id = typeof block?.id === "string" ? block.id : "";
         if (block?.type !== "tool_use" || !id || id.length > 256) continue;
         // Tools of an interrupted turn never report a result; the oldest make way.
@@ -3353,6 +3348,7 @@ export class ClaudeManagedRunnerProcess {
             this.#toolItems.delete(oldest);
             this.#toolInputs.delete(oldest);
           }
+        const identity = this.#blockEvidence.confirm(frame, this.state.turnId, index, "tool-use");
         const item: Record<string, unknown> = {
           id,
           kind: "tool-summary",
@@ -3361,6 +3357,7 @@ export class ClaudeManagedRunnerProcess {
           tool_status: "running",
           attachment_count: 0,
           truncated: false,
+          ...(identity && { block_identity: identity }),
         };
         const detail = claudeToolDetail(
           typeof block.name === "string" ? block.name : "",
@@ -3383,7 +3380,7 @@ export class ClaudeManagedRunnerProcess {
             ? projectSessionPlanProgress(this.state.turnId, todoWriteSteps(block.input.todos))
             : undefined;
         this.#toolInputs.set(id, { input: compactClaudeInput(block.input), plan });
-        items.push({ index: blocks.indexOf(block), item });
+        items.push({ index, item });
       }
     }
     return items;

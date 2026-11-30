@@ -59,6 +59,16 @@ SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.r
 
 Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接已核实的原生输入 UUID。用它把流式文字预览与原生历史对齐，保留尚未落盘的后缀。`null` 清除关联，写操作继续使用 `turnId`。工具预览在会话流上继续使用 `claude-follower-tool:<原生工具调用 ID>`，由现有的 `removedItemIds` 撤销。客户端可以将标有 `ephemeral` 的预览和同一原生调用合并显示，保留已落盘的记录。撤销预览时只删除前缀 ID，不删除原生 ID 或轮次。
 
+## 托管会话正文块
+
+`live.blockIdentityProjection: true` 可出现在详情实时状态或会话流。支持该字段的客户端在 `executionMode: "claude-managed"` 时显示逐块预览，省略聚合的 `streamText`。字段缺失时沿用原来的聚合预览。主机继续在会话流协议 v2 提供 `streamText` 和现有的行 ID、增量偏移与删除标记。配对协议的最低版本维持不变，仍受支持的旧 Web、桌面和手机可忽略新增字段。
+
+历史事件、快照行、`item-upsert` 和 `text-delta` 可带 `block_identity`。对象由当前运行时的转录代别名、这一代内的消息别名、从零开始的内容块位置和块种类组成。同一身份的原生行替换预览，已确认的行以原生历史为准。缺字段时沿用旧对账；实时预览的显式 `null` 表示证据不足，识别此字段的客户端撤回对应预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-block-identity.json)
+
+历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
+
+出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

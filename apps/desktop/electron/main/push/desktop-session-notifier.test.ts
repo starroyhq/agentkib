@@ -35,6 +35,7 @@ function fixture() {
   };
   const state = {
     enabled: true,
+    permitted: true,
     watching: undefined as string | undefined,
     deliver: true,
     workerResults: false,
@@ -46,6 +47,7 @@ function fixture() {
   const notifier = new DesktopSessionNotifier({
     platform,
     enabled: () => state.enabled,
+    permitted: () => state.permitted,
     delivery: () => state.deliver,
     workerResults: () => state.workerResults,
     workerStatus,
@@ -94,6 +96,28 @@ it("dismisses confirmed interaction clearance and retains the card when evidence
   expect(platform.dismiss).not.toHaveBeenCalled();
   await notifier.observeInteractions("session", { approval: [] });
   expect(platform.dismiss).toHaveBeenCalledExactlyOnceWith("session");
+});
+
+it("keeps delivered and pending cards while permission is unconfirmed", async () => {
+  const { notifier, platform, state } = fixture();
+  const first = session("awaiting-approval");
+  const second = session("waiting-input", { id: "another" });
+  await notifier.update([first, second]);
+  await notifier.observeInteractions(first.id, { approval: ["a"] });
+  expect(platform.show).toHaveBeenCalledOnce();
+
+  state.permitted = false;
+  await notifier.refresh();
+  await notifier.observeInteractions(second.id, { question: ["q"] });
+  expect(platform.dismiss).not.toHaveBeenCalled();
+  expect(platform.show).toHaveBeenCalledOnce();
+
+  state.permitted = true;
+  await notifier.refresh();
+  expect(platform.show.mock.calls.map(([notice]) => notice.sessionId)).toEqual([
+    first.id,
+    second.id,
+  ]);
 });
 
 it("waits for a fresh result, then clears only the matching acknowledgement", async () => {

@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mergeNativeCoverage, type ConversationEvent } from "@agentkib/conversation-state";
+import {
+  createConversationStore,
+  mergeNativeCoverage,
+  type ConversationEvent,
+  type SessionStreamEvent,
+} from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import {
   afterCatalogMutation,
   nextCatalogActivityVersion,
@@ -52,6 +58,192 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it("keeps an unproved delta relative to its original wire item for older clients", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "running", turnId: "fixture-turn" };
+    const native = { id: "previous-reply", kind: "agent-message", content: "Prior native answer." };
+    const preview = {
+      id: "preview",
+      kind: "agent-message",
+      turn_id: live.turnId,
+      content: "New",
+      ephemeral: true,
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text",
+      },
+    };
+    const { hub, notify } = createHub(async () => ({
+      live,
+      items: [native, preview],
+      completeItems: false,
+    }));
+    const subscription = await hub.subscribe(sessionId);
+    const delta = {
+      itemId: preview.id,
+      turnId: live.turnId,
+      offset: preview.content.length,
+      text: " text",
+      ephemeral: true,
+      block_identity: null,
+    };
+    const aggregate = { ...live, streamText: "Prior native answer. New text" };
+    hub.publish(sessionId, "text-delta", delta, aggregate);
+    await vi.advanceTimersByTimeAsync(20);
+
+    const client = createConversationStore(sessionId);
+    const withoutIdentity = (event: unknown): SessionStreamEvent =>
+      JSON.parse(
+        JSON.stringify(event, (key, value) => (key === "block_identity" ? undefined : value)),
+      );
+    for (const event of [...subscription.events, ...notify.mock.calls.map(([event]) => event)])
+      client.dispatch(withoutIdentity(event));
+    expect(client.getSnapshot().items.map(({ content }) => content)).toEqual([
+      "Prior native answer.",
+      "New text",
+    ]);
+
+    hub.publish(sessionId, "snapshot", { live, items: [native], completeItems: true });
+    notify.mockClear();
+    hub.publish(sessionId, "text-delta", delta, aggregate);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
+    vi.useFakeTimers();
+    const live = {
+      sessionId: "session",
+      status: "running",
+      turnId: "fixture-turn",
+      blockIdentityProjection: true,
+    };
+    const provisional = {
+      id: "old-preview",
+      kind: "agent-message",
+      content: "Synthetic old preview",
+      ephemeral: true,
+      turn_id: live.turnId,
+      block_identity: {
+        scope: "a".repeat(22),
+        message: "b".repeat(22),
+        index: 0,
+        kind: "text",
+      },
+    };
+    const authoritative = {
+      ...provisional,
+      id: "new-native",
+      content: "Synthetic replacement",
+      ephemeral: false,
+      block_identity: { ...provisional.block_identity, scope: "c".repeat(22) },
+    };
+    const read = vi.fn().mockResolvedValue({ live, items: [provisional], completeItems: false });
+    const { hub, notify } = createHub(read);
+    const subscription = await hub.subscribe(live.sessionId);
+    expect(subscription.events[0]?.payload).not.toHaveProperty("blockSourceScope");
+    read.mockResolvedValue({
+      live,
+      items: [authoritative],
+      completeItems: false,
+      blockSourceScope: authoritative.block_identity.scope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.calls[0]?.[0].payload).toMatchObject({
+      items: [authoritative],
+      removedItemIds: [provisional.id],
+      blockSourceScope: authoritative.block_identity.scope,
+    });
+  });
+
+  it("drops old blockless preview text on a new verified native snapshot", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "running", turnId: "turn" };
+    const originalScope = "a".repeat(22);
+    const newScope = "b".repeat(22);
+    const original = {
+      id: "reused",
+      turn_id: live.turnId,
+      kind: "agent-message",
+      content: "Current text, followed by obsolete live text",
+      ephemeral: true,
+    };
+    const unrelated = { ...original, id: "old-only" };
+    const current = { ...original, content: "Current text", ephemeral: false };
+    const read = vi.fn().mockResolvedValue({
+      live,
+      items: [original, unrelated],
+      completeItems: false,
+      blockSourceScope: originalScope,
+    });
+    const { hub, notify } = createHub(read);
+    const subscription = await hub.subscribe(sessionId);
+    expect(subscription.events[0]?.payload.items).toEqual([original, unrelated]);
+    read.mockResolvedValue({
+      live,
+      items: [current],
+      completeItems: false,
+      blockSourceScope: newScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      items: [current],
+      blockSourceScope: newScope,
+    });
+  });
+
+  it("stamps an empty native snapshot and does not carry its removals into a new bounded scope", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, status: "idle", blockIdentityProjection: true };
+    const initialScope = "c".repeat(22);
+    const oldScope = "a".repeat(22);
+    const newScope = "b".repeat(22);
+    const old = { id: "reused-native", turn_id: "reused-turn", kind: "agent-message" };
+    const replacement = { id: "new-tail", turn_id: "new-turn", kind: "agent-message" };
+    const previewId = "claude-follower-tool:fixture";
+    const page = (scope: string, events: unknown[], next_cursor: string | null = null) => ({
+      live,
+      ...snapshotHistoryFromPage({ events, next_cursor, block_source_scope: scope }, "", sessionId),
+    });
+    const read = vi.fn().mockResolvedValue(page(initialScope, [old]));
+    const { hub, notify } = createHub(read);
+    const initial = await hub.subscribe(sessionId);
+    expect(initial.events[0]?.payload.blockSourceScope).toBe(initialScope);
+    read.mockResolvedValue(page(oldScope, []));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      blockSourceScope: oldScope,
+      items: [],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: false,
+      removedItemIds: [old.id],
+      removedTurnIds: [old.turn_id],
+    });
+
+    hub.publish(sessionId, "snapshot", {
+      live,
+      items: [],
+      replaceItemIds: [previewId],
+      completeItems: false,
+    });
+    expect(notify.mock.lastCall?.[0].payload).not.toHaveProperty("blockSourceScope");
+    expect(notify.mock.lastCall?.[0].payload.removedItemIds).toContain(previewId);
+    read.mockResolvedValue(page(newScope, [replacement], "older-native"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      blockSourceScope: newScope,
+      items: [replacement],
+      preserveItemsOutsideCoverage: true,
+      removedItemIds: [previewId],
+      removedTurnIds: [],
+    });
+  });
+
   it("shares one catalog baseline and coalesces known sessions without reading the catalog again", async () => {
     vi.useFakeTimers();
     const workers = Array.from({ length: 5 }, (_, index) => ({

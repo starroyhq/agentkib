@@ -1434,7 +1434,7 @@ export class TypeScriptBackend {
           this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
-        this.#remoteAgent = new RemoteAgent(
+        this.#remoteAgent = RemoteAgent.open(
           dataDir,
           store,
           this.#sessions,
@@ -1447,7 +1447,7 @@ export class TypeScriptBackend {
         this.#historySearch.refresh();
         return Promise.all([
           this.#mcpHub.start(),
-          this.#remoteAgent.start(),
+          this.#remoteAgent?.start(),
           this.#historySearch.enabled() ? undefined : this.#historySearch.clear(),
         ]);
       });
@@ -1540,7 +1540,14 @@ export class TypeScriptBackend {
     if (method === RUNTIME_METHODS.agentToolsStatus)
       return this.#agentTools!.snapshot(params.force === true);
     if (method === RUNTIME_METHODS.agentToolExecute) return this.#agentTools!.execute(params);
-    if (method === RUNTIME_METHODS.remoteRequest) return this.#remoteAgent!.request(params);
+    if (method === RUNTIME_METHODS.remoteRequest) {
+      if (this.#remoteAgent) return this.#remoteAgent.request(params);
+      throw new RpcFault(
+        REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        "AgentKib command failed",
+        { detail: REMOTE_ERROR_CODES.runtimeUnavailable, stage: "not-dispatched" },
+      );
+    }
     if (method === RUNTIME_METHODS.saveRemoteGateway) {
       const request = parameters(z.object({ input: z.unknown() }), params);
       return this.#remoteGateways!.save(request.input);

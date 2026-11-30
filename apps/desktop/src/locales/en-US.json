@@ -129,6 +129,7 @@
   "sessions.processFailed": "{{count}} failed",
   "sessions.recordTime": "Record time",
   "sessions.partialTurn": "Incomplete turn · available records shown",
+  "remote.error.unavailable": "Computer connections unavailable",
   "remote.error.pairing": "The pairing code is invalid, expired, or already used. Generate a new code on the other computer and try again.",
   "remote.error.offline": "Cannot reach the other computer. Check its address, local network connection, and sharing settings.",
   "remote.error.disconnected": "The connection is closed. Reconnect to the other computer.",

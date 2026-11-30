@@ -1108,11 +1108,7 @@ describe("desktop embedded conversation", () => {
                     },
                   ],
                   policies: [],
-                  permissionModes: [
-                    { id: "default" },
-                    { id: "acceptEdits" },
-                    { id: "auto" },
-                  ],
+                  permissionModes: [{ id: "default" }, { id: "acceptEdits" }, { id: "auto" }],
                 },
                 writable: {
                   model: { available: true },
@@ -1247,11 +1243,7 @@ describe("desktop embedded conversation", () => {
                     },
                   ],
                   policies: [],
-                  permissionModes: [
-                    { id: "default" },
-                    { id: "acceptEdits" },
-                    { id: "auto" },
-                  ],
+                  permissionModes: [{ id: "default" }, { id: "acceptEdits" }, { id: "auto" }],
                 },
                 writable: {
                   model: { available: true },

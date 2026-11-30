@@ -8,6 +8,7 @@ import {
 } from "../../managed-ledger";
 
 import { sessionCommandKind } from "../../sessions/session-state";
+import { claudeCommandFingerprintInput, validClaudeDeviceId } from "./claude-host-state";
 
 export function claudeCommandKind(evidence: Record<string, unknown> | null) {
   const operation = evidence?.operation;
@@ -45,8 +46,27 @@ export function recordClaudeControlPreflightRefusal(
   value: Record<string, any>,
   reason: string,
 ): Record<string, unknown> | undefined {
+  const hostMutation =
+    [
+      "settings",
+      "queue-add",
+      "queue-update",
+      "queue-delete",
+      "queue-reorder",
+      "queue-steer",
+      "queue-pause",
+      "queue-resume",
+    ].includes(value.operation) &&
+    reason === "session-managed-by-another-runtime" &&
+    value.runtimeBootId === bootId &&
+    value.experimentalEnabled === true &&
+    Number.isSafeInteger(value.expectedRevision) &&
+    value.expectedRevision >= 0 &&
+    validClaudeDeviceId(value.deviceId) &&
+    typeof value.requestId === "string" &&
+    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.requestId);
   const turnPreflight =
-    (value.operation === "steer" || value.operation === "stop") &&
+    ["steer", "stop", "approve", "answer"].includes(value.operation) &&
     [
       "session-runner-unavailable",
       "session-unavailable",
@@ -56,6 +76,7 @@ export function recordClaudeControlPreflightRefusal(
       "unsupported-Claude-version",
     ].includes(reason);
   if (
+    !hostMutation &&
     !turnPreflight &&
     (!["send", "steer", "stop", "approve", "answer"].includes(value.operation) ||
       ![
@@ -82,7 +103,8 @@ export function recordClaudeControlPreflightRefusal(
   const logical = { ...value };
   delete logical.runtimeBootId;
   delete logical.schedulePermitId;
-  const receipt = admitControlReceipt(dataDir, value.requestId, stableJson(logical));
+  const fingerprint = hostMutation ? claudeCommandFingerprintInput(value) : stableJson(logical);
+  const receipt = admitControlReceipt(dataDir, value.requestId, fingerprint);
   if (receipt.previous) return receipt.previous;
   const claimed = receipt.claim(id, value.deviceId, {
     operation: value.operation,

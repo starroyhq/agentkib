@@ -785,7 +785,23 @@ export class ClaudeManagedReadOwner {
     const run = async () =>
       ["send", "steer", "stop", "approve", "answer"].includes(name)
         ? operation(value, id)
-        : this.#requestLocked(name, () => operation(value, id), id);
+        : this.#requestLocked(name, () => operation(value, id), id).catch((error: unknown) => {
+            if (
+              id &&
+              error instanceof Error &&
+              error.message === "session-managed-by-another-runtime"
+            ) {
+              const refusal = recordClaudeControlPreflightRefusal(
+                this.dataDir,
+                this.bootId,
+                id,
+                value,
+                error.message,
+              );
+              if (refusal) return refusal;
+            }
+            throw error;
+          });
     if (!id) return run();
     if (name === "reconcile")
       return this.#reconciliation.run(id, stableJson(value), () => this.#serializeSession(id, run));
@@ -1009,7 +1025,12 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
-    if (value.expectedRevision !== live.revision) throw new Error("stale-Claude-revision");
+    if (
+      operation === "stop"
+        ? value.turnId !== live.turnId || value.expectedRevision > Number(live.revision)
+        : value.expectedRevision !== live.revision
+    )
+      throw new Error("stale-Claude-revision");
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
       await this.#requestLocked(operation, () => undefined, id);
       record = this.#load(id);
@@ -1147,14 +1168,12 @@ export class ClaudeManagedReadOwner {
     const previousSnapshot = structuredClone(record.snapshot);
     record.snapshot = { ...live, status: "outcome-unknown" };
     this.#save(record);
-    const turnControl = operation === "steer" || operation === "stop";
     let dispatched = false;
     let nativeAccepted = false;
     const dispatchInput = () => {
       receipt.dispatch();
       dispatched = true;
     };
-    if (operation !== "send" && !turnControl) dispatchInput();
     let runner = existingRunner;
     if (!runner) {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
@@ -1255,6 +1274,7 @@ export class ClaudeManagedReadOwner {
             value.turnId,
             value.decision,
             runner.snapshot().revision,
+            dispatchInput,
           );
           break;
         case "answer":
@@ -1265,6 +1285,7 @@ export class ClaudeManagedReadOwner {
             value.answers,
             runner.snapshot().revision,
             value.answerNotes,
+            dispatchInput,
           );
           break;
         default:
@@ -1307,11 +1328,11 @@ export class ClaudeManagedReadOwner {
       }
       const unknown =
         nativeAccepted ||
-        (turnControl
-          ? dispatched
-          : (operation === "send" && dispatched) ||
-            ((dispatched || !(error instanceof ClaudeUndispatchedError)) &&
-              current?.snapshot.status === "outcome-unknown"));
+        dispatched ||
+        (operation === "send" &&
+          !(error instanceof ClaudeUndispatchedError) &&
+          current?.snapshot.status === "outcome-unknown");
+      const reason = error instanceof Error ? error.message : String(error);
       const result = {
         accepted: false,
         completed: false,
@@ -1319,7 +1340,10 @@ export class ClaudeManagedReadOwner {
         sessionId: id,
         runtimeBootId: this.bootId,
         controlOutcome: unknown ? "unknown" : "not-dispatched",
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          operation === "stop" && !dispatched && reason === "stale Claude turn"
+            ? "stale-Claude-revision"
+            : reason,
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
       if (!unknown) receipt.finish(result);

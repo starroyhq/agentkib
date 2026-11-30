@@ -4258,6 +4258,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           name: "Cannot steal",
         }),
       ).rejects.toThrow("session-managed-by-another-runtime");
+      for (const operation of ["settings", "queue-add"] as const) {
+        const requestId = randomUUID();
+        const deviceId = "browser-device-b";
+        const request = {
+          operation,
+          sessionId: id,
+          requestId,
+          deviceId,
+          runtimeBootId: second.bootId,
+          expectedRevision: 0,
+          experimentalEnabled: true,
+          ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Cannot steal" }),
+        };
+        const reply = await second.request(request);
+        expect(reply).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          requestId,
+          error: "session-managed-by-another-runtime",
+        });
+        expect(await second.request(request)).toEqual(reply);
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+          operation,
+          requestId,
+        });
+      }
       expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(id)).toEqual(original);
     });
 

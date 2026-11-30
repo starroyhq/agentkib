@@ -7735,7 +7735,13 @@ export class WebAccessService {
         if (
           !snapshot?.runtimeBootId ||
           (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
-          (!claudeReplay && snapshot.revision !== body.expectedRevision)
+          (!claudeReplay &&
+            !(
+              operation === "stop" &&
+              snapshot.executionMode === "claude-managed" &&
+              Number(body.expectedRevision) < Number(snapshot.revision)
+            ) &&
+            snapshot.revision !== body.expectedRevision)
         ) {
           if (approvalAudit && snapshot?.runtimeBootId)
             void this.recordExpiredApproval(

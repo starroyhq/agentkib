@@ -275,6 +275,13 @@ export class SessionScopeShadow {
       .then((reply) => this.#reply(key, pending, reply));
   }
 
+  cancel(key: object): void {
+    const pending = this.#pending.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.#pending.delete(key);
+  }
+
   #runtimeBoot(): string | undefined {
     try {
       const runtime = this.options.runtime();
@@ -343,8 +350,7 @@ export class SessionScopeShadow {
   #finish(key: object, outcome: ShadowScopeOutcome, refusal?: Refusal): void {
     const pending = this.#pending.get(key);
     if (!pending) return;
-    clearTimeout(pending.timer);
-    this.#pending.delete(key);
+    this.cancel(key);
     this.#record(pending.operation, pending.authority.tier, outcome, refusal);
   }
 

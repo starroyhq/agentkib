@@ -10,6 +10,13 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `Scoped capability compatibility for paired devices with a workspace allowlist.` | 逐项授权设备的 `GET /managed/capabilities` 和 `GET /codex/capabilities` 统一使用原有核权及回包，范围外的已知 Codex 会话仍返回 HTTP 200 和置灰能力。 | 依赖这一回包显示控件的已配对旧 Web 和手机。 | 最低受支持的 Web 和手机版本均能将能力读取的 403 `workspace_not_authorized` 显示为全部置灰后，切到带声明的读取并移除两道结构测试的例外。若逐项授权档位先退役，一并删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-scope-routes.test.ts` | `approveLegacyBrowser` | 用旧浏览器配对形状核对回包，包含旧手机依赖的空终止流。 | 仍支持连接的旧配对记录和旧手机 | 确认支持范围内的客户端不再依赖旧流握手后移除该夹具。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyBytes` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyCharacters` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
@@ -95,6 +102,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject new keys in the host envelope.` | 共享后台未声明目录展示或归属证明能力时，移除各自的主机标记，保留原目录请求。主机与旧后台配合时，远程读仍逐次发出。 | 未声明相应能力的受支持共享后台 | 所有受支持的共享后台都能读取两个标记并经混合版本回归确认后移除。 |
 | `packages/runtime-protocol/src/peer-payload.ts` | `legacyEventKinds037` | 对端未声明可解析的事件时，只发 0.37 能读的历史行，保留原分页游标。 | 仍受支持且未声明历史能力的桌面对端，含 0.37 | 所有受支持的控制端均为历史请求声明事件清单，且经混合版本分页测试确认无需无声明格式后移除。 |
 | `packages/backend/src/remote-tls.ts` | `LEGACY_HISTORY_ERROR_CODES` | 已配对电脑的 TLS v1 历史失败保留旧 `error`，细分原因通过可选的 `reason` 传递。 | 支持 TLS v1 的新旧桌面，含 0.36.4 及更早客户端 | 新的桌面协议主版本直接登记细分错误，且所有支持的对端都已迁出 TLS v1 后，移除旧线码和配对映射。 |
+| `packages/backend/src/remote-tls.ts` | `A legacy listener rejects the unknown begin operation` | 把旧共享端拒绝 `pair-begin` 的两个线码投影为「需要更新」。已配对读取与撤销继续使用原有线码。 | 仍支持与 0.37 及更早的共享端继续使用已有授权 | 所有支持的共享端都认识 `pair-begin` 后删除旧拒绝映射。 |
+| `packages/backend/src/remote-agent.ts` | `Reject legacy pairing without affecting the stored grant.` | 明确拒绝旧桌面的新配对请求，沿用现有证书授权和已配对操作。 | 仍支持与使用旧 `pair` 的桌面交换 TLS v1 帧 | 不再需要识别只会旧配对的桌面后移除专用拒绝分支，继续拒绝未知操作。 |
+| `apps/desktop/test/remote-peer-pairing-tls.test.ts` | `legacyFailure` | 通过 TLS 回环验证旧共享端拒绝新配对的两个线码。 | 仍支持与 0.37 及更早的共享端继续使用已有授权 | 移除旧拒绝映射时同步移除这两组兼容用例。 |
 | `apps/desktop/test/remote-tls-native.test.ts` | `readLegacyPeerFrame` | 用 TLS v1 原始响应帧核对旧桌面消费的历史和目录错误字段。 | 仍需和 TLS v1 旧客户端互通的版本 | 不再支持 TLS v1 旧客户端时，随宿主的旧线码映射移除此夹具。 |
 | `packages/backend/src/remote-agent.ts` | `legacyCatalogResponse` | 对未声明 `ifCatalogVersion` 的目录请求保留完整的无版本回包。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 所有受支持的控制端均发送版本协商字段，且混合版本验收通过后移除此分支。 |
 | `apps/desktop/test/remote-read-state.test.ts` | `legacyReply` | 未协商目录版本时保留原目录形状，并由 0.37 控制端解析器验证。 | 不发送 `ifCatalogVersion` 的桌面对端，含 0.37 | 全部受支持的控制端均发送版本协商字段，混合版本验收通过后移除此夹具。 |

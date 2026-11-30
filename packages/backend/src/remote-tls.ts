@@ -46,7 +46,13 @@ const CATALOG_LIMIT_FRAME = {
   error: "limit",
   reason: REMOTE_ERROR_CODES.responseTooLarge,
 } as const;
-const PAIRING_EXPORTER_LABEL = "agentkib-pairing-v1";
+const PAIRING_ERRORS = new Set<string>([
+  REMOTE_ERROR_CODES.peerPairingUpdateRequired,
+  REMOTE_ERROR_CODES.peerPairingMismatch,
+  REMOTE_ERROR_CODES.peerPairingAttemptsExhausted,
+  REMOTE_ERROR_CODES.peerPairingTimedOut,
+  REMOTE_ERROR_CODES.peerPairingWrongCode,
+]);
 const TRANSCRIPT_WIRE_CODES: readonly string[] = [
   REMOTE_ERROR_CODES.transcriptCursorInvalid,
   REMOTE_ERROR_CODES.transcriptCursorStale,
@@ -74,12 +80,11 @@ export type RemoteTlsIdentity = {
   clientOptions: ConnectionOptions;
 };
 
-export type RemoteExchange = { result: unknown; peerId: string; verification: string };
+export type RemoteExchange = { result: unknown; peerId: string };
 /** Registers a synchronous guard and replaces it if the handler retries a read. */
 export type RemoteTlsWriteGuard = (validate: () => void) => void;
 export type RemoteTlsRequestHandler = (
   peerId: string,
-  verification: string,
   request: Record<string, unknown>,
   signal: AbortSignal,
   guardWrite?: RemoteTlsWriteGuard,
@@ -182,7 +187,13 @@ export async function exchangeRemotePeer(
   });
   const cancel = () => socket.destroy(new Error("REMOTE_DISCONNECTED"));
   options.signal?.addEventListener("abort", cancel, { once: true });
-  socket.setTimeout(10_000, () => socket.destroy(new Error("REMOTE_OFFLINE")));
+  const startingPairing = body.op === "pair-begin";
+  const pairing = startingPairing || body.op === "pair-finish";
+  let timedOut = false;
+  socket.setTimeout(10_000, () => {
+    timedOut = true;
+    socket.destroy(new Error("REMOTE_OFFLINE"));
+  });
   try {
     await waitForSecureConnection(socket);
     const peerCertificate = socket.getPeerCertificate(true).raw;
@@ -190,13 +201,16 @@ export async function exchangeRemotePeer(
       throw new Error("missing device certificate");
     const peerId = createHash("sha256").update(peerCertificate).digest("hex");
     if (pin !== null && pin !== peerId) throw new Error("REMOTE_IDENTITY_CHANGED");
-    const exporter = socket.exportKeyingMaterial(32, PAIRING_EXPORTER_LABEL, Buffer.alloc(0));
-    const verification = pairingVerification(exporter, identity.id, peerId);
     await writeFrame(socket, { version: PROTOCOL_VERSION, request: body }, MAX_REQUEST);
     const response = await readFrame(socket, MAX_FRAME);
     if (!isObject(response) || response.version !== PROTOCOL_VERSION)
       throw new Error("REMOTE_PROTOCOL_MISMATCH");
     if (typeof response.error === "string") {
+      // A legacy listener rejects the unknown begin operation with one of its v1 errors.
+      if (startingPairing && (response.error === "revoked" || response.error === "request-failed"))
+        throw new Error(REMOTE_ERROR_CODES.peerPairingUpdateRequired);
+      if ((pairing || body.op === "pair") && PAIRING_ERRORS.has(response.error))
+        throw new Error(response.error);
       if (body.op === "catalog") {
         if (response.error === "limit" && response.reason === REMOTE_ERROR_CODES.responseTooLarge)
           throw new Error("REMOTE_CATALOG_TOO_LARGE");
@@ -208,8 +222,9 @@ export async function exchangeRemotePeer(
       );
     }
     if (!("result" in response)) throw new Error("REMOTE_REQUEST_FAILED");
-    return { result: response.result, peerId, verification };
+    return { result: response.result, peerId };
   } catch (error) {
+    if (pairing && timedOut) throw new Error(REMOTE_ERROR_CODES.peerPairingTimedOut);
     if (
       error instanceof Error &&
       (/^(REMOTE_|TRANSCRIPT_)/.test(error.message) ||
@@ -247,8 +262,6 @@ export async function listenRemoteAgent(
       return;
     }
     const peerId = createHash("sha256").update(certificate).digest("hex");
-    const exporter = socket.exportKeyingMaterial(32, PAIRING_EXPORTER_LABEL, Buffer.alloc(0));
-    const verification = pairingVerification(exporter, peerId, identity.id);
     const abort = new AbortController();
     active.set(socket, { peerId, abort });
     socket.setTimeout(10_000, () => socket.destroy(new Error("request timed out")));
@@ -266,7 +279,7 @@ export async function listenRemoteAgent(
         if (!isObject(frame) || frame.version !== PROTOCOL_VERSION || !isObject(frame.request))
           throw new Error("unsupported protocol");
         operation = frame.request.op;
-        result = await handle(peerId, verification, frame.request, abort.signal, (validate) => {
+        result = await handle(peerId, frame.request, abort.signal, (validate) => {
           validateBeforeWrite = validate;
         });
       } catch (error) {
@@ -619,12 +632,6 @@ function isPrivateIPv4(host: string, allowLoopback: boolean): boolean {
   );
 }
 
-function pairingVerification(exporter: Buffer, client: string, server: string): string {
-  const digest = createHash("sha256").update(exporter).update(client).update(server).digest();
-  const value = digest.readUInt32BE(0) % 1_000_000;
-  return `${String(Math.floor(value / 1000)).padStart(3, "0")} ${String(value % 1000).padStart(3, "0")}`;
-}
-
 function waitForSecureConnection(socket: TLSSocket): Promise<void> {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -737,6 +744,7 @@ function wireError(error: unknown): string {
   if (error instanceof RemotePeerScopeError)
     return error.code === REMOTE_ERROR_CODES.historyReadFailed ? "request-failed" : error.code;
   const message = error instanceof Error ? error.message : "";
+  if (PAIRING_ERRORS.has(message)) return message;
   if (
     [
       REMOTE_ERROR_CODES.readStateConflictDetail,

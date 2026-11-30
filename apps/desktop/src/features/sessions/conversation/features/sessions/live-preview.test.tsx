@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render as renderUi, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as renderUi,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -22,7 +29,7 @@ import {
 import { LivePreview as DesktopLivePreview } from "../../desktop-live-preview";
 import { useDesktopSessionPlatform } from "../../session-platform";
 
-vi.mock("@/core/api", () => ({ api: { openExternal: vi.fn() } }));
+vi.mock("@/core/api", () => ({ api: { openExternal: vi.fn(), prepareLivePreview: vi.fn() } }));
 const copy = livePreviewCopy("en-US");
 const event = (content: string) => ({
   id: content,
@@ -197,6 +204,24 @@ describe("the desktop web preview", () => {
     );
     expect(frame).toHaveAttribute("referrerpolicy", "no-referrer");
     expect(screen.queryByRole("list")).not.toBeInTheDocument();
+  });
+  it("frames a main-process ticket in the packaged window and opens the original address externally", async () => {
+    const address = "http://localhost:5173/app";
+    const ticket = "app://live-preview/issued-ticket";
+    vi.stubGlobal("location", new URL("app://bundle/index.html"));
+    vi.mocked(api.prepareLivePreview).mockResolvedValueOnce(ticket);
+    prepare([address]);
+    render(<LivePreview />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "localhost:5173/app" }));
+    });
+    expect(api.prepareLivePreview).toHaveBeenCalledExactlyOnceWith(address);
+    expect(screen.getByTitle(copy.frame)).toHaveAttribute("src", ticket);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: copy.external }));
+    });
+    expect(api.openExternal).toHaveBeenCalledExactlyOnceWith(address);
   });
   it("retries a failed frame, opens in the browser and goes back to the list", async () => {
     prepare(["http://localhost:3000/"]);

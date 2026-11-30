@@ -1,4 +1,5 @@
 import type {
+  ConversationBlockIdentity,
   ConversationCompactionTrigger,
   ConversationEventKind,
   ConversationQuestionnaire,
@@ -19,6 +20,7 @@ export interface ConversationImageData {
 }
 export interface ConversationEvent {
   id: string;
+  block_identity?: ConversationBlockIdentity | null;
   /** Native protocols without item identity may expose a temporary live overlay. */
   ephemeral?: boolean;
   kind: ConversationEventKind;
@@ -55,4 +57,6 @@ export interface ConversationEventPage {
   events: ConversationEvent[];
   next_cursor?: string;
   warnings: string[];
+  /** Verified transcript generation, independent of the page's per-event identities. */
+  block_source_scope?: string;
 }

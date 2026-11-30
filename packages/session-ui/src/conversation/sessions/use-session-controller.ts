@@ -11,6 +11,9 @@ import {
 import { warmSessionAuthority } from "../../warm-session-stream";
 import {
   createEarlierSessionHistory,
+  recordRefreshedHistory,
+  historyBeforeRefresh,
+  isOlderSourcePage,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -69,8 +72,11 @@ import {
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
+  mergeOpeningHistory,
   mergeOrderedPersistedHistory,
   removePersistedOverlays,
+  retainHistoryForSource,
+  observeNativeHistorySource,
   mergeNativeCoverage,
   hasAppliedNewerHistory,
   type NativeCoverage,
@@ -1306,60 +1312,50 @@ export function useSessionController<Words extends ControllerWords>(
               // A newer latest read owns its whole projection, not only its
               // cursor. A newer earlier-page read does not supersede this latest.
               if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
+              const sameDelivery = delivered === liveDelivery.current;
+              const { changedSource, previousItems, direction } = historyBeforeRefresh(
+                coverage,
+                previous,
+                history,
+                sameDelivery,
+              );
               // Admission contention does not invalidate loaded history. A
               // bounded latest page can begin with a history-only tool result,
               // so a missing overlap cannot justify dropping earlier pages.
-              const merged = preserveHistory
-                ? {
-                    ...history,
-                    events: mergeOrderedPersistedHistory(
-                      previous?.events ?? [],
-                      history.events,
-                      coverage.historyPagination?.persisted.size ? "latest" : "older",
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
-                    warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),
-                  }
-                : mergeLatestPage(previous, history);
+              const merged =
+                preserveHistory || changedSource
+                  ? {
+                      ...history,
+                      events: mergeOrderedPersistedHistory(
+                        previousItems,
+                        history.events,
+                        direction,
+                        nativeCoverage.current.preserveItemsOutsideCoverage,
+                      ),
+                      warnings: mergeLatestHistoryWarnings(previous?.warnings, history.warnings),
+                    }
+                  : mergeLatestPage(previous && { ...previous, events: previousItems }, history);
               // A read started before a native update must not replace its newer
               // item content or drop a reply appended while that read was pending.
-              const result =
-                delivered !== liveDelivery.current && previous
-                  ? {
-                      ...merged,
-                      events: mergeConversationItems(
-                        merged.events,
-                        removePersistedOverlays(
-                          previous.events,
-                          history.events,
-                          nativeCoverage.current.preserveItemsOutsideCoverage,
-                        ),
-                      ),
-                    }
-                  : {
-                      ...merged,
-                      events: mergeConversationItems(
-                        merged.events,
-                        removePersistedOverlays(
-                          previous?.events.filter((item) => item.ephemeral) ?? [],
-                          history.events,
-                          nativeCoverage.current.preserveItemsOutsideCoverage,
-                        ),
-                      ),
-                    };
-              const retainedIds = new Set(result.events.map((item) => item.id));
-              // Keep the old continuation when its displayed raw rows survive.
-              // A disjoint/empty refresh can still replace static history, but
-              // it must discard coverage for rows it removed at the same time.
-              if (
-                previous?.events.some(
-                  (item) =>
-                    coverage.historyPagination?.persisted.has(item.id) && !retainedIds.has(item.id),
-                )
-              )
-                coverage.historyPagination = createHistoryPagination();
-              const pagination = (coverage.historyPagination ??= createHistoryPagination());
-              const nextCursor = recordLatestHistoryPage(pagination, history, attempt.id);
+              const result = {
+                ...merged,
+                events: mergeConversationItems(
+                  merged.events,
+                  removePersistedOverlays(
+                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
+                    history.events,
+                    coverage.preserveItemsOutsideCoverage,
+                  ),
+                ),
+              };
+              const nextCursor = recordRefreshedHistory(
+                coverage,
+                previous,
+                result,
+                history,
+                attempt.id,
+                sameDelivery,
+              );
               return {
                 ...result,
                 next_cursor: nextCursor,
@@ -1975,7 +1971,15 @@ export function useSessionController<Words extends ControllerWords>(
               const pagination = (nativeCoverage.current.historyPagination ??=
                 createHistoryPagination());
               const newerHistory = (pagination.latestReadOrder ?? 0) > attempt.id;
-              const nextCursor = recordLatestHistoryPage(pagination, history, attempt.id);
+              if (isOlderSourcePage(pagination, history, attempt)) return historyRead;
+              const replacedSource =
+                !newerHistory && observeNativeHistorySource(nativeCoverage.current, history);
+              const nextCursor = recordLatestHistoryPage(
+                pagination,
+                history,
+                attempt.id,
+                delivered === liveDelivery.current,
+              );
               completeHistoryRead(nativeCoverage.current, attempt);
               if (epoch === readinessEpoch.current)
                 setError(!!nativeCoverage.current.historyRecoveryFailed);
@@ -1983,18 +1987,13 @@ export function useSessionController<Words extends ControllerWords>(
                 ...(newerHistory && previous ? previous : history),
                 next_cursor: nextCursor,
                 events: mergeNativeCoverage(
-                  mergeConversationItems(
-                    mergeOrderedPersistedHistory(
-                      previous?.events ?? [],
-                      history.events,
-                      "older",
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
-                    removePersistedOverlays(
-                      previous?.events ?? [],
-                      history.events,
-                      nativeCoverage.current.preserveItemsOutsideCoverage,
-                    ),
+                  mergeOpeningHistory(
+                    replacedSource
+                      ? []
+                      : retainHistoryForSource(previous?.events ?? [], pagination),
+                    history.events,
+                    !newerHistory && delivered === liveDelivery.current,
+                    nativeCoverage.current.preserveItemsOutsideCoverage,
                   ),
                   nativeCoverage.current,
                 ),

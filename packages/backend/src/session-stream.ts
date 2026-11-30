@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   CLAUDE_FOLLOWER_TOOL_PREFIX,
   CONVERSATION_PROTOCOL_VERSION,
+  conversationBlockIdentity,
+  conversationBlockKey,
   nativeIdOfClaudeFollowerTool,
+  orderConversationBlocks,
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
@@ -10,6 +13,8 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
+import { bindNativeBlockRemovals, SessionBlockProjection } from "./session-block-projection";
+import type { SnapshotHistory } from "./session-snapshot-history";
 import {
   CATALOG_RECONCILE_MS,
   type CatalogContinuationUpdate,
@@ -31,10 +36,8 @@ const SNAPSHOT_INTERVAL_MS = 250;
 const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
 
-interface Snapshot {
+interface Snapshot extends SnapshotHistory {
   live: Record<string, unknown>;
-  items: Record<string, unknown>[];
-  completeItems: boolean;
   authoritativeTurnIds?: string[];
   stateOnly?: true;
 }
@@ -99,6 +102,8 @@ interface Source {
   pollFailures?: number;
   removedItemIds: Set<string>;
   removedTurnIds: Set<string>;
+  nativeRemovalScope?: string;
+  blocks: SessionBlockProjection;
   completeHistory?: CompleteHistoryCoverage;
   historyCacheEpoch?: string;
   pendingProgress?: {
@@ -282,7 +287,9 @@ export class SessionStreamHub {
       // The reconciliation may settle before the read awakened by its start installs a source.
       if (opening?.reconciliationLive)
         snapshot = { ...snapshot, live: { ...snapshot.live, ...opening.reconciliationLive } };
-      const initialItems = [...snapshot.items];
+      const blocks = new SessionBlockProjection(MAX_REMOVED_IDENTITIES);
+      const removedItemIds = new Set<string>();
+      const initialItems = blocks.project([], [...snapshot.items], removedItemIds);
       const retainedAll = this.#retainItems(initialItems);
       const completeItems = snapshot.completeItems && retainedAll;
       source = {
@@ -315,11 +322,14 @@ export class SessionStreamHub {
         ...(!sessionId && {
           catalog: new SessionCatalogStream(snapshot.live, scope, () => this.patchCatalog?.(null)),
         }),
-        removedItemIds: new Set(),
+        removedItemIds,
         removedTurnIds: new Set(),
+        nativeRemovalScope: snapshot.blockSourceScope,
+        blocks,
         ...(snapshot.completeItems && !retainedAll ? { historyCacheEpoch: randomUUID() } : {}),
       };
       this.#recordCompleteCoverage(source, snapshot.items, snapshot.completeItems, initialItems);
+      this.#boundRemoved(source);
       this.#sources.set(key, source);
       if (opening?.capabilitiesChanged) {
         opening.baseline = this.#event(
@@ -657,13 +667,18 @@ export class SessionStreamHub {
           if (complete && isString(item.turn_id) && !nativeToolIdOfPreview(item))
             source.removedTurnIds.add(item.turn_id);
         }
-      const items = complete
+      let items = complete
         ? []
         : source.snapshot.items.filter((item) => !replaceIds.has(String(item.id)));
       for (const item of incoming) {
         const index = items.findIndex((candidate) => candidate.id === item.id);
         if (index >= 0) items[index] = item;
         else items.push(item);
+        if (isString(item.id)) source.removedItemIds.delete(item.id);
+        if (isString(item.turn_id)) source.removedTurnIds.delete(item.turn_id);
+      }
+      items = source.blocks.project(previousItems, items, source.removedItemIds);
+      for (const item of items) {
         if (isString(item.id)) source.removedItemIds.delete(item.id);
         if (isString(item.turn_id)) source.removedTurnIds.delete(item.turn_id);
       }
@@ -690,11 +705,20 @@ export class SessionStreamHub {
       source.historyRevision += 1;
     }
     if (type === "item-upsert" && typeof payload.id === "string") {
+      const block = conversationBlockKey(payload);
+      if (payload.ephemeral === true && source.blocks.hasConfirmed(block)) return;
       source.historyRevision += 1;
-      const items = [...source.snapshot.items];
-      const index = items.findIndex((item) => item.id === payload.id);
-      if (index >= 0) items[index] = payload;
-      else items.push(payload);
+      const previous = source.snapshot.items;
+      const removedBefore = source.removedItemIds.size;
+      let items: Record<string, unknown>[];
+      if (block) {
+        items = source.blocks.project(previous, [...previous, payload], source.removedItemIds);
+      } else {
+        items = [...previous];
+        const index = items.findIndex((item) => item.id === payload.id);
+        if (index >= 0) items[index] = payload;
+        else items.push(payload);
+      }
       const retainedAll = this.#retainItems(items, source.completeHistory);
       source.snapshot = {
         ...source.snapshot,
@@ -704,6 +728,12 @@ export class SessionStreamHub {
       };
       source.removedItemIds.delete(payload.id);
       if (typeof payload.turn_id === "string") source.removedTurnIds.delete(payload.turn_id);
+      if (block && source.removedItemIds.size > removedBefore) {
+        this.#boundRemoved(source);
+        this.#append(sessionId, source, "snapshot", this.#snapshotPayload(source));
+        this.#broadcastLatest(source);
+        return;
+      }
     }
     this.#append(sessionId, source, type, payload);
     this.#broadcastLatest(source);
@@ -738,7 +768,12 @@ export class SessionStreamHub {
     const items = [...source.snapshot.items];
     const previousIndex = items.findIndex((item) => item.id === previousId);
     const targetIndex = items.findIndex((item) => item.id === itemId);
-    if (previousIndex >= 0) items[previousIndex] = replacement;
+    // An old stdout alias confirms the address, but cannot prove the original API index.
+    delete replacement.block_identity;
+    const native = items[targetIndex];
+    if (previousIndex >= 0)
+      items[previousIndex] =
+        native && native.ephemeral !== true && conversationBlockKey(native) ? native : replacement;
     if (targetIndex >= 0 && targetIndex !== previousIndex) items.splice(targetIndex, 1);
     const retainedAll = this.#retainItems(items, source.completeHistory);
     source.snapshot = {
@@ -972,6 +1007,14 @@ export class SessionStreamHub {
     const itemId = payload.itemId;
     const text = payload.text;
     const offset = payload.offset;
+    const identity =
+      payload.block_identity === undefined ? textItem?.block_identity : payload.block_identity;
+    const block = conversationBlockKey({ kind: "agent-message", block_identity: identity });
+    if (
+      source.blocks.hasConfirmed(block) ||
+      (identity === null && typeof itemId === "string" && source.removedItemIds.has(itemId))
+    )
+      return;
     if (typeof itemId === "string") source.removedItemIds.delete(itemId);
     if (typeof payload.turnId === "string") source.removedTurnIds.delete(payload.turnId);
     if (
@@ -992,9 +1035,15 @@ export class SessionStreamHub {
       return;
     }
 
-    const items = [...source.snapshot.items];
-    const existingIndex = items.findIndex((item) => item.id === itemId);
-    const existing = existingIndex >= 0 ? items[existingIndex] : undefined;
+    let items = [...source.snapshot.items];
+    const existingIndex = items.findIndex(
+      (item) => item.id === itemId || (block !== undefined && conversationBlockKey(item) === block),
+    );
+    const prior = existingIndex >= 0 ? items[existingIndex] : undefined;
+    const priorBlock = prior && conversationBlockKey(prior);
+    if (identity === null && priorBlock && prior?.ephemeral !== true) return;
+    const sameItem = prior && (priorBlock === block || (identity === null && prior.id === itemId));
+    const existing = sameItem ? prior : undefined;
     const content = typeof existing?.content === "string" ? existing.content : "";
     if (content.length !== offset) {
       // A history read can already contain bytes that arrived on the native
@@ -1005,6 +1054,18 @@ export class SessionStreamHub {
         content.startsWith(textItem.content)
       )
         return;
+      if (identity !== undefined && textItem?.id !== itemId) {
+        // A scoped block's offset cannot be recovered from the turn's aggregate text.
+        if (identity === null && existing?.ephemeral === true)
+          this.#publishSource(
+            sessionId,
+            source,
+            "item-upsert",
+            { ...existing, block_identity: null },
+            live,
+          );
+        return;
+      }
       this.#flushProgress(sessionId, source);
       const replacement =
         textItem?.id === itemId
@@ -1017,9 +1078,11 @@ export class SessionStreamHub {
               attachment_count: 0,
               truncated: false,
               ephemeral: payload.ephemeral === true,
+              ...(identity !== undefined && { block_identity: identity }),
             };
       if (existingIndex >= 0) items[existingIndex] = replacement;
       else items.push(replacement);
+      if (block) items = orderConversationBlocks(items);
       const retainedAll = this.#retainItems(items, source.completeHistory);
       source.snapshot = {
         ...source.snapshot,
@@ -1044,9 +1107,11 @@ export class SessionStreamHub {
       attachment_count: 0,
       truncated: textItem?.truncated ?? existing?.truncated ?? false,
       ephemeral: payload.ephemeral === true,
+      ...(identity !== undefined && { block_identity: identity }),
     };
     if (existingIndex >= 0) items[existingIndex] = item;
     else items.push(item);
+    if (block) items = orderConversationBlocks(items);
     const retainedAll = this.#retainItems(items, source.completeHistory);
     source.snapshot = {
       ...source.snapshot,
@@ -1064,6 +1129,11 @@ export class SessionStreamHub {
       pendingPayload?.itemId === itemId &&
       pendingPayload?.turnId === payload.turnId &&
       pendingPayload?.ephemeral === payload.ephemeral &&
+      conversationBlockKey({
+        kind: "agent-message",
+        block_identity: pendingPayload.block_identity,
+      }) === block &&
+      (pendingPayload.block_identity === null) === (identity === null) &&
       typeof pendingPayload.offset === "number" &&
       pendingPayload.offset + pendingText.length === offset;
     if (
@@ -1076,7 +1146,8 @@ export class SessionStreamHub {
     }
 
     if (pendingPayload) this.#flushProgress(sessionId, source);
-    this.#progressBatch(sessionId, source).text = payload;
+    this.#progressBatch(sessionId, source).text =
+      identity !== payload.block_identity ? { ...payload, block_identity: identity } : payload;
     if (Buffer.byteLength(text, "utf8") >= MAX_TEXT_BATCH_BYTES)
       this.#flushProgress(sessionId, source);
   }
@@ -1111,15 +1182,23 @@ export class SessionStreamHub {
 
   #reconcileSnapshot(source: Source, next: Snapshot): Snapshot {
     if (next.stateOnly) return { ...source.snapshot, live: next.live };
+    const blockScope = next.blockSourceScope;
+    const replacedSource =
+      blockScope && source.nativeRemovalScope && blockScope !== source.nativeRemovalScope;
+    // Native snapshots own a whole transcript generation, including previews
+    // without block IDs. A replacement cannot borrow an old live prefix.
+    const previousItems = replacedSource ? [] : source.snapshot.items;
+    bindNativeBlockRemovals(source, blockScope);
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;
-    const previous = new Map(source.snapshot.items.map((item) => [item.id, item]));
-    const items = next.items.map((item) => {
+    const previous = new Map(previousItems.map((item) => [item.id, item]));
+    let items = next.items.map((item) => {
       const live = previous.get(item.id);
       // A file can lag behind a live prefix even when no notification arrived
       // during this read. Verified native coverage still permits real rewrites.
       if (
         !covered.has(String(item.turn_id)) &&
+        (item.ephemeral === true || !conversationBlockKey(item)) &&
         next.live.status !== "idle" &&
         item.turn_id === next.live.turnId &&
         live?.ephemeral === true &&
@@ -1141,7 +1220,15 @@ export class SessionStreamHub {
       next.live.status !== "idle" && typeof next.live.transcriptTurnId === "string"
         ? next.live.transcriptTurnId
         : null;
-    for (const item of source.snapshot.items) {
+    for (const item of previousItems) {
+      const previewScope =
+        item.ephemeral === true && blockScope !== undefined
+          ? conversationBlockIdentity(item.block_identity)?.scope
+          : undefined;
+      if (previewScope && previewScope !== blockScope && isString(item.id)) {
+        source.removedItemIds.add(item.id);
+        continue;
+      }
       const nativeId = nativeToolIdOfPreview(item);
       if (nativeId && isString(item.id)) {
         nativeToolIds ??= new Set(next.items.filter(isNativeTool).map((item) => item.id));
@@ -1161,6 +1248,7 @@ export class SessionStreamHub {
       )
         items.push(item);
     }
+    items = source.blocks.project(previousItems, items, source.removedItemIds);
     const coveredIds = new Set(items.map((item) => item.id));
     let completeItems = next.completeItems;
     if (next.completeItems || covered.size) {
@@ -1189,7 +1277,7 @@ export class SessionStreamHub {
     if (!retainedAll) completeItems = false;
     this.#recordCompleteCoverage(source, next.items, next.completeItems, items);
     return {
-      live: next.live,
+      ...next,
       items,
       completeItems,
       authoritativeTurnIds: retainedCoverage(next.authoritativeTurnIds, next.items, items),
@@ -1306,6 +1394,9 @@ export class SessionStreamHub {
       ],
       removedItemIds: [...source.removedItemIds],
       removedTurnIds: [...source.removedTurnIds],
+      ...(source.snapshot.blockSourceScope && {
+        blockSourceScope: source.snapshot.blockSourceScope,
+      }),
       ...(source.historyCacheEpoch ? { historyCacheEpoch: source.historyCacheEpoch } : {}),
     };
   }

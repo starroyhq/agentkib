@@ -1,14 +1,28 @@
 import {
   createConversationStore,
+  createHistoryPagination,
+  applyHistoryPagination,
+  beginHistoryPagination,
+  historyPaginationCursor,
   groupConversationEvents,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
+  recordLatestHistoryPage,
+  reconcileHistoryCoverage,
+  rememberNativeBlockScopes,
+  retainHistoryForSource,
+  shouldRereadHistorySource,
+  type HistoryPaginationTicket,
   type ConversationEvent,
   type ConversationEventPage,
   type NativeCoverage,
   type SessionStreamEvent as ConversationStreamEvent,
 } from "@agentkib/conversation-state";
-import type { SessionStreamEvent } from "@agentkib/runtime-protocol";
+import {
+  conversationBlockSourceScope,
+  duplicateConversationBlocks,
+  type SessionStreamEvent,
+} from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import replay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
@@ -16,19 +30,24 @@ import replay from "../../../packages/runtime-protocol/test/fixtures/conversatio
 type Frame = Pick<SessionStreamEvent, "type" | "payload"> & { sessionId?: string };
 type Step =
   | { kind: "frame"; frame: Frame }
-  | { kind: "history"; page: ConversationEventPage }
+  | { kind: "history"; page: ConversationEventPage; older?: boolean; read?: number }
+  | { kind: "page-read"; cursor: string; read: number }
   | { kind: "resume"; after: number }
   | { kind: "select"; sessionId: string }
   | {
       kind: "check";
       items: Partial<ConversationEvent>[];
       segments?: Array<{ kind: string; ids: string[] }>;
+      cursor?: string;
+      historyReads?: number;
     };
 type Scenario = { name: string; sessionId: string; steps: Step[] };
 type ReadSnapshot = {
   live: Record<string, unknown>;
   items: Record<string, unknown>[];
   completeItems: boolean;
+  authoritativeTurnIds?: string[];
+  blockSourceScope?: string;
 };
 type Coverage = Omit<NativeCoverage, "items">;
 
@@ -40,6 +59,8 @@ function coverageOf(event: Extract<ConversationStreamEvent, { type: "snapshot" }
   const payload = event.payload;
   return {
     authoritativeTurnIds: payload.authoritativeTurnIds ?? [],
+    authoritativeBlockScopes: rememberNativeBlockScopes(undefined, payload.items ?? []),
+    snapshotBlockSourceScope: payload.blockSourceScope,
     removedTurnIds: payload.removedTurnIds ?? [],
     removedItemIds: payload.removedItemIds,
     preserveItemsOutsideCoverage: payload.preserveItemsOutsideCoverage,
@@ -58,9 +79,12 @@ it.each(replay.cases as Scenario[])(
     let store = createConversationStore(sessionId);
     let coverage = emptyCoverage();
     let history: ConversationEvent[] = [];
+    let pagination = createHistoryPagination();
+    const pageReads = new Map<number, HistoryPaginationTicket>();
     let subscription: string | undefined;
     const detachedEvents: SessionStreamEvent[] = [];
     let delivered: SessionStreamEvent[] = [];
+    let historyReads = 0;
     type Checkpoint = {
       state: ReturnType<typeof store.getSnapshot>;
       coverage: Coverage;
@@ -73,14 +97,29 @@ it.each(replay.cases as Scenario[])(
 
     const dispatch = (raw: SessionStreamEvent) => {
       const event = raw as ConversationStreamEvent;
+      if (event.type === "snapshot" && event.payload.items)
+        expect(duplicateConversationBlocks(event.payload.items)).toBe(0);
       const previous = store.getSnapshot();
       delivered.push(raw);
-      const next = store.dispatch(event);
+      const next = store.dispatch(event, pagination.nativeBlockScopes, pagination.blockSourceScope);
       expect(next.resyncRequired).toBeUndefined();
-      if (next !== previous && event.type === "snapshot") {
+      if (event.type === "snapshot") {
+        if (
+          shouldRereadHistorySource(
+            pagination,
+            event.payload.blockSourceScope,
+            next.blockSourceScope,
+          )
+        )
+          historyReads++;
+        const advertised = conversationBlockSourceScope(event.payload.blockSourceScope);
+        if (next.items === previous.items || (advertised && advertised !== next.blockSourceScope))
+          return;
         const updated = coverageOf(event);
-        if (updated.historyCacheEpoch && updated.historyCacheEpoch !== coverage.historyCacheEpoch)
+        if (updated.historyCacheEpoch && updated.historyCacheEpoch !== coverage.historyCacheEpoch) {
           history = [];
+          pagination = createHistoryPagination();
+        }
         coverage = updated;
       }
     };
@@ -133,10 +172,18 @@ it.each(replay.cases as Scenario[])(
                 live: payload.live as Record<string, unknown>,
                 items: [...omitted, ...items],
                 completeItems,
+                authoritativeTurnIds: payload.authoritativeTurnIds as string[] | undefined,
+                blockSourceScope: payload.blockSourceScope as string | undefined,
               };
               snapshots.set(sessionId, snapshot);
               if (subscription) {
-                hub.publish(sessionId, type, { ...payload, ...snapshot });
+                if (snapshot.blockSourceScope) {
+                  // A verified scope comes from the provider read, not from a push.
+                  await vi.advanceTimersByTimeAsync(250);
+                  expect(delivered.at(-1)?.payload.blockSourceScope).toBe(
+                    snapshot.blockSourceScope,
+                  );
+                } else hub.publish(sessionId, type, { ...payload, ...snapshot });
               } else {
                 const opened = await hub.subscribe(sessionId);
                 subscription = opened.subscriptionId;
@@ -155,9 +202,50 @@ it.each(replay.cases as Scenario[])(
             checkpoints.push({ state: store.getSnapshot(), coverage, delivered: delivered.length });
             break;
           }
-          case "history":
-            history = mergeOrderedPersistedHistory(history, step.page.events, "latest");
+          case "page-read": {
+            const ticket = beginHistoryPagination(pagination, step.cursor);
+            expect(ticket).toBeDefined();
+            pageReads.set(step.read, ticket!);
             break;
+          }
+          case "history": {
+            if (step.older) {
+              const ticket = pageReads.get(step.read!);
+              expect(ticket).toBeDefined();
+              pageReads.delete(step.read!);
+              if (applyHistoryPagination(pagination, ticket!, step.page))
+                history = mergeOrderedPersistedHistory(
+                  history,
+                  step.page.events,
+                  "older",
+                  false,
+                  ticket!.beforeItemIds,
+                  ticket!.afterItemIds,
+                );
+              break;
+            }
+            const previousSource = pagination.blockSourceScope;
+            recordLatestHistoryPage(pagination, step.page);
+            const nextCoverage = {
+              ...coverage,
+              historyPagination: pagination,
+              items: store.getSnapshot().items,
+            };
+            const replacedSource = reconcileHistoryCoverage(nextCoverage, previousSource);
+            coverage = nextCoverage;
+            history = mergeOrderedPersistedHistory(
+              replacedSource ? [] : retainHistoryForSource(history, pagination),
+              step.page.events,
+              "latest",
+            );
+            store.reconcileNativeBlockScopes(
+              pagination.nativeBlockScopes,
+              pagination.blockSourceScope,
+              replacedSource,
+            );
+            store.rememberNativeBlocks(step.page.events);
+            break;
+          }
           case "resume": {
             const checkpoint = checkpoints[step.after - 1];
             expect(checkpoint?.state.cursor).toEqual(expect.any(String));
@@ -182,15 +270,22 @@ it.each(replay.cases as Scenario[])(
             store = createConversationStore(sessionId);
             coverage = emptyCoverage();
             history = [];
+            pagination = createHistoryPagination();
+            pageReads.clear();
             delivered = [];
             checkpoints.length = 0;
             break;
           case "check": {
             const items = mergeNativeCoverage(history, {
               ...coverage,
+              historyPagination: pagination,
               items: store.getSnapshot().items,
             });
+            expect(duplicateConversationBlocks(items)).toBe(0);
             expect(items).toEqual(step.items.map((item) => expect.objectContaining(item)));
+            if (step.cursor !== undefined)
+              expect(historyPaginationCursor(pagination)).toBe(step.cursor);
+            if (step.historyReads !== undefined) expect(historyReads).toBe(step.historyReads);
             if (step.segments)
               expect(
                 groupConversationEvents(items).flatMap(({ segments }) =>

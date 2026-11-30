@@ -19,11 +19,18 @@ import { ApiError } from "@agentkib/web-client";
 import {
   subscribeSessionInvalidation,
   createHistoryPagination,
+  applyHistoryPagination,
+  beginHistoryPagination,
+  historyPaginationCursor,
+  mergeNativeCoverage,
+  mergeOrderedPersistedHistory,
   recordLatestHistoryPage,
   beginHistoryRead,
   completeHistoryRead,
   failHistoryRead,
+  duplicateConversationBlocks,
   groupConversationEvents,
+  type HistoryPaginationTicket,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
 import conversationBlockReplay from "../../../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
@@ -187,7 +194,8 @@ afterEach(() => {
 
 type BlockReplayStep =
   | { kind: "frame"; frame: { type: string; payload: unknown; sessionId?: string } }
-  | { kind: "history"; page: ConversationEventPage; read?: number }
+  | { kind: "history"; page: ConversationEventPage; read?: number; older?: boolean }
+  | { kind: "page-read"; cursor: string; read: number }
   | { kind: "resume"; after: number }
   | { kind: "select"; sessionId: string }
   | {
@@ -195,6 +203,7 @@ type BlockReplayStep =
       items: Array<Partial<ConversationEventPage["events"][number]> & { id: string }>;
       segments?: Array<{ kind: "event" | "process"; ids: string[] }>;
       cursor?: string;
+      historyReads?: number;
     };
 
 const blockReplay = conversationBlockReplay as {
@@ -218,13 +227,16 @@ describe("conversation block wire replay", () => {
     );
     let sessionId = fixture.sessionId;
     let frames: ReturnType<typeof envelope>[] = [];
+    let invalidationReads = 0;
     let cursor: string | undefined;
+    const pageReads = new Map<number, HistoryPaginationTicket>();
     const emitFrame = (frame: ReturnType<typeof envelope>) =>
       view.handlers.at(-1)!.event("session-event", JSON.stringify(frame));
 
     for (const step of fixture.steps) {
       switch (step.kind) {
         case "frame": {
+          const readsBeforeFrame = reads.length;
           const frame = {
             ...envelope(frames.length, step.frame.type, step.frame.payload),
             sessionId: step.frame.sessionId ?? sessionId,
@@ -235,9 +247,45 @@ describe("conversation block wire replay", () => {
             const accepted = emitFrame(frame);
             if (typeof accepted === "string") cursor = accepted;
           });
+          if (frame.type === "invalidate") invalidationReads += reads.length - readsBeforeFrame;
+          break;
+        }
+        case "page-read": {
+          const pagination = view.result.current.nativeCoverage.current.historyPagination!;
+          const ticket = beginHistoryPagination(pagination, step.cursor);
+          expect(ticket).toBeDefined();
+          pageReads.set(step.read, ticket!);
           break;
         }
         case "history": {
+          if (step.older) {
+            const coverage = view.result.current.nativeCoverage.current;
+            const pagination = coverage.historyPagination!;
+            const ticket = pageReads.get(step.read!);
+            expect(ticket).toBeDefined();
+            pageReads.delete(step.read!);
+            if (applyHistoryPagination(pagination, ticket!, step.page)) {
+              await act(async () =>
+                view.result.current.setPage((previous) => ({
+                  ...previous,
+                  warnings: previous?.warnings ?? [],
+                  next_cursor: historyPaginationCursor(pagination),
+                  events: mergeNativeCoverage(
+                    mergeOrderedPersistedHistory(
+                      previous?.events ?? [],
+                      step.page.events,
+                      "older",
+                      coverage.preserveItemsOutsideCoverage,
+                      ticket!.beforeItemIds,
+                      ticket!.afterItemIds,
+                    ),
+                    coverage,
+                  ),
+                })),
+              );
+            }
+            break;
+          }
           const read =
             step.read === undefined
               ? reads.find(({ resolved }) => !resolved)
@@ -264,6 +312,7 @@ describe("conversation block wire replay", () => {
           sessionId = step.sessionId;
           frames = [];
           cursor = undefined;
+          pageReads.clear();
           // The owning conversation controller gives a newly selected session
           // independent history and coverage before opening its stream.
           await act(async () => {
@@ -280,6 +329,7 @@ describe("conversation block wire replay", () => {
           const items = view.result.current.page?.events ?? [];
           expect(items).toMatchObject(step.items);
           expect(new Set(items.map(({ id }) => id)).size).toBe(items.length);
+          expect(duplicateConversationBlocks(items)).toBe(0);
           if (step.segments)
             expect(
               groupConversationEvents(items).flatMap(({ segments }) =>
@@ -288,6 +338,8 @@ describe("conversation block wire replay", () => {
             ).toEqual(step.segments);
           if (step.cursor !== undefined)
             expect(view.result.current.page?.next_cursor).toBe(step.cursor);
+          if (step.historyReads !== undefined)
+            expect(reads.length - invalidationReads).toBe(step.historyReads);
           break;
         }
       }
@@ -384,6 +436,224 @@ describe("native conversation event delivery", () => {
       expect(view.result.current.ready).toBe(true);
     },
   );
+  it("clears the old body before adopting a new runtime's explicit source and reads it once", async () => {
+    const view = setup();
+    const original = "A".repeat(22);
+    const replacement = "B".repeat(22);
+    const row = (id: string) => ({
+      id,
+      kind: "agent-message" as const,
+      content: id,
+      attachment_count: 0,
+      truncated: false,
+    });
+    vi.mocked(view.client.events)
+      .mockResolvedValueOnce({
+        events: [row("old-http")],
+        warnings: [],
+        block_source_scope: original,
+      })
+      .mockResolvedValueOnce({
+        events: [row("new-http")],
+        warnings: [],
+        block_source_scope: replacement,
+      });
+    const initialSnapshot = { live: initial, items: [], blockSourceScope: original };
+    view.emit(0, "snapshot", initialSnapshot);
+    await act(async () => view.emit(1, "invalidate", { domains: ["history"] }));
+    expect(view.result.current.page?.events).toEqual([row("old-http")]);
+    const snapshot = (seq: number) => ({
+      ...envelope(seq, "snapshot", {
+        live: initial,
+        items: [row("new-http")],
+        blockSourceScope: replacement,
+      }),
+      runtimeBootId: "new-runtime",
+      epoch: "new-epoch",
+    });
+    const deliver = (event: ReturnType<typeof envelope>) =>
+      view.handlers.at(-1)!.event("session-event", JSON.stringify(event));
+    await act(async () => deliver(snapshot(0)));
+    expect(view.result.current.page?.events).toEqual([row("new-http")]);
+    view.emit(2, "snapshot", { ...initialSnapshot, items: [row("late-old")] });
+    await act(async () =>
+      deliver({
+        ...envelope(0, "snapshot", { ...initialSnapshot, items: [row("late-old-other-epoch")] }),
+        epoch: "late-old-epoch",
+      }),
+    );
+    expect(view.result.current.page?.events).toEqual([row("new-http")]);
+    await act(async () => deliver(snapshot(1)));
+    expect(view.result.current.page?.events).toEqual([row("new-http")]);
+    expect(view.client.events).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets one new-source reread supersede an older history request already in flight", async () => {
+    vi.useFakeTimers();
+    const view = setup();
+    const original = "A".repeat(22);
+    const replacement = "B".repeat(22);
+    const page = (scope: string, id: string): ConversationEventPage => ({
+      events: [{ id, kind: "agent-message", content: id, attachment_count: 0, truncated: false }],
+      warnings: [],
+      block_source_scope: scope,
+    });
+    let finishOlder!: (page: ConversationEventPage) => void;
+    let finishLatest!: (page: ConversationEventPage) => void;
+    vi.mocked(view.client.events)
+      .mockImplementationOnce(() => new Promise((resolve) => (finishOlder = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (finishLatest = resolve)));
+    view.emit(0, "snapshot", { live: initial, items: [], blockSourceScope: original });
+    view.emit(1, "invalidate", { domains: ["history"] });
+    const snapshot = { live: initial, items: [], blockSourceScope: replacement };
+    view.emit(2, "snapshot", snapshot);
+    view.emit(3, "snapshot", snapshot);
+    expect(view.client.events).toHaveBeenCalledOnce();
+
+    await act(async () => finishOlder(page(original, "stale previous source")));
+    expect(view.result.current.page?.events ?? []).toEqual([]);
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(view.client.events).toHaveBeenCalledTimes(2);
+    view.emit(4, "snapshot", snapshot);
+    await act(async () => finishLatest(page(replacement, "current")));
+    view.emit(5, "snapshot", { ...snapshot, blockSourceScope: original });
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    expect(view.client.events).toHaveBeenCalledTimes(2);
+    expect(view.result.current.page?.events.map(({ id }) => id)).toEqual(["current"]);
+  });
+
+  it("retires a prior transcript scope when current HTTP history proves a replacement", async () => {
+    const view = setup();
+    const original = {
+      scope: "A".repeat(22),
+      message: "B".repeat(22),
+      index: 0,
+      kind: "text" as const,
+    };
+    const replacement = { ...original, scope: "C".repeat(22) };
+    const preview = {
+      id: "preview-original",
+      kind: "agent-message" as const,
+      turn_id: "turn",
+      content: "Earlier file",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      block_identity: original,
+    };
+    const native = {
+      ...preview,
+      id: "native-replacement",
+      content: "Current file",
+      ephemeral: false,
+      block_identity: replacement,
+    };
+    view.emit(0, "snapshot", {
+      live: initial,
+      items: [preview],
+      authoritativeTurnIds: ["turn"],
+    });
+    expect(view.result.current.page?.events).toEqual([preview]);
+    vi.mocked(view.client.events).mockResolvedValueOnce({ events: [native], warnings: [] });
+    await act(async () => view.emit(1, "invalidate", { domains: ["history"] }));
+    expect(view.result.current.page?.events).toEqual([native]);
+
+    view.emit(2, "text-delta", {
+      turnId: "turn",
+      itemId: preview.id,
+      offset: 128,
+      text: "late continuation",
+      block_identity: original,
+    });
+    view.emit(3, "item-upsert", preview);
+    view.emit(4, "snapshot", {
+      live: initial,
+      items: [preview],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: ["turn"],
+    });
+    expect(view.result.current.page?.events).toEqual([native]);
+    expect(view.client.stream).toHaveBeenCalledOnce();
+
+    view.emit(5, "text-delta", {
+      turnId: "turn",
+      itemId: "same-scope-preview",
+      offset: 0,
+      text: "another block from the current file",
+      block_identity: { ...replacement, index: 1 },
+    });
+    expect(view.result.current.page?.events).toMatchObject([
+      native,
+      { id: "same-scope-preview", ephemeral: true },
+    ]);
+    expect(view.fail).not.toHaveBeenCalled();
+  });
+
+  it("does not let a superseded session's latest HTTP proof withdraw the selected fork's preview", async () => {
+    const view = setup();
+    let finish!: (page: ConversationEventPage) => void;
+    vi.mocked(view.client.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    view.emit(0, "snapshot", { live: initial, items: [] });
+    view.emit(1, "invalidate", { domains: ["history"] });
+    expect(view.client.events).toHaveBeenCalledOnce();
+
+    act(() => {
+      view.result.current.nativeCoverage.current = {
+        items: [],
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+      };
+      view.result.current.setPage(undefined);
+      view.result.current.choose("fork");
+    });
+    const preview = {
+      id: "fork-preview",
+      kind: "agent-message" as const,
+      turn_id: "turn",
+      content: "Fork output",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      block_identity: {
+        scope: "A".repeat(22),
+        message: "B".repeat(22),
+        index: 0,
+        kind: "text" as const,
+      },
+    };
+    act(() =>
+      view.handlers.at(-1)!.event(
+        "session-event",
+        JSON.stringify({
+          ...envelope(0, "snapshot", { live: { ...initial, sessionId: "fork" }, items: [preview] }),
+          sessionId: "fork",
+        }),
+      ),
+    );
+    await act(async () =>
+      finish({
+        events: [
+          {
+            ...preview,
+            id: "original-history",
+            ephemeral: false,
+            block_identity: { ...preview.block_identity, scope: "C".repeat(22) },
+          },
+        ],
+        warnings: [],
+      }),
+    );
+    expect(view.result.current.page?.events).toEqual([preview]);
+    expect(
+      view.result.current.nativeCoverage.current.historyPagination?.nativeBlockScopes,
+    ).toBeUndefined();
+  });
 
   it.each([false, true])(
     "retrieves history after a local settings write settles without broad refresh (late busy: %s)",

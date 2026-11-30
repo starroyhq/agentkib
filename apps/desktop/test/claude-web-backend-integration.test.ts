@@ -3191,14 +3191,43 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     it("worker_send steers the observed turn after its revision advances", async () => {
-      const { sessionId, nativeId } = await terminalSession();
-      const { local, post } = await connectTerminal(sessionId, nativeId);
+      const sessionId = await create();
       const worker = await create();
-      await post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
-      expect((await local("lead-assign-workers", { workers: [worker] })).lead.workers).toHaveLength(
-        1,
-      );
+      const assigned = await rpc("claude.managed", {
+        operation: "lead-assign-workers",
+        sessionId,
+        deviceId: "agentkib-local-owner",
+        workers: [worker],
+      });
+      expect(assigned.lead.workers).toHaveLength(1);
       writeFileSync(modeFile, "hold-stream");
+      expect((await send(sessionId)).status).toBe(200);
+      const args = frames().find((row) => row.args?.includes("--mcp-config"))!.args as string[];
+      const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+      const headers = new Headers({
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      });
+      const post = (message: Record<string, unknown>) =>
+        fetch(config.mcpServers.agentkib_workers.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+        });
+      const initialized = await post({
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "offline-fixture", version: "1" },
+        },
+      });
+      const mcpSession = initialized.headers.get("mcp-session-id");
+      expect(mcpSession).toBeTruthy();
+      headers.set("mcp-session-id", mcpSession!);
+      await initialized.text();
+      await (await post({ method: "notifications/initialized" })).text();
       expect((await send(worker)).status).toBe(200);
       const active = await live(worker);
       expect(active).toMatchObject({ status: "running", turnId: expect.any(String) });
@@ -3212,20 +3241,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             : result;
         });
       try {
-        expect(
-          JSON.parse(
-            (
-              await post("/v1/lead-call", {
-                name: "worker_send",
-                input: { worker: "worker-1", mode: "steer", text: "Join this turn" },
-              })
-            ).text,
-          ),
-        ).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        const response = await post({
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "worker_send",
+            arguments: { worker: "worker-1", mode: "steer", text: "Join this turn" },
+          },
+        });
+        expect(JSON.parse((await response.json()).result.content[0].text)).toMatchObject({
+          accepted: true,
+          controlOutcome: "accepted",
+        });
       } finally {
         observed.mockRestore();
       }
-      expect(frames().filter((frame) => frame.type === "user")).toMatchObject([
+      const workerFrames = frames().filter(
+        (frame) => frame.type === "user" && frame.session_id === active.sourceSessionId,
+      );
+      expect(workerFrames).toMatchObject([
         { uuid: active.turnId },
         { priority: "next", message: { content: "Join this turn" } },
       ]);

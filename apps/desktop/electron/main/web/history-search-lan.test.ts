@@ -256,12 +256,13 @@ it.each(["unregistered", "mismatched"])("rejects a %s Codex workspace in LAN", a
 it("rechecks LAN registration after dispatch without turning a lost response into a retry", async () => {
   await pair(true);
   unregisterOnSend = true;
-  expect((await http("/send", sendInput())).body).toEqual({
+  const first = sendInput();
+  expect((await http("/send", first)).body).toEqual({
     error: "workspace_not_authorized",
     controlOutcome: "unknown",
   });
   expect((await http("/send", sendInput())).body).toEqual({
-    error: "outcome_unknown",
+    error: "provider_control_not_allowed",
     controlOutcome: "not-dispatched",
   });
   expect(

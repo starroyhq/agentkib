@@ -31,7 +31,6 @@ import {
   SESSION_HISTORY_LIMITS,
   SESSION_MESSAGE_LIMITS,
   parseSessionState,
-  type SessionReconciliation,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -58,12 +57,7 @@ test("peer history uses shared message, page and controller cache budgets", () =
 
 type SessionStateSample = {
   access: { status: string; sessionStateVersion?: 1; sessionStateProviders?: string[] };
-  live: {
-    status: string;
-    sendEnabled: boolean;
-    state?: unknown;
-    reconciliation?: SessionReconciliation | null;
-  };
+  live: { status: string; sendEnabled: boolean; state?: unknown };
 };
 
 const sessionStateSamples = JSON.parse(
@@ -74,9 +68,7 @@ const sessionStateSamples = JSON.parse(
   | "unconfirmedSettings"
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
-  | "writerCleanupUnconfirmed"
-  | "reconcileFailedWithoutWriter"
-  | "reconcilingSettings",
+  | "writerCleanupUnconfirmed",
   SessionStateSample
 >;
 
@@ -99,25 +91,21 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   }
 
   const worker = parseSessionState(samples.managedWorker.live.state)!;
-  assert.equal(worker.reconciliation, undefined);
   assert.deepEqual(worker.role, { kind: "worker", leadId: "opaque-lead-id" });
   assert.deepEqual(worker.lease, { state: "held", reason: null });
   assert.equal(worker.modelEntry, "agentkib");
 
   const unconfirmed = parseSessionState(samples.unconfirmedSettings.live.state)!;
-  assert.equal(unconfirmed.reconciliation, null);
-  assert.equal(samples.unconfirmedSettings.live.reconciliation, null);
   assert.equal(unconfirmed.turn.phase, "idle");
   assert.equal(unconfirmed.controls.send.state, "enabled");
   assert.equal(unconfirmed.controls.assign.state, "enabled");
-  assert.deepEqual(unconfirmed.controls.settings, {
-    state: "disabled",
-    reason: "command-outcome-unknown",
-    recoveries: [{ kind: "action", action: "reconcile" }],
-  });
+  assert.deepEqual(unconfirmed.controls.settings, { state: "enabled" });
+  assert.deepEqual(unconfirmed.reconciliation, { phase: "unconfirmed" });
+  assert.equal(Object.hasOwn(unconfirmed.controls, "reconcile"), false);
 
   const terminal = parseSessionState(samples.terminalWaitingForSendAck.live.state)!;
   assert.equal(terminal.turn.phase, "idle");
+  assert.deepEqual(terminal.reconciliation, { phase: "reconciling" });
   assert.deepEqual(terminal.controls.send, {
     state: "disabled",
     reason: "awaiting-send-ack",
@@ -133,46 +121,15 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   assert.equal(mismatch.controls.fork.state, "enabled");
 
   const cleanup = parseSessionState(samples.writerCleanupUnconfirmed.live.state)!;
-  assert.equal(cleanup.reconciliation, undefined);
-  assert.deepEqual(cleanup.controls.reconcile, {
+  assert.equal(cleanup.reconciliation, null);
+  assert.deepEqual(cleanup.controls.send, {
     state: "disabled",
     reason: "writer-unconfirmed",
     recoveries: [
-      { kind: "action", action: "fork" },
       { kind: "action", action: "end-process" },
+      { kind: "action", action: "fork" },
     ],
   });
-  assert.equal(cleanup.controls.endProcess.state, "enabled");
-  assert.equal(cleanup.controls.fork.state, "enabled");
-
-  const failed = parseSessionState(samples.reconcileFailedWithoutWriter.live.state)!;
-  assert.deepEqual(failed.reconciliation, { phase: "reconcile-failed", reason: "outcome-unknown" });
-  assert.deepEqual(failed.reconciliation, samples.reconcileFailedWithoutWriter.live.reconciliation);
-  assert.deepEqual(failed.controls.send, {
-    state: "disabled",
-    reason: "outcome-unknown",
-    recoveries: [{ kind: "action", action: "reconcile" }],
-  });
-  assert.equal(failed.controls.reconcile.state, "enabled");
-  assert.equal(failed.controls.endProcess.state, "disabled");
-  assert.equal(failed.controls.fork.state, "enabled");
-
-  const reconciling = parseSessionState(samples.reconcilingSettings.live.state)!;
-  assert.deepEqual(reconciling.reconciliation, { phase: "reconciling" });
-  assert.deepEqual(reconciling.reconciliation, samples.reconcilingSettings.live.reconciliation);
-  assert.deepEqual(reconciling.controls.reconcile, {
-    state: "disabled",
-    reason: "reconciling",
-    recoveries: [{ kind: "automatic", signal: "reconcile-ready" }],
-  });
-  assert.deepEqual(reconciling.controls.settings, {
-    state: "disabled",
-    reason: "command-outcome-unknown",
-    recoveries: [{ kind: "automatic", signal: "reconcile-ready" }],
-  });
-  assert.equal(samples.reconcilingSettings.live.sendEnabled, true);
-  assert.equal(reconciling.controls.send.state, "enabled");
-  assert.equal(reconciling.controls.assign.state, "enabled");
 });
 
 test("rejects malformed session state combinations from the shared TS and Dart fixtures", () => {

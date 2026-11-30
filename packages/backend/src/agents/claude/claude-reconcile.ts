@@ -9,8 +9,14 @@ import {
   withManagedLedgerReader,
 } from "../../managed-ledger";
 import type { UsageLimitHit } from "../../usage-limit";
+import {
+  claudeInputReadBytesAvailable,
+  createClaudeInputReadBudget,
+  readClaudeDeliveredInputs,
+  readClaudeInputDelivery,
+} from "./claude-input-delivery";
 import type { bindControlReceipt } from "../../sessions/control-receipts";
-import { claudeCommandKind } from "./claude-command-fences";
+import { claudeCommandKind } from "./claude-receipt-scope";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
 import { terminationCodeOf } from "./claude-frame-policy";
 import { validClaudeDeviceId } from "./claude-host-state";
@@ -23,6 +29,8 @@ import {
 } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 import { restrictClaudeLiveControls } from "./claude-reconciliation-state";
+
+const CLAUDE_RECEIPT_READ_TIMEOUT_MS = 2_000;
 
 export function readClaudeReconcileRequest(value: Record<string, unknown>, bootId: string) {
   const { requestId, deviceId, expectedRevision } = value;
@@ -55,6 +63,15 @@ export function readClaudeReconcileRequest(value: Record<string, unknown>, bootI
 
 export const ORPHANED_CLAUDE_COMMAND = "orphaned-claude-command";
 
+export function claudeRecoveredFailure(limit?: UsageLimitHit) {
+  return {
+    success: false,
+    usage: null,
+    usageLimit: limit && (limit.resetsAt === null || limit.resetsAt > Date.now()) ? limit : null,
+    autoContinue: false,
+  };
+}
+
 /** An idle runner can still carry the previous request's result after a failed write. */
 export function completedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): boolean {
   const { status, turnId, terminalResult, lastOutcome, exitedForegroundTurnId } = snapshot;
@@ -72,17 +89,30 @@ export function unresolvedClaudeRunnerTurn(snapshot: ClaudeRunnerSnapshot): stri
 const legacyForegroundResult =
   /^claude-protocol-violation: Claude result with unresolved foreground tasks(?: \(Claude Code [\d.]+, newer than the [\d.]+ AgentKib verified\))?$/;
 
-function failedForegroundTurn(record: ClaudeRecord): string | undefined {
-  const { status, turnId, reason, turnOrigin } = record.snapshot;
-  return !record.fresh &&
-    status === "outcome-unknown" &&
-    turnOrigin === "host" &&
-    typeof turnId === "string" &&
-    uuidPattern.test(turnId) &&
-    typeof reason === "string" &&
-    legacyForegroundResult.test(reason)
-    ? turnId
-    : undefined;
+function endedForegroundTurn(record: ClaudeRecord): string | undefined {
+  const { snapshot } = record;
+  if (record.released || record.fresh) return;
+  // Owned-tree exit is independent of whether a queued steer ever began.
+  const pendingSteer = Array.isArray(snapshot.pendingSteeringIds)
+    ? snapshot.pendingSteeringIds
+    : [];
+  const exited = snapshot.exitedForegroundTurnId;
+  if (
+    (snapshot.status === "idle" || snapshot.status === "outcome-unknown") &&
+    typeof exited === "string" &&
+    uuidPattern.test(exited) &&
+    !pendingSteer.includes(exited) &&
+    !confirmedSteeringInputs(record)?.includes(exited)
+  )
+    return exited;
+  if (pendingSteer.length) return;
+  const id =
+    typeof snapshot.reason === "string" &&
+    legacyForegroundResult.test(snapshot.reason) &&
+    snapshot.status === "outcome-unknown"
+      ? snapshot.turnId
+      : undefined;
+  return typeof id === "string" && uuidPattern.test(id) ? id : undefined;
 }
 
 /** The runner records this only after the owned process tree has stopped. */
@@ -203,6 +233,10 @@ function hasProvenClaudeSteeringReceipts(dataDir: string, record: ClaudeRecord):
   }
 }
 
+export function hasPendingClaudeSteeringRecovery(dataDir: string, record: ClaudeRecord | null) {
+  return !!record && hasProvenClaudeSteeringReceipts(dataDir, record);
+}
+
 export function claudeReconcileUnavailableReason(
   dataDir: string,
   record: ClaudeRecord | null,
@@ -243,6 +277,10 @@ type Retirement = {
   runtimeBootId?: string;
   preparedScheduleIds?: ReadonlySet<string>;
   completedTurnId?: string;
+  delivered?: ReadonlySet<string>;
+  incompleteRanges?: ReadonlySet<string>;
+  holdUnproven?: boolean;
+  endedForegroundTurnId?: string;
   handback?: true;
   steeringOnly?: boolean;
 };
@@ -271,9 +309,7 @@ function coldOrphanedReceipt(
     typeof scope.runtimeBootId === "string" &&
     scope.runtimeBootId.length > 0 &&
     scope.runtimeBootId !== bootId &&
-    kind !== "lease" &&
-    kind !== "steer" &&
-    kind !== "unclassified"
+    kind !== "lease"
   );
 }
 
@@ -282,12 +318,21 @@ export function claudeHasColdRecovery(
   record: ClaudeRecord | null,
   bootId: string,
 ) {
-  if (!record || record.released || process.platform === "win32") return false;
-  const steer = record.snapshot.pendingSteeringIds;
-  if (Array.isArray(steer) && steer.length > 0) return false;
-  if (failedForegroundTurn(record) || verifiedHandoverCandidate(record)) return true;
-  return readPendingManagedCommands(dataDir, record.id).some(({ evidence }) =>
-    coldOrphanedReceipt(evidence, record, bootId),
+  if (!record || record.released) return false;
+  if (process.platform === "win32") return hasProvenClaudeSteeringReceipts(dataDir, record);
+  if (
+    endedForegroundTurn(record) ||
+    confirmedSteeringInputs(record) ||
+    (record.snapshot.status !== "idle" && !record.fresh)
+  )
+    return true;
+  return readPendingManagedCommands(dataDir, record.id).some(
+    ({ evidence }) =>
+      claudeCommandKind(evidence) === "unclassified" ||
+      coldOrphanedReceipt(evidence, record, bootId) ||
+      (evidence?.executionMode === "claude-managed" &&
+        evidence.workspaceId === record.workspaceId &&
+        claudeCommandKind(evidence) !== "lease"),
   );
 }
 
@@ -301,6 +346,10 @@ function retireOrphanedCommands(
     runtimeBootId,
     preparedScheduleIds,
     completedTurnId,
+    delivered,
+    incompleteRanges,
+    holdUnproven,
+    endedForegroundTurnId,
     handback,
     steeringOnly = false,
   }: Retirement,
@@ -335,17 +384,38 @@ function retireOrphanedCommands(
         kind !== "lease"
       )
         continue;
+      if (kind === "lease") {
+        if (handback) return false;
+        continue;
+      }
+      if (result !== null) return false;
+      const previousUnclassified =
+        kind === "unclassified" &&
+        (!scope || !scope.runtimeBootId || scope.runtimeBootId !== runtimeBootId) &&
+        (scope?.workspaceId === undefined || scope.workspaceId === record.workspaceId) &&
+        (scope?.executionMode === undefined || scope.executionMode === "claude-managed");
       if (
-        result !== null ||
-        scope?.executionMode !== "claude-managed" ||
-        scope.workspaceId !== record.workspaceId ||
-        typeof scope.operation !== "string" ||
-        !scope.operation ||
-        (handback && (kind === "lease" || kind === "unclassified")) ||
-        (runtimeBootId !== undefined && !coldOrphanedReceipt(scope, record, runtimeBootId))
+        !previousUnclassified &&
+        (scope?.executionMode !== "claude-managed" || scope.workspaceId !== record.workspaceId)
       )
         return false;
+      if (
+        !previousUnclassified &&
+        runtimeBootId !== undefined &&
+        requestId !== endedForegroundTurnId &&
+        !coldOrphanedReceipt(scope, record, runtimeBootId)
+      )
+        continue;
       const identity = { requestId, sessionId: record.id };
+      const completed = kind === "send" && requestId === completedTurnId;
+      const accepted = completed || delivered?.has(requestId);
+      // An exited writer cannot report its applied settings, and the transcript cannot prove them.
+      if (
+        phase === "dispatched" &&
+        !accepted &&
+        ((holdUnproven && kind !== "settings") || incompleteRanges?.has(requestId))
+      )
+        continue;
       const outcome =
         phase === "prepared"
           ? JSON.stringify({
@@ -354,17 +424,18 @@ function retireOrphanedCommands(
               completed: false,
               controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
               reason: REMOTE_ERROR_CODES.requestInterrupted,
-              ...(scope.operation === "send" && preparedScheduleIds?.has(requestId)
+              ...(scope?.operation === "send" && preparedScheduleIds?.has(requestId)
                 ? {}
                 : { recovery: ORPHANED_CLAUDE_COMMAND }),
             })
-          : requestId === completedTurnId && kind === "send"
+          : accepted
             ? JSON.stringify({
                 ...identity,
                 accepted: true,
-                completed: true,
+                completed: completed === true,
                 controlOutcome: "accepted",
-                completionObserved: true,
+                completionObserved: completed === true,
+                reconciled: true,
               })
             : orphanedCommand(record.id, requestId);
       if (retire.run(outcome, record.id, requestId, phase).changes !== 1) return false;
@@ -372,7 +443,18 @@ function retireOrphanedCommands(
     }
     for (const id of steeringIds ?? []) {
       if (handback && resolved.includes(id)) continue;
-      const result = orphanedCommand(record.id, id);
+      if (!delivered?.has(id) && (holdUnproven || incompleteRanges?.has(id))) continue;
+      const result = delivered?.has(id)
+        ? JSON.stringify({
+            requestId: id,
+            sessionId: record.id,
+            accepted: true,
+            completed: false,
+            controlOutcome: "accepted",
+            completionObserved: false,
+            reconciled: true,
+          })
+        : orphanedCommand(record.id, id);
       // A steer may already have an input ACK. Retire only its unconfirmed completion.
       if (
         retireSteering.run(result, record.id, id, record.workspaceId, Number(steeringOnly), result)
@@ -390,20 +472,104 @@ function retireOrphanedCommands(
   }
 }
 
-/** Handback has already stopped its owned writer. Do not retire the terminal's receipts. */
-export function retireClaudeManagedReceiptsForHandback(
+async function readReceiptDeliveries(
   dataDir: string,
   record: ClaudeRecord,
+  transcript: () => string,
+  steeringIds: readonly string[] = [],
+  steeringOnly = false,
+  scheduleIds?: ReadonlySet<string>,
+) {
+  const requests: Array<{ requestId: string; kind: "send" | "steer" }> = steeringIds.map(
+    (requestId) => ({ requestId, kind: "steer" }),
+  );
+  const marked: Array<{ requestId: string; kind: "send" | "steer"; mark: unknown }> = [];
+  const pending = steeringOnly ? [] : readPendingManagedCommands(dataDir, record.id);
+  const candidates = new Map(pending.map(({ requestId, evidence }) => [requestId, evidence]));
+  if (!steeringOnly && scheduleIds?.size)
+    withManagedLedgerReader(dataDir, (database) => {
+      const read = database.prepare(
+        "SELECT evidence FROM managed_commands WHERE request_id=? AND session_id=? AND phase='resolved'",
+      );
+      for (const id of scheduleIds) {
+        if (candidates.has(id)) continue;
+        const row = read.get(id, record.id) as { evidence: string | null } | undefined;
+        const evidence = claudeReceiptScope(row?.evidence ?? null);
+        if (evidence?.operation === "send") candidates.set(id, evidence);
+      }
+    });
+  for (const [requestId, evidence] of candidates) {
+    if (evidence?.executionMode !== "claude-managed" || evidence.workspaceId !== record.workspaceId)
+      continue;
+    const operation = evidence.operation;
+    if (operation !== "send" && operation !== "steer" && operation !== "queue-steer") continue;
+    const kind = operation === "send" ? "send" : "steer";
+    if (evidence.transcriptMark) marked.push({ requestId, kind, mark: evidence.transcriptMark });
+    else requests.push({ requestId, kind });
+  }
+  if (!requests.length && !marked.length) return;
+  try {
+    const file = transcript();
+    const version = lstatSync(file, { bigint: true });
+    const budget = createClaudeInputReadBudget({ timeoutMs: CLAUDE_RECEIPT_READ_TIMEOUT_MS });
+    const delivered = new Set(
+      await readClaudeDeliveredInputs(file, record.nativeId, requests, budget),
+    );
+    const incompleteRanges = new Set<string>();
+    if (!claudeInputReadBytesAvailable(budget))
+      for (const { requestId } of requests)
+        if (!delivered.has(requestId)) incompleteRanges.add(requestId);
+    for (const { mark, ...request } of marked) {
+      if (delivered.has(request.requestId)) continue;
+      if (!claudeInputReadBytesAvailable(budget)) {
+        incompleteRanges.add(request.requestId);
+        continue;
+      }
+      const proof = await readClaudeInputDelivery(file, record.nativeId, request, { mark, budget });
+      if (proof.status === "delivered") delivered.add(request.requestId);
+      else if (
+        proof.coverage === "partial" ||
+        (proof.coverage === "unknown" && !claudeInputReadBytesAvailable(budget))
+      )
+        incompleteRanges.add(request.requestId);
+    }
+    return { delivered, incompleteRanges, file, version };
+  } catch {
+    // Errors only withhold delivery proof.
+    return undefined;
+  }
+}
+
+function stillDelivered(delivery: Awaited<ReturnType<typeof readReceiptDeliveries>>) {
+  if (!delivery) return;
+  try {
+    if (sameClaudeTranscript(delivery.version, lstatSync(delivery.file, { bigint: true })))
+      return delivery.delivered;
+  } catch {
+    // A source change can invalidate proof, never establish that an input was not sent.
+  }
+}
+
+/** Handback has already stopped its owned writer. Do not retire the terminal's receipts. */
+export async function retireClaudeManagedReceiptsForHandback(
+  dataDir: string,
+  record: ClaudeRecord,
+  transcript: () => string,
+  assertCurrent: () => Promise<void> | void,
   releaseRequestId?: string,
-): boolean {
+): Promise<boolean> {
   const ids = record.snapshot.pendingSteeringIds;
   if (
     ids !== undefined &&
     (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && uuidPattern.test(id)))
   )
     return false;
+  const steeringIds = Array.isArray(ids) ? (ids as string[]) : [];
+  const delivery = await readReceiptDeliveries(dataDir, record, transcript, steeringIds);
+  await assertCurrent();
   return retireOrphanedCommands(dataDir, record, {
     excludeId: releaseRequestId,
+    delivered: stillDelivered(delivery),
     ...(Array.isArray(ids) && ids.length ? { steeringIds: ids } : {}),
     handback: true,
   });
@@ -417,6 +583,9 @@ export async function reconcileColdClaudeSession(
     runtimeBootId?: string;
     preparedScheduleIds?: ReadonlySet<string>;
     steeringOnly?: boolean;
+    holdUnproven?: boolean;
+    forWrite?: boolean;
+    observeDelivery?: (delivered: ReadonlySet<string> | undefined, incomplete: boolean) => void;
     current: () => boolean;
     transcript: () => string;
     verifyNoOwner: () => Promise<void>;
@@ -427,101 +596,156 @@ export async function reconcileColdClaudeSession(
     options;
   if (record.released) return false;
   const steeringIds = confirmedSteeringInputs(record);
-  if (
-    steeringOnly &&
-    (!reconcileId || !steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record))
-  )
+  if (steeringOnly && (!steeringIds || !hasProvenClaudeSteeringReceipts(dataDir, record)))
     return false;
-  const failedTurnId =
-    !steeringOnly &&
-    !(
-      Array.isArray(record.snapshot.pendingSteeringIds) && record.snapshot.pendingSteeringIds.length
-    )
-      ? failedForegroundTurn(record)
-      : undefined;
-  const turnId = failedTurnId ?? verifiedHandoverCandidate(record);
+  const expiredForegroundTurn =
+    !steeringOnly && (runtimeBootId || reconcileId) ? endedForegroundTurn(record) : undefined;
   const pending = () => managedSessionHasPendingCommands(dataDir, record.id);
-  const pendingSteer = record.snapshot.pendingSteeringIds;
   const orphaned =
-    !steeringOnly &&
-    runtimeBootId !== undefined &&
-    !(Array.isArray(pendingSteer) && pendingSteer.length > 0) &&
-    readPendingManagedCommands(dataDir, record.id).some(({ evidence }) =>
-      coldOrphanedReceipt(evidence, record, runtimeBootId),
-    );
+    !steeringOnly && runtimeBootId !== undefined
+      ? readPendingManagedCommands(dataDir, record.id)
+      : [];
+  const snapshotTurn = record.snapshot.turnId;
+  const orphanedTurn =
+    record.snapshot.status === "outcome-unknown" &&
+    typeof snapshotTurn === "string" &&
+    orphaned.some(
+      ({ requestId, evidence }) => requestId === snapshotTurn && evidence?.operation === "send",
+    )
+      ? snapshotTurn
+      : undefined;
+  const turnId = expiredForegroundTurn ?? verifiedHandoverCandidate(record) ?? orphanedTurn;
+  const retire =
+    (steeringOnly && !!steeringIds) ||
+    orphaned.length > 0 ||
+    (!steeringOnly && !!options.preparedScheduleIds?.size) ||
+    expiredForegroundTurn !== undefined ||
+    (runtimeBootId !== undefined && record.snapshot.status !== "idle" && !record.fresh);
   if (
-    (!failedTurnId && claudeReconcileBlockReason(record, orphaned)) ||
-    (!reconcileId && !orphaned && (!turnId || (!failedTurnId && pending())))
+    claudeReconcileBlockReason(record, retire) ||
+    (!reconcileId && !retire && (!turnId || pending()))
   )
     return false;
 
-  const file = turnId ? transcript() : null;
+  let file: string | null = null;
+  try {
+    if (turnId) file = transcript();
+  } catch {
+    // A missing transcript cannot prove delivery or completion.
+  }
+  const reason = record.snapshot.reason;
+  const failedTurnId =
+    expiredForegroundTurn &&
+    expiredForegroundTurn === snapshotTurn &&
+    record.snapshot.status === "outcome-unknown" &&
+    record.snapshot.turnOrigin === "host" &&
+    typeof reason === "string" &&
+    legacyForegroundResult.test(reason)
+      ? expiredForegroundTurn
+      : undefined;
   const failure =
     file && failedTurnId
       ? await readClaudeManagedFailure(file, record.nativeId, failedTurnId)
       : undefined;
-  if (failedTurnId && !failure) return false;
+  const delivery = await readReceiptDeliveries(
+    dataDir,
+    record,
+    transcript,
+    steeringIds,
+    steeringOnly,
+    options.preparedScheduleIds,
+  );
   const proof =
     failure?.version ??
     (file && turnId ? await readClaudeManagedCompletion(file, record.nativeId, turnId) : null);
   if (
     !proof &&
-    !orphaned &&
+    !retire &&
     (!reconcileId || (!steeringIds && terminationCodeOf(record.snapshot.reason) !== null))
   )
     return false;
   await verifyNoOwner();
   if (
     !current() ||
-    (proof &&
-      file &&
-      (transcript() !== file || !sameClaudeTranscript(proof, lstatSync(file, { bigint: true }))))
+    (file && transcript() !== file) ||
+    (proof && file && !sameClaudeTranscript(proof, lstatSync(file, { bigint: true })))
   )
     return false;
+  const delivered = stillDelivered(delivery);
   if (
-    reconcileId || orphaned || failure
+    reconcileId || retire
       ? !retireOrphanedCommands(dataDir, record, {
           excludeId: reconcileId,
           steeringIds,
           steeringOnly,
-          runtimeBootId: (orphaned || failure) && !reconcileId ? runtimeBootId : undefined,
+          runtimeBootId: options.holdUnproven ? runtimeBootId : undefined,
           preparedScheduleIds: steeringOnly ? undefined : options.preparedScheduleIds,
           completedTurnId: proof ? turnId : undefined,
+          delivered,
+          incompleteRanges: options.forWrite ? undefined : delivery?.incompleteRanges,
+          holdUnproven: options.holdUnproven,
+          endedForegroundTurnId: expiredForegroundTurn,
         })
       : pending()
   )
     return false;
 
+  options.observeDelivery?.(delivered, !options.forWrite && !!delivery?.incompleteRanges.size);
+  if (!proof && options.holdUnproven && turnId && record.snapshot.status !== "idle") return true;
   if (proof && turnId && !record.completedRequests.includes(turnId))
     record.completedRequests.push(turnId);
+  const terminalResult = record.snapshot.terminalResult as
+    | { turnId?: unknown; success?: unknown }
+    | undefined;
+  const completed =
+    typeof snapshotTurn === "string" &&
+    record.completedRequests.includes(snapshotTurn) &&
+    terminalResult?.turnId === snapshotTurn &&
+    terminalResult.success === true;
   const settled: Record<string, unknown> = settledClaudeSnapshot(
     record.snapshot,
-    proof ? (turnId ?? null) : null,
+    proof ? (turnId ?? null) : completed ? snapshotTurn : null,
   );
-  delete settled.exitedForegroundTurnId;
-  if (failure && failedTurnId) {
-    settled.lastOutcome = "failed";
-    options.onFailedTurn?.(failedTurnId, failure.usageLimit);
+  if (expiredForegroundTurn) {
+    delete settled.exitedForegroundTurnId;
+    // A final native reply can establish delivery, even when the turn failed.
+    settled.lastOutcome = null;
+  }
+  const pendingSteering = steeringIds?.filter(
+    (id) =>
+      !delivered?.has(id) &&
+      (options.holdUnproven || (!options.forWrite && delivery?.incompleteRanges.has(id))),
+  );
+  if (pendingSteering?.length) {
+    // Retain the verified native binding until the remaining receipts finish the next scan.
+    record.snapshot.pendingSteeringIds = pendingSteering;
+    record.snapshot.steeringRecovery = { version: 1, inputIds: pendingSteering };
+    return true;
   }
   if (steeringIds) {
     delete settled.pendingSteeringIds;
     delete settled.steeringRecovery;
-    const opener = record.snapshot.turnId;
-    const result = record.snapshot.terminalResult;
     if (
-      typeof opener === "string" &&
-      record.completedRequests.includes(opener) &&
-      result &&
-      typeof result === "object" &&
-      "turnId" in result &&
-      result.turnId === opener
+      !proof &&
+      !expiredForegroundTurn &&
+      typeof snapshotTurn === "string" &&
+      record.completedRequests.includes(snapshotTurn) &&
+      terminalResult?.turnId === snapshotTurn
     ) {
-      settled.turnId = opener;
+      settled.turnId = snapshotTurn;
       settled.lastOutcome = record.snapshot.lastOutcome;
     }
   }
+  if (failure && failedTurnId) {
+    settled.lastOutcome = "failed";
+    options.onFailedTurn?.(failedTurnId, failure.usageLimit);
+  } else if (!proof && expiredForegroundTurn) {
+    settled.lastOutcome = "cancelled";
+  }
+  // Historical receipt settlement is not a change to the current write target's revision.
+  settled.revision = record.snapshot.revision;
   record.snapshot =
-    record.snapshot.status === "idle"
+    record.snapshot.status === "idle" && !expiredForegroundTurn
       ? { ...settled, turnId: record.snapshot.turnId, lastOutcome: record.snapshot.lastOutcome }
       : settled;
   return true;

@@ -12,6 +12,7 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { legacySessionFields, sessionQuerySchema } from "../../sessions/routing";
 import { validateClaudeControl } from "../../sessions/validate/claude-code";
+import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
 import {
@@ -175,6 +176,25 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
 
   executionSource(sessionId: string) {
     return claudeExecutionSource(sessionId, this.managed, this.bridge);
+  }
+
+  /** Worker catch-up keeps ordinary idle observations cheap and reconciles eligible cold state. */
+  async observeWorker(
+    sessionId: string,
+    usageLimit: () => UsageLimitView | null,
+  ): Promise<Record<string, unknown>> {
+    const source = this.executionSource(sessionId);
+    if (source === "terminal") return this.bridge.workerObservation(sessionId);
+    if (source === "agentkib") {
+      const state = this.managed.catalogContinuation(sessionId);
+      if (state?.status === "running") {
+        const live = await this.managed.live(sessionId, false);
+        return { ...live, ...this.managed.workerObservation(sessionId, live.turnId) };
+      }
+      if (!this.managed.automaticReconciliationNeeded(sessionId))
+        return { status: "idle", ...state, usageLimit: usageLimit() };
+    }
+    return (await this.native({ operation: "live", sessionId })) as Record<string, unknown>;
   }
 
   #legacyRoute(operation: string, run: NativeRequest): NativeRequest {

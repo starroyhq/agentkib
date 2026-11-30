@@ -1,7 +1,4 @@
-import type {
-  SessionReconciliation,
-  SessionReconciliationFailureReason,
-} from "@agentkib/runtime-protocol";
+import type { SessionReconciliation } from "@agentkib/runtime-protocol";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeRecord } from "./claude-managed-record";
 
@@ -11,6 +8,7 @@ export type ClaudeConversationPublisher = (
   type: "state" | "text-delta" | "item-upsert" | "snapshot" | "invalidate",
   payload: Live,
   live?: Live,
+  observationOnly?: true,
 ) => void;
 
 function publishClaudeReconciliation(
@@ -18,7 +16,7 @@ function publishClaudeReconciliation(
   sessionId: string,
   live: Live,
 ): void {
-  publish?.(sessionId, "state", live, live);
+  publish?.(sessionId, "state", live, live, true);
   publish?.(sessionId, "invalidate", { domains: ["capabilities"] });
 }
 
@@ -26,7 +24,7 @@ export type ClaudeReconcileFailure = {
   revision: number;
   turnId: string | null;
   status: string;
-  reason: SessionReconciliationFailureReason;
+  reason: "outcome-unknown" | "writer-unconfirmed" | "state-unknown";
 };
 
 export function validClaudeReconcileFailure(value: unknown): value is ClaudeReconcileFailure {
@@ -46,6 +44,11 @@ function turnId(live: Live): string | null {
   return typeof live.turnId === "string" ? live.turnId : null;
 }
 
+export function claudeOwnedWriterUnconfirmed(record: ClaudeRecord | null): boolean {
+  const reason = record?.snapshot.reason;
+  return typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed");
+}
+
 function claudeReconcileFailure(
   record: ClaudeRecord,
   live: Live,
@@ -55,14 +58,11 @@ function claudeReconcileFailure(
     revision: Number(record.snapshot.revision ?? 0),
     turnId: turnId(live),
     status: String(live.status),
-    reason:
-      reason === REMOTE_ERROR_CODES.claudeOwnerBusy ||
-      reason === REMOTE_ERROR_CODES.claudeBackgroundSessionRunning ||
-      reason === REMOTE_ERROR_CODES.ownerOpenedElsewhere
-        ? "writer-unconfirmed"
-        : reason === REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable
-          ? "state-unknown"
-          : "outcome-unknown",
+    reason: claudeOwnedWriterUnconfirmed(record)
+      ? "writer-unconfirmed"
+      : reason === REMOTE_ERROR_CODES.claudeOwnerCheckUnavailable
+        ? "state-unknown"
+        : "outcome-unknown",
   };
 }
 
@@ -91,6 +91,25 @@ export class ClaudeReconciliationState {
     } finally {
       this.#pending.delete(id);
     }
+  }
+
+  async automatic(
+    id: string,
+    read: () => Promise<Live>,
+    recover: () => Promise<boolean>,
+    publish: ClaudeConversationPublisher | undefined,
+  ): Promise<boolean> {
+    const result = await this.run(id, "automatic", async () => {
+      publishClaudeReconciliation(publish, id, this.start(id, await read()));
+      try {
+        return await recover();
+      } finally {
+        this.finish(id);
+        const live = await read().catch(() => undefined);
+        if (live) publishClaudeReconciliation(publish, id, live);
+      }
+    });
+    return result === true;
   }
 
   observe(
@@ -145,15 +164,21 @@ export class ClaudeReconciliationState {
     return this.#pending.get(id)?.live !== undefined;
   }
 
-  project(id: string, record: ClaudeRecord | null, live: Live): SessionReconciliation | null {
+  project(
+    id: string,
+    record: ClaudeRecord | null,
+    live: Live,
+    pending = false,
+  ): SessionReconciliation | null {
     if (!record || record.released) return null;
     if (this.#pending.get(id)?.live) return { phase: "reconciling" };
+    if (pending) return { phase: "unconfirmed" };
     const failure = record.reconcileFailure;
     return failure &&
       failure.revision === Number(record.snapshot.revision ?? 0) &&
       failure.turnId === turnId(live) &&
       failure.status === live.status
-      ? { phase: "reconcile-failed", reason: failure.reason }
+      ? { phase: "unconfirmed" }
       : null;
   }
 }
@@ -173,10 +198,5 @@ export function projectClaudeRecoveryFeatures(
     ["recovery-fork", canFork],
   ] as const) {
     if (allowed) features[key] = { available: true };
-    else if (stage)
-      features[key] = {
-        available: false,
-        reason: stage.phase === "reconciling" ? "reconciling" : "operation-unavailable",
-      };
   }
 }

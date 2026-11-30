@@ -36,62 +36,26 @@ void main() {
         throw StateError('Workspace mismatch lost its status or verified fork');
       }
     }
-    if (sample.key == 'writerCleanupUnconfirmed') {
-      final reconcile = state!.controls.reconcile as SessionControlDisabled;
-      if (reconcile.recoveries.length != 2 ||
-          (reconcile.recoveries.first as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.fork ||
-          (reconcile.recoveries.last as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.endProcess ||
-          state.controls.endProcess is! SessionControlEnabled ||
-          state.controls.fork is! SessionControlEnabled ||
-          state.reconciliation != null) {
-        throw StateError('Cleanup recovery lost its existing primary choice');
-      }
-    }
-    if (sample.key == 'reconcileFailedWithoutWriter') {
-      final send = state!.controls.send as SessionControlDisabled;
-      final reconciliation = state.reconciliation;
-      final liveReconciliation = SessionReconciliation.fromJson(
-        live['reconciliation'],
-      );
-      if (send.reason != SessionControlReason.outcomeUnknown ||
-          send.recoveries.length != 1 ||
-          (send.recoveries.single as SessionControlActionRecovery).action !=
-              SessionRecoveryAction.reconcile ||
-          state.controls.reconcile is! SessionControlEnabled ||
-          state.controls.endProcess is! SessionControlDisabled ||
-          state.controls.fork is! SessionControlEnabled ||
-          reconciliation is! SessionReconciliationFailed ||
-          reconciliation.reason !=
-              SessionReconciliationFailureReason.outcomeUnknown ||
-          liveReconciliation is! SessionReconciliationFailed ||
-          liveReconciliation.reason != reconciliation.reason) {
-        throw StateError(
-          'Reconcile failure changed the recovery without an unconfirmed writer',
-        );
-      }
-    }
-    if (sample.key == 'reconcilingSettings') {
-      final reconcile = state!.controls.reconcile as SessionControlDisabled;
-      final settings = state.controls.settings as SessionControlDisabled;
-      if (state.reconciliation is! SessionReconciliationInProgress ||
-          SessionReconciliation.fromJson(live['reconciliation'])
-              is! SessionReconciliationInProgress ||
-          reconcile.reason != SessionControlReason.reconciling ||
-          (reconcile.recoveries.single as SessionControlAutomaticRecovery)
-                  .signal !=
-              SessionRecoverySignal.reconcileReady ||
-          settings.reason != SessionControlReason.commandOutcomeUnknown ||
-          live['sendEnabled'] != true ||
-          state.controls.send is! SessionControlEnabled) {
-        throw StateError('In-progress reconciliation changed unrelated access');
-      }
-    }
     if (sample.key == 'unconfirmedSettings' &&
-        (!live.containsKey('reconciliation') ||
-            state!.reconciliation != null)) {
-      throw StateError('Explicit reconciliation clearance failed to decode');
+        (state!.reconciliation is! SessionReconciliationUnconfirmed ||
+            state.controls.send is! SessionControlEnabled ||
+            state.controls.settings is! SessionControlEnabled)) {
+      throw StateError('Historical receipt changed the available controls');
+    }
+    if (sample.key == 'terminalWaitingForSendAck' &&
+        state!.reconciliation is! SessionReconciliationInProgress) {
+      throw StateError('Active reconciliation was lost');
+    }
+    if (sample.key == 'writerCleanupUnconfirmed') {
+      final send = state!.controls.send as SessionControlDisabled;
+      if (state.reconciliation != null ||
+          send.recoveries.length != 2 ||
+          (send.recoveries.first as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.endProcess ||
+          (send.recoveries.last as SessionControlActionRecovery).action !=
+              SessionRecoveryAction.fork) {
+        throw StateError('Cleanup recovery choices lost their order');
+      }
     }
   }
 

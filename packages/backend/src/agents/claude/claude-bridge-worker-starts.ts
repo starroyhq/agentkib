@@ -9,6 +9,7 @@ import {
 export class ClaudeBridgeWorkerStarts {
   #queueRequests = new Map<string, string>();
   #turnId?: string;
+  #latestTurn?: string;
 
   constructor(readonly identity: ClaudeBridgeIdentity) {}
 
@@ -27,7 +28,17 @@ export class ClaudeBridgeWorkerStarts {
     this.#turnId = undefined;
   }
 
+  forgetObservation(): void {
+    this.forgetTurn();
+    this.#latestTurn = undefined;
+  }
+
+  isLatestTurn(turnId: string | undefined): boolean {
+    return turnId !== undefined && turnId === this.#latestTurn;
+  }
+
   observe(event: ClaudeBridgeEvent, snapshot: ClaudeBridgeSnapshot | null): string | undefined {
+    if (snapshot?.currentTurnId) this.#latestTurn = snapshot.currentTurnId;
     if (event.type === "turn-start") {
       this.#turnId = !event.taskRequestId && event.origin === "agentkib" ? event.turnId : undefined;
       return event.taskRequestId;

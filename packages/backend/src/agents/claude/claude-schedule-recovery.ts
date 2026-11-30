@@ -1,5 +1,6 @@
-import { usageLimitContinue } from "../../usage-limit";
+import type { DatabaseSync } from "node:sqlite";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
+import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
 export type TaskStartObserver = (sessionId: string, requestId: string) => void;
@@ -19,6 +20,40 @@ export function observeScheduledStart(
 }
 
 type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
+
+export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
+
+export function clearClaudeSchedulePause(state: ClaudeHostState) {
+  state.paused = state.queueResumeRequired === true;
+  state.reason = state.paused ? unconfirmedQueuePause : null;
+}
+
+export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfirmed = true) {
+  if (state.queueResumeRequired || state.reason === unconfirmedQueuePause) {
+    if (!resumeUnconfirmed) return;
+    delete state.queueResumeRequired;
+    if (state.reason !== unconfirmedQueuePause) return;
+  }
+  const resetsAt = state.usageLimit?.resetsAt;
+  if (
+    state.reason === "usage-limit" &&
+    state.usageLimit &&
+    (resetsAt == null || resetsAt > Date.now())
+  )
+    return;
+  clearClaudeSchedulePause(state);
+}
+
+export function armClaudeScheduleUsageLimit(state: ClaudeHostState, bootId: string) {
+  const armed = armUsageLimit(state.usageLimit, { bootId });
+  if (!armed) throw new Error("usage-limit-continue-unavailable");
+  state.usageLimit = armed;
+  if (!state.paused || state.reason === unconfirmedQueuePause) {
+    state.paused = true;
+    state.reason = "usage-limit";
+  }
+  return {};
+}
 
 export function fenceClaudeSchedulePermit(
   permits: Map<string, SchedulePermit>,
@@ -80,4 +115,49 @@ export function claudeScheduleListEntry(
         }
       : null,
   };
+}
+
+type ScheduleReceipt = {
+  phase: string;
+  session_id: string;
+  device_id: string;
+  evidence: string | null;
+  result: string | null;
+};
+
+export function scheduleReceipt(
+  database: DatabaseSync,
+  requestId: string,
+): ScheduleReceipt | undefined {
+  return database
+    .prepare(
+      "SELECT phase,session_id,device_id,evidence,result FROM managed_commands WHERE request_id=?",
+    )
+    .get(requestId) as ScheduleReceipt | undefined;
+}
+
+export function receiptObject(json: string | null): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const value: unknown = JSON.parse(json);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function matchesScheduleReceipt(row: ScheduleReceipt, sessionId: string, deviceId: string) {
+  if (row.session_id !== sessionId || row.device_id !== deviceId) return false;
+  const evidence = receiptObject(row.evidence);
+  return evidence?.operation === "send" && evidence.executionMode === "claude-managed";
+}
+
+export function receiptProvesScheduleDelivery(result: Record<string, unknown> | null): boolean {
+  return (
+    result?.completed === true ||
+    result?.completionObserved === true ||
+    (result?.accepted === true && result.reconciled === true)
+  );
 }

@@ -412,7 +412,7 @@
         },
         "reconciliation": {
           "oneOf": [{ "$ref": "#/$defs/SessionReconciliation" }, { "const": null }],
-          "description": "Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state."
+          "description": "Automatic receipt reconciliation. Null clears the earlier observation."
         },
         "unknownCommands": {
           "$ref": "#/$defs/SessionStateUnknownCommands"
@@ -498,10 +498,6 @@
             }
           }
         },
-        "SessionReconciliationFailureReason": {
-          "type": "string",
-          "enum": ["writer-unconfirmed", "outcome-unknown", "state-unknown"]
-        },
         "SessionReconciliation": {
           "oneOf": [
             {
@@ -514,13 +510,12 @@
               }
             },
             {
-              "title": "SessionReconciliationFailed",
+              "title": "SessionReconciliationUnconfirmed",
               "type": "object",
               "additionalProperties": false,
-              "required": ["phase", "reason"],
+              "required": ["phase"],
               "properties": {
-                "phase": { "const": "reconcile-failed" },
-                "reason": { "$ref": "#/$defs/SessionReconciliationFailureReason" }
+                "phase": { "const": "unconfirmed" }
               }
             }
           ]
@@ -577,7 +572,6 @@
             "no-active-turn",
             "awaiting-approval",
             "awaiting-answer",
-            "reconciling",
             "outcome-unknown",
             "command-outcome-unknown",
             "worker-ineligible",
@@ -594,9 +588,7 @@
         "SessionRecoveryAction": {
           "type": "string",
           "enum": [
-            "reconcile",
             "reconnect",
-            "retry",
             "takeover",
             "configure-handover",
             "stop",
@@ -619,7 +611,7 @@
             "control-readiness",
             "ownership-change",
             "receipt-reconciled",
-            "reconcile-ready",
+            "state-probe",
             "lease-change",
             "queue-change",
             "connection-change"
@@ -700,7 +692,7 @@
                   "items": {
                     "$ref": "#/$defs/SessionControlRecovery"
                   },
-                  "description": "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled."
+                  "description": "Ordered recovery choices. The first entry is the primary outcome."
                 },
                 "detail": {
                   "type": "string",
@@ -795,7 +787,6 @@
             "steer",
             "queue",
             "handback",
-            "reconcile",
             "resumeQueue",
             "report",
             "approve",
@@ -826,9 +817,6 @@
               "$ref": "#/$defs/SessionControlAvailability"
             },
             "handback": {
-              "$ref": "#/$defs/SessionControlAvailability"
-            },
-            "reconcile": {
               "$ref": "#/$defs/SessionControlAvailability"
             },
             "resumeQueue": {
@@ -930,7 +918,7 @@
               "enum": [
                 null,
                 "user-paused",
-                "scheduled-outcome-unknown",
+                "scheduled-input-unconfirmed",
                 "scheduled-dispatch-unconfirmed",
                 "authorization-or-prepare-failed",
                 "system-paused"
@@ -1414,7 +1402,6 @@
       "resume-queue": "resumeQueue",
       "stop": "stop",
       "takeover": "takeover",
-      "reconcile": "reconcile",
       "approve": "approve",
       "answer": "answer",
       "end-process": "endProcess",

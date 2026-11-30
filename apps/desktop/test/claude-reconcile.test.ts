@@ -1,14 +1,15 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { expect, it, vi } from "vitest";
 import {
-  claudeCommandFences,
-  claudeCommandUnconfirmed,
-} from "../../../packages/backend/src/agents/claude/claude-command-fences";
+  claudeHasPendingOwnership,
+  claudeOwnershipPending,
+} from "../../../packages/backend/src/agents/claude/claude-receipt-scope";
 import {
   claudeHasColdRecovery,
   claudeReconcileBlockReason,
@@ -23,6 +24,7 @@ import {
   type ClaudeRecord,
 } from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudePendingReceiptSessions } from "../../../packages/backend/src/agents/claude/claude-pending-receipt-sessions";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
@@ -133,7 +135,7 @@ it.each([
   { name: "an error from another turn", nativeError: true, sameTurn: false, writerGone: true },
   { name: "a live writer", nativeError: true, sameTurn: true, writerGone: false },
 ])(
-  "recovers a previously interrupted foreground result only with verified evidence ($name)",
+  "distinguishes confirmed failure, input delivery and writer exit ($name)",
   async ({ nativeError, sameTurn, writerGone }) => {
     const dataDir = mkdtempSync(join(tmpdir(), "claude-foreground-quota-"));
     try {
@@ -192,13 +194,13 @@ it.each([
       } else {
         await expect(
           reconcileColdClaudeSession(record, { ...options, onFailedTurn }),
-        ).resolves.toBe(nativeError && sameTurn);
+        ).resolves.toBe(true);
       }
-      if (!nativeError || !sameTurn || !writerGone) {
+      if (!writerGone) {
         expect(record.snapshot).toMatchObject({ status: "outcome-unknown", reason });
         expect(onFailedTurn).not.toHaveBeenCalled();
-        expect(lookup(turnId)).toMatchObject({ status: "unknown" });
-      } else {
+        expect(lookup(turnId)).toMatchObject({ status: "unknown", ack: null });
+      } else if (nativeError && sameTurn) {
         expect(record.snapshot).toMatchObject({ status: "idle", turnId, lastOutcome: "failed" });
         expect(onFailedTurn).toHaveBeenCalledExactlyOnceWith(turnId, {
           kind: "five-hour",
@@ -207,6 +209,23 @@ it.each([
           message: text,
         });
         expect(lookup(turnId)).toMatchObject({ status: "accepted", completionObserved: true });
+      } else {
+        expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        expect(onFailedTurn).not.toHaveBeenCalled();
+        expect(record.completedRequests).not.toContain(turnId);
+        expect(lookup(turnId)).toMatchObject(
+          sameTurn
+            ? {
+                status: "accepted",
+                completionObserved: false,
+                ack: { accepted: true, completed: false, reconciled: true },
+              }
+            : {
+                status: "unknown",
+                completionObserved: false,
+                ack: { recovery: "orphaned-claude-command" },
+              },
+        );
       }
       expect(readFileSync(file, "utf8")).toBe(rows);
     } finally {
@@ -292,7 +311,7 @@ it("explicitly retires only interrupted steering receipts and leaves the origina
     ).rejects.toThrow("claude-owner-busy");
     expect(lookup(inputIds[0]!)).toMatchObject({ status: "accepted", completionObserved: false });
     expect(await reconcileColdClaudeSession(record, explicit)).toBe(true);
-    expect(options.transcript).not.toHaveBeenCalled();
+    expect(options.transcript).toHaveBeenCalled();
     expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
     expect(record.snapshot).not.toHaveProperty("steeringRecovery");
     expect(record.snapshot).not.toHaveProperty("pendingSteeringIds");
@@ -374,7 +393,7 @@ it("Windows reconciles proven steering without settling unrelated ledger entries
       verifyNoOwner: vi.fn(async () => {}),
     };
     expect(await reconcileColdClaudeSession(record, options)).toBe(true);
-    expect(options.transcript).not.toHaveBeenCalled();
+    expect(options.transcript).toHaveBeenCalled();
     expect(await reconcileColdClaudeSession(before, options)).toBe(true);
     expect(before).toEqual(record);
     const lookup = (requestId: string) =>
@@ -576,6 +595,47 @@ it("automatically retires old settings after verified owner exit without changin
   }
 });
 
+it("retires an orphaned settings receipt without treating a pending lease as settled", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-lease-sibling-"));
+  try {
+    const { record, owner, fingerprint } = interruptedSteering(dataDir, []);
+    record.snapshot = { status: "idle", turnId: null };
+    const lease = randomUUID(),
+      settings = randomUUID();
+    for (const [requestId, operation] of [
+      [lease, "release"],
+      [settings, "settings"],
+    ]) {
+      claimManagedCommand(dataDir, requestId!, record.id, fingerprint, owner, {
+        operation,
+        executionMode: "claude-managed",
+        workspaceId: record.workspaceId,
+        runtimeBootId: "previous-boot",
+      });
+      dispatchManagedCommand(dataDir, requestId!);
+    }
+    const verifyNoOwner = vi.fn(async () => {});
+    await reconcileColdClaudeSession(record, {
+      dataDir,
+      runtimeBootId: "current-boot",
+      holdUnproven: true,
+      current: () => true,
+      transcript: () => join(dataDir, "unused.jsonl"),
+      verifyNoOwner,
+    });
+    expect(verifyNoOwner).toHaveBeenCalledOnce();
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([lease]);
+    expect(readControlReceipt(dataDir, { requestId: settings, deviceId: owner })).toMatchObject({
+      status: "unknown",
+      ack: { recovery: "orphaned-claude-command" },
+    });
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform !== "win32")(
   "Windows reconciles proven steering through desktop and paired Web without enabling sends",
   async () => {
@@ -651,7 +711,7 @@ it.skipIf(process.platform !== "win32")(
       const available = {
         status: 200,
         body: {
-          status: "outcome-unknown",
+          status: "idle",
           features: { reconcile: { available: true }, send: { available: false } },
         },
       };
@@ -662,14 +722,14 @@ it.skipIf(process.platform !== "win32")(
       expect(live).toMatchObject({
         status: 200,
         body: {
-          status: "outcome-unknown",
+          status: "idle",
           runtimeBootId: expect.any(String),
           revision: expect.any(Number),
         },
       });
       expect(await host.http(livePath)).toMatchObject({
         status: 200,
-        body: { status: "outcome-unknown" },
+        body: { status: "idle" },
       });
 
       const request = {
@@ -707,12 +767,12 @@ it.skipIf(process.platform !== "win32")(
         operation: "stop",
         deviceId: owner,
       };
-      host.outcomeFences.record(unrelatedFence);
+      host.receiptObservation.observe(unrelatedFence, async () => false);
       const result = await host.http("/managed/reconcile", request);
       expect(result).toMatchObject({ status: 200, body: { reconciled: true } });
       expect(await host.http("/managed/reconcile", request)).toEqual(result);
       expect(readFileSync(transcript, "utf8")).toBe(originalHistory);
-      expect(host.outcomeFences.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
+      expect(host.receiptObservation.get(unrelatedFence.requestId)).toMatchObject(unrelatedFence);
       expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
         completedRequests: [original],
         snapshot: { status: "idle" },
@@ -762,7 +822,7 @@ it.skipIf(process.platform !== "win32")(
       expect(await host.desktop(capabilities)).toMatchObject(available);
       expect(await host.http(livePath)).toMatchObject({
         status: 200,
-        body: { status: "outcome-unknown" },
+        body: { status: "idle" },
       });
       expect(schedule.peek(record.id)).toEqual(queueBefore);
       expect(ledgerPhases(dataDir, pending)).toEqual(["prepared", "dispatched"]);
@@ -821,6 +881,367 @@ it.skipIf(process.platform !== "win32")(
   },
 );
 
+it("checks one unresolved session at a time and allows retirement on the third check", async () => {
+  const pending = new ClaudeAutomaticReconciliation();
+  const check = vi.fn(async (id: string, finalize: boolean) => id === "settled" || finalize);
+  pending.remember("old", 0);
+  pending.remember("settled", 0);
+  await pending.retry(check, 4_999);
+  expect(check).not.toHaveBeenCalled();
+  await pending.retry(check, 5_000);
+  await pending.retry(check, 5_000);
+  await pending.retry(check, 14_999);
+  expect(check.mock.calls).toEqual([
+    ["old", false],
+    ["settled", false],
+  ]);
+  await pending.retry(check, 15_000);
+  await pending.retry(check, 60_000);
+  await pending.retry(check, 120_000);
+  expect(check.mock.calls).toEqual([
+    ["old", false],
+    ["settled", false],
+    ["old", false],
+    ["old", true],
+  ]);
+});
+
+it("keeps the first 64 sessions and discovers the overflow when slots free up", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  const durable = new Set(Array.from({ length: 80 }, (_, index) => `session-${index}`));
+  const check = vi.fn(async (id: string) => durable.delete(id));
+  try {
+    pending.start(check, () => durable);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
+    expect(pending.has("session-1")).toBe(true);
+    expect(pending.has("session-63")).toBe(true);
+    expect(pending.has("session-64")).toBe(false);
+    expect(pending.has("session-79")).toBe(false);
+    await vi.advanceTimersByTimeAsync(79_000);
+    expect(check.mock.calls.map(([id]) => id)).toEqual(
+      Array.from({ length: 80 }, (_, index) => `session-${index}`),
+    );
+    expect(durable.size).toBe(0);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("reaches a settled lease behind an overflow cursor without evicting any of the 64 held leases", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const durable = new Set([...held, "overflow-held", "overflow-settled"]);
+  const check = vi.fn(async (id: string, _finalize: boolean) =>
+    id === "overflow-settled" ? durable.delete(id) : false,
+  );
+  const overflowCalls = () => check.mock.calls.filter(([id]) => id.startsWith("overflow-"));
+  try {
+    pending.start(check, () => durable);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(overflowCalls()).toEqual([
+      ["overflow-held", false],
+      ["overflow-held", false],
+    ]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(overflowCalls()).toEqual([
+      ["overflow-held", false],
+      ["overflow-held", false],
+      ["overflow-held", true],
+      ["overflow-settled", false],
+    ]);
+    expect(durable).toEqual(new Set([...held, "overflow-held"]));
+    expect(held.every((id) => pending.has(id))).toBe(true);
+    expect(pending.has("overflow-held")).toBe(false);
+    expect(pending.has("overflow-settled")).toBe(false);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("reconciles overflow receipts on both sides of a broken discovery candidate", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-receipt-overflow-"));
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const broken = "overflow-broken";
+  const receipts = new Map(["overflow-a", broken, "overflow-z"].map((id) => [id, randomUUID()]));
+  const track = vi.fn((id: string) => {
+    if (id === broken) throw new Error("control-outcome-unconfirmed");
+    return !pending.has(id);
+  });
+  const check = vi.fn(async (id: string, _finalize: boolean) => {
+    const requestId = receipts.get(id);
+    if (!requestId) return false;
+    finishManagedCommand(dataDir, requestId, { controlOutcome: "accepted" });
+    return true;
+  });
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  try {
+    for (const [id, requestId] of receipts) {
+      claimManagedCommand(dataDir, requestId, id, "e".repeat(64), "desktop-local", {
+        operation: "send",
+        executionMode: "claude-managed",
+      });
+      dispatchManagedCommand(dataDir, requestId);
+    }
+    for (const id of held) pending.remember(id);
+    pending.start(check, () => claudePendingReceiptSessions(dataDir, track, "current-boot"));
+    await vi.advanceTimersByTimeAsync(65_000);
+
+    expect(track).toHaveBeenCalledWith(broken);
+    expect(check.mock.calls.filter(([id]) => id.startsWith("overflow-"))).toEqual([
+      ["overflow-a", false],
+      ["overflow-z", false],
+    ]);
+    expect(ledgerPhases(dataDir, [...receipts.values()])).toEqual([
+      "resolved",
+      "dispatched",
+      "resolved",
+    ]);
+    expect(held.every((id) => pending.has(id))).toBe(true);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("backs off dense detail reads across all overflow sessions without delaying discovery", async () => {
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const detail = vi.fn();
+  const background = vi.fn(async (id: string) => id === "durable-overflow");
+  const readDetail = (id: string) => {
+    if (!pending.canProbeOnRead(id)) return;
+    pending.begin(id);
+    detail(id);
+  };
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  try {
+    for (const id of held) pending.remember(id);
+    pending.start(background, () => ["durable-overflow"]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    readDetail("overflow-a");
+    for (let index = 0; index < 100; index++) {
+      readDetail("overflow-a");
+      readDetail(`overflow-${index}`);
+    }
+    await vi.advanceTimersByTimeAsync(4_999);
+    readDetail("overflow-b");
+    expect(detail.mock.calls).toEqual([["overflow-a"]]);
+    await vi.advanceTimersByTimeAsync(1);
+    readDetail("overflow-b");
+    expect(detail.mock.calls).toEqual([["overflow-a"], ["overflow-b"]]);
+
+    await vi.advanceTimersByTimeAsync(24_999);
+    readDetail("overflow-a");
+    expect(pending.canProbeOnRead("durable-overflow")).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(background).toHaveBeenCalledWith("durable-overflow", false);
+    expect(held.every((id) => pending.has(id))).toBe(true);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("discovers unopened durable receipts, then keeps only the discovery timer", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  const durable = new Set(["unopened"]);
+  const discover = vi.fn(() => durable);
+  const check = vi.fn(async (id: string) => durable.delete(id));
+  try {
+    pending.start(check, discover);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(discover).toHaveBeenCalledOnce();
+    expect(pending.has("unopened")).toBe(true);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledExactlyOnceWith("unopened", false);
+    expect(pending.has("unopened")).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(discover).toHaveBeenCalledTimes(2);
+    expect(check).toHaveBeenCalledOnce();
+    await pending.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(discover).toHaveBeenCalledTimes(2);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("does not overlap proofs or start two at once even with several due receipts", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const check = vi.fn(async (id: string) => {
+    if (id === "first") await barrier;
+    return true;
+  });
+  try {
+    pending.start(check);
+    expect(vi.getTimerCount()).toBe(0);
+    pending.remember("first");
+    pending.remember("second");
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("first", false);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(check).toHaveBeenCalledOnce();
+    release();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(check).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check.mock.calls).toEqual([
+      ["first", false],
+      ["second", false],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("drains an active proof on stop and leaves other due work untouched", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pending = new ClaudeAutomaticReconciliation();
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const check = vi.fn(async () => {
+    await barrier;
+    return true;
+  });
+  try {
+    pending.start(check, () => []);
+    pending.remember("first");
+    pending.remember("waiting");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(check).toHaveBeenCalledExactlyOnceWith("first", false);
+    const stopped = vi.fn();
+    const stopping = pending.stop().then(stopped);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopped).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    release();
+    await stopping;
+    pending.remember("after-stop");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    release();
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["released-result", "owned-process-exit"] as const)(
+  "automatically recovers a foreground interruption without replay (%s)",
+  async (evidence) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "claude-foreground-recovery-"));
+    try {
+      const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+      const turnId = add("send", { runtimeBootId: "current-boot" }, true);
+      const releasedResult = evidence === "released-result";
+      record.snapshot = {
+        ...record.snapshot,
+        ...(releasedResult
+          ? {
+              status: "outcome-unknown",
+              reason: "claude-protocol-violation: Claude result with unresolved foreground tasks",
+              turnId,
+            }
+          : { status: "idle", reason: null, turnId: "", exitedForegroundTurnId: turnId }),
+      };
+      const occupied = vi.fn(async () => {
+        throw new Error("claude-owner-busy");
+      });
+      await expect(
+        reconcileColdClaudeSession(record, { ...options, verifyNoOwner: occupied }),
+      ).rejects.toThrow("claude-owner-busy");
+      expect(ledgerPhases(dataDir, [turnId])).toEqual(["dispatched"]);
+
+      await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
+      expect(record.snapshot).toMatchObject({
+        status: "idle",
+        lastOutcome: "cancelled",
+        sendEnabled: true,
+      });
+      expect(record.snapshot).not.toHaveProperty("exitedForegroundTurnId");
+      expect(record.completedRequests).not.toContain(turnId);
+      expect(lookup(turnId)).toMatchObject({
+        status: "unknown",
+        ack: { recovery: "orphaned-claude-command", completed: false, requestId: turnId },
+      });
+      expect(readFileSync(file, "utf8")).toBe(bytes);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);
+
+it("accepts the original SDK input before a later turn even without a completed reply", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-prior-delivery-"));
+  try {
+    const { record, add, lookup, bytes, file, options } = createOrphanFixture(dataDir);
+    const before = add("send", {}, true);
+    writeFileSync(
+      file,
+      bytes +
+        [before, randomUUID()]
+          .map((uuid) =>
+            JSON.stringify({
+              type: "user",
+              sessionId: record.nativeId,
+              uuid,
+              entrypoint: "sdk-cli",
+              message: { role: "user", content: "same fixture text" },
+            }),
+          )
+          .join("\n") +
+        "\n",
+    );
+    record.snapshot.turnId = before;
+    await expect(
+      reconcileColdClaudeSession(record, { ...options, holdUnproven: true }),
+    ).resolves.toBe(true);
+    expect(lookup(before)).toMatchObject({
+      status: "accepted",
+      completionObserved: false,
+      ack: { accepted: true, reconciled: true },
+    });
+    expect(record.completedRequests).not.toContain(before);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it("retires old settings without claiming completion when terminal history has superseded the SDK turn", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "claude-terminal-history-"));
   try {
@@ -854,7 +1275,11 @@ it("retires old settings without claiming completion when terminal history has s
     writeFileSync(file, transcript);
     await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(true);
     expect(options.verifyNoOwner).toHaveBeenCalledOnce();
-    expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: null, sendEnabled: true });
+    expect(record.snapshot).toMatchObject({
+      status: "idle",
+      lastOutcome: null,
+      sendEnabled: true,
+    });
     expect(record.completedRequests).toEqual([]);
     expect(lookup(request)).toMatchObject({
       status: "unknown",
@@ -866,44 +1291,58 @@ it("retires old settings without claiming completion when terminal history has s
   }
 });
 
-it.each([
-  { workspaceId: "another-workspace" },
-  { runtimeBootId: "current-boot" },
-  { operation: "steer" },
-  { operation: "release" },
-])(
-  "leaves the entire cold batch fenced if it contains an unresolved receipt with %j",
-  async (scope) => {
-    const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
-    try {
-      const { record, add, options } = createOrphanFixture(dataDir);
-      const first = add("settings", {}, true);
-      const second = add("settings", scope, true);
-      await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(false);
-      expect(record.snapshot.status).toBe("outcome-unknown");
-      expect(
-        readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
-      ).toEqual([first, second]);
-    } finally {
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  },
-);
-
-it("retirement during handback leaves the terminal and current release receipts alone", () => {
-  const dataDir = mkdtempSync(join(tmpdir(), "claude-handback-commands-"));
+it("leaves the entire cold batch fenced if a receipt names another workspace", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-orphan-unconfirmed-"));
   try {
-    const { record, add, lookup } = createOrphanFixture(dataDir);
-    const settings = add("settings", {}, true);
-    const terminal = add("queue-add", { executionMode: "claude-follower" }, true);
-    const release = add("release", {}, false);
-    expect(claudeCommandUnconfirmed(dataDir, record.id, "handback")).toBe(true);
-    expect(retireClaudeManagedReceiptsForHandback(dataDir, record)).toBe(false);
+    const { record, add, options } = createOrphanFixture(dataDir);
+    const first = add("settings", {}, true);
+    const second = add("settings", { workspaceId: "another-workspace" }, true);
+    await expect(reconcileColdClaudeSession(record, options)).resolves.toBe(false);
+    expect(record.snapshot.status).toBe("outcome-unknown");
     expect(
       readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
-    ).toEqual([settings, terminal, release]);
+    ).toEqual([first, second]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("handback confirms delivered input, withholds uncertain old input and preserves the other writer", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-handback-commands-"));
+  try {
+    const { record, add, lookup, file, bytes } = createOrphanFixture(dataDir);
+    const settings = add("settings", {}, true);
+    const originalSend = add("send", {}, true);
+    writeFileSync(
+      file,
+      bytes +
+        JSON.stringify({
+          type: "user",
+          sessionId: record.nativeId,
+          uuid: originalSend,
+          entrypoint: "sdk-cli",
+          message: { role: "user", content: "delivered before handback" },
+        }) +
+        "\n",
+    );
+    const terminal = add("queue-add", { executionMode: "claude-follower" }, true);
+    const release = add("release", {}, false);
+    expect(claudeHasPendingOwnership(dataDir, record.id, true)).toBe(true);
+    const retire = (releaseId?: string) =>
+      retireClaudeManagedReceiptsForHandback(
+        dataDir,
+        record,
+        () => file,
+        () => {},
+        releaseId,
+      );
+    await expect(retire()).resolves.toBe(false);
+    expect(
+      readPendingManagedCommands(dataDir, record.id).map(({ requestId }) => requestId),
+    ).toEqual([settings, originalSend, terminal, release]);
     dispatchManagedCommand(dataDir, release);
-    expect(retireClaudeManagedReceiptsForHandback(dataDir, record, release)).toBe(true);
+    await expect(retire(release)).resolves.toBe(true);
+    expect(lookup(originalSend)).toMatchObject({ status: "accepted", completionObserved: false });
     expect(lookup(settings)).toMatchObject({
       status: "unknown",
       ack: { recovery: "orphaned-claude-command" },
@@ -916,36 +1355,24 @@ it("retirement during handback leaves the terminal and current release receipts 
   }
 });
 
-it("applies independent fences for settings, controls, lease, and exact report identities", () => {
-  const settings = claudeCommandFences([
-    { requestId: "settings", evidence: { operation: "settings" } },
-  ]);
-  expect(settings("settings")).toBe(true);
-  for (const control of [
+it("keeps ownership receipts separate from every kind of input result", () => {
+  for (const operation of [
     "send",
-    "assign",
-    "steer",
     "stop",
-    "handback",
-    "interaction",
-    "takeover",
-  ] as const)
-    expect(settings(control)).toBe(false);
-  const steer = claudeCommandFences([
-    { requestId: "steer", evidence: { operation: "queue-add", executionMode: "claude-follower" } },
-  ]);
-  expect(steer("send")).toBe(true);
-  expect(steer("send", { activeTurn: true })).toBe(false);
-  expect(steer("assign")).toBe(true);
-  expect(steer("stop")).toBe(false);
-  const report = claudeCommandFences([
-    { requestId: "report", evidence: { operation: "send", workKind: "report" } },
-  ]);
-  expect(report("report", { requestId: "report" })).toBe(true);
-  expect(report("report", { requestId: "other" })).toBe(false);
-  expect(report("send")).toBe(false);
-  expect(report("takeover")).toBe(true);
-  const legacyOrMissing = claudeCommandFences([{ requestId: "unknown", evidence: null }]);
-  expect(legacyOrMissing("send")).toBe(true);
-  expect(legacyOrMissing("handback")).toBe(true);
+    "settings",
+    "steer",
+    "queue-add",
+    "approve",
+    "answer",
+    "report",
+  ])
+    expect(claudeOwnershipPending([{ requestId: operation, evidence: { operation } }], true)).toBe(
+      false,
+    );
+  expect(
+    claudeOwnershipPending([{ requestId: "takeover", evidence: { operation: "adopt-terminal" } }]),
+  ).toBe(true);
+  const legacyOrMissing = [{ requestId: "unknown", evidence: null }];
+  expect(claudeOwnershipPending(legacyOrMissing)).toBe(false);
+  expect(claudeOwnershipPending(legacyOrMissing, true)).toBe(true);
 });

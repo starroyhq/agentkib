@@ -1545,7 +1545,7 @@ export class TypeScriptBackend {
       throw new RpcFault(
         REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
         "AgentKib command failed",
-        { detail: REMOTE_ERROR_CODES.runtimeUnavailable, stage: "not-dispatched" },
+        { detail: REMOTE_ERROR_CODES.invalidSavedConfiguration, stage: "not-dispatched" },
       );
     }
     if (method === RUNTIME_METHODS.saveRemoteGateway) {

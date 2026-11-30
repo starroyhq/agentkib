@@ -211,7 +211,10 @@ it.each([
     { operation: "configure", enabled: true, address: "127.0.0.1:0", name: "Fixture" },
   ]) {
     await expect(desktop.request(RUNTIME_METHODS.remoteRequest, request)).rejects.toThrow(
-      JSON.stringify({ detail: REMOTE_ERROR_CODES.runtimeUnavailable, stage: "not-dispatched" }),
+      JSON.stringify({
+        detail: REMOTE_ERROR_CODES.invalidSavedConfiguration,
+        stage: "not-dispatched",
+      }),
     );
   }
   expect(readFileSync(file, "utf8")).toBe(contents);

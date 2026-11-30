@@ -21,7 +21,7 @@ describe("remote error feedback", () => {
     ["REMOTE_CATALOG_TOO_LARGE", "catalogTooLarge"],
     ["REMOTE_LIMIT", "limit"],
     ["REMOTE_REQUEST_FAILED", "request"],
-    ["runtime_unavailable", "unavailable"],
+    ["invalid_saved_configuration", "unavailable"],
     ["pairing expired", "pairing"],
     ["pairing not approved", "approval"],
     ["Invalid pairing code", "pairing"],

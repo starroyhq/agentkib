@@ -145,7 +145,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           stillAssigned(),
         (reason) => {
           const opened = this.#openedWorker;
-          if (opened?.sessionId === sessionId && opened.workspaceId === workspaceId)
+          // A refusal while a live lease owns the session becomes stale when it disconnects.
+          if (
+            opened?.sessionId === sessionId &&
+            opened.workspaceId === workspaceId &&
+            this.executionSource(sessionId) === null
+          )
             opened.refusal =
               projectAgentRoleReason(reason) ??
               REMOTE_ERROR_CODES.claudeTerminalHandoverUnavailable;

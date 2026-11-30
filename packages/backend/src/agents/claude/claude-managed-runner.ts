@@ -2260,7 +2260,7 @@ export class ClaudeManagedRunnerProcess {
     let dispatched = false;
     try {
       await this.#write(user, () => {
-        this.state.steer(content, requestId, turnId, revision);
+        this.state.steer(content, requestId, turnId, this.state.revision);
         beforeDispatch?.();
         // Persist the native input fence before writing to stdin. On failure the ledger
         // still records an unconfirmed dispatch, even if the frame could not be written.
@@ -2545,17 +2545,26 @@ export class ClaudeManagedRunnerProcess {
     await this.#writeInteraction(response);
   }
 
-  async stop(turnId: string, revision: number): Promise<boolean> {
+  async stop(turnId: string, revision: number, beforeDispatch?: () => void): Promise<boolean> {
     this.#assertUserWriteAvailable();
     this.state.assertCanStop(turnId, revision);
     if (!this.#child) throw new Error("Claude session has not started");
     // Where background work may outlive the turn, only the turn is ended, as Esc does in the
     // terminal; the process, and what runs in the background, stays.
+    let dispatched = false;
+    const dispatch = () => {
+      this.#assertUserWriteAvailable();
+      this.state.assertCanStop(turnId, this.state.revision);
+      if (dispatched) return;
+      beforeDispatch?.();
+      dispatched = true;
+    };
     const interrupted =
-      this.state.backgroundTasksEnabled && (await this.#interrupt(turnId, revision));
+      this.state.backgroundTasksEnabled && (await this.#interrupt(turnId, dispatch));
     if (this.state.turnId !== turnId) return false;
-    if (interrupted || (this.state.terminalResult && this.state.lastOutcome !== "cancelled"))
-      return this.state.lastOutcome === "cancelled";
+    if (interrupted || this.state.terminalResult?.turnId === turnId || this.state.status === "idle")
+      return dispatched && this.state.lastOutcome === "cancelled";
+    dispatch();
     await this.#terminate();
     // The interrupt may have moved the revision on, or ended the turn, before it gave up.
     this.state.processStopped();
@@ -2620,10 +2629,9 @@ export class ClaudeManagedRunnerProcess {
    * background tasks. False when the turn did not end that way in time; the caller then ends the
    * process as before.
    */
-  async #interrupt(turnId: string, revision: number): Promise<boolean> {
+  async #interrupt(turnId: string, dispatch: () => void): Promise<boolean> {
     if (!this.#child || this.#retiring || this.#configuring || !this.state.initialized)
       return false;
-    this.state.beginInterrupt(turnId, revision);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const turnEnded = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(false), this.options.interruptTimeoutMs ?? 5_000);
@@ -2633,6 +2641,10 @@ export class ClaudeManagedRunnerProcess {
       const acknowledgement = await this.#requestControl(
         { subtype: "interrupt", cancel_queued: true },
         this.options.interruptTimeoutMs ?? 5_000,
+        () => {
+          dispatch();
+          this.state.beginInterrupt(turnId, this.state.revision);
+        },
       );
       // A CLI that keeps a message for later would start a turn of it after this one.
       if (Array.isArray(acknowledgement.still_queued) && acknowledgement.still_queued.length)
@@ -3533,6 +3545,7 @@ export class ClaudeManagedRunnerProcess {
   async #requestControl(
     request: { subtype: string; [key: string]: unknown },
     timeoutMs?: number,
+    beforeWrite?: () => void,
   ): Promise<Record<string, unknown>> {
     if (!this.#child || !this.state.initialized || this.#controls.size >= 8)
       throw new Error("Claude control unavailable");
@@ -3552,7 +3565,7 @@ export class ClaudeManagedRunnerProcess {
     // Observe early transport failures even when the pipe write has not settled.
     void response.catch(() => undefined);
     try {
-      await this.#write({ type: "control_request", request_id: requestId, request });
+      await this.#write({ type: "control_request", request_id: requestId, request }, beforeWrite);
       return await response;
     } catch (error) {
       const pending = this.#controls.get(requestId);

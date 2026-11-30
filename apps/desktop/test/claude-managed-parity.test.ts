@@ -28,6 +28,7 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
@@ -171,6 +172,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    return;
   }
   const steering = mode==='steer' || mode==='steer-rollover';
+  const gatedTurn = mode === 'turn-control-gate';
+  if(gatedTurn) {
+   lifecycle(frame.uuid,'queued');
+   if(frame.priority) {
+    afterInputGate(frame.uuid, () => {});
+    return;
+   }
+   lifecycle(frame.uuid,'started');
+  }
   if(mode==='steer-exit') {
    lifecycle(frame.uuid,'queued');
    if(!frame.priority) {
@@ -201,7 +211,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    }
    lifecycle(frame.uuid,'started');
   }
-  const inputs = mode==='steer'?[firstSteerTurn,frame.uuid]:mode==='steer-rollover'?[frame.uuid]:[];
+  const inputs = mode==='steer'?[firstSteerTurn,frame.uuid]:mode==='steer-rollover'||gatedTurn?[frame.uuid]:[];
   if(inputs.length) send({type:'system',subtype:'status',status:'requesting',user_message_uuids:inputs});
   fs.appendFileSync(file, JSON.stringify({type:'assistant',uuid:assistant,parentUuid:frame.uuid,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}})+'\n');
   send({type:'assistant',uuid:assistant,parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',usage:{input_tokens:10},content:[]}});
@@ -209,7 +219,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
-  if(mode==='queue-append') afterInputGate(frame.uuid, finish);
+  if(mode==='queue-append'||gatedTurn) afterInputGate(frame.uuid, finish);
   else if(mode==='steer-rollover') {
    const gate = process.env.PARITY_RESULT_GATE;
    const release = () => {
@@ -440,6 +450,17 @@ async function control(
     experimentalEnabled: true,
     ...fields,
   })) as Record<string, any>;
+}
+function receiptPhase(dataDir: string, requestId: string) {
+  return withManagedLedgerReader(
+    dataDir,
+    (database) =>
+      (
+        database.prepare("SELECT phase FROM managed_commands WHERE request_id=?").get(requestId) as
+          | { phase: string }
+          | undefined
+      )?.phase,
+  );
 }
 async function prepareSettings(owner: ClaudeManagedReadOwner, id: string) {
   return owner.request({
@@ -3478,6 +3499,189 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ).toEqual([openerId, requestId]);
       },
     );
+
+    it.each(["stop", "steer"])(
+      "settles %s as not dispatched when no runner is registered",
+      async (operation) => {
+        const { owner, frames, root } = fixture();
+        const { sessionId } = await create(owner);
+        const deviceId = "browser-device-a";
+        const requestId = randomUUID();
+        const declined = await control(owner, sessionId, operation, {
+          deviceId,
+          requestId,
+          turnId: randomUUID(),
+          ...(operation === "steer" ? { text: "No active turn" } : {}),
+        });
+        expect(declined).toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          error: "session-runner-unavailable",
+          requestId,
+        });
+        expect(readControlReceipt(root, { requestId, deviceId })).toMatchObject({
+          requestId,
+          status: "not-dispatched",
+        });
+        expect(frames()).toEqual([]);
+      },
+    );
+
+    it.each(["stop", "steer"])(
+      "refuses %s for a different turn before native dispatch",
+      async (operation) => {
+        const f = fixture("2.1.332", 0, "turn-control-gate");
+        const { sessionId } = await create(f.owner);
+        const turnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: turnId, text: "Open a turn" });
+        await f.waitForResultGate(turnId);
+        const frames = f.frames();
+        const deviceId = "browser-device-a";
+        const requestId = randomUUID();
+        const target = randomUUID();
+        const result = await control(f.owner, sessionId, operation, {
+          deviceId,
+          requestId,
+          turnId: target,
+          ...(operation === "steer" ? { text: "Input for a different turn" } : {}),
+        });
+        expect(result).toMatchObject({
+          accepted: false,
+          completed: false,
+          requestId,
+          controlOutcome: "not-dispatched",
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          requestId,
+          status: "not-dispatched",
+        });
+        expect(f.frames()).toEqual(frames);
+        expect(await f.owner.live(sessionId, true)).toMatchObject({ status: "running", turnId });
+      },
+    );
+
+    const nativeWriteOperations = process.platform === "darwin" ? ["stop", "steer"] : ["steer"];
+    it.each(nativeWriteOperations)(
+      "refuses %s when the intended turn finishes before the worker write",
+      async (operation) => {
+        const spawn = claudeRunnerSpawn.spawnClaudeRunner;
+        let child: ReturnType<typeof spawn> | undefined;
+        vi.spyOn(claudeRunnerSpawn, "spawnClaudeRunner").mockImplementation((...args) => {
+          child = spawn(...args);
+          return child;
+        });
+        const turnId = randomUUID();
+        const finished = deferred<void>();
+        const f = fixture(
+          "2.1.332",
+          0,
+          "turn-control-gate",
+          (live) => {
+            if (live.status === "idle" && live.turnId === turnId) finished.resolve();
+          },
+          true,
+        );
+        const { sessionId } = await create(f.owner);
+        await control(f.owner, sessionId, "send", { requestId: turnId, text: "Open a turn" });
+        await f.waitForResultGate(turnId);
+        const frames = f.frames();
+        const worker = child!;
+        const ready = worker.ready;
+        const writeEntered = deferred<void>();
+        const releaseWrite = deferred<void>();
+        Object.defineProperty(worker, "ready", {
+          configurable: true,
+          get() {
+            writeEntered.resolve();
+            return releaseWrite.promise;
+          },
+        });
+        const deviceId = "browser-device-a";
+        const requestId = randomUUID();
+        const pending = control(f.owner, sessionId, operation, {
+          deviceId,
+          requestId,
+          turnId,
+          ...(operation === "steer" ? { text: "Join the original turn" } : {}),
+        });
+        let phaseBeforeWrite: ReturnType<typeof receiptPhase>;
+        try {
+          await Promise.race([
+            writeEntered.promise,
+            pending.then(() => {
+              throw new Error("The control completed before reaching the write gate");
+            }),
+          ]);
+          phaseBeforeWrite = receiptPhase(f.root, requestId);
+          f.releaseResult(turnId);
+          await finished.promise;
+        } finally {
+          Object.defineProperty(worker, "ready", {
+            configurable: true,
+            writable: true,
+            value: ready,
+          });
+          releaseWrite.resolve();
+        }
+        expect(await pending).toMatchObject({
+          accepted: false,
+          completed: false,
+          requestId,
+          controlOutcome: "not-dispatched",
+        });
+        expect(phaseBeforeWrite).not.toBe("dispatched");
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          requestId,
+          status: "not-dispatched",
+        });
+        expect(f.frames()).toEqual(frames);
+        expect(await f.owner.live(sessionId, true)).toMatchObject({ status: "idle", turnId });
+      },
+    );
+
+    it("keeps an ordinary steer unknown when its worker write is observed but acknowledgement is lost", async () => {
+      const f = fixture("2.1.332", 0, "turn-control-gate");
+      const { sessionId } = await create(f.owner);
+      const turnId = randomUUID();
+      await control(f.owner, sessionId, "send", { requestId: turnId, text: "Open a turn" });
+      await f.waitForResultGate(turnId);
+      const deviceId = "browser-device-a";
+      const requestId = randomUUID();
+      const steer = ClaudeManagedRunnerProcess.prototype.steer;
+      let phaseAfterWrite: ReturnType<typeof receiptPhase>;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "steer").mockImplementationOnce(
+        async function (...args) {
+          await steer.apply(this, args);
+          await f.waitForResultGate(requestId);
+          phaseAfterWrite = receiptPhase(f.root, requestId);
+          throw new Error("Synthetic lost steering acknowledgement");
+        },
+      );
+      const result = await control(f.owner, sessionId, "steer", {
+        deviceId,
+        requestId,
+        turnId,
+        text: "Join the original turn",
+      });
+      expect(result).toMatchObject({
+        accepted: false,
+        completed: false,
+        requestId,
+        controlOutcome: "unknown",
+      });
+      expect(phaseAfterWrite).toBe("dispatched");
+      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+        requestId,
+        status: "unknown",
+      });
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([turnId, requestId]);
+    });
 
     it("steers a pending queue entry into the current turn once and keeps the remaining order", async () => {
       const f = fixture("2.1.286", 0, "steer");

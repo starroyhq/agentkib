@@ -2210,7 +2210,9 @@ export const REMOTE_ERROR_CODES = {
   claudeTerminalExitRefused: "claude-terminal-exit-refused",
   claudeTerminalForegroundUnconfirmed: "claude-terminal-foreground-unconfirmed",
   claudeTerminalHandoverModelUnconfirmed: "claude-terminal-handover-model-unconfirmed",
+  claudeTerminalHandoverNotResumed: "claude-terminal-handover-not-resumed",
   claudeTerminalHandoverPermissionUnconfirmed: "claude-terminal-handover-permission-unconfirmed",
+  claudeTerminalHandoverResumeUnconfirmed: "claude-terminal-handover-resume-unconfirmed",
   claudeTerminalHandoverUnavailable: "claude-terminal-handover-unavailable",
   claudeTerminalHandoverWorkspaceUnavailable: "claude-terminal-handover-workspace-unavailable",
   claudeTerminalReportOwnerUnavailable: "claude-terminal-report-owner-unavailable",
@@ -3865,6 +3867,18 @@ export const REMOTE_ERROR_CONTRACT = {
       reason: "claude-terminal-handover-model-unconfirmed",
     },
   },
+  claudeTerminalHandoverNotResumed: {
+    code: "claude-terminal-handover-not-resumed",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-terminal-handover-not-resumed",
+    },
+  },
   claudeTerminalHandoverPermissionUnconfirmed: {
     code: "claude-terminal-handover-permission-unconfirmed",
     retry: "after-user-action",
@@ -3875,6 +3889,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "error",
       reason: "claude-terminal-handover-permission-unconfirmed",
+    },
+  },
+  claudeTerminalHandoverResumeUnconfirmed: {
+    code: "claude-terminal-handover-resume-unconfirmed",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-terminal-handover-resume-unconfirmed",
     },
   },
   claudeTerminalHandoverUnavailable: {

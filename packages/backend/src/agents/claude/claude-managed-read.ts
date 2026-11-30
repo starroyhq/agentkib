@@ -90,6 +90,7 @@ import {
   runClaudeReconcile,
   supportsClaudeReconcile,
   unresolvedClaudeRunnerTurn,
+  type ClaudeRecoveryObservation,
 } from "./claude-reconcile";
 import {
   ClaudeReconciliationState,
@@ -4517,23 +4518,28 @@ export class ClaudeManagedReadOwner {
       return "control-outcome-unconfirmed";
   }
 
-  automaticReconciliationNeeded(id: string, record = this.#load(id)): boolean {
+  automaticReconciliationNeeded(
+    id: string,
+    record = this.#load(id),
+    observed?: ClaudeRecoveryObservation,
+  ): boolean {
     // A live writer settles its own input. Its non-idle record is not abandoned evidence.
     if (this.#starting.has(id) || this.#runners.get(id)?.hasWorker) return false;
     return (
-      this.#hasColdRecovery(id, record) ||
+      this.#hasColdRecovery(id, record, observed) ||
       (supportsClaudeManagedRunner() &&
         (this.continuation.terminalHandover?.hasInflightInput?.(id) ||
-          hasClaudeOwnershipRecoveryReceipts(this.dataDir, id)))
+          hasClaudeOwnershipRecoveryReceipts(this.dataDir, id, observed?.commands)))
     );
   }
 
-  #hasColdRecovery(id: string, record = this.#load(id)) {
+  #hasColdRecovery(id: string, record = this.#load(id), observed?: ClaudeRecoveryObservation) {
     return claudeHasColdRecovery(
       this.dataDir,
       record,
       this.bootId,
-      () => this.#hostState.unknownScheduleRequestIds(id).size > 0,
+      () => this.#hostState.unknownScheduleRequestIds(id, observed?.host).size > 0,
+      observed?.commands,
     );
   }
 
@@ -5072,7 +5078,8 @@ export class ClaudeManagedReadOwner {
       };
       this.#save(record);
     }
-    const unconfirmed = claudeHasPendingOwnership(this.dataDir, id);
+    const commands = readPendingManagedCommands(this.dataDir, id);
+    const unconfirmed = claudeOwnershipPending(commands);
     this.#setCatalogUnconfirmed(id, unconfirmed);
     let live: Record<string, unknown>;
     const cleanupUnconfirmed =
@@ -5169,14 +5176,6 @@ export class ClaudeManagedReadOwner {
       ].includes(live.reason)
     )
       live.reason = null;
-    if (unconfirmed) {
-      for (const key of ["approvals", "questions"])
-        if (Array.isArray(live[key]))
-          live[key] = (live[key] as Array<Record<string, unknown>>).map((item) => ({
-            ...item,
-            supported: false,
-          }));
-    }
     this.#rememberConfirmedOptions(id);
     const host = this.#observedHostState(id);
     live.revision = Number(live.revision ?? 0) + host.revision;
@@ -5202,9 +5201,10 @@ export class ClaudeManagedReadOwner {
     if (permission) live.permission = permission;
     live.execution = projectSessionExecution(live, !record.released);
     // Compatibility: Project Claude reconciliation on the legacy live snapshot.
-    const recovering = unconfirmed || this.automaticReconciliationNeeded(id, record);
+    const recovering =
+      unconfirmed || this.automaticReconciliationNeeded(id, record, { commands, host });
     live.reconciliation = this.#reconciliation.project(id, record, live, recovering);
-    return controls ? live : restrictClaudeLiveControls(live);
+    return controls && !unconfirmed ? live : restrictClaudeLiveControls(live);
   }
 
   #streamLive(

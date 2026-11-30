@@ -7,6 +7,7 @@ import {
   openManagedLedger,
   readPendingManagedCommands,
   withManagedLedgerReader,
+  type UnknownManagedCommands,
 } from "../../managed-ledger";
 import type { UsageLimitHit } from "../../usage-limit";
 import {
@@ -19,7 +20,7 @@ import type { bindControlReceipt } from "../../sessions/control-receipts";
 import { claudeCommandKind } from "./claude-receipt-scope";
 import { coldClaudeHandoverTurn, settledClaudeSnapshot } from "./claude-execution";
 import { terminationCodeOf } from "./claude-frame-policy";
-import { validClaudeDeviceId } from "./claude-host-state";
+import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeRunnerSnapshot } from "./claude-managed-runner";
 import { uuidPattern } from "./claude-quit-evidence";
@@ -313,11 +314,14 @@ function coldOrphanedReceipt(
   );
 }
 
+export type ClaudeRecoveryObservation = { commands: UnknownManagedCommands; host: ClaudeHostState };
+
 export function claudeHasColdRecovery(
   dataDir: string,
   record: ClaudeRecord | null,
   bootId: string,
   pendingScheduled?: () => boolean,
+  commands?: UnknownManagedCommands,
 ) {
   if (!record || record.released) return false;
   if (process.platform === "win32") return hasProvenClaudeSteeringReceipts(dataDir, record);
@@ -328,7 +332,7 @@ export function claudeHasColdRecovery(
   )
     return true;
   return (
-    readPendingManagedCommands(dataDir, record.id).some(
+    (commands ?? readPendingManagedCommands(dataDir, record.id)).some(
       ({ evidence }) =>
         claudeCommandKind(evidence) === "unclassified" ||
         coldOrphanedReceipt(evidence, record, bootId) ||

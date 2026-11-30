@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
+import { readWorkerTurnSources } from "./orchestration-turn-sources";
 import type { ReportDelivery } from "./report-delivery";
 
 type WorkerReportProof = {
@@ -9,6 +10,7 @@ type WorkerReportProof = {
   id: string;
 };
 type Item = Record<string, unknown>;
+type StoredWorkerReportView = WorkerReportView & { sourceLaneIds?: Array<string | null> };
 
 const TABLES = `
   CREATE TABLE IF NOT EXISTS worker_report_deliveries (
@@ -48,9 +50,12 @@ export function rememberWorkerReport(
 ): void {
   const parts = delivery.parts;
   if (!parts?.length || parts.some(({ meta }) => !meta)) return;
-  const view: WorkerReportView = {
+  const view: StoredWorkerReportView = {
     reportId: delivery.reportId,
     parts: parts.map(({ meta }) => meta!),
+    sourceLaneIds: parts.map(({ sourceLaneIds }) =>
+      sourceLaneIds?.length === 1 ? sourceLaneIds[0]! : null,
+    ),
     ...(parts.map(({ text }) => text).join("\n\n") !== delivery.text
       ? { omittedDetails: true }
       : {}),
@@ -169,8 +174,29 @@ function collectView(
   for (const id of ids) {
     const row = select.get(sessionId, id) as { view: string } | undefined;
     if (!row) return;
-    const view = JSON.parse(row.view) as WorkerReportView;
-    parts.push(...view.parts);
+    const view = JSON.parse(row.view) as StoredWorkerReportView;
+    for (const [index, part] of view.parts.entries()) {
+      const laneId = view.sourceLaneIds?.[index];
+      if (!laneId || !part.workerTurnId) {
+        parts.push(part);
+        continue;
+      }
+      // A native receipt can attribute a task after the original report was sent.
+      const sources = readWorkerTurnSources(database, sessionId, laneId, part.workerTurnId);
+      parts.push(
+        sources.length
+          ? {
+              ...part,
+              taskRequestIds: [
+                ...new Set([
+                  ...(part.taskRequestIds ?? []),
+                  ...sources.map(({ requestId }) => requestId),
+                ]),
+              ],
+            }
+          : part,
+      );
+    }
     omitted ||= view.omittedDetails === true;
   }
   return parts.length

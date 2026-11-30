@@ -183,9 +183,9 @@ import {
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
 import {
+  claudeWorkerEndedTurns,
   claudeWorkerHistoryHasOpenTurn,
-  claudeWorkerHistoryTurns,
-  claudeWorkerUnobservedTurns,
+  claudeWorkerReplyReportIds,
 } from "./claude-worker-turns";
 import {
   assertClaudeConfigWritable,
@@ -1701,8 +1701,10 @@ export class ClaudeManagedReadOwner {
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
         onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
-        onTaskStarted: (requestId) =>
-          this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
+        onTaskStarted: (requestId, turnId) =>
+          this.#hostState.observeTaskStart(id, requestId, (sessionId, origin) =>
+            this.#workerObserver?.taskStarted?.(sessionId, origin, turnId),
+          ),
         beforeStart: () => this.#beforeRunnerStart(id),
         blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
@@ -1793,7 +1795,15 @@ export class ClaudeManagedReadOwner {
   ): void {
     try {
       if (this.#workerObserver?.isWorker(id))
-        this.#workerObserver.turnEnded(id, turnId, outcome, durationMs, historyItemId, replyText);
+        this.#workerObserver.turnEnded(
+          id,
+          turnId,
+          outcome,
+          durationMs,
+          historyItemId,
+          replyText,
+          claudeWorkerReplyReportIds(historyItemId),
+        );
     } catch {
       // Reporting must not affect a finished turn.
     }
@@ -5940,7 +5950,6 @@ export class ClaudeManagedReadOwner {
     const record = this.#load(id);
     if (!record?.released || !record.terminalHandover) return false;
     const pending = claudeReportsForTerminal(this.#hostState.peek(id)?.work ?? []);
-    if (!pending.length) return false;
     const { moved, remaining } = save(pending.map(({ report }) => report));
     if (moved.size) {
       const workIds = new Set(
@@ -6468,28 +6477,12 @@ export class ClaudeManagedReadOwner {
       record && !record.fresh
         ? this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace)
         : native?.transcript;
-    const observed = new ReadStateLedger(this.dataDir)
-      .recentTerminalResults(conversationReadKey("claude-code", home, nativeId))
-      .flatMap(({ result, startedAt }): LaneEndedTurn[] =>
-        result.turnId && result.completedAt
-          ? [
-              {
-                turnId: result.turnId,
-                outcome: result.outcome === "ended" ? "completed" : result.outcome,
-                startedAt,
-                endedAt: result.completedAt,
-                ...(result.itemId ? { historyTurnId: result.itemId } : {}),
-              },
-            ]
-          : [],
-      );
-    const history = transcript ? claudeWorkerHistoryTurns(transcript, nativeId) : [];
-    return [
-      ...observed.filter((turn) => turn.startedAt !== null),
-      ...claudeWorkerUnobservedTurns(history, observed),
-    ]
-      .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
-      .slice(-50);
+    return claudeWorkerEndedTurns(
+      new ReadStateLedger(this.dataDir),
+      conversationReadKey("claude-code", home, nativeId),
+      transcript,
+      nativeId,
+    );
   }
 
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {

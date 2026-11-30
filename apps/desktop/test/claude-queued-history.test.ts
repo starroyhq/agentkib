@@ -141,6 +141,7 @@ describe("Claude queued user messages in persisted history", () => {
         startedAt: row(1).timestamp,
         endedAt: row(6).timestamp,
         historyTurnId: id(5),
+        reportTurnIds: [id(1), `claude-reply:${id(5)}`],
       },
     ]);
   });

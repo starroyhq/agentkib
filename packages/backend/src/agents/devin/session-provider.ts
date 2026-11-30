@@ -292,7 +292,7 @@ type DevinSessionHost = {
     historyTurnId: string | undefined,
     replyText: string | null,
   ): void;
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;

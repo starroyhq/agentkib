@@ -257,7 +257,8 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       observeTurn: (sessionId) => ({
-        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId),
+        // The completed turn is also keyed by this accepted request (ACP RPC IDs can repeat).
+        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
@@ -287,7 +288,8 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
-      taskStarted: (sessionId, requestId) => this.#observeAcpTaskStart(sessionId, requestId),
+      taskStarted: (sessionId, requestId, turnId) =>
+        this.#observeAcpTaskStart(sessionId, requestId, turnId),
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
@@ -568,9 +570,9 @@ export class WebReadRequests {
     });
   }
 
-  #observeAcpTaskStart(sessionId: string, requestId: string) {
+  #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
     this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
-      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin)),
+      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin, turnId)),
     );
   }
 

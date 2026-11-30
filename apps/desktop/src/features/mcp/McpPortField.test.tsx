@@ -31,7 +31,7 @@ describe("McpPortField", () => {
       fireEvent.blur(input);
       expect(input).toHaveAttribute("aria-invalid", "true");
       expect(screen.getByRole("alert")).toHaveTextContent(tr("mcp.portInvalid"));
-      expect(input).toHaveAccessibleDescription(expect.stringContaining(tr("mcp.portHint")));
+      expect(input).not.toHaveAccessibleDescription(expect.stringContaining(tr("mcp.portHint")));
       expect(input).toHaveAccessibleDescription(expect.stringContaining(tr("mcp.portInvalid")));
       expect(onCommit).not.toHaveBeenCalled();
     },

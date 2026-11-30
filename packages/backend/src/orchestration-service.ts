@@ -142,6 +142,7 @@ import {
   workerIsRunning,
   workerLimit,
   workerMessageOperation,
+  workerQueuePaused,
   workerReason,
   workerStatus,
   type WorkerLimit,
@@ -2246,6 +2247,7 @@ export class OrchestrationService {
     const progress = this.#workerWatch.get(lane.id)?.progress;
     return {
       ...(limit ? { usageLimit: limit } : {}),
+      ...(workerQueuePaused(live) ? { queue: { paused: true } } : {}),
       ...(offline
         ? {
             offline: {
@@ -2423,6 +2425,10 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);
+    if (operation === "queue-add" && workerQueuePaused(live)) {
+      if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
+      return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
+    }
     const role = current.lanes.find(({ id }) => id === lane.id)?.role;
     const task = workerTaskWithRole(body, role);
     if (task.length > MAX_TEXT)

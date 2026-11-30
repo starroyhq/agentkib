@@ -33,6 +33,11 @@ export function workerMessageOperation(
   return "send";
 }
 
+export function workerQueuePaused(live: Record<string, unknown> | null): boolean {
+  const schedule = live?.schedule;
+  return isObject(schedule) && schedule.paused === true;
+}
+
 export function reasonCode(value: unknown): string | null {
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,79}$/.test(value) ? value : null;
 }

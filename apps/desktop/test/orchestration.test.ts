@@ -3725,6 +3725,73 @@ describe("orchestration service", () => {
     ]);
   });
 
+  it("exposes the Worker host queue pause and refuses queued work until it resumes", async () => {
+    const { lanes, calls, lives } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    const session = await assignWorker(orchestration, "claude-other");
+    const send = async (title: string, mode?: "steer") =>
+      parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: title,
+          title,
+          mode,
+        }),
+      );
+    const paused = { paused: true, reason: "cancelled" };
+    const idle = {
+      status: "idle",
+      executionMode: "claude-managed",
+      revision: 3,
+      runtimeBootId: "boot",
+      sendEnabled: true,
+      schedule: paused,
+    };
+    lives.set(session, idle);
+    const sent = await send("Current task");
+    expect(sent).toMatchObject({ accepted: true, operation: "send" });
+    orchestration.registry.taskStarted(session, sent.requestId);
+    const running = {
+      ...idle,
+      status: "running",
+      turnId: sent.requestId,
+      revision: 4,
+      sendEnabled: false,
+      queueEnabled: true,
+    };
+    lives.set(session, running);
+
+    const snapshot = (name: "worker_list" | "worker_read") =>
+      orchestration
+        .call(LEAD, name, name === "worker_read" ? { worker: "worker-1" } : {})
+        .then(parse);
+    expect(await snapshot("worker_list")).toMatchObject({
+      paused: false,
+      workers: [{ title: "Current task", queue: { paused: true } }],
+    });
+    expect(await snapshot("worker_read")).toMatchObject({ queue: { paused: true } });
+    const controls = () => calls.filter((call) => call.kind === "control");
+    const before = controls();
+    expect(await send("Refused follow-up")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({ title: "Current task" });
+    expect(await send("Join this turn", "steer")).toMatchObject({
+      accepted: true,
+      operation: "steer",
+    });
+    lives.set(session, { ...running, revision: 5, schedule: { paused: false } });
+    expect((await snapshot("worker_list")).workers[0]).not.toHaveProperty("queue");
+    expect(await send("Queue after resume")).toMatchObject({
+      accepted: true,
+      operation: "queue-add",
+    });
+  });
+
   it("keeps the current task title until the exact queued Claude request starts", async () => {
     const root = directory();
     const hostState = new ClaudeHostStateStore(root, "boot");

@@ -24,13 +24,13 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
       name: "worker_list",
       readOnly: true,
       description:
-        "List assigned workers with their agent, state, model settings, role, task and latest report. The result says whether delegation is paused and may include host resources.",
+        "List assigned workers with their agent, state, model settings, role, task and latest report. The result says whether delegation or a worker's host queue is paused and may include host resources.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "worker_send",
       readOnly: false,
-      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
+      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. A paused host queue rejects new queued work with \`worker-queue-paused\`. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
       inputSchema: {
         type: "object",
         properties: {

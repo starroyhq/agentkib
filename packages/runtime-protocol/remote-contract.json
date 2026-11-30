@@ -3965,6 +3965,13 @@
         "kind": "none"
       }
     },
+    "workerQueuePaused": {
+      "code": "worker-queue-paused",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "none"
+      }
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",

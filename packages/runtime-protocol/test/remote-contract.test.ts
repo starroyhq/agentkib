@@ -6,6 +6,7 @@ import {
   PROTOCOL_VERSION,
   REMOTE_CAPABILITIES,
   REMOTE_CONTRACT_VERSION,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_CONVERSATION_EVENTS,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
@@ -31,6 +32,7 @@ import {
   SESSION_HISTORY_LIMITS,
   SESSION_MESSAGE_LIMITS,
   parseSessionState,
+  type ConversationBlockIdentity,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -209,6 +211,64 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.ok(!input.additionalProperties);
   assert.deepEqual(view.properties.updatedBy.enum, ["user", "project-agent"]);
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
+});
+
+test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {
+  type Example = {
+    live: {
+      executionMode: string;
+      streamText: string;
+      blockIdentityProjection?: true;
+    };
+    delta: {
+      itemId: string;
+      offset: number;
+      text: string;
+      ephemeral: true;
+      block_identity?: ConversationBlockIdentity | null;
+    };
+    history: ConversationEventPage;
+    snapshot: { blockSourceScope?: string; items: unknown[] };
+  };
+  const { legacy, managed } = JSON.parse(
+    readFileSync(new URL("./fixtures/conversation-block-identity.json", import.meta.url), "utf8"),
+  ) as { legacy: Example; managed: Example & { withdrawal: Example["delta"] } };
+  const { field, locations, optional, projection, schema, sourceScope } =
+    REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT;
+  const capability = REMOTE_CAPABILITIES.live.blockIdentityProjection;
+
+  assert.equal(optional, true);
+  assert.deepEqual(locations, ["history.events", "snapshot.items", "item-upsert", "text-delta"]);
+  assert.equal(legacy.live[capability], undefined);
+  assert.equal(legacy.delta[field], undefined);
+  assert.equal(legacy.history.events[0]?.[field], undefined);
+  assert.equal(sourceScope.optional, true);
+  assert.equal(sourceScope.location, "history");
+  assert.equal(legacy.history[sourceScope.field], undefined);
+  assert.equal(legacy.snapshot[sourceScope.snapshotField], undefined);
+  assert.ok(managed.history[sourceScope.field]);
+  assert.match(managed.history[sourceScope.field], new RegExp(schema.properties.scope.pattern));
+  assert.equal(managed.snapshot[sourceScope.snapshotField], managed.history[sourceScope.field]);
+  assert.deepEqual(managed.snapshot.items, []);
+  assert.equal(managed.live[capability], projection.value);
+  assert.equal(managed.live.executionMode, projection.executionMode);
+  assert.equal(managed.live.streamText, legacy.live.streamText);
+  assert.equal(managed.delta.itemId, legacy.delta.itemId);
+  assert.equal(managed.withdrawal.itemId, managed.delta.itemId);
+  assert.equal(managed.withdrawal.offset, managed.delta.text.length);
+  assert.equal(managed.withdrawal[field], null);
+  assert.deepEqual(managed.delta[field], managed.history.events[0]?.[field]);
+  for (const row of managed.history.events) {
+    const identity = row[field];
+    assert.ok(identity);
+    assert.deepEqual(Object.keys(identity).sort(), [...schema.required].sort());
+    assert.equal(identity.scope, managed.history[sourceScope.field]);
+    assert.match(identity.message, new RegExp(schema.properties.message.pattern));
+    assert.ok(Number.isSafeInteger(identity.index));
+    assert.ok(identity.index >= schema.properties.index.minimum);
+    assert.ok(identity.index <= schema.properties.index.maximum);
+    assert.ok(schema.properties.kind.enum.includes(identity.kind));
+  }
 });
 
 test("sent attachments add metadata and reuse image references without changing native images", () => {

@@ -434,21 +434,19 @@ describe.skipIf(process.platform !== "darwin")(
         "healthy",
         "2026-10-16T00:00:00Z",
       );
-      store.sessions.sync("workspace", "claude-code", [
-        {
-          native_ref: nativeId,
-          agent: "claude-code",
-          title: "Bridge fixture",
-          created_at: "2026-10-16T00:00:00Z",
-          updated_at: "2026-10-16T00:00:00Z",
-          message_count: 1,
-          git_branch: null,
-          archived: false,
-          sidechain: false,
-          availability: "readable",
-          origin: "interactive",
-        },
-      ]);
+      // Seed the same metadata that the native startup watcher will confirm.
+      const fixtureEnvironment = {
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, ".claude"),
+      };
+      const listing = new ClaudeSessions(fixtureEnvironment).list(null);
+      expect(listing.sessions).toHaveLength(1);
+      store.sessions.sync(
+        "workspace",
+        "claude-code",
+        listing.sessions.map(({ session, cwd }) => ({ ...session, cwd })),
+      );
       sessionId = store.sessions.id("claude-code", nativeId);
       store.close();
       vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
@@ -456,9 +454,7 @@ describe.skipIf(process.platform !== "darwin")(
       const hub = new ConversationHub(rpc);
       backend = new TypeScriptBackend(
         {
-          HOME: home,
-          USERPROFILE: home,
-          CLAUDE_CONFIG_DIR: join(home, ".claude"),
+          ...fixtureEnvironment,
           CODEX_HOME: join(home, ".codex"),
           PATH: bin,
           AGENTKIB_CLAUDE_PLUGIN_DIR: join(directory, "plugin"),
@@ -1549,7 +1545,10 @@ describe.skipIf(process.platform !== "darwin")(
         if (scenario === "still open after a backend restart") {
           const environment = backend.environment;
           await backend.close();
-          backend = new TypeScriptBackend(environment);
+          backend = new TypeScriptBackend(environment, (method, params) => {
+            if (method === SESSION_EVENT_NOTIFICATION)
+              onSessionEvent?.(params as SessionStreamEvent);
+          });
           await rpc("backend.initialize", { dataDir: join(directory, "data") });
 
           await claude("bridge-challenge", { sessionId });
@@ -1828,18 +1827,18 @@ describe.skipIf(process.platform !== "darwin")(
           }
 
           const turnFinished = Promise.withResolvers<SessionStreamEvent>();
-          const finishSubscription = nativeModelResume
-            ? await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, { sessionId })
-            : undefined;
-          if (finishSubscription)
-            onSessionEvent = (event) => {
-              if (
-                event.subscriptionId === finishSubscription.subscriptionId &&
-                event.type === "state" &&
-                event.payload.lastOutcome === "succeeded"
-              )
-                turnFinished.resolve(event);
-            };
+          const finishSubscription = await rpc<SessionSubscription>(
+            RUNTIME_METHODS.sessionsSubscribe,
+            { sessionId },
+          );
+          onSessionEvent = (event) => {
+            if (
+              event.subscriptionId === finishSubscription.subscriptionId &&
+              event.type === "state" &&
+              event.payload.lastOutcome === "succeeded"
+            )
+              turnFinished.resolve(event);
+          };
           expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(1);
           const work = await call("worker_send", { ...target, text: "One managed delegation" });
           expect(work).toMatchObject({ accepted: true, operation: "send" });
@@ -1855,6 +1854,12 @@ describe.skipIf(process.platform !== "darwin")(
                 !args.includes("--no-session-persistence"),
             );
           expect(launch?.args).toEqual(expect.arrayContaining(["--permission-mode", "plan"]));
+          // Queue admission acknowledges a pipe write, which can finish before the CLI reads it.
+          const completion = await turnFinished.promise;
+          onSessionEvent = undefined;
+          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+            subscriptionId: finishSubscription.subscriptionId,
+          });
           const userFrames = cli.frames().filter(({ type }) => type === "user");
           expect(userFrames.map(({ message }) => message.content)).toEqual([
             "Start the scoped Worker tools",
@@ -1865,12 +1870,7 @@ describe.skipIf(process.platform !== "darwin")(
               false,
             );
             const input = userFrames[1]!;
-            const completion = await turnFinished.promise;
             expect(completion.payload).toMatchObject({ turnId: input.uuid, model: null });
-            onSessionEvent = undefined;
-            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-              subscriptionId: finishSubscription!.subscriptionId,
-            });
             // A stable, completed turn with no native reply proof must not enumerate other sessions.
             const probing = new AsyncLocalStorage<boolean>();
             const nativeList = ClaudeSessions.prototype.list;
@@ -1941,7 +1941,7 @@ describe.skipIf(process.platform !== "darwin")(
             const readSettings = () => http(`/managed/settings?sessionId=${sessionId}`);
             const changeSettings = async (fields: Record<string, unknown>) => {
               const current = await live();
-              return claude("settings", {
+              return claude<Record<string, unknown>>("settings", {
                 sessionId,
                 requestId: randomUUID(),
                 runtimeBootId: current.runtimeBootId,
@@ -1968,11 +1968,12 @@ describe.skipIf(process.platform !== "darwin")(
               };
               try {
                 expect(await send(text)).toMatchObject({ accepted: true });
+                const { payload } = await settled.promise;
                 const inputs = cli
                   .frames()
                   .filter((frame) => frame.type === "user" && frame.message.content === text);
                 expect(inputs).toHaveLength(1);
-                expect((await settled.promise).payload.turnId).toBe(inputs[0].uuid);
+                expect(payload.turnId).toBe(inputs[0].uuid);
                 return inputs[0];
               } finally {
                 onSessionEvent = undefined;
@@ -2156,7 +2157,11 @@ describe.skipIf(process.platform !== "darwin")(
             } finally {
               allowShutdown.resolve();
             }
-            expect(await reset).toMatchObject({ accepted: true });
+            const result = await reset;
+            expect(
+              result,
+              JSON.stringify({ error: result.error, cleanup: runner.cleanupError }),
+            ).toMatchObject({ accepted: true });
             expect(runner.hasWorker).toBe(false);
             expect(processAlive(pid!)).toBe(false);
             await expectUnknownModel();

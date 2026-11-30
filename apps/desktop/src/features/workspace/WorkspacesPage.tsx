@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "@agentkib/ui/button";
 import { WorkspaceStoragePage } from "@/features/workspace/WorkspaceStoragePage";
 import { cn } from "cn";
-import { History, RefreshCw, TriangleAlert } from "lucide-react";
+import { History, TriangleAlert } from "lucide-react";
 import { AGENT_LABELS } from "@/core/agents";
 import { getWorkspaceStatus, type WorkspaceDisplayState } from "./workspace-status";
 import { FolderGit2 } from "lucide-react";
@@ -39,7 +39,6 @@ export function WorkspacesPage({
   onAddWorkspace,
   onViewChange,
   onOpen,
-  onRefreshDiscovery,
   onOpenDiscoveryDetails,
   onExclude,
   onReveal,
@@ -58,7 +57,6 @@ export function WorkspacesPage({
   onAddWorkspace: () => void;
   onViewChange: (view: WorkspaceView) => void;
   onOpen: (workspace: WorkspaceSummary) => Promise<void>;
-  onRefreshDiscovery: () => void;
   onOpenDiscoveryDetails: () => void;
   onExclude: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
@@ -162,21 +160,6 @@ export function WorkspacesPage({
           onClick={onOpenDiscoveryDetails}
         >
           {tr("workspace.discoverySettings")}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="ml-auto text-muted-foreground"
-          aria-label={tr("workspace.refreshDiscovery")}
-          title={tr("workspace.refreshDiscovery")}
-          aria-busy={discoveryRefreshing}
-          disabled={discoveryRefreshing}
-          onClick={onRefreshDiscovery}
-        >
-          <RefreshCw
-            size={14}
-            className={showDiscoveryBusy ? "animate-spin motion-reduce:animate-none" : ""}
-          />
         </Button>
       </div>
       {scanningEmpty ? (

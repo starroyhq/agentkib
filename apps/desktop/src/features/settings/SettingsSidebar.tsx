@@ -2,7 +2,7 @@ import { navigationStyles } from "@/components/navigationStyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@agentkib/ui/button";
 import { Input } from "@agentkib/ui/input";
-import type { ComponentType } from "react";
+import { useEffect, useRef, type ComponentType } from "react";
 import {
   Bell,
   Database,
@@ -343,6 +343,14 @@ export function SettingsSidebar(props: {
     onSelect(section, target);
   };
 
+  // A short window can hide the current section below the fold; keep it in view.
+  const contentRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    contentRef.current
+      ?.querySelector<HTMLElement>('[aria-current="page"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [active]);
+
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const results = normalizedQuery
     ? searchEntries.filter((entry) =>
@@ -358,7 +366,7 @@ export function SettingsSidebar(props: {
     : [];
 
   return (
-    <div className="settings-sidebar-content">
+    <div className="settings-sidebar-content" ref={contentRef}>
       <div className="app-sidebar-header">
         <label className="relative block">
           <Search

@@ -17,6 +17,34 @@ export type SessionRole =
     }
   | { role: "worker"; leadId: string; name: string; requiresUser?: true };
 
+/** Marks catalog rows that are Project Agents or their Workers; the rest pass unchanged. */
+export function projectCatalogRoles(
+  rows: unknown[],
+  orchestration?: { roles(): Map<string, SessionRole> },
+): { sessions: unknown[]; orchestrationUnavailable?: true } {
+  let roles: Map<string, SessionRole>;
+  try {
+    if (!orchestration) return { sessions: rows, orchestrationUnavailable: true };
+    roles = orchestration.roles();
+  } catch {
+    // An unavailable delegation ledger does not prove that these sessions are unassigned.
+    return { sessions: rows, orchestrationUnavailable: true };
+  }
+  const sessions = rows.map((session) => {
+    if (!roles.size || !session || typeof session !== "object" || Array.isArray(session))
+      return session;
+    const row = session as Record<string, unknown>;
+    const ids = [
+      row.id,
+      row.indexedSessionId,
+      ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
+    ].filter((id): id is string => typeof id === "string");
+    const role = ids.map((id) => roles.get(id)).find(Boolean);
+    return role ? { ...row, orchestration: role } : row;
+  });
+  return { sessions };
+}
+
 export type WorkerNotificationKind = "completed" | "failed" | "approval" | "question";
 
 type Assignment = { lead: Lead; lane: Lane };

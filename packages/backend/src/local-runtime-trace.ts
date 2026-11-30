@@ -13,6 +13,13 @@ import {
   type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
 import {
+  catalogInvalidationReasons,
+  catalogInvalidationModes,
+  catalogReadCaller,
+  catalogReadStages,
+  type CatalogReadTraceEvent,
+} from "./catalog-read-trace";
+import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_SCOPE_SHADOW,
@@ -32,6 +39,8 @@ import {
 } from "./migration";
 import { isReparseOrSymlinkAsync } from "./native-files";
 import { isSessionOperation } from "./sessions/routing";
+
+export type { CatalogReadCaller } from "./catalog-read-trace";
 
 export const LOCAL_RUNTIME_TRACE_FILE_BYTES = 4 * 1024 * 1024;
 export const LOCAL_RUNTIME_TRACE_MAX_ACTIVE = 8;
@@ -234,6 +243,8 @@ export type LocalRuntimeTraceEvent =
     }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
+  | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
+  | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
   | SessionScopeShadowTrace
   | LocalPushTraceEvent;
@@ -289,6 +300,7 @@ const traceSessionOperations = new Set<string>([
   "read-state-update",
   "resources",
   "resume-command",
+  "schedule-list",
   "session-directory",
   "session-image",
   "session-pin",
@@ -395,6 +407,31 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "catalog-read-stage": {
+      const stage = catalogReadStages.find((entry) => entry === value.stage);
+      if (stage && duration(value.durationMs))
+        return { kind: "catalog-read-stage", stage, durationMs: value.durationMs };
+      break;
+    }
+    case "catalog-invalidation": {
+      const reason = catalogInvalidationReasons.find((entry) => entry === value.reason);
+      const mode = catalogInvalidationModes.find((entry) => entry === value.mode);
+      if (reason && mode && counter(value.count) && value.count > 0)
+        return { kind: "catalog-invalidation", reason, mode, count: value.count };
+      break;
+    }
+    case "catalog-read": {
+      const caller = catalogReadCaller(value.caller);
+      if (caller && counter(value.count) && value.count > 0)
+        return { kind: "catalog-read", caller, count: value.count };
+      break;
+    }
+    case "event-loop-delay": {
+      const { samples, p50Ms, p99Ms } = value;
+      if (counter(samples) && samples > 0 && duration(p50Ms) && duration(p99Ms) && p99Ms >= p50Ms)
+        return { kind: "event-loop-delay", samples, p50Ms, p99Ms };
+      break;
+    }
     case "session-scope-shadow": {
       const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
       const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);

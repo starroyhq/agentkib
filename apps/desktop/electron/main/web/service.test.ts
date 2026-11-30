@@ -1120,7 +1120,11 @@ describe("WebAccessService loopback security boundary", () => {
       await started.promise;
       await vi.advanceTimersByTimeAsync(20_000);
       expect(await initial).toEqual(timeout);
-      expect(runtime).toHaveBeenCalledTimes(1);
+      expect(runtime).toHaveBeenCalledExactlyOnceWith({
+        operation: "catalog",
+        readerScope: "local",
+        catalogCaller: "ui-refresh",
+      });
       expect(workspaceRequest).not.toHaveBeenCalled();
 
       const retry = service.localRequest("catalog");
@@ -1235,9 +1239,11 @@ describe("WebAccessService loopback security boundary", () => {
       const response = await first;
       expect(response.status).toBe(200);
       expect(response.json()).toMatchObject({ sessions: [{ id: "first" }] });
-      expect(runtime.mock.calls.map(([input]) => input)).toEqual(
-        Array.from({ length: 3 }, () => ({ operation: "catalog", readerScope: "local" })),
-      );
+      expect(runtime.mock.calls.map(([input]) => input)).toEqual([
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "ui-refresh" },
+      ]);
       expect(workspaceRequest).toHaveBeenCalledTimes(3);
     });
 

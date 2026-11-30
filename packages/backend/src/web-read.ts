@@ -25,6 +25,7 @@ import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
 import { catalogCheckoutFacts } from "./catalog-checkout-work";
+import { finishCatalogReadStage, startCatalogReadStage } from "./catalog-read-trace";
 import { projectContextUsage, type ContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
 import {
@@ -745,7 +746,8 @@ export class WebReadRequests {
     rows: readonly unknown[],
     deadlineAt?: number,
   ) {
-    return catalogCheckoutFacts(
+    const startedAt = startCatalogReadStage();
+    const facts = catalogCheckoutFacts(
       this.store,
       this.environment,
       registrations,
@@ -753,6 +755,9 @@ export class WebReadRequests {
       this.readCatalogCheckouts,
       deadlineAt,
     );
+    return startedAt === undefined
+      ? facts
+      : facts.finally(() => finishCatalogReadStage("git", startedAt));
   }
 
   #assertCatalogCurrent(generation: bigint, enabled: boolean, registrations: CheckoutWorkspace[]) {
@@ -851,6 +856,7 @@ export class WebReadRequests {
         !selection?.agents || (typeof agent === "string" && selection.agents.has(agent));
       const includeCodex =
         visibleAgent(this.#codex.agent) && (!selection || selection.workspaces.size > 0);
+      const ledgerStartedAt = startCatalogReadStage();
       const catalog = includeCodex
         ? readManagedCatalog(this.dataDir)
         : { records: [], complete: true };
@@ -859,6 +865,7 @@ export class WebReadRequests {
         (record) =>
           visibleWorkspace(record.workspace_id) && hasManagedCatalogWorkspace(this.store, record),
       );
+      finishCatalogReadStage("ledger", ledgerStartedAt);
       const allWorkspaces = selection
         ? scopedCatalogWorkspaces(this.store, selection.workspaces)
         : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
@@ -884,6 +891,7 @@ export class WebReadRequests {
           taskSummarySourceCoverage: sourceCoverage(),
         };
       const sessionRows: unknown[] = [];
+      const indexStartedAt = startCatalogReadStage();
       if (enabled)
         for (const workspace of allWorkspaces) {
           const rows =
@@ -893,6 +901,7 @@ export class WebReadRequests {
           sessionRows.push(...rows.filter(({ agent }) => visibleAgent(agent)));
           if (sessionRows.length > 20_000) throw new Error("response-too-large");
         }
+      finishCatalogReadStage("index-rows", indexStartedAt);
       const registrations = catalogWorkspaceRegistrations(this.store);
       const selected = registrations.filter(({ id }) => visibleWorkspace(id));
       const registered = new Set(selected.map(({ id }) => id));
@@ -900,6 +909,7 @@ export class WebReadRequests {
       const workspaces = allWorkspaces.filter(
         (workspace) => enabled || managedWorkspaceIds.has(workspace.id),
       );
+      const aliasesStartedAt = startCatalogReadStage();
       const hiddenAliases = new Set<string>();
       const { aliases: aliasesByOwner, nativeByOwner } = await managedCatalogProjection(
         this.store,
@@ -911,6 +921,8 @@ export class WebReadRequests {
         ...hiddenAliases,
         ...[...aliasesByOwner.values()].flatMap((owned) => [...owned]),
       ]);
+      finishCatalogReadStage("aliases", aliasesStartedAt);
+      const projectRowsStartedAt = startCatalogReadStage();
       const sessions = sessionRows.filter(
         (session): session is { id: string; workspace_id: string } => {
           if (!isSessionSummary(session)) return false;
@@ -931,14 +943,22 @@ export class WebReadRequests {
         taskSummarySourceCoverage.sources,
         registered,
       );
+      finishCatalogReadStage("projection", projectRowsStartedAt);
       if (this.indexGeneration() !== generation || indexEnabled(this.dataDir) !== enabled)
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      const turnsStartedAt = includeCodex ? startCatalogReadStage() : undefined;
+      const turnsPending = includeCodex
+        ? this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled)
+        : undefined;
+      if (turnsPending && turnsStartedAt !== undefined) {
+        const finish = () => finishCatalogReadStage("external-turns", turnsStartedAt);
+        void turnsPending.then(finish, finish);
+      }
       const [externalTurns, checkouts] = await Promise.all([
-        includeCodex
-          ? this.#codex.externalTurnsBySession(managed, aliasesByOwner, enabled)
-          : new Map(),
+        turnsPending ?? new Map(),
         this.#catalogCheckoutFacts(selected, sessions, checkoutDeadline),
       ]);
+      const projectResponseStartedAt = startCatalogReadStage();
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
       const paths = new Map(registrations.map(({ id, path }) => [id, path]));
@@ -951,7 +971,7 @@ export class WebReadRequests {
         codexRuntime: runtime,
         codexExternalTurns: externalTurns,
       };
-      return {
+      const response = {
         codexRuntimeReason:
           runtime?.reason === REMOTE_ERROR_CODES.codexCliVersionTooOld ? runtime.reason : null,
         complete: catalog.complete && incompleteSources.length === 0,
@@ -983,6 +1003,8 @@ export class WebReadRequests {
         }),
         indexEnabled: enabled || managed.length > 0,
       };
+      finishCatalogReadStage("projection", projectResponseStartedAt);
+      return response;
     }
 
     if (!enabled) throw new Error("index-disabled");

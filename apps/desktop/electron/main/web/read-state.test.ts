@@ -215,10 +215,17 @@ describe("read receipt host boundary", () => {
       ...ack,
       readerScope: "account:owner-account",
     });
-    await service.localRequest("/catalog");
+    expect(await service.localRequest("/catalog")).toMatchObject({ status: 200 });
     expect(runtime).toHaveBeenCalledWith({
       operation: "catalog",
       readerScope: "account:owner-account",
+      catalogCaller: "ui-refresh",
+    });
+    expect((await http("/catalog")).status).toBe(200);
+    expect(runtime).toHaveBeenCalledWith({
+      operation: "catalog",
+      readerScope: "account:owner-account",
+      catalogCaller: "remote",
     });
   });
 

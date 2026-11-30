@@ -138,6 +138,7 @@
   "remote.error.index": "Session indexing on the other computer is off. Enable indexing there before viewing history.",
   "remote.error.protocol": "The clients use incompatible remote protocol versions. Update both AgentKib clients.",
   "remote.error.limit": "The remote service limit was reached. Reduce active connections or requests and try again.",
+  "remote.error.catalogTooLarge": "The remote session directory is too large.",
   "remote.error.request": "The remote operation failed. Check the connection and try again, or inspect the technical details.",
   "remote.error.approval": "Pairing has not been approved. Compare the verification digits and wait for approval on the other computer.",
   "remote.error.self": "This address belongs to this computer. Enter the address of another computer running AgentKib.",

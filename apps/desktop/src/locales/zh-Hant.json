@@ -138,6 +138,7 @@
   "remote.error.index": "對方電腦的對話索引已關閉，請在該處開啟索引後查看歷史。",
   "remote.error.protocol": "兩端遠端協定版本不相容，請更新兩台裝置上的 AgentKib。",
   "remote.error.limit": "已達遠端服務限制，請減少使用中的連線或請求後重試。",
+  "remote.error.catalogTooLarge": "遠端會話目錄過大。",
   "remote.error.request": "遠端操作失敗。請檢查連線後重試，或展開技術詳細資料查看原因。",
   "remote.error.approval": "配對尚未獲准。請核對兩端驗證數字，並等待對方電腦核准。",
   "remote.error.self": "此位址屬於這台電腦，請輸入另一台執行 AgentKib 的電腦的位址。",

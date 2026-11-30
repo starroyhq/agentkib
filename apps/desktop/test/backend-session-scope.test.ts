@@ -127,7 +127,12 @@ async function fixture({
     rpc(RUNTIME_METHODS.sessionRequest, {
       host: { request: params, ...(scope !== undefined && { scope }), ...(target && { target }) },
     });
-  return { request, rpc, sessionId, read, write, root, data };
+  const scopeStamp = async () => {
+    const { boot, registry, attribution } = (await rpc(RUNTIME_METHODS.scopeVersion))
+      .result as ScopeStamp;
+    return { boot, registry, attribution };
+  };
+  return { request, rpc, sessionId, read, write, root, data, scopeStamp };
 }
 
 function holdOperation(method: "get" | "update", failure?: Error) {
@@ -293,9 +298,11 @@ describe("backend session scope proofs", () => {
     const dispatch = vi.spyOn(ConversationReadStates.prototype, "update");
     const result = await f.request(f.write, scope);
     expect(result.result).toBeUndefined();
-    expect(result.error?.data).toMatchObject({
+    expect(result.error?.data).toEqual({
       detail: "workspace_not_authorized",
       stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+      scopeReason: "outside-claim",
     });
     expect(dispatch).not.toHaveBeenCalled();
   });
@@ -312,9 +319,11 @@ describe("backend session scope proofs", () => {
       agent: native.agent,
     };
     const scoped = await f.request(request, { workspaces: ["origin"] });
-    expect(scoped.error?.data).toMatchObject({
+    expect(scoped.error?.data).toEqual({
       detail: "workspace_not_authorized",
       stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+      scopeReason: "ambiguous-registration",
     });
     expect(scoped.result).toBeUndefined();
     expect(dispatch).not.toHaveBeenCalled();
@@ -340,9 +349,11 @@ describe("backend session scope proofs", () => {
     });
     const dispatch = vi.spyOn(ConversationReadStates.prototype, "update");
     const reply = await f.request(f.write, { workspaces: ["origin"] });
-    expect(reply.error?.data).toMatchObject({
+    expect(reply.error?.data).toEqual({
       detail: "workspace_not_authorized",
       stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+      scopeReason: "binding-conflict",
     });
     expect(dispatch).not.toHaveBeenCalled();
   });
@@ -390,14 +401,101 @@ describe("backend session scope proofs", () => {
     const history = vi.spyOn(ClaudeManagedReadOwner.prototype, "events").mockResolvedValue(page);
     const request = { operation: "events", sessionId };
     const scoped = await f.request(request, { workspaces: ["destination"] });
-    expect(scoped.error?.data).toMatchObject({
+    expect(scoped.error?.data).toEqual({
       detail: "workspace_not_authorized",
       stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+      scopeReason: "binding-conflict",
     });
     expect(scoped.result).toBeUndefined();
     expect(history).not.toHaveBeenCalled();
     expect((await f.request(request)).result).toEqual(page);
     expect(history).toHaveBeenCalledOnce();
+  });
+
+  it("reports an indexed alias suppressed by the managed record only to a scoped request", async () => {
+    const nativeId = randomUUID();
+    const f = await fixture({ sourceAgent: "claude-code", nativeRef: nativeId });
+    const home = path.join(f.root, "claude");
+    const workspace = path.join(f.root, "origin");
+    const managed = path.join(f.data, "claude-managed");
+    mkdirSync(home, { mode: 0o700 });
+    mkdirSync(managed, { mode: 0o700 });
+    const record: ClaudeRecord = {
+      version: 1,
+      id: randomUUID(),
+      workspaceId: "origin",
+      workspace,
+      registeredWorkspace: workspace,
+      home,
+      nativeId,
+      title: "Managed Claude fixture",
+      createdAt: "2026-11-29T00:00:00.000Z",
+      adopted: true,
+      released: false,
+      fresh: false,
+      fingerprint: null,
+      snapshot: {},
+      completedRequests: [],
+    };
+    writeFileSync(path.join(managed, `${record.id}.json`), JSON.stringify(record), { mode: 0o600 });
+    const request = { operation: "catalog-scope", sessionId: f.sessionId };
+    expect((await f.request(request)).result).toEqual({ handled: true, session: null });
+    const refused = await f.request(request, { workspaces: ["origin"] });
+    expect(refused.result).toBeUndefined();
+    expect(refused.error?.data).toEqual({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+      scopeReason: "alias",
+    });
+  });
+
+  it("does not classify a failure to read scope evidence as a stable refusal", async () => {
+    const f = await fixture();
+    const dispatch = vi.spyOn(ConversationReadStates.prototype, "get");
+    vi.spyOn(WebReadRequests.prototype, "catalogScope").mockRejectedValue(
+      new Error("private native source detail"),
+    );
+    const reply = await f.request(f.read, { workspaces: ["origin"] });
+    expect(reply.result).toBeUndefined();
+    expect(reply.error?.data).toEqual({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+      scope: await f.scopeStamp(),
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not classify denial when attribution changes during both reads of the evidence", async () => {
+    const f = await fixture();
+    const dispatch = vi.spyOn(ConversationReadStates.prototype, "get");
+    const lookup = WebReadRequests.prototype.catalogScope;
+    const observed = vi
+      .spyOn(WebReadRequests.prototype, "catalogScope")
+      .mockImplementation(async function (this: WebReadRequests, ...args) {
+        const result = await lookup.apply(this, args);
+        const current = this.store.sessions.get(f.sessionId)?.workspace_id;
+        this.store.sessions.sync(
+          current === "origin" ? "destination" : "origin",
+          native.agent,
+          [native],
+          false,
+        );
+        return result;
+      });
+    const before = await f.scopeStamp();
+    const reply = await f.request(f.read, { workspaces: [] });
+    const after = await f.scopeStamp();
+    expect(after).toEqual({ ...before, attribution: before.attribution + 2 });
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(reply.result).toBeUndefined();
+    expect(reply.error?.data).toEqual({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+      scope: after,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("rejects host-wide bridge management with a session scope before dispatch", async () => {
@@ -441,7 +539,7 @@ describe("backend session scope proofs", () => {
     }
     const result = await request;
     expect(result.result).toBeUndefined();
-    expect(result.error?.data).toMatchObject({ detail: "access-changed" });
+    expect(result.error?.data).toEqual({ detail: "access-changed", scope: await f.scopeStamp() });
     expect(JSON.stringify(result)).not.toContain("fixture provider error");
     expect(hold.handler).toHaveBeenCalledTimes(1);
   });
@@ -492,7 +590,10 @@ describe("backend session scope proofs", () => {
       const response = await request;
       if (method === "get") {
         expect(response.result).toBeUndefined();
-        expect(response.error?.data).toEqual({ detail: "access-changed" });
+        expect(response.error?.data).toEqual({
+          detail: "access-changed",
+          scope: await f.scopeStamp(),
+        });
       } else {
         expect(response.result).toMatchObject({
           scope: { session: { canonical: f.sessionId, workspaceId: "origin", changed: true } },
@@ -533,7 +634,11 @@ describe("backend session scope proofs", () => {
         hold.release();
       }
       const response = await pending;
-      if (matchNative) expect(response.error?.data).toEqual({ detail: "access-changed" });
+      if (matchNative)
+        expect(response.error?.data).toEqual({
+          detail: "access-changed",
+          scope: await f.scopeStamp(),
+        });
       else expect(response.result).toMatchObject({ result: { readState } });
       expect(JSON.stringify(response)).not.toContain(nativeId);
     },

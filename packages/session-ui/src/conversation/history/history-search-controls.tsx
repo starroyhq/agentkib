@@ -13,7 +13,7 @@ import { historyCopy } from "./history-copy";
 import {
   historyMessageText,
   historyReferenceKey,
-  validHistoryMessage,
+  referencesWithinBudget,
 } from "./history-reference-model";
 import { HistorySearchDialog, historyAccessScope } from "./history-search";
 
@@ -179,7 +179,7 @@ function ReferenceChips({
           {historyMessageText(message, references)}
         </pre>
       </Disclosure>
-      {!validHistoryMessage(message, references) && (
+      {!referencesWithinBudget(references) && (
         <p role="alert" className="text-destructive-text">
           {c.messageLimit}
         </p>

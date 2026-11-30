@@ -25,6 +25,7 @@ export const remotePageCopy = {
     computersInfo: "在电脑之间只读查看会话，两台电脑需要在同一个网络里。",
     share: "共享这台电脑",
     shareInfo: "开启后，同一网络里的电脑可以只读查看这里的会话。",
+    shareUnavailable: "共享暂不可用",
     shareNetwork: "用哪个网络共享",
     shareNetworkHint: "只在可信的网络里共享，例如家里或办公室的 Wi-Fi。",
     startSharing: "开始共享",
@@ -112,6 +113,7 @@ export const remotePageCopy = {
     computersInfo: "在電腦之間唯讀查看對話，兩台電腦需要在同一個網路裡。",
     share: "共享這台電腦",
     shareInfo: "開啟後，同一網路裡的電腦可以唯讀查看這裡的對話。",
+    shareUnavailable: "共享暫時無法使用",
     shareNetwork: "用哪個網路共享",
     shareNetworkHint: "只在可信的網路裡共享，例如家裡或辦公室的 Wi-Fi。",
     startSharing: "開始共享",
@@ -202,6 +204,7 @@ export const remotePageCopy = {
     share: "Share this computer",
     shareInfo:
       "When on, computers on the same network can view this computer's sessions read-only.",
+    shareUnavailable: "Sharing temporarily unavailable",
     shareNetwork: "Network to share on",
     shareNetworkHint: "Only share on a network you trust, such as your home or office Wi-Fi.",
     startSharing: "Start sharing",
@@ -294,6 +297,7 @@ export const remotePageCopy = {
     share: "このコンピューターを共有",
     shareInfo:
       "オンにすると、同じネットワーク上のコンピューターがここのセッションを読み取り専用で表示できます。",
+    shareUnavailable: "共有は一時的に利用できません",
     shareNetwork: "共有に使うネットワーク",
     shareNetworkHint: "自宅や職場の Wi-Fi など、信頼できるネットワークでのみ共有してください。",
     startSharing: "共有を開始",

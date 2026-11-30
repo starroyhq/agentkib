@@ -5,7 +5,10 @@ import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
-import { trackAcpWorkerReportPrompt } from "../../acp-worker-report-prompt";
+import {
+  observeAcpWorkerTaskStart,
+  trackAcpWorkerReportPrompt,
+} from "../../acp-worker-report-prompt";
 import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
@@ -13,6 +16,7 @@ import { devinSessionDatabase } from "./devin-sessions";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
+  MAX_ACP_PROMPT_BYTES,
   initializeAcpProbe,
   type AcpId,
   type AcpMcpServer,
@@ -21,16 +25,19 @@ import {
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 
-export function devinWorkerReportAnchor(
-  dataDir: string,
+export function devinWorkerPromptObserver(
+  host: { dataDir: string; taskStarted?(sessionId: string, requestId: string): void },
   { sessionId, requestId }: { sessionId: string; requestId: string },
 ) {
-  return (messageId: string) =>
-    anchorWorkerReportMessage(dataDir, sessionId, requestId, {
-      type: "native-message",
-      // Same identity as the native history projection of chat_message.message_id.
-      id: `devin-${messageId}`,
-    });
+  return {
+    onNativeUserMessage: (messageId: string) =>
+      anchorWorkerReportMessage(host.dataDir, sessionId, requestId, {
+        type: "native-message",
+        // Same identity as the native history projection of chat_message.message_id.
+        id: `devin-${messageId}`,
+      }),
+    onTaskStarted: () => host.taskStarted?.(sessionId, requestId),
+  };
 }
 
 /**
@@ -44,7 +51,7 @@ export const DEVIN_EXECUTION_MODE = "devin-print";
 /** Devin's own permission modes, applied to a whole turn. */
 export const DEVIN_PERMISSION_MODES = ["auto", "accept-edits", "smart", "dangerous"] as const;
 export type DevinPermissionMode = (typeof DEVIN_PERMISSION_MODES)[number];
-export const DEVIN_MAX_PROMPT_BYTES = 64 * 1024;
+export const DEVIN_MAX_PROMPT_BYTES = MAX_ACP_PROMPT_BYTES;
 
 const POLL_MS = 1_000;
 /** After `session/cancel`, the ACP process is ended if the turn has not ended by then. */
@@ -742,7 +749,11 @@ export class DevinManagedRunner {
     beforeDispatch: () => void,
     settings: DevinTurnSettings = {},
     prepareInput?: (support: AcpPromptAttachmentSupport | undefined) => Promise<AcpPromptBlock[]>,
-    options: { confirmPermission?: boolean; onNativeUserMessage?: (id: string) => boolean } = {},
+    options: {
+      confirmPermission?: boolean;
+      onNativeUserMessage?: (id: string) => boolean;
+      onTaskStarted?: () => void;
+    } = {},
   ): Promise<void> {
     if (this.#closed) throw new Error("session-runner-unavailable");
     if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
@@ -842,7 +853,14 @@ export class DevinManagedRunner {
           }
         : undefined;
     this.#timer = setInterval(() => void this.#publishItems().catch(() => undefined), POLL_MS);
-    void this.#consume(acp, promptId, startedAt, leadToolRules, reportPrompt);
+    void this.#consume(
+      acp,
+      promptId,
+      startedAt,
+      leadToolRules,
+      reportPrompt,
+      observeAcpWorkerTaskStart(options.onTaskStarted),
+    );
   }
 
   async stop(turnId: string, expectedRevision: number, beforeDispatch: () => void) {
@@ -1029,6 +1047,7 @@ export class DevinManagedRunner {
       matcher: ReturnType<typeof trackAcpWorkerReportPrompt>;
       anchor(id: string): boolean;
     },
+    observeStart?: ReturnType<typeof observeAcpWorkerTaskStart>,
   ) {
     let outcome: DevinAcpOutcome = { error: "devin-run-failed" };
     try {
@@ -1047,6 +1066,7 @@ export class DevinManagedRunner {
           this.#turnId
         ) {
           reportPrompt?.matcher.observe(event.update);
+          observeStart?.(reportPrompt?.matcher.match());
           const plan = acpPlanUpdate(event.update, this.#turnId, this.#planProgress);
           if (plan) {
             this.#planProgress = plan;
@@ -1055,6 +1075,7 @@ export class DevinManagedRunner {
           }
         }
         if (event.type === "response" && event.id === promptId) {
+          if (!event.error) observeStart?.(undefined, acpObject(event.result).stopReason);
           const messageId = reportPrompt?.matcher.match();
           if (messageId && reportPrompt?.anchor(messageId)) this.#published = "";
           outcome = event.error

@@ -23,8 +23,10 @@ import {
   beginHistoryRead,
   completeHistoryRead,
   failHistoryRead,
+  groupConversationEvents,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
+import conversationBlockReplay from "../../../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 
 const access: Access = {
   protocolVersion: 2,
@@ -56,6 +58,7 @@ function setup(
   hasDurablePending = () => false,
   isSettingsWriteActive?: () => boolean,
   surface: "desktop" | "web" = "web",
+  initialSessionId = "s",
 ) {
   const handlers: SessionStreamHandlers[] = [];
   const close = vi.fn();
@@ -75,7 +78,7 @@ function setup(
     setError = vi.fn(),
     setAccess = vi.fn();
   const view = renderHook(() => {
-    const [selected, setSelected] = useState("s");
+    const [selected, setSelected] = useState(initialSessionId);
     const [live, setLive] = useState<Live>();
     const [page, setPage] = useState<ConversationEventPage>();
     const [online, setOnline] = useState(false);
@@ -84,7 +87,7 @@ function setup(
     const warmNavigation = useRef<WarmSessionNavigation>({});
     const liveValue = useRef(live);
     liveValue.current = live;
-    const selection = useRef("s"),
+    const selection = useRef(initialSessionId),
       generation = useRef(0),
       liveDelivery = useRef(0);
     const accessRef = useRef<Access | undefined>(access),
@@ -179,6 +182,119 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
+
+type BlockReplayStep =
+  | { kind: "frame"; frame: { type: string; payload: unknown; sessionId?: string } }
+  | { kind: "history"; page: ConversationEventPage; read?: number }
+  | { kind: "resume"; after: number }
+  | { kind: "select"; sessionId: string }
+  | {
+      kind: "check";
+      items: Array<Partial<ConversationEventPage["events"][number]> & { id: string }>;
+      segments?: Array<{ kind: "event" | "process"; ids: string[] }>;
+      cursor?: string;
+    };
+
+const blockReplay = conversationBlockReplay as {
+  version: number;
+  cases: Array<{ name: string; sessionId: string; steps: BlockReplayStep[] }>;
+};
+
+describe("conversation block wire replay", () => {
+  it.each(blockReplay.cases)("$name", async (fixture) => {
+    expect(blockReplay.version).toBe(1);
+    const view = setup(undefined, undefined, "web", fixture.sessionId);
+    const reads: Array<{
+      complete: (page: ConversationEventPage) => void;
+      resolved: boolean;
+    }> = [];
+    vi.mocked(view.client.events).mockImplementation(
+      () =>
+        new Promise((complete) => {
+          reads.push({ complete, resolved: false });
+        }),
+    );
+    let sessionId = fixture.sessionId;
+    let frames: ReturnType<typeof envelope>[] = [];
+    let cursor: string | undefined;
+    const emitFrame = (frame: ReturnType<typeof envelope>) =>
+      view.handlers.at(-1)!.event("session-event", JSON.stringify(frame));
+
+    for (const step of fixture.steps) {
+      switch (step.kind) {
+        case "frame": {
+          const frame = {
+            ...envelope(frames.length, step.frame.type, step.frame.payload),
+            sessionId: step.frame.sessionId ?? sessionId,
+            subscriptionId: `fixture-${sessionId}`,
+          };
+          if (frame.sessionId === sessionId) frames.push(frame);
+          await act(async () => {
+            const accepted = emitFrame(frame);
+            if (typeof accepted === "string") cursor = accepted;
+          });
+          break;
+        }
+        case "history": {
+          const read =
+            step.read === undefined
+              ? reads.find(({ resolved }) => !resolved)
+              : reads[step.read - 1];
+          expect(read?.resolved).toBe(false);
+          read!.resolved = true;
+          await act(async () => read!.complete(step.page));
+          break;
+        }
+        case "resume": {
+          const current = view.handlers.at(-1)!;
+          expect(step.after).toBeGreaterThanOrEqual(0);
+          expect(step.after).toBeLessThan(frames.length);
+          await act(async () => {
+            current.error();
+            current.open();
+            for (const replayed of frames.slice(step.after)) emitFrame(replayed);
+            current.event("session-ready", JSON.stringify({ cursor }));
+          });
+          expect(view.result.current.online).toBe(true);
+          break;
+        }
+        case "select":
+          sessionId = step.sessionId;
+          frames = [];
+          cursor = undefined;
+          // The owning conversation controller gives a newly selected session
+          // independent history and coverage before opening its stream.
+          await act(async () => {
+            view.result.current.nativeCoverage.current = {
+              items: [],
+              authoritativeTurnIds: [],
+              removedTurnIds: [],
+            };
+            view.result.current.setPage(undefined);
+            view.result.current.choose(sessionId);
+          });
+          break;
+        case "check": {
+          const items = view.result.current.page?.events ?? [];
+          expect(items).toMatchObject(step.items);
+          expect(new Set(items.map(({ id }) => id)).size).toBe(items.length);
+          if (step.segments)
+            expect(
+              groupConversationEvents(items).flatMap(({ segments }) =>
+                segments.map(({ kind, events }) => ({ kind, ids: events.map(({ id }) => id) })),
+              ),
+            ).toEqual(step.segments);
+          if (step.cursor !== undefined)
+            expect(view.result.current.page?.next_cursor).toBe(step.cursor);
+          break;
+        }
+      }
+    }
+    expect(reads.every(({ resolved }) => resolved)).toBe(true);
+    expect(view.fail).not.toHaveBeenCalled();
+  });
+});
+
 describe("native conversation event delivery", () => {
   it.each([false, true])(
     "retrieves history after a local settings write settles without broad refresh (late busy: %s)",

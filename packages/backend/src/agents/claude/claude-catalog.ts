@@ -1,5 +1,6 @@
+import { finishCatalogReadStage, startCatalogReadStage } from "../../catalog-read-trace";
 import { readUnknownManagedCommandsBySession } from "../../managed-ledger";
-import { isCatalogRecord } from "../../session-catalog-stream";
+import { isCatalogRecord, nextCatalogActivityVersion } from "../../session-catalog-stream";
 import type { CatalogSelection } from "../../sessions/scoped-catalog";
 import type { ClaudeBridge } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
@@ -75,8 +76,10 @@ export function readClaudeCatalog(
   for (const { indexedSessionId } of records)
     if (typeof indexedSessionId === "string") aliases.add(indexedSessionId);
   const managedIds = new Set(records.map((record) => record.id));
+  const activityVersion = nextCatalogActivityVersion();
 
   function project(row: Record<string, unknown>, id: string) {
+    row = { ...row, activityVersion };
     if (!unknown)
       return {
         ...row,
@@ -89,7 +92,9 @@ export function readClaudeCatalog(
     const commands = unknown.get(id) ?? [];
     const owned = owners.has(id);
     const projection = row.continuation;
-    let live = managedIds.has(id)
+    const managedRecord = managedIds.has(id);
+    if (!managedRecord) row.activityVersion = nextCatalogActivityVersion();
+    let live = managedRecord
       ? isCatalogRecord(projection)
         ? projection
         : undefined
@@ -99,7 +104,10 @@ export function readClaudeCatalog(
     let source;
     try {
       source = claudeExecutionSource(id, undefined, bridge, { owned, commands });
-      if (source === "terminal") live = bridge?.live(id, false, commands);
+      if (source === "terminal") {
+        live = bridge?.live(id, false, commands);
+        row.activityVersion = nextCatalogActivityVersion();
+      }
     } catch {
       // A broken connection registry must not prevent read-only catalog access.
       if (live?.status !== "outcome-unknown")
@@ -139,11 +147,17 @@ export async function mergeClaudeCatalogRows(
   annotate: (records: Record<string, unknown>[]) => Promise<readonly Record<string, unknown>[]>,
   projectOther: (row: Record<string, unknown>, id: string) => Record<string, unknown>,
 ) {
+  const aliasesStartedAt = startCatalogReadStage();
   const indexed = Array.isArray(sessions)
     ? sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id)))
     : [];
-  return [...indexed, ...(records.length ? await annotate(records) : records)].map((row) => {
+  finishCatalogReadStage("aliases", aliasesStartedAt);
+  const annotated = records.length ? await annotate(records) : records;
+  const projectionStartedAt = startCatalogReadStage();
+  const rows = [...indexed, ...annotated].map((row) => {
     if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
     return row.agent === "claude-code" ? project(row, row.id) : projectOther(row, row.id);
   });
+  finishCatalogReadStage("projection", projectionStartedAt);
+  return rows;
 }

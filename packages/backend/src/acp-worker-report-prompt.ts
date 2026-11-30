@@ -1,5 +1,15 @@
 export const ACP_WORKER_REPORT_MESSAGE_ID_LIMIT = 1024;
 
+/** A matched native echo or a successful result for this prompt proves it started. */
+export function observeAcpWorkerTaskStart(notify?: () => void) {
+  return (matchingMessageId: string | undefined, stopReason?: unknown) => {
+    if (matchingMessageId === undefined && stopReason !== "end_turn") return;
+    const started = notify;
+    notify = undefined;
+    started?.();
+  };
+}
+
 /** Correlates native user chunks with the single prompt sent on this ACP connection. */
 export function trackAcpWorkerReportPrompt(
   text: string,

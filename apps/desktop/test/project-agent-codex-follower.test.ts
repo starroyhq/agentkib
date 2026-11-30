@@ -1160,7 +1160,11 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
   });
 
   desktop.exposeOwner();
-  const result = await f.call("worker_send", { ...worker, text: "Work in the desktop thread" });
+  const result = await f.call("worker_send", {
+    ...worker,
+    text: "Work in the desktop thread",
+    title: "Desktop task",
+  });
   expect(result).toMatchObject({
     accepted: true,
     operation: "send",
@@ -1182,6 +1186,7 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
   );
   expect(f.writer).not.toHaveBeenCalled();
   expect(f.openThread).not.toHaveBeenCalled();
+  expect(await f.call("worker_list")).toMatchObject({ workers: [{ title: null }] });
 
   // Keep real reports pending so the fixture never needs a Claude runner.
   f.orchestration.pause(leadId);
@@ -1192,7 +1197,11 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
       payload: { turn_id: turnId, ...payload },
     });
   rolloutEvent({ type: "task_started" });
-  const activeTurn = { turnId, status: "inProgress", items: [] };
+  const activeTurn = {
+    turnId,
+    status: "inProgress",
+    items: [{ id: "native-user-input", type: "userMessage", clientId: result.requestId }],
+  };
   desktop.publish(activeTurn, [
     {
       id: "question-1",
@@ -1209,6 +1218,7 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
   await vi.waitFor(async () => {
     expect(await f.call("worker_read", worker)).toMatchObject({
       status: "waiting-input",
+      title: "Desktop task",
       waitingForUser: [
         {
           kind: "question",

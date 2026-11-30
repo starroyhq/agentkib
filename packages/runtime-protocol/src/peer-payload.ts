@@ -31,6 +31,10 @@ export interface PeerResponseDeclaration {
   eventKinds: readonly string[];
 }
 
+export function isPeerCatalogVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length === 64 && !/[^0-9a-f]/u.test(value);
+}
+
 function supportedList(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&

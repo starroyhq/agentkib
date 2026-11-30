@@ -181,7 +181,17 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     cli.prompt(() => {});
     const publish = vi.fn();
     const onNativeUserMessage = vi.fn();
-    const runner = await AntigravityManagedRunner.connect("/bin/agy", "/tmp", "known", {}, publish);
+    const started = vi.fn();
+    const runner = await AntigravityManagedRunner.connect(
+      "/bin/agy",
+      "/tmp",
+      "known",
+      {},
+      publish,
+      undefined,
+      0,
+      { started, waiting: vi.fn(), ended: vi.fn() },
+    );
     const chunks = ["Report test ", "body"].map((text) => ({
       sessionUpdate: "user_message_chunk",
       messageId: "native-report-message",
@@ -201,11 +211,15 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
           }),
         ]),
       });
+      expect(started).not.toHaveBeenCalled();
       for (const update of chunks)
         cli.send({ method: "session/update", params: { sessionId: "known", update } });
+      await settle(() => started.mock.calls.length === 1);
+      expect(started).toHaveBeenCalledExactlyOnceWith("host-report-request");
       const prompt = cli.frames.find(({ method }) => method === "session/prompt")!;
       cli.send({ id: prompt.id, result: { stopReason: "end_turn" } });
       await settle(() => onNativeUserMessage.mock.calls.length === 1);
+      expect(started).toHaveBeenCalledTimes(1);
       expect(onNativeUserMessage).toHaveBeenCalledWith("antigravity-acp:native-report-message");
       const replay = parseAntigravityReplay(chunks);
       expect(replay.events).toMatchObject([

@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { parseRemoteCatalog, parseRemoteEvents } from "./remote-payload";
+import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+import {
+  parseRemoteCatalog as parseCatalog037,
+  parseRemoteEvents as parseEvents037,
+} from "../../../test/fixtures/remote-payload-v0.37";
+import {
+  parseRemoteCatalog,
+  parseRemoteCatalogResponse,
+  parseRemoteEvents,
+  parseRemoteReadState,
+} from "./remote-payload";
 
 const workspace = { id: "w", name: "Demo", path: "/projects/demo" };
 const session = {
@@ -16,7 +26,33 @@ const event = {
   attachment_count: 0,
   truncated: false,
 };
+const catalogVersion = "ab".repeat(32);
 describe("remote payload validation", () => {
+  it("parses flat directories with and without a supported version", () => {
+    const directory = { workspaces: [workspace], sessions: [session] };
+    expect(parseRemoteCatalogResponse(directory)).toEqual(parseRemoteCatalog(directory));
+    expect(parseRemoteCatalogResponse({ ...directory, catalogVersion })).toMatchObject({
+      catalogVersion,
+    });
+    expect(parseRemoteCatalogResponse({ ...directory, catalogVersion: "wrong" })).not.toMatchObject(
+      { catalogVersion: "wrong" },
+    );
+  });
+
+  it("parses a valid unchanged response", () => {
+    const response = { notModified: true, catalogVersion };
+    expect(parseRemoteCatalogResponse(response)).toEqual(response);
+  });
+
+  it.each([
+    { notModified: true },
+    { notModified: true, catalogVersion: "wrong" },
+    { notModified: true, catalogVersion, workspaces: [], sessions: [] },
+    { notModified: false, catalogVersion, workspaces: [], sessions: [] },
+  ])("rejects malformed unchanged responses %j", (response) => {
+    expect(() => parseRemoteCatalogResponse(response)).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
   it("keeps valid git worktree facts and drops malformed ones without rejecting the catalog", () => {
     const checkout = {
       repository_group_id: "repo",
@@ -364,5 +400,304 @@ describe("remote payload validation", () => {
     expect(
       parseRemoteEvents({ events: [], warnings: [], next_cursor: null }).next_cursor,
     ).toBeUndefined();
+  });
+});
+
+describe("remote display budgets", () => {
+  const encoder = new TextEncoder();
+
+  it("clips a large message on a UTF-8 boundary and marks it truncated", () => {
+    const { bytes: messageBytes } = SESSION_MESSAGE_LIMITS;
+    const [large] = parseRemoteEvents({
+      events: [{ ...event, content: "a".repeat(3 * 1024 * 1024) }],
+      warnings: [],
+    }).events;
+    expect(encoder.encode(large.content).byteLength).toBe(messageBytes);
+    expect(large.truncated).toBe(true);
+
+    const prefix = "a".repeat(messageBytes - 1);
+    const { events } = parseRemoteEvents({
+      events: [
+        { ...event, id: "unicode", content: prefix + "🙂" },
+        { ...event, id: "host-truncated", content: "short", truncated: true },
+      ],
+      warnings: [],
+    });
+    expect(events[0].content).toBe(prefix);
+    expect(events[0].truncated).toBe(true);
+    expect(events[1].truncated).toBe(true);
+  });
+
+  it("rejects a full history page whose retained messages exceed the byte budget", () => {
+    const content = "a".repeat(39 * 1024);
+    expect(() =>
+      parseRemoteEvents({
+        events: Array.from({ length: 100 }, (_, id) => ({ ...event, id: `event-${id}`, content })),
+        warnings: [],
+      }),
+    ).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
+  function fullHistoryPage(extraBytes = 0) {
+    const { bytes: messageBytes } = SESSION_MESSAGE_LIMITS;
+    const { pageBytes } = SESSION_HISTORY_LIMITS;
+    const count = Math.ceil(pageBytes / messageBytes);
+    return {
+      events: [
+        ...Array.from({ length: count }, (_, id) => ({
+          ...event,
+          id: `event-${id}`,
+          content: "a".repeat(Math.min(messageBytes, pageBytes - id * messageBytes)),
+        })),
+        {
+          ...event,
+          id: "tool-row",
+          kind: "tool-summary",
+          tool_name: "tool",
+          tool_status: "completed",
+          content: "x".repeat(extraBytes),
+        },
+      ],
+      warnings: ["TRANSCRIPT_DAMAGED_LINES"],
+      next_cursor: "older-page",
+    };
+  }
+
+  it("accepts a full Hermes-shaped page with tool labels and a warning", () => {
+    const page = fullHistoryPage();
+    const result = parseRemoteEvents(page);
+    expect(result.events).toHaveLength(page.events.length);
+    expect(result.events.at(-1)).toMatchObject({
+      id: "tool-row",
+      kind: "tool-summary",
+      tool_name: "tool",
+      tool_status: "completed",
+    });
+    expect(result.events.every((item) => !item.truncated)).toBe(true);
+    expect(result.warnings).toEqual(page.warnings);
+    expect(result.next_cursor).toBe(page.next_cursor);
+  });
+
+  it("rejects a full Hermes-shaped page with one more byte of content", () => {
+    expect(() => parseRemoteEvents(fullHistoryPage(1))).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
+  it("keeps a message at the send limit intact on the receiving peer", () => {
+    const prefix = "界".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3));
+    const content = prefix + "a".repeat(SESSION_MESSAGE_LIMITS.bytes % 3);
+    const { events } = parseRemoteEvents({ events: [{ ...event, content }], warnings: [] });
+    expect(events[0]).toMatchObject({ content, truncated: false });
+  });
+
+  it("counts structured questionnaire text against the history budget", () => {
+    const questionnaire = {
+      status: "answered",
+      questions: [
+        {
+          id: "choice",
+          question: "Choose an option",
+          multiSelect: false,
+          options: Array.from({ length: 20 }, (_, index) => ({
+            label: `Option ${index}`,
+            preview: "界".repeat(8000),
+          })),
+        },
+      ],
+    };
+    expect(() =>
+      parseRemoteEvents({
+        events: Array.from({ length: 5 }, (_, id) => ({
+          ...event,
+          id: `question-${id}`,
+          kind: "tool-summary",
+          questionnaire,
+        })),
+        warnings: [],
+      }),
+    ).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
+  it("accepts a 20,000-session catalog with ordinary 150-byte titles", () => {
+    const title = "a".repeat(150);
+    const result = parseRemoteCatalog({
+      workspaces: [workspace],
+      sessions: Array.from({ length: 20_000 }, (_, id) => ({
+        ...session,
+        id: `session-${id}`,
+        title,
+      })),
+    });
+    expect(result.sessions).toHaveLength(20_000);
+    expect(result.sessions.every((row) => row.title === title)).toBe(true);
+  });
+
+  it("removes controls from display names while preserving ordinary Unicode and layout", () => {
+    const result = parseRemoteCatalog({
+      workspaces: [{ ...workspace, name: "工\u0000作\u0085区" }],
+      sessions: [
+        {
+          ...session,
+          title: "中文\u202e・سلام\u2069\n",
+          git_branch: "feature\u007f/demo",
+          worktree: {
+            repository_group_id: "repo",
+            name: "Work\u2066tree",
+            path: "/work/demo",
+            branch: null,
+            status: "present",
+          },
+        },
+      ],
+    });
+    expect(result.workspaces[0].name).toBe("工作区");
+    expect(result.sessions[0]).toMatchObject({
+      title: "中文・سلام",
+      git_branch: "feature/demo",
+      worktree: { name: "Worktree" },
+    });
+    const { events } = parseRemoteEvents({
+      events: [
+        {
+          ...event,
+          content: "\u202eس\u061c\u202c\r\n\t\u2067עברית\u200f\u2069\u200e\u000b",
+          tool_name: "Read\u200f",
+        },
+      ],
+      warnings: [],
+    });
+    expect(events[0]).toMatchObject({
+      content: "س\u061c\r\n\tעברית\u200f\u200e\u000b",
+      tool_name: "Read",
+      truncated: false,
+    });
+  });
+
+  it("bounds display strings and keeps only the first sixteen warnings", () => {
+    const value = "界".repeat(5000);
+    const { sessions } = parseRemoteCatalog({
+      workspaces: [workspace],
+      sessions: [{ ...session, title: value, git_branch: value }],
+    });
+    const { events, warnings } = parseRemoteEvents({
+      events: [{ ...event, tool_name: value, tool_status: value }],
+      warnings: [value, ...Array.from({ length: 16 }, (_, id) => `warning-${id}`)],
+    });
+    for (const label of [
+      sessions[0].title!,
+      sessions[0].git_branch!,
+      events[0].tool_name!,
+      events[0].tool_status!,
+    ]) {
+      expect(encoder.encode(label).byteLength).toBeLessThanOrEqual(512);
+      expect(label.endsWith("…")).toBe(true);
+    }
+    expect(warnings).toHaveLength(16);
+    expect(warnings[15]).toBe("warning-14");
+    expect(encoder.encode(warnings[0]).byteLength).toBeLessThanOrEqual(4096);
+    expect(warnings[0].endsWith("…")).toBe(true);
+  });
+
+  it("retains one instance of repeated or equivalent sanitized warnings", () => {
+    const code = "UNKNOWN_FUTURE_CODE";
+    const { warnings } = parseRemoteEvents({
+      events: [],
+      warnings: Array.from({ length: 16 }, (_, index) => (index === 0 ? `\u202e${code}` : code)),
+    });
+    expect(warnings).toEqual([code]);
+  });
+
+  it("drops a questionnaire when cleaning option labels would change its answer keys", () => {
+    const { events } = parseRemoteEvents({
+      events: [
+        {
+          ...event,
+          kind: "tool-summary",
+          questionnaire: {
+            status: "answered",
+            questions: [
+              {
+                id: "choice",
+                question: "Choose an option",
+                multiSelect: false,
+                options: [{ label: "A" }, { label: "A\u202e" }],
+                answer: { selected: ["A\u202e"] },
+              },
+            ],
+          },
+        },
+      ],
+      warnings: [],
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].questionnaire).toBeUndefined();
+  });
+
+  it("drops invalid identities and paths without reusing another row's identity", () => {
+    const id = "i".repeat(256);
+    const result = parseRemoteCatalog({
+      workspaces: [workspace, { ...workspace, id: "bad-path", path: "/projects/invalid\npath" }],
+      sessions: [
+        { ...session, id },
+        { ...session, id: `${id}x` },
+        { ...session, id: `\u2066${id.slice(1)}` },
+        { ...session, id: "bad-path-session", workspace_id: "bad-path" },
+        {
+          ...session,
+          id: "bad-group",
+          worktree: {
+            repository_group_id: `${id}x`,
+            name: "Worktree",
+            path: "/work/demo",
+            branch: null,
+            status: "present",
+          },
+        },
+      ],
+    });
+    expect(result.sessions.map((row) => row.id)).toEqual([id, "bad-group"]);
+    expect(result.sessions[1].worktree).toBeUndefined();
+    expect(
+      parseRemoteEvents({ events: [{ ...event, id: `${id}x` }, event], warnings: [] }).events,
+    ).toHaveLength(1);
+  });
+
+  it("keeps cursors and read-state versions as opaque values with their own bounds", () => {
+    const cursor = "p".repeat(1024);
+    expect(parseRemoteEvents({ events: [], warnings: [], next_cursor: cursor }).next_cursor).toBe(
+      cursor,
+    );
+    for (const next_cursor of [`${cursor}x`, "cursor\u0000next"]) {
+      expect(() => parseRemoteEvents({ events: [], warnings: [], next_cursor })).toThrow(
+        "REMOTE_INVALID_RESPONSE",
+      );
+    }
+    const version = "r".repeat(4096);
+    expect(
+      parseRemoteReadState({
+        readState: {
+          source: "agentkib",
+          status: "read",
+          freshness: "current",
+          version,
+          manualVersion: version,
+          firstUnread: null,
+          latestResult: null,
+        },
+      }).readState,
+    ).toMatchObject({ version, manualVersion: version });
+  });
+
+  it("preserves the projection of normal 0.37 catalog and history responses", () => {
+    const catalog = {
+      workspaces: [{ ...workspace, last_active_at: "2026-09-08T09:52:47Z" }],
+      sessions: [{ ...session, title: "修复分页", git_branch: "feature/history" }],
+    };
+    const page = {
+      events: [{ ...event, content: "First line\n\tsecond line", turn_id: "turn-1" }],
+      warnings: ["TRANSCRIPT_DAMAGED_LINES"],
+      next_cursor: "next-page",
+    };
+    expect(parseRemoteCatalog(catalog)).toEqual(parseCatalog037(catalog));
+    expect(parseRemoteEvents(page)).toEqual(parseEvents037(page));
   });
 });

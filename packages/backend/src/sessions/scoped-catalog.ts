@@ -5,6 +5,11 @@ import {
   type SessionScopeClaim,
 } from "@agentkib/runtime-protocol";
 import path from "node:path";
+import {
+  finishCatalogReadStage,
+  recordCatalogRead,
+  startCatalogReadStage,
+} from "../catalog-read-trace";
 import { withinIdentity } from "../files";
 import { lexicalPathIdentity } from "../paths";
 import { invalidParams } from "../rpc";
@@ -22,13 +27,16 @@ export function requestScopedCatalog(
   read: (params: Record<string, unknown>, selection: CatalogSelection) => Promise<unknown>,
   project: (rows: unknown[], readerScope: string) => unknown[],
 ): Promise<ScopedSessionReply> {
-  const { params, readerScope } = catalogRequestParams(request);
+  const { params, readerScope, caller } = catalogRequestParams(request);
   if (Object.keys(params).length !== 1) invalidParams("Invalid catalog parameters");
   return readScopedCatalog(claim, registry, async (workspaces, agents) => {
+    recordCatalogRead(caller ?? "remote");
     const result = await read(params, { workspaces, agents });
-    return readerScope && isCatalogRecord(result) && Array.isArray(result.sessions)
-      ? { ...result, sessions: project(result.sessions, readerScope) }
-      : result;
+    if (!readerScope || !isCatalogRecord(result) || !Array.isArray(result.sessions)) return result;
+    const startedAt = startCatalogReadStage();
+    const projected = { ...result, sessions: project(result.sessions, readerScope) };
+    finishCatalogReadStage("projection", startedAt);
+    return projected;
   });
 }
 
@@ -74,7 +82,7 @@ export async function readScopedCatalog(
   throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
 }
 
-function projectCatalog(
+export function projectCatalog(
   result: unknown,
   { workspaces, agents }: CatalogSelection,
   registrations: ScopeRegistry["workspaces"],

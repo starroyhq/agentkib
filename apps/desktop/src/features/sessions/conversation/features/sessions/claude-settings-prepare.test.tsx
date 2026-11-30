@@ -106,6 +106,49 @@ async function openColdPermissions() {
 }
 
 describe("Claude's model in the composer", () => {
+  it("confirms the saved model when the CLI returns its equivalent alias", () => {
+    const value: SessionSettings = {
+      ...settings(),
+      revision: 2,
+      applicationStatus: "pending",
+      selected: { modelId: "fable", effort: "max" },
+      options: {
+        ...settings().options,
+        models: [
+          {
+            id: "fable",
+            resolvedModel: "claude-fable-5-2",
+            name: "Fable 5.2",
+            efforts: ["max"],
+            serviceTierIds: [],
+          },
+          {
+            id: "default",
+            resolvedModel: "claude-fable-5-2",
+            name: "Default",
+            efforts: ["max"],
+            serviceTierIds: [],
+          },
+        ],
+      },
+    };
+    const pending = {
+      model: "claude-fable-5-2",
+      effort: "max",
+      expectedRevision: 1,
+      nextTurn: true,
+    };
+    const kind = { prepared: true, variants: false, follower: false };
+    expect(confirmsComposerSettings(value, pending, kind)).toBe(true);
+    expect(
+      confirmsComposerSettings(
+        { ...value, selected: { modelId: "default", effort: "max" } },
+        pending,
+        kind,
+      ),
+    ).toBe(false);
+  });
+
   it.each(["effort", "all"] as const)(
     "uses a confirmed next-turn clear of %s overrides for the editable selection",
     (clear) => {
@@ -1212,8 +1255,15 @@ it.each([
   },
 );
 
-it.each(["observation", "late-read", "access-denied", "uncertain-receipt"] as const)(
-  "keeps a cold external-owner model catalog after a %s race",
+const catalogRaces = [
+  "observation",
+  "newer-catalog",
+  "late-read",
+  "access-denied",
+  "uncertain-receipt",
+] as const;
+it.each(catalogRaces)(
+  "keeps the verified external-owner model catalog after a concurrent %s settings read",
   async (race) => {
     state.access = {
       ...state.access!,
@@ -1256,11 +1306,24 @@ it.each(["observation", "late-read", "access-denied", "uncertain-receipt"] as co
         expectedRevision: 1,
       }),
     );
-    if (race === "observation") {
+    if (race === "observation" || race === "newer-catalog") {
+      if (race === "newer-catalog")
+        vi.mocked(state.client.sessionSettings).mockResolvedValue({
+          ...prepared,
+          options: {
+            ...prepared.options,
+            models: prepared.options.models.map((model) => ({
+              ...model,
+              name: "Current catalog model",
+            })),
+          },
+        });
       state = { ...state, usageEpoch: "new-observation" };
       view.rerender(<SessionComposerControls session={state} {...props} />);
       await waitFor(() => expect(state.client.sessionSettings).toHaveBeenCalledTimes(2));
       expect(screen.getByRole("dialog", { name: composerModelCopy["en-US"].model })).toBeVisible();
+      if (race === "newer-catalog")
+        await screen.findByRole("button", { name: "Current catalog model" });
     }
     if (race === "access-denied")
       await act(async () => passive.reject(new ApiError(403, "advanced-control-required")));
@@ -1275,7 +1338,10 @@ it.each(["observation", "late-read", "access-denied", "uncertain-receipt"] as co
     );
     if (race === "access-denied")
       expect(models.queryByRole("button", { name: "Claude session" })).not.toBeInTheDocument();
-    else
+    else if (race === "newer-catalog") {
+      expect(models.getByRole("button", { name: "Current catalog model" })).toBeEnabled();
+      expect(models.queryByRole("button", { name: "Claude session" })).not.toBeInTheDocument();
+    } else
       await waitFor(() =>
         expect(models.getByRole("button", { name: "Claude session" })).toBeEnabled(),
       );

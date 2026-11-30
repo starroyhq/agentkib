@@ -12,10 +12,14 @@ import { CatalogChanges } from "./catalog-stream";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
+  REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
+  sessionRouteMessageLimit,
+  SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
+  type ScopeRegistry,
 } from "@agentkib/runtime-protocol";
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
@@ -1074,27 +1078,253 @@ describe("WebAccessService loopback security boundary", () => {
     },
   );
 
-  it("reports a slow local catalog request as a read timeout", async () => {
-    let begin!: () => void;
-    const started = new Promise<void>((resolve) => {
-      begin = resolve;
+  describe("catalog request deadline", () => {
+    const workspaces = () => [{ id: "workspace", name: "Workspace", path: dir }];
+    const workspaceRequest = vi.fn(async () => workspaces());
+    const catalogRegistry = vi.fn<() => Promise<ScopeRegistry>>();
+    const scope = { boot: "backend", registry: 1, attribution: 1 };
+    const registryForRead = vi.fn<() => (() => Promise<ScopeRegistry>) | undefined>();
+    const catalog = (id: string) => ({
+      sessions: [{ id, workspace_id: "workspace", agent: "codex", origin: "interactive" }],
+      workspaces: workspaces(),
     });
-    let finish!: (value: unknown) => void;
-    runtime.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-          begin();
-        }),
+    const timeout = { status: 504, body: { error: REMOTE_ERROR_CODES.catalogReadTimeout } };
+
+    beforeEach(async () => {
+      await service.shutdown();
+      workspaceRequest.mockReset();
+      workspaceRequest.mockImplementation(async () => workspaces());
+      catalogRegistry.mockReset();
+      registryForRead.mockReset();
+      service = new WebAccessService({
+        dataDir: dir,
+        staticDir: dir,
+        runtimeRequest: runtime,
+        workspaceRequest,
+        catalogRegistry: registryForRead,
+      });
+      await service.initialize();
+      await service.request({
+        operation: "configure",
+        enabled: true,
+        port,
+        externalOrigin: "",
+        experimentalEnabled: false,
+        allowedWorkspaceIds: ["workspace"],
+      });
+    });
+
+    it("times out at 20 seconds and joins a retry to the pending read", async () => {
+      const started = deferred<void>();
+      const raw = deferred<unknown>();
+      runtime.mockImplementation(() => {
+        started.resolve();
+        return raw.promise;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const initial = service.localRequest("catalog");
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await initial).toEqual(timeout);
+      expect(runtime).toHaveBeenCalledExactlyOnceWith({
+        operation: "catalog",
+        readerScope: "local",
+        catalogCaller: "ui-refresh",
+      });
+      expect(workspaceRequest).not.toHaveBeenCalled();
+
+      const retry = service.localRequest("catalog");
+      await vi.advanceTimersByTimeAsync(5_000);
+      raw.resolve(catalog("finished"));
+      expect(await retry).toMatchObject({
+        status: 200,
+        body: { sessions: [{ id: "finished" }] },
+      });
+      expect(runtime).toHaveBeenCalledTimes(1);
+      expect(workspaceRequest).toHaveBeenCalledTimes(1);
+
+      runtime.mockResolvedValueOnce(catalog("next"));
+      expect(await service.localRequest("catalog")).toMatchObject({
+        status: 200,
+        body: { sessions: [{ id: "next" }] },
+      });
+      expect(runtime).toHaveBeenCalledTimes(2);
+      expect(workspaceRequest).toHaveBeenCalledTimes(2);
+    });
+
+    it("lets the backend handle another catalog request while the first waiter is active", async () => {
+      const started = deferred<void>();
+      const secondStarted = deferred<void>();
+      const oldProjection = deferred<ReturnType<typeof catalog>>();
+      runtime
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return oldProjection.promise;
+        })
+        .mockImplementationOnce(() => {
+          secondStarted.resolve();
+          return Promise.resolve(catalog("new"));
+        });
+      const first = service.localRequest("catalog");
+      await started.promise;
+
+      const second = service.localRequest("catalog");
+      await secondStarted.promise;
+      oldProjection.resolve(catalog("old"));
+
+      expect(await first).toMatchObject({ status: 200, body: { sessions: [{ id: "old" }] } });
+      expect(await second).toMatchObject({ status: 200, body: { sessions: [{ id: "new" }] } });
+      expect(runtime).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["catalog", "catalog?taskSummary=1"])(
+      "shares the deadline between the catalog and workspace reads for %s",
+      async (path) => {
+        const catalogStarted = deferred<void>();
+        const scopeStarted = deferred<void>();
+        const raw = deferred<unknown>();
+        const scope = deferred<ReturnType<typeof workspaces>>();
+        runtime.mockImplementationOnce(() => {
+          catalogStarted.resolve();
+          return raw.promise;
+        });
+        workspaceRequest.mockImplementationOnce(() => {
+          scopeStarted.resolve();
+          return scope.promise;
+        });
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+        const completed = vi.fn();
+        const pending = service.localRequest(path);
+        void pending.then(completed);
+        await catalogStarted.promise;
+        await vi.advanceTimersByTimeAsync(19_000);
+        raw.resolve(catalog("pending"));
+        await scopeStarted.promise;
+        try {
+          await vi.advanceTimersByTimeAsync(999);
+          expect(completed).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(completed).toHaveBeenCalledExactlyOnceWith(timeout);
+        } finally {
+          scope.resolve(workspaces());
+          await pending;
+        }
+      },
     );
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const pending = service.localRequest("catalog");
-    await started;
-    await vi.advanceTimersByTimeAsync(20_000);
-    const response = await pending;
-    finish({ sessions: [], workspaces: [] });
-    expect(response).toEqual({ status: 504, body: { error: "catalog_read_timeout" } });
-    expect(runtime).toHaveBeenCalledTimes(1);
+
+    it("keeps desktop and two paired readers on separate pending catalog reads", async () => {
+      await bootstrap();
+      await pair();
+      const firstCookie = cookie;
+      cookie = "";
+      await bootstrap();
+      await pair();
+      const firstStarted = deferred<void>();
+      const firstRaw = deferred<unknown>();
+      runtime
+        .mockImplementationOnce(() => {
+          firstStarted.resolve();
+          return firstRaw.promise;
+        })
+        .mockResolvedValueOnce(catalog("second"))
+        .mockResolvedValueOnce(catalog("desktop"));
+      const first = http("/api/web/v1/catalog", { headers: { Cookie: firstCookie } });
+      await firstStarted.promise;
+      try {
+        const second = await http("/api/web/v1/catalog");
+        expect(second.status).toBe(200);
+        expect(second.json()).toMatchObject({ sessions: [{ id: "second" }] });
+        expect(await service.localRequest("catalog")).toMatchObject({
+          status: 200,
+          body: { sessions: [{ id: "desktop" }] },
+        });
+      } finally {
+        firstRaw.resolve(catalog("first"));
+        await first;
+      }
+      const response = await first;
+      expect(response.status).toBe(200);
+      expect(response.json()).toMatchObject({ sessions: [{ id: "first" }] });
+      expect(runtime.mock.calls.map(([input]) => input)).toEqual([
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "ui-refresh" },
+      ]);
+      expect(workspaceRequest).toHaveBeenCalledTimes(3);
+    });
+
+    it("rejects shared catalog replies when their attribution version is no longer current", async () => {
+      await bootstrap();
+      await pair();
+      const started = deferred<void>();
+      const secondWaiting = deferred<void>();
+      const raw = deferred<unknown>();
+      catalogRegistry.mockResolvedValue({
+        ...scope,
+        attribution: 2,
+        digest: "fixture",
+        indexEnabled: true,
+        workspaces: workspaces(),
+      });
+      registryForRead
+        .mockReturnValueOnce(catalogRegistry)
+        .mockImplementationOnce(() => {
+          secondWaiting.resolve();
+          return catalogRegistry;
+        })
+        .mockReturnValue(catalogRegistry);
+      runtime.mockImplementationOnce(() => {
+        started.resolve();
+        return raw.promise;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const initial = http("/api/web/v1/catalog");
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      const timedOut = await initial;
+      expect(timedOut.status).toBe(504);
+      expect(timedOut.json()).toEqual(timeout.body);
+      const retry = http("/api/web/v1/catalog");
+      await secondWaiting.promise;
+      raw.resolve({ result: catalog("older"), scope });
+      const response = await retry;
+      expect(response.status).toBe(409);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.catalogStale });
+      expect(runtime).toHaveBeenCalledOnce();
+      expect(catalogRegistry).toHaveBeenCalledOnce();
+      expect(workspaceRequest).not.toHaveBeenCalled();
+
+      runtime.mockResolvedValueOnce({
+        result: catalog("current"),
+        scope: { ...scope, attribution: 2 },
+      });
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json()).toMatchObject({ sessions: [{ id: "current" }] });
+      expect(result.json()).not.toHaveProperty("scope");
+    });
+
+    it("keeps revocation authoritative when the workspace read fails", async () => {
+      await bootstrap();
+      const id = await pair();
+      const scopeStarted = deferred<void>();
+      const scope = deferred<ReturnType<typeof workspaces>>();
+      workspaceRequest.mockImplementationOnce(() => {
+        scopeStarted.resolve();
+        return scope.promise;
+      });
+      runtime.mockResolvedValueOnce(catalog("private"));
+      const pending = http("/api/web/v1/catalog");
+      await scopeStarted.promise;
+      try {
+        await service.request({ operation: "revoke", id });
+      } finally {
+        scope.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+      }
+      const response = await pending;
+      expect(response.status).toBe(401);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.accessEnded });
+    });
   });
 
   it.each(["succeeds", "becomes stale"])(
@@ -1768,11 +1998,19 @@ describe("WebAccessService loopback security boundary", () => {
     },
   );
   it.each([
-    ["ASCII character limit", "x".repeat(16_000)],
-    ["Chinese UTF-8 byte limit", "中".repeat(5_461) + "x"],
-    ["emoji UTF-8 byte limit", "😀".repeat(4_096)],
+    ["ASCII", "x".repeat(SESSION_MESSAGE_LIMITS.bytes)],
+    [
+      "Chinese",
+      "中".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3)) +
+        "x".repeat(SESSION_MESSAGE_LIMITS.bytes % 3),
+    ],
+    [
+      "emoji",
+      "😀".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 4)) +
+        "x".repeat(SESSION_MESSAGE_LIMITS.bytes % 4),
+    ],
   ])(
-    "rejects text above the %s before runtime dispatch without fencing control",
+    "rejects %s text above the UTF-8 limit before dispatch without fencing control",
     async (_label, boundary) => {
       await bootstrap();
       await pair(true);
@@ -1800,6 +2038,78 @@ describe("WebAccessService loopback security boundary", () => {
       );
     },
   );
+  it("advertises long input after pairing and forwards 200,000 Chinese characters intact", async () => {
+    const capability = REMOTE_CAPABILITIES.access.messageTextLimitBytes;
+    expect((await bootstrap()).json()).not.toHaveProperty(capability);
+    await pair(true);
+    expect((await http("/api/web/v1/access")).json()[capability]).toBe(
+      SESSION_MESSAGE_LIMITS.bytes,
+    );
+    const text = "始" + "中".repeat(199_998) + "终";
+    expect(Buffer.byteLength(text, "utf8")).toBe(600_000);
+    const body = {
+      sessionId: "session",
+      requestId: "long-message",
+      bootId,
+      expectedRevision: 4,
+      text,
+    };
+    expect((await http("/api/web/v1/send", { method: "POST", body })).status).toBe(200);
+    expect(runtime).toHaveBeenLastCalledWith(expect.objectContaining({ operation: "send", text }));
+  });
+  it("keeps the ordinary HTTP body limit on non-message operations", async () => {
+    await bootstrap();
+    await approveLegacyBrowser(service, cookie, { send: true, advancedControl: true });
+    const result = await http("/api/web/v1/managed/action", {
+      method: "POST",
+      body: { operation: "settings", text: "中".repeat(30_000) },
+    });
+    expect(result.status).toBe(413);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.bodyTooLarge,
+      controlOutcome: "not-dispatched",
+    });
+  });
+  it("honors a narrower native session limit before forwarding a message", async () => {
+    await bootstrap();
+    await pair(true);
+    runtime.mockResolvedValue({
+      revision: 4,
+      runtimeBootId: "runtime-one",
+      sendEnabled: true,
+      messageTextLimitBytes: SESSION_MESSAGE_LIMITS.legacyBytes,
+    });
+    const result = await http("/api/web/v1/send", {
+      method: "POST",
+      body: {
+        sessionId: "session",
+        text: "x".repeat(SESSION_MESSAGE_LIMITS.legacyCharacters + 1),
+        requestId: "too-long-for-native-connection",
+        bootId,
+        expectedRevision: 4,
+      },
+    });
+    expect(result.status).toBe(400);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.invalidText,
+      controlOutcome: "not-dispatched",
+    });
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "send" }));
+  });
+  it("returns a structured refusal for an oversized chunked message envelope", async () => {
+    await bootstrap();
+    await pair(true);
+    const result = await http("/api/web/v1/send", {
+      method: "POST",
+      headers: { "Transfer-Encoding": "chunked" },
+      body: { text: "x".repeat(SESSION_MESSAGE_LIMITS.requestBodyBytes) },
+    });
+    expect(result.status).toBe(413);
+    expect(result.json()).toMatchObject({
+      error: REMOTE_ERROR_CODES.bodyTooLarge,
+      controlOutcome: "not-dispatched",
+    });
+  });
   it.each(["send", "approve"])(
     "reserves worker admission across %s preflight and dispatch",
     async (operation) => {
@@ -2343,11 +2653,13 @@ describe("WebAccessService loopback security boundary", () => {
         ],
         questions: [{ ...controls.questions[0], supported: allowed }],
       };
+      const messageTextLimitBytes = sessionRouteMessageLimit(executionMode);
       const stream = openStream();
       try {
         await vi.waitFor(() => expect(stream.chunks.join("")).toContain("event: session-ready"));
         expect(streamEvents(stream.chunks)[0].payload.live).toEqual({
           ...live,
+          ...(messageTextLimitBytes === undefined ? {} : { messageTextLimitBytes }),
           ...expectedControls,
         });
         expect(runtime).toHaveBeenCalledTimes(1);

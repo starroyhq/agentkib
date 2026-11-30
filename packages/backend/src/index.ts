@@ -19,7 +19,7 @@ import { DshHistoryImport, validateDshImportApplicationData } from "./agents/dsh
 import { dshLocalReaders } from "./agents/dsh/dsh-local-readers";
 import { DshManagedRuntime, dshHome } from "./agents/dsh/dsh-managed-runtime";
 import { probeDshWriter } from "./agents/dsh/dsh-writer";
-import { DshLaneWatch, DshLeadWatch } from "./agents/dsh/dsh-lanes";
+import { DshLaneWatch, DshLeadWatch, dshTaskStarts } from "./agents/dsh/dsh-lanes";
 import {
   continueNativeImport,
   reconcileNativeImport,
@@ -62,6 +62,7 @@ import {
   legacySessionFields,
   readHostSessionRequest,
   readSessionRequest,
+  requireHostSessionMethod,
   restrictSessionCommands,
   type HostSessionRequest,
   type SessionMethod,
@@ -94,15 +95,14 @@ import {
   ClaudeManagedReadOwner,
 } from "./agents/claude/claude-managed-read";
 import { ProjectAgentCommandRefusal, projectAgentRpcRefusal } from "./project-agent-refusal";
-import { projectAgentRoleAdapters } from "./agents/project-agent-role-adapters";
-import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
 import {
-  OrchestrationService,
-  type LaneHost,
-  type SessionRole,
-  type WorkerObserver,
-} from "./orchestration-service";
+  observeOpenedWorker,
+  projectAgentRoleAdapters,
+} from "./agents/project-agent-role-adapters";
+import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { workerObserver } from "./orchestration-worker-observer";
 import {
   assertAssignmentWorkspace,
   authorizedLeadWorkspaces,
@@ -179,7 +179,6 @@ import {
   REMOTE_ERROR_CONTRACT,
   HISTORY_SEARCH_METHODS,
   RUNTIME_METHODS,
-  SESSION_EVENT_NOTIFICATION,
   sessionCollection,
   managedAgentOf,
   type SessionApprovalAuditContext,
@@ -190,7 +189,12 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import { SessionStreamHub } from "./session-stream";
+import {
+  invalidatesContent,
+  reconcilingSessionSnapshot,
+  SessionStreamHub,
+  sessionStreamNotifier,
+} from "./session-stream";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
   afterCatalogMutation,
@@ -201,6 +205,13 @@ import {
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
 import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
+import { projectCatalogRoles } from "./orchestration-notifications";
+import {
+  finishCatalogReadStage,
+  recordCatalogInvalidation,
+  startCatalogReadStage,
+  type CatalogInvalidationReason,
+} from "./catalog-read-trace";
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
@@ -288,12 +299,15 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
-  #catalogRead = new SessionCatalogRead();
+  #catalogScope = () => this.#scope.stamp();
+  #catalogIndex = () => this.#sessionIndex?.generation();
+  #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
-  #catalogChanged = (full = true) => {
+  #catalogChanged(reason: CatalogInvalidationReason, full = true) {
+    recordCatalogInvalidation(reason, full ? "full" : "reconcile");
     this.#catalogRead.invalidate();
     this.#sessionStream?.invalidateCatalog(full);
-  };
+  }
   #webRead?: WebReadRequests;
   #readStates?: ConversationReadStates;
   #sessionPins?: SessionPins;
@@ -362,11 +376,9 @@ export class TypeScriptBackend {
       return undefined;
     }
   }
-
   close(): Promise<void> {
     return this.closeAsync();
   }
-
   #reset(): void {
     this.#quitWork = undefined;
     this.#instructionImports.clear();
@@ -375,7 +387,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.close();
     this.#sessionStream = undefined;
     this.#noticeStates.clear();
-    this.#catalogRead = new SessionCatalogRead();
+    this.#catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
     this.#catalogCheckoutWork = undefined;
     this.#snapshotHistory?.invalidate();
     this.#snapshotHistory = undefined;
@@ -840,16 +852,15 @@ export class TypeScriptBackend {
               } catch {
                 // A removed workspace or closed store; the next index pass lists it again.
               }
-            if (changed) this.#catalogChanged(false);
+            if (changed) this.#catalogChanged("source", false);
           },
           publish: (id, type, payload, live) => {
             this.#publishSession(id, type, payload, live);
             if (type === "state" && live.reason !== DSH_NATIVE_TURN_OBSERVED) {
               this.#dshLanes?.observe(id, live);
               this.#dshLeads?.observe(id, live);
-            }
+            } else if (type === "invalidate") this.#dshLanes?.observeTasks(id, payload.domains);
           },
-          // DSH sessions that are Project Agents get their worker tools from the plugin.
           lead: {
             sessions: () =>
               (this.#orchestration?.registry.list() ?? [])
@@ -901,15 +912,14 @@ export class TypeScriptBackend {
                 itemId,
                 withSessionActivities(live, this.#childSnapshots.current(sessionId, live)),
               ),
-            catalogChanged: () => this.#catalogChanged(false),
+            catalogChanged: () => this.#catalogChanged("session-publish", false),
             attributionChanged: (change) =>
               this.#scope.attributionChanged({ ...change, agent: "claude-code" }),
             forgetIndexed: (ids) =>
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
-            isSessionObserved: (sessionId) =>
-              this.#sessionStream?.hasSubscribers(sessionId) ?? false,
+            isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
@@ -1000,7 +1010,7 @@ export class TypeScriptBackend {
               return dshBridge.live(sessionId, false).usageLimit != null ? "manual-resume" : false;
             return this.#webRead?.usageLimited(sessionId) === true;
           },
-          this.#catalogChanged,
+          () => this.#catalogChanged("orchestration"),
           (sessionId, turnId) => this.#quitWork?.isUpgradeInterruption(sessionId, turnId) === true,
           (sessionId, assignment) =>
             this.#quitWork?.isUpgradeDispatching(sessionId, assignment) === true,
@@ -1014,7 +1024,9 @@ export class TypeScriptBackend {
           ownTurn: (sessionId, turnId) => this.#leadOwnTurn(sessionId, turnId),
         });
         this.#dshLanes?.close();
+        const registry = () => this.#orchestration?.registry;
         this.#dshLanes = new DshLaneWatch({
+          taskStarts: dshTaskStarts(dshBridge, registry, this.#workerObserver.taskStarted),
           isLane: (sessionId) => !!this.#orchestration?.registry.leadOfLane(sessionId),
           endedTurns: (sessionId) => dshBridge.endedTurns(sessionId),
           turnEnded: async (sessionId, turnId, outcome, durationMs) =>
@@ -1051,7 +1063,7 @@ export class TypeScriptBackend {
           dataDir,
           { ...process.env, ...this.environment },
           (id) => claudeOwner.readStateTarget(id),
-          this.#catalogChanged,
+          () => this.#catalogChanged("read-state"),
           () => this.#sessionStream?.hasSubscribers("") ?? false,
           (target) => this.#webRead?.codexActiveTurn(target) ?? null,
         );
@@ -1212,7 +1224,7 @@ export class TypeScriptBackend {
             if (claudeProvider.executionSource(id) !== "agentkib") {
               this.#noticeStates.update(id, live);
               this.#sessionStream?.catalogContinuation(id, live);
-            } else this.#catalogChanged(false);
+            } else this.#catalogChanged("session-publish", false);
           },
           completed: (target, turnId, aborted, timing) =>
             this.#readStates?.recordTerminal(
@@ -1308,8 +1320,8 @@ export class TypeScriptBackend {
           },
           () => this.#historySearch?.refresh(),
           () => this.#claudeManaged?.managedNativeIds() ?? new Set(),
-          this.#catalogChanged,
-          () => this.#catalogChanged(false),
+          () => this.#catalogChanged("source"),
+          () => this.#catalogChanged("source", false),
         );
         this.#stopping = false;
         const runtimeBootId = randomUUID();
@@ -1321,7 +1333,10 @@ export class TypeScriptBackend {
           runtimeBootId,
           async (sessionId) => {
             if (sessionId === "") {
-              const catalog = await this.#requestWebSession({ operation: "catalog" });
+              const catalog = await this.#requestWebSession({
+                operation: "catalog",
+                catalogCaller: "stream-reconcile",
+              });
               return {
                 live: isCatalogRecord(catalog) ? catalog : {},
                 items: [],
@@ -1339,6 +1354,8 @@ export class TypeScriptBackend {
                 : { sessionId, status: "unsupported" };
             // Optional child summaries must not fail the stream or keep an unverified count.
             delete live.subagents;
+            const checking = reconcilingSessionSnapshot(live);
+            if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
@@ -1414,14 +1431,13 @@ export class TypeScriptBackend {
               ),
             };
           },
-          (event) => {
-            this.notify(SESSION_EVENT_NOTIFICATION, event);
-            if (event.type === "invalidate") this.#historySearch?.refresh(event.sessionId);
-          },
+          sessionStreamNotifier(this.notify, (id) => this.#historySearch?.refresh(id)),
           (sessionId) => {
             this.#webRead?.observeSession(sessionId);
             this.#claudeManaged?.observeSession(sessionId);
           },
+          this.#catalogScope,
+          (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
         this.#remoteAgent = new RemoteAgent(
           dataDir,
@@ -1430,6 +1446,8 @@ export class TypeScriptBackend {
           this.#sessionIndex,
           this.#readStates,
           () => this.#scope.stamp(),
+          () => this.#catalogRead.revision(),
+          this.#catalogCheckoutWork,
         );
         this.#historySearch.refresh();
         return Promise.all([
@@ -1622,7 +1640,7 @@ export class TypeScriptBackend {
         this.#snapshotHistory?.invalidate();
         this.#sessionIndex!.clear(params);
         this.#scope.registryChanged();
-        this.#catalogChanged();
+        this.#catalogChanged("source");
         return this.#historySearch!.clear().then(() => null);
       case RUNTIME_METHODS.applyChanges: {
         const request = params as { launchRequest?: { mode?: unknown; target_agent?: unknown } };
@@ -1728,7 +1746,7 @@ export class TypeScriptBackend {
           method === RUNTIME_METHODS.addWorkspace
             ? this.#store.workspaces.addWorkspace(plan, inspection)
             : this.#store.workspaces.refreshWorkspace(plan, inspection);
-        this.#catalogChanged();
+        this.#catalogChanged("registration");
         if (method === RUNTIME_METHODS.addWorkspace) return this.#store.getWorkspace(id);
         // Workspace lists read kept summaries, so a workspace the user refreshes is diagnosed now
         // rather than keeping its old result until the next background refresh. An added one is
@@ -1738,11 +1756,11 @@ export class TypeScriptBackend {
       case RUNTIME_METHODS.excludeWorkspace:
         this.#store.workspaces.excludeWorkspace(string(params, "id"));
         this.#historySearch?.invalidate();
-        this.#catalogChanged();
+        this.#catalogChanged("registration");
         return null;
       case RUNTIME_METHODS.restoreExcludedWorkspace:
         this.#store.workspaces.restoreExcludedWorkspace(string(params, "path"));
-        this.#catalogChanged();
+        this.#catalogChanged("registration");
         return null;
       case RUNTIME_METHODS.addScanRoot: {
         const value = string(params, "path");
@@ -1764,7 +1782,7 @@ export class TypeScriptBackend {
           params._inspections as InspectedWorkspace[],
           started,
         );
-        this.#catalogChanged();
+        this.#catalogChanged("registration");
         return refreshReceipt(queued, started);
       }
       case RUNTIME_METHODS.cancelStorage:
@@ -1805,7 +1823,7 @@ export class TypeScriptBackend {
         if (method === RUNTIME_METHODS.setSessionIndexEnabled) {
           this.#snapshotHistory?.invalidate();
           this.#sessionIndex!.invalidate();
-          this.#catalogChanged();
+          this.#catalogChanged("source");
         }
         writePreferences(
           this.#dataDir,
@@ -2299,31 +2317,6 @@ export class TypeScriptBackend {
     return this.#withWebRead(() => this.#sessionPins?.project(projected) ?? projected);
   }
 
-  /** Marks catalog rows that are Project Agents or their Workers; the rest pass unchanged. */
-  #withOrchestration(rows: unknown[]): { sessions: unknown[]; orchestrationUnavailable?: true } {
-    let roles: Map<string, SessionRole>;
-    try {
-      if (!this.#orchestration) return { sessions: rows, orchestrationUnavailable: true };
-      roles = this.#orchestration.roles();
-    } catch {
-      // An unavailable delegation ledger does not prove that these sessions are unassigned.
-      return { sessions: rows, orchestrationUnavailable: true };
-    }
-    const sessions = rows.map((session) => {
-      if (!roles.size || !session || typeof session !== "object" || Array.isArray(session))
-        return session;
-      const row = session as Record<string, unknown>;
-      const ids = [
-        row.id,
-        row.indexedSessionId,
-        ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
-      ].filter((id): id is string => typeof id === "string");
-      const role = ids.map((id) => roles.get(id)).find(Boolean);
-      return role ? { ...row, orchestration: role } : row;
-    });
-    return { sessions };
-  }
-
   async #requestLead(params: Record<string, unknown>) {
     const orchestration = this.#orchestration;
     if (!orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
@@ -2457,7 +2450,7 @@ export class TypeScriptBackend {
     this.#dshBridge?.leadChanged();
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
-    if (operation !== "lead-status") this.#catalogChanged();
+    if (operation !== "lead-status") this.#catalogChanged("orchestration");
     const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
     return {
       lead: await orchestration.overview(
@@ -2621,25 +2614,7 @@ export class TypeScriptBackend {
     });
   }
 
-  /** Worker observations never block the native session protocol. */
-  readonly #workerObserver: WorkerObserver = {
-    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText) => {
-      void this.#orchestration
-        ?.laneTurnEnded(sessionId, turnId, outcome, durationMs, historyTurnId, replyText)
-        .catch(() => undefined);
-    },
-    waiting: (sessionId, turnId, status) => {
-      void this.#orchestration?.laneWaiting(sessionId, turnId, status).catch(() => undefined);
-    },
-    controlled: (sessionId, operation) => {
-      try {
-        this.#orchestration?.laneControlled(sessionId, operation);
-      } catch {
-        // The person's control has its own result, independent of delegation.
-      }
-    },
-    isWorker: (sessionId) => !!this.#orchestration?.registry.leadOfLane(sessionId),
-  };
+  readonly #workerObserver = workerObserver(() => this.#orchestration);
 
   #laneHost(store: BackendStore, dataDir: string, claudeBootId: string): LaneHost {
     const startedAt = Date.now();
@@ -2674,9 +2649,12 @@ export class TypeScriptBackend {
           ),
         );
       const request = { operation: "live", sessionId, experimentalEnabled: true };
-      return (await (agent === "claude-code"
-        ? this.#claudeSessionProvider!.native(request)
-        : this.#withWebRead((owner) => owner.request(request)))) as Record<string, unknown>;
+      if (agent === "claude-code")
+        return this.#claudeSessionProvider!.workerLive(sessionId, intent);
+      return (await this.#withWebRead((owner) => owner.request(request))) as Record<
+        string,
+        unknown
+      >;
     };
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
@@ -2885,13 +2863,13 @@ export class TypeScriptBackend {
   #routeSession(method: SessionMethod, params: Record<string, unknown>) {
     const host = readHostSessionRequest(method, params);
     const hostOperation = host?.request.operation;
-    if (
-      method !== RUNTIME_METHODS.sessionRequest &&
-      (hostOperation === "approval-audit-list" ||
-        hostOperation === "approval-audit-expired" ||
-        hostOperation === "notification-worker-status")
-    )
-      throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
+    requireHostSessionMethod(method, hostOperation);
+    if (host?.request.operation === "observe-worker" && !host.target && !host.scope)
+      return observeOpenedWorker(
+        host.request,
+        this.#orchestration?.registry,
+        this.#claudeSessionProvider,
+      );
     const invoke = () => {
       if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
         return readSessionHistory(() => this.#requestHostSession(host));
@@ -2903,24 +2881,24 @@ export class TypeScriptBackend {
       return (
         this.#sentAttachments?.response(host?.request, result) ??
         afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
-          this.#catalogChanged(false),
+          this.#catalogChanged("session-publish", false),
         )
       );
     };
     if (!host?.scope) return dispatch();
     const store = this.#store!;
-    const registeredPath = (id: string) =>
-      this.#store === store ? store.workspaces.registrationPath(id) : undefined;
+    const registration = (id: string) =>
+      this.#store === store ? store.workspaces.scopeRegistration(id) : undefined;
     return runScopedSession(
       {
         stamp: () => this.#scope.stamp(),
-        registeredPath,
+        registration,
         watch: ({ workspaceId, session, nativeId }) =>
           watchScopeTarget(
             this.#scope,
             store,
             this.#dataDir!,
-            () => registeredPath(workspaceId),
+            () => registration(workspaceId) || undefined,
             session,
             nativeId,
             (id) => this.#claudeManaged?.savedScope(id),
@@ -2928,7 +2906,7 @@ export class TypeScriptBackend {
         session: (id, captureNative) =>
           this.#withWebRead(async (owner) =>
             checkedCatalogScope(
-              await owner.catalogScope(id, this.#claudeManaged!, captureNative),
+              await owner.catalogScope(id, this.#claudeManaged!, captureNative, true),
               store.sessions.get(id),
               this.#claudeManaged!.savedScope(id),
               this.#dshBridge?.boundScope(id),
@@ -2999,7 +2977,7 @@ export class TypeScriptBackend {
       const handled = this.#dshSessionProvider.legacy(params.operation, params);
       if (handled !== undefined) return handled;
     }
-    return this.#requestWebSession(params, restrictCodexNativePolicy);
+    return this.#requestWebSession(params, options);
   }
 
   #approvalAuditTarget(sessionId: string): ApprovalAuditTarget | undefined {
@@ -3222,7 +3200,8 @@ export class TypeScriptBackend {
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
   }
 
-  #requestWebSession(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
+  #requestWebSession(params: Record<string, unknown>, host?: Omit<HostSessionRequest, "request">) {
+    const { restrictCodexNativePolicy: restrictPolicy, scope, ...catalog } = host ?? {};
     if (params.operation === "session-pin") {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
@@ -3231,7 +3210,12 @@ export class TypeScriptBackend {
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
       return readStateRequest(this.#readStates, params);
-    const { readerScope, assignmentScopeCheck, params: unscoped } = catalogRequestParams(params);
+    const {
+      readerScope,
+      assignmentScopeCheck,
+      caller,
+      params: unscoped,
+    } = catalogRequestParams(params);
     params = unscoped;
     if (params.operation === "diff") return webDiff(params, this.#store!, this.#git!);
     if (params.operation === "session-image")
@@ -3306,7 +3290,7 @@ export class TypeScriptBackend {
     if (["capabilities", "inspect"].includes(String(params.operation)))
       return this.#withWebRead((owner) => owner.managedQuery(params));
     if (params.operation === "resume")
-      return this.#withWebRead((owner) => owner.managedResume(params, restrictCodexNativePolicy));
+      return this.#withWebRead((owner) => owner.managedResume(params, restrictPolicy));
     if (params.operation === "unarchive")
       return this.#withWebRead((owner) => owner.managedUnarchive(params));
     if (params.operation === "delete")
@@ -3339,15 +3323,14 @@ export class TypeScriptBackend {
         "terminals-clean",
       ].includes(String(params.operation))
     )
-      return this.#codexControl(params, restrictCodexNativePolicy);
+      return this.#codexControl(params, restrictPolicy);
     if (params.operation !== "catalog" || Object.keys(params).length !== 1)
       return this.#withWebRead((owner) => owner.request(params));
-    return this.#catalogRead
-      .read(() => this.#readCatalog(params), assignmentScopeCheck)
-      .then((value) => {
-        if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
-        return { ...value, sessions: this.#readStates!.project(value.sessions, readerScope) };
-      });
+    return this.#catalogRead.readProjection(
+      () => this.#readCatalog(params),
+      { ...(!scope && catalog), assignmentScopeCheck, readerScope, caller },
+      (rows, scope) => this.#readStates!.project(rows, scope),
+    );
   }
 
   #readCatalog(params: Record<string, unknown>, selection?: CatalogSelection) {
@@ -3357,17 +3340,25 @@ export class TypeScriptBackend {
       if (!isCatalogRecord(catalog)) return catalog;
       const claude = this.#claudeManaged!;
       if (!selection) void claude.refreshExternalTurns().catch(() => undefined);
+      const claudeStartedAt = startCatalogReadStage();
+      const rows = readClaudeCatalog(claude, this.#claudeBridge, selection);
+      finishCatalogReadStage("claude-records", claudeStartedAt);
       const merged = await mergeClaudeCatalogRows(
         catalog.sessions,
-        readClaudeCatalog(claude, this.#claudeBridge, selection),
+        rows,
         (records) =>
           owner.annotateCatalogWorktrees(records, checkoutDeadline, selection?.workspaces),
         (row, id) =>
           row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
-      const { sessions: withRoles, orchestrationUnavailable } = this.#withOrchestration(merged);
+      const projectionStartedAt = startCatalogReadStage();
+      const { sessions: withRoles, orchestrationUnavailable } = projectCatalogRoles(
+        merged,
+        this.#orchestration,
+      );
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
+      finishCatalogReadStage("projection", projectionStartedAt);
       return {
         ...catalog,
         ...(orchestrationUnavailable && { orchestrationUnavailable }),
@@ -3378,7 +3369,7 @@ export class TypeScriptBackend {
 
   async #quitWorkSessions(): Promise<{ sessionId: string; title: string; agent: string }[]> {
     const catalog = await this.#request(RUNTIME_METHODS.sessionRequest, {
-      host: { request: { operation: "catalog" } },
+      host: { request: { operation: "catalog", catalogCaller: "task-summary" } },
     });
     return quitWorkSessions(catalog);
   }
@@ -3408,12 +3399,15 @@ export class TypeScriptBackend {
     if (!row) throw new Error("session-not-found");
     const confirmed = await pins.set(row, pinned);
     if (this.#sessionPins !== pins) throw new Error("session-pin-unavailable");
-    this.#catalogChanged(false);
+    this.#catalogChanged("session-publish", false);
     return { pinned: confirmed };
   }
 
   async #catalogPinRow(sessionId: string, workspaceId: string) {
-    const catalog = (await this.#requestWebSession({ operation: "catalog" })) as {
+    const catalog = (await this.#requestWebSession({
+      operation: "catalog",
+      catalogCaller: "pin",
+    })) as {
       sessions?: unknown[];
     };
     return catalog.sessions
@@ -3451,7 +3445,7 @@ export class TypeScriptBackend {
           this.#publishSession(sessionId, type, payload, live, item),
         (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
         this.#sessionIndex,
-        () => this.#catalogChanged(false),
+        () => this.#catalogChanged("session-publish", false),
         this.#claudeSessionProvider,
         this.#dshSessionProvider,
         (sessionId, operation) => this.#workerObserver.controlled(sessionId, operation),
@@ -3465,6 +3459,7 @@ export class TypeScriptBackend {
         checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
       );
       this.#webRead.observeLanes({
+        taskStarted: this.#workerObserver.taskStarted,
         turnEnded: this.#workerObserver.turnEnded,
         waiting: this.#workerObserver.waiting,
         ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
@@ -3676,7 +3671,6 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-
   #currentActivitySubagents(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3685,7 +3679,6 @@ export class TypeScriptBackend {
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
-
   #publishSession(
     sessionId: string,
     type: SessionStreamEvent["type"],
@@ -3694,18 +3687,16 @@ export class TypeScriptBackend {
     textItem?: Record<string, unknown>,
     catalogFromBridge = false,
   ) {
-    if (type === "invalidate") {
+    const contentInvalidated = invalidatesContent(type, payload.domains);
+    if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);
       this.#activitySnapshots.invalidate(sessionId || undefined);
       this.#snapshotHistory?.invalidate(sessionId || undefined);
       // Claude's completion already invalidates the catalog via read-state recording.
-      if (
-        !catalogFromBridge &&
-        Array.isArray(payload.domains) &&
-        payload.domains.includes("catalog")
-      )
-        this.#catalogChanged();
-    } else {
+      const { domains } = payload;
+      if (!catalogFromBridge && Array.isArray(domains) && domains.includes("catalog"))
+        this.#catalogChanged("session-publish");
+    } else if (type !== "invalidate") {
       const state = live ?? payload;
       this.#childSnapshots.publish(sessionId, state);
       // CLI notifications can have partial child lists. Keep the children
@@ -3729,18 +3720,16 @@ export class TypeScriptBackend {
     if (!catalogFromBridge && sessionId && (type === "state" || (type === "snapshot" && live)))
       this.#sessionStream?.catalogContinuation(sessionId, live ?? payload);
     if (
-      type === "invalidate" ||
+      contentInvalidated ||
       (type === "state" &&
         ["idle", "completed", "failed", "cancelled"].includes(String((live ?? payload).status)))
     )
       this.#historySearch?.refresh(sessionId);
   }
-
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
 }
-
 function localCostProvider(value: unknown): "codex" | "claude" {
   if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
   return value;

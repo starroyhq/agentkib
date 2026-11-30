@@ -14,6 +14,25 @@ export function workerIsRunning(status: unknown): boolean {
   );
 }
 
+export function workerMessageOperation(
+  live: Record<string, unknown>,
+  mode: "queue" | "steer",
+  running: boolean,
+  canWaitForOwner: boolean,
+): "send" | "queue-add" | "steer" {
+  if (canWaitForOwner) return "send";
+  if (running) return mode === "steer" ? "steer" : "queue-add";
+  // A terminal can accept a queue entry while its outbox prevents a direct send.
+  if (
+    mode === "queue" &&
+    live.executionMode === "claude-follower" &&
+    live.sendEnabled !== true &&
+    live.queueEnabled === true
+  )
+    return "queue-add";
+  return "send";
+}
+
 export function reasonCode(value: unknown): string | null {
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,79}$/.test(value) ? value : null;
 }
@@ -81,9 +100,13 @@ export function codexExternalTurn(live: Record<string, unknown> | null) {
     : null;
 }
 
-export function workerStatus(live: Record<string, unknown> | null): string {
+export function workerStatus(
+  live: Record<string, unknown> | null,
+  display?: "tool" | "panel",
+): string {
+  if (display && live?.workerTerminalDisconnected === true) return "unavailable";
   const status = typeof live?.status === "string" ? live.status : "unavailable";
-  if (status !== "idle") return status;
+  if (display === "panel" || status !== "idle") return status;
   if (codexExternalTurn(live)) return "running";
   return live?.ownershipReason === "codex-owner-busy" || live?.reason === "codex-owner-busy"
     ? "busy"
@@ -126,6 +149,8 @@ export function offlineState(
   const bridgeReason = isObject(failure) ? reasonCode(failure.reason) : null;
   const reason = reasonCode(live?.reason);
   if (bridgeReason) return { reason: bridgeReason, userOnly: true };
+  if (live?.workerTerminalDisconnected === true)
+    return { reason: reason ?? "worker-terminal-disconnected", userOnly: true };
   if (
     live?.executionMode === "acp-managed" &&
     typeof live.reason === "string" &&

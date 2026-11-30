@@ -1563,11 +1563,10 @@ export function SessionComposerControls({
                 effortDefault: desktop
                   ? (provider?.models.effortDefault ?? managedAgent !== null)
                   : undefined,
-                modelDefault: desktop
-                  ? !preparesSettings && provider?.models.modelDefault
-                  : reservesModelSlot && !settingsReadable
-                    ? false
-                    : provider?.models.modelDefault,
+                modelDefault:
+                  !settingsUnavailable &&
+                  provider?.models.modelDefault &&
+                  (desktop ? !preparesSettings : !reservesModelSlot || settingsReadable),
                 clearEffort: desktop
                   ? provider?.models.clearEffort === true &&
                     (!preparesSettings || canPrepareSettings)

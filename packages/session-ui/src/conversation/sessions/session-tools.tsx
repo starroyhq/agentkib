@@ -1,6 +1,8 @@
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
+  sessionMessageFits,
+  sessionMessageLimit,
   type Access,
   type ConversationSessionSummary,
   type Live,
@@ -111,6 +113,7 @@ export function SessionTools({
     settingsNotice,
     t,
   } = session;
+  const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const copy = sessionCopyForSurface(locale, kind);
   const explainReason = (reason?: string) => sessionReason(locale, reason, kind, unavailableReason);
   const agentCopy = sessionAgentCopy[locale];
@@ -592,7 +595,9 @@ export function SessionTools({
                   !item.hasAttachments &&
                   item.actions?.update?.available !== false;
                 const canEdit =
-                  editable && enabled("queue-update") && (editing !== item.id || !!text.trim());
+                  editable &&
+                  enabled("queue-update") &&
+                  (editing !== item.id || (!!text.trim() && sessionMessageFits(text, limit)));
                 return (
                   <OperationRow key={item.id} className="block space-y-2">
                     <p className="whitespace-pre-wrap break-words">{item.text || item.id}</p>

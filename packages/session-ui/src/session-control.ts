@@ -20,6 +20,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { isValidMessage } from "@agentkib/conversation-state";
+import { sessionMessageLimit } from "@agentkib/web-client";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -278,21 +279,26 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const command = kind === "send" ? extra?.command : undefined;
     const prompt = kind === "send" && command === undefined ? extra?.prompt : undefined;
     const text = command ?? prompt ?? message.trim();
+    const messageLimit = sessionMessageLimit(
+      access.messageTextLimitBytes,
+      live.messageTextLimitBytes,
+    );
     if (
       kind === "send" &&
       (live.activity === "compacting" ||
         (command !== undefined
           ? !command.startsWith("/") ||
-            !isValidMessage(command, false) ||
+            !isValidMessage(command, false, messageLimit) ||
             !!extra?.attachmentIds?.length ||
             !!extra?.resourceIds?.length
           : prompt !== undefined
-            ? !isValidMessage(prompt, false) ||
+            ? !isValidMessage(prompt, false, messageLimit) ||
               !!extra?.attachmentIds?.length ||
               !!extra?.resourceIds?.length
             : !isValidMessage(
                 historyMessageText(message, historyReferencesValue.current),
                 !!extra?.attachmentIds?.length,
+                messageLimit,
               )))
     )
       return;

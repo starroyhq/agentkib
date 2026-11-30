@@ -1,8 +1,18 @@
-import { REMOTE_CAPABILITIES } from "./generated/remote-contract";
+import type { REMOTE_CAPABILITIES } from "./generated/remote-contract";
 
 export const SCOPE_CHANGED_NOTIFICATION = "scope.changed" as const;
+export const CATALOG_SCOPE_PROOF_CAPABILITY =
+  "catalog-scope-proof" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
 export const SESSION_SCOPE_PROOF_CAPABILITY =
   "session-scope-proof" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
+
+export const SESSION_SCOPE_REFUSAL_REASONS = [
+  "alias",
+  "binding-conflict",
+  "ambiguous-registration",
+  "outside-claim",
+] as const;
+export type SessionScopeRefusalReason = (typeof SESSION_SCOPE_REFUSAL_REASONS)[number];
 
 /** The trusted host supplies this outside the user's request and receipt fingerprint. */
 export interface SessionScopeClaim {
@@ -37,6 +47,12 @@ export interface ScopeStamp {
   boot: string;
   registry: number;
   attribution: number;
+}
+
+/** An internal catalog response and the version used to build its rows. */
+export interface CatalogScopeProof<T = unknown> {
+  result: T;
+  scope: ScopeStamp;
 }
 
 export interface ScopeVersion extends ScopeStamp {

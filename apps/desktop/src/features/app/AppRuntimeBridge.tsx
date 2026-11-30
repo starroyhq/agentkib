@@ -21,6 +21,7 @@ import { useAppStore } from "@/stores/app-store";
 import { synchronizeSidebarWidth, useSidebarWidthStore } from "./sidebar-width-store";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { useHomeQueryEvents } from "@/features/home/home-query";
+import { useOnboardingPending } from "@/features/home/onboarding-preference";
 import { useInsightsQueryEvents } from "@/features/insights/insights-query";
 import { useQuotaQueryEvents } from "@/features/quota/quota-query";
 import { useSkillSyncEvents } from "@/features/skills/skills-query";
@@ -53,7 +54,9 @@ export function AppRuntimeBridge() {
   const queryClient = useQueryClient();
   const appStore = useAppStore();
   const setMessage = useWorkspaceStore((state) => state.setMessage);
-  const { setRuntime, setNavigationRequest, setMenuCommand } = appStore;
+  const { runtime, setRuntime, setNavigationRequest, setMenuCommand } = appStore;
+  const onboardingPending = useOnboardingPending(runtime?.onboarding);
+  const startupReady = runtime !== undefined && !onboardingPending;
   const quitPromptOpen = useRef(false);
   const previousRuntimeState = useRef<DesktopRuntimeStatus["state"] | undefined>(undefined);
   const [runtimeStatus, setRuntimeStatus] = useState<DesktopRuntimeStatus>();
@@ -70,6 +73,12 @@ export function AppRuntimeBridge() {
   useHomeQueryEvents();
   useInsightsQueryEvents();
   useSkillSyncEvents();
+
+  useEffect(() => {
+    void window.agentkibDesktop?.notifications
+      ?.reportStartupReady?.(startupReady)
+      .catch(() => undefined);
+  }, [startupReady]);
 
   useEffect(() => {
     let disposed = false;

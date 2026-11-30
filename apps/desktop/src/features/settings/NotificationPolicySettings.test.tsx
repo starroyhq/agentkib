@@ -57,6 +57,7 @@ function fixture({
     },
   };
   const calls: string[] = [];
+  const permissionListeners = new Set<() => void>();
 
   const status = vi.fn(async () => {
     calls.push("status");
@@ -123,6 +124,10 @@ function fixture({
       requestPermission,
       openSettings,
       observeSession: vi.fn(async () => undefined),
+      onPermissionChanged: (listener: () => void) => {
+        permissionListeners.add(listener);
+        return () => permissionListeners.delete(listener);
+      },
     },
     ...(withWebApi ? { web: { request: webRequest } } : {}),
   });
@@ -136,6 +141,7 @@ function fixture({
     requestPermission,
     openSettings,
     webRequest,
+    emitPermissionChanged: () => permissionListeners.forEach((listener) => listener()),
     replaceState: (next: Partial<DesktopNotificationSettings>) => {
       state = {
         ...state,
@@ -300,11 +306,53 @@ describe("desktop notification settings", () => {
     expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
   });
 
-  it("omits the desktop notifications row completely when the platform is unsupported", async () => {
-    fixture({ permission: "unsupported", desktopEnabled: false });
+  it.each(["authorized", "denied"] as const)(
+    "reads back %s after startup authorization even when a foreground read is still pending",
+    async (permission) => {
+      const { status, replaceState, emitPermissionChanged, update, requestPermission } = fixture({
+        permission: "not-determined",
+        desktopEnabled: true,
+      });
+      const desktopSwitch = await screen.findByRole("switch", {
+        name: "Allow desktop notifications",
+      });
+      await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+      const before = await status.mock.results[0]!.value;
+      let finishForeground!: (settings: DesktopNotificationSettings) => void;
+      status.mockImplementationOnce(() => new Promise((resolve) => (finishForeground = resolve)));
+      fireEvent(window, new Event("focus"));
+      expect(status).toHaveBeenCalledTimes(3);
 
-    await screen.findByRole("switch", { name: "Push to phone" });
-    expect(screen.queryByRole("switch", { name: "Allow desktop notifications" })).toBeNull();
+      replaceState({ permission });
+      act(emitPermissionChanged);
+      await waitFor(() => {
+        expect(desktopSwitch.getAttribute("aria-checked")).toBe(
+          String(permission === "authorized"),
+        );
+        expect(desktopSwitch.hasAttribute("data-disabled")).toBe(permission === "denied");
+      });
+      await act(async () => finishForeground(before));
+
+      expect(desktopSwitch.getAttribute("aria-checked")).toBe(String(permission === "authorized"));
+      expect(desktopSwitch.hasAttribute("data-disabled")).toBe(permission === "denied");
+      expect(Boolean(screen.queryByRole("button", { name: "Open System Settings" }))).toBe(
+        permission === "denied",
+      );
+      expect(update).not.toHaveBeenCalled();
+      expect(requestPermission).not.toHaveBeenCalled();
+    },
+  );
+
+  it("shows the desktop notifications switch off and disabled when unsupported", async () => {
+    fixture({ permission: "unsupported", desktopEnabled: true });
+
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(desktopSwitch.hasAttribute("data-disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "Push to phone" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Approvals" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Worker results" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Quiet hours" })).toBeTruthy();

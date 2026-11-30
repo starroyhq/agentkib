@@ -204,16 +204,40 @@ function NotificationSettingsEditor({
   useEffect(() => {
     let active = true;
     let reading = false;
-    const stop = subscribeSessionForegroundRefresh(() => {
+    let permissionVersion = 0;
+    const refreshPermission = () => {
+      const version = ++permissionVersion;
+      void bridge
+        .status()
+        .then(async ({ permission }) => {
+          await queueRef.current;
+          if (!active || version !== permissionVersion) return;
+          confirmedRef.current = { ...confirmedRef.current, permission };
+          setSettings((current) =>
+            current.permission === permission ? current : { ...current, permission },
+          );
+        })
+        .catch(() => undefined);
+    };
+    const stopPermission = bridge.onPermissionChanged?.(refreshPermission);
+    // Authorization may finish between the initial status read and this subscription.
+    if (initialSettings.permission === "not-determined") refreshPermission();
+
+    const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
+      const version = permissionVersion;
       void Promise.all([bridge.status().catch(() => undefined), readPhoneAvailable()])
         .then(([latest, latestPhoneAvailable]) => {
           if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
           if (latest) {
-            confirmedRef.current = latest;
-            setSettings(latest);
-            setHoursDraft(latest.policy.quietHours);
+            const current =
+              version === permissionVersion
+                ? latest
+                : { ...latest, permission: confirmedRef.current.permission };
+            confirmedRef.current = current;
+            setSettings(current);
+            setHoursDraft(current.policy.quietHours);
           }
           if (latestPhoneAvailable !== undefined) {
             setPhoneAvailable(latestPhoneAvailable);
@@ -225,9 +249,10 @@ function NotificationSettingsEditor({
     });
     return () => {
       active = false;
-      stop();
+      stopForeground();
+      stopPermission?.();
     };
-  }, [bridge]);
+  }, [bridge, initialSettings.permission]);
 
   const enqueue = (task: () => Promise<void>) => {
     pendingRef.current += 1;
@@ -322,13 +347,12 @@ function NotificationSettingsEditor({
     failedRow === row ? tr("settings.notifications.saveFailed") : undefined;
 
   const { policy, permission } = settings;
+  const desktopBlocked = permission === "denied" || permission === "unsupported";
   const desktopChecked =
     permission === "not-determined"
       ? requestingPermission
-      : permission === "denied"
-        ? false
-        : settings.desktopEnabled;
-  const desktopDisabled = permission === "denied" || requestingPermission;
+      : !desktopBlocked && settings.desktopEnabled;
+  const desktopDisabled = desktopBlocked || requestingPermission;
   const phoneDisabled = !phoneAvailable;
   const onlyAwayDisabled = phoneDisabled || !policy.enabled;
 
@@ -338,29 +362,28 @@ function NotificationSettingsEditor({
         title={tr("settings.notifications.channels")}
         target="notifications-channels"
       >
-        {permission !== "unsupported" && (
-          <NotificationSwitch
-            label={tr("settings.notifications.desktop")}
-            checked={desktopChecked}
-            disabled={desktopDisabled}
-            error={rowError("desktop")}
-            action={
-              permission === "denied" ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1 px-2.5 text-xs"
-                  onClick={() => void bridge.openSettings().catch(() => undefined)}
-                >
-                  {tr("settings.notifications.openSystemSettings")}
-                  <ExternalLink size={12} aria-hidden />
-                </Button>
-              ) : undefined
-            }
-            onChange={toggleDesktop}
-          />
-        )}
+        <NotificationSwitch
+          label={tr("settings.notifications.desktop")}
+          checked={desktopChecked}
+          disabled={desktopDisabled}
+          muted={permission === "unsupported"}
+          error={rowError("desktop")}
+          action={
+            permission === "denied" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 px-2.5 text-xs"
+                onClick={() => void bridge.openSettings().catch(() => undefined)}
+              >
+                {tr("settings.notifications.openSystemSettings")}
+                <ExternalLink size={12} aria-hidden />
+              </Button>
+            ) : undefined
+          }
+          onChange={toggleDesktop}
+        />
         <NotificationSwitch
           label={tr("settings.notifications.phone")}
           checked={policy.enabled}

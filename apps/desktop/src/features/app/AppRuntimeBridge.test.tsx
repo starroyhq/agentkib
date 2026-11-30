@@ -7,6 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { changeLocale, initializeI18n } from "@/core/i18n";
 import { api } from "@/core/api";
+import { deferred } from "@/test/deferred";
+import {
+  dismissOnboardingLocally,
+  resetOnboardingPreferenceForTest,
+} from "@/features/home/onboarding-preference";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { useAppStore } from "@/stores/app-store";
 import type { DesktopRuntimeStatus, QuitRequest } from "../../../electron/api";
@@ -36,16 +41,73 @@ describe("AppRuntimeBridge", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
   });
   beforeEach(async () => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    resetOnboardingPreferenceForTest();
     document.documentElement.removeAttribute("data-accent-theme");
     useAppStore.getState().reset();
     useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
     useSidebarWidthStore.setState(useSidebarWidthStore.getInitialState());
     await initializeI18n("zh-CN");
+  });
+
+  it("reports notification startup readiness after onboarding stops blocking", async () => {
+    const onboarding = {
+      version: 1,
+      acknowledged_version: 0,
+      doctor_completed: false,
+      repairable_count: 0,
+      repair_applied: false,
+    };
+    const runtime = {
+      effective_theme: "light",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "vtron",
+      onboarding,
+    };
+    const loaded = deferred<typeof runtime>();
+    runtimeInfo.mockReturnValue(loaded.promise);
+    const reportStartupReady = vi.fn(async () => undefined);
+    vi.stubGlobal("agentkibDesktop", {
+      ...window.agentkibDesktop,
+      notifications: { reportStartupReady },
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+    expect(reportStartupReady.mock.calls).toEqual([[false]]);
+
+    await act(async () => loaded.resolve(runtime));
+    expect(useAppStore.getState().runtime?.onboarding).toEqual(onboarding);
+    expect(reportStartupReady.mock.calls).toEqual([[false]]);
+
+    act(() => dismissOnboardingLocally(onboarding.version));
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true]]);
+
+    const nextOnboarding = { ...onboarding, version: 2 };
+    act(() => {
+      const current = useAppStore.getState().runtime!;
+      useAppStore.getState().setRuntime({ ...current, onboarding: nextOnboarding });
+    });
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false]]);
+
+    act(() => {
+      const current = useAppStore.getState().runtime!;
+      useAppStore.getState().setRuntime({
+        ...current,
+        onboarding: { ...nextOnboarding, acknowledged_version: nextOnboarding.version },
+      });
+    });
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false], [true]]);
   });
 
   it.each([

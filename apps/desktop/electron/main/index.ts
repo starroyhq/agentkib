@@ -604,7 +604,7 @@ async function startApplication(): Promise<void> {
     (status) => nativeShell?.setSessionStatus(status),
     {
       onSessions: sessionNotifications.update,
-      keepFollowing: () => notificationPolicy.desktopEnabled(),
+      keepFollowing: sessionNotifications.desktopEnabled,
     },
   );
   conversationHub.on("catalog-invalidated", (event) =>
@@ -1391,6 +1391,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   });
   startupBenchmark.mark("window-created");
   mainWindow = window;
+  sessionNotifications?.watchWindow(window);
   viewingSession = null;
 
   window.on("close", (event) => {
@@ -1421,7 +1422,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
       !systemSuspended && !screenLocked && window.isVisible() && !window.isMinimized(),
     );
   };
-  window.on("focus", () => sessionNotifications?.desktop.refresh());
+  window.on("focus", () => sessionNotifications?.windowFocused());
   window.on("show", updateWindowActivity);
   window.on("hide", updateWindowActivity);
   window.on("minimize", updateWindowActivity);

@@ -222,6 +222,8 @@ export interface DesktopApi {
     status(): Promise<DesktopNotificationSettings>;
     update(patch: DesktopNotificationSettingsPatch): Promise<DesktopNotificationSettings>;
     requestPermission(): Promise<DesktopNotificationSettings>;
+    reportStartupReady(ready: boolean): Promise<void>;
+    onPermissionChanged(listener: () => void): DesktopEventUnsubscribe;
     openSettings(): Promise<void>;
     observeSession(sessionId: string | null): Promise<void>;
   };

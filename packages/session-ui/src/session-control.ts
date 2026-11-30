@@ -204,6 +204,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     preview?: PendingSendPreview,
   ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
+  settleResources: (submitted: readonly symbol[] | undefined) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
@@ -252,6 +253,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   blocksOutcome,
   keepOutcomeDraft,
   detachOutcomeDraft,
+  settleResources,
   setBusy,
   setNotice,
   setControlReady,
@@ -515,6 +517,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             };
       setNotice("accepted", undefined, kind);
       if (kind === "send" && command === undefined) {
+        settleResources(extra?.resourceSelections);
         setMessage("");
         setHistoryReferences([]);
       }

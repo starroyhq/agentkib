@@ -61,6 +61,8 @@ SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.r
 
 Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接已核实的原生输入 UUID。用它把流式文字预览与原生历史对齐，保留尚未落盘的后缀。`null` 清除关联，写操作继续使用 `turnId`。工具预览在会话流上继续使用 `claude-follower-tool:<原生工具调用 ID>`，由现有的 `removedItemIds` 撤销。客户端可以将标有 `ephemeral` 的预览和同一原生调用合并显示，保留已落盘的记录。撤销预览时只删除前缀 ID，不删除原生 ID 或轮次。
 
+已指派的 Claude Worker 在桌面打开后，如果自动接管被拒，详情实时状态可带 `terminalHandover.automaticReason`。Worker 工具和项目 Agent 面板的 Worker 可用性也读取同一原因。`claude-terminal-handover-not-resumed` 表示手动交还后尚未核实新的终端进程，`claude-terminal-handover-resume-unconfirmed` 表示旧交还记录的账本缺少足以核实终端已接回的证据。其他已知原因沿用现有码。手动接管仍按 `terminalHandover.available` 和 `terminalHandover.reason` 判定。旧客户端可忽略新增字段，Worker 写操作拒绝仍返回 `controlOutcome: "not-dispatched"`。
+
 ## 托管会话正文块
 
 `live.blockIdentityProjection: true` 可出现在详情实时状态或会话流。支持该字段的客户端在 `executionMode: "claude-managed"` 时显示逐块预览，省略聚合的 `streamText`。字段缺失时沿用原来的聚合预览。主机继续在会话流协议 v2 提供 `streamText` 和现有的行 ID、增量偏移与删除标记。配对协议的最低版本维持不变，仍受支持的旧 Web、桌面和手机可忽略新增字段。

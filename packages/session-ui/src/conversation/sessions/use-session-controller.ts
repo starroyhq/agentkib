@@ -66,6 +66,7 @@ import { catalogCopy } from "../../catalog-copy";
 import { unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { pendingInputPreviews, useOutcomeDrafts } from "./outcome-drafts";
+import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
@@ -571,6 +572,9 @@ export function useSessionController<Words extends ControllerWords>(
       : undefined;
   const messageValue = useRef(message);
   messageValue.current = message;
+  const current = sessions.find((s) => s.id === selected);
+  const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
+  const { settleResources } = resourceDraft;
   const {
     detachedOutcomeDraft,
     drafts: outcomeDrafts,
@@ -580,7 +584,13 @@ export function useSessionController<Words extends ControllerWords>(
     keepAction: keepActionOutcomeDraft,
     prune: pruneOutcomeDrafts,
     reset: resetOutcomeDrafts,
-  } = useOutcomeDrafts(messageValue, historyReferencesValue, setMessage, setHistoryReferences);
+  } = useOutcomeDrafts(
+    messageValue,
+    historyReferencesValue,
+    setMessage,
+    setHistoryReferences,
+    settleResources,
+  );
   useEffect(() => {
     const update = () => {
       if (pendingScopeKey !== durableScope.current) return;
@@ -1070,6 +1080,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
+            if (result.status === "accepted") settleResources(draft?.resourceSelections);
             forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1211,6 +1222,7 @@ export function useSessionController<Words extends ControllerWords>(
       observeForkNavigation,
       awaitsReceiptResponse,
       setControlReady,
+      settleResources,
     ],
   );
   const refresh = useCallback(
@@ -2545,6 +2557,7 @@ export function useSessionController<Words extends ControllerWords>(
       retryAction.clear();
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {
+        settleResources(draftItems?.resourceSelections);
         setHistoryReferences([]);
         if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
           setMessage("");
@@ -2612,6 +2625,7 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome,
     keepOutcomeDraft,
     detachOutcomeDraft,
+    settleResources,
     setBusy,
     setNotice,
     setControlReady,
@@ -2745,7 +2759,6 @@ export function useSessionController<Words extends ControllerWords>(
       if (forkNavigation.current === intent) forkNavigation.current = undefined;
     }
   }
-  const current = sessions.find((s) => s.id === selected);
   const turnProvider = sessionProviderDeclaration(current?.agent);
   const currentWorkspace = workspaces?.find((w) => w.id === current?.workspace_id);
   const currentTitle = displaySessionTitle(current?.title, t.untitled);
@@ -2836,6 +2849,7 @@ export function useSessionController<Words extends ControllerWords>(
     setHistorySearchOpen,
     historyReferences,
     setHistoryReferences,
+    resourceDraft,
     addHistoryReference,
     usageEpoch,
     liveContentVersion,

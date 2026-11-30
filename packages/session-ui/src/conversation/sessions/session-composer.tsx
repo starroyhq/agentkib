@@ -3,11 +3,9 @@ import {
   sessionProviderDeclaration,
   type Live,
   type ResolvedHistoryReference,
-  type SessionResource,
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
-  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -63,6 +61,11 @@ import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import {
+  emptyResourceDraft,
+  resourceSelection,
+  type useSessionResourceDraft,
+} from "./session-resource-draft";
+import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
   runningSendAction,
@@ -82,9 +85,6 @@ import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 
-const resourceSelection = Symbol("draft resource selection");
-type SelectedResource = SessionResource & { [resourceSelection]: symbol };
-
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
     historyReferences?: ResolvedHistoryReference[];
@@ -96,6 +96,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canSend: boolean;
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
+    resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -241,17 +242,7 @@ export function SessionComposer({
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
   const [error, setError] = useState("");
-  const [resources, setSelectedResources] = useState<SelectedResource[]>([]);
-  const setResources = useCallback((items: SessionResource[]) => {
-    setSelectedResources((previous) =>
-      items.map((item) => {
-        const selected = previous.find(({ id }) => id === item.id);
-        if (item === selected) return selected;
-        // A catalog refresh updates metadata without replacing the draft item.
-        return { ...item, [resourceSelection]: selected?.[resourceSelection] ?? Symbol() };
-      }),
-    );
-  }, []);
+  const { resources, setResources } = session.resourceDraft ?? emptyResourceDraft;
   const workspaceId = current?.workspace_id;
   const draftAuthority = useMemo(
     () => ({ client, bootId: access?.bootId, deviceId: access?.device?.id, workspaceId }),
@@ -454,7 +445,6 @@ export function SessionComposer({
     return true;
   };
   useEffect(() => {
-    setResources([]);
     if (!restrictedPlan) setAddMenuScope(undefined);
     setSubmitted(false);
     firstMessage.current = undefined;
@@ -465,13 +455,12 @@ export function SessionComposer({
     return () => {
       generation.current++;
     };
-  }, [selected, setComposerText, draftAuthority, restrictedPlan, setResources]);
+  }, [selected, setComposerText, draftAuthority, restrictedPlan]);
   useEffect(() => {
     if (!restrictedPlan && (!canChooseAttachments || fullAccess)) setAddMenuScope(undefined);
   }, [restrictedPlan, canChooseAttachments, fullAccess]);
   useEffect(() => {
     if (!access?.device || slotsGranted) return;
-    setSelectedResources((items) => (items.length ? [] : items));
     discardStartupGoal();
   }, [access?.device?.id, slotsGranted, discardStartupGoal]);
   useEffect(() => {
@@ -479,7 +468,6 @@ export function SessionComposer({
     if (notice === "accepted" && !session.blocksOutcome) {
       pendingAcceptedCleanup.current = false;
       clearUploads();
-      setResources([]);
       setHistoryReferences?.([]);
       setMessage("");
       setSubmitted(false);
@@ -489,15 +477,7 @@ export function SessionComposer({
     } else if (notice === "uncertain") {
       setSubmitted(false);
     }
-  }, [
-    notice,
-    submitted,
-    setMessage,
-    setHistoryReferences,
-    clearUploads,
-    session.blocksOutcome,
-    setResources,
-  ]);
+  }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
   const detachedDraft =
     session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
   const detachedDraftId = detachedDraft?.requestId;
@@ -507,13 +487,6 @@ export function SessionComposer({
     cleanedDraft.current = detachedDraftId;
     if (detachedDraft.attachmentIds.length) {
       removeUploadsByIds(detachedDraft.attachmentIds);
-    }
-    if (detachedDraft.resourceSelections.length) {
-      const sent = new Set(detachedDraft.resourceSelections);
-      setSelectedResources((items) => {
-        const next = items.filter((item) => !sent.has(item[resourceSelection]));
-        return next.length === items.length ? items : next;
-      });
     }
   }, [detachedDraft, detachedDraftId, removeUploadsByIds]);
   useEffect(() => {
@@ -537,6 +510,7 @@ export function SessionComposer({
     busy,
     submitted,
     session.takeContinuationDraft,
+    setResources,
   ]);
   // A session just started from the new-session composer brings its first message. It goes out
   // once, as soon as this session can take it; a failed upload, a send that cannot go now or an
@@ -756,7 +730,6 @@ export function SessionComposer({
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
         clearUploads();
-        setResources([]);
         setHistoryReferences?.([]);
         setComposerText("");
         setMessage(keptDraft ?? "");

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,9 @@ import type { ConversationEvent } from "@agentkib/web-client";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import { CodexFollowerStream } from "../../../../../../../../packages/backend/src/agents/codex/codex-follower-stream";
 import { SessionTranscript } from "@agentkib/session-ui";
+import { deferred } from "@/test/deferred";
+import type { MarkdownWorkerRequest } from "../../../../../../../../packages/session-ui/src/markdown-content";
+import { parseMarkdownTree } from "../../../../../../../../packages/session-ui/src/markdown-parse";
 
 const props = {
   labels: {
@@ -52,7 +55,10 @@ function fileEdit(id: string, turnId: string, path: string, added: number): Conv
   };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("production transcript identity", () => {
   it("copies selectable messages across sources and combines only the final reply parts", async () => {
@@ -239,7 +245,17 @@ describe("production transcript identity", () => {
     expect(view.container.querySelector('[data-event-id="second"]')).toBeVisible();
   });
 
-  it("keeps Markdown images, raw HTML and unsafe links inert", () => {
+  it("keeps Markdown images, raw HTML and unsafe links inert", async () => {
+    const parsed = deferred<void>();
+    class MarkdownWorker {
+      onmessage?: (event: { data: unknown }) => void;
+
+      postMessage({ id, text, literal }: MarkdownWorkerRequest) {
+        this.onmessage?.({ data: { id, value: parseMarkdownTree(text, literal) } });
+        parsed.resolve();
+      }
+    }
+    vi.stubGlobal("Worker", MarkdownWorker);
     const message = {
       ...event("markdown", "agent-message"),
       content: [
@@ -254,6 +270,8 @@ describe("production transcript identity", () => {
       ].join("\n\n"),
     };
     const view = render(<SessionTranscript {...props} events={[message]} />);
+    expect(screen.queryByRole("link")).toBeNull();
+    await act(async () => parsed.promise);
     expect(view.container.querySelector("img, script")).toBeNull();
     const links = screen.getAllByRole("link");
     expect(links.map((link) => link.getAttribute("href"))).toEqual([

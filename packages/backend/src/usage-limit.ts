@@ -142,7 +142,7 @@ export function holdUsageLimit(
   // DeepSeek Harness never says when a limit resets.
   if (agent === "deepseek-harness" || hit.resetsAt === null) return manual("reset-unknown");
   if (context.autoContinue === false) return manual("off");
-  if (usageLimitCostsMoney(hit)) return { ...base, continueAt: null, manual: null };
+  if (usageLimitCostsMoney(hit)) return manual("off");
   if (autoContinues >= MAX_AUTO_CONTINUES) return manual("repeated");
   if (hit.resetsAt <= now) {
     // Still limited at or after the time the agent gave: try again a little later.

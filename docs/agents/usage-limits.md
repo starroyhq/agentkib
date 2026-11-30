@@ -44,3 +44,4 @@
 - 接近上限的预警（Claude Code 的 `allowed_warning`、Codex 的用量百分比）不在会话里提示，额度页面照旧显示。
 - 连接终端的 Claude Code 由原终端处理上限和自动继续。桥接插件只控制项目 Agent 汇报的领取和提交。
 - Windows 上读不出 Devin 的重置时间（没有 `script(1)`），Devin 会话只有提示。
+- Devin 的额度续跑直接发送消息。暂停 Devin 的待发队列不会停止这次续跑。

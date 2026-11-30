@@ -7685,7 +7685,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
     await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull());
   });
 
-  it("chunks long deadlines and staggers overdue resumes after sleep", async () => {
+  it("staggers overdue resumes after sleep and preserves them during an account refresh", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.spyOn(Math, "random").mockReturnValue(0);
     vi.setSystemTime(Date.UTC(2026, 10, 30));
@@ -7695,6 +7695,8 @@ describe("a managed Codex turn that meets the usage limit", () => {
     const resetsAt = Date.now() + 40 * day;
     const deadline = resetsAt + 30_000;
     const control = vi.fn(async (_request: Record<string, unknown>) => ({ accepted: true }));
+    const readAccountLimit = vi.fn(async () => ({ ordinaryUsageAllowed: true }));
+    const reloadIdleRunner = vi.fn(async () => {});
     const limits = new CodexUsageLimits({
       dataDir: home,
       runtimeBootId: "boot",
@@ -7704,12 +7706,12 @@ describe("a managed Codex turn that meets the usage limit", () => {
       publishLimit: () => {},
       limitEnded: () => {},
       home: () => home,
-      readAccountLimit: async () => null,
-      reloadIdleRunner: async () => {},
+      readAccountLimit,
+      reloadIdleRunner,
     });
     cleanups.push(() => limits.stopTimers());
     const server = { request: async () => windows(resetsAt / 1000) };
-    for (const sessionId of ["first", "second"])
+    for (const sessionId of ["first", "second", "third"])
       limits.onTurnCompleted(sessionId, server, { turnId: "turn", message }, { id: "turn" });
     await vi.advanceTimersByTimeAsync(1);
     for (const sessionId of ["first", "second"])
@@ -7726,6 +7728,14 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect.objectContaining({ sessionId: "first", text: AUTO_CONTINUE_TEXT.codex }),
       false,
     );
+    limits.onTurnCompleted("first", server, null, { status: "completed" });
+    // Background observes using the second session; the actual delegation targets the third.
+    limits.observeAccount(true);
+    await expect(limits.refreshWorker("third")).resolves.toBe(true);
+    expect(readAccountLimit).toHaveBeenCalledExactlyOnceWith("second");
+    expect(reloadIdleRunner).toHaveBeenCalledExactlyOnceWith("third");
+    expect(limits.view("third")).toBeNull();
+    expect(limits.view("second")?.continueAt).toBe(Date.now() + 30_000);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(control.mock.calls.map(([request]) => request.sessionId)).toEqual(["first", "second"]);
     await vi.advanceTimersByTimeAsync(day);

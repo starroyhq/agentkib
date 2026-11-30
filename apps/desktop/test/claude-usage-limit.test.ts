@@ -178,7 +178,7 @@ describe("when AgentKib continues after a usage limit", () => {
         now,
       },
     );
-    expect(balance.continueAt).toBeNull();
+    expect(balance).toMatchObject({ continueAt: null, manual: "off" });
     expect(usageLimitContinue({ ...period, kind }, "boot-1", period.continueAt!)).toBe("never");
     expect(usageLimitArmable({ ...balance, manual: "reset-too-far" }, "boot-1", now)).toBe(false);
   });

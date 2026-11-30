@@ -3166,7 +3166,6 @@ export class ClaudeBridge {
           event.text.trim() ? event.text : null,
           undefined,
           event.occurredAt,
-          true,
         );
       }
     } catch {

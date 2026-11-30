@@ -111,7 +111,7 @@ it("recovers bounded, confirmed parent turns and does not duplicate live complet
         turnId: `claude-history:${marker}`,
         historyTurnId: reply,
         reportTurnIds: [real, `claude-reply:${reply}`],
-        reportedTurnHint: opaqueId,
+        reportNotBefore: Date.parse(firstEnd) + 45_000,
       },
       { turnId: second, outcome: "cancelled", endedAt: secondEnd },
     ]);
@@ -272,13 +272,15 @@ it("keeps old bridge timing separate from native identities after history is pos
       {
         turnId: `claude-history:${firstMarker}`,
         reportTurnIds: [first, `claude-reply:${firstReply}`],
-        reportedTurnHint: firstHook,
+        reportNotBefore: epoch + 80 + 45_000,
       },
+      { turnId: firstHook, outcome: "completed" },
       {
         turnId: `claude-history:${secondMarker}`,
         reportTurnIds: [second, `claude-reply:${secondReply}`],
-        reportedTurnHint: secondHook,
+        reportNotBefore: epoch + 180 + 45_000,
       },
+      { turnId: secondHook, outcome: "cancelled" },
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });

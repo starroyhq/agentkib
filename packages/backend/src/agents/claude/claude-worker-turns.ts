@@ -192,64 +192,6 @@ function bridgeCompletionOverlap(native: LaneEndedTurn, live: LaneEndedTurn): bo
   );
 }
 
-/** Legacy bridge timing only selects a candidate receipt. A recorded reply must prove the match. */
-function bridgeReportHints(
-  history: HistoryTurn[],
-  observations: ObservedTurn[],
-  anchored: ReadonlyMap<HistoryTurn, LaneEndedTurn>,
-) {
-  const terminalTurns = history.filter(({ nativeTerminal }) => nativeTerminal);
-  // A positioned observation was already attached to a specific native row. Its timing alone
-  // cannot be used to consume a different row, including after transcript replacement.
-  const unanchored = observations.filter(
-    ({ unanchoredTerminal, positioned }) => unanchoredTerminal && !positioned,
-  );
-  const candidates = new Map<HistoryTurn, ObservedTurn[]>();
-  const overlaps = new Set<HistoryTurn>();
-  for (const [index, native] of terminalTurns.entries()) {
-    const { turn } = native;
-    if (!turn.reportTurnIds?.length || anchored.has(native) || turn.outcome === "failed") continue;
-    const start = Date.parse(turn.startedAt ?? "");
-    const end = Date.parse(turn.endedAt ?? "");
-    const next = terminalTurns[index + 1]?.turn;
-    const prior = terminalTurns[index - 1]?.turn;
-    const nextStart = next ? Date.parse(next.startedAt ?? "") : Infinity;
-    const priorEnd = prior ? Date.parse(prior.endedAt ?? "") : -Infinity;
-    const nearby = unanchored.filter((live) => bridgeCompletionOverlap(turn, live.turn));
-    if (!nearby.length) continue;
-    overlaps.add(native);
-    if (priorEnd > start || nextStart < end) continue;
-    const fenced = nearby.filter(({ turn: live }) => {
-      const liveEnd = Date.parse(live.endedAt ?? "");
-      return liveEnd >= start && liveEnd < nextStart;
-    });
-    candidates.set(native, fenced);
-  }
-  const matched = new Map<HistoryTurn, ObservedTurn>();
-  const used = new Set<ObservedTurn>();
-  // Precise clock ticks keep adjacent completions with late/missing start hooks distinct.
-  // Where they differ, a unique pair must still fit within one native prompt's window.
-  for (const exactTime of [true, false]) {
-    const claims = new Map<ObservedTurn, number>();
-    const available = new Map<HistoryTurn, ObservedTurn[]>();
-    for (const [turn, matches] of candidates) {
-      if (matched.has(turn)) continue;
-      const options = matches.filter(
-        (live) => !used.has(live) && (!exactTime || live.turn.endedAt === turn.turn.endedAt),
-      );
-      for (const option of options) claims.set(option, (claims.get(option) ?? 0) + 1);
-      available.set(turn, options);
-    }
-    for (const [turn, options] of available) {
-      const [live] = options;
-      if (!live || options.length !== 1 || claims.get(live) !== 1) continue;
-      matched.set(turn, live);
-      used.add(live);
-    }
-  }
-  return { matched, overlaps, used };
-}
-
 export function claudeWorkerEndedTurns(
   ledger: ReadStateLedger,
   key: string,
@@ -291,12 +233,11 @@ export function claudeWorkerEndedTurns(
     if (exact[0]) anchored.set(native, exact[0].turn);
   }
   const liveOnly = observed.filter((live) => !recoveredLive.has(live));
-  const hints = bridgeReportHints(history, liveOnly, anchored);
+  const unanchored = liveOnly.filter(
+    ({ unanchoredTerminal, positioned }) => unanchoredTerminal && !positioned,
+  );
   const recovered = history.map((native): LaneEndedTurn => {
-    const turn =
-      native.nativeTerminal && native.turn.reportTurnIds?.length && native.turn.historyTurnId
-        ? { ...native.turn, recordReplyProof: true as const }
-        : native.turn;
+    const { turn, nativeTerminal } = native;
     const exact = anchored.get(native);
     if (exact)
       return {
@@ -304,18 +245,22 @@ export function claudeWorkerEndedTurns(
         outcome: exact.outcome,
         reportTurnIds: [...new Set([exact.turnId, ...(turn.reportTurnIds ?? [])])],
       };
-    if (!hints.overlaps.has(native)) return turn;
-    const hint = hints.matched.get(native);
-    return {
-      ...turn,
-      ...(hint && { reportedTurnHint: hint.turn.turnId }),
-      reportNotBefore: Date.parse(turn.endedAt!) + AMBIGUOUS_COMPLETION_GRACE_MS,
-    };
+    // Compatibility: Older bridge timing only delays reporting while a native anchor may arrive.
+    // Identical reply text and timing cannot establish that two observations share an identity.
+    if (
+      nativeTerminal &&
+      turn.reportTurnIds?.length &&
+      turn.outcome !== "failed" &&
+      unanchored.some((observation) => bridgeCompletionOverlap(turn, observation.turn))
+    )
+      return {
+        ...turn,
+        reportNotBefore: Date.parse(turn.endedAt!) + AMBIGUOUS_COMPLETION_GRACE_MS,
+      };
+    return turn;
   });
   return [
-    ...liveOnly
-      .filter((live) => !hints.used.has(live) && live.turn.startedAt !== null)
-      .map(({ turn }) => turn),
+    ...liveOnly.filter(({ turn }) => turn.startedAt !== null).map(({ turn }) => turn),
     ...recovered,
   ]
     .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))

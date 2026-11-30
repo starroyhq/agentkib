@@ -268,7 +268,6 @@ function terminalFixture() {
       turn.body,
       undefined,
       epoch + completedAt,
-      true,
     );
   const position = () => observeReadHistory(ledger, key, "claude-code", transcript);
   const scan = (service: OrchestrationService, offset: number) => {
@@ -337,7 +336,7 @@ it("reports the independent native replacement instead of suppressing it with a 
   }
 });
 
-it("keeps two already reported opaque bridge completions distinct during native replay after restart", async () => {
+it("keeps two reported bridge completions with verified native identities distinct across restarts", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const f = terminalFixture();
   f.time(0);
@@ -357,12 +356,11 @@ it("keeps two already reported opaque bridge completions distinct during native 
       await f.report(service, turn, completedAt);
     }
     expect([f.count(first.body), f.count(second.body)]).toEqual([1, 1]);
-    f.save([first, second]);
+    f.save([first, second], { explicit: true });
     expect(f.project()).toMatchObject(
       [first, second].map((turn) => ({
-        turnId: `claude-history:${turn.marker}`,
-        reportTurnIds: [turn.prompt, `claude-reply:${turn.reply}`],
-        reportedTurnHint: turn.hook,
+        turnId: turn.hook,
+        reportTurnIds: [turn.hook, turn.prompt, `claude-reply:${turn.reply}`],
       })),
     );
     await service.close();
@@ -393,7 +391,10 @@ it("releases ambiguous old bridge timing after a bounded wait without merging di
     const first = terminalTurn("First independent native reply", 100, 1_000);
     const second = terminalTurn("Second independent native reply", 200, 1_000);
     f.save([first, second]);
-    expect(f.project().every(({ reportedTurnHint }) => reportedTurnHint === undefined)).toBe(true);
+    expect(f.project()).toMatchObject([
+      { turnId: `claude-history:${first.marker}`, reportNotBefore: expect.any(Number) },
+      { turnId: `claude-history:${second.marker}`, reportNotBefore: expect.any(Number) },
+    ]);
     await f.scan(service, 30_000);
     expect([f.count(opaque.body), f.count(first.body), f.count(second.body)]).toEqual([1, 0, 0]);
     await f.scan(service, 60_000);
@@ -405,33 +406,7 @@ it("releases ambiguous old bridge timing after a bounded wait without merging di
   }
 });
 
-it("does not consume an independently verified native reply with an unpositioned report at the same time", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  const f = terminalFixture();
-  f.time(0);
-  const service = f.open("first");
-  try {
-    service.designate(f.owner);
-    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
-    const opaque = terminalTurn("Old bridge reply", 100, 1_000);
-    f.time(opaque.endedAt);
-    expect(f.observe(opaque)).toBe(true);
-    await f.report(service, opaque);
-    const native = terminalTurn("Independent reply", 100, 1_000);
-    f.save([native]);
-    expect(f.project()[0]?.reportedTurnHint).toBe(opaque.hook);
-    await f.scan(service, 30_000);
-    expect([f.count(opaque.body), f.count(native.body)]).toEqual([1, 0]);
-    await f.scan(service, 60_000);
-    expect([f.count(opaque.body), f.count(native.body)]).toEqual([1, 1]);
-  } finally {
-    await service.close();
-    vi.useRealTimers();
-    rmSync(f.root, { recursive: true, force: true });
-  }
-});
-
-it("checks the already delivered native reply when a delayed opaque bridge event replays after restart", async () => {
+it("delivers an independent native reply even when its body and timing match an opaque bridge report", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const f = terminalFixture();
   f.time(0);
@@ -439,18 +414,62 @@ it("checks the already delivered native reply when a delayed opaque bridge event
   try {
     service.designate(f.owner);
     await service.assignWorkers({ ...f.owner, workers: [f.worker] });
-    const turn = terminalTurn("Previously recovered native reply", 100, 1_000);
-    f.save([turn]);
+    const body = "Done. All checks passed.";
+    const opaque = terminalTurn(body, 100, 1_000);
+    f.time(opaque.endedAt);
+    expect(f.observe(opaque)).toBe(true);
+    await f.report(service, opaque);
+
+    // This is a different turn with its own prompt, reply and completion marker.
+    const native = terminalTurn(body, 100, 1_000);
+    f.save([native]);
+    expect(f.project()).toMatchObject([
+      {
+        turnId: `claude-history:${native.marker}`,
+        reportTurnIds: [native.prompt, `claude-reply:${native.reply}`],
+        reportNotBefore: expect.any(Number),
+      },
+    ]);
     await f.scan(service, 30_000);
-    expect(f.count(turn.body)).toBe(1);
+    expect(f.count(body)).toBe(1);
+    await f.scan(service, 60_000);
+    expect(f.count(body)).toBe(2);
+    await service.close();
+    service = f.open("restarted");
+    await f.scan(service, 90_000);
+    expect(f.count(body)).toBe(2);
+  } finally {
+    await service.close();
+    vi.useRealTimers();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  { case: "a verified native identity", sameTurn: true, expected: 1 },
+  { case: "only identical reply text and timing", sameTurn: false, expected: 2 },
+])("reconciles a delayed bridge completion with $case", async ({ sameTurn, expected }) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = terminalFixture();
+  f.time(0);
+  let service = f.open("first");
+  try {
+    service.designate(f.owner);
+    await service.assignWorkers({ ...f.owner, workers: [f.worker] });
+    const native = terminalTurn("Done. All checks passed.", 100, 1_000);
+    f.save([native], { explicit: sameTurn });
+    await f.scan(service, 30_000);
+    expect(f.count(native.body)).toBe(1);
+
     await service.close();
     service = f.open("restarted");
     f.time(75_000);
-    expect(f.observe(turn)).toBe(true);
-    await f.report(service, turn);
-    expect(f.count(turn.body)).toBe(1);
+    const delayed = sameTurn ? native : terminalTurn(native.body, native.startedAt, native.endedAt);
+    expect(f.observe(delayed)).toBe(true);
+    await f.report(service, delayed);
+    expect(f.count(native.body)).toBe(expected);
     await f.scan(service, 90_000);
-    expect(f.count(turn.body)).toBe(1);
+    expect(f.count(native.body)).toBe(expected);
   } finally {
     await service.close();
     vi.useRealTimers();

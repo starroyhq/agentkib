@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -46,18 +46,16 @@ export function canOfferTerminalReport(text: string, nativeReceipts: boolean): b
     (nativeReceipts ? text.length <= MAX_REPORT_TEXT : fitsTerminalReport(text))
   );
 }
-export const reportQueueSchema = z
-  .array(
-    z.object({
-      id: uuid,
-      text: z.string().max(MAX_REPORT_TEXT),
-      offered: z.literal(true).optional(),
-      nativeReceipt: z.literal(true).optional(),
-      returnWorkId: uuid.optional(),
-      mergedIds: z.array(uuid).max(MAX_MERGED_REPORT_IDS).optional(),
-    }),
-  )
-  .max(MAX_QUEUED_REPORTS);
+const reportEntrySchema = z.object({
+  id: uuid,
+  text: z.string().max(MAX_REPORT_TEXT),
+  offered: z.literal(true).optional(),
+  nativeReceipt: z.literal(true).optional(),
+  returnWorkId: uuid.optional(),
+  mergedIds: z.array(uuid).max(MAX_MERGED_REPORT_IDS).optional(),
+});
+const ledgerQueueSchema = z.array(reportEntrySchema);
+export const reportQueueSchema = ledgerQueueSchema.max(MAX_QUEUED_REPORTS);
 export const reportReceiptsSchema = z
   .array(z.object({ id: uuid, merged: z.boolean() }))
   .max(MAX_REPORT_RECEIPTS);
@@ -102,33 +100,43 @@ export class ClaudeBridgeReportStore {
   queue(bindingId: string, sessionId: string): QueuedReport[] {
     const cached = this.#queues.get(bindingId);
     if (cached) return cached;
+    // Compatibility: Import the old per-binding queue and acknowledgements together.
+    const queueFile = this.#queueFile(bindingId);
+    const receiptFile = this.#receiptFile(bindingId);
+    for (const file of [queueFile, receiptFile]) privatePath(file);
+    const hasQueueFile = !!lstatSync(queueFile, { throwIfNoEntry: false });
+    const hasReceiptFile = !!lstatSync(receiptFile, { throwIfNoEntry: false });
     const reports = writeClaudeReportLedger(this.dataDir, (database) => {
       const row = database
         .prepare("SELECT record FROM claude_terminal_report_queues WHERE binding_id=?")
         .get(bindingId);
-      if (typeof row?.record === "string") return reportQueueSchema.parse(JSON.parse(row.record));
-
-      // Compatibility: Import the old per-binding queue and acknowledgements together.
-      // The old format also used acknowledgements to clear transfers, so only admission survives.
-      const queueFile = this.#queueFile(bindingId);
-      const receiptFile = this.#receiptFile(bindingId);
-      for (const file of [queueFile, receiptFile]) privatePath(file);
-      const waiting = existsSync(queueFile)
+      const retained =
+        typeof row?.record === "string" ? ledgerQueueSchema.parse(JSON.parse(row.record)) : [];
+      if (row && !hasQueueFile && !hasReceiptFile) return retained;
+      const waiting = hasQueueFile
         ? reportQueueSchema.parse(readPrivateBridgeJson(queueFile, MAX_REPORT_FILE_BYTES))
         : [];
-      const acknowledged = existsSync(receiptFile)
+      const acknowledged = hasReceiptFile
         ? reportReceiptsSchema.parse(
             readPrivateBridgeJson(receiptFile, MAX_REPORT_RECEIPTS * 64 + 2),
           )
         : [];
-      const delivered = new Set(acknowledged.map(({ id }) => id));
-      for (const { id, merged } of acknowledged)
-        rememberClaudeReportAdmission(database, sessionId, id, merged);
-      const pending = waiting.filter(({ id }) => !delivered.has(id));
-      for (const report of pending) rememberBatch(database, sessionId, report);
-      this.#writeQueue(database, bindingId, pending);
-      return pending;
+      const recovered = recoverTerminalReportQueue(
+        database,
+        sessionId,
+        retained,
+        waiting,
+        acknowledged,
+      );
+      // Admit the bounded older file in full even if the ledger already has a full queue.
+      // New queue writes keep the ordinary limit, and terminal offers remain paged.
+      this.#writeQueue(database, bindingId, recovered);
+      return recovered;
     });
+    // The older host checks receipts before dispatch. Remove the queue before the receipts,
+    // and do not offer or cache these reports until both old copies are gone.
+    if (hasQueueFile) rmSync(queueFile, { force: true });
+    if (hasReceiptFile) rmSync(receiptFile, { force: true });
     this.#queues.set(bindingId, reports);
     return reports;
   }
@@ -292,6 +300,107 @@ export class ClaudeBridgeReportStore {
       rmSync(file, { force: true });
     }
   }
+}
+
+function reportIds(report: QueuedReport): string[] {
+  return [report.id, ...(report.mergedIds ?? [])];
+}
+
+function recoveredReportExtends(prefix: QueuedReport, current: QueuedReport): boolean {
+  const prefixIds = prefix.mergedIds ?? [];
+  const currentIds = current.mergedIds ?? [];
+  if (!prefixIds.every((id, index) => id === currentIds[index])) return false;
+  if (prefixIds.length === currentIds.length) return prefix.text === current.text;
+  return (
+    !prefix.offered &&
+    !prefix.returnWorkId &&
+    !current.returnWorkId &&
+    current.text.startsWith(`${prefix.text}\n\n`)
+  );
+}
+
+function reconcileRecoveredReport(retained: QueuedReport, incoming: QueuedReport): QueuedReport {
+  if (
+    (retained.returnWorkId &&
+      incoming.returnWorkId &&
+      retained.returnWorkId !== incoming.returnWorkId) ||
+    (retained.offered && incoming.offered && retained.nativeReceipt !== incoming.nativeReceipt)
+  )
+    throw new Error("report-queue-evidence-conflict");
+  const report = recoveredReportExtends(retained, incoming)
+    ? incoming
+    : recoveredReportExtends(incoming, retained)
+      ? retained
+      : undefined;
+  if (!report) throw new Error("report-queue-evidence-conflict");
+  const returnWorkId = retained.returnWorkId ?? incoming.returnWorkId;
+  return {
+    ...report,
+    ...(retained.offered || incoming.offered ? { offered: true } : {}),
+    ...(retained.nativeReceipt || incoming.nativeReceipt ? { nativeReceipt: true } : {}),
+    ...(returnWorkId && { returnWorkId }),
+  };
+}
+
+function recoverTerminalReportQueue(
+  database: DatabaseSync,
+  sessionId: string,
+  retained: QueuedReport[],
+  waiting: QueuedReport[],
+  acknowledged: z.infer<typeof reportReceiptsSchema>,
+): QueuedReport[] {
+  const acknowledgedIds = new Set(acknowledged.map(({ id }) => id));
+  // Older receipts were also written when a batch was handed to the managed queue.
+  // They mask that previous copy and preserve admission, with no native delivery proof.
+  for (const { id, merged } of acknowledged)
+    rememberClaudeReportAdmission(database, sessionId, id, merged);
+  for (const report of waiting) {
+    if (acknowledgedIds.has(report.id)) for (const id of reportIds(report)) acknowledgedIds.add(id);
+  }
+  const alreadySettled = (report: QueuedReport, settled: (id: string) => boolean) => {
+    const ids = reportIds(report);
+    const known = ids.filter(settled);
+    if (known.length === 0) return false;
+    // A v1 batch has no per-message lengths. A partial acknowledgement cannot strip
+    // part of its text without possibly delivering an already taken member again.
+    if (known.length !== ids.length) throw new Error("report-queue-evidence-conflict");
+    return true;
+  };
+  const queue = retained.filter(
+    (report) => !alreadySettled(report, (id) => acknowledgedIds.has(id)),
+  );
+  const positions = new Map<string, number>();
+  const register = (report: QueuedReport, index: number) => {
+    const ids = reportIds(report);
+    if (new Set(ids).size !== ids.length) throw new Error("report-queue-evidence-conflict");
+    for (const id of ids) {
+      const prior = positions.get(id);
+      if (prior !== undefined && prior !== index) throw new Error("report-queue-evidence-conflict");
+      positions.set(id, index);
+    }
+  };
+  queue.forEach(register);
+  const imports = waiting.length ? readClaudeTerminalReportImports(database, sessionId) : undefined;
+  for (const report of waiting) {
+    rememberBatch(database, sessionId, report);
+    if (
+      alreadySettled(
+        report,
+        (id) =>
+          acknowledgedIds.has(id) ||
+          claudeTerminalReportReplayFence(database, sessionId, id) !== undefined,
+      ) ||
+      matchesManagedReportImport(report, imports)
+    )
+      continue;
+    const index = positions.get(report.id) ?? queue.length;
+    const existing = queue[index];
+    if (existing && existing.id !== report.id) throw new Error("report-queue-evidence-conflict");
+    const merged = existing ? reconcileRecoveredReport(existing, report) : report;
+    register(merged, index);
+    queue[index] = merged;
+  }
+  return queue;
 }
 
 function matchesManagedReportImport(

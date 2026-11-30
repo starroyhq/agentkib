@@ -18,6 +18,8 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+For a Claude Code turn managed by AgentKib, the running desktop version prepares continuation before quit or update. It can continue a long session when it verifies the interrupted turn and the transcript. If the process stopped but AgentKib cannot verify continuation, Home offers to open the session and the Project Agent receives the interruption result. When upgrading from a version without this check, let active turns finish before installing the update.
+
 ### Claude queues when upgrading from 0.37.2 or earlier
 
 When the upgraded host first opens a Claude queue that was paused by the system, Worker reports can proceed once the host can safely send them. User-queued messages less than 24 hours old can proceed too. Messages queued 24 hours ago or longer, or with an unverified queue time, stay paused and keep their original text. Choose **Resume** next to **Queue paused** when you are ready to send them. AgentKib checks the queue age only during this migration. Existing manual pauses still apply.
@@ -60,6 +62,8 @@ If an update fails, record the installed version, target version, operating syst
 AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更早版本升级时，请先手动安装较新的官方包；之后受支持的版本可以使用上述更新方式。
 
 项目只主动支持最新正式版本。跨越多个版本或测试 Preview 包前，请备份 AgentKib 应用数据目录。不要把隔离的 `ai.agentkib.dev` 开发数据复制或合并到正式版 `ai.agentkib` 目录。
+
+托管 Claude Code 轮次由退出或更新前正在运行的桌面版本准备续跑。能核实被中断的轮次和转录时，长会话也可续跑。已经停下但无法核实续跑时，首页会提供打开会话的入口，项目 Agent 会收到中断结果。从尚无这项检查的版本升级时，请等当前轮次结束后再安装更新。
 
 ### 从 0.37.2 或更早版本升级时的 Claude 队列
 

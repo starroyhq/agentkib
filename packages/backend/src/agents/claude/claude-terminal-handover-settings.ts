@@ -43,7 +43,7 @@ export async function proveClaudeHandoverSettings(
     confirm: () => {
       const after = resume();
       if (after.version !== before.version) throw new Error("claude-session-fingerprint-changed");
-      return after.fingerprint;
+      return { fingerprint: after.fingerprint, terminalHandoverTranscript: after.transcript };
     },
   };
 }

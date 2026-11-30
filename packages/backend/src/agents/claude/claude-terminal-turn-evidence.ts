@@ -17,6 +17,8 @@ export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
 // tail. Read at most 16 MiB in 64 KiB blocks and wait at most one second for
 // the proof. Leave display, delivery and completion evidence on the 4 MiB tail.
 const MAX_CLAUDE_MODEL_LOOKBACK_BYTES = 16 * 1024 * 1024;
+// Limit one synchronous decode and JSON parse independently of the lookback and its deadline.
+const MAX_CLAUDE_MODEL_RECORD_BYTES = 512 * 1024;
 const CLAUDE_MODEL_LOOKBACK_MS = 1_000;
 const MAX_CACHED_TURNS = 32;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,11 +53,17 @@ export async function* completeClaudeTail(
   size: number,
   {
     maxBytes = MAX_CLAUDE_TAIL_BYTES,
+    maxLineBytes = Number.POSITIVE_INFINITY,
     checkBudget,
-  }: { maxBytes?: number; checkBudget?: () => void } = {},
+  }: { maxBytes?: number; maxLineBytes?: number; checkBudget?: () => void } = {},
 ): AsyncGenerator<Buffer> {
   const floor = Math.max(0, size - maxBytes);
   let fragments: Buffer[] = [];
+  let fragmentBytes = 0;
+  const checkLine = (bytes: number) => {
+    // An unread row may be a newer prompt or a required ancestor. Abandon the proof.
+    if (bytes > maxLineBytes) throw new RangeError("Claude transcript line exceeds read budget");
+  };
   for (let end = size; end > floor;) {
     const start = Math.max(
       floor,
@@ -83,13 +91,20 @@ export async function* completeClaudeTail(
       const newline = block.lastIndexOf(10, boundary - 1);
       if (newline < 0) break;
       const line = block.subarray(newline + 1, boundary);
-      yield fragments.length ? Buffer.concat([line, ...fragments.reverse()]) : line;
+      const lineBytes = line.length + fragmentBytes;
+      checkLine(lineBytes);
+      yield fragments.length ? Buffer.concat([line, ...fragments.reverse()], lineBytes) : line;
       fragments = [];
+      fragmentBytes = 0;
       boundary = newline;
     }
-    if (boundary) fragments.push(block.subarray(0, boundary));
+    if (boundary) {
+      fragmentBytes += boundary;
+      checkLine(fragmentBytes);
+      fragments.push(block.subarray(0, boundary));
+    }
     // Drop a line cut by the tail budget. Only byte zero gives the first line a boundary.
-    if (start === 0 && fragments.length) yield Buffer.concat(fragments.reverse());
+    if (start === 0 && fragments.length) yield Buffer.concat(fragments.reverse(), fragmentBytes);
     end = start;
   }
 }
@@ -417,7 +432,11 @@ export function readClaudeTerminalMainModel(transcript: string, nativeId: string
   return readClaudeModelBeforeDeadline(transcript, (log, version, checkBudget) => {
     const size = Number(version.size);
     return latestMainModel(
-      completeClaudeTail(log, size, { maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES, checkBudget }),
+      completeClaudeTail(log, size, {
+        maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+        checkBudget,
+      }),
       nativeId,
       size <= MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
     );
@@ -442,7 +461,10 @@ export function readClaudeManagedCompletionModel(
 ) {
   return readClaudeModelBeforeDeadline(transcript, async (log, version, checkBudget) => {
     const turn = await latestTurn(
-      completeClaudeTail(log, Number(version.size), { checkBudget }),
+      completeClaudeTail(log, Number(version.size), {
+        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+        checkBudget,
+      }),
       nativeId,
       { managed: true, readModel: true },
     );

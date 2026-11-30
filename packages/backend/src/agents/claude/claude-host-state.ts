@@ -41,6 +41,11 @@ import {
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
 import { claudeTurnTokens } from "./claude-context-usage";
+import {
+  acceptNativeHandoverModel,
+  beginNativeHandoverModel,
+  type NativeHandoverModelState,
+} from "./claude-handover-model-state";
 import { z } from "zod";
 
 const localTitleRequest = z.strictObject({
@@ -156,8 +161,7 @@ export type ClaudeHostState = {
   /** An AgentKib-only title, distinct from the title synced to Claude Code. */
   localTitle?: string;
   settings: ClaudeSettings;
-  /** Null until a native-resumed turn proves its model. Omitted for other model policies. */
-  nativeHandoverModel?: string | null;
+  nativeHandoverModel?: NativeHandoverModelState;
   lastConfirmedOptions?: {
     options: Omit<ClaudeRunnerOptionsSnapshot, "settingsAcknowledged">;
     selection: ClaudeSettings;
@@ -937,8 +941,7 @@ export class ClaudeHostStateStore {
       throw new Error("claude-terminal-report-owner-unavailable");
     return this.update(sessionId, (state, database) => {
       state.settings = settings;
-      if (settings.model) delete state.nativeHandoverModel;
-      else state.nativeHandoverModel = null;
+      beginNativeHandoverModel(state);
       delete state.lastConfirmedOptions;
       if (state.reason === "released") clearClaudeSchedulePause(state);
       if (continuation && !state.work.some((work) => work.id === continuation.id)) {
@@ -1003,15 +1006,10 @@ export class ClaudeHostStateStore {
     });
   }
 
-  confirmNativeHandoverModel(sessionId: string, model: string): boolean {
+  confirmNativeHandoverModel(sessionId: string, generation: number, turnId: string, model: string) {
     return this.#transaction(
       sessionId,
-      (state) => {
-        if (state.nativeHandoverModel !== null || state.settings.model) return false;
-        state.nativeHandoverModel = model;
-        state.revision++;
-        return true;
-      },
+      (state) => acceptNativeHandoverModel(state, generation, turnId, model),
       (confirmed) => confirmed,
     );
   }

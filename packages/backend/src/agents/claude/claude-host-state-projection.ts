@@ -1,5 +1,11 @@
-import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import {
+  claudeModelOption,
+  isClaudePermissionMode,
+  REMOTE_ERROR_CODES,
+} from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
+import { displayNativeHandoverModel } from "./claude-handover-model-state";
+import { claudeEffortNeedsModel } from "./claude-runner-options";
 import type {
   ClaudeManagedRunnerProcess,
   ClaudeObservedPermissionMode,
@@ -106,6 +112,28 @@ export function verifyClaudeCatalogSelection(
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
 
+export function assertClaudeEffortSelection(value: Record<string, unknown>, host: ClaudeHostState) {
+  if (
+    value.effort !== undefined &&
+    claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model) &&
+    value.model === undefined
+  )
+    throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
+}
+
+export function projectClaudeWritableEffort(
+  mutable: boolean,
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  host: ClaudeHostState,
+) {
+  if (
+    mutable &&
+    claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model)
+  )
+    return { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed };
+  return { available: mutable && models.some((model) => model.supportedEffortLevels?.length) };
+}
+
 export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["models"]) {
   return models.map(({ value, displayName, resolvedModel, supportedEffortLevels }) => ({
     id: value,
@@ -134,12 +162,8 @@ export function projectClaudeCurrentSettings(
   observed?: ClaudeRunnerOptionsSnapshot["settings"],
 ): ClaudeRunnerOptionsSnapshot["settings"] {
   const current = observed ?? { model: null, effort: null, permissionMode: null };
-  if (host.settings.model || host.nativeHandoverModel === undefined) return current;
-  return {
-    ...current,
-    model: host.nativeHandoverModel,
-    effort: host.nativeHandoverModel === null ? null : current.effort,
-  };
+  const nativeModel = displayNativeHandoverModel(host);
+  return nativeModel === undefined ? current : { ...current, model: nativeModel, effort: null };
 }
 
 export function rememberClaudeConfirmedOptions(
@@ -178,7 +202,7 @@ export function projectManagedClaudeSettings(
   const observed = runner?.optionsSnapshot;
   const options = observed?.settingsAcknowledged ? observed : host.lastConfirmedOptions?.options;
   const confirmed =
-    (host.nativeHandoverModel !== null || !!host.settings.model) &&
+    displayNativeHandoverModel(host) !== null &&
     status !== "outcome-unknown" &&
     (!runner?.hasWorker || observed?.settingsAcknowledged) &&
     options !== undefined &&

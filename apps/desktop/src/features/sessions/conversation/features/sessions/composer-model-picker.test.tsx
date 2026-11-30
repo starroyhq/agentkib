@@ -305,6 +305,26 @@ describe("composer model picker", () => {
     expect(props.onChange).not.toHaveBeenCalled();
   });
 
+  it("greys out history-only effort while still allowing the displayed model to be selected", async () => {
+    props.selection = { modelId: "sol" };
+    props.settings!.current = { modelId: "sol" };
+    props.settings!.selected = {};
+    props.settings!.writable.effort = { available: false, reason: "native-model-unconfirmed" };
+    props.effortDefault = true;
+    props.clearEffort = true;
+    render(<ComposerModelPicker {...props} />);
+    const models = await openModels();
+    const displayed = within(models).getByRole("button", { name: "GPT Sol" });
+    expect(displayed).toBeEnabled();
+    fireEvent.click(displayed);
+    await waitFor(() => expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ model: "sol" }));
+    const picker = await screen.findByRole("dialog");
+    const slider = within(picker).getByRole("slider", { name: copy.chooseEffort });
+    expect(slider).toBeDisabled();
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(props.onChange).toHaveBeenCalledOnce();
+  });
+
   it("supports keyboard selection and Escape dismissal without an extra save", async () => {
     const user = userEvent.setup();
     render(<ComposerModelPicker {...props} />);

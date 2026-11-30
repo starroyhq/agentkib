@@ -28,6 +28,7 @@ import {
   observeManagedCommandResolutions,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -1631,6 +1632,7 @@ describe.skipIf(process.platform !== "darwin")(
             unprovedModel ||
             scenario === "opened after a long terminal turn and later resumed in the terminal";
           const selectedModel = unprovedModel ? "selected-fixture-model" : "loopback-model";
+          const resumedModel = "proved-continuation-model";
           if (longTerminalTurn) {
             const baseline = "One terminal delegation before exit";
             const sent = send(baseline);
@@ -1766,8 +1768,21 @@ describe.skipIf(process.platform !== "darwin")(
                   initialize: {
                     current_permission_mode: "plan",
                     models: [
-                      { value: "fixture-model", displayName: "Fixture default" },
-                      { value: selectedModel, displayName: "Explicit choice" },
+                      {
+                        value: "fixture-model",
+                        displayName: "Fixture default",
+                        supportedEffortLevels: ["low", "high"],
+                      },
+                      {
+                        value: resumedModel,
+                        displayName: "Historical actual",
+                        supportedEffortLevels: ["high", "max"],
+                      },
+                      {
+                        value: selectedModel,
+                        displayName: "Explicit choice",
+                        supportedEffortLevels: ["high", "max"],
+                      },
                     ],
                   },
                 },
@@ -1786,7 +1801,11 @@ describe.skipIf(process.platform !== "darwin")(
               });
               if (!nativeModelResume) {
                 expect(
-                  await call("worker_settings", { ...target, modelId: selectedModel }),
+                  await call("worker_settings", {
+                    ...target,
+                    modelId: selectedModel,
+                    reasoningEffort: "max",
+                  }),
                 ).toMatchObject({ accepted: true });
                 expect(await call("worker_settings", target)).toMatchObject({
                   settings: { model: { id: selectedModel } },
@@ -1845,56 +1864,116 @@ describe.skipIf(process.platform !== "darwin")(
             await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
               subscriptionId: finishSubscription!.subscriptionId,
             });
-            // Native startup and live output reported the fixture default, but it has not
-            // produced any main-thread transcript evidence for the newly hosted turn yet.
-            await expectUnknownModel();
+            // A stable, completed turn with no native reply proof must not enumerate other sessions.
+            const enumerate = vi.spyOn(ClaudeSessions.prototype, "list");
+            try {
+              for (let i = 0; i < 4; i++) {
+                const [active, settings] = await Promise.all([
+                  claude("live", { sessionId }),
+                  claude("settings-state", { sessionId }),
+                ]);
+                expect(active).toMatchObject({ model: null });
+                expect(settings).toMatchObject({ current: { model: null } });
+              }
+              expect(enumerate.mock.calls.filter(([scope]) => scope === null)).toEqual([]);
+            } finally {
+              enumerate.mockRestore();
+            }
 
-            const resumedModel = "proved-continuation-model";
-            const parentUuid = JSON.parse(sourceBytes.slice(0, sourceBytes.indexOf("\n"))).uuid;
-            const replyId = randomUUID();
-            const written = [
-              {
-                type: "user",
-                uuid: input.uuid,
-                parentUuid,
-                message: input.message,
-              },
-              {
-                type: "assistant",
-                uuid: replyId,
-                parentUuid: input.uuid,
-                message: {
-                  role: "assistant",
-                  model: resumedModel,
-                  stop_reason: "end_turn",
-                  content: [{ type: "text", text: "Synthetic hosted reply" }],
+            let parentUuid = JSON.parse(sourceBytes.slice(0, sourceBytes.indexOf("\n"))).uuid;
+            const appendProof = (input: { uuid: string; message: unknown }, model: string) => {
+              const replyId = randomUUID();
+              const endId = randomUUID();
+              const written = [
+                { type: "user", uuid: input.uuid, parentUuid, message: input.message },
+                {
+                  type: "assistant",
+                  uuid: replyId,
+                  parentUuid: input.uuid,
+                  message: {
+                    role: "assistant",
+                    model,
+                    stop_reason: "end_turn",
+                    content: [{ type: "text", text: "Synthetic hosted reply" }],
+                  },
                 },
-              },
-              {
-                type: "system",
-                subtype: "turn_duration",
-                uuid: randomUUID(),
-                parentUuid: replyId,
-                durationMs: 1200,
-              },
-            ]
-              .map(
-                (row) =>
-                  JSON.stringify({
-                    sessionId: nativeId,
-                    cwd: workspace,
-                    entrypoint: "sdk-cli",
-                    timestamp: "2026-10-16T00:03:00Z",
-                    ...row,
-                  }) + "\n",
-              )
-              .join("");
-            appendFileSync(source, written);
-            sourceBytes += written;
-            const settings = await http(`/managed/settings?sessionId=${sessionId}`);
+                {
+                  type: "system",
+                  subtype: "turn_duration",
+                  uuid: endId,
+                  parentUuid: replyId,
+                  durationMs: 1200,
+                },
+              ]
+                .map(
+                  (row) =>
+                    JSON.stringify({
+                      sessionId: nativeId,
+                      cwd: workspace,
+                      entrypoint: "sdk-cli",
+                      timestamp: "2026-10-16T00:03:00Z",
+                      ...row,
+                    }) + "\n",
+                )
+                .join("");
+              appendFileSync(source, written);
+              sourceBytes += written;
+              parentUuid = replyId;
+            };
+            const readSettings = () => http(`/managed/settings?sessionId=${sessionId}`);
+            const changeSettings = async (fields: Record<string, unknown>) => {
+              const current = await live();
+              return claude("settings", {
+                sessionId,
+                requestId: randomUUID(),
+                runtimeBootId: current.runtimeBootId,
+                expectedRevision: current.revision,
+                experimentalEnabled: true,
+                ...fields,
+              });
+            };
+            const completeWorkerTurn = async (text: string) => {
+              const before = (await live()).turnId;
+              const subscription = await rpc<SessionSubscription>(
+                RUNTIME_METHODS.sessionsSubscribe,
+                { sessionId },
+              );
+              const settled = Promise.withResolvers<SessionStreamEvent>();
+              onSessionEvent = (event) => {
+                if (
+                  event.subscriptionId === subscription.subscriptionId &&
+                  event.type === "state" &&
+                  event.payload.lastOutcome === "succeeded" &&
+                  event.payload.turnId !== before
+                )
+                  settled.resolve(event);
+              };
+              try {
+                expect(await send(text)).toMatchObject({ accepted: true });
+                const inputs = cli
+                  .frames()
+                  .filter((frame) => frame.type === "user" && frame.message.content === text);
+                expect(inputs).toHaveLength(1);
+                expect((await settled.promise).payload.turnId).toBe(inputs[0].uuid);
+                return inputs[0];
+              } finally {
+                onSessionEvent = undefined;
+                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+                  subscriptionId: subscription.subscriptionId,
+                });
+              }
+            };
+
+            appendProof(input, resumedModel);
+            const settings = await readSettings();
             expect(settings).toMatchObject({
               status: 200,
-              body: { current: { modelId: resumedModel } },
+              body: {
+                current: { modelId: resumedModel },
+                writable: {
+                  effort: { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed },
+                },
+              },
             });
             expect(settings.body).not.toHaveProperty("selected.modelId");
             const resumedLive = await live();
@@ -1904,8 +1983,84 @@ describe.skipIf(process.platform !== "darwin")(
               resumedLive.runtimeBootId,
             );
             expect(host.read(sessionId).settings.model).toBeUndefined();
+            expect(await call("worker_settings", target)).toMatchObject({
+              settings: { model: { id: resumedModel }, reasoningEffort: null },
+              writable: { reasoningEffort: false, modelId: true },
+            });
+            expect(
+              await call("worker_settings", { ...target, reasoningEffort: "max" }),
+            ).toMatchObject({
+              accepted: false,
+              reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
+            });
+            expect(await changeSettings({ effort: "max" })).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
+            });
+            expect(
+              cli.frames().some(({ request }) => request?.subtype === "apply_flag_settings"),
+            ).toBe(false);
+
+            expect(
+              await call("worker_settings", {
+                ...target,
+                modelId: selectedModel,
+                reasoningEffort: "max",
+              }),
+            ).toMatchObject({ accepted: true });
+            expect(await readSettings()).toMatchObject({
+              body: { selected: { modelId: selectedModel, effort: "max" } },
+            });
+            const explicitInput = await completeWorkerTurn(
+              "One delegation using the selected model",
+            );
+            appendProof(explicitInput, selectedModel);
+            expect(cli.frames()).toContainEqual(
+              expect.objectContaining({
+                args: expect.arrayContaining([
+                  `--resume=${nativeId}`,
+                  "--model",
+                  selectedModel,
+                  "--effort",
+                  "max",
+                ]),
+              }),
+            );
+
+            expect(await changeSettings({ resetDefaults: true })).toMatchObject({ accepted: true });
+            await expectUnknownModel();
+            expect(await live()).toMatchObject({ model: null });
+            expect(host.read(sessionId).nativeHandoverModel).toMatchObject({
+              baselineTurnId: explicitInput.uuid,
+            });
+            const finalNativeModel = "next-native-default-model";
+            const finalInput = await completeWorkerTurn(
+              "One delegation after restoring native settings",
+            );
+            const resumedProcesses = cli
+              .frames()
+              .filter(
+                ({ args }) =>
+                  args?.includes(`--resume=${nativeId}`) &&
+                  !args.includes("--no-session-persistence"),
+              );
+            expect(resumedProcesses.length).toBeGreaterThanOrEqual(2);
+            expect(
+              resumedProcesses
+                .at(-1)
+                ?.args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
+            ).toBe(false);
+            await expectUnknownModel();
+            appendProof(finalInput, finalNativeModel);
+            expect(await readSettings()).toMatchObject({
+              body: { current: { modelId: finalNativeModel } },
+            });
+            expect(host.read(sessionId).settings.model).toBeUndefined();
           } else {
             expect(launch?.args).toEqual(expect.arrayContaining(["--model", selectedModel]));
+            if (unprovedModel)
+              expect(launch?.args).toEqual(expect.arrayContaining(["--effort", "max"]));
           }
           const switchDuringRead =
             scenario === "opened after terminal exit and resumed during a Worker live read";

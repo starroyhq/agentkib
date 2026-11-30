@@ -254,7 +254,10 @@ it("withholds the model when the earlier main chain is outside the bounded backr
   write(
     user,
     reply,
-    { type: "api-request-blob", data: "a".repeat(16 * 1024 * 1024) },
+    ...Array.from({ length: 256 }, () => ({
+      type: "api-request-blob",
+      data: "a".repeat(64 * 1024),
+    })),
     marker,
     next,
     answer(next.uuid, { model: "claude-fable-5-2" }),
@@ -278,6 +281,74 @@ it("withholds the model when the earlier main chain is outside the bounded backr
   expect(totalBytes).toBe(16 * 1024 * 1024);
   expect(totalBytes).toBeLessThan(statSync(transcript).size);
   expect(largestBlock).toBe(64 * 1024);
+});
+
+it.each([
+  ["terminal", 16_462_893],
+  ["managed", 3 * 1024 * 1024],
+] as const)(
+  "abandons a valid oversized %s model record before assembling it",
+  async (mode, size) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { transcript, sessionId, prompt, answer, end, write } = fixture();
+    const user = { ...prompt(), entrypoint: "sdk-cli" };
+    const reply = {
+      ...answer(user.uuid, {
+        model: "claude-fable-5-2",
+        content: [{ type: "text", text: "x".repeat(size) }],
+      }),
+      entrypoint: "sdk-cli",
+    };
+    write(user, reply, end(reply.uuid));
+    if (mode === "managed") {
+      // The byte budget is specific to model evidence. The same record still proves completion.
+      await expect(readClaudeManagedCompletion(transcript, sessionId, user.uuid)).resolves.toEqual(
+        expect.objectContaining({ size: BigInt(statSync(transcript).size) }),
+      );
+    }
+    const open = sessionLog.openSessionLog;
+    let bytesRead = 0;
+    vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+      const log = await open(path);
+      return {
+        ...log,
+        readCurrent: async (...args) => {
+          const result = await log.readCurrent(...args);
+          bytesRead += result.bytesRead;
+          return result;
+        },
+      };
+    });
+    const model =
+      mode === "terminal"
+        ? readClaudeTerminalMainModel(transcript, sessionId)
+        : readClaudeManagedCompletionModel(transcript, sessionId, user.uuid);
+    await expect(model).resolves.toBeUndefined();
+    expect(bytesRead).toBeLessThanOrEqual((512 + 2 * 64) * 1024);
+  },
+);
+
+it("does not inherit a previous model past a valid oversized newer prompt", async () => {
+  const { transcript, sessionId, prompt, answer, end, write } = fixture();
+  const user = { ...prompt(), entrypoint: "sdk-cli" };
+  const reply = { ...answer(user.uuid, { model: "claude-fable-5-2" }), entrypoint: "sdk-cli" };
+  const later = {
+    ...prompt(reply.uuid),
+    entrypoint: "sdk-cli",
+    message: { role: "user", content: [{ type: "text", text: "x".repeat(640 * 1024) }] },
+  };
+  write(user, reply, end(reply.uuid));
+  await expect(readClaudeTerminalMainModel(transcript, sessionId)).resolves.toBe(
+    "claude-fable-5-2",
+  );
+  await expect(readClaudeManagedCompletionModel(transcript, sessionId, user.uuid)).resolves.toEqual(
+    expect.objectContaining({ model: "claude-fable-5-2" }),
+  );
+  write(user, reply, end(reply.uuid), later);
+  await expect(readClaudeTerminalMainModel(transcript, sessionId)).resolves.toBeUndefined();
+  await expect(
+    readClaudeManagedCompletionModel(transcript, sessionId, user.uuid),
+  ).resolves.toBeUndefined();
 });
 
 it.each(["terminal", "managed"] as const)(

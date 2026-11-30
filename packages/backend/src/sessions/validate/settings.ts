@@ -117,7 +117,16 @@ export function validateProviderSettings(
       ? state.models?.find((item) => item.resolvedModel === effectiveModel)
       : undefined);
   if (effort !== undefined) {
-    ensureWritable("effort");
+    const effortField = writable?.effort;
+    if (
+      effortField &&
+      typeof effortField === "object" &&
+      (effortField as { reason?: unknown }).reason === REMOTE_ERROR_CODES.nativeModelUnconfirmed
+    ) {
+      if (!model) throw new ControlValidationError(409, REMOTE_ERROR_CODES.nativeModelUnconfirmed);
+    } else {
+      ensureWritable("effort");
+    }
     if (effort !== null && !selectedModel?.efforts?.includes(effort))
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedEffort);
     params.effort = effort;

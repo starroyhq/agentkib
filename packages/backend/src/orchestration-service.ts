@@ -57,6 +57,12 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import {
+  canRecoverWorkerTaskTerminal,
+  interruptedTaskReports,
+  workerTaskTerminalKey,
+  workerTaskUnknownKey,
+} from "./orchestration-worker-task-recovery";
+import {
   bounded,
   delegatedApproval,
   waitingItems,
@@ -155,6 +161,7 @@ export type LaneEndedTurn = {
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
+  taskTurnId?: string;
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
@@ -374,6 +381,7 @@ export class OrchestrationService {
   #closed = false;
   #catchUp: ReturnType<typeof setInterval> | undefined;
   #catchingUp: Promise<void> | undefined;
+  #missingTerminalSamples = new Map<string, number>();
 
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<
@@ -1040,7 +1048,13 @@ export class OrchestrationService {
     this.registry.updateReports(assignment.leadId, (lead, keys) => {
       const lane = lead.lanes.find((item) => item.id === assignment.laneId);
       const key = `quit:${turnId}`;
-      if (!lane || !this.#inAssignedWorkspace(lane) || !keys.remember(lane, key)) return;
+      if (!lane || !this.#inAssignedWorkspace(lane) || keys.has(lane, key)) return;
+      const tasks = keys
+        .taskSources(lane, turnId)
+        .map(({ requestId }) => workerTaskTerminalKey(requestId));
+      if (tasks.some((task) => keys.has(lane, task))) return;
+      keys.remember(lane, key);
+      for (const task of tasks) keys.rememberDurable(lane, task);
       // The quit status supersedes the generic cancelled-turn report. Persist the status
       // before QuitWork marks this interruption reported in its journal.
       keys.remember(lane, turnId);
@@ -1077,6 +1091,8 @@ export class OrchestrationService {
   }
 
   async #scanWorkers(now: number): Promise<void> {
+    const previousSamples = this.#missingTerminalSamples;
+    this.#missingTerminalSamples = new Map();
     try {
       await recoverWorkerRestartLeases(
         this.registry.dataDir,
@@ -1093,6 +1109,10 @@ export class OrchestrationService {
         if (!this.#enabledLead(lead.sessionId)) continue;
         const reports: LaneReport[] = [];
         const observations: WorkerObservation[] = [];
+        const recoveries: Array<{
+          lane: Lane;
+          reports: LaneReport[];
+        }> = [];
         for (const lane of lead.lanes) {
           if (!this.#inAssignedWorkspace(lane)) {
             this.#workerWatch.delete(lane.id);
@@ -1111,12 +1131,18 @@ export class OrchestrationService {
           let reported: Set<string>;
           const started = performance.now();
           try {
+            const tasks =
+              workerStatus(live) === "idle" && this.lanes.endedTurns
+                ? this.registry.unreportedStartedTasks(lead.sessionId, lane.id)
+                : [];
             turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
             reported = this.registry.reportedKeys(
               lead,
               lane,
               turns.map(({ turnId }) => turnId),
             );
+            const missing = interruptedTaskReports(lane, tasks, turns, now);
+            if (missing.length) recoveries.push({ lane, reports: missing });
           } catch (error) {
             traceWorkerFailure(
               "worker-turn-scan",
@@ -1162,7 +1188,7 @@ export class OrchestrationService {
               skipEmpty,
             );
             if (report && !this.isUpgradeInterruption(lane.sessionId, turn.turnId))
-              reports.push(report);
+              reports.push({ ...report, taskTurnId: turn.taskTurnId });
           }
         }
         if (this.#closed) return;
@@ -1205,6 +1231,24 @@ export class OrchestrationService {
           reports.filter(({ laneId }) => allowed.has(laneId)),
           now,
         );
+        for (const { lane, reports } of recoveries) {
+          const latest = await this.#state(lane.sessionId);
+          if (this.#closed) return;
+          if (canRecoverWorkerTaskTerminal(latest) && this.#inAssignedWorkspace(lane, latest)) {
+            const checkedAt = Date.now();
+            this.#reportBatch(
+              lead.sessionId,
+              reports.filter(({ missingTerminalTask, turnKeys }) => {
+                if (this.isUpgradeInterruption(lane.sessionId, turnKeys![0]!)) return false;
+                const key = `${lane.id}:${missingTerminalTask}`;
+                const since = previousSamples.get(key) ?? checkedAt;
+                this.#missingTerminalSamples.set(key, since);
+                return checkedAt - since >= CATCH_UP_GRACE_MS;
+              }),
+              now,
+            );
+          }
+        }
         await this.#checkReportRecovery(lead.sessionId);
         await this.#maybeAutoAdoptTerminalLead(lead, observations);
         this.#kickReports(lead.sessionId, now);
@@ -1562,7 +1606,7 @@ export class OrchestrationService {
           const turnKeys =
             report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
           if (turnKeys?.some((key) => keys.has(lane, key))) {
-            keys.rememberTurn(lane, turnKeys);
+            if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
             continue;
           }
           if (keys.has(lane, report.key)) continue;
@@ -1600,26 +1644,43 @@ export class OrchestrationService {
         }
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
-          const { laneId, key, text, reply, occurredAt, meta, turnKeys } = report;
+          const {
+            laneId,
+            key,
+            text,
+            reply,
+            occurredAt,
+            meta,
+            turnKeys,
+            taskTurnId,
+            missingTerminalTask,
+          } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
           const turnId = turnKeys?.[0];
-          if (
+          const attributedTurn = taskTurnId ?? turnId;
+          const taskRequests = attributedTurn
+            ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)
+            : [];
+          const terminalKeys = taskRequests.map(workerTaskTerminalKey);
+          if (missingTerminalTask) {
+            if (
+              !taskRequests.includes(missingTerminalTask) ||
+              turnKeys?.some((id) => keys.has(lane, id)) ||
+              terminalKeys.some((id) => keys.has(lane, id)) ||
+              !keys.rememberTurn(lane, [], taskRequests.map(workerTaskUnknownKey))
+            )
+              continue;
+          } else if (
             turnKeys
-              ? !keys.rememberTurn(lane, turnKeys)
+              ? !keys.rememberTurn(lane, turnKeys, terminalKeys)
               : key !== null && !keys.remember(lane, key)
           )
             continue;
           if (text === null) continue;
           const content =
             turnId && meta
-              ? attributeTurnReport(
-                  lane,
-                  text,
-                  meta,
-                  turnId,
-                  keys.taskSources(lane, turnId).map(({ requestId }) => requestId),
-                )
+              ? attributeTurnReport(lane, text, meta, turnId, taskRequests)
               : { text, ...(meta && { meta }) };
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {
@@ -1628,7 +1689,8 @@ export class OrchestrationService {
             };
             previews.add(laneId);
           }
-          addLeadRecord(lead, "report", laneId, held ? null : reportId, turnId ?? key ?? "notice");
+          const recordKey = missingTerminalTask ? key : (turnId ?? key);
+          addLeadRecord(lead, "report", laneId, held ? null : reportId, recordKey ?? "notice");
           parts.push({
             ...content,
             occurredAt,

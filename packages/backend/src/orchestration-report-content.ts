@@ -26,6 +26,9 @@ export type LaneReport = {
   occurredAt: number;
   key: string | null;
   turnKeys?: readonly string[];
+  /** Verified native task identity, when history uses a completion record's ID as its key. */
+  taskTurnId?: string;
+  missingTerminalTask?: string;
   text: string | null;
   reply: string | null;
   meta?: WorkerReportPart;
@@ -162,7 +165,7 @@ export function attributeTurnReport(
   };
   const firstLine = text.indexOf("\n");
   const clean = (id: string) => id.replace(/[\p{Cc}\p{Cf}`<>]/gu, " ").slice(0, 256);
-  const when = part.kind === "turn-ended" ? "Completed" : "Recorded";
+  const when = part.kind === "turn-ended" && part.outcome !== "unknown" ? "Completed" : "Recorded";
   const details = [
     `${when}: ${part.occurredAt}`,
     `Worker turn: \`${clean(turnId)}\``,

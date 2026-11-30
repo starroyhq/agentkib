@@ -20,6 +20,7 @@ import {
 import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
+  hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
   rememberWorkerTask,
@@ -27,6 +28,7 @@ import {
   WORKER_TURN_SOURCES_TABLES,
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
+import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
 import {
   reportRetryDelay,
   takeHeldReports,
@@ -459,6 +461,14 @@ export class LeadRegistry {
     return (
       withManagedLedgerReader(this.dataDir, (database) =>
         readWorkerTurnSources(database, leadId, laneId, turnId),
+      ) ?? []
+    );
+  }
+
+  unreportedStartedTasks(leadId: string, laneId: string) {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        hasWorkerTasksTable(database) ? readUnreportedStartedTasks(database, leadId, laneId) : [],
       ) ?? []
     );
   }

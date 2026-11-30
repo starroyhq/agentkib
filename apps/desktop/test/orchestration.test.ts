@@ -2246,6 +2246,185 @@ describe("Worker completion report identities", () => {
     expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
   });
 
+  it.each(["external-turn", "idle-grace"] as const)(
+    "requires two settled Worker scans before reporting an unknown terminal (%s)",
+    async (variant) => {
+      const { lanes, lives } = host({ endedTurns: async () => [] });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      await assignWorker(orchestration);
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+      orchestration.registry.taskStarted(WORKER, "started-task", "native-turn");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.now();
+      const idle = {
+        status: "idle",
+        runtimeBootId: "boot",
+        turnId: null,
+        executionMode: variant === "external-turn" ? "codex-follower" : "codex-managed",
+        ...(variant === "external-turn" && {
+          externalTurn: { status: "running", turnId: "native-turn" },
+        }),
+      };
+      lives.set(WORKER, idle);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 14_999);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 16_000);
+      if (variant === "external-turn") {
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+      } else {
+        lives.set(WORKER, { ...idle, status: "running", turnId: "next-turn" });
+        await orchestration.catchUp();
+        lives.set(WORKER, idle);
+        vi.setSystemTime(now + 17_000);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(now + 33_000);
+        await orchestration.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("confirms a sparse Claude supervision sample against full live state before reporting once", async () => {
+    const { lanes, lives } = host({
+      managed: async () => true,
+      observe: async () => ({ status: "idle", usageLimit: null }),
+      endedTurns: async () => [],
+    });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot", send);
+    const sessionId = await assignWorker(orchestration, "claude-other");
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+    expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(true);
+    lives.set(sessionId, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    await orchestration.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 16_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    vi.setSystemTime(now + 32_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("reports a settled task as unknown once and still reports its late result after reboot", async () => {
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    let ended: Array<ReturnType<typeof completion> & { taskTurnId?: string }> = [];
+    let historyUnavailable = false;
+    const { lanes, lives, calls } = host({
+      endedTurns: async (id) => {
+        if (id !== WORKER) return [];
+        if (historyUnavailable) throw new Error("fixture history unavailable");
+        return ended;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const before = service(lanes, root, "before-restart", send);
+    await assignWorker(before);
+    const lane = before.status(LEAD)!.lanes[0]!;
+    const started = "original-started-request";
+    const queued = "original-queued-request";
+    const turnId = "worker-native-turn";
+    before.registry.rememberWorkerTask(LEAD, lane.id, started);
+    before.registry.rememberWorkerTask(LEAD, lane.id, queued);
+    expect(before.registry.taskStarted(WORKER, started, turnId)).toBe(true);
+
+    const idle = {
+      sessionId: WORKER,
+      executionMode: "codex-managed",
+      executionLocation: null,
+      ownershipReason: null,
+      runtimeBootId: "before-restart",
+      revision: 3,
+      status: "idle",
+      turnId: null,
+      approvals: [],
+      questions: [],
+    };
+    const running = { ...idle, executionLocation: "agentkib", status: "running", turnId };
+    const tick = (service: OrchestrationService, time: number) => {
+      vi.setSystemTime(now + time);
+      return service.catchUp();
+    };
+    lives.set(WORKER, running);
+    await tick(before, 20_000);
+    lives.set(WORKER, {
+      ...running,
+      revision: 4,
+      status: "awaiting-approval",
+      approvals: [{ id: "pending-approval" }],
+    });
+    await tick(before, 40_000);
+    lives.set(WORKER, { ...running, revision: 5, turnId: "replacement-turn" });
+    await tick(before, 60_000);
+    expect(send).not.toHaveBeenCalled();
+
+    lives.set(WORKER, { ...idle, revision: 6 });
+    historyUnavailable = true;
+    await tick(before, 70_000);
+    expect(send).not.toHaveBeenCalled();
+    historyUnavailable = false;
+    await tick(before, 80_000);
+    await tick(before, 100_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    expect(send.mock.calls[0]?.[2]).toContain(started);
+    expect(send.mock.calls[0]?.[2]).not.toContain(queued);
+    await before.close();
+
+    const after = service(lanes, root, "after-restart", send);
+    lives.set(WORKER, { ...idle, runtimeBootId: "after-restart" });
+    const late = completion(turnId, now + 1_000);
+    await after.laneTurnEnded(WORKER, turnId, late.outcome, 1_000, undefined, late.replyText);
+    ended = [{ ...late, turnId: "distinct-history-marker", taskTurnId: turnId }];
+    await tick(after, 120_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain("turn ended: completed");
+    expect(send.mock.calls[1]?.[2]).toContain(late.replyText);
+    expect(send.mock.calls[0]?.[2]).toContain("Recorded:");
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-unknown:${started}`);
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-terminal:${started}`);
+    expect(calls).toEqual([]);
+
+    const proved = "original-task-with-history";
+    after.registry.rememberWorkerTask(LEAD, lane.id, proved);
+    expect(after.registry.taskStarted(WORKER, proved, "proved-turn")).toBe(true);
+    ended = [
+      ...ended,
+      {
+        ...completion("proved-history-marker", now + 125_000),
+        taskTurnId: "proved-turn",
+      },
+    ];
+    // A just-written native end does not trigger recovery during the ordinary catch-up grace.
+    await tick(after, 126_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    await tick(after, 150_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2]?.[2]).toContain(proved);
+    expect(send.mock.calls[2]?.[2]).toContain("turn ended: completed");
+  });
+
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {
     const root = directory();
     const delivered: Array<{ text: string; id: string | undefined }> = [];

@@ -73,7 +73,7 @@ export function pendingWorkerTaskRequestIds(
 }
 
 // Compatibility: Older ledgers may lack the worker task table until the first write.
-function hasWorkerTasksTable(database: DatabaseSync): boolean {
+export function hasWorkerTasksTable(database: DatabaseSync): boolean {
   return (
     database
       .prepare(

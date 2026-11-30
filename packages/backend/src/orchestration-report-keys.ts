@@ -20,20 +20,23 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   );
   const has = (lane: Lane, key: string | null) =>
     key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
+  const rememberDurable = (lane: Lane, key: string) => insert.run(leadId, lane.id, key).changes;
   const remember = (lane: Lane, key: string) => {
-    if (lane.reportedTurns.includes(key) || !insert.run(leadId, lane.id, key).changes) return false;
+    if (lane.reportedTurns.includes(key) || !rememberDurable(lane, key)) return false;
     lane.reportedTurns.push(key);
     return true;
   };
   return {
     has,
     remember,
+    rememberDurable,
     turnKeys(lane: Lane, key: string, aliases: readonly string[]) {
       return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
     },
-    rememberTurn(lane: Lane, keys: readonly string[]) {
-      const seen = keys.some((key) => has(lane, key));
+    rememberTurn(lane: Lane, keys: readonly string[], taskKeys: readonly string[] = []) {
+      const seen = keys.some((key) => has(lane, key)) || taskKeys.some((key) => has(lane, key));
       for (const key of keys) remember(lane, key);
+      for (const key of taskKeys) rememberDurable(lane, key);
       return !seen;
     },
     taskSources(lane: Lane, turnId: string) {

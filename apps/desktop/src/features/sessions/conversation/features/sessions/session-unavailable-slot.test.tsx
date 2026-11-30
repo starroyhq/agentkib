@@ -339,6 +339,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(display).toMatchObject({ label: "跟随不可用", continuation: "status-unknown" });
 
+    vi.useFakeTimers();
     render(
       <SessionUnavailableSlot
         sessionId="s-1"
@@ -356,9 +357,14 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     expect(screen.getByText("跟随不可用")).toBeVisible();
     expect(screen.getByText("Codex")).toBeVisible();
-    const refreshButton = screen.getByRole("button", { name: "刷新" });
-    fireEvent.click(refreshButton);
-    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    // It reconnects by itself: no 刷新 button (U49).
+    expect(screen.queryByRole("button", { name: "刷新" })).toBeNull();
+    try {
+      await act(async () => vi.advanceTimersByTime(15_000));
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("supports multiple actions in Slot B ready for dual escape hatches without rendering handback", () => {

@@ -195,6 +195,17 @@ export function SessionUnavailableSlot({
     };
   }, []);
 
+  // Codex follow reconnects by itself instead of offering 刷新 (U49).
+  const followApproved = codexUnavailable && access.status === "approved";
+  useEffect(() => {
+    if (!followApproved) return;
+    const timer = setInterval(() => {
+      if (pendingRefresh.current) return;
+      void refresh().catch(() => undefined);
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [followApproved, refresh]);
+
   const writerRecovery = (pausedQueue?: ClaudePausedQueueStatus) => (
     <ClaudeSessionReconcile
       key={JSON.stringify([sessionId, access.bootId, access.device?.id])}
@@ -267,21 +278,6 @@ export function SessionUnavailableSlot({
 
   if (writerRecoverable) return writerRecovery();
 
-  const canRefreshSlot = access.status === "approved" && !busy && !refreshing;
-  const runSlotRefresh = async () => {
-    if (!canRefreshSlot || pendingRefresh.current) return;
-    pendingRefresh.current = true;
-    setRefreshing(true);
-    try {
-      await refresh();
-    } catch {
-      // The refreshed live state determines whether control recovered.
-    } finally {
-      pendingRefresh.current = false;
-      if (mounted.current) setRefreshing(false);
-    }
-  };
-
   if (codexUnavailable) {
     return (
       <SessionStatusSlot
@@ -290,16 +286,6 @@ export function SessionUnavailableSlot({
         label={copy.followUnavailable}
         scope="Codex"
         busy={refreshing}
-        actions={[
-          {
-            id: "refresh",
-            label: copy.refresh,
-            variant: "outline",
-            disabled: !canRefreshSlot,
-            busy: refreshing,
-            onClick: () => void runSlotRefresh(),
-          },
-        ]}
       />
     );
   }

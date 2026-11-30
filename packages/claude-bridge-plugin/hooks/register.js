@@ -42,6 +42,13 @@ import {
   refusedManagedTool,
   reportManagedConnection,
 } from "./connection-status.js";
+import {
+  INPUT_MESSAGE_IDS_FEATURE,
+  inputMessageEvidence,
+  inputResultForHost,
+  observeNativePromptAppend,
+  recordInputMessage,
+} from "./native-input-receipts.js";
 import { appendNativeSteer, outboxItem } from "./outbox.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 import { terminalCommandFingerprint, terminalInputFeatures, validSend } from "./message-input.js";
@@ -760,7 +767,11 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
-    clientFeatures: [...terminalInputFeatures(), CLAUDE_BRIDGE_STEER_STARTED_FEATURE],
+    clientFeatures: [
+      ...terminalInputFeatures(),
+      CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+      INPUT_MESSAGE_IDS_FEATURE,
+    ],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -1772,8 +1783,9 @@ async function appendSteer($, state, item) {
   const connection = state.connection;
   const outcome = await appendNativeSteer($, item.text);
   if (outcome.status !== "delivered") return outcome.status;
+  item.messageId = validNativeMessageId(outcome.messageId) ? outcome.messageId : undefined;
   if (
-    validNativeMessageId(outcome.messageId) &&
+    item.messageId &&
     connection === state.connection &&
     connection?.features?.includes(CLAUDE_BRIDGE_STEER_STARTED_FEATURE) &&
     item.turnId === state.currentTurnId &&
@@ -1811,8 +1823,10 @@ async function deliverSteers($, state) {
   for (const item of claimed) item.status = "dispatching";
   for (const item of claimed) {
     const outcome = await appendSteer($, state, item);
-    if (outcome === "delivered") state.outbox = state.outbox.filter((entry) => entry !== item);
-    else if (outcome === "refused") {
+    if (outcome === "delivered") {
+      recordInputMessage(state, item.id, item.requestId, item.messageId);
+      state.outbox = state.outbox.filter((entry) => entry !== item);
+    } else if (outcome === "refused") {
       item.status = "pending";
       item.appendRefused = true;
     } else {
@@ -1853,6 +1867,7 @@ async function steer($, state, command, result) {
       result.status = "accepted";
       delete result.reason;
       result.turnId = item.turnId;
+      Object.assign(result, inputMessageEvidence(command.requestId, item.messageId));
     }
   }
 }
@@ -2017,7 +2032,11 @@ async function dispatchOutbox($, state) {
       if (item.reportReceiptKey) {
         // The new protocol needs native row attribution as well as turn start.
         markOutboxUnknown(state, item, pending);
-      } else state.outbox = state.outbox.filter((entry) => entry !== item);
+      } else {
+        if (item.kind === "steer")
+          recordInputMessage(state, item.id, item.requestId, pending.messageId);
+        state.outbox = state.outbox.filter((entry) => entry !== item);
+      }
     } else {
       markOutboxUnknown(state, item, pending);
     }
@@ -2037,8 +2056,12 @@ async function dispatchOutbox($, state) {
 
 async function reportResult($, state, result) {
   if (!state.connection || state.closed) return;
-  await request($, state, "/v1/results", { ...lease(state), ...result });
-  state.unacknowledgedResults.delete(result.commandId);
+  await request($, state, "/v1/results", {
+    ...lease(state),
+    ...inputResultForHost(result, state.connection.features),
+  });
+  if (state.unacknowledgedResults.get(result.commandId) === result)
+    state.unacknowledgedResults.delete(result.commandId);
 }
 
 async function execute($, state, command) {
@@ -2129,6 +2152,8 @@ async function execute($, state, command) {
         result.reason = "native-submit-result-unknown";
         state.sendDisabled = true;
       } finally {
+        if (!pending.competing)
+          Object.assign(result, inputMessageEvidence(command.requestId, pending.messageId));
         if (state.pendingSend === pending) state.pendingSend = null;
       }
     }
@@ -3235,34 +3260,7 @@ export function register(on) {
     return next(e);
   });
   on("session.append", async ($, e, next) => {
-    const pending = state.pendingSend ?? state.unconfirmedReport;
-    if (e.agentId === undefined && (e.door === "prompt" || e.door === "queue")) {
-      const text = Array.isArray(e.message?.content)
-        ? e.message.content
-            .filter((block) => block?.type === "text" && typeof block.text === "string")
-            .map((block) => block.text)
-            .join("\n")
-        : "";
-      const fromPlugin =
-        e.origin?.kind === "plugin" && e.origin.name === "agentkib-bridge" && e.door === "prompt";
-      if (fromPlugin && e.message?.type === "user") {
-        const report = state.outbox.find(
-          (item) => item.nativeReportText === text && item.status !== "pending",
-        );
-        if (report) {
-          report.nativeReportAppended = true;
-          if (validNativeMessageId(e.uuid)) report.reportMessageId = e.uuid;
-        }
-      }
-      if (pending && fromPlugin && text === pending.text) {
-        // Self-raised prompt.submit hooks are skipped by Claude's re-entry
-        // guard. This engine-stamped row proves which prompt actually entered.
-        pending.observed = true;
-        if (pending.report && e.message?.type === "user") pending.reportAppended = true;
-      } else if (pending) {
-        pending.competing = true;
-      }
-    }
+    observeNativePromptAppend(state, e);
     state.dirty = true;
     return next(e);
   }).catch(async ($, e, next) => {

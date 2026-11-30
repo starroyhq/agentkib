@@ -21,12 +21,14 @@ import {
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
   readPendingControlReceipt,
+  reconciledSettingsFeedback,
   refreshQueueAppendRevision,
   retryStaleQueueAppend,
   sameQueueAppendSession,
   sessionActionOutcomeUnknown,
   verifySettingsWrite,
   settingsNoticeGroup,
+  type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
@@ -39,10 +41,13 @@ import {
 import {
   abandonPending,
   forgetPending,
+  isSessionInputControl,
+  newestPendingInputIds,
   pendingScope,
   readPending,
   rememberPending,
   subscribePending,
+  tracksReceiptWithoutBlocking,
   type PendingControl,
 } from "./pending-controls";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
@@ -133,15 +138,7 @@ export type SettingsNotice = {
   target?: SettingsTarget;
   sessionId?: string;
   scope?: string;
-  status: "writing" | "uncertain" | "notDispatched";
-  reason?: string;
-};
-type SettingsFeedback = {
-  scope: string;
-  sessionId: string;
-  requestId?: string;
-  target: SettingsTarget;
-  status: SettingsNotice["status"];
+  status: SettingsFeedback["status"];
   reason?: string;
 };
 
@@ -552,13 +549,22 @@ export function useSessionController<Words extends ControllerWords>(
   const durableScope = useRef<string | undefined>(undefined);
   const durablePending = useRef<PendingControl[]>([]);
   const [pendingOutcomes, setPendingOutcomes] = useState<PendingControl[]>([]);
-  const [settledOutcomeDraft, setSettledOutcomeDraft] = useState<{
+  const [detachedOutcomeDraft, setDetachedOutcomeDraft] = useState<{
     sessionId: string;
     requestId: string;
   }>();
   const outcomeReads = useRef(new Set<string>());
   const outcomeAbandonments = useRef(new Set<string>());
   const outcomeDrafts = useRef(new Map<string, { scope: string; text: string }>());
+  const latestInput = useRef(new Map<string, string>());
+  const detachOutcomeDraft = useCallback(
+    (sessionId: string, requestId: string) => {
+      setMessage("");
+      setHistoryReferences([]);
+      setDetachedOutcomeDraft({ sessionId, requestId });
+    },
+    [setMessage, setHistoryReferences],
+  );
   const restoredDrafts = useRef(new Map<string, string>());
   const pendingScopeKey =
     access?.status === "approved" && access.device?.id
@@ -574,6 +580,9 @@ export function useSessionController<Words extends ControllerWords>(
         durablePending.current = pending;
         setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
         const active = new Set(pending.map((entry) => entry.requestId));
+        const inputSessions = newestPendingInputIds(pending);
+        for (const sessionId of latestInput.current.keys())
+          if (!inputSessions.has(sessionId)) latestInput.current.delete(sessionId);
         for (const [requestId, draft] of outcomeDrafts.current)
           if (
             draft.scope !== pendingScopeKey ||
@@ -589,12 +598,8 @@ export function useSessionController<Words extends ControllerWords>(
     return subscribePending(update);
   }, [pendingScopeKey]);
   const blocksOutcome = useCallback((id: string, action: PendingControl["kind"]) => {
-    const kind = action === "open-model-picker" ? "settings" : action;
-    return durablePending.current.some(
-      (entry) =>
-        entry.sessionId === id &&
-        (entry.kind === kind || (kind === "settings" && entry.kind === "open-model-picker")),
-    );
+    if (tracksReceiptWithoutBlocking(action)) return false;
+    return durablePending.current.some((entry) => entry.sessionId === id && entry.kind === action);
   }, []);
   const selectedSettingsFeedback =
     settingsFeedback?.scope === durableScope.current &&
@@ -722,7 +727,8 @@ export function useSessionController<Words extends ControllerWords>(
     durablePending.current = [];
     restoredDrafts.current.clear();
     setPendingOutcomes([]);
-    setSettledOutcomeDraft(undefined);
+    latestInput.current.clear();
+    setDetachedOutcomeDraft(undefined);
   }, [
     setLive,
     setPage,
@@ -1017,6 +1023,7 @@ export function useSessionController<Words extends ControllerWords>(
         refreshFlight.current?.generation === visit && refreshFlight.current.readiness === epoch;
       // Read again so other components sharing this tab's scope see the same fence.
       durablePending.current = readPending(scope);
+      const newestInputs = newestPendingInputIds(durablePending.current);
       const pending = durablePending.current.filter(
         (entry) =>
           entry.kind !== "create" &&
@@ -1057,6 +1064,9 @@ export function useSessionController<Words extends ControllerWords>(
             } else if (entry.kind === "fork" && intent?.requestId === entry.requestId)
               intent.resolve(undefined);
             const draft = outcomeDrafts.current.get(entry.requestId);
+            const currentInput = entry.sessionId
+              ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
+              : undefined;
             outcomeDrafts.current.delete(entry.requestId);
             forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
@@ -1100,6 +1110,7 @@ export function useSessionController<Words extends ControllerWords>(
                 }
                 return;
               }
+              if (isSessionInputControl(entry.kind) && currentInput !== entry.requestId) return;
               const source =
                 entry.kind === "send" ||
                 entry.kind === "stop" ||
@@ -1112,13 +1123,6 @@ export function useSessionController<Words extends ControllerWords>(
                 reason,
                 source,
               );
-              if (result.status === "accepted" && draft && entry.sessionId) {
-                setSettledOutcomeDraft({ sessionId: entry.sessionId, requestId: entry.requestId });
-                if (messageValue.current === draft.text) {
-                  setMessage("");
-                  setHistoryReferences([]);
-                }
-              }
               if (
                 result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
                 draft &&
@@ -1171,35 +1175,22 @@ export function useSessionController<Words extends ControllerWords>(
       const selectedPending = durablePending.current.filter(
         (entry) => entry.sessionId === id && !awaitsReceiptResponse(entry.requestId),
       );
-      const pendingSettings = selectedPending.find((entry) => isSessionSettingsAction(entry.kind));
+      const pendingSettings = selectedPending
+        .filter((entry) => isSessionSettingsAction(entry.kind))
+        .at(-1);
       const pendingOther = selectedPending.some((entry) => !isSessionSettingsAction(entry.kind));
-      if ((pendingSettings && (desktop || !pendingOther)) || (desktop && resolvedSettings === id)) {
-        setSettingsFeedback((previous) => {
-          const scoped = previous?.scope === scope && previous.sessionId === id;
-          if (pendingSettings) {
-            if (scoped && previous.status === "uncertain") return previous;
-            return {
-              scope,
-              sessionId: id,
-              requestId: pendingSettings.requestId,
-              target: desktop && scoped ? previous.target : "settings",
-              status: "uncertain",
-            };
-          }
-          if (scoped && previous.requestId && previous.requestId !== resolvedSettingsRequest)
-            return previous;
-          return settingsRefusal
-            ? {
-                scope,
-                sessionId: id,
-                requestId: resolvedSettingsRequest,
-                target: scoped ? previous.target : "settings",
-                status: "notDispatched",
-                reason: settingsRefusal,
-              }
-            : undefined;
-        });
-      }
+      if ((pendingSettings && (desktop || !pendingOther)) || (desktop && resolvedSettings === id))
+        setSettingsFeedback((previous) =>
+          reconciledSettingsFeedback(previous, {
+            scope,
+            sessionId: id,
+            desktop,
+            pendingRequestId: pendingSettings?.requestId,
+            resolvedRequestId: resolvedSettingsRequest,
+            refusal: settingsRefusal,
+            awaitsReceiptResponse,
+          }),
+        );
       if (
         !readSettings &&
         (!resolvedSettings || !refreshOwnsReadiness()) &&
@@ -1208,7 +1199,10 @@ export function useSessionController<Words extends ControllerWords>(
         accessRef.current?.protocolVersion === 2
       ) {
         setControlReady(
-          streamReady.current && !controlReconciliationPending.current && !refreshRequired.current,
+          streamReady.current &&
+            !controlReconciliationPending.current &&
+            !refreshRequired.current &&
+            liveValue.current?.status !== "outcome-unknown",
         );
       }
       return !!resolvedSelected && resolvedSelected === selection.current && !resolvedSettings;
@@ -1218,7 +1212,6 @@ export function useSessionController<Words extends ControllerWords>(
       desktop,
       setNotice,
       setMessage,
-      setHistoryReferences,
       observeForkNavigation,
       awaitsReceiptResponse,
       setControlReady,
@@ -2524,11 +2517,13 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
         rememberPending(scope, { requestId, sessionId: id, kind: action });
-        if ((action === "steer" || action === "queue-add") && typeof fields.text === "string")
+        if (isSessionInputControl(action) && typeof fields.text === "string") {
+          latestInput.current.set(id, requestId);
           outcomeDrafts.current.set(requestId, {
             scope,
             text: messageValue.current || fields.text,
           });
+        }
         durablePending.current = readPending(scope);
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
@@ -2583,7 +2578,7 @@ export function useSessionController<Words extends ControllerWords>(
           (action === "steer" || action === "queue-add") &&
           outcomeDrafts.current.has(requestId)
         )
-          setMessage("");
+          detachOutcomeDraft(id, requestId);
         if (action === "fork") void refresh(false, true);
         else await refresh(false, true);
       }
@@ -2622,8 +2617,11 @@ export function useSessionController<Words extends ControllerWords>(
     receipt,
     verifyCapabilities,
     blocksOutcome,
-    keepOutcomeDraft: (requestId, scope, text) =>
-      outcomeDrafts.current.set(requestId, { scope, text }),
+    keepOutcomeDraft: (id, requestId, scope, text) => {
+      latestInput.current.set(id, requestId);
+      if (text !== undefined) outcomeDrafts.current.set(requestId, { scope, text });
+    },
+    detachOutcomeDraft,
     setBusy,
     setNotice,
     setControlReady,
@@ -2877,7 +2875,7 @@ export function useSessionController<Words extends ControllerWords>(
       !refreshRequired.current
     ),
     selectedOutcomes,
-    settledOutcomeDraft,
+    detachedOutcomeDraft,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),

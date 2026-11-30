@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { REMOTE_ERROR_CODES, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
+import { readClaudeDeliveredInputs } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
+import { MAX_CLAUDE_TAIL_BYTES } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { codexControlReason } from "../../../packages/backend/src/agents/codex/control-reasons";
 import {
   acceptNativeControlReceipt,
@@ -52,6 +54,92 @@ it("only confirms a Claude prompt with its own UUID in a complete row of the par
   expect(claudePromptRecorded(transcript, sessionId, uuid)).toBe(false);
   appendFileSync(transcript, "\n");
   expect(claudePromptRecorded(transcript, sessionId, uuid)).toBe(true);
+});
+
+it("proves delivery of earlier SDK input before completion and of an in-turn or separate-turn steer", async () => {
+  const { transcript } = fixture();
+  const nativeId = randomUUID();
+  const send = randomUUID();
+  const steer = randomUUID();
+  const nextTurn = randomUUID();
+  const scope = { sessionId: nativeId, entrypoint: "sdk-cli" };
+  const user = (uuid: string) => ({
+    ...scope,
+    type: "user",
+    uuid,
+    message: { role: "user", content: "Synthetic input" },
+  });
+  const queued = {
+    ...scope,
+    type: "attachment",
+    uuid: randomUUID(),
+    attachment: { type: "queued_command", commandMode: "prompt", source_uuid: steer },
+  };
+  const requests = [
+    { requestId: send, kind: "send" },
+    { requestId: steer, kind: "steer" },
+    { requestId: nextTurn, kind: "steer" },
+  ] as const;
+  writeFileSync(
+    transcript,
+    [user(send), queued, user(nextTurn), user(randomUUID())]
+      .map((row) => JSON.stringify(row) + "\n")
+      .join(""),
+  );
+  expect(await readClaudeDeliveredInputs(transcript, nativeId, requests)).toEqual(
+    new Set([send, steer, nextTurn]),
+  );
+  expect(
+    await readClaudeDeliveredInputs(transcript, nativeId, [{ requestId: steer, kind: "send" }]),
+  ).toEqual(new Set());
+});
+
+it("requires an exact complete scoped SDK row and never searches before the bounded tail", async () => {
+  const { transcript } = fixture();
+  const nativeId = randomUUID();
+  const requestId = randomUUID();
+  const requests = [{ requestId, kind: "steer" }] as const;
+  const scope = { sessionId: nativeId, entrypoint: "sdk-cli" };
+  const user = {
+    ...scope,
+    type: "user",
+    uuid: requestId,
+    message: { role: "user", content: "Synthetic input" },
+  };
+  const queued = {
+    ...scope,
+    type: "attachment",
+    uuid: randomUUID(),
+    attachment: { type: "queued_command", commandMode: "prompt", source_uuid: requestId },
+  };
+  const forged = [
+    { ...user, uuid: randomUUID(), message: { ...user.message, content: requestId } },
+    { ...user, sessionId: randomUUID() },
+    { ...user, entrypoint: "cli" },
+    { ...user, isSidechain: true },
+    { ...user, isMeta: true },
+    { ...user, isCompactSummary: true },
+    { ...user, message: { role: "user", content: [{ type: "tool_result" }] } },
+    { ...queued, isSidechain: true },
+    { ...queued, sessionId: randomUUID() },
+    { ...queued, entrypoint: "cli" },
+    { ...queued, attachment: { ...queued.attachment, commandMode: "task-notification" } },
+    { ...queued, attachment: { ...queued.attachment, isMeta: true } },
+    { ...queued, attachment: { ...queued.attachment, promptRewritten: true } },
+  ];
+  writeFileSync(
+    transcript,
+    forged.map((row) => JSON.stringify(row) + "\n").join("") + `{"uuid":"${requestId}"\n`,
+  );
+  expect(await readClaudeDeliveredInputs(transcript, nativeId, requests)).toEqual(new Set());
+  writeFileSync(transcript, JSON.stringify(user) + '\n{"type":"assistant"');
+  expect(await readClaudeDeliveredInputs(transcript, nativeId, requests)).toBeUndefined();
+  writeFileSync(transcript, JSON.stringify(user) + "\n");
+  appendFileSync(
+    transcript,
+    `{"type":"unknown","content":"${"x".repeat(MAX_CLAUDE_TAIL_BYTES)}"}\n`,
+  );
+  expect(await readClaudeDeliveredInputs(transcript, nativeId, requests)).toEqual(new Set());
 });
 
 it("uses Codex native client and turn IDs without inferring from old user messages or natural completion", () => {

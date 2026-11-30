@@ -54,6 +54,21 @@ export function workerLimit(live: Record<string, unknown> | null): WorkerLimit |
   };
 }
 
+/** A dated Claude hold with no scheduled continuation stops blocking delegation at reset. */
+export function visibleWorkerLimit(
+  live: Record<string, unknown> | null,
+  now: number,
+): WorkerLimit | null {
+  const limit = workerLimit(live);
+  return live?.executionMode === "claude-managed" &&
+    limit &&
+    limit.resetsAt !== null &&
+    limit.resetsAt <= now &&
+    limit.continueAt === null
+    ? null
+    : limit;
+}
+
 export function workerCommands(live: Record<string, unknown> | null) {
   const commands: unknown = live?.commands;
   return Array.isArray(commands) &&
@@ -111,6 +126,26 @@ export function workerStatus(
   return live?.ownershipReason === "codex-owner-busy" || live?.reason === "codex-owner-busy"
     ? "busy"
     : status;
+}
+
+export function observedTurn(live: Record<string, unknown> | null): string | null {
+  const external = codexExternalTurn(live);
+  const turnId =
+    live?.turnId ??
+    external?.turnId ??
+    (typeof external?.startedAt === "string" && Number.isFinite(Date.parse(external.startedAt))
+      ? `external:${external.startedAt}`
+      : null);
+  if (
+    !live ||
+    workerStatus(live) !== "running" ||
+    live.activity === "compacting" ||
+    live.reason === "claude-terminal-permission-unconfirmed" ||
+    (Array.isArray(live.approvals) && live.approvals.length > 0) ||
+    (Array.isArray(live.questions) && live.questions.length > 0)
+  )
+    return null;
+  return typeof turnId === "string" && turnId ? turnId : null;
 }
 
 export function workerReason(live: Record<string, unknown> | null): string | undefined {

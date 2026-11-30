@@ -170,7 +170,7 @@ describe("session image read boundary", () => {
     });
     expect(control.requests.size).toBe(0);
     expect(control.active.size).toBe(0);
-    expect(control.outcomeFences.sessions.size).toBe(0);
+    expect(control.receiptObservation.size).toBe(0);
     expect(control.admission).toBe(true);
   });
 
@@ -248,7 +248,7 @@ describe("session image read boundary", () => {
       ),
     ).toHaveLength(1);
     expect(control.requests.size).toBe(0);
-    expect(control.outcomeFences.sessions.size).toBe(0);
+    expect(control.receiptObservation.size).toBe(0);
   });
 
   it.each([

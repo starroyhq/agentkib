@@ -1118,6 +1118,33 @@ done
           ledger.close();
         }
       }
+      if (
+        [
+          "native-id",
+          "generation",
+          "revision",
+          "cleanup",
+          "dispatched",
+          "user-dispatched",
+          "other-command",
+          "legacy-proof",
+          "invalid-kind",
+          "missing-kind",
+          "foreign-mac-kind",
+        ].includes(kind)
+      ) {
+        const ledger = openManagedLedger(f.root)!;
+        try {
+          // Missing or mismatched writer proof must not be bypassed by ordinary U118 retirement.
+          expect(
+            ledger
+              .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+              .get(requestId),
+          ).toEqual({ phase: kind === "dispatched" ? "dispatched" : "prepared", result: null });
+        } finally {
+          ledger.close();
+        }
+      }
     },
     30_000,
   );

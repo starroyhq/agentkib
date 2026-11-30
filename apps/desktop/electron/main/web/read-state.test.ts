@@ -152,7 +152,7 @@ describe("read receipt host boundary", () => {
     );
     expect(control.requests.size).toBe(0);
     expect(control.active.size).toBe(0);
-    expect(control.outcomeFences.sessions.size).toBe(0);
+    expect(control.receiptObservation.size).toBe(0);
     expect(control.admission).toBe(true);
   });
 
@@ -292,7 +292,7 @@ describe("read receipt host boundary", () => {
         ([input]) => (input as { operation: string }).operation === "read-state-update",
       ),
     ).toHaveLength(1);
-    expect(control.outcomeFences.sessions.size).toBe(0);
+    expect(control.receiptObservation.size).toBe(0);
   });
 
   it("rejects a late state after owner changes during the native read", async () => {

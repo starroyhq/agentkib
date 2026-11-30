@@ -5779,6 +5779,22 @@
         }
       }
     },
+    "workerRestartNativeInputPending": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "worker-restart-native-input-pending"
+        }
+      }
+    },
+    "workerRestartNotReady": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "worker-restart-not-ready"
+        }
+      }
+    },
     "workerRestartOutcomeUnknown": {
       "http": {
         "status": 409,

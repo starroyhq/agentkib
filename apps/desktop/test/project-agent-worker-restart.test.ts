@@ -6,7 +6,13 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  pendingWorkerRestartLeases,
+  retireWorkerRestartLease,
+} from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
   type LaneHost,
@@ -34,7 +40,7 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-function fixture(agent = "codex") {
+function fixture(agent = "codex", reconcileWorkerRestart?: LaneHost["reconcileWorkerRestart"]) {
   const live: Record<string, unknown> = {
     executionLocation: "agentkib",
     workspaceId: owner.workspaceId,
@@ -48,10 +54,12 @@ function fixture(agent = "codex") {
     return accepted;
   });
   const sent = vi.fn(() => false);
+  const readLive = vi.fn(async () => live);
   const host: LaneHost = {
     antigravityAcpEnabled: agent === "antigravity",
     restart,
-    live: async () => live,
+    reconcileWorkerRestart,
+    live: readLive,
     control: async () => {
       throw new Error("unexpected ordinary session control");
     },
@@ -75,7 +83,7 @@ function fixture(agent = "codex") {
     services.push(service);
     return service;
   };
-  return { open, live, restart, sent };
+  return { open, live, readLive, restart, sent };
 }
 
 async function assign(service: OrchestrationService) {
@@ -134,6 +142,33 @@ describe("Project Agent Worker restart", () => {
         reason: "worker-restart-unsupported",
       });
       expect(f.restart).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["worker-restart-not-ready", "worker-restart-native-input-pending"])(
+    "returns the Claude restart refusal %s without dispatching",
+    async (reason) => {
+      const f = fixture("claude-code");
+      const service = f.open();
+      await assign(service);
+      f.restart.mockResolvedValueOnce({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+      const reply = await restart(service);
+      expect(reply).toEqual({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        requestId: expect.any(String),
+        reason,
+      });
+      expect(f.restart).toHaveBeenCalledOnce();
+      expect(f.restart.mock.calls[0]?.[0].requestId).toBe(reply.requestId);
+      expect(service.status(owner.sessionId)?.records.some(({ kind }) => kind === "restart")).toBe(
+        false,
+      );
+      expect(f.sent).not.toHaveBeenCalled();
     },
   );
 
@@ -308,11 +343,20 @@ describe("Project Agent Worker restart", () => {
     let prior!: WorkerRestartRequest;
     f.restart.mockImplementationOnce(async (request, beforeDispatch) => {
       prior = request;
+      claimManagedCommand(
+        dataDir,
+        request.requestId,
+        request.sessionId,
+        "restart",
+        request.deviceId,
+        {
+          operation: "worker-restart",
+          executionMode: "codex-managed",
+          runtimeBootId: request.runtimeBootId,
+          workspaceId: request.workspaceId,
+        },
+      );
       beforeDispatch();
-      claimManagedCommand(dataDir, request.requestId, request.sessionId, "stop", request.deviceId, {
-        operation: "stop",
-        workspaceId: request.workspaceId,
-      });
       return { accepted: false, controlOutcome: "unknown", reason: "control-outcome-unconfirmed" };
     });
     expect(await restart(original)).toMatchObject({
@@ -340,5 +384,224 @@ describe("Project Agent Worker restart", () => {
     finishManagedCommand(dataDir, prior.requestId, accepted);
     expect(await restart(restored)).toMatchObject({ accepted: true });
     expect(f.restart).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { kind: "accepted", status: "accepted", result: accepted },
+    {
+      kind: "not-dispatched",
+      status: "not-dispatched",
+      result: { accepted: false, controlOutcome: "not-dispatched" },
+    },
+    {
+      kind: "native Codex acceptance",
+      status: "accepted",
+      result: { accepted: true, completed: true },
+    },
+  ])(
+    "clears the reservation for a settled $kind receipt without retrying",
+    async ({ result, status }) => {
+      const reconcile = vi.fn(async () => false);
+      const f = fixture("codex", reconcile);
+      const original = f.open();
+      await assign(original);
+      let prior!: WorkerRestartRequest;
+      f.restart.mockImplementationOnce(async (request, beforeDispatch) => {
+        prior = request;
+        claimManagedCommand(
+          dataDir,
+          request.requestId,
+          request.sessionId,
+          "restart",
+          request.deviceId,
+          {
+            operation: "worker-restart",
+            workspaceId: request.workspaceId,
+            runtimeBootId: request.runtimeBootId,
+            executionMode: "codex-managed",
+          },
+        );
+        beforeDispatch();
+        dispatchManagedCommand(dataDir, request.requestId);
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+      });
+      expect(await restart(original)).toMatchObject({ controlOutcome: "unknown" });
+      await original.close();
+      finishManagedCommand(dataDir, prior.requestId, result);
+      const binding = { requestId: prior.requestId, deviceId: prior.deviceId };
+      const receipt = readControlReceipt(dataDir, binding);
+      expect(receipt).toMatchObject({ status, ack: result });
+      const restored = f.open("fresh-boot");
+      expect(pendingWorkerRestartLeases(dataDir)).toMatchObject([
+        { requestId: prior.requestId, phase: "resolved" },
+      ]);
+      await restored.catchUp();
+      expect(restored.registry.workerRestartWindow(worker).pending).toBeNull();
+      expect(readControlReceipt(dataDir, binding)).toEqual(receipt);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(f.restart).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("automatically releases an abandoned reservation without replaying or rewriting its terminal unknown", async () => {
+    let writerActive = true;
+    const f = fixture(
+      "codex",
+      async (lease) => !writerActive && retireWorkerRestartLease(dataDir, lease),
+    );
+    const original = f.open();
+    await assign(original);
+    let prior!: WorkerRestartRequest;
+    f.restart.mockImplementationOnce(async (request, beforeDispatch) => {
+      prior = request;
+      claimManagedCommand(
+        dataDir,
+        request.requestId,
+        request.sessionId,
+        "restart",
+        request.deviceId,
+        {
+          operation: "worker-restart",
+          workspaceId: request.workspaceId,
+          runtimeBootId: request.runtimeBootId,
+          executionMode: "codex-managed",
+        },
+      );
+      beforeDispatch();
+      dispatchManagedCommand(dataDir, request.requestId);
+      const result = {
+        accepted: false,
+        controlOutcome: "unknown",
+        reason: "control-outcome-unconfirmed",
+      } as const;
+      finishManagedCommand(dataDir, request.requestId, result);
+      return result;
+    });
+    expect(await restart(original)).toMatchObject({ controlOutcome: "unknown" });
+    const binding = { requestId: prior.requestId, deviceId: prior.deviceId };
+    const receipt = readControlReceipt(dataDir, binding);
+    await original.close();
+
+    const restored = f.open("fresh-boot");
+    restored.resume(owner.sessionId, owner.deviceId);
+    await restored.catchUp();
+    expect(restored.registry.workerRestartWindow(worker).pending?.requestId).toBe(prior.requestId);
+    expect(await restart(restored)).toMatchObject({ reason: "worker-restart-outcome-unknown" });
+    writerActive = false;
+    await restored.catchUp();
+    expect(restored.registry.workerRestartWindow(worker).pending).toBeNull();
+    expect(readControlReceipt(dataDir, binding)).toEqual(receipt);
+    expect(f.restart).toHaveBeenCalledTimes(1);
+
+    // The two additional explicit attempts use new IDs. The abandoned attempt still counts.
+    for (let count = 0; count < 2; count++)
+      expect(await restart(restored)).toMatchObject({
+        accepted: true,
+        requestId: expect.not.stringMatching(prior.requestId),
+      });
+    expect(await restart(restored)).toMatchObject({ reason: "worker-restart-rate-limit" });
+    expect(f.restart).toHaveBeenCalledTimes(3);
+  });
+
+  it("settles a previous-boot restart claim that was never reserved or dispatched", async () => {
+    let writerReleased = false;
+    const reconcile = vi.fn<NonNullable<LaneHost["reconcileWorkerRestart"]>>(
+      async (lease) => writerReleased && retireWorkerRestartLease(dataDir, lease),
+    );
+    const f = fixture("claude-code", reconcile);
+    const original = f.open();
+    await assign(original);
+    const binding = {
+      requestId: "28390f10-b681-4119-872a-e55abdaf3778",
+      deviceId: owner.deviceId,
+    };
+    claimManagedCommand(dataDir, binding.requestId, worker, "restart", binding.deviceId, {
+      operation: "worker-restart",
+      workspaceId: owner.workspaceId,
+      runtimeBootId: "boot-1",
+      executionMode: "claude-managed",
+    });
+    expect(original.registry.workerRestartWindow(worker).pending).toBeNull();
+    await original.catchUp();
+    expect(reconcile).not.toHaveBeenCalled();
+    await original.close();
+
+    const restored = f.open("boot-2");
+    restored.resume(owner.sessionId, owner.deviceId);
+    await restored.catchUp();
+    expect(reconcile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ...binding,
+        phase: "prepared",
+        runtimeBootId: "boot-1",
+        orphanedAtBootId: "boot-2",
+      }),
+    );
+    expect(readControlReceipt(dataDir, binding)).toMatchObject({ status: "unknown", ack: null });
+
+    writerReleased = true;
+    await restored.catchUp();
+    expect(readControlReceipt(dataDir, binding)).toMatchObject({
+      status: "not-dispatched",
+      ack: { reason: "request-interrupted", requestId: binding.requestId },
+    });
+    expect(f.restart).not.toHaveBeenCalled();
+    expect(restored.registry.workerRestartWindow(worker)).toEqual({ pending: null, retryAt: null });
+    for (let count = 0; count < 3; count++)
+      expect(await restart(restored)).toMatchObject({ accepted: true });
+    expect(await restart(restored)).toMatchObject({ reason: "worker-restart-rate-limit" });
+  });
+
+  it("keeps a prepared claim when a reservation appears during recovery", async () => {
+    const binding = {
+      requestId: "50ba1dc6-bccc-444e-9167-76f08e0283e3",
+      deviceId: owner.deviceId,
+    };
+    const reconcile = vi.fn<NonNullable<LaneHost["reconcileWorkerRestart"]>>(async (lease) => {
+      expect(lease.orphanedAtBootId).toBe("boot-2");
+      service.registry.reserveWorkerRestart(
+        owner.sessionId,
+        lane,
+        binding.deviceId,
+        binding.requestId,
+      );
+      return retireWorkerRestartLease(dataDir, lease);
+    });
+    const f = fixture("claude-code", reconcile);
+    const service = f.open("boot-2");
+    await assign(service);
+    const lane = service.status(owner.sessionId)!.lanes[0]!;
+    claimManagedCommand(dataDir, binding.requestId, worker, "restart", binding.deviceId, {
+      operation: "worker-restart",
+      workspaceId: owner.workspaceId,
+      runtimeBootId: "boot-1",
+      executionMode: "claude-managed",
+    });
+    await service.catchUp();
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(service.registry.workerRestartWindow(worker).pending).toEqual(binding);
+    expect(readControlReceipt(dataDir, binding)).toMatchObject({ status: "unknown", ack: null });
+    expect(f.restart).not.toHaveBeenCalled();
+  });
+
+  it("still observes assigned Workers when the restart ledger query fails", async () => {
+    const reconcile = vi.fn(async () => false);
+    const f = fixture("claude-code", reconcile);
+    const service = f.open();
+    await assign(service);
+    const ledger = openManagedLedger(dataDir)!;
+    try {
+      ledger.exec("CREATE TABLE orchestration_worker_restarts (request_id TEXT PRIMARY KEY)");
+    } finally {
+      ledger.close();
+    }
+    f.readLive.mockClear();
+    await service.catchUp();
+    expect(f.readLive.mock.calls.length).toBeGreaterThan(0);
+    expect(reconcile).not.toHaveBeenCalled();
   });
 });

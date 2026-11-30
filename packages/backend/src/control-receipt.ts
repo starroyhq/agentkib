@@ -89,7 +89,8 @@ export function acceptNativeControlReceipt(
       .prepare(
         "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND device_id=? AND " +
           "((phase='dispatched' AND result IS NULL) OR " +
-          "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1))",
+          "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1 " +
+          "AND COALESCE(json_extract(result,'$.recovery'),'')<>'orphaned-claude-command'))",
       )
       .run(
         JSON.stringify({

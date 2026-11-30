@@ -466,15 +466,20 @@ it("refreshes HTTP access on focus without replacing the current session stream"
 });
 
 describe("control outcome recovery", () => {
-  it("reconciles the original unknown send even when its reason normally allows backoff", async () => {
+  it("reads the original unknown send while allowing a fresh submission", async () => {
     const server = createServer();
-    server.state.mutation = async (path) =>
-      path.endsWith("/send")
+    const sends: Array<{ requestId: string; text: string }> = [];
+    server.state.mutation = async (path, init) => {
+      if (!path.endsWith("/send")) return json({});
+      const { requestId, text } = JSON.parse(String(init?.body));
+      sends.push({ requestId, text });
+      return sends.length === 1
         ? json(
             { error: "outcome_unknown", reason: "session-compacting", controlOutcome: "unknown" },
             409,
           )
-        : json({});
+        : json({ status: "accepted" });
+    };
     await openSession();
     const scope = pendingScope("", "browser");
     const input = screen.getByLabelText("发送消息");
@@ -490,8 +495,17 @@ describe("control outcome recovery", () => {
       ),
     );
     fireEvent.change(input, { target: { value: "next draft" } });
-    expect(send).toBeDisabled();
+    await waitFor(() => expect(send).toBeEnabled());
     expect(screen.getByText("Secret history")).toBeVisible();
+    expect(sends).toEqual([{ requestId: pending.requestId, text: "first draft" }]);
+    fireEvent.click(send);
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(sends).toEqual([
+      { requestId: pending.requestId, text: "first draft" },
+      { requestId: expect.any(String), text: "next draft" },
+    ]);
+    expect(sends[1].requestId).not.toBe(pending.requestId);
+    expect(readPending(scope)).toEqual([pending]);
 
     server.state.receipt = {
       ...pending,
@@ -502,12 +516,8 @@ describe("control outcome recovery", () => {
     };
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     fireEvent(window, new Event("focus"));
-    await waitFor(() => expect(send).toBeEnabled());
-    expect(readPending(scope)).toEqual([]);
-    expect(input).toHaveValue("next draft");
-    expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
-      1,
-    );
+    await waitFor(() => expect(readPending(scope)).toEqual([]));
+    expect(sends).toHaveLength(2);
   });
 });
 
@@ -731,7 +741,9 @@ describe("durable Codex control recovery", () => {
     await openSession();
     fireEvent.change(screen.getByLabelText("发送消息"), { target: { value: "keep this draft" } });
     expect(readPending(scope)).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    const receiptReads = () =>
+      server.fetcher.mock.calls.filter(([url]) => String(url).includes("/requests/"));
     server.state.receipt = {
       found: true,
       requestId,
@@ -740,13 +752,9 @@ describe("durable Codex control recovery", () => {
       completionObserved: false,
     };
     refocusWindow();
-    await waitFor(() =>
-      expect(
-        server.fetcher.mock.calls.filter(([url]) => String(url).includes("/requests/")).length,
-      ).toBeGreaterThan(1),
-    );
+    await waitFor(() => expect(receiptReads().length).toBeGreaterThan(1));
     expect(readPending(scope)).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     server.state.receipt = {
       found: true,
       requestId,
@@ -758,6 +766,10 @@ describe("durable Codex control recovery", () => {
     await waitFor(() => expect(readPending(scope)).toEqual([]));
     await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
     expect(screen.getByLabelText("发送消息")).toHaveValue("keep this draft");
+    for (const [url, init] of receiptReads()) {
+      expect(String(url)).toContain(`/requests/${requestId}`);
+      expect(init?.method).toBe("GET");
+    }
     expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
       0,
     );
@@ -777,12 +789,14 @@ describe("durable Codex control recovery", () => {
     const pending = readPending(scope)[0];
     expect(pending.kind).toBe("send");
     expect(sessionStorage.getItem(scope)).not.toContain("private prompt");
-    await waitFor(() =>
-      expect(server.fetcher.mock.calls.some(([url]) => String(url).includes("/requests/"))).toBe(
-        true,
-      ),
-    );
+    const originalReceiptReads = () =>
+      server.fetcher.mock.calls.filter(
+        ([url, init]) =>
+          String(url).includes(`/requests/${pending.requestId}`) && init?.method === "GET",
+      ).length;
+    await waitFor(() => expect(originalReceiptReads()).toBeGreaterThan(0));
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    const readsBeforeReload = originalReceiptReads();
     cleanup();
     SessionConnection.instances = [];
     server.state.receipt = {
@@ -795,7 +809,8 @@ describe("durable Codex control recovery", () => {
     };
     await openSession();
     fireEvent.change(screen.getByLabelText("发送消息"), { target: { value: "new draft" } });
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    await waitFor(() => expect(originalReceiptReads()).toBeGreaterThan(readsBeforeReload));
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
     expect(readPending(scope)).toEqual([pending]);
     server.state.receipt = {
       found: true,
@@ -807,8 +822,8 @@ describe("durable Codex control recovery", () => {
       ack: { accepted: true, completed: false },
     };
     invalidateReceipts();
-    await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
-    expect(readPending(scope)).toEqual([]);
+    await waitFor(() => expect(readPending(scope)).toEqual([]));
+    expect(screen.getByLabelText("发送消息")).toHaveValue("new draft");
     expect(server.fetcher.mock.calls.filter(([url]) => String(url).endsWith("/send"))).toHaveLength(
       1,
     );

@@ -21,7 +21,6 @@ const controls: readonly SessionControl[] = [
   "assign",
   "takeover",
   "handback",
-  "reconcile",
   "endProcess",
   "fork",
   "resumeQueue",
@@ -59,7 +58,7 @@ function managed(overrides: Partial<SessionStateFacts> = {}): SessionStateFacts 
     terminalResumeVerified: false,
     handover: "unavailable",
     recovery: {
-      automaticReconcile: false,
+      automaticReconcile: true,
       reconnect: true,
       turnUpdates: false,
       ownershipUpdates: false,
@@ -86,7 +85,6 @@ function reconcile(
 ): SessionStateEvent {
   return {
     kind: "reconcile",
-    intent: "manual",
     expectedRevision: facts.revision,
     completedRequests: new Set(completedRequests),
   };
@@ -136,7 +134,7 @@ function clearScheduledPause(facts: SessionStateFacts): SessionStateEvent {
   return {
     kind: "queue-cause-observed",
     expectedRevision: facts.revision,
-    reason: "scheduled-outcome-unknown",
+    reason: "scheduled-dispatch-unconfirmed",
     cause: "absent",
   };
 }
@@ -170,58 +168,208 @@ function shortestPath(
 }
 
 describe("session state transitions", () => {
-  it("keeps a failed attempt until a new reconciliation succeeds without replay", () => {
-    const initial = managed({
-      turn: { phase: "outcome-unknown", turnId: "stopped", cause: "protocol-stop" },
+  it("publishes automatic receipt phases without introducing a write or a manual recovery", () => {
+    const facts = managed({
+      turn: { phase: "outcome-unknown", turnId: "old-turn", cause: "runner-lost" },
       unknownCommands: pending({
-        kind: "steer",
-        requestId: "steer",
+        kind: "send",
+        requestId: "old-send",
         side: "agentkib",
         phase: "dispatched",
       }),
     });
-    const start = (facts: SessionStateFacts) =>
-      ({
-        kind: "reconcile-started",
-        intent: "manual",
-        expectedRevision: facts.revision,
-      }) as const;
-    const started = applied(transitionSessionState(initial, start(initial)));
+    const start = { kind: "reconcile-started", expectedRevision: facts.revision } as const;
+    const started = applied(transitionSessionState(facts, start));
     assert.deepEqual(started.facts.reconciliation, { phase: "reconciling" });
-    assert.deepEqual(started.facts.unknownCommands, initial.unknownCommands);
+    assert.deepEqual(deriveSessionState(started.facts).controls.send, { state: "enabled" });
+    assert.equal(started.dispatch, undefined);
     assert.deepEqual(started.receipts, []);
-    assert.deepEqual(transitionSessionState(started.facts, start(started.facts)), {
-      state: "refused",
-      facts: started.facts,
-      reason: "reconciling",
-    });
+    assert.deepEqual(
+      transitionSessionState(started.facts, { ...start, expectedRevision: started.facts.revision }),
+      { state: "refused", facts: started.facts, reason: "not-applicable" },
+    );
+    const unconfirmed = applied(
+      transitionSessionState(started.facts, {
+        kind: "reconcile-unconfirmed",
+        expectedRevision: started.facts.revision,
+      }),
+    );
+    assert.deepEqual(unconfirmed.facts.reconciliation, { phase: "unconfirmed" });
+    assert.deepEqual(unconfirmed.facts.unknownCommands, facts.unknownCommands);
+    const result = applied(
+      transitionSessionState(unconfirmed.facts, {
+        kind: "reconcile",
+        expectedRevision: unconfirmed.facts.revision,
+        deliveredRequests: new Set(["old-send"]),
+      }),
+    );
+    assert.equal(result.facts.reconciliation, null);
+    assert.equal(result.dispatch, undefined);
+    assert.deepEqual(result.receipts, [{ requestId: "old-send", outcome: "accepted" }]);
+    assert.deepEqual(result.facts.turn, idle);
+  });
 
-    const failure = {
-      kind: "reconcile-failed",
-      expectedRevision: started.facts.revision,
-      reason: "state-unknown",
+  it.each(["send", "takeover"] as const)(
+    "settles absent-writer receipts before admitting a fresh %s only once",
+    (operation) => {
+      const facts = managed({
+        ...(operation === "takeover"
+          ? ({
+              execution: { owner: "none", evidence: "live" },
+              managedRecord: "none",
+              handover: "available",
+            } as const)
+          : {}),
+        turn: { phase: "outcome-unknown", turnId: "old-turn", cause: "runner-lost" },
+        reconciliation: { phase: "unconfirmed" },
+        unknownCommands: pending(
+          { kind: "send", requestId: "sent", side: "agentkib", phase: "dispatched" },
+          { kind: "steer", requestId: "unconfirmed", side: "agentkib", phase: "dispatched" },
+          { kind: "stop", requestId: "old-stop", side: "agentkib", phase: "dispatched" },
+          {
+            kind: "unclassified",
+            requestId: "old-unclassified",
+            side: "unknown",
+            phase: "dispatched",
+          },
+          { kind: "send", requestId: "not-written", side: "agentkib", phase: "prepared" },
+        ),
+      });
+      const event = {
+        kind: "write",
+        operation,
+        requestId: "new",
+        requestKnown: false,
+        expectedRevision: facts.revision,
+        deliveredRequests: new Set(["sent"]),
+      } as const;
+      const settled = applied(transitionSessionState(facts, event));
+      assert.deepEqual(settled.receipts, [
+        { requestId: "sent", outcome: "accepted" },
+        { requestId: "unconfirmed", outcome: "unknown" },
+        { requestId: "old-stop", outcome: "completed" },
+        { requestId: "old-unclassified", outcome: "unknown" },
+        { requestId: "not-written", outcome: "not-dispatched" },
+      ]);
+      assert.equal(settled.facts.reconciliation, null);
+      assert.deepEqual(settled.dispatch, { operation, requestId: "new" });
+      assert.deepEqual(
+        settled.facts.unknownCommands,
+        pending(
+          operation === "send"
+            ? { kind: "send", requestId: "new", side: "agentkib", phase: "prepared" }
+            : {
+                kind: "lease",
+                direction: "takeover",
+                requestId: "new",
+                side: "agentkib",
+                phase: "prepared",
+              },
+        ),
+      );
+      assert.deepEqual(
+        transitionSessionState(settled.facts, {
+          ...event,
+          expectedRevision: settled.facts.revision,
+        }),
+        { state: "refused", facts: settled.facts, reason: "request-already-known" },
+      );
+      assert.deepEqual(
+        transitionSessionState(facts, {
+          ...event,
+          requestId: "already-settled",
+          requestKnown: true,
+        }),
+        { state: "refused", facts, reason: "request-already-known" },
+      );
+    },
+  );
+
+  it("admits the next frame to the existing writer while an earlier result is unknown", () => {
+    const old = { kind: "send", requestId: "old", side: "agentkib", phase: "dispatched" } as const;
+    const facts = managed({
+      managedWriter: "live",
+      turn: { phase: "outcome-unknown", turnId: "old-turn", cause: "input-unconfirmed" },
+      unknownCommands: pending(old),
+    });
+    const admission = applied(
+      transitionSessionState(facts, {
+        kind: "write",
+        operation: "send",
+        requestId: "next",
+        requestKnown: false,
+        expectedRevision: facts.revision,
+      }),
+    );
+    assert.deepEqual(admission.dispatch, { operation: "send", requestId: "next" });
+    assert.deepEqual(admission.receipts, []);
+    assert.deepEqual(
+      admission.facts.unknownCommands,
+      pending(old, { kind: "send", requestId: "next", side: "agentkib", phase: "prepared" }),
+    );
+  });
+
+  it("retains an unconfirmed transfer or writer instead of admitting a new write", () => {
+    const event = {
+      kind: "write",
+      operation: "send",
+      requestId: "new",
+      requestKnown: false,
     } as const;
-    const failed = applied(transitionSessionState(started.facts, failure));
-    assert.deepEqual(failed.facts.reconciliation, {
-      phase: "reconcile-failed",
-      reason: "state-unknown",
+    const transferring = managed({
+      unknownCommands: pending({
+        kind: "lease",
+        direction: "handback",
+        requestId: "transfer",
+        side: "agentkib",
+        phase: "dispatched",
+      }),
     });
-    assert.deepEqual(failed.facts.unknownCommands, initial.unknownCommands);
-    assert.deepEqual(failed.receipts, []);
-    const stillOccupied = { ...failed.facts, managedWriter: "live" } as const;
-    assert.equal(transitionSessionState(stillOccupied, start(stillOccupied)).state, "refused");
+    assert.deepEqual(
+      transitionSessionState(transferring, { ...event, expectedRevision: transferring.revision }),
+      { state: "refused", facts: transferring, reason: "lease-pending" },
+    );
+    const occupied = managed({ managedWriter: "cleanup-unconfirmed" });
+    assert.deepEqual(
+      transitionSessionState(occupied, { ...event, expectedRevision: occupied.revision }),
+      { state: "refused", facts: occupied, reason: "writer-unconfirmed" },
+    );
+  });
 
-    const renewed = applied(transitionSessionState(failed.facts, start(failed.facts)));
-    assert.deepEqual(transitionSessionState(renewed.facts, failure), {
-      state: "refused",
-      facts: renewed.facts,
-      reason: "stale-revision",
+  it("settles a delivered managed input and retires an unclassified old receipt before handback", () => {
+    const old = managed({
+      unknownCommands: pending(
+        { kind: "send", requestId: "delivered", side: "agentkib", phase: "dispatched" },
+        { kind: "unclassified", requestId: "old", side: "unknown", phase: "dispatched" },
+        { kind: "settings", requestId: "terminal-setting", side: "terminal", phase: "dispatched" },
+      ),
     });
-    assert.deepEqual(shortestPath(renewed.facts, "send", [reconcile]), ["reconcile"]);
-    const settled = applied(transitionSessionState(renewed.facts, reconcile(renewed.facts)));
-    assert.equal(settled.facts.reconciliation, null);
-    assert.deepEqual(settled.facts.turn, idle);
-    assert.deepEqual(settled.receipts, [{ requestId: "steer", outcome: "unknown" }]);
+    const contested = applied(transitionSessionState(old, resume(old))).facts;
+    const returned = applied(
+      transitionSessionState(
+        contested,
+        automaticHandback(contested, {
+          writer: "absent",
+          observation: observedTerminal,
+          deliveredRequests: new Set(["delivered"]),
+        }),
+      ),
+    );
+    assert.deepEqual(returned.receipts, [
+      { requestId: "delivered", outcome: "accepted" },
+      { requestId: "old", outcome: "unknown" },
+    ]);
+    assert.deepEqual(
+      returned.facts.unknownCommands,
+      pending({
+        kind: "settings",
+        requestId: "terminal-setting",
+        side: "terminal",
+        phase: "dispatched",
+      }),
+    );
+    assert.equal(returned.facts.managedRecord, "returned");
+    assert.equal(returned.dispatch, undefined);
   });
 
   it.each([
@@ -237,16 +385,12 @@ describe("session state transitions", () => {
       ),
     });
     const state = deriveSessionState(facts);
-    assert.deepEqual(state.controls.send, {
-      state: "disabled",
-      reason: "outcome-unknown",
-      recoveries: [{ kind: "action", action: "reconcile" }],
-    });
-    assert.equal(state.controls.assign.state, "disabled");
+    assert.equal(state.turn.phase, "outcome-unknown");
+    assert.deepEqual(state.controls.send, { state: "enabled" });
+    assert.equal(state.controls.assign.state, "enabled");
+    assert.deepEqual(shortestPath(facts, "send", []), []);
 
     const resolveOpener = (facts: SessionStateFacts) => reconcile(facts, ["opener", "prepared"]);
-    assert.equal(shortestPath(facts, "send", []), undefined);
-    assert.deepEqual(shortestPath(facts, "send", [resolveOpener]), ["reconcile"]);
     const result = applied(transitionSessionState(facts, resolveOpener(facts)));
     assert.deepEqual(result.receipts, [
       { requestId: "opener", outcome: "completed" },
@@ -326,24 +470,20 @@ describe("session state transitions", () => {
         side: "agentkib",
         phase: "dispatched",
       }),
-      reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
       recovery: { ...initial.recovery, automaticReconcile: true },
     });
-    assert.deepEqual(deriveSessionState(facts).controls.send, {
-      state: "disabled",
-      reason: "outcome-unknown",
-      recoveries: [{ kind: "automatic", signal: "receipt-reconciled" }],
-    });
+    const awaitingReceipt = deriveSessionState(facts);
+    assert.equal(awaitingReceipt.turn.phase, "outcome-unknown");
+    assert.deepEqual(awaitingReceipt.controls.send, { state: "enabled" });
+    assert.deepEqual(awaitingReceipt.controls.settings, { state: "enabled" });
     const result = applied(
       transitionSessionState(facts, {
         kind: "reconcile",
-        intent: "automatic",
         expectedRevision: facts.revision,
         completedRequests: new Set(),
       }),
     );
     assert.deepEqual(result.receipts, [{ requestId: "old-settings", outcome: "unknown" }]);
-    assert.equal(result.facts.reconciliation, null);
     const state = deriveSessionState(result.facts);
     assert.equal(state.controls.send.state, "enabled");
     assert.equal(state.controls.settings.state, "enabled");
@@ -360,7 +500,7 @@ describe("session state transitions", () => {
   });
 
   it("resolves a stale queue pause without resolving an independently unknown turn", () => {
-    const reason = "scheduled-outcome-unknown";
+    const reason = "scheduled-dispatch-unconfirmed";
     const facts = managed({
       turn: { phase: "unknown", turnId: null, cause: null },
       queue: { state: "paused", reason, cause: "unknown" },
@@ -368,7 +508,6 @@ describe("session state transitions", () => {
     const result = applied(
       transitionSessionState(facts, {
         kind: "reconcile",
-        intent: "manual",
         expectedRevision: facts.revision,
         completedRequests: new Set(),
         queueCause: { reason, cause: "absent" },
@@ -381,12 +520,34 @@ describe("session state transitions", () => {
     assert.equal(state.controls.send.state, "disabled");
   });
 
+  it("only explicitly resumes the queue after retiring an unconfirmed scheduled input", () => {
+    const reason = "scheduled-input-unconfirmed" as const;
+    const facts = managed({ queue: { state: "paused", reason, cause: "present" } });
+    const settled = applied(
+      transitionSessionState(facts, {
+        kind: "queue-cause-observed",
+        expectedRevision: facts.revision,
+        reason,
+        cause: "absent",
+      }),
+    ).facts;
+    assert.deepEqual(deriveSessionState(settled).queue, { state: "paused", reason });
+    assert.deepEqual(deriveSessionState(settled).controls.resumeQueue, { state: "enabled" });
+    const resumed = applied(
+      transitionSessionState(settled, {
+        kind: "resume-queue",
+        expectedRevision: settled.revision,
+      }),
+    ).facts;
+    assert.deepEqual(deriveSessionState(resumed).queue, { state: "running", reason: null });
+  });
+
   it("hands back the contested lead and clears a stale scheduler pause independently", () => {
     const facts = managed({
       role: { kind: "lead" },
       projectAgentToolsReady: true,
       recovery: { ...managed().recovery, queueUpdates: true },
-      queue: { state: "paused", reason: "scheduled-outcome-unknown", cause: "present" },
+      queue: { state: "paused", reason: "scheduled-dispatch-unconfirmed", cause: "present" },
       unknownCommands: pending(
         { kind: "report", requestId: "old-host-report", side: "agentkib", phase: "dispatched" },
         { kind: "settings", requestId: "terminal-settings", side: "terminal", phase: "dispatched" },
@@ -403,7 +564,7 @@ describe("session state transitions", () => {
     });
     assert.equal(resumed.terminalConnection, "none");
     assert.equal(state.projectAgentToolsReady, null);
-    assert.deepEqual(state.queue, { state: "paused", reason: "scheduled-outcome-unknown" });
+    assert.deepEqual(state.queue, { state: "paused", reason: "scheduled-dispatch-unconfirmed" });
     assert.equal(shortestPath(resumed, "report", [automaticHandback]), undefined);
     assert.equal(shortestPath(resumed, "report", [clearScheduledPause]), undefined);
     assert.deepEqual(shortestPath(resumed, "report", [automaticHandback, clearScheduledPause]), [
@@ -648,7 +809,7 @@ describe("session state transitions", () => {
   it("restarts from the same public state when the persisted facts have not changed", () => {
     const facts = managed({
       turn: { phase: "outcome-unknown", turnId: "stopped", cause: "protocol-stop" },
-      queue: { state: "paused", reason: "scheduled-outcome-unknown", cause: "unknown" },
+      queue: { state: "paused", reason: "scheduled-dispatch-unconfirmed", cause: "unknown" },
       unknownCommands: pending({
         kind: "steer",
         requestId: "steer",

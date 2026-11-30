@@ -1,5 +1,7 @@
 // @vitest-environment node
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -26,7 +28,12 @@ import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-p
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
-import { readManagedUsageLimit } from "../../../packages/backend/src/managed-ledger";
+import {
+  acknowledgeDispatchedManagedCommand,
+  readManagedUsageLimit,
+  readUnknownManagedCommands,
+} from "../../../packages/backend/src/managed-ledger";
+import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
   type WorkerRestartRequest,
@@ -37,6 +44,7 @@ import type { NativeSession } from "../../../packages/backend/src/session-store"
 import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -1268,6 +1276,62 @@ describe.runIf(process.platform !== "win32")("a Devin turn's result", () => {
 });
 
 describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker", () => {
+  it("keeps legacy restart stops pending without proof tied to the original writer", async () => {
+    const f = fixture();
+    const { lease, registry } = reserveColdWorkerRestart(f.root, f.id, "devin");
+    expect(await f.web.devinSessionProvider().reconcileWorkerRestart(lease)).toBe(false);
+    expect(registry.workerRestartWindow(f.id).pending?.requestId).toBe(lease.requestId);
+  });
+
+  it("requires the original Devin writer to exit even when the native lock is absent", async () => {
+    const f = fixture();
+    const { lease: previous, registry } = reserveColdWorkerRestart(f.root, f.id, "devin");
+    const provider = f.web.devinSessionProvider();
+    const sessionHome = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli");
+    const writer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const exited = once(writer, "exit");
+    cleanups.push(async () => {
+      if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+      await exited;
+    });
+    expect(writer.pid).toBeDefined();
+    acknowledgeDispatchedManagedCommand(f.root, previous.requestId, {
+      ...JSON.parse(previous.evidence),
+      nativeId: "brisk-otter",
+      sessionHome,
+      writerPid: writer.pid,
+    });
+    const lease = pendingWorkerRestartLeases(f.root).find(
+      (item) => item.requestId === previous.requestId,
+    )!;
+    expect(await provider.reconcileWorkerRestart(lease)).toBe(false);
+    expect(registry.workerRestartWindow(f.id).pending?.requestId).toBe(lease.requestId);
+    writer.kill("SIGKILL");
+    await exited;
+    const locks = path.join(sessionHome, "session_locks");
+    const lock = path.join(locks, "brisk-otter.lock");
+    mkdirSync(locks, { recursive: true });
+    for (const contents of [String(process.pid), "malformed"]) {
+      writeFileSync(lock, contents);
+      expect(await provider.reconcileWorkerRestart(lease)).toBe(false);
+      expect(registry.workerRestartWindow(f.id).pending?.requestId).toBe(lease.requestId);
+    }
+    rmSync(lock);
+    expect(await provider.reconcileWorkerRestart(lease)).toBe(true);
+    expect(registry.workerRestartWindow(f.id).pending).toBeNull();
+    expect(
+      readControlReceipt(f.root, { requestId: lease.requestId, deviceId: lease.deviceId }),
+    ).toMatchObject({
+      status: "unknown",
+      operation: "stop",
+      ack: { recovery: "worker-restart-writer-released" },
+    });
+    expect(f.log("resume.log")).toBe("");
+  });
+
   async function restart(f: ReturnType<typeof fixture>) {
     const provider = f.web.devinSessionProvider() as DevinSessionProvider;
     const live = await f.live();
@@ -1386,6 +1450,15 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const { admit, send, receipt } = await restart(f);
     expect(await send()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
     expect(receipt()).toMatchObject({ status: "unknown" });
+    expect(readUnknownManagedCommands(f.root, f.id)).toEqual([
+      expect.objectContaining({
+        evidence: expect.objectContaining({
+          operation: "worker-restart",
+          nativeId: "brisk-otter",
+          writerPid: expect.any(Number),
+        }),
+      }),
+    ]);
     expect(await send()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
     expect(admit).toHaveBeenCalledTimes(1);
     expect(stop).toHaveBeenCalledTimes(1);

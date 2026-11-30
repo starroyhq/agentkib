@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer, type AddressInfo, type Socket } from "node:net";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +17,7 @@ import * as supervisor from "../../../packages/backend/src/agents/claude/claude-
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import {
   ClaudeManagedRunnerProcess,
+  ClaudeUndispatchedError,
   type ClaudeRunnerOptions,
   type ClaudeRunnerSnapshot,
   type ClaudeRunnerTerminalResult,
@@ -22,7 +33,45 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function fixture(mode = "ordinary", options: ClaudeRunnerOptions = {}, fresh = true) {
+async function fixtureDescendantControl() {
+  const connected = Promise.withResolvers<Socket>();
+  const completion = Promise.withResolvers<string>();
+  let connection: Socket | undefined;
+  const server = createServer((socket) => {
+    if (connection) return socket.destroy();
+    connection = socket;
+    let reply = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (part) => (reply += part));
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => completion.resolve(reply));
+    connected.resolve(socket);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  cleanups.push(async () => {
+    connection?.destroy();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    connected: connected.promise,
+    async stop() {
+      const socket = await connected.promise;
+      socket.write("stop");
+      return await completion.promise;
+    },
+  };
+}
+
+function fixture(
+  mode = "ordinary",
+  options: ClaudeRunnerOptions = {},
+  fresh = true,
+  descendantPort?: number,
+) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-runner-parity-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -52,6 +101,14 @@ const log = (value) => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 log({args: process.argv.slice(2)});
 const mode = process.env.PARITY_MODE;
+const closeForegroundStream = code => {
+  process.stdout.write('', () => {
+    // macOS must freeze the live root before it can prove descendant exit.
+    // On other platforms the supervisor itself proves a natural exit.
+    if(process.platform === 'darwin') fs.closeSync(1);
+    else process.exit(code);
+  });
+};
 let first, firstSession;
 const steers = [];
 const lifecycle = (command_uuid, state) => send({type:'command_lifecycle', command_uuid, state});
@@ -120,11 +177,19 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       // The CLI queues the steer during the current stream, then starts it after the first result.
       steers.push(frame.uuid);
       lifecycle(frame.uuid, 'queued');
+      if(mode === 'steer-rollover-exit-with-open-opener') {
+        closeForegroundStream(1);
+        return;
+      }
       const batch = mode === 'steer-rollover-batch' || mode.startsWith('steer-rollover-partial-result') ||
         mode.startsWith('steer-rollover-no-start');
       if(batch && steers.length < 2) return;
       finishReply([first], firstReply, 'First reply');
       lifecycle(first, 'completed');
+      if(mode === 'steer-rollover-exit-before-start') {
+        closeForegroundStream(1);
+        return;
+      }
       if(mode.startsWith('steer-rollover-no-start')) {
         if(mode.endsWith('completed-only')) for(const uuid of steers) lifecycle(uuid, 'completed');
         // Prove the child and frame reader are still live after omitting the start events.
@@ -165,6 +230,39 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         release();
       } else continueTurn();
       return;
+    }
+    if(mode.startsWith('foreground-') && frame.message.content === 'run a foreground tool') {
+      send({type:'assistant',parent_tool_use_id:null,message:{id:'msg_'+frame.uuid, model:'fixture-model',
+        content:[{type:'tool_use', id:'toolu_foreground', name:'Bash', input:{command:'echo fixture'}}]}});
+      send({type:'system', subtype:'task_started', task_type:'local_bash', task_id:'foreground-task',
+        tool_use_id:'toolu_foreground', is_backgrounded:false});
+      if(mode === 'foreground-exit') {
+        closeForegroundStream(3);
+        return;
+      }
+      if(mode === 'foreground-limit' || mode.startsWith('foreground-limit-native-exit')) {
+        send({type:'rate_limit_event',rate_limit_info:{status:'rejected',rateLimitType:'five_hour',resetsAt:1800000000}});
+        send({type:'result',subtype:'success',is_error:true,api_error:'usage_limit_reached',
+          api_error_status:429,result:'Synthetic 5-hour limit reached',user_message_uuid:frame.uuid});
+        if(mode.endsWith('-descendant')) {
+          const child = require('node:child_process').spawn(process.execPath, ['-e',
+            "const socket=require('node:net').createConnection({host:'127.0.0.1',port:Number(process.argv[1])});" +
+            "socket.setEncoding('utf8');let input='';" +
+            "socket.on('data',part=>{input+=part;if(input==='stop')socket.end('stopped')});" +
+            "socket.on('error',()=>process.exit(1));socket.on('close',()=>process.exit(0));",
+            process.env.PARITY_DESCENDANT_PORT],
+            {detached:true,stdio:'ignore'});
+          child.unref();
+        }
+        if(mode.startsWith('foreground-limit-native-exit')) process.stdout.write('', () => process.exit(1));
+        return;
+      }
+      if(mode === 'foreground-result-and-exit') {
+        send({type:'result',subtype:'error_during_execution',is_error:true,errors:['Synthetic failure'],
+          user_message_uuid:frame.uuid});
+        closeForegroundStream(1);
+        return;
+      }
     }
     if(process.env.PARITY_MODE === 'inherited-plan-late')
       send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
@@ -223,6 +321,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       PARITY_MODE: mode,
       PARITY_REPLY_IDS: JSON.stringify(nativeReplyIds),
       PARITY_ROLLOVER_GATE: path.join(root, "continue-steer"),
+      ...(descendantPort !== undefined && { PARITY_DESCENDANT_PORT: String(descendantPort) }),
     },
     (snapshot) => {
       for (const listener of listeners) listener(snapshot);
@@ -239,7 +338,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       },
     },
   );
-  cleanups.push(() => runner.shutdown());
+  let permitUnconfirmedCleanup = false;
+  cleanups.push(async () => {
+    try {
+      await runner.shutdown();
+    } catch (error) {
+      if (!permitUnconfirmedCleanup || !runner.cleanupError) throw error;
+    }
+  });
   const frames = () =>
     readFileSync(log, "utf8")
       .trim()
@@ -264,6 +370,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     observations,
     events,
     nativeReplyIds,
+    expectUnconfirmedCleanup: () => (permitUnconfirmedCleanup = true),
     releaseRollover: () => writeFileSync(path.join(root, "continue-steer"), ""),
     waitForSnapshot,
     waitForResult,
@@ -880,6 +987,238 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
       expect(launches).toHaveLength(2);
       expect(launches[1].args).toContain(`--resume=${f.runner.sessionId}`);
       expect(launches[1].args).not.toContain("--fork-session");
+    });
+
+    it("settles a usage-limit result while a foreground task is still listed", async () => {
+      const f = fixture("foreground-limit");
+      const requestId = randomUUID();
+      const completed = f.waitForResult(requestId);
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      await completed;
+      const idle = await f.waitForSnapshot((state) => state.status === "idle");
+      expect(idle).toMatchObject({
+        turnId: requestId,
+        lastOutcome: "failed",
+        sendEnabled: true,
+        reason: "claude-usage-limit: Synthetic 5-hour limit reached",
+        terminalResult: { turnId: requestId, success: false, subtype: "success" },
+      });
+      expect(f.runner.state.usageLimit).toMatchObject({
+        kind: "five-hour",
+        resetsAt: 1_800_000_000_000,
+      });
+      expect(f.runner.state.foregroundTasks.size).toBe(0);
+      const nextId = randomUUID();
+      const nextCompleted = f.waitForResult(nextId);
+      await f.runner.send(f.executable, "next task", nextId, idle.revision);
+      await nextCompleted;
+      expect(f.results.map(({ turnId, success }) => [turnId, success])).toEqual([
+        [requestId, false],
+        [nextId, true],
+      ]);
+      expect(f.frames().filter((frame) => frame.args)).toHaveLength(1);
+    });
+
+    it("reads the final failed result before confirming the writer's exit", async () => {
+      const f = fixture("foreground-result-and-exit");
+      const requestId = randomUUID();
+      const completed = f.waitForResult(requestId);
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      await completed;
+      const idle = await f.waitForSnapshot(
+        (state) => state.status === "idle" && !f.runner.hasWorker,
+      );
+      expect(idle).toMatchObject({
+        turnId: requestId,
+        sendEnabled: true,
+        lastOutcome: "failed",
+        terminalResult: { turnId: requestId, success: false },
+      });
+      expect(idle).not.toHaveProperty("exitedForegroundTurnId");
+      expect(f.results).toHaveLength(1);
+    });
+
+    it.skipIf(process.platform !== "darwin")(
+      "refuses a new send before changing turn identity while the previous writer closes",
+      async () => {
+        const f = fixture("foreground-result-and-exit");
+        const entered = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        const terminate = MacOwnedProcessTree.prototype.terminate;
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
+            entered.resolve();
+            await finish.promise;
+            return terminate.call(this, child);
+          });
+        const first = randomUUID();
+        const next = randomUUID();
+        const dispatch = vi.fn();
+        const completed = f.waitForResult(first);
+        try {
+          await f.runner.send(f.executable, "run a foreground tool", first, 0);
+          await completed;
+          await entered.promise;
+          const closing = f.runner.snapshot();
+          expect(closing).toMatchObject({
+            turnId: first,
+            sendEnabled: false,
+            lastOutcome: "failed",
+          });
+          await expect(
+            f.runner.send(f.executable, "must not be dispatched", next, closing.revision, dispatch),
+          ).rejects.toBeInstanceOf(ClaudeUndispatchedError);
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(f.runner.snapshot()).toMatchObject({
+            turnId: first,
+            terminalResult: { turnId: first, success: false },
+          });
+          const closed = f.waitForSnapshot((row) => row.sendEnabled && !f.runner.hasWorker);
+          finish.resolve();
+          expect(await closed).toMatchObject({
+            turnId: first,
+            lastOutcome: "failed",
+            terminalResult: { turnId: first, success: false },
+          });
+          expect(
+            f
+              .frames()
+              .filter((row) => row.type === "user")
+              .map(({ uuid }) => uuid),
+          ).toEqual([first]);
+          expect(f.results.map(({ turnId }) => turnId)).toEqual([first]);
+        } finally {
+          finish.resolve();
+          cleanup.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([false, true])(
+      "retains the quota result after real macOS process.exit while tree proof is absent (descendant: %s)",
+      async (descendant) => {
+        const control = descendant ? await fixtureDescendantControl() : undefined;
+        const f = fixture(
+          descendant ? "foreground-limit-native-exit-descendant" : "foreground-limit-native-exit",
+          {},
+          true,
+          control?.port,
+        );
+        f.expectUnconfirmedCleanup();
+        const terminate = MacOwnedProcessTree.prototype.terminate;
+        const cleanup = vi
+          .spyOn(MacOwnedProcessTree.prototype, "terminate")
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
+            if (child.exitCode === null && child.signalCode === null) await once(child, "close");
+            return terminate.call(this, child);
+          });
+        const first = randomUUID();
+        const completed = f.waitForResult(first);
+        const unresolvedOwner = f.waitForSnapshot(
+          (row) => row.reason?.startsWith("Claude process cleanup unconfirmed") === true,
+        );
+        try {
+          await f.runner.send(f.executable, "run a foreground tool", first, 0);
+          await completed;
+          const snapshot = await unresolvedOwner;
+          expect(snapshot).toMatchObject({
+            turnId: first,
+            sendEnabled: false,
+            lastOutcome: "failed",
+            terminalResult: { turnId: first, success: false },
+          });
+          expect(f.runner.state.usageLimit).toMatchObject({
+            kind: "five-hour",
+            resetsAt: 1_800_000_000_000,
+          });
+          expect(f.runner.hasWorker).toBe(true);
+          expect(snapshot.steeringRecovery).toBeUndefined();
+          await expect(
+            f.runner.send(
+              f.executable,
+              "must not start a replacement",
+              randomUUID(),
+              snapshot.revision,
+            ),
+          ).rejects.toBeInstanceOf(ClaudeUndispatchedError);
+          expect(f.results).toHaveLength(1);
+          expect(f.frames().filter((row) => row.args)).toHaveLength(1);
+          if (control) {
+            expect((await control.connected).destroyed).toBe(false);
+            expect(await control.stop()).toBe("stopped");
+          }
+        } finally {
+          cleanup.mockRestore();
+        }
+      },
+      15_000,
+    );
+
+    it.each([true, false])(
+      "keeps an unstarted steering input separate from its opener on writer exit (opener completed: %s)",
+      async (completed) => {
+        const f = fixture(
+          completed ? "steer-rollover-exit-before-start" : "steer-rollover-exit-with-open-opener",
+        );
+        const first = randomUUID();
+        const next = randomUUID();
+        const ready = f.waitForSnapshot((snapshot) => snapshot.streamText === "First reply");
+        await f.runner.send(f.executable, "opener", first, 0);
+        await ready;
+        const exited = f.waitForSnapshot((row) => row.steeringRecovery !== undefined);
+        await f.runner.steer("next input", next, first, f.runner.snapshot().revision);
+        const snapshot = await exited;
+        expect(snapshot).toMatchObject({
+          turnId: completed ? first : "",
+          status: "outcome-unknown",
+          reason: "claude-steering-start-unconfirmed",
+          lastOutcome: completed ? "succeeded" : null,
+          terminalResult: completed ? { turnId: first, success: true } : null,
+          pendingSteeringIds: [next],
+          steeringRecovery: { version: 1, inputIds: [next] },
+        });
+        expect(snapshot.exitedForegroundTurnId).toBe(completed ? undefined : first);
+        expect(f.results.map(({ turnId }) => turnId)).toEqual(completed ? [first] : []);
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([first, next]);
+        expect(f.runner.hasWorker).toBe(false);
+      },
+    );
+
+    it("releases a foreground turn after verified process exit without confirming its receipt", async () => {
+      const f = fixture("foreground-exit");
+      const requestId = randomUUID();
+      await f.runner.send(f.executable, "run a foreground tool", requestId, 0);
+      const idle = await f.waitForSnapshot((state) => state.exitedForegroundTurnId === requestId);
+      expect(idle).toMatchObject({
+        status: "idle",
+        turnId: "",
+        sendEnabled: true,
+        stopEnabled: false,
+        lastOutcome: null,
+        terminalResult: null,
+      });
+      expect(f.runner.hasWorker).toBe(false);
+      expect(f.runner.state.foregroundTasks.size).toBe(0);
+      expect(f.results).toEqual([]);
+
+      const nextId = randomUUID();
+      const nextCompleted = f.waitForResult(nextId);
+      await f.runner.send(f.executable, "new input", nextId, idle.revision);
+      await nextCompleted;
+      expect(f.runner.snapshot()).not.toHaveProperty("exitedForegroundTurnId");
+      expect(f.results.map(({ turnId }) => turnId)).toEqual([nextId]);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([requestId, nextId]);
     });
 
     it("does not infer completion or usage totals when CLI output closes without a native result", async () => {

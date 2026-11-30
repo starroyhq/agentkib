@@ -10,6 +10,13 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `Scoped capability compatibility for paired devices with a workspace allowlist.` | 逐项授权设备的 `GET /managed/capabilities` 和 `GET /codex/capabilities` 统一使用原有核权及回包，范围外的已知 Codex 会话仍返回 HTTP 200 和置灰能力。 | 依赖这一回包显示控件的已配对旧 Web 和手机。 | 最低受支持的 Web 和手机版本均能将能力读取的 403 `workspace_not_authorized` 显示为全部置灰后，切到带声明的读取并移除两道结构测试的例外。若逐项授权档位先退役，一并删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/service.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
+| `apps/desktop/electron/main/web/session-read-scope-routes.test.ts` | `approveLegacyBrowser` | 用旧浏览器配对形状核对回包，包含旧手机依赖的空终止流。 | 仍支持连接的旧配对记录和旧手机 | 确认支持范围内的客户端不再依赖旧流握手后移除该夹具。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyBytes` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyCharacters` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
@@ -39,6 +46,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-reconciliation-state.ts` | `Compatibility: Project Claude recovery in the legacy capability fields.` | 保留 `features.reconcile` 的可用性和原因，按各自条件投影 `features["end-process"]` 和 `features["recovery-fork"]`，供旧端读取恢复操作。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 所有受支持客户端都改用 v1 的 `recoveries` 和对应 `controls`。复验各设备授权下单项、双项和禁用的组合后，删除旧能力的映射。 |
 | `packages/backend/src/orchestration-tool-results.ts` | `legacyPanelStopReason` | 停止 Worker 时，原生运行器已不可用仍使用旧 RPC `detail: project-agent-failed`，具体原因由 `reason: session-runner-unavailable` 返回。 | 仍读取旧 RPC 主码的项目 Agent 面板客户端，包括 0.36.4 | 所有受支持的面板已读取 `reason`，并核对旧主码的任何依赖已移除后，删除映射。 |
 | `apps/desktop/electron/main/quit-work-preview.ts` | `The catalog fallback can warn about work.` | 旧后台不提供退出预检时，从目录读取仍在运行的任务供用户确认。目录只用于提醒，续跑票据来自当前后台核验。 | 仍可连接未实现 `quitWork.prepare` 的同机后台版本 | 最早受支持后台均实现预检后，用空任务、读失败和旧后台夹具核对，再移除旧版 RPC 分支。 |
+| `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject catalog caller metadata.` | 共享后台未声明 `catalog-read-caller` 时省略调用方标签，保留原目录和授权参数。 | 未声明该能力的受支持共享后台，包括 0.37.1 | 所有受支持的共享后台都能读取调用方标签，且混合版本及重连测试确认后，移除兼容分支。 |
 | `apps/desktop/test/read-state-claude-history.test.ts` | `legacyReport` | 核对旧桥接插件以 `isMeta` 写入的汇报仍有独立原生轮次，且已读只能使用当前记录的回复。 | 可读取含旧桥接汇报的 Claude Code 记录的宿主 | 确认所有受支持的历史和导入来源均不再含这一形状后，移除配套识别和测试。 |
 | `apps/desktop/electron/main/application-data-dir.ts` | `migrateLegacyDataDirectory` | 正式桌面应用首次启动时将旧数据目录迁到当前目录，保留用户配置和历史。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已使用新目录，旧数据迁移已完成。 |
 | `packages/backend/src/store-migrations.ts` | `normalizeLegacyWorkspaceTimestamps` | 把旧 SQLite 工作区和来源记录的时间字段转成当前时间格式。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已完成 schema 10 的时间转换，并保留当前格式的建库流程。 |

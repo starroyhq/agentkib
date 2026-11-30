@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { homedir } from "node:os";
 import { WebAccessService, createWebControlState } from "./web/service";
+import { scopedSessionReadsEnabled } from "./web/session-scope-rollout";
 import { SessionScopeShadow } from "./web/session-scope-shadow";
 import {
   ANTIGRAVITY_ACP_DISABLED,
@@ -439,6 +440,8 @@ async function startApplication(): Promise<void> {
   const sharedWebOptions = {
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
     scopeShadow,
+    scopeRuntime: () => runtimeHandshake,
+    scopedSessionReads: () => scopedSessionReadsEnabled(webDataDir),
     notificationPolicy,
     onNotificationRead: (sessionId, resultId) =>
       sessionNotifications?.desktop.acknowledge(sessionId, resultId),

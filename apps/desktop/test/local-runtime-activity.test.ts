@@ -92,6 +92,71 @@ describe("local runtime stalls", () => {
     });
   });
 
+  it("labels schedule-list in a stall and request without attaching identifiers", () => {
+    const finish = activity.beginRequest({
+      jsonrpc: "2.0",
+      method: RUNTIME_METHODS.sessionRequest,
+      params: {
+        host: {
+          request: {
+            operation: "schedule-list",
+            sessionId: "private-session",
+            workspaceId: "private-workspace",
+            deviceId: "private-device",
+          },
+        },
+      },
+    });
+    now = 2_101;
+    finish?.(success);
+    const context = { method: RUNTIME_METHODS.sessionRequest, operation: "schedule-list" };
+    expect(record.mock.calls).toEqual([
+      [{ kind: "stall", durationMs: 2_001, active: [context], activeCount: 1 }],
+      [
+        {
+          kind: "request",
+          ...context,
+          durationMs: 2_101,
+          stage: "runtime-dispatch",
+          outcome: "completed",
+        },
+      ],
+    ]);
+    expect(parseLocalRuntimeTraceRow({ v: 1, at: 10, ...record.mock.calls[1]?.[0] })).toMatchObject(
+      context,
+    );
+  });
+
+  it("reports one minute's timer delays below the stall threshold", () => {
+    activity.close();
+    const flush = vi.fn();
+    activity = new LocalRuntimeActivity({ record }, undefined, flush);
+    for (let tick = 0; tick < 499; tick++) {
+      now += tick < 480 ? 100 : 600;
+      vi.advanceTimersByTime(100);
+    }
+    expect(record).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    now += 600;
+    vi.advanceTimersByTime(100);
+    expect(record.mock.calls).toEqual([
+      [{ kind: "event-loop-delay", samples: 500, p50Ms: 0, p99Ms: 500 }],
+    ]);
+    expect(flush).toHaveBeenCalledOnce();
+
+    for (let tick = 0; tick < 600; tick++) {
+      now += 100;
+      vi.advanceTimersByTime(100);
+    }
+    expect(record).toHaveBeenLastCalledWith({
+      kind: "event-loop-delay",
+      samples: 600,
+      p50Ms: 0,
+      p99Ms: 0,
+    });
+    expect(flush).toHaveBeenCalledTimes(2);
+  });
+
   it("exports an exceeded batch budget with its actual outcome", () => {
     activity.close();
     activity = new LocalRuntimeActivity({ record }, (method) =>

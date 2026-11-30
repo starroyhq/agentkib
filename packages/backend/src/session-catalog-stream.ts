@@ -5,6 +5,14 @@ import {
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import {
+  catalogReadCaller,
+  finishCatalogReadStage,
+  recordCatalogInvalidation,
+  recordCatalogRead,
+  startCatalogReadStage,
+} from "./catalog-read-trace";
+import type { CatalogReadCaller } from "./catalog-read-trace";
 import { parameters } from "./rpc";
 
 const CATALOG_SETTLE_MS = 2_500;
@@ -68,14 +76,29 @@ function activityVersionOf(row: RecordValue): number | undefined {
 export function catalogRequestParams(params: RecordValue) {
   const assignmentScopeCheck =
     params.operation === "catalog" && params.assignmentScopeCheck === true;
-  if (params.operation !== "catalog" || (params.readerScope === undefined && !assignmentScopeCheck))
-    return { params, assignmentScopeCheck, readerScope: undefined };
+  if (
+    params.operation !== "catalog" ||
+    (params.readerScope === undefined &&
+      !assignmentScopeCheck &&
+      params.catalogCaller === undefined)
+  )
+    return { params, assignmentScopeCheck, readerScope: undefined, caller: undefined };
   const readerScope =
     params.readerScope === undefined
       ? undefined
       : parameters(z.object({ readerScope: z.string().min(1).max(512) }), params).readerScope;
-  const { readerScope: _scope, assignmentScopeCheck: _assignment, ...unscoped } = params;
-  return { params: unscoped, assignmentScopeCheck, readerScope };
+  const {
+    readerScope: _scope,
+    assignmentScopeCheck: _assignment,
+    catalogCaller,
+    ...unscoped
+  } = params;
+  return {
+    params: unscoped,
+    assignmentScopeCheck,
+    readerScope,
+    caller: catalogReadCaller(catalogCaller),
+  };
 }
 
 interface CatalogReadVersion {
@@ -87,6 +110,7 @@ interface CatalogReadVersion {
 interface CatalogReadOptions {
   fresh?: boolean;
   display?: boolean;
+  caller?: CatalogReadCaller;
 }
 
 interface CatalogProjectionOptions {
@@ -169,7 +193,11 @@ export class SessionCatalogRead {
 
   readProjection(
     read: () => Promise<unknown>,
-    options: CatalogProjectionOptions & { assignmentScopeCheck: boolean; readerScope?: string },
+    options: CatalogProjectionOptions & {
+      assignmentScopeCheck: boolean;
+      readerScope?: string;
+      caller?: CatalogReadCaller;
+    },
     projectReadState: (rows: unknown[], readerScope: string) => unknown[],
   ): Promise<unknown> {
     const {
@@ -177,6 +205,7 @@ export class SessionCatalogRead {
       catalogDisplay: display,
       catalogProof,
       readerScope,
+      caller,
     } = options;
     const requiresScope = catalogProof && !fresh;
     const scopeAtStart = requiresScope ? this.scopeStamp?.() : undefined;
@@ -185,12 +214,14 @@ export class SessionCatalogRead {
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       return scopeAtStart;
     };
-    return this.read(read, { fresh, display }).then(
+    return this.read(read, { fresh, display, caller }).then(
       (value) => {
-        const result =
-          readerScope && isCatalogRecord(value) && Array.isArray(value.sessions)
-            ? { ...value, sessions: projectReadState(value.sessions, readerScope) }
-            : value;
+        let result = value;
+        if (readerScope && isCatalogRecord(value) && Array.isArray(value.sessions)) {
+          const startedAt = startCatalogReadStage();
+          result = { ...value, sessions: projectReadState(value.sessions, readerScope) };
+          finishCatalogReadStage("projection", startedAt);
+        }
         const scope = confirmScope();
         return scope ? ({ result, scope } satisfies CatalogScopeProof) : result;
       },
@@ -202,6 +233,7 @@ export class SessionCatalogRead {
   }
 
   read<T>(read: () => Promise<T>, options: CatalogReadOptions = {}): Promise<T> {
+    recordCatalogRead(options.caller ?? (options.fresh ? "scope-fallback" : "ui-refresh"));
     // A new scope check needs a fresh projection, but does not change the underlying catalog.
     if (options.fresh) this.#generation += 1;
     return this.#read(read, options);
@@ -454,7 +486,12 @@ function patch(updates: CatalogUpdate[]): CatalogPayload {
   const payload = { ...CATALOG_DOMAIN, catalogPatch: { updates } };
   return Buffer.byteLength(JSON.stringify(payload)) <= MAX_CATALOG_PATCH_BYTES
     ? payload
-    : CATALOG_DOMAIN;
+    : patchLimit();
+}
+
+function patchLimit(): typeof CATALOG_DOMAIN {
+  recordCatalogInvalidation("patch-limit", "full");
+  return CATALOG_DOMAIN;
 }
 
 /** Known runtime states change only their existing row. Discovery and scoped fields still reconcile. */
@@ -603,11 +640,14 @@ export class SessionCatalogStream {
     if (isDeepStrictEqual(previous, continuation)) return;
     // External activity also carries a verified native turn identity. Reconcile
     // before replacing it with a different owner or dropping the external turn.
-    if (
-      row.externalTurn ||
-      (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES)
-    ) {
-      this.#reconcileActivity(!row.externalTurn);
+    if (row.externalTurn) {
+      recordCatalogInvalidation("session-publish", "reconcile");
+      this.#reconcileActivity();
+      return;
+    }
+    if (!this.#updates.has(sessionId) && this.#updates.size >= MAX_CATALOG_UPDATES) {
+      recordCatalogInvalidation("patch-limit", "full");
+      this.#reconcileActivity(true);
       return;
     }
     if (isDeepStrictEqual(row.continuation, continuation)) this.#updates.delete(sessionId);
@@ -729,7 +769,7 @@ export class SessionCatalogStream {
       const update = rowUpdate(row, fields ?? { row });
       if (!update) return CATALOG_DOMAIN;
       updates.push(update);
-      if (updates.length > MAX_CATALOG_UPDATES) return CATALOG_DOMAIN;
+      if (updates.length > MAX_CATALOG_UPDATES) return patchLimit();
     }
     for (const row of byId.values()) {
       // Omitted rows in an incomplete projection cannot prove deletion.
@@ -746,7 +786,8 @@ export class SessionCatalogStream {
       )
         return CATALOG_DOMAIN;
       const update = rowUpdate(row, { removed: true } as const);
-      if (!update || updates.length === MAX_CATALOG_UPDATES) return CATALOG_DOMAIN;
+      if (!update) return CATALOG_DOMAIN;
+      if (updates.length === MAX_CATALOG_UPDATES) return patchLimit();
       updates.push(update);
     }
     if (updates.length) return patch(updates);

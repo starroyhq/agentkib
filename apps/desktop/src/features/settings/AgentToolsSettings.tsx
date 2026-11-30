@@ -462,9 +462,6 @@ export function AgentToolsSettings({
                 <h3 className="font-heading font-semibold">
                   {tr("settings.tools.upgradeCount", { count: upgrades.length })}
                 </h3>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {tr("settings.tools.batchDescription")}
-                </p>
               </div>
             </div>
             <Button
@@ -820,7 +817,8 @@ function AppUpdateSetting({
         : tr("settings.updateDownloading");
     if (status === "installing") return tr("settings.updateInstalling");
     if (status === "failed") return error;
-    return tr("settings.updateCurrentVersion", { version: currentVersion ?? "—" });
+    // The heading already names the installed version.
+    return null;
   }, [
     contentLength,
     currentVersion,
@@ -867,14 +865,16 @@ function AppUpdateSetting({
                   </Badge>
                 )}
               </div>
-              <p
-                className={cn(
-                  "mt-1 text-sm text-muted-foreground",
-                  status === "failed" && "text-destructive-text",
-                )}
-              >
-                {description}
-              </p>
+              {description && (
+                <p
+                  className={cn(
+                    "mt-1 text-sm text-muted-foreground",
+                    status === "failed" && "text-destructive-text",
+                  )}
+                >
+                  {description}
+                </p>
+              )}
             </div>
           </div>
           <div className="flex flex-wrap gap-2">

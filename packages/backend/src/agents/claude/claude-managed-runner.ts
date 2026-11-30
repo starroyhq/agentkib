@@ -270,7 +270,7 @@ export type ClaudeRunnerSnapshot = ClaudeSteeringSnapshot & {
   turnOrigin: "host" | "self";
   terminalResult: ClaudeRunnerTerminalResult | null;
   lastOutcome: string | null;
-  /** The previous foreground turn lost its writer without a native result. */
+  /** A non-steering foreground turn lost its writer without a native result. */
   exitedForegroundTurnId?: string;
   model: string | null;
   tokenUsage: unknown;
@@ -677,6 +677,10 @@ export class ClaudeRunnerState {
 
   get hasUnsettledSteering(): boolean {
     return this.#steering.pending.size > 0 || this.#steering.started.size > 0;
+  }
+
+  isUnsettledSteeringInput(requestId: string): boolean {
+    return this.#steering.pending.has(requestId) || this.#steering.started.has(requestId);
   }
 
   get waitingForSteering(): boolean {
@@ -2799,6 +2803,10 @@ export class ClaudeManagedRunnerProcess {
     const ownedTree = !(this.#tree instanceof UnixProcessGroup);
     const foreground = this.state.foregroundTasks.size > 0 && ownedTree;
     const steering = this.state.hasUnsettledSteering;
+    const interruptedOpener =
+      !!turnId &&
+      (foreground || (ownedTree && steering && this.state.turnOrigin === "host")) &&
+      !this.state.isUnsettledSteeringInput(turnId);
     if (!finished && !foreground && !steering) return this.#fail(reason, undefined, code);
     try {
       await this.#terminate();
@@ -2812,7 +2820,7 @@ export class ClaudeManagedRunnerProcess {
     this.state.lastOutcome = finished ? lastOutcome : null;
     this.state.reason = finished ? resultReason : null;
     if (!finished) {
-      if (foreground) this.state.exitedForegroundTurnId = turnId;
+      if (interruptedOpener) this.state.exitedForegroundTurnId = turnId;
       this.state.turnId = "";
     }
     if (steering) {

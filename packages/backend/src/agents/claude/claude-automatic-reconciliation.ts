@@ -45,6 +45,7 @@ export class ClaudeAutomaticReconciliation {
   #discover?: () => Iterable<string>;
   #discoveryAt = Infinity;
   #overflow?: { id: string; finalizeAt?: number };
+  #overflowReadAfter = 0;
   #nextRecoveryAt = 0;
   #timer?: ReturnType<typeof setTimeout>;
   #timerAt = Infinity;
@@ -73,14 +74,21 @@ export class ClaudeAutomaticReconciliation {
     return this.#pending.has(id);
   }
 
-  started(id: string): boolean {
-    return this.#pending.get(id)?.started === true;
+  canProbeOnRead(id: string, now = Date.now()): boolean {
+    if (this.#stopped) return false;
+    const pending = this.#pending.get(id);
+    return pending
+      ? !pending.started
+      : this.#pending.size < MAX_PENDING_SESSIONS || now >= this.#overflowReadAfter;
   }
 
-  begin(id: string): void {
-    this.remember(id);
+  begin(id: string, now = Date.now()): void {
+    this.remember(id, now);
     const pending = this.#pending.get(id);
     if (pending) pending.started = true;
+    // Overflow reads share a cooldown without displacing tracked sessions or delaying discovery.
+    else if (!this.#stopped && now >= this.#overflowReadAfter)
+      this.#overflowReadAfter = now + retryDelays[0]!;
   }
 
   forget(id: string): void {

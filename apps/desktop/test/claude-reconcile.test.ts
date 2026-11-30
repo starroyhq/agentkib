@@ -21,6 +21,7 @@ import {
   type ClaudeRecord,
 } from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudePendingReceiptSessions } from "../../../packages/backend/src/agents/claude/claude-pending-receipt-sessions";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
@@ -831,6 +832,95 @@ it("reaches a settled lease behind an overflow cursor without evicting any of th
     expect(held.every((id) => pending.has(id))).toBe(true);
     expect(pending.has("overflow-held")).toBe(false);
     expect(pending.has("overflow-settled")).toBe(false);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("reconciles overflow receipts on both sides of a broken discovery candidate", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "claude-receipt-overflow-"));
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const broken = "overflow-broken";
+  const receipts = new Map(["overflow-a", broken, "overflow-z"].map((id) => [id, randomUUID()]));
+  const track = vi.fn((id: string) => {
+    if (id === broken) throw new Error("control-outcome-unconfirmed");
+    return !pending.has(id);
+  });
+  const check = vi.fn(async (id: string, _finalize: boolean) => {
+    const requestId = receipts.get(id);
+    if (!requestId) return false;
+    finishManagedCommand(dataDir, requestId, { controlOutcome: "accepted" });
+    return true;
+  });
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  try {
+    for (const [id, requestId] of receipts) {
+      claimManagedCommand(dataDir, requestId, id, "e".repeat(64), "desktop-local", {
+        operation: "send",
+        executionMode: "claude-managed",
+      });
+      dispatchManagedCommand(dataDir, requestId);
+    }
+    for (const id of held) pending.remember(id);
+    pending.start(check, () => claudePendingReceiptSessions(dataDir, track, "current-boot"));
+    await vi.advanceTimersByTimeAsync(65_000);
+
+    expect(track).toHaveBeenCalledWith(broken);
+    expect(check.mock.calls.filter(([id]) => id.startsWith("overflow-"))).toEqual([
+      ["overflow-a", false],
+      ["overflow-z", false],
+    ]);
+    expect(ledgerPhases(dataDir, [...receipts.values()])).toEqual([
+      "resolved",
+      "dispatched",
+      "resolved",
+    ]);
+    expect(held.every((id) => pending.has(id))).toBe(true);
+  } finally {
+    await pending.stop();
+    vi.useRealTimers();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("backs off dense detail reads across all overflow sessions without delaying discovery", async () => {
+  const pending = new ClaudeAutomaticReconciliation();
+  const held = Array.from({ length: 64 }, (_, index) => `held-${index}`);
+  const detail = vi.fn();
+  const background = vi.fn(async (id: string) => id === "durable-overflow");
+  const readDetail = (id: string) => {
+    if (!pending.canProbeOnRead(id)) return;
+    pending.begin(id);
+    detail(id);
+  };
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  try {
+    for (const id of held) pending.remember(id);
+    pending.start(background, () => ["durable-overflow"]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    readDetail("overflow-a");
+    for (let index = 0; index < 100; index++) {
+      readDetail("overflow-a");
+      readDetail(`overflow-${index}`);
+    }
+    await vi.advanceTimersByTimeAsync(4_999);
+    readDetail("overflow-b");
+    expect(detail.mock.calls).toEqual([["overflow-a"]]);
+    await vi.advanceTimersByTimeAsync(1);
+    readDetail("overflow-b");
+    expect(detail.mock.calls).toEqual([["overflow-a"], ["overflow-b"]]);
+
+    await vi.advanceTimersByTimeAsync(24_999);
+    readDetail("overflow-a");
+    expect(pending.canProbeOnRead("durable-overflow")).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(background).toHaveBeenCalledWith("durable-overflow", false);
+    expect(held.every((id) => pending.has(id))).toBe(true);
   } finally {
     await pending.stop();
     vi.useRealTimers();

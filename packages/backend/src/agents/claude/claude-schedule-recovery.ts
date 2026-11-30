@@ -1,8 +1,42 @@
 import type { DatabaseSync } from "node:sqlite";
-import { usageLimitContinue } from "../../usage-limit";
+import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
 
 type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
+
+export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
+
+export function clearClaudeSchedulePause(state: ClaudeHostState) {
+  state.paused = state.queueResumeRequired === true;
+  state.reason = state.paused ? unconfirmedQueuePause : null;
+}
+
+export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfirmed = true) {
+  if (state.queueResumeRequired || state.reason === unconfirmedQueuePause) {
+    if (!resumeUnconfirmed) return;
+    delete state.queueResumeRequired;
+    if (state.reason !== unconfirmedQueuePause) return;
+  }
+  const resetsAt = state.usageLimit?.resetsAt;
+  if (
+    state.reason === "usage-limit" &&
+    state.usageLimit &&
+    (resetsAt == null || resetsAt > Date.now())
+  )
+    return;
+  clearClaudeSchedulePause(state);
+}
+
+export function armClaudeScheduleUsageLimit(state: ClaudeHostState, bootId: string) {
+  const armed = armUsageLimit(state.usageLimit, { bootId });
+  if (!armed) throw new Error("usage-limit-continue-unavailable");
+  state.usageLimit = armed;
+  if (!state.paused || state.reason === unconfirmedQueuePause) {
+    state.paused = true;
+    state.reason = "usage-limit";
+  }
+  return {};
+}
 
 export function fenceClaudeSchedulePermit(
   permits: Map<string, SchedulePermit>,

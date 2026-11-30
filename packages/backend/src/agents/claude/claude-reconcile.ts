@@ -77,20 +77,27 @@ const legacyForegroundResult =
 
 function endedForegroundTurn(record: ClaudeRecord): string | undefined {
   const { snapshot } = record;
+  if (record.released || record.fresh) return;
+  // Owned-tree exit is independent of whether a queued steer ever began.
+  const pendingSteer = Array.isArray(snapshot.pendingSteeringIds)
+    ? snapshot.pendingSteeringIds
+    : [];
+  const exited = snapshot.exitedForegroundTurnId;
   if (
-    record.released ||
-    record.fresh ||
-    (Array.isArray(snapshot.pendingSteeringIds) && snapshot.pendingSteeringIds.length)
+    (snapshot.status === "idle" || snapshot.status === "outcome-unknown") &&
+    typeof exited === "string" &&
+    uuidPattern.test(exited) &&
+    !pendingSteer.includes(exited) &&
+    !confirmedSteeringInputs(record)?.includes(exited)
   )
-    return;
+    return exited;
+  if (pendingSteer.length) return;
   const id =
     typeof snapshot.reason === "string" &&
     legacyForegroundResult.test(snapshot.reason) &&
     snapshot.status === "outcome-unknown"
       ? snapshot.turnId
-      : snapshot.status === "idle"
-        ? snapshot.exitedForegroundTurnId
-        : undefined;
+      : undefined;
   return typeof id === "string" && uuidPattern.test(id) ? id : undefined;
 }
 

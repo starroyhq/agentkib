@@ -30,6 +30,7 @@ import {
   hasClaudeOwnershipRecoveryReceipts,
   reconcileClaudeWorkerRestart,
   recoverClaudeLeaseReceipts,
+  verifyCommittedClaudeRelease,
   verifyPreviousManagedWriterExited,
 } from "./claude-lease-recovery";
 import {
@@ -186,12 +187,16 @@ import {
 } from "./claude-host-state";
 import {
   AUTO_CONTINUE_TEXT,
-  armUsageLimit,
   usageLimitArmable,
   usageLimitAutoContinue,
   usageLimitView,
 } from "../../usage-limit";
-import { claudeScheduleListEntry, fenceClaudeSchedulePermit } from "./claude-schedule-recovery";
+import {
+  armClaudeScheduleUsageLimit,
+  claudeScheduleListEntry,
+  fenceClaudeSchedulePermit,
+  resumeClaudeScheduleQueue,
+} from "./claude-schedule-recovery";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { projectClaudeManagedActivities, publicBackgroundTasks } from "./claude-managed-activities";
@@ -225,9 +230,9 @@ import {
   settledClaudeSnapshot,
   type ClaudeCatalogFacts,
 } from "./claude-execution";
-import { captureClaudeTranscriptMark } from "./claude-input-delivery";
 import {
   isClaudeTurnInput,
+  markClaudeManagedInput,
   reconcileClaudeManagedInputReceipt,
 } from "./claude-managed-input-receipts";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
@@ -771,7 +776,7 @@ export class ClaudeManagedReadOwner {
     const recover =
       (write ||
         (CLAUDE_RECONCILIATION_TRIGGERS.has(operation) &&
-          (finalize !== undefined || !this.#automaticReconciliation.started(id)))) &&
+          (finalize !== undefined || this.#automaticReconciliation.canProbeOnRead(id)))) &&
       this.automaticReconciliationNeeded(id);
     const needsLock =
       (recover || (CLAUDE_LOCKED_READS.has(operation) && this.#load(id))) &&
@@ -2449,23 +2454,13 @@ export class ClaudeManagedReadOwner {
               throw new Error("usage-limit-continue-unavailable");
             host.usageLimit = { ...host.usageLimit, continueAt: null, manual: "cancelled" };
             return {};
-          case "usage-limit-continue": {
-            // The person wants the continue this time after all; the queue waits for it.
-            const armed = armUsageLimit(host.usageLimit, { bootId: this.bootId });
-            if (!armed) throw new Error("usage-limit-continue-unavailable");
-            host.usageLimit = armed;
-            if (!host.paused) {
-              host.paused = true;
-              host.reason = "usage-limit";
-            }
-            return {};
-          }
+          case "usage-limit-continue":
+            return armClaudeScheduleUsageLimit(host, this.bootId);
           case "queue-resume":
           case "goal-resume": {
             if (host.work.some((work) => work.status === "unknown" || work.status === "dispatched"))
               throw new Error("control-outcome-unconfirmed");
-            host.paused = false;
-            host.reason = null;
+            resumeClaudeScheduleQueue(host, operation === "queue-resume");
             if (operation === "goal-resume") {
               if (!host.goal || host.goal.status === "completed")
                 throw new Error("goal-unavailable");
@@ -2523,10 +2518,7 @@ export class ClaudeManagedReadOwner {
               host.goal.status = "paused";
               host.goal.reason = "usage-unavailable";
             }
-            if (intent === "start") {
-              host.paused = false;
-              host.reason = null;
-            }
+            if (intent === "start") resumeClaudeScheduleQueue(host, false);
             return { goal: host.goal };
           }
           case "goal-pause":
@@ -4528,7 +4520,11 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  async #recoverOwnershipReceipts(id: string, finalize: boolean) {
+  async #recoverOwnershipReceipts(
+    id: string,
+    finalize: boolean,
+    claim?: ClaudeTerminalResumeClaim,
+  ) {
     if (!this.#canProvePreviousWriterExited(id)) return;
     if (
       await recoverClaudeLeaseReceipts(this.dataDir, id, finalize, {
@@ -4540,6 +4536,8 @@ export class ClaudeManagedReadOwner {
             this.validateNativeBridgeTarget(terminal.target, true, terminal.bindingId, true);
         },
         verifyNoOwner: (nativeId) => this.#ensureNoExternalOwner(nativeId),
+        verifyReleasedOwner: (record) =>
+          verifyCommittedClaudeRelease(this.#ownership, record, claim),
       })
     ) {
       this.#ownershipCache.forget(id);
@@ -5878,27 +5876,35 @@ export class ClaudeManagedReadOwner {
       if (claim.instanceId === record?.terminalHandoverInstanceId)
         throw new Error("stale-instance");
       this.validateNativeBridgeTarget(target, true, claim.bindingId, true);
-      if (record?.terminalHandover && !record.released) {
-        this.#assertBridgeAvailable(id, record, target.nativeId, target.workspace, undefined, true);
+      if (record?.terminalHandover) {
+        if (!record.released)
+          this.#assertBridgeAvailable(
+            id,
+            record,
+            target.nativeId,
+            target.workspace,
+            undefined,
+            true,
+          );
         const held = this.#ownerLocks.has(id);
         const release = held ? undefined : this.#tryLock(id);
         if (!held && !release) throw new Error("held:lease-pending");
         if (release) this.#ownerLocks.set(id, release);
         try {
-          if (!(await this.#returnToForeground(record, claim)))
+          if (record.released) {
+            await verifyCommittedClaudeRelease(this.#ownership, record, claim);
+            await this.#recoverOwnershipReceipts(id, false, claim);
+          } else if (!(await this.#returnToForeground(record, claim))) {
             throw new Error("held:lease-pending");
+          }
         } finally {
           if (release && this.#ownerLocks.get(id) === release) {
             this.#ownerLocks.delete(id);
             release();
           }
         }
-      } else if (record?.terminalHandover && record.released) {
-        const foreground = await this.#ownership
-          .foregroundProcess(record.nativeId, undefined, null, record.workspace)
-          .catch(() => undefined);
-        assertNewClaudeForeground(record, foreground, claim.instanceId);
       }
+      claim.assertAuthorized();
       this.validateNativeBridgeTarget(target, true, claim.bindingId);
       accept(record?.terminalHandover && record.released);
     });
@@ -6028,15 +6034,9 @@ export class ClaudeManagedReadOwner {
   }
 
   #inputReceiptMark(record: ClaudeRecord) {
-    const claimedAt = Date.now();
-    try {
-      const file = record.fresh
-        ? undefined
-        : this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-      return { claimedAt, transcriptMark: captureClaudeTranscriptMark(file, record.nativeId) };
-    } catch {
-      return { claimedAt };
-    }
+    return markClaudeManagedInput(record, () =>
+      this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+    );
   }
 
   receipt(value: unknown, deviceId: string): Promise<unknown> {

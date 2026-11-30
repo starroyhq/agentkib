@@ -1,6 +1,6 @@
 import { acceptNativeControlReceipt, isPendingNativeReceipt } from "../../control-receipt";
 import { readUnknownManagedCommands } from "../../managed-ledger";
-import { readClaudeInputDelivery } from "./claude-input-delivery";
+import { captureClaudeTranscriptMark, readClaudeInputDelivery } from "./claude-input-delivery";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { ORPHANED_CLAUDE_COMMAND } from "./claude-reconcile";
 import { recoverStoredSteeringReceipt } from "./claude-steering-receipts";
@@ -17,6 +17,19 @@ type ClaudeManagedInputReceipts = {
 
 export const isClaudeTurnInput = (operation: unknown): boolean =>
   operation === "send" || operation === "steer" || operation === "queue-steer";
+
+export function markClaudeManagedInput(record: ClaudeRecord, transcript: () => string) {
+  const claimedAt = Date.now();
+  try {
+    const transcriptMark = captureClaudeTranscriptMark(
+      record.fresh ? undefined : transcript(),
+      record.nativeId,
+    );
+    return { claimedAt, transcriptMark };
+  } catch {
+    return { claimedAt };
+  }
+}
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);

@@ -32,8 +32,16 @@ export function* claudePendingReceiptSessions(
   bootId: string,
   inflightInputSessions?: Iterable<string>,
 ): Iterable<string> {
-  for (const id of inflightInputSessions ?? []) if (track(id)) yield id;
-  for (const id of unconfirmedScheduledSessionIds(dataDir, bootId)) if (track(id)) yield id;
+  const eligible = (id: string) => {
+    try {
+      return track(id);
+    } catch {
+      // Malformed metadata or an unsettled legacy binding can affect this candidate only.
+      return false;
+    }
+  };
+  for (const id of inflightInputSessions ?? []) if (eligible(id)) yield id;
+  for (const id of unconfirmedScheduledSessionIds(dataDir, bootId)) if (eligible(id)) yield id;
   for (const [id, commands] of readUnknownManagedCommandsBySession(dataDir, true) ?? [])
     if (
       commands.some(
@@ -42,7 +50,7 @@ export function* claudePendingReceiptSessions(
           evidence.executionMode === "claude-managed" ||
           isClaudeOwnershipRecoveryReceipt(evidence),
       ) &&
-      track(id)
+      eligible(id)
     )
       yield id;
 }

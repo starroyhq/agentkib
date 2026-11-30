@@ -10,6 +10,7 @@ import {
   type ClaudeHostGoal,
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { resumeClaudeScheduleQueue } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -944,10 +945,7 @@ describe("Claude scheduler pause recovery", () => {
       settledRequests: [work.originRequestId],
       work: [{ id: work.id, status: "cancelled", input: "", outcomeUnconfirmed: true }, later],
     });
-    restarted.update(sessionId, (state) => {
-      state.paused = false;
-      state.reason = null;
-    });
+    restarted.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
     expect(restarted.next(sessionId)).toEqual(later);
   });
 
@@ -1054,10 +1052,7 @@ describe("Claude scheduler pause recovery", () => {
           later,
         ],
       });
-      restarted.update(sessionId, (state) => {
-        state.paused = false;
-        state.reason = null;
-      });
+      restarted.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
     } else {
       expect(restarted.read(sessionId)).toMatchObject({
         paused: false,
@@ -1067,6 +1062,77 @@ describe("Claude scheduler pause recovery", () => {
     expect(restarted.next(sessionId)).toEqual(later);
     expect(replayManagedCommand(directory, work.requestId, work.requestId)).toEqual(receipt);
   });
+
+  it.each([
+    ["retirement first", false, false],
+    ["quota first", true, false],
+    ["explicit recovery before quota reset", true, true],
+  ])(
+    "releases an inconclusive queue item and quota independently (%s)",
+    async (_, quotaFirst, userFirst) => {
+      const { directory, sessionId, store } = await fixture();
+      const work = queued();
+      const later = queued();
+      store.update(sessionId, (state) => state.work.push(work, later));
+      originalReceipt(directory, sessionId, work);
+      dispatch(store, sessionId);
+      dispatchManagedCommand(directory, work.requestId);
+      expect(store.recoverScheduleDispatch(sessionId, identity(work))).toBe("unknown");
+      const receipt = { accepted: true, controlOutcome: "accepted" };
+      finishManagedCommand(directory, work.requestId, receipt);
+
+      const applyQuota = () =>
+        store.complete(sessionId, randomUUID(), {
+          success: false,
+          usage: null,
+          deviceId: work.deviceId,
+          usageLimit: {
+            kind: "five-hour",
+            scope: null,
+            message: "Synthetic rate limit",
+            resetsAt: Date.now() + 60_000,
+          },
+        });
+      if (quotaFirst) applyQuota();
+      store.retireScheduleDispatchAfterReconcile(sessionId);
+      if (!quotaFirst) applyQuota();
+
+      // Reopen the persisted ledger while retaining the boot that armed automatic quota recovery.
+      const reopened = new ClaudeHostStateStore(directory, store.bootId);
+      expect(reopened.read(sessionId)).toMatchObject({
+        paused: true,
+        reason: "usage-limit",
+        queueResumeRequired: true,
+        work: [{ id: work.id, status: "cancelled", outcomeUnconfirmed: true, input: "" }, later],
+      });
+      expect(reopened.scheduleCandidateIds()).toContain(sessionId);
+      const due = reopened.read(sessionId).usageLimit!.continueAt!;
+      expect(reopened.next(sessionId)).toBeNull();
+      const resume = () => reopened.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+      if (userFirst) {
+        resume();
+        resume();
+        expect(reopened.read(sessionId)).toMatchObject({ paused: true, reason: "usage-limit" });
+        expect(reopened.next(sessionId)).toBeNull();
+      }
+
+      expect(reopened.continueAfterLimit(sessionId, "Synthetic continue", due)).toBe("continued");
+      if (!userFirst) {
+        expect(reopened.read(sessionId)).toMatchObject({
+          paused: true,
+          reason: "scheduled-input-unconfirmed",
+          usageLimit: { continueAt: null, autoContinues: 0 },
+        });
+        expect(reopened.next(sessionId)).toBeNull();
+        resume();
+      }
+      expect(reopened.read(sessionId).queueResumeRequired).toBeUndefined();
+      expect(dispatch(reopened, sessionId)).toEqual(later);
+      reopened.complete(sessionId, later.requestId, { success: true, usage: null });
+      expect(reopened.next(sessionId)).toBeNull();
+      expect(replayManagedCommand(directory, work.requestId, work.requestId)).toEqual(receipt);
+    },
+  );
 
   it("reconciles an unknown item without lifting a deliberate user pause", async () => {
     const { sessionId, store } = await fixture();

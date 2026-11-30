@@ -31,10 +31,12 @@ import {
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import {
+  clearClaudeSchedulePause,
   matchesScheduleReceipt,
   receiptObject,
   receiptProvesScheduleDelivery,
   scheduleReceipt,
+  unconfirmedQueuePause,
 } from "./claude-schedule-recovery";
 import { z } from "zod";
 
@@ -158,6 +160,8 @@ export type ClaudeHostState = {
   };
   paused: boolean;
   reason: string | null;
+  /** Only an explicit queue resume may release an inconclusive retirement. */
+  queueResumeRequired?: true;
   goal: ClaudeHostGoal | null;
   work: ClaudeHostWork[];
   settledRequests: string[];
@@ -270,12 +274,11 @@ function resetScheduleWork(
     );
 }
 
-const unconfirmedQueuePause = "scheduled-input-unconfirmed";
-
 function retireScheduleWork(state: ClaudeHostState, work: ClaudeHostWork, completed: boolean) {
   work.status = completed ? "succeeded" : "cancelled";
   if (!completed) {
     work.outcomeUnconfirmed = true;
+    state.queueResumeRequired = true;
     if (!state.paused || isSchedulePaused(state)) {
       const previous = state.reason;
       state.paused = true;
@@ -332,12 +335,12 @@ function normalizeSchedulePause(
     .get(sessionId);
   if (unresolved) return;
 
-  if (state.goal?.status === "paused" && state.goal.reason === state.reason) {
-    state.goal.status = "active";
-    state.goal.reason = null;
+  const goal = state.goal?.status === "paused" && state.goal.reason === state.reason && state.goal;
+  clearClaudeSchedulePause(state);
+  if (goal) {
+    goal.status = state.paused ? "paused" : "active";
+    goal.reason = state.reason;
   }
-  state.paused = false;
-  state.reason = null;
   state.revision++;
 }
 
@@ -598,6 +601,7 @@ export class ClaudeHostStateStore {
       )
         throw new Error("invalid-Claude-host-state");
       if (retireLegacyArchive(state)) state.revision++;
+      if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
       if (state.bootId !== this.bootId) {
         const unfinished = state.work.some(active) || state.goal?.status === "active";
         for (const item of state.work) {
@@ -925,10 +929,7 @@ export class ClaudeHostStateStore {
     return this.update(sessionId, (state, database) => {
       state.settings = settings;
       delete state.lastConfirmedOptions;
-      if (state.reason === "released") {
-        state.paused = false;
-        state.reason = null;
-      }
+      if (state.reason === "released") clearClaudeSchedulePause(state);
       if (continuation && !state.work.some((work) => work.id === continuation.id)) {
         state.work.push({
           id: continuation.id,
@@ -1188,8 +1189,7 @@ export class ClaudeHostStateStore {
         state.work.some(unsettledWork)
       )
         return false;
-      state.paused = false;
-      state.reason = null;
+      clearClaudeSchedulePause(state);
       state.revision++;
       return true;
     });
@@ -1217,18 +1217,17 @@ export class ClaudeHostStateStore {
         state.revision++;
         return "stale";
       }
-      state.paused = false;
-      state.reason = null;
+      clearClaudeSchedulePause(state);
       const goal = state.goal;
       const goalResumes = goal?.status === "paused" && goal.reason === "usage-limit";
       if (goalResumes) {
-        goal.status = "active";
-        goal.reason = null;
+        goal.status = state.paused ? "paused" : "active";
+        goal.reason = state.reason;
       }
       const waiting = state.work.some(
         (work) => (work.kind === "queue" || work.kind === "report") && work.status === "pending",
       );
-      if (!waiting && !goalResumes)
+      if (!state.paused && !waiting && !goalResumes)
         state.work.push({
           id: randomUUID(),
           requestId: randomUUID(),
@@ -1242,7 +1241,11 @@ export class ClaudeHostStateStore {
           report: null,
           usage: null,
         });
-      state.usageLimit = { ...limit, continueAt: null, autoContinues: limit.autoContinues + 1 };
+      state.usageLimit = {
+        ...limit,
+        continueAt: null,
+        autoContinues: limit.autoContinues + (state.paused ? 0 : 1),
+      };
       state.revision++;
       return "continued";
     });
@@ -1256,10 +1259,7 @@ export class ClaudeHostStateStore {
     this.#transaction(sessionId, (state) => {
       if (!state.usageLimit) return;
       state.usageLimit = null;
-      if (state.paused && state.reason === "usage-limit") {
-        state.paused = false;
-        state.reason = null;
-      }
+      if (state.paused && state.reason === "usage-limit") clearClaudeSchedulePause(state);
       state.revision++;
     });
   }

@@ -26,10 +26,10 @@ export function unknownWorkerRestart(requestId: string) {
 
 export function settledWorkerRestart(
   dataDir: string,
-  pending: { requestId: string; deviceId: string },
+  { requestId, deviceId }: { requestId: string; deviceId: string },
   lane: { sessionId: string; workspaceId: string },
 ): "accepted" | "not-dispatched" | undefined {
-  const receipt = readControlReceipt(dataDir, pending);
+  const receipt = readControlReceipt(dataDir, { requestId, deviceId });
   if (
     receipt.found &&
     "ack" in receipt &&
@@ -72,8 +72,9 @@ export function pendingWorkerRestartLeases(
       WHERE attempts.pending=1 AND json_valid(commands.evidence)
         AND ((commands.phase IN ('prepared','dispatched') AND commands.result IS NULL)
           OR (commands.phase='resolved' AND CASE WHEN json_valid(commands.result) THEN
-            json_extract(commands.result,'$.controlOutcome')='unknown'
-            AND json_extract(commands.result,'$.accepted') IS NOT 1 ELSE 0 END))
+            json_extract(commands.result,'$.controlOutcome') IN ('accepted','not-dispatched')
+            OR (json_extract(commands.result,'$.controlOutcome')='unknown'
+                AND json_extract(commands.result,'$.accepted') IS NOT 1) ELSE 0 END))
         AND typeof(workspaceId)='text' AND typeof(runtimeBootId)='text'
         AND runtimeBootId<>'' AND workspaceId<>'' AND deviceId<>''
         AND ((executionMode IN ('claude-managed','codex-managed') AND json_extract(commands.evidence,'$.operation')='worker-restart')
@@ -120,7 +121,6 @@ export async function recoverWorkerRestartLeases(
   active: (sessionId: string) => boolean,
   onChange: () => void,
 ): Promise<void> {
-  if (!reconcile) return;
   const started = performance.now();
   let leases: WorkerRestartLease[];
   try {
@@ -132,13 +132,30 @@ export async function recoverWorkerRestartLeases(
   let changed = false;
   for (const lease of leases) {
     if (active(lease.sessionId)) continue;
-    changed = (await reconcile(lease).catch(() => false)) || changed;
+    try {
+      const settled =
+        lease.phase === "resolved" ? settledWorkerRestart(dataDir, lease, lease) : undefined;
+      const recovered = settled
+        ? retireWorkerRestartLease(dataDir, lease, settled)
+        : await reconcile?.(lease);
+      changed ||= recovered === true;
+    } catch {
+      traceWorkerFailure(
+        "worker-bookkeeping",
+        started,
+        REMOTE_ERROR_CODES.workerControlRecordFailed,
+      );
+    }
   }
   if (changed) onChange();
 }
 
 /** Writer absence ends the lease; a dispatched restart's result can still be unknown. */
-export function retireWorkerRestartLease(dataDir: string, lease: WorkerRestartLease): boolean {
+export function retireWorkerRestartLease(
+  dataDir: string,
+  lease: WorkerRestartLease,
+  settled?: "accepted" | "not-dispatched",
+): boolean {
   const { requestId, sessionId, deviceId, runtimeBootId, orphanedAtBootId } = lease;
   const prepared = lease.phase === "prepared";
   const orphaned = orphanedAtBootId !== undefined;
@@ -199,7 +216,7 @@ export function retireWorkerRestartLease(dataDir: string, lease: WorkerRestartLe
     if (!orphaned)
       database
         .prepare(
-          `${prepared ? "DELETE FROM orchestration_worker_restarts" : "UPDATE orchestration_worker_restarts SET pending=0"} WHERE request_id=? AND session_id=? AND device_id=? AND pending=1`,
+          `${prepared || settled === "not-dispatched" ? "DELETE FROM orchestration_worker_restarts" : "UPDATE orchestration_worker_restarts SET pending=0"} WHERE request_id=? AND session_id=? AND device_id=? AND pending=1`,
         )
         .run(...args);
     database.exec("COMMIT");

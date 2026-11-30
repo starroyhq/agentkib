@@ -9,7 +9,10 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import { retireWorkerRestartLease } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
+import {
+  pendingWorkerRestartLeases,
+  retireWorkerRestartLease,
+} from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
   type LaneHost,
@@ -355,6 +358,57 @@ describe("Project Agent Worker restart", () => {
     expect(await restart(restored)).toMatchObject({ accepted: true });
     expect(f.restart).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["accepted", "not-dispatched"] as const)(
+    "clears the reservation for an already settled %s receipt without retrying",
+    async (controlOutcome) => {
+      const reconcile = vi.fn(async () => false);
+      const f = fixture("codex", reconcile);
+      const original = f.open();
+      await assign(original);
+      let prior!: WorkerRestartRequest;
+      f.restart.mockImplementationOnce(async (request, beforeDispatch) => {
+        prior = request;
+        claimManagedCommand(
+          dataDir,
+          request.requestId,
+          request.sessionId,
+          "restart",
+          request.deviceId,
+          {
+            operation: "worker-restart",
+            workspaceId: request.workspaceId,
+            runtimeBootId: request.runtimeBootId,
+            executionMode: "codex-managed",
+          },
+        );
+        beforeDispatch();
+        dispatchManagedCommand(dataDir, request.requestId);
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+      });
+      expect(await restart(original)).toMatchObject({ controlOutcome: "unknown" });
+      await original.close();
+      finishManagedCommand(dataDir, prior.requestId, {
+        accepted: controlOutcome === "accepted",
+        controlOutcome,
+      });
+      const binding = { requestId: prior.requestId, deviceId: prior.deviceId };
+      const receipt = readControlReceipt(dataDir, binding);
+      const restored = f.open("fresh-boot");
+      expect(pendingWorkerRestartLeases(dataDir)).toMatchObject([
+        { requestId: prior.requestId, phase: "resolved" },
+      ]);
+      await restored.catchUp();
+      expect(restored.registry.workerRestartWindow(worker).pending).toBeNull();
+      expect(readControlReceipt(dataDir, binding)).toEqual(receipt);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(f.restart).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("automatically releases an abandoned reservation without replaying or rewriting its terminal unknown", async () => {
     let writerActive = true;

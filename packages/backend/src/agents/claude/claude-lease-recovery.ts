@@ -10,6 +10,7 @@ import { isClaudeTerminalInputReceipt } from "./claude-bridge-input-receipts";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { claudeOwnedWriterUnconfirmed } from "./claude-reconciliation-state";
 import type { ClaudeSessionOwnerProbe } from "./claude-session-owner";
+import { assertNewClaudeForeground } from "./claude-terminal-handback";
 import {
   retireWorkerRestartLease,
   type WorkerRestartLease,
@@ -119,12 +120,33 @@ export async function recoverClaudeLeaseReceipts(
     terminal?: ClaudeTerminalHandoverCallbacks;
     validate: (record: ClaudeRecord | null, terminal?: ClaudeTerminalHandoverSource) => void;
     verifyNoOwner: (nativeId: string) => Promise<void>;
+    verifyReleasedOwner: (record: ClaudeRecord) => Promise<void>;
   },
 ) {
   const terminalSettled = await readers.terminal
     ?.recoverInputs?.(id, readers.verifyNoOwner, finalize)
     .catch(() => false);
   if (!hasClaudeLeaseReceipts(dataDir, id)) return terminalSettled ?? false;
+  const released = readers.record();
+  if (
+    released?.released &&
+    released.terminalHandover &&
+    !claudeOwnedWriterUnconfirmed(released) &&
+    readPendingManagedCommands(dataDir, id).some(
+      ({ evidence, phase }) =>
+        phase === "dispatched" &&
+        isClaudeLeaseReceipt(evidence) &&
+        evidence.operation === "release",
+    )
+  ) {
+    readers.validate(released);
+    await readers.verifyReleasedOwner(released);
+    if (
+      JSON.stringify(released) === JSON.stringify(readers.record()) &&
+      settleClaudeLeaseReceipts(dataDir, id, { ...released, record: released }, true)
+    )
+      return true;
+  }
   const read = (): ClaudeLeaseTarget | undefined => {
     const record = readers.record();
     const terminal = readers.terminal?.source(id);
@@ -177,11 +199,17 @@ export async function recoverClaudeLeaseReceipts(
   );
 }
 
-/** Called within the session lock, only after proving both native writers have exited. */
-function settleClaudeLeaseReceipts(dataDir: string, id: string, target: ClaudeLeaseTarget) {
+/** For a committed release, the caller has proved that the previous managed writer is gone. */
+function settleClaudeLeaseReceipts(
+  dataDir: string,
+  id: string,
+  target: ClaudeLeaseTarget,
+  committedRelease = false,
+) {
   const rows = readPendingManagedCommands(dataDir, id).filter(
-    ({ evidence }) =>
+    ({ evidence, phase }) =>
       isClaudeLeaseReceipt(evidence) &&
+      (!committedRelease || (phase === "dispatched" && evidence.operation === "release")) &&
       evidence.workspaceId === target.workspaceId &&
       (evidence.nativeId === undefined || evidence.nativeId === target.nativeId) &&
       (evidence.operation !== "handover-terminal" ||
@@ -237,4 +265,16 @@ function settleClaudeLeaseReceipts(dataDir: string, id: string, target: ClaudeLe
   }
   for (const requestId of changed) notifyManagedCommandResolution(dataDir, requestId);
   return changed.length !== 0;
+}
+
+export async function verifyCommittedClaudeRelease(
+  probe: ClaudeSessionOwnerProbe,
+  record: ClaudeRecord,
+  claim?: { instanceId: string; assertAuthorized(): void },
+) {
+  const share = {};
+  if (!claim && (await probe.check(record.nativeId, null, share)).kind === "idle") return;
+  const foreground = await probe.foregroundProcess(record.nativeId, share, null, record.workspace);
+  assertNewClaudeForeground(record, foreground, claim?.instanceId);
+  claim?.assertAuthorized();
 }

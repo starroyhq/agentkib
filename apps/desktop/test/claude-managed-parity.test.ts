@@ -133,6 +133,23 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const previous=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant').at(-1)?.uuid:undefined;
   fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
   const steering = mode==='steer' || mode==='steer-rollover';
+  if(mode==='steer-exit') {
+   lifecycle(frame.uuid,'queued');
+   if(!frame.priority) {
+    lifecycle(frame.uuid,'started');
+    return;
+   }
+   const gate = process.env.PARITY_RESULT_GATE+'.'+frame.uuid;
+   const exit = () => {
+    if(!fs.existsSync(gate)) return;
+    watcher.close();
+    process.stdout.end();
+   };
+   const watcher = fs.watch(require('node:path').dirname(gate),{persistent:false},exit);
+   fs.writeFileSync(gate+'.ready','ready');
+   exit();
+   return;
+  }
   if(steering) {
    lifecycle(frame.uuid,'queued');
    if(!frame.priority) {
@@ -3999,6 +4016,120 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         unsubscribe();
       }
     }, 20_000);
+
+    it("settles a committed release when the verified new terminal reconnects", async () => {
+      const f = handoverFixture();
+      const deviceId = "agentkib-local-owner";
+      const { revision } = await f.owner.live(f.id, true);
+      await expect(
+        f.take({
+          operation: "adopt-terminal",
+          requestId: randomUUID(),
+          deviceId,
+          expectedRevision: revision,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      await expect(
+        f.owner.request({
+          operation: "release",
+          sessionId: f.id,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: (await f.owner.live(f.id, true)).revision,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const requestId = randomUUID();
+      claimManagedCommand(f.root, requestId, f.id, "interrupted release", deviceId, {
+        operation: "release",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: f.owner.bootId,
+        nativeId: f.id,
+      });
+      dispatchManagedCommand(f.root, requestId);
+      await f.owner.shutdown();
+      f.registerForeground();
+      const foreground = vi
+        .spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess")
+        .mockResolvedValue(undefined);
+      const restarted = f.makeOwner(undefined, {
+        source: f.bridge.terminalHandoverSource,
+        finish: f.bridge.finishTerminalHandover,
+        reportOwner: () => "lead-owner",
+      });
+      const accept = vi.fn();
+      const acquire = () =>
+        restarted.acquireNativeTerminal(
+          f.source.target,
+          {
+            source: "reconnect",
+            instanceId: randomUUID(),
+            bindingId: f.source.bindingId,
+            assertAuthorized: () => undefined,
+          },
+          accept,
+        );
+      const receipt = () => readControlReceipt(f.root, { requestId, deviceId });
+      await expect(acquire()).rejects.toThrow("held:terminal-unverified");
+      expect(accept).not.toHaveBeenCalled();
+      expect(receipt()).toMatchObject({ status: "unknown", ack: null });
+      foreground.mockResolvedValue({ pid: process.pid, start: "Fri Nov 30 05:00:00 2099" });
+      await acquire();
+      expect(accept).toHaveBeenCalledExactlyOnceWith(true);
+      expect(receipt()).toMatchObject({ status: "accepted", ack: { requestId, accepted: true } });
+      expect(f.frames()).toEqual([]);
+    });
+
+    it("keeps the unfinished queued opener separate from the pending steer on native exit", async () => {
+      const exited = deferred<void>();
+      const f = fixture("2.1.332", 0, "steer-exit", (live) => {
+        if (
+          live.steeringRecovery ||
+          live.reason === "claude-steering-start-unconfirmed" ||
+          live.reason === "control-outcome-unconfirmed"
+        )
+          exited.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      await control(f.owner, sessionId, "queue-add", { text: "Open a scheduled turn" });
+      const permit = await prepare(f.owner, sessionId);
+      const { requestId: openerId } = permit;
+      const steerId = randomUUID();
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true, completed: false });
+      expect(
+        await control(f.owner, sessionId, "steer", {
+          requestId: steerId,
+          turnId: openerId,
+          text: "Pending steer",
+        }),
+      ).toMatchObject({ accepted: true, completed: false });
+      await f.waitForResultGate(steerId);
+      f.releaseResult(steerId);
+      await exited.promise;
+      const { snapshot } = JSON.parse(
+        readFileSync(path.join(f.root, "claude-managed", `${sessionId}.json`), "utf8"),
+      );
+      expect(snapshot).toMatchObject({
+        exitedForegroundTurnId: openerId,
+        steeringRecovery: { version: 1, inputIds: [steerId] },
+      });
+      expect(host.read(sessionId).work).toMatchObject([{ requestId: openerId, status: "unknown" }]);
+      const result = await f.owner.request({
+        operation: "reconcile",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: permit.deviceId,
+      });
+      expect(result).toMatchObject({ reconciled: true });
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([openerId, steerId]);
+    });
 
     it("dispatches a new native turn once even when the previous receipt read reaches its deadline", async () => {
       const f = fixture();

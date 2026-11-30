@@ -9,6 +9,7 @@ import {
   sessionLogIdentity,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
+import { claudeNativeFailure } from "./claude-native-failure";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
 export const MAX_CLAUDE_TAIL_BYTES = 4 * 1024 * 1024;
@@ -24,7 +25,7 @@ export interface ClaudeTerminalTurnEvidence {
 }
 
 type Link = { parentId: string; order: number };
-type Node = Link & { kind: "attachment" | "message" | "answer" };
+type Node = Link & { kind: "attachment" | "message" | "answer" | "failure" };
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
 
@@ -78,14 +79,19 @@ export async function* completeClaudeTail(
   }
 }
 
-function provesCompletion(marker: Link, promptId: string, nodes: ReadonlyMap<string, Node>) {
+function provesCompletion(
+  marker: Link,
+  promptId: string,
+  nodes: ReadonlyMap<string, Node>,
+  kind: "answer" | "failure" = "answer",
+) {
   let link = marker;
   let answered = false;
   while (link.parentId !== promptId) {
     const parent = nodes.get(link.parentId);
     if (!parent || parent.order <= link.order) return false;
     if (!answered && parent.kind !== "attachment") {
-      if (parent.kind !== "answer") return false;
+      if (parent.kind !== kind) return false;
       answered = true;
     }
     link = parent;
@@ -93,12 +99,21 @@ function provesCompletion(marker: Link, promptId: string, nodes: ReadonlyMap<str
   return answered;
 }
 
-async function latestTurn(lines: AsyncIterable<Buffer>, nativeId: string, managed = false) {
+async function latestTurn(
+  lines: AsyncIterable<Buffer>,
+  nativeId: string,
+  managed = false,
+  acceptFailure = false,
+) {
   const nodes = new Map<string, Node>();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let order = 0;
   let marker: Link | undefined;
   let sawNewerResponseOrEnd = false;
+  let sawAssistant = false;
+  let failure:
+    | { marker: Link; details: NonNullable<ReturnType<typeof claudeNativeFailure>> }
+    | undefined;
   for await (const line of lines) {
     const text = decoder.decode(line).trim();
     if (!text) continue;
@@ -115,7 +130,13 @@ async function latestTurn(lines: AsyncIterable<Buffer>, nativeId: string, manage
         id &&
         !nodes.has(id) &&
         (!managed || row.entrypoint === "sdk-cli")
-        ? { promptId: id, completed: !!marker && provesCompletion(marker, id, nodes) }
+        ? {
+            promptId: id,
+            completed: !!marker && provesCompletion(marker, id, nodes),
+            ...(failure && provesCompletion(failure.marker, id, nodes, "failure")
+              ? { failure: failure.details }
+              : {}),
+          }
         : undefined;
     }
     if (row.isMeta) continue;
@@ -138,7 +159,10 @@ async function latestTurn(lines: AsyncIterable<Buffer>, nativeId: string, manage
       message.model !== "<synthetic>" &&
       message.stop_reason === "end_turn" &&
       hasText(messageText(message.content));
+    const failed = acceptFailure && !sawAssistant && claudeNativeFailure(row);
+    if (failed) failure = { marker: { parentId: id, order: order - 1 }, details: failed };
     if (row.type === "assistant") {
+      sawAssistant = true;
       // The SDK transcript can end with an assistant reply and no turn_duration.
       if (managed && !sawNewerResponseOrEnd && answer) marker = { parentId: id, order: order - 1 };
       sawNewerResponseOrEnd = true;
@@ -146,7 +170,14 @@ async function latestTurn(lines: AsyncIterable<Buffer>, nativeId: string, manage
     nodes.set(id, {
       parentId,
       order,
-      kind: row.type === "attachment" ? "attachment" : answer ? "answer" : "message",
+      kind:
+        row.type === "attachment"
+          ? "attachment"
+          : failed
+            ? "failure"
+            : answer
+              ? "answer"
+              : "message",
     });
   }
   return undefined;
@@ -306,6 +337,20 @@ export function readClaudeManagedCompletion(transcript: string, nativeId: string
   return readVerifiedClaudeTail(transcript, async (log, version) => {
     const turn = await latestTurn(completeClaudeTail(log, Number(version.size)), nativeId, true);
     return turn?.completed && turn.promptId === turnId ? version : undefined;
+  });
+}
+
+/** A native final error tied to the latest managed user input. */
+export function readClaudeManagedFailure(transcript: string, nativeId: string, turnId: string) {
+  return readVerifiedClaudeTail(transcript, async (log, version) => {
+    const turn = await latestTurn(
+      completeClaudeTail(log, Number(version.size)),
+      nativeId,
+      true,
+      true,
+    );
+    if (turn?.promptId === turnId && turn.failure && !turn.completed)
+      return { version, ...turn.failure };
   });
 }
 

@@ -74,6 +74,7 @@ import { claudeHasPendingOwnership, claudeOwnershipPending } from "./claude-rece
 import {
   claudeHasColdRecovery,
   completedClaudeRunnerTurn,
+  claudeRecoveredFailure,
   claudeReconcileBlockReason,
   claudeReconcileUnavailableReason,
   hasOtherPendingClaudeReceipts,
@@ -4601,6 +4602,8 @@ export class ClaudeManagedReadOwner {
         JSON.stringify(this.#load(id)) === JSON.stringify(record),
       transcript: () =>
         this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+      onFailedTurn: (turnId, limit) =>
+        this.#hostState.complete(id, turnId, claudeRecoveredFailure(limit)),
       verifyNoOwner: () =>
         steeringOnly
           ? ensureNoWindowsClaudeRecoveryOwner(this.environment, record.nativeId)

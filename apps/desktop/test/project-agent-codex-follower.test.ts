@@ -1049,7 +1049,7 @@ it("catches up once on a turn of an untouched indexed Worker that began after as
   const f = await fixture("missing", false, { indexSessions: true });
   expect(readManagedRecord(f.data, f.workerId)).toBeNull();
   const status = () => f.orchestration.status(leadId)!;
-  const joined = Date.parse(status().lanes[0]!.createdAt);
+  const joined = Math.floor(Date.parse(status().lanes[0]!.createdAt) / 1_000) * 1_000;
   const timestamp = (offset: number) => new Date(joined + offset).toISOString();
   const rollout = (offset: number, turn: string, type: string, message?: string) =>
     f.append({
@@ -1079,19 +1079,26 @@ it("catches up once on a turn of an untouched indexed Worker that began after as
     expect.stringMatching(/turn ended: completed after 20s[\s\S]*Result from the indexed Worker/),
   ]);
   expect(status().lanes[0]!.reportedTurns).toEqual([joinedTurn]);
-  expect(await f.orchestration.lanes.endedTurns?.(f.workerId)).toEqual([
+  const turns = await f.orchestration.lanes.endedTurns?.(f.workerId);
+  expect(
+    turns?.map(({ startedAt, endedAt, ...turn }) => ({
+      ...turn,
+      startedAt: startedAt === null ? null : Date.parse(startedAt),
+      endedAt: endedAt === null ? null : Date.parse(endedAt),
+    })),
+  ).toEqual([
     {
       turnId: previousTurn,
       outcome: "completed",
-      startedAt: timestamp(-30_000),
-      endedAt: timestamp(1_000),
+      startedAt: joined - 30_000,
+      endedAt: joined + 1_000,
       superseded: true,
     },
     {
       turnId: joinedTurn,
       outcome: "completed",
-      startedAt: timestamp(10_000),
-      endedAt: timestamp(30_000),
+      startedAt: joined + 10_000,
+      endedAt: joined + 30_000,
     },
   ]);
 

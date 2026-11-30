@@ -11,11 +11,14 @@ import {
   claudeOwnershipPending,
 } from "../../../packages/backend/src/agents/claude/claude-receipt-scope";
 import {
+  claudeHasColdRecovery,
   claudeReconcileBlockReason,
+  completedClaudeRunnerTurn,
   reconcileColdClaudeSession,
   retireClaudeManagedReceiptsForHandback,
   runClaudeReconcile,
 } from "../../../packages/backend/src/agents/claude/claude-reconcile";
+import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import {
   writeClaudeRecord,
   type ClaudeRecord,
@@ -34,6 +37,25 @@ import {
 import { canonicalize } from "../../../packages/backend/src/paths";
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { startBackend, startHost } from "./session-baseline/harness";
+
+it("credits an existing terminal result only to its own request", () => {
+  const state = new ClaudeRunnerState(randomUUID());
+  const old = randomUUID();
+  state.turnId = randomUUID();
+  state.terminalResult = {
+    turnId: old,
+    success: true,
+    subtype: "success",
+    terminalReason: null,
+    usage: null,
+    modelUsage: null,
+    costUsd: null,
+  };
+  expect(completedClaudeRunnerTurn(state.snapshot())).toBe(false);
+  state.turnId = old;
+  state.status = "outcome-unknown";
+  expect(completedClaudeRunnerTurn(state.snapshot())).toBe(true);
+});
 
 it("claims the reconcile request before releasing either session's fence", async () => {
   const data = mkdtempSync(join(tmpdir(), "claude-reconcile-"));
@@ -106,6 +128,111 @@ it("claims the reconcile request before releasing either session's fence", async
     rmSync(data, { recursive: true, force: true });
   }
 });
+
+it.each([
+  { name: "the native five-hour error", nativeError: true, sameTurn: true, writerGone: true },
+  { name: "ordinary assistant text", nativeError: false, sameTurn: true, writerGone: true },
+  { name: "an error from another turn", nativeError: true, sameTurn: false, writerGone: true },
+  { name: "a live writer", nativeError: true, sameTurn: true, writerGone: false },
+])(
+  "distinguishes confirmed failure, input delivery and writer exit ($name)",
+  async ({ nativeError, sameTurn, writerGone }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "claude-foreground-quota-"));
+    try {
+      const { record, add, lookup, file, options } = createOrphanFixture(dataDir);
+      record.adopted = false;
+      record.terminalHandover = false;
+      const turnId = add("send", { runtimeBootId: "previous-boot" }, true);
+      const reason =
+        "claude-protocol-violation: Claude result with unresolved foreground tasks (Claude Code 2.1.332, newer than the 2.1.299 AgentKib verified)";
+      record.snapshot = {
+        ...record.snapshot,
+        status: "outcome-unknown",
+        turnId,
+        turnOrigin: "host",
+        reason,
+      };
+      const prompt = sameTurn ? turnId : randomUUID();
+      const text = "You've hit your 5-hour limit · resets 5pm (Asia/Taipei)";
+      const rows =
+        [
+          {
+            type: "user",
+            uuid: prompt,
+            message: { role: "user", content: "Synthetic worker task" },
+          },
+          {
+            type: "assistant",
+            uuid: randomUUID(),
+            parentUuid: prompt,
+            isApiErrorMessage: nativeError,
+            message: { role: "assistant", model: "<synthetic>", content: [{ type: "text", text }] },
+          },
+        ]
+          .map((row) =>
+            JSON.stringify({
+              ...row,
+              timestamp: "2026-11-29T08:19:45.000Z",
+              sessionId: record.nativeId,
+              entrypoint: "sdk-cli",
+            }),
+          )
+          .join("\n") + "\n";
+      writeFileSync(file, rows);
+      const onFailedTurn = vi.fn();
+      expect(claudeHasColdRecovery(dataDir, record, options.runtimeBootId)).toBe(true);
+      if (!writerGone) {
+        await expect(
+          reconcileColdClaudeSession(record, {
+            ...options,
+            onFailedTurn,
+            verifyNoOwner: async () => {
+              throw new Error("claude-owner-busy");
+            },
+          }),
+        ).rejects.toThrow("claude-owner-busy");
+      } else {
+        await expect(
+          reconcileColdClaudeSession(record, { ...options, onFailedTurn }),
+        ).resolves.toBe(true);
+      }
+      if (!writerGone) {
+        expect(record.snapshot).toMatchObject({ status: "outcome-unknown", reason });
+        expect(onFailedTurn).not.toHaveBeenCalled();
+        expect(lookup(turnId)).toMatchObject({ status: "unknown", ack: null });
+      } else if (nativeError && sameTurn) {
+        expect(record.snapshot).toMatchObject({ status: "idle", turnId, lastOutcome: "failed" });
+        expect(onFailedTurn).toHaveBeenCalledExactlyOnceWith(turnId, {
+          kind: "five-hour",
+          resetsAt: Date.parse("2026-11-29T09:00:00.000Z"),
+          scope: null,
+          message: text,
+        });
+        expect(lookup(turnId)).toMatchObject({ status: "accepted", completionObserved: true });
+      } else {
+        expect(record.snapshot).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        expect(onFailedTurn).not.toHaveBeenCalled();
+        expect(record.completedRequests).not.toContain(turnId);
+        expect(lookup(turnId)).toMatchObject(
+          sameTurn
+            ? {
+                status: "accepted",
+                completionObserved: false,
+                ack: { accepted: true, completed: false, reconciled: true },
+              }
+            : {
+                status: "unknown",
+                completionObserved: false,
+                ack: { recovery: "orphaned-claude-command" },
+              },
+        );
+      }
+      expect(readFileSync(file, "utf8")).toBe(rows);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);
 
 function interruptedSteering(dataDir: string, operations: string[]) {
   const inputIds = operations.map(() => randomUUID());

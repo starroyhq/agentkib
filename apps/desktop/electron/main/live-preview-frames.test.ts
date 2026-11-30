@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { WebContents, WebFrameMain } from "electron";
+import { DesktopLivePreview } from "./desktop-live-preview";
 import {
   allowLocalPreviewFraming,
   framableHeaders,
@@ -25,6 +26,7 @@ const details = (overrides: Partial<Parameters<typeof localPreviewFrameResponse>
   ...overrides,
 });
 const isPreviewWindow = (contents: WebContents) => contents === window;
+const isDirectFrame = (parent: WebFrameMain) => parent.parent === null;
 
 describe("framableHeaders", () => {
   it("drops X-Frame-Options and frame-ancestors and keeps every other directive", () => {
@@ -63,14 +65,18 @@ describe("framableHeaders", () => {
 
 describe("localPreviewFrameResponse", () => {
   it("lets the main window frame a localhost page that forbids framing", () => {
-    expect(localPreviewFrameResponse(details(), isPreviewWindow)).toEqual({
+    expect(localPreviewFrameResponse(details(), isPreviewWindow, isDirectFrame)).toEqual({
       responseHeaders: {
         "Content-Type": ["text/html"],
         "Content-Security-Policy": ["default-src 'self'"],
       },
     });
     expect(
-      localPreviewFrameResponse(details({ url: "https://localhost:5173/" }), isPreviewWindow),
+      localPreviewFrameResponse(
+        details({ url: "https://localhost:5173/" }),
+        isPreviewWindow,
+        isDirectFrame,
+      ),
     ).toHaveProperty("responseHeaders");
   });
   it.each([
@@ -84,11 +90,39 @@ describe("localPreviewFrameResponse", () => {
     ["a host that only starts with localhost", { url: "http://localhost.example:8000/" }],
     ["a response without headers", { responseHeaders: undefined }],
   ])("keeps the headers of %s", (_name, overrides) => {
-    expect(localPreviewFrameResponse(details(overrides), isPreviewWindow)).toEqual({});
+    expect(localPreviewFrameResponse(details(overrides), isPreviewWindow, isDirectFrame)).toEqual(
+      {},
+    );
+  });
+  it("relaxes framing only for the packaged wrapper's selected origin", () => {
+    const livePreview = new DesktopLivePreview();
+    const ticket = livePreview.open("8000", () => true);
+    const wrapper = { parent: top, url: ticket } as unknown as WebFrameMain;
+    const inner = { parent: wrapper } as unknown as WebFrameMain;
+    const deeper = { parent: inner } as unknown as WebFrameMain;
+    const allowsFrame = (parent: WebFrameMain, destination: URL) =>
+      parent.parent?.parent === null && livePreview.allowsFrame(parent.url, destination);
+    const headers = (frame: WebFrameMain, url?: string) =>
+      localPreviewFrameResponse(
+        details({ frame, ...(url ? { url } : {}) }),
+        isPreviewWindow,
+        allowsFrame,
+      );
+    expect(headers(inner)).toHaveProperty("responseHeaders");
+    expect(headers(panelFrame)).toEqual({});
+    expect(headers(deeper)).toEqual({});
+    expect(headers(inner, "http://localhost:8001/")).toEqual({});
+    expect(headers(inner, "https://localhost:8000/")).toEqual({});
+    livePreview.clear();
+    expect(headers(inner)).toEqual({});
   });
   it("registers one listener for localhost on every port and answers it", () => {
     const onHeadersReceived = vi.fn();
-    allowLocalPreviewFraming({ webRequest: { onHeadersReceived } } as never, isPreviewWindow);
+    allowLocalPreviewFraming(
+      { webRequest: { onHeadersReceived } } as never,
+      isPreviewWindow,
+      isDirectFrame,
+    );
     expect(onHeadersReceived).toHaveBeenCalledOnce();
     const [filter, listener] = onHeadersReceived.mock.calls[0]!;
     expect(filter).toEqual({ urls: ["http://localhost/*", "https://localhost/*"] });

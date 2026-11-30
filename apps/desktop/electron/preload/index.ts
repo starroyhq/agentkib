@@ -403,6 +403,8 @@ const desktopApi = Object.freeze({
     },
     openDirectory: (title?: string) => ipcRenderer.invoke("agentkib:shell:open-directory", title),
     openExternal: (url: string) => ipcRenderer.invoke("agentkib:shell:open-external", url),
+    prepareLivePreview: (url: string) =>
+      ipcRenderer.invoke("agentkib:shell:prepare-live-preview", url),
     openFilesAndFoldersSettings: () =>
       ipcRenderer.invoke("agentkib:shell:open-files-and-folders-settings"),
     openMain: (request?: unknown) => ipcRenderer.invoke("agentkib:shell:open-main", request),

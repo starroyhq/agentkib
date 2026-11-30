@@ -304,7 +304,7 @@ export class SessionReaders {
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,
     matches?: (nativeRef: string) => boolean,
   ) {
-    return this.#codex.list(null, { nativeRefs, matchesScope, matches }).sessions;
+    return this.#codex.list(null, { nativeRefs, matchesScope, matches });
   }
   verifiedCodexIndexedIdentities(nativeRefs: Iterable<string>, rolloutHome: string) {
     return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome);

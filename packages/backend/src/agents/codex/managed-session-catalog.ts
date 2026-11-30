@@ -1,7 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
-import type { NativeSessionSource } from "./codex-sessions";
 import { readManagedCatalogSnapshot, withManagedLedgerReader } from "../../managed-ledger";
 import { canonicalize, pathIdentity } from "../../paths";
 import { within, withinIdentity } from "../../files";
@@ -121,7 +120,7 @@ export function managedCatalogProjection(
 ) {
   const aliases = new Map<string, Set<string>>();
   const nativeByOwner = new Map<string, NativeSession>();
-  const projection = { aliases, nativeByOwner };
+  const projection = { aliases, nativeByOwner, complete: catalog.complete };
   if (!catalog.complete || catalog.records.length === 0) return projection;
   const owners = new Map<string, ManagedCatalogRecord | null>();
   const salt = selection
@@ -143,26 +142,31 @@ export function managedCatalogProjection(
     if (!native) continue;
     owners.set(native, owners.has(native) ? null : record);
   }
+  const candidatesToCheck: Array<[string, ManagedCatalogRecord]> = [];
+  for (const [native, record] of owners) {
+    if (selection && (!record || !selection.workspaces.has(record.workspace_id))) {
+      hidden.add(native);
+      continue;
+    }
+    if (record && path.isAbsolute(record.home) && hasManagedCatalogWorkspace(store, record))
+      candidatesToCheck.push([native, record]);
+  }
+  if (candidatesToCheck.length === 0 && hidden.size === 0) return projection;
+
   let home: string;
   try {
     home = canonicalize(readers.codexHome());
   } catch {
-    return projection;
+    return { ...projection, complete: false };
   }
   const homeIdentity = pathIdentity(home);
   type Candidate = { native: string; record: ManagedCatalogRecord; session: NativeSession };
   type WorkspaceScope = { identity: string; candidates: Map<string, Candidate> };
   const workspaces = new Map<string, WorkspaceScope>();
   const eligible = new Map<string, { record: ManagedCatalogRecord; workspace: WorkspaceScope }>();
-  for (const [native, record] of owners) {
-    if (selection && (!record || !selection.workspaces.has(record.workspace_id))) {
-      hidden.add(native);
-      continue;
-    }
-    if (!record || !hasManagedCatalogWorkspace(store, record)) continue;
+  for (const [native, record] of candidatesToCheck) {
     try {
-      if (!path.isAbsolute(record.home) || pathIdentity(canonicalize(record.home)) !== homeIdentity)
-        continue;
+      if (pathIdentity(canonicalize(record.home)) !== homeIdentity) continue;
     } catch {
       continue;
     }
@@ -182,9 +186,9 @@ export function managedCatalogProjection(
       (collection !== null || withinIdentity(pathIdentity(cwd), owner.workspace.identity))
     );
   };
-  let sources: NativeSessionSource[];
+  let listing: ReturnType<SessionReaders["managedCodexCandidates"]>;
   try {
-    sources = selection
+    listing = selection
       ? readers.managedCodexCandidates([...eligible.keys(), ...hidden], matchesScope, (ref) => {
           const native = uuid(ref);
           if (!native || !hidden.has(native)) return true;
@@ -196,15 +200,17 @@ export function managedCatalogProjection(
       : readers.managedCodexCandidates(eligible.keys(), matchesScope);
   } catch {
     // An unavailable native source cannot prove a directory ownership alias.
-    return projection;
+    return { ...projection, complete: false };
   }
+  // A partial listing can still verify aliases, but it cannot validate a catalog version.
+  projection.complete = !listing.incomplete;
   const collections: Record<SessionCollection, Map<string, Candidate>> = {
     projectless: new Map(),
     unclassified: new Map(),
   };
   // Partition the batched read into the same scopes as the directory. An exact
   // raw ID can appear in several databases, with the last row winning per scope.
-  for (const source of sources) {
+  for (const source of listing.sessions) {
     const ref = source.session.native_ref;
     const native = uuid(ref);
     const owner = native ? eligible.get(native) : undefined;
@@ -226,9 +232,10 @@ export function managedCatalogProjection(
     home,
   );
   try {
-    if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity) return projection;
+    if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity)
+      return { ...projection, complete: false };
   } catch {
-    return projection;
+    return { ...projection, complete: false };
   }
   // The alias ID helper can create a salt. A directory only projects existing
   // index identities, which always have their salt already recorded.
@@ -279,7 +286,7 @@ export async function projectPairedManagedSessions(
     return { sessions, complete: true };
   const catalog = readManagedCatalog(dataDir);
   if (!catalog.complete) return { sessions, complete: false };
-  const aliases = await managedCatalogAliases(store, readers, catalog);
+  const { aliases, complete } = managedCatalogProjection(store, readers, catalog);
   const owners = new Map<string, string>();
   for (const record of catalog.records)
     for (const alias of aliases.get(record.id) ?? [])
@@ -287,7 +294,7 @@ export async function projectPairedManagedSessions(
   // Finish all fallible ownership reads before producing the changed catalog.
   const seen = new Set<string>();
   return {
-    complete: true,
+    complete,
     sessions: sessions.flatMap((session) => {
       if (session.agent !== "codex" || session.origin === "auxiliary") return [session];
       const owner = owners.get(JSON.stringify([session.workspace_id, session.id]));

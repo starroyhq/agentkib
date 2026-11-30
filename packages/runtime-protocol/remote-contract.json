@@ -7375,6 +7375,26 @@
         "kind": "none"
       }
     },
+    "workerRestartNativeInputPending": {
+      "code": "worker-restart-native-input-pending",
+      "retry": "after-backoff",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
+    "workerRestartNotReady": {
+      "code": "worker-restart-not-ready",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
     "workerRestartOutcomeUnknown": {
       "code": "worker-restart-outcome-unknown",
       "retry": "reconcile-only",

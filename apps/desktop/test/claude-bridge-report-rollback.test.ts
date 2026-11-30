@@ -39,8 +39,7 @@ function fixture() {
       queue: () => bridge.queue(bindingId, owned),
       addToTerminal: (item: QueuedReport) => bridge.push(bindingId, item.text, item.id, owned),
       addToManaged: (item: QueuedReport) => host.addReport(sessionId, deviceId, item.text, item.id),
-      replayFromManaged: (id: string) =>
-        readManagedClaudeReportReplay(dataDir, sessionId, deviceId, id),
+      replayFromManaged: (id: string) => readManagedClaudeReportReplay(dataDir, sessionId, id),
       takeOver(beforeCleanup?: () => void) {
         const reports = bridge.queue(bindingId, owned);
         host.importTerminalHandover(sessionId, {}, reports, deviceId);
@@ -130,6 +129,32 @@ function handBackWithV0372(f: Fixture, item: QueuedReport) {
   host.update(f.sessionId, (state) => {
     state.work = state.work.filter(({ id }) => id !== work[0]!.id);
   });
+}
+
+function consumeManagedReport(f: Fixture, host: ClaudeHostStateStore) {
+  const work = host.next(f.sessionId)!;
+  host.claim(f.sessionId, work.id, deviceId);
+  host.dispatched(f.sessionId, work.id);
+  host.complete(f.sessionId, work.requestId, { success: true, usage: null });
+  return work;
+}
+
+function extendBatchAfterRollback(f: Fixture, alreadySent = false) {
+  const first = report("A".repeat(15869) + "😀".repeat(128));
+  const second = report("B");
+  const older = f.older();
+  expect(older.push(f.bindingId, first.text, first.id)).toBe(false);
+  const importing = f.newest();
+  expect(() => importing.takeOver(crash)).toThrow("simulated crash");
+  if (alreadySent)
+    expect(consumeManagedReport(f, importing.host)).toMatchObject({
+      id: first.id,
+      workerReportIds: [first.id],
+    });
+  expect(older.push(f.bindingId, second.text, second.id)).toBe(true);
+  const batch = { ...first, text: `${first.text}\n\n${second.text}`, mergedIds: [second.id] };
+  expect(older.queue(f.bindingId)).toEqual([batch]);
+  return { first, second, batch };
 }
 
 describe("Claude report queue across v0.37.2 rollback and restart", () => {
@@ -328,4 +353,66 @@ describe("Claude report queue across v0.37.2 rollback and restart", () => {
     receiveTerminal(upgraded.bridge, f.bindingId, [item]);
     expect(f.newest().queue()).toEqual([]);
   });
+  it("replaces a pending managed copy with the extended batch on a second takeover", () => {
+    const f = fixture();
+    const { first, second, batch } = extendBatchAfterRollback(f);
+    const upgraded = f.newest();
+    upgraded.takeOver();
+    expect(upgraded.queue()).toEqual([]);
+    expect(upgraded.host.peek(f.sessionId)?.work).toHaveLength(1);
+    expect(consumeManagedReport(f, upgraded.host)).toMatchObject({
+      input: batch.text,
+      workerReportIds: [first.id, second.id],
+    });
+    expect(upgraded.host.next(f.sessionId)).toBeNull();
+  });
+
+  it("completes handback when a terminal batch already covers the pending managed report", () => {
+    const f = fixture();
+    const { first, batch } = extendBatchAfterRollback(f);
+    const upgraded = f.newest();
+    expect(upgraded.handBack()).toBe(false);
+    expect(upgraded.host.peek(f.sessionId)?.work).toEqual([]);
+    expect(upgraded.host.peek(f.sessionId)?.terminalReportImports?.[first.id]).toBeUndefined();
+    expect(upgraded.queue()).toEqual([batch]);
+    receiveTerminal(upgraded.bridge, f.bindingId, [batch]);
+    expect(f.newest().queue()).toEqual([]);
+  });
+
+  it("assigns a fresh work id when a terminal batch overlaps a previously completed report", () => {
+    const f = fixture();
+    const { first, second, batch } = extendBatchAfterRollback(f, true);
+    const upgraded = f.newest();
+    upgraded.takeOver();
+    expect(upgraded.host.peek(f.sessionId)?.work).toMatchObject([
+      { id: first.id, status: "succeeded" },
+      { status: "pending", workerReportIds: [first.id, second.id] },
+    ]);
+    const sent = consumeManagedReport(f, upgraded.host);
+    expect(sent.id).not.toBe(first.id);
+    expect(sent.input).toBe(batch.text);
+    expect(upgraded.host.next(f.sessionId)).toBeNull();
+  });
+
+  it.each(["managed command", "terminal import"] as const)(
+    "reuses a %s across routes after the lead changes device",
+    (evidence) => {
+      const f = fixture();
+      const item = report();
+      if (evidence === "managed command") f.newest().addToManaged(item);
+      else {
+        f.older().push(f.bindingId, item.text, item.id);
+        f.newest().takeOver();
+      }
+
+      const reopened = f.newest();
+      expect(() => reopened.host.addReport(f.sessionId, "new-device", item.text, item.id)).toThrow(
+        "request-id-reused-with-different-input",
+      );
+      const replay = reopened.replayFromManaged(item.id);
+      expect(replay).toBe(false);
+      expect(replay ?? reopened.addToTerminal(item)).toBe(false);
+      expect(reopened.queue()).toEqual([]);
+    },
+  );
 });

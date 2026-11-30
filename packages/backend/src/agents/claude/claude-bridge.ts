@@ -2150,7 +2150,8 @@ export class ClaudeBridge {
     return this.#reportQueue(sessionId).length;
   }
 
-  reportReceipt(sessionId: string, reportId: string): boolean | undefined {
+  reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
+    if (!reportId) return;
     const binding = this.#bindings.get(sessionId);
     return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
   }

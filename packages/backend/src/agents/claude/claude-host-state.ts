@@ -71,20 +71,22 @@ import { z } from "zod";
 
 function terminalReportReplay(
   state: ClaudeHostState,
-  deviceId: string,
   id: string,
+  deviceId?: string,
 ): boolean | undefined {
   const imports = state.terminalReportImports ?? {};
   const primary = Object.hasOwn(imports, id) ? imports[id] : undefined;
   if (primary) {
     // Replay the enqueue result the bridge gave the orchestrator, even if several
     // bridge batches were combined into one managed turn.
-    if (primary.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
+    if (deviceId !== undefined && primary.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
     return false;
   }
   const merged = Object.values(imports).find(({ mergedIds }) => mergedIds.includes(id));
   if (merged) {
-    if (merged.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
+    if (deviceId !== undefined && merged.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
     return true;
   }
   // Older handovers used the primary bridge report ID as both work and request ID.
@@ -92,7 +94,8 @@ function terminalReportReplay(
     (work) => work.kind === "report" && work.id === id && work.requestId === id,
   );
   if (legacy) {
-    if (legacy.deviceId !== deviceId) throw new Error("request-id-reused-with-different-input");
+    if (deviceId !== undefined && legacy.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
     return false;
   }
 }
@@ -101,9 +104,9 @@ function terminalReportReplay(
 export function readManagedClaudeReportReplay(
   dataDir: string,
   sessionId: string,
-  deviceId: string,
-  reportId: string,
+  reportId?: string,
 ): boolean | undefined {
+  if (!reportId) return;
   return (
     withManagedLedgerReader(dataDir, (database) => {
       if (database.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_commands'").get()) {
@@ -112,7 +115,6 @@ export function readManagedClaudeReportReplay(
           .get(reportId) as
           | {
               session_id: string;
-              device_id?: string;
               phase: string;
               evidence?: string | null;
               result: string | null;
@@ -126,15 +128,12 @@ export function readManagedClaudeReportReplay(
             evidence.executionMode === "claude-managed" &&
             result?.accepted === true &&
             result.controlOutcome === "accepted"
-          ) {
-            if (row.device_id !== deviceId)
-              throw new Error("request-id-reused-with-different-input");
+          )
             return result.merged === true;
-          }
         }
       }
       const state = peekClaudeHostState(database, sessionId);
-      return state ? terminalReportReplay(state, deviceId, reportId) : undefined;
+      return state ? terminalReportReplay(state, reportId) : undefined;
     }) ?? undefined
   );
 }
@@ -833,7 +832,7 @@ export class ClaudeHostStateStore {
       : undefined;
     return this.#transaction(sessionId, (state, database) => {
       if (reportId && fingerprint) {
-        const imported = terminalReportReplay(state, deviceId, reportId);
+        const imported = terminalReportReplay(state, reportId, deviceId);
         if (imported !== undefined) return imported;
         const previous = replayControlReceiptInTransaction(database, reportId, fingerprint, false);
         if (previous) return previous.merged === true;
@@ -895,7 +894,18 @@ export class ClaudeHostStateStore {
         for (const { id, text, mergedIds = [] } of reports) {
           const reportIds = [id, ...mergedIds];
           if (reportIds.every((reportId) => owned.has(reportId))) continue;
-          enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, id);
+          const batchIds = new Set(reportIds);
+          // An older host may have extended the terminal copy after a crash. Its batch
+          // already contains any pending managed report fully covered by these IDs.
+          state.work = state.work.filter(
+            (work) =>
+              work.kind !== "report" ||
+              work.status !== "pending" ||
+              !work.workerReportIds?.length ||
+              work.workerReportIds.some((id) => !batchIds.has(id)),
+          );
+          const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
+          enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, workId);
           for (const reportId of reportIds) owned.add(reportId);
           imports[id] = {
             deviceId: reportDeviceId,

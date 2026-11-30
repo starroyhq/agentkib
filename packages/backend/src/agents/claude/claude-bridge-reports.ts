@@ -150,8 +150,7 @@ export class ClaudeBridgeReportStore {
     if (queue !== existing) this.saveQueue(bindingId, queue);
     if (moved.size) {
       // Compatibility: Older hosts acknowledged a report when taking it over.
-      // Pending managed
-      // work owns that report; publish the returned payload before clearing its receipt.
+      // Pending managed work owns that report. Publish the returned payload before clearing its receipt.
       const prior = this.receipts(bindingId);
       const receipts = new Map(prior);
       for (const { id, mergedIds } of moved)
@@ -243,12 +242,7 @@ export function appendReturnedTerminalReports(
     const ids = [report.id, ...aliases];
     if (ids.some((id) => !uuid.safeParse(id).success) || new Set(ids).size !== ids.length) continue;
     const previous = queuedIds.get(report.id);
-    if (
-      previous?.id === report.id &&
-      previous.text === report.text &&
-      (previous.mergedIds ?? []).length === aliases.length &&
-      aliases.every((id) => queuedIds.get(id) === previous)
-    ) {
+    if (previous && aliases.every((id) => queuedIds.get(id) === previous)) {
       moved.add(report);
       continue;
     }

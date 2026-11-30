@@ -982,20 +982,14 @@ export class TypeScriptBackend {
             devin(sessionId) ||
             antigravity(sessionId),
           async (sessionId, deviceId, text, ...admission) => {
-            const checkAdmission = () => {
-              const [canSend] = admission;
-              if (canSend && !canSend())
-                throw new LeadReportNotDispatched("report-authorization-changed");
-            };
+            const [canSend, reportId] = admission;
             if (
               claudeExecution(sessionId) !== "agentkib" &&
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true
             ) {
-              checkAdmission();
-              const reportId = admission[1];
-              const prior = reportId
-                ? readManagedClaudeReportReplay(dataDir, sessionId, deviceId, reportId)
-                : undefined;
+              if (canSend && !canSend())
+                throw new LeadReportNotDispatched("report-authorization-changed");
+              const prior = readManagedClaudeReportReplay(dataDir, sessionId, reportId);
               return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
             }
             // A quit report can arrive before the session catalog initializes the providers.
@@ -1014,11 +1008,9 @@ export class TypeScriptBackend {
               return this.#dshLeadReports.send(sessionId, deviceId, text, ...admission);
             if (!leadOwner.hasManagedSession(sessionId))
               throw new LeadReportNotDispatched("session-unavailable");
-            checkAdmission();
-            const reportId = admission[1];
-            const prior = reportId
-              ? this.#claudeBridge?.reportReceipt(sessionId, reportId)
-              : undefined;
+            if (canSend && !canSend())
+              throw new LeadReportNotDispatched("report-authorization-changed");
+            const prior = this.#claudeBridge?.reportReceipt(sessionId, reportId);
             return prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId);
           },
           (sessionId) =>

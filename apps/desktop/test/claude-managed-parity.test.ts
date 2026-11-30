@@ -700,7 +700,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(host.read(f.id).settings).toEqual(previous);
     });
 
-    it("keeps a manual release until a new terminal lease has come and gone", async () => {
+    it("keeps a manual release until a verified foreground terminal has come and gone", async () => {
       const f = handoverFixture();
       f.source.lastLeaseId = randomUUID();
       const take = () =>
@@ -731,9 +731,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.owner.managedWorkspace(f.id)).toBeNull();
 
       f.source.lastLeaseId = randomUUID();
-      f.source.reason = "claude-owner-busy";
+      await expect(take()).resolves.toBe(false);
+      f.registerForeground();
+      const foreground = vi
+        .spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess")
+        .mockResolvedValue({ pid: process.pid, start: "Fri Nov 30 05:00:00 2099" });
+      const accept = vi.fn();
+      await f.owner.acquireNativeTerminal(
+        f.source.target,
+        {
+          source: "reconnect",
+          instanceId: randomUUID(),
+          bindingId: f.source.bindingId,
+          assertAuthorized: () => undefined,
+        },
+        accept,
+      );
+      expect(accept).toHaveBeenCalledExactlyOnceWith(true);
       await expect(take()).resolves.toBe(false);
       expect(f.attributionChanged).toHaveBeenCalledTimes(2);
+      foreground.mockRestore();
+      f.setExternalOwner(null);
       f.source.reason = null;
       await expect(take()).resolves.toBe(true);
       expect(f.owner.managedWorkspace(f.id)).toBe("workspace");

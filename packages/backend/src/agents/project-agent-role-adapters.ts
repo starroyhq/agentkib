@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CODES as codes,
+  projectAgentRoleReason,
   sessionProviderDeclaration,
   type ProjectAgentExecutionSide,
   type ProjectAgentRoleReason,
@@ -118,11 +119,17 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             toolsReady: managed.projectAgentToolsReady(id),
           };
         }
-        if (bridge?.handles(id))
+        if (bridge?.handles(id)) {
+          const observedRefusal =
+            !lead && live?.workerTerminalDisconnected === true
+              ? projectAgentRoleReason(live.reason)
+              : undefined;
           return refused(
             (await managed?.projectAgentControlRefusal(id)) ??
+              observedRefusal ??
               (lead ? codes.leadClaudeTerminalDisconnected : codes.workerTerminalDisconnected),
           );
+        }
         if (await managed?.hasRunningNativeTerminal(id, !lead))
           return {
             executionSide: "terminal",

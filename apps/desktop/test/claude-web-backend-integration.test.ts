@@ -573,7 +573,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     async function idle(sessionId: string) {
       await expect.poll(async () => (await live(sessionId)).status).toBe("idle");
     }
-    async function awaitScheduledResult(sessionId: string) {
+    async function awaitTurnResult(sessionId: string, dispatch: () => Promise<void>) {
       const subscription = await rpc("sessions.subscribe", { sessionId });
       const finished = Promise.withResolvers<void>();
       sessionNotifications = (raw) => {
@@ -587,12 +587,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           finished.resolve();
       };
       try {
-        await shared.claudeScheduler!.tick();
+        await dispatch();
         await finished.promise;
       } finally {
         sessionNotifications = undefined;
         await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
       }
+    }
+    function awaitScheduledResult(sessionId: string) {
+      return awaitTurnResult(sessionId, () => shared.claudeScheduler!.tick());
+    }
+    function nativeUserInputs() {
+      return frames()
+        .filter((frame) => frame.type === "user")
+        .map((frame) => frame.message.content);
+    }
+    async function createReportLead() {
+      const sessionId = await create();
+      await rpc("claude.managed", {
+        operation: "lead-designate",
+        sessionId,
+        deviceId: "desktop-local",
+      });
+      return sessionId;
     }
     async function socket() {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/api/web/v1/socket`, {
@@ -2087,6 +2104,124 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           .map((row) => row.message.content),
       ).toEqual(["second", "first"]);
     });
+
+    it("automatically delivers one Worker report when the lead is idle", async () => {
+      const sessionId = await createReportLead();
+      const state = await live(sessionId);
+      expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+      const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+      const reportId = randomUUID();
+      const reportText = "An idle lead receives a Worker report";
+      host.addReport(sessionId, "desktop-local", reportText, reportId);
+
+      await awaitScheduledResult(sessionId);
+      await shared.claudeScheduler!.tick();
+
+      expect(host.read(sessionId).work).toMatchObject([
+        { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+      ]);
+      expect(nativeUserInputs()).toEqual([reportText]);
+    });
+
+    it("automatically delivers one Worker report after the active lead turn ends", async () => {
+      const sessionId = await createReportLead();
+      const reportId = randomUUID();
+      const reportText = "A Worker finished during the lead's turn";
+      const userText = "The person's current message";
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const gate = createServer((_, response) => {
+        entered.resolve();
+        void release.promise.then(() => response.writeHead(204, { Connection: "close" }).end());
+      });
+      const state = await live(sessionId);
+      const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+      try {
+        await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+        writeFileSync(modeFile, `commentary-tools:${(gate.address() as { port: number }).port}`);
+        await awaitTurnResult(sessionId, async () => {
+          const sent = await send(sessionId, userText);
+          expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+          await entered.promise;
+          expect(await live(sessionId)).toMatchObject({ status: "running" });
+          host.addReport(sessionId, "desktop-local", reportText, reportId);
+          await shared.claudeScheduler!.tick();
+          expect(host.read(sessionId).work).toMatchObject([
+            { kind: "report", status: "pending", workerReportIds: [reportId] },
+          ]);
+          expect(nativeUserInputs()).toEqual([userText]);
+          writeFileSync(modeFile, "ordinary");
+          release.resolve();
+        });
+      } finally {
+        release.resolve();
+        await new Promise<void>((resolve) => gate.close(() => resolve()));
+      }
+
+      await awaitScheduledResult(sessionId);
+      await shared.claudeScheduler!.tick();
+      expect(host.read(sessionId).work).toMatchObject([
+        { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+      ]);
+      expect(nativeUserInputs()).toEqual([userText, reportText]);
+    });
+
+    it.each(["restart-confirmation-required", "host-stopped"])(
+      "automatically delivers one Worker report from a 0.37.2 %s queue",
+      async (reason) => {
+        const sessionId = await createReportLead();
+        const prior = await live(sessionId);
+        const reportId = randomUUID();
+        const reportText = "A Worker report waiting in the old host queue";
+        const queued = await action(sessionId, "queue-add", { text: "An old user message" });
+        expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+        const host = new ClaudeHostStateStore(data, prior.runtimeBootId);
+        host.addReport(sessionId, "desktop-local", reportText, reportId);
+        const saved = host.read(sessionId);
+        await backend.close();
+
+        // Write the old schema with no migration markers and the prior runtime's boot ID.
+        const database = openManagedLedger(data)!;
+        try {
+          database.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+            JSON.stringify({
+              version: 1,
+              bootId: prior.runtimeBootId,
+              revision: saved.revision,
+              title: saved.title,
+              settings: saved.settings,
+              paused: true,
+              reason,
+              goal: null,
+              work: saved.work.map((item) => ({
+                ...item,
+                createdAt: "2000-01-01T00:00:00.000Z",
+              })),
+              settledRequests: saved.settledRequests,
+            }),
+            sessionId,
+          );
+        } finally {
+          database.close();
+        }
+        await startBackend();
+        service.runtimeUnavailable();
+        bootId = (await http("/access")).body.bootId;
+        const restarted = await live(sessionId);
+        expect(restarted.runtimeBootId).not.toBe(prior.runtimeBootId);
+        expect(nativeUserInputs()).toEqual([]);
+
+        await awaitScheduledResult(sessionId);
+        await shared.claudeScheduler!.tick();
+
+        const current = new ClaudeHostStateStore(data, restarted.runtimeBootId);
+        expect(current.read(sessionId).work).toMatchObject([
+          { kind: "queue", status: "pending", requiresUpgradeResume: true },
+          { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+        ]);
+        expect(nativeUserInputs()).toEqual([reportText]);
+      },
+    );
 
     it("automatically settles a cold prepared schedule through desktop and paired Web", async () => {
       const sessionId = await create();

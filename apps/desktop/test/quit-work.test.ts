@@ -296,6 +296,77 @@ describe("explicit desktop quit work", () => {
     expect(deps.report).toHaveBeenCalledTimes(1);
   });
 
+  it("records an observed active turn for manual handling when there is no quit ticket", async () => {
+    const { boot, deps, file } = fixture();
+    const turnId = "active-without-ticket";
+    const before = boot({ manualCandidates: () => [{ ...session, turnId }] });
+    await before.saveOnShutdown();
+    expect(deps.candidate).not.toHaveBeenCalled();
+    expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
+      turnId,
+    );
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+      version: 1,
+      entries: [
+        {
+          sessionId: session.sessionId,
+          turnId,
+          phase: "manual",
+          reason: codes.quitWorkPlanUnavailable,
+          evidence: { ...evidence, manualOnly: true },
+        },
+      ],
+    });
+
+    deps.check.mockResolvedValue("open-session");
+    const after = boot();
+    after.start();
+    const entries = await after.list();
+    expect(entries).toMatchObject([{ status: "interrupted", resumable: false, openSession: true }]);
+    await expect(after.resume(entries[0]!.id)).resolves.toMatchObject({
+      outcome: "manual-required",
+    });
+    expect(deps.dispatch).not.toHaveBeenCalled();
+    expect(deps.report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ turnId, reason: codes.quitWorkPlanUnavailable }),
+      assignment,
+      "not-continued",
+    );
+  });
+
+  it("does not reuse an automatic quit plan after the observed active turn changes", async () => {
+    const { boot, deps } = fixture();
+    let turnId = "interrupted-turn";
+    const before = boot({ manualCandidates: () => [{ ...session, turnId }] });
+    const preview = await before.prepare();
+    expect(preview.work[0]?.resumable).toBe(true);
+    const oldId = preview.work[0]!.id;
+    turnId = "later-active-turn";
+    await before.saveOnShutdown({ ticket: preview.ticket, resume: true });
+    expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
+      turnId,
+    );
+
+    deps.check.mockResolvedValue("open-session");
+    const after = boot();
+    after.start();
+    const entries = await after.list();
+    expect(entries).toMatchObject([{ status: "interrupted", resumable: false, openSession: true }]);
+    expect(entries[0]!.id).not.toBe(oldId);
+    await expect(after.resume(oldId)).resolves.toMatchObject({ outcome: "skipped" });
+    await expect(after.resume(entries[0]!.id)).resolves.toMatchObject({
+      outcome: "manual-required",
+    });
+    expect(deps.dispatch).not.toHaveBeenCalled();
+    expect(deps.report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ turnId }),
+      assignment,
+      "not-continued",
+    );
+  });
+
   it("exposes the manual fallback from an asynchronous startup attempt without replaying it", async () => {
     const { boot, deps } = fixture();
     const dispatch = Promise.withResolvers<"manual-required">();

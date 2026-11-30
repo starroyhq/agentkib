@@ -35,12 +35,19 @@ function diagnosticText(error: unknown): string {
   }
 }
 
+export function isSavedPeerConfigurationUnavailable(error: unknown): boolean {
+  const detail = diagnosticText(error);
+  const code = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+  return detail === code || detail.endsWith(`: ${code}`);
+}
+
 function errorMessage(
   error: unknown,
   detail: string,
   code: string | undefined,
   tr: typeof Translate,
 ): string {
+  if (isSavedPeerConfigurationUnavailable(error)) return tr("remote.error.unavailable");
   if (code && errorKeys[code]) return tr(errorKeys[code]);
   // Local validation failures precede the network exchange and have no wire error code.
   if (/pairing expired|invalid pairing code|8 digit pairing code required/i.test(detail)) {

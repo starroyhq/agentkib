@@ -67,6 +67,7 @@ import {
   conversationCatalogPatch,
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 import { createFakeClaude, processAlive } from "./fixtures/claude-fake-cli";
 
 interface HttpResult<T> {
@@ -1661,7 +1662,10 @@ describe.skipIf(process.platform !== "darwin")(
               .frames()
               .filter(({ type }) => type === "user")
               .map(({ message }) => message.content),
-          ).toEqual(["Start the scoped Worker tools", "One managed delegation"]);
+          ).toEqual([
+            "Start the scoped Worker tools",
+            expectedWorkerTask("One managed delegation"),
+          ]);
           const switchDuringRead =
             scenario === "opened after terminal exit and resumed during a Worker live read";
           if (
@@ -1748,8 +1752,9 @@ describe.skipIf(process.platform !== "darwin")(
             return result[0]!;
           };
           const terminal = duringRead ?? send(text);
+          const terminalText = expectedWorkerTask(text);
           const command = await waitForCommand(terminal);
-          expect(command).toMatchObject({ kind: "send", text });
+          expect(command).toMatchObject({ kind: "send", text: terminalText });
           const turnId = randomUUID();
           await events({ type: "turn-start", turnId, revision: 2 });
           await accept(command, turnId, 2);
@@ -1769,8 +1774,8 @@ describe.skipIf(process.platform !== "darwin")(
             workers: [{ worker: target.worker, status: "running" }],
           });
           expect(await commands()).toEqual([]);
-          expect(received).toEqual([expect.objectContaining({ kind: "send", text })]);
-          expect(cli.frames().some(({ message }) => message?.content === text)).toBe(false);
+          expect(received).toEqual([expect.objectContaining({ kind: "send", text: terminalText })]);
+          expect(cli.frames().some(({ message }) => message?.content === terminalText)).toBe(false);
           if (switchDuringRead) return;
 
           await events({
@@ -1805,8 +1810,9 @@ describe.skipIf(process.platform !== "darwin")(
           });
           const queuedText = "Queue a delegation behind waiting terminal work";
           const queued = send(queuedText);
+          const terminalQueuedText = expectedWorkerTask(queuedText);
           const queuedCommand = await waitForCommand(queued);
-          expect(queuedCommand).toMatchObject({ kind: "queue", text: queuedText });
+          expect(queuedCommand).toMatchObject({ kind: "queue", text: terminalQueuedText });
           expect(
             await plugin(CLAUDE_BRIDGE_PATHS.results, {
               ...lease(),
@@ -1818,10 +1824,12 @@ describe.skipIf(process.platform !== "darwin")(
           expect(await queued).toMatchObject({ accepted: true, operation: "queue-add" });
           expect(await commands()).toEqual([]);
           expect(received).toEqual([
-            expect.objectContaining({ kind: "send", text }),
-            expect.objectContaining({ kind: "queue", text: queuedText }),
+            expect.objectContaining({ kind: "send", text: terminalText }),
+            expect.objectContaining({ kind: "queue", text: terminalQueuedText }),
           ]);
-          expect(cli.frames().some(({ message }) => message?.content === queuedText)).toBe(false);
+          expect(cli.frames().some(({ message }) => message?.content === terminalQueuedText)).toBe(
+            false,
+          );
 
           await events({
             type: "snapshot",

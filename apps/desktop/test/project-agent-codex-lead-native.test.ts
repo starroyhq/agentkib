@@ -24,6 +24,7 @@ import {
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 type Json = Record<string, any>;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -335,12 +336,14 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CODEX_WORK
         .poll(
           () =>
             model.asked.some((text) =>
-              text.startsWith('[AgentKib report] Worker "worker-1" (Codex) · turn ended: completed'),
+              text.startsWith(
+                '[AgentKib report] Worker "worker-1" (Codex) · turn ended: completed',
+              ),
             ),
           wait,
         )
         .toBe(true);
-      expect(model.asked.some((text) => text.includes("BRIEF: write the summary"))).toBe(true);
+      expect(model.asked).toContain(expectedWorkerTask("BRIEF: write the summary"));
       await expect.poll(async () => (await lanes.live(lead)).status, wait).toBe("idle");
       expect(orchestration.status(lead)).toMatchObject({ paused: false, autoTurns: 1 });
       // Its worker tools ran without asking anyone.

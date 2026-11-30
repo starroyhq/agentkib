@@ -27,6 +27,7 @@ import {
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 type Json = Record<string, any>;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -225,9 +226,12 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CODEX_WORK
       await expect
         .poll(async () => (await lanes.live(workerSessionId)).sendEnabled, wait)
         .toBe(true);
+      const role = { label: "Editor", description: "Keep the summary short." };
+      orchestration.setWorkerRole(lead, workerSessionId, role, ["w1"], "w1");
+      const task = "BRIEF: write the summary into notes.md";
       const sent = await call("worker_send", {
         worker: "worker-1",
-        text: "BRIEF: write the summary into notes.md",
+        text: task,
         title: "Summary",
       });
       expect(sent).toMatchObject({ accepted: true, operation: "send" });
@@ -236,7 +240,8 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CODEX_WORK
         /^\[AgentKib report\] Worker "worker-1" \(Codex\) · turn ended: completed after \d+s\n/,
       );
       expect(reports[0]).toContain("WORKER-DONE: summary written.");
-      expect(model.inputs.some((input) => input.includes("BRIEF: write the summary"))).toBe(true);
+      const nativeText = JSON.stringify(expectedWorkerTask(task, role));
+      expect(model.inputs.some((input) => input.includes(nativeText))).toBe(true);
       const read = await call("worker_read", { worker: "worker-1" });
       expect(read).toMatchObject({ worker: "worker-1", status: "idle", title: "Summary" });
       expect(JSON.stringify(read.replies)).toContain("WORKER-DONE");

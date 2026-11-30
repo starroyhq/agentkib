@@ -180,6 +180,7 @@ import {
   isLocalCodexSender,
   OWNER_WAIT_PAUSED,
   OWNER_WAIT_REASON,
+  sameWaitingCodexInput,
   type OwnerWaitEntry,
   type CodexOwnerWaitSchedule,
 } from "./owner-wait";
@@ -565,6 +566,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
+    previousWorkerText?: string,
   ) {
     if (
       value.operation !== "send" ||
@@ -574,7 +576,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       throw new Error("session-unavailable");
     return this.host.runOperation(() =>
       this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, { desktopOwnerHandoff, workerOwner: owner }),
+        this.#codexControl(request, fingerprint, {
+          desktopOwnerHandoff,
+          workerOwner: owner,
+          previousWorkerText,
+        }),
       ),
     );
   }
@@ -3878,6 +3884,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerTurn = false,
       workerRestart,
       workerOwner,
+      previousWorkerText,
       ownerWaitDispatch,
       quitResume,
     }: {
@@ -3886,6 +3893,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerTurn?: boolean;
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
+      previousWorkerText?: string;
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
     } = {},
@@ -3963,7 +3971,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         request.deviceId === waiting.request.deviceId &&
         (workerOwner || isLocalCodexSender(request.deviceId) || request.allowOwnerWait === true) &&
         stableJson(waiting.worker) === stableJson(workerOwner) &&
-        sameWaitingCodexInput(request, waiting.request)
+        sameWaitingCodexInput(request, waiting.request, previousWorkerText)
       ) {
         const source = record ?? (await this.#inactiveRecord(request.sessionId));
         if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
@@ -4008,6 +4016,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
       throw new Error(OWNER_WAIT_REASON);
     }
+    if (previousWorkerText !== undefined) throw new Error(OWNER_WAIT_REASON);
     if (request.operation === "usage-limit-cancel")
       return this.#usageLimits.cancel(request, record, fingerprint);
     if (request.operation === "usage-limit-continue")
@@ -8207,11 +8216,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const shown = externalTurn ? { ...session, externalTurn } : session;
     return continuation ? { ...shown, continuation } : shown;
   }
-}
-
-function sameWaitingCodexInput(left: SettingsControl, right: SettingsControl): boolean {
-  const input = (value: SettingsControl) => [value.text, value.input, value.resourceRefs];
-  return stableJson(input(left)) === stableJson(input(right));
 }
 
 function isDesktopUnavailable(reason: unknown): boolean {

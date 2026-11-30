@@ -26,11 +26,14 @@ import { CodexFollowerState } from "../../../packages/backend/src/agents/codex/c
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { startBackend } from "./session-baseline/harness";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 const leadId = "synthetic-lead";
 const turnId = "external-turn";
@@ -459,6 +462,7 @@ async function fixture(
     append,
     nativeId,
     writerLock,
+    codexHome,
     nativeCalls,
     data,
     desktop,
@@ -869,7 +873,7 @@ it.each([
       params: expect.objectContaining({
         threadId: f.nativeId,
         clientUserMessageId: outcome.requestId,
-        input: [expect.objectContaining({ type: "text", text })],
+        input: [expect.objectContaining({ type: "text", text: expectedWorkerTask(text) })],
         ...policy,
       }),
     },
@@ -1185,7 +1189,13 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
         request: {
           threadId: desktop.nativeId,
           clientUserMessageId: result.requestId,
-          input: [{ type: "text", text: "Work in the desktop thread", text_elements: [] }],
+          input: [
+            {
+              type: "text",
+              text: expectedWorkerTask("Work in the desktop thread"),
+              text_elements: [],
+            },
+          ],
         },
       },
     },
@@ -1308,7 +1318,13 @@ it("opens an ownerless desktop thread only for the admitted Worker send", async 
         request: {
           threadId: desktop.nativeId,
           clientUserMessageId: outcome.requestId,
-          input: [{ type: "text", text: "Send through the desktop", text_elements: [] }],
+          input: [
+            {
+              type: "text",
+              text: expectedWorkerTask("Send through the desktop"),
+              text_elements: [],
+            },
+          ],
         },
       },
     },
@@ -1342,6 +1358,113 @@ it("waits on an unavailable desktop socket and can cancel without interrupting t
     await vi.advanceTimersByTimeAsync(4_000);
     expect(f.writer).not.toHaveBeenCalled();
     expect(await f.call("worker_read", worker)).not.toMatchObject(waiting);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("resumes a Worker message persisted before the default task instructions without changing it", async () => {
+  const f = await fixture("no-desktop-owner", false);
+  f.append({
+    type: "turn_context",
+    payload: {
+      cwd: f.workspace,
+      model: "fixture-model",
+      approval_policy: "never",
+      sandbox_policy: { type: "danger-full-access" },
+    },
+  });
+  const text = "Send the original task";
+  const requestId = randomUUID();
+  const bootId = "previous-runtime";
+  const lane = f.orchestration.registry.get(leadId)!.lanes[0]!;
+  const previous = new CodexOwnerWait({
+    dataDir: f.data,
+    bootId,
+    canDeliver: () => "ready",
+    deliver: async () => {
+      throw new Error("The previous runtime must not deliver");
+    },
+    changed: () => {},
+    report: () => {},
+  });
+  try {
+    expect(
+      previous.accept(
+        {
+          request: {
+            operation: "send",
+            sessionId: f.workerId,
+            requestId,
+            deviceId,
+            runtimeBootId: bootId,
+            expectedRevision: 0,
+            experimentalEnabled: true,
+            text,
+          },
+          nativeId: f.nativeId,
+          home: f.codexHome,
+          lock: f.writerLock,
+          workspaceId: lane.workspaceId,
+          acceptedAt: f.time,
+          restrictNativePolicy: false,
+          worker: {
+            leadId,
+            laneId: lane.id,
+            sessionId: f.workerId,
+            workspaceId: lane.workspaceId,
+            deviceId,
+          },
+        },
+        requestId,
+        { operation: "send", workspaceId: lane.workspaceId, runtimeBootId: bootId },
+      ),
+    ).toMatchObject({ accepted: true, status: "waiting-for-owner", requestId });
+  } finally {
+    previous.stop();
+  }
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    expect(await f.call("worker_send", { ...worker, text: "A different task" })).toMatchObject({
+      accepted: false,
+      reason: "codex-waiting-for-owner",
+    });
+    expect(previous.read(f.workerId)).toMatchObject({ bootId, request: { requestId, text } });
+    expect(await f.call("worker_send", { ...worker, text })).toMatchObject({
+      accepted: true,
+      status: "waiting-for-owner",
+    });
+    expect(previous.read(f.workerId)).toMatchObject({ request: { requestId, text } });
+    expect(previous.read(f.workerId)?.bootId).not.toBe(bootId);
+    expect(f.writer).not.toHaveBeenCalled();
+
+    const delivered = Promise.withResolvers<string>();
+    vi.spyOn(f.orchestration, "deferredCodexSendResult").mockImplementation(
+      (_owner, id, result) => {
+        if (result.status === "sent") delivered.resolve(id);
+        else delivered.reject(new Error(result.reason));
+      },
+    );
+    f.allowWriter();
+    f.releaseWriter({ keepFile: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await delivered.promise).toBe(requestId);
+    expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([
+      {
+        method: "turn/start",
+        params: expect.objectContaining({
+          input: [expect.objectContaining({ type: "text", text })],
+        }),
+      },
+    ]);
+    expect(previous.read(f.workerId)).toBeUndefined();
+    expect(readControlReceipt(f.data, { requestId, deviceId })).toMatchObject({
+      found: true,
+      requestId,
+      status: "accepted",
+      ack: { status: "sent" },
+    });
   } finally {
     vi.useRealTimers();
   }
@@ -1423,7 +1546,7 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
             ...policy,
             threadId: f.nativeId,
             clientUserMessageId: expect.any(String),
-            input: [expect.objectContaining({ type: "text", text })],
+            input: [expect.objectContaining({ type: "text", text: expectedWorkerTask(text) })],
           }),
         },
       ]);

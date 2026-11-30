@@ -44,6 +44,7 @@ import type { NativeSession } from "../../../packages/backend/src/session-store"
 import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -1543,7 +1544,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     expect(
       await call("worker_send", { worker: "worker-1", text: "Do not insert", mode: "steer" }),
     ).toEqual({ accepted: false, reason: "steer-unsupported", controlOutcome: "not-dispatched" });
-    const historyTurnId = recordAnswer(f, "Run the fixture", "Fixture complete");
+    const historyTurnId = recordAnswer(
+      f,
+      expectedWorkerTask("Run the fixture"),
+      "Fixture complete",
+    );
     f.turn();
     await f.ended();
     await expect.poll(() => reports.length).toBe(1);
@@ -1556,7 +1561,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       replies: expect.arrayContaining([expect.objectContaining({ text: "Fixture complete" })]),
     });
     expect(worker).not.toHaveProperty("waiting");
-    expect(f.log("prompts.log")).toContain("Run the fixture");
+    expect(f.log("prompts.log")).toBe(`${expectedWorkerTask("Run the fixture")}\n`);
     expect(f.log("models.log")).toBe("saved-model\n");
     expect(f.log("permissions.log")).toBe("auto\n");
 
@@ -1608,7 +1613,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       await call("worker_send", { worker: "worker-1", text: "Recover this task" }),
     ).toMatchObject({ accepted: true });
     const live = await f.live();
-    const historyTurnId = recordAnswer(f, "Recover this task", "Recovered fixture reply");
+    const historyTurnId = recordAnswer(
+      f,
+      expectedWorkerTask("Recover this task"),
+      "Recovered fixture reply",
+    );
     f.turn();
     await f.ended();
     readStates.recordTerminal(

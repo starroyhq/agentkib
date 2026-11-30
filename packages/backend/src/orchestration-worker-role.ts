@@ -5,6 +5,7 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "./orchestration-registry";
+import { DELEGATION_DECISION_DEFAULTS } from "./orchestration-tools";
 
 const { input } = REMOTE_WORKER_ROLE_CONTRACT;
 
@@ -64,8 +65,15 @@ export function applyWorkerRole(
   return lane.role ?? null;
 }
 
-export function workerTaskWithRole(body: string, role: WorkerRole | undefined): string {
-  return role
-    ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}\n\nTask from your Project Agent:\n${body}`
-    : body;
+export function workerTaskWithRole(
+  body: string,
+  role: WorkerRole | undefined,
+  includeDefaults = true,
+): string {
+  const task = `Task from your Project Agent:\n${body}`;
+  const withRole = role
+    ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}\n\n${task}`
+    : task;
+  if (includeDefaults) return `${DELEGATION_DECISION_DEFAULTS}\n\n${withRole}`;
+  return role ? withRole : body;
 }

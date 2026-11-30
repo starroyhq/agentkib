@@ -67,7 +67,7 @@ import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
-import { projectAgentFixture } from "./fixtures/project-agent";
+import { expectedWorkerTask, projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -880,11 +880,13 @@ describe("a Codex Project Agent's thread", () => {
       expect(live.revision).toBeGreaterThan(before.revision);
       expect(JSON.parse(result.text), result.text).toMatchObject({ accepted: true, operation });
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls + 1);
-      if (mode === "steer")
-        expect(f.requests.findLast(({ method }) => method === nativeMethod)?.params).toMatchObject({
-          threadId: nativeId,
-          expectedTurnId: turnId,
-        });
+      expect(f.requests.findLast(({ method }) => method === nativeMethod)?.params).toMatchObject({
+        threadId: nativeId,
+        input: [
+          expect.objectContaining({ type: "text", text: expectedWorkerTask("New instruction") }),
+        ],
+        ...(mode === "steer" ? { expectedTurnId: turnId } : {}),
+      });
     });
 
     it.each(["turn", "settings", "goal", "identity"] as const)(
@@ -1042,7 +1044,9 @@ describe("a Codex Project Agent's thread", () => {
       expect(dispatched).toHaveLength(1);
       expect(dispatched[0]?.params).toMatchObject({
         threadId: replacementId,
-        input: [expect.objectContaining({ type: "text", text: "Do the first task." })],
+        input: [
+          expect.objectContaining({ type: "text", text: expectedWorkerTask("Do the first task.") }),
+        ],
       });
       expect(readManagedRecord(f.root, worker)).toMatchObject({
         id: worker,

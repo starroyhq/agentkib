@@ -38,7 +38,7 @@ import { register as registerPlugin } from "../../../packages/claude-bridge-plug
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
-import { projectAgentFixture } from "./fixtures/project-agent";
+import { expectedWorkerTask, projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import {
   projectWorkerReports,
@@ -549,8 +549,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         .toBe(expectedKind);
       return offered!;
     }
+    const role = { label: "Reviewer", description: "Check the result against the brief." };
+    orchestration.setWorkerRole(leadId, workerId, role);
     const sent = call("worker_send", { text: "Synthetic assignment" });
     const send = await command("send");
+    expect(send.text).toBe(expectedWorkerTask("Synthetic assignment", role));
     const turnId = randomUUID();
     await f.events({ type: "turn-start", turnId, revision: 1, origin: "agentkib" });
     await f.post("/v1/results", {
@@ -563,6 +566,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     for (const mode of ["queue", "steer"]) {
       const sent = call("worker_send", { text: `Synthetic ${mode}`, mode });
       const offered = await command(mode);
+      expect(offered.text).toBe(expectedWorkerTask(`Synthetic ${mode}`, role));
       await f.post("/v1/results", {
         commandId: offered.commandId,
         status: "accepted",

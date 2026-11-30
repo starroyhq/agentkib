@@ -30,7 +30,7 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
     {
       name: "worker_send",
       readOnly: false,
-      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
+      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including the defaults and any assigned role that AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -142,6 +142,9 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
   ];
 }
 
+export const DELEGATION_DECISION_DEFAULTS =
+  "Leave irreversible actions and actions requiring authorization to the user, including publishing, deploying, deleting data, sending externally, and changing the user's settings. For other uncertain decisions, choose a default using existing project rules and conventions, record it in the plan file, continue, and tell the user. Wait at design forks where a wrong choice would require substantial rework. Keep advancing independent work while you wait.";
+
 /**
  * Kept under the 2,000 characters Claude Code 2.1.263 passes on (later versions pass about
  * 4,000); everything else is in the tool descriptions.
@@ -164,7 +167,8 @@ export function leadInstructions(scope: Pick<LeadScope, "approvals" | "answers">
     decides.length
       ? `The user lets you ${decides.join(", and ")}; everything else a worker waits for is the user's. Decline what you cannot check, and tell the user what you decided.`
       : "You cannot answer a worker's approvals or its question cards; the user does.",
-    "Leave irreversible actions and decisions you are unsure of to the user, and keep plans and progress in files, not only in this conversation.",
+    DELEGATION_DECISION_DEFAULTS,
+    "Keep plans and progress in files.",
   ].join("\n");
 }
 /** What a Project Agent that decides nothing for its workers reads. */

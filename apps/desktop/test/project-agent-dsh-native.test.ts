@@ -17,6 +17,7 @@ import { DshLaneWatch, DshLeadWatch } from "../../../packages/backend/src/agents
 import { haltOwnTurns } from "../../../packages/backend/src/lead-turn-origin";
 import { DshManagedRuntime } from "../../../packages/backend/src/agents/dsh/dsh-managed-runtime";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 import {
   OrchestrationService,
   type LaneHost,
@@ -480,11 +481,13 @@ describe.skipIf(
     expect(worker).toMatchObject({ accepted: true, sessionId: expect.any(String) });
     const workerSessionId = String(worker.sessionId);
     const currentPolicy = async () =>
-      ((await bridge.request({
-        operation: "settings-state",
-        sessionId: workerSessionId,
-        experimentalEnabled: true,
-      })) as Json).current.policyId;
+      (
+        (await bridge.request({
+          operation: "settings-state",
+          sessionId: workerSessionId,
+          experimentalEnabled: true,
+        })) as Json
+      ).current.policyId;
     const policyBeforeAssignment = await currentPolicy();
     expect(typeof policyBeforeAssignment).toBe("string");
     await orchestration.assignWorkers({
@@ -510,7 +513,14 @@ describe.skipIf(
       /^\[AgentKib report\] Worker "worker-1" \(DeepSeek Harness\) · turn ended: completed after \d+s\n/,
     );
     expect(reports[0]).toContain(REPLY);
-    expect(JSON.stringify(model.requests)).toContain("BRIEF-1: write the summary.");
+    expect(
+      model.requests.some((body) =>
+        (body.messages as Json[]).some(
+          ({ role, content }) =>
+            role === "user" && content === expectedWorkerTask("BRIEF-1: write the summary."),
+        ),
+      ),
+    ).toBe(true);
     expect(await call("worker_read", { worker: "worker-1" })).toMatchObject({
       status: "idle",
       title: "Summary",
@@ -542,7 +552,11 @@ describe.skipIf(
         return {
           tool: {
             name: "worker_send",
-            arguments: { worker: "worker-1", text: "BRIEF-2: write the summary.", title: "Summary" },
+            arguments: {
+              worker: "worker-1",
+              text: "BRIEF-2: write the summary.",
+              title: "Summary",
+            },
           },
         };
       return { text: "LEAD-SENT" };
@@ -622,14 +636,17 @@ describe.skipIf(
     }
     for (const body of workerRequests.filter((item) => !named(item).includes("worker_list")))
       expect(named(body).some((name) => String(name).startsWith("worker_"))).toBe(false);
-    // The worker's own requests are the ones where BRIEF-2 is the user's message.
+    // Verify the exact Worker input separately from the raw task in the lead's tool call.
     expect(
-      workerRequests.some(
-        (body) =>
-          !named(body).includes("worker_list") &&
-          JSON.stringify((body.messages as Json[]).at(-1)).includes("BRIEF-2"),
-      ),
-    ).toBe(true);
+      workerRequests
+        .filter((body) => !named(body).includes("worker_list"))
+        .map((body) => (body.messages as Json[]).at(-1)),
+    ).toContainEqual(
+      expect.objectContaining({
+        role: "user",
+        content: expectedWorkerTask("BRIEF-2: write the summary."),
+      }),
+    );
   }, 300_000);
   it("counts a DSH lead's goal rounds, and at the limit stops the round; DSH pauses the goal", async () => {
     // A tool record lets the host classify the round as DSH-initiated while it is still active.

@@ -216,6 +216,7 @@ export type LaneHost = {
     request: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
     desktopOwnerHandoff: boolean,
+    previousWorkerText?: string,
   ): Promise<unknown>;
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,
@@ -2551,7 +2552,7 @@ export class OrchestrationService {
     const current = this.#currentAssignment(lead, lane, true);
     const role = current.lanes.find(({ id }) => id === lane.id)?.role;
     const task = workerTaskWithRole(body, role);
-    if (task.length > MAX_TEXT)
+    if (!resumeWait && task.length > MAX_TEXT)
       return refuse("invalid-text", { maxLength: MAX_TEXT - (task.length - body.length) });
     const codexWorkerTurn =
       operation !== "send" && agent === "codex" && live.executionMode === "codex-managed";
@@ -2581,7 +2582,13 @@ export class OrchestrationService {
       );
     const reply = await workerControl(this.registry.dataDir, request, () =>
       defer
-        ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
+        ? defer.call(
+            this.lanes,
+            request,
+            this.#deferredCodexOwner(lead, lane),
+            desktopOwnerHandoff,
+            ...(resumeWait ? [workerTaskWithRole(body, role, false)] : []),
+          )
         : intent
           ? this.lanes.control(request, intent)
           : this.lanes.control(request),

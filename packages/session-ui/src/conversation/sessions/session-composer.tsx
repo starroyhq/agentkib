@@ -139,8 +139,6 @@ export type SessionComposerProps = {
     live?: Live;
     locale: InteractionLocale;
     surface?: "desktop" | "web";
-    onUsageLimitCancel: () => void;
-    onUsageLimitArm: () => void;
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
 };
@@ -874,13 +872,7 @@ export function SessionComposer({
   return (
     <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {provider && !("controls" in provider) && (
-        <TurnNotice
-          live={live}
-          locale={locale}
-          surface={surface}
-          onUsageLimitCancel={() => void runSessionAction("usage-limit-cancel")}
-          onUsageLimitArm={() => void runSessionAction("usage-limit-continue")}
-        />
+        <TurnNotice live={live} locale={locale} surface={surface} />
       )}
       {turnNotice && RegisteredTurnNotice && (
         <RegisteredTurnNotice

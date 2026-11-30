@@ -13,7 +13,7 @@ import { createDesktopNotificationPlatform } from "./desktop-notification-platfo
 import { createDesktopNotificationStartup } from "./desktop-notification-startup";
 import { DesktopSessionNotifier } from "./desktop-session-notifier";
 import { DesktopNotificationInteractionSource } from "./desktop-notification-interaction-source";
-import { PushNotifier, type PushNotifierOptions } from "./notifier";
+import { PushNotifier, type PushNotifierOptions, type PushTarget } from "./notifier";
 import type { NotificationPolicyStore } from "./policy";
 
 export function createSessionNotifications(
@@ -152,8 +152,8 @@ export function createSessionNotifications(
     computerName: options.computerName,
     present: () => !away(),
   });
-  const refresh = () => {
-    push.refresh();
+  const refresh = (resubscribed?: PushTarget) => {
+    push.refresh(resubscribed);
     desktop.refresh();
   };
   remote.onPushChanged(refresh);

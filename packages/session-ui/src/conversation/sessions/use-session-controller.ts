@@ -25,11 +25,13 @@ import {
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
-  readPendingControlReceipt,
+  receiptRefusalReason,
+  reconcileControlReceipt,
   reconciledSettingsFeedback,
   refreshQueueAppendRevision,
   retryStaleQueueAppend,
   sameQueueAppendSession,
+  settleWebSettingsFeedback,
   verifySettingsWrite,
   settingsNoticeGroup,
   type SettingsFeedback,
@@ -51,14 +53,14 @@ import {
   pendingScope,
   readPending,
   rememberPending,
-  subscribePending,
   type PendingControl,
 } from "./pending-controls";
+import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
 import { contextUsageCopyForSurface } from "../../context-usage-copy";
-import { sessionTurnStatus } from "../../session-turn-status";
+import { settingsTurnLocked } from "../../session-settings-access";
 import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { interactionCopy } from "../interactions/interaction-copy";
@@ -111,7 +113,6 @@ import {
   ApiError,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
-  isLegacyPreparedReceipt,
   isSessionSettingsAction,
   WebClient,
   rememberConversationCatalogPatch,
@@ -138,6 +139,11 @@ import {
   sessionStopCapabilityAllows,
 } from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
+import {
+  useInteractionOutcomes,
+  type InteractionIdentity,
+  type InteractionOperation,
+} from "../../interaction-outcomes";
 import type { SessionPlatform } from "../../session-platform";
 import type { createSessionImageScope } from "./session-image-scope";
 
@@ -234,6 +240,7 @@ export function useSessionController<Words extends ControllerWords>(
     } else setStreamEpoch((value) => value + 1);
   }, [retention, warmStreams]);
   const [usageEpoch, setUsageEpoch] = useState("");
+  const [settingsObservation, setSettingsObservation] = useState(0);
   const [liveContentVersion, setLiveContentVersion] = useState(0);
   const [catalogObservationFailed, setCatalogObservationFailed] = useState(false);
   const retryCatalogObservation = useRef<(() => void) | undefined>(undefined);
@@ -560,10 +567,11 @@ export function useSessionController<Words extends ControllerWords>(
   }, [cancelForkNavigation]);
   useEffect(observeForkNavigation, [live?.runtimeBootId, observeForkNavigation]);
   useEffect(() => cancelForkNavigation, [cancelForkNavigation]);
-  const durableScope = useRef<string | undefined>(undefined);
-  const durablePending = useRef<PendingControl[]>([]);
-  const [pendingOutcomes, setPendingOutcomes] = useState<PendingControl[]>([]);
-  const outcomeReads = useRef(new Set<string>());
+  const {
+    read: readInteractionOutcome,
+    record: recordInteractionOutcome,
+    reset: resetInteractionOutcomes,
+  } = useInteractionOutcomes();
   const outcomeAbandonments = useRef(new Set<string>());
   const restoredDrafts = useRef(new Map<string, string>());
   const pendingScopeKey =
@@ -592,22 +600,10 @@ export function useSessionController<Words extends ControllerWords>(
     setHistoryReferences,
     settleResources,
   );
-  useEffect(() => {
-    const update = () => {
-      if (pendingScopeKey !== durableScope.current) return;
-      try {
-        const pending = pendingScopeKey ? readPending(pendingScopeKey) : [];
-        durablePending.current = pending;
-        setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
-        pruneOutcomeDrafts(pendingScopeKey, pending, outcomeReads.current);
-      } catch {
-        // A broken store still fails closed when a command attempts to record its identity.
-        setPendingOutcomes([]);
-      }
-    };
-    update();
-    return subscribePending(update);
-  }, [pendingScopeKey, pruneOutcomeDrafts]);
+  const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
+    usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
+  const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
+    readInteractionOutcome(durablePending.current, selected, kind, item);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
   // for automatic host reconciliation and never auto-replay.
   const blocksOutcome = useCallback(
@@ -741,6 +737,7 @@ export function useSessionController<Words extends ControllerWords>(
     restoredDrafts.current.clear();
     setPendingOutcomes([]);
     resetOutcomeDrafts();
+    resetInteractionOutcomes();
   }, [
     setLive,
     setPage,
@@ -756,6 +753,7 @@ export function useSessionController<Words extends ControllerWords>(
     desktop,
     setControlReady,
     resetOutcomeDrafts,
+    resetInteractionOutcomes,
   ]);
   const clearEndedImageAccess = useCallback(() => {
     sessionImages.invalidateSessionImages(client);
@@ -1026,6 +1024,7 @@ export function useSessionController<Words extends ControllerWords>(
     async (sessionId?: string, requestId?: string) => {
       const scope = durableScope.current;
       if (!scope) return;
+      const bootId = accessRef.current?.bootId;
       const epoch = readinessEpoch.current;
       const visit = generation.current;
       const currentReadiness = () =>
@@ -1055,11 +1054,15 @@ export function useSessionController<Words extends ControllerWords>(
             return;
           outcomeReads.current.add(entry.requestId);
           try {
-            const result = await readPendingControlReceipt(client, entry);
-            if (scope !== durableScope.current || !result) return;
+            const result = await reconcileControlReceipt(
+              client,
+              scope,
+              entry,
+              () => scope === durableScope.current && accessRef.current?.bootId === bootId,
+              recordInteractionOutcome,
+            );
+            if (!result) return;
             const orphaned = result.status === "unknown";
-            // Continue or a late original response may have settled the entry during the read.
-            if (!readPending(scope).some((item) => item.requestId === entry.requestId)) return;
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             const intent = forkNavigation.current;
@@ -1082,20 +1085,14 @@ export function useSessionController<Words extends ControllerWords>(
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
-            forgetPending(scope, entry.requestId);
+            if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
               resolvedSelected = entry.sessionId;
-              const reason =
-                result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-                !isLegacyPreparedReceipt(result, entry.requestId)
-                  ? sessionControlRefusalReason(
-                      catalogSessions.current.find((session) => session.id === entry.sessionId)
-                        ?.agent,
-                      result.ack?.reason,
-                      result.ack?.error,
-                    )
-                  : undefined;
+              const reason = receiptRefusalReason(
+                result,
+                catalogSessions.current.find((session) => session.id === entry.sessionId)?.agent,
+              );
               if (settings) {
                 const id = entry.sessionId;
                 resolvedSettings = id;
@@ -1107,20 +1104,9 @@ export function useSessionController<Words extends ControllerWords>(
                       ? (reason ?? ack?.reason ?? ack?.error ?? REMOTE_ERROR_CODES.requestFailed)
                       : undefined;
                 } else {
-                  setSettingsFeedback((previous) => {
-                    if (previous?.requestId && previous.requestId !== entry.requestId)
-                      return previous;
-                    return result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched
-                      ? undefined
-                      : {
-                          sessionId: id,
-                          scope,
-                          requestId: entry.requestId,
-                          target: previous?.sessionId === id ? previous.target : "settings",
-                          status: "notDispatched",
-                          reason,
-                        };
-                  });
+                  setSettingsFeedback((previous) =>
+                    settleWebSettingsFeedback(previous, result, scope, id, reason),
+                  );
                 }
                 return;
               }
@@ -1223,6 +1209,7 @@ export function useSessionController<Words extends ControllerWords>(
       observeForkNavigation,
       awaitsReceiptResponse,
       setControlReady,
+      recordInteractionOutcome,
       settleResources,
     ],
   );
@@ -1874,6 +1861,7 @@ export function useSessionController<Words extends ControllerWords>(
     liveValue,
     setLiveContentVersion,
     setUsageEpoch,
+    setSettingsObservation,
     streamReady,
     controlReconciliationPending,
     nativeCoverage,
@@ -2265,6 +2253,8 @@ export function useSessionController<Words extends ControllerWords>(
     draftItems?: OutcomeDraftItems,
   ) {
     const settingsAction = isSessionSettingsAction(action);
+    const settingsLocked = (state: Live | undefined, grants = capabilities) =>
+      settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
     const canDismissOwnerWait = (state: Live | undefined) =>
       action === "queue-delete" &&
       !isLan &&
@@ -2277,7 +2267,7 @@ export function useSessionController<Words extends ControllerWords>(
       selection.current !== selected ||
       !access ||
       !live ||
-      (settingsAction && !!sessionTurnStatus(selected, live)) ||
+      settingsLocked(live) ||
       (action !== "inspect" &&
         action !== "resume" &&
         (!online || (!controlReady && action !== "fork"))) ||
@@ -2365,7 +2355,7 @@ export function useSessionController<Words extends ControllerWords>(
       capabilityAccessBinding(accessRef.current) !== accessBinding ||
       liveValue.current?.sessionId !== id ||
       (queueAppend ? !currentQueueScope() : liveValue.current?.status !== live.status) ||
-      (settingsAction && !!sessionTurnStatus(id, liveValue.current)) ||
+      settingsLocked(liveValue.current, checked) ||
       (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
       (liveValue.current?.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
@@ -2622,6 +2612,8 @@ export function useSessionController<Words extends ControllerWords>(
     receipt,
     verifyCapabilities,
     blocksOutcome,
+    interactionOutcome,
+    recordInteractionOutcome,
     inputPreviews,
     keepOutcomeDraft,
     detachOutcomeDraft,
@@ -2852,6 +2844,7 @@ export function useSessionController<Words extends ControllerWords>(
     resourceDraft,
     addHistoryReference,
     usageEpoch,
+    settingsObservation,
     liveContentVersion,
     client,
     embedded,
@@ -2876,6 +2869,7 @@ export function useSessionController<Words extends ControllerWords>(
       !refreshRequired.current
     ),
     selectedOutcomes,
+    interactionOutcome,
     detachedOutcomeDraft,
     canContinueOutcome,
     continueOutcome,

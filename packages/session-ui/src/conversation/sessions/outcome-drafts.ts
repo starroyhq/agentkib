@@ -1,11 +1,30 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
-import type { OutcomeDraftItems, OutcomeDraftPayload } from "../../session-control";
+import type {
+  OutcomeDraftItems,
+  OutcomeDraftPayload,
+  PendingSendPreview,
+} from "../../session-control";
 import { newestPendingInputIds, type PendingControl } from "./pending-controls";
 
 export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   scope: string;
   text: string;
+  preview?: PendingSendPreview;
+}
+
+function pendingInputPreviews(
+  entries: readonly PendingControl[],
+  scope: string | undefined,
+  drafts: ReadonlyMap<string, OutcomeDraftRecord>,
+): PendingSendPreview[] | undefined {
+  if (!scope) return;
+  // Storage retains submission order. Only the originating client's memory has preview data.
+  const previews = entries.flatMap(({ requestId }) => {
+    const draft = drafts.get(requestId);
+    return draft?.scope === scope && draft.preview ? [draft.preview] : [];
+  });
+  return previews.length ? previews : undefined;
 }
 
 export interface DetachedOutcomeDraft extends Pick<OutcomeDraftPayload, "attachmentIds"> {
@@ -88,10 +107,14 @@ export function useOutcomeDrafts(
       scope: string,
       text?: string,
       payload?: Partial<OutcomeDraftPayload>,
+      preview?: PendingSendPreview,
     ) => {
       latestInput.current.set(sessionId, requestId);
       if (text !== undefined || payload)
-        drafts.current.set(requestId, createOutcomeDraftRecord(scope, text ?? "", payload));
+        drafts.current.set(requestId, {
+          ...createOutcomeDraftRecord(scope, text ?? "", payload),
+          preview,
+        });
     },
     [],
   );
@@ -146,6 +169,8 @@ export function useOutcomeDrafts(
     detachedOutcomeDraft,
     drafts,
     latestInput,
+    previews: (entries: readonly PendingControl[], scope: string | undefined) =>
+      pendingInputPreviews(entries, scope, drafts.current),
     detach,
     keep,
     keepAction,

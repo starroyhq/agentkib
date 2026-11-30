@@ -56,6 +56,8 @@ export interface SessionDetailProps {
     externalTurn?: SessionExternalTurn | null;
     liveContentVersion?: number;
     pending?: SessionTranscriptProps["pendingMessage"];
+    pendingMessagePreviews?: SessionTranscriptProps["pendingMessagePreviews"];
+    messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
@@ -320,6 +322,8 @@ export function SessionDetail({
               key={sessionId}
               events={page.events}
               pendingMessage={pending}
+              pendingMessagePreviews={history.pendingMessagePreviews}
+              messageReceiptPhases={history.messageReceiptPhases}
               streamText={liveStreamText}
               streamTextTruncated={live?.streamTextTruncated}
               liveTurnId={live?.transcriptTurnId ?? live?.turnId}

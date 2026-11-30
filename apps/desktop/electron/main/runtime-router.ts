@@ -46,6 +46,24 @@ import {
   type RuntimeStop,
 } from "./runtime-host";
 
+/** Legacy shared backends reject catalog caller metadata. */
+function withoutCatalogCaller(params: unknown): unknown {
+  if (!params || typeof params !== "object" || !("host" in params)) return params;
+  const { host } = params;
+  if (!host || typeof host !== "object" || !("request" in host)) return params;
+  const { request } = host;
+  if (
+    !request ||
+    typeof request !== "object" ||
+    !("operation" in request) ||
+    request.operation !== "catalog" ||
+    !("catalogCaller" in request)
+  )
+    return params;
+  const { catalogCaller: _caller, ...catalog } = request;
+  return { ...params, host: { ...host, request: catalog } };
+}
+
 /** Legacy shared backends reject new keys in the host envelope. */
 function supportedCatalogRequest(params: unknown, capabilities: readonly string[]): unknown {
   if (!params || typeof params !== "object" || !("host" in params)) return params;
@@ -220,10 +238,11 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
     if (method === RUNTIME_METHODS.controlReceipt)
       return this.typescript.request<TResult>(method, params);
     if (method === RUNTIME_METHODS.sessionRequest) {
-      const backendParams = supportedCatalogRequest(
-        params,
-        this.#typescriptHandshake?.capabilities ?? [],
-      );
+      const capabilities = this.#typescriptHandshake?.capabilities ?? [];
+      const supported = supportedCatalogRequest(params, capabilities);
+      const backendParams = capabilities.includes("catalog-read-caller")
+        ? supported
+        : withoutCatalogCaller(supported);
       return this.typescript.request<TResult>(method, backendParams);
     }
 

@@ -111,6 +111,7 @@ export const REMOTE_CAPABILITIES = {
     "catalog",
     "catalog-display-cache",
     "catalog-scope-proof",
+    "catalog-read-caller",
     "session-scope-proof",
     "memory",
     "native-memory",

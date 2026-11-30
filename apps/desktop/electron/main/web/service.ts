@@ -181,7 +181,9 @@ import {
 } from "./catalog-read";
 import {
   acceptsGzip,
+  canShareCatalogRequest,
   CatalogChanges,
+  catalogReadRequest,
   projectCatalogReadScope,
   catalogNeedsRegistration,
   projectCatalogForClient,
@@ -6549,7 +6551,7 @@ export class WebAccessService {
     const read = this.requestSession(
       catalog ? { ...(params as Record<string, unknown>), readerScope } : params,
     );
-    if (shareForScope && catalog && Object.keys(params as object).length === 1) {
+    if (shareForScope && catalog && canShareCatalogRequest(params as object)) {
       const flight = { boot: this.bootId, readerScope, read };
       this.catalogFlight = flight;
       const release = () => {
@@ -6576,7 +6578,7 @@ export class WebAccessService {
   private async scopeCatalog(reserved = false): Promise<unknown> {
     const flight = this.catalogFlight;
     if (!flight || flight.boot !== this.bootId || flight.readerScope !== this.readerScope())
-      return this.runtime({ operation: "catalog" }, undefined, reserved);
+      return this.runtime(catalogReadRequest("scope-fallback"), undefined, reserved);
     if (!reserved && this.admission)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     return this.runtime({ operation: "catalog" }, flight.read, reserved);
@@ -6589,7 +6591,9 @@ export class WebAccessService {
     const readerScope = this.readerScope();
     const device = this.grant(hash);
     // A stream invalidation must observe a read started after that notification.
-    const source = catalog ? catalog.result : await this.runtime({ operation: "catalog" });
+    const source = catalog
+      ? catalog.result
+      : await this.runtime(catalogReadRequest("task-summary"));
     const access = await this.historyAccessScope(hash, false, catalog?.workspaces);
     const current = this.grant(hash);
     if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
@@ -6610,7 +6614,7 @@ export class WebAccessService {
     const device = this.grant(hash);
     const readerScope = this.readerScope();
     const boot = this.bootId;
-    const catalog = sessions ? undefined : await this.runtime({ operation: "catalog" });
+    const catalog = sessions ? undefined : await this.runtime(catalogReadRequest("task-summary"));
     const catalogRows = snapshotField(catalog, "sessions") as
       | NotificationActivitySession[]
       | undefined;
@@ -9308,6 +9312,7 @@ export class WebAccessService {
           trustedLocal,
           registry,
           readCatalog,
+          hash === "desktop-local" ? "ui-refresh" : "remote",
         );
         result = catalogProjection.result;
       } else result = await this.runtime(params, undefined, liveRead);

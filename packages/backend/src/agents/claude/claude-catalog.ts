@@ -1,3 +1,4 @@
+import { finishCatalogReadStage, startCatalogReadStage } from "../../catalog-read-trace";
 import { readUnknownManagedCommandsBySession } from "../../managed-ledger";
 import { isCatalogRecord, nextCatalogActivityVersion } from "../../session-catalog-stream";
 import type { CatalogSelection } from "../../sessions/scoped-catalog";
@@ -146,11 +147,17 @@ export async function mergeClaudeCatalogRows(
   annotate: (records: Record<string, unknown>[]) => Promise<readonly Record<string, unknown>[]>,
   projectOther: (row: Record<string, unknown>, id: string) => Record<string, unknown>,
 ) {
+  const aliasesStartedAt = startCatalogReadStage();
   const indexed = Array.isArray(sessions)
     ? sessions.filter((row) => isCatalogRecord(row) && !aliases.has(String(row.id)))
     : [];
-  return [...indexed, ...(records.length ? await annotate(records) : records)].map((row) => {
+  finishCatalogReadStage("aliases", aliasesStartedAt);
+  const annotated = records.length ? await annotate(records) : records;
+  const projectionStartedAt = startCatalogReadStage();
+  const rows = [...indexed, ...annotated].map((row) => {
     if (!isCatalogRecord(row) || typeof row.id !== "string") return row;
     return row.agent === "claude-code" ? project(row, row.id) : projectOther(row, row.id);
   });
+  finishCatalogReadStage("projection", projectionStartedAt);
+  return rows;
 }

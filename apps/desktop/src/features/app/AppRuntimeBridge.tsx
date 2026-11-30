@@ -48,7 +48,7 @@ function hasUnsavedWorkspaceDraft(workspace: ReturnType<typeof useWorkspaceStore
   return manifestChanged || Object.keys(workspace.workspaceDrafts).length > 0;
 }
 
-export function AppRuntimeBridge() {
+export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   const { locale, localizeMessage, tr } = useI18n();
   const dialogs = useAppDialogs();
   const queryClient = useQueryClient();
@@ -56,7 +56,7 @@ export function AppRuntimeBridge() {
   const setMessage = useWorkspaceStore((state) => state.setMessage);
   const { runtime, setRuntime, setNavigationRequest, setMenuCommand } = appStore;
   const onboardingPending = useOnboardingPending(runtime?.onboarding);
-  const startupReady = runtime !== undefined && !onboardingPending;
+  const startupReady = runtime !== undefined && (!atHome || !onboardingPending);
   const quitPromptOpen = useRef(false);
   const previousRuntimeState = useRef<DesktopRuntimeStatus["state"] | undefined>(undefined);
   const [runtimeStatus, setRuntimeStatus] = useState<DesktopRuntimeStatus>();

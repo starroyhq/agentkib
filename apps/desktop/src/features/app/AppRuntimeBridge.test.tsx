@@ -77,28 +77,34 @@ describe("AppRuntimeBridge", () => {
       notifications: { reportStartupReady },
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
+    const view = (atHome: boolean) => (
       <QueryClientProvider client={queryClient}>
         <AppDialogProvider>
-          <AppRuntimeBridge />
+          <AppRuntimeBridge atHome={atHome} />
         </AppDialogProvider>
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
+    const rendered = render(view(true));
     expect(reportStartupReady.mock.calls).toEqual([[false]]);
 
     await act(async () => loaded.resolve(runtime));
     expect(useAppStore.getState().runtime?.onboarding).toEqual(onboarding);
     expect(reportStartupReady.mock.calls).toEqual([[false]]);
 
-    act(() => dismissOnboardingLocally(onboarding.version));
+    rendered.rerender(view(false));
     expect(reportStartupReady.mock.calls).toEqual([[false], [true]]);
+    rendered.rerender(view(true));
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false]]);
+
+    act(() => dismissOnboardingLocally(onboarding.version));
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false], [true]]);
 
     const nextOnboarding = { ...onboarding, version: 2 };
     act(() => {
       const current = useAppStore.getState().runtime!;
       useAppStore.getState().setRuntime({ ...current, onboarding: nextOnboarding });
     });
-    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false]]);
+    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
 
     act(() => {
       const current = useAppStore.getState().runtime!;
@@ -107,7 +113,14 @@ describe("AppRuntimeBridge", () => {
         onboarding: { ...nextOnboarding, acknowledged_version: nextOnboarding.version },
       });
     });
-    expect(reportStartupReady.mock.calls).toEqual([[false], [true], [false], [true]]);
+    expect(reportStartupReady.mock.calls).toEqual([
+      [false],
+      [true],
+      [false],
+      [true],
+      [false],
+      [true],
+    ]);
   });
 
   it.each([

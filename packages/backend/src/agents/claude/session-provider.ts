@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, projectAgentRoleReason } from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
   type SessionProvider,
@@ -22,6 +22,7 @@ import {
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
+type OpenedWorker = { sessionId: string; workspaceId: string; stillAssigned: () => boolean };
 
 const personOperations = new Set([
   "live",
@@ -47,6 +48,8 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   readonly createOperation = "create";
   readonly typed = this;
   readonly #routes = new Map<string, Route>();
+  readonly #openedWorkerAdoptions = new Map<string, Promise<boolean>>();
+  #openedWorker?: OpenedWorker;
 
   *runningSessionIds(): Iterable<string> {
     yield* this.managed.runningSessionIds();
@@ -100,7 +103,75 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   autoAdoptTerminalLead(sessionId: string, canAdopt: () => boolean): Promise<boolean> {
-    return this.managed.autoAdoptTerminalLead(sessionId, this.bridge, this.leadDevice, canAdopt);
+    return this.managed.adoptExitedTerminal(sessionId, this.bridge, this.leadDevice, canAdopt);
+  }
+
+  adoptOpenedWorker(sessionId: string, workspaceId: string, stillAssigned: () => boolean) {
+    this.#openedWorker = { sessionId, workspaceId, stillAssigned };
+    return this.#adoptOpenedWorker(this.#openedWorker);
+  }
+
+  closeOpenedWorker(): false {
+    this.#openedWorker = undefined;
+    return false;
+  }
+
+  #adoptOpenedWorker({ sessionId, workspaceId, stillAssigned }: OpenedWorker) {
+    const pending = this.#openedWorkerAdoptions.get(sessionId);
+    if (pending) return pending;
+    const adoption = this.managed
+      .adoptExitedTerminal(
+        sessionId,
+        this.bridge,
+        this.leadDevice,
+        () =>
+          this.#openedWorker?.sessionId === sessionId &&
+          this.bridge.workspaceOf(sessionId) === workspaceId &&
+          stillAssigned(),
+      )
+      .finally(() => this.#openedWorkerAdoptions.delete(sessionId));
+    this.#openedWorkerAdoptions.set(sessionId, adoption);
+    return adoption;
+  }
+
+  async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {
+    let source = this.executionSource(sessionId);
+    // The terminal's exit can arrive after the desktop opens the view. Retry
+    // the verified handover only from a send targeting the currently open Worker.
+    const opened = this.#openedWorker;
+    if (!source && intent === "send" && opened?.sessionId === sessionId) {
+      await this.#adoptOpenedWorker(opened).catch(() => false);
+      source = this.executionSource(sessionId);
+    }
+    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    const live = (await this.native({
+      operation: "live",
+      sessionId,
+      experimentalEnabled: true,
+    })) as Record<string, unknown>;
+    // Terminal resume can take ownership while the managed live read is in flight.
+    // Its revision and operation flags must come from the new bridge lease.
+    source = this.executionSource(sessionId);
+    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
+      return {
+        ...live,
+        workerTerminalDisconnected: true,
+        reason: live.reason || REMOTE_ERROR_CODES.workerTerminalDisconnected,
+        sendEnabled: false,
+      };
+    return live;
+  }
+
+  #terminalWorkerLive(sessionId: string) {
+    const live = this.bridge.live(sessionId, true);
+    if (live.status !== "idle" || live.terminalSend === true) return live;
+    return {
+      ...live,
+      status: "unavailable",
+      reason:
+        projectAgentRoleReason(live.reason) ?? REMOTE_ERROR_CODES.workerStaleOrDisabledControl,
+    };
   }
 
   executionSource(sessionId: string) {

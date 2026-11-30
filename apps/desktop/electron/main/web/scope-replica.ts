@@ -105,7 +105,16 @@ export class HostScopeReplica {
   }
 
   /** Authorization without a backend proof must check the version after its last awaited read. */
-  async verifiedCurrent(): Promise<ScopeRegistry> {
+  verifiedCurrent(): Promise<ScopeRegistry> {
+    return this.#verifiedRegistry(false);
+  }
+
+  /** Match catalog proofs against the current attribution even when registrations have not changed. */
+  verifiedCatalogScope(): Promise<ScopeRegistry> {
+    return this.#verifiedRegistry(true);
+  }
+
+  async #verifiedRegistry(includeAttribution: boolean): Promise<ScopeRegistry> {
     const connection = this.#connection;
     if (!connection || !(await this.#readVersion(connection))) throw unavailable();
     if (connection !== this.#connection) throw unavailable();
@@ -116,7 +125,7 @@ export class HostScopeReplica {
       this.#state.snapshot !== snapshot
     )
       throw unavailable();
-    return snapshot;
+    return includeAttribution ? { ...snapshot, attribution: connection.attribution } : snapshot;
   }
 
   async #readVersion(connection: Connection): Promise<ScopeVersion | undefined> {

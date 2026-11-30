@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  RUNTIME_METHODS,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   sessionResultProjectors,
@@ -6,7 +10,7 @@ import {
   type SessionProviderRequest,
   type SessionProviderResponse,
 } from "../session-provider";
-import { parameters } from "../rpc";
+import { parameters, RpcFault } from "../rpc";
 import { approvalAuditContextSchema } from "./approval-audit-decisions";
 import { sessionScopeClaimSchema } from "./session-scope";
 
@@ -38,12 +42,24 @@ export function isSessionMethod(method: string): method is SessionMethod {
   return sessionMethods.has(method);
 }
 
+export function requireHostSessionMethod(method: SessionMethod, operation: unknown) {
+  if (
+    method !== RUNTIME_METHODS.sessionRequest &&
+    (operation === "approval-audit-list" ||
+      operation === "approval-audit-expired" ||
+      operation === "notification-worker-status" ||
+      operation === "observe-worker")
+  )
+    throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
+}
+
 const hostSessionEnvelope = z.strictObject({
   host: z.strictObject({
     target: z.enum(["codex", "claude-code"]).optional(),
     request: z.record(z.string(), z.unknown()),
     terminalDisplay: z.literal(true).optional(),
     catalogDisplay: z.literal(true).optional(),
+    catalogProof: z.literal(true).optional(),
     // Host-derived device authorization stays outside the user's request and receipt fingerprint.
     restrictCodexNativePolicy: z.literal(true).optional(),
     approvalAudit: approvalAuditContextSchema.optional(),

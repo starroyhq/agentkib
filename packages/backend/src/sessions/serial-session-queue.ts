@@ -155,6 +155,15 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
+  observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
+    const scope = this.#scope(sessionId);
+    if (!scope) {
+      notify(requestId);
+      return;
+    }
+    this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
+  }
+
   #scopes(): QueueScope[] {
     return this.#store.keysWithPrefix(KEY_PREFIX).flatMap((key) => {
       const scope = this.#scope(key.slice(KEY_PREFIX.length, key.lastIndexOf(":")));

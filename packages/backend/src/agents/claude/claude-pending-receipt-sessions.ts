@@ -36,7 +36,7 @@ export function* claudePendingReceiptSessions(
     try {
       return track(id);
     } catch {
-      // Malformed metadata or an unsettled legacy binding can affect this candidate only.
+      // Malformed metadata or an unavailable binding can affect this candidate only.
       return false;
     }
   };

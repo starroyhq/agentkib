@@ -146,9 +146,11 @@ export const bridgeEventSchema = z.discriminatedUnion("type", [
     type: z.literal("turn-start"),
     turnId: id,
     revision,
+    taskRequestId: id.optional(),
     /** Feature `lead-tools`: who started the turn; absent from plugins without it. */
     origin: z.enum(["terminal", "agentkib"]).optional(),
   }),
+  z.object({ type: z.literal("steer-started"), turnId: id, taskRequestId: id, revision }),
   z.object({ type: z.literal("text"), turnId: id, text, revision }),
   z.object({
     type: z.literal("turn-complete"),

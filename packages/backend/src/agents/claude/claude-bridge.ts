@@ -59,6 +59,7 @@ import {
   type AcquireClaudeTerminal,
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
+import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
 import {
   claudeTerminalSettings,
@@ -216,6 +217,7 @@ type Connection = {
   wake?: () => void;
   pollActive: boolean;
   completed: Map<string, boolean>;
+  workerStarts: ClaudeBridgeWorkerStarts;
   turnTools: Map<string, ClaudeBridgeTool>;
   publishedTools: Map<string, ClaudeBridgeTool>;
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
@@ -2734,6 +2736,7 @@ export class ClaudeBridge {
             const offered = lead();
             pending.receipt.dispatch();
             pending.delivered = true;
+            connection.workerStarts.remember(pending.command);
             reply(200, { commands: [pending.command], ...offered });
           } else reply(200, { commands: [], ...lead() });
         } finally {
@@ -2840,6 +2843,8 @@ export class ClaudeBridge {
                 send.done,
               ),
             );
+            if (send.accepted && connection.workerStarts.isLatestTurn(input.turnId))
+              this.#workerObserver?.taskStarted?.(row.target.sessionId, send.requestId);
           }
           this.#publish(row.target.sessionId);
           reply(200, { ok: true });
@@ -2878,6 +2883,8 @@ export class ClaudeBridge {
               : "unknown";
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
+        if (outcome === "accepted" && pending.command.kind === "send")
+          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -2921,6 +2928,7 @@ export class ClaudeBridge {
       returnedReports,
       pollActive: false,
       completed: new Map(),
+      workerStarts: new ClaudeBridgeWorkerStarts(identity),
       turnTools: new Map(),
       publishedTools: new Map(),
     };
@@ -2936,6 +2944,7 @@ export class ClaudeBridge {
     const id = row.target.sessionId;
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "gap") {
+      connection.workerStarts.forgetObservation();
       connection.gap = true;
       connection.revision = ++this.#revision;
       this.invalidate(undefined, id);
@@ -3047,6 +3056,8 @@ export class ClaudeBridge {
         }
       }
     }
+    const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
+    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     let inflight: string | undefined;

@@ -33,10 +33,12 @@ import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger
 import {
   clearClaudeSchedulePause,
   matchesScheduleReceipt,
+  observeScheduledStart,
   receiptObject,
   receiptProvesScheduleDelivery,
   scheduleReceipt,
   unconfirmedQueuePause,
+  type TaskStartObserver,
 } from "./claude-schedule-recovery";
 import { z } from "zod";
 
@@ -688,6 +690,10 @@ export class ClaudeHostStateStore {
       retireLegacyArchive(state);
       return state;
     });
+  }
+
+  observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
+    observeScheduledStart(this, sessionId, requestId, notify);
   }
 
   /** A read-only shortlist. The session owner still validates the row and its live state. */

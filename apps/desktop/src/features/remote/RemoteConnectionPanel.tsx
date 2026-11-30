@@ -296,7 +296,10 @@ function ComputerConnectionSettings({
   const listeningAddress = network.address ? `${network.address}:${port}` : "";
   const disabled = busy || networkBusy || starting;
   const enabled = snapshot?.local.enabled ?? false;
+  // Legacy backends omit local.listening.
+  const listening = enabled && snapshot?.local.listening !== false;
   const liveCode =
+    listening &&
     snapshot?.pairing_code &&
     snapshot.pairing_expires_at &&
     snapshot.pairing_expires_at * 1000 > now;
@@ -350,9 +353,11 @@ function ComputerConnectionSettings({
           <div className="grid min-w-0 gap-0.5 text-sm">
             <strong className="font-medium">{copy.share}</strong>
             <span className="text-muted-foreground">
-              {enabled
+              {listening
                 ? tr("remote.listening", { address: snapshot?.local.address ?? "" })
-                : copy.shareInfo}
+                : enabled
+                  ? copy.shareUnavailable
+                  : copy.shareInfo}
             </span>
           </div>
           <Switch
@@ -449,14 +454,16 @@ function ComputerConnectionSettings({
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={busy}
+                  disabled={busy || !listening}
                   onClick={() => void run({ operation: "generate-code" })}
                 >
                   {tr("remote.generate")}
                 </Button>
               )}
             </div>
-            <p className="min-w-48 flex-1 text-sm text-muted-foreground">{copy.codeInfo}</p>
+            {listening && (
+              <p className="min-w-48 flex-1 text-sm text-muted-foreground">{copy.codeInfo}</p>
+            )}
             <NameEditor
               name={name}
               error={nameError}

@@ -1678,6 +1678,8 @@ export class ClaudeManagedReadOwner {
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
         onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
+        onTaskStarted: (requestId) =>
+          this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
         beforeStart: () => this.#beforeRunnerStart(id),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),
         ...(this.#version?.value ? { cliVersion: this.#version.value } : {}),
@@ -3084,18 +3086,13 @@ export class ClaudeManagedReadOwner {
   }
 
   async terminalHandoverModel(source: ClaudeTerminalHandoverSource) {
-    return readClaudeTerminalMainModel(
-      this.#terminalHandoverTranscript(source),
-      source.target.nativeId,
-    );
+    const transcript = this.#terminalHandoverTranscript(source);
+    return readClaudeTerminalMainModel(transcript, source.target.nativeId);
   }
 
   #terminalHandoverSettings(source: ClaudeTerminalHandoverSource, liveModel?: string) {
-    return readClaudeHandoverSettings(
-      this.#terminalHandoverTranscript(source),
-      source.target.nativeId,
-      liveModel,
-    );
+    const transcript = this.#terminalHandoverTranscript(source);
+    return readClaudeHandoverSettings(transcript, source.target.nativeId, liveModel);
   }
 
   #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, liveModel?: string) {
@@ -3106,7 +3103,8 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  async autoAdoptTerminalLead(
+  /** Verify and adopt a stopped terminal without starting a Claude process. */
+  async adoptExitedTerminal(
     id: string,
     bridge: TerminalHandoverBridge,
     reportOwner: (id: string) => string | undefined,

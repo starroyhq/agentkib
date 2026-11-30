@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LeadTurnOrigin } from "../../lead-turn-origin";
+import type { LeadRegistry } from "../../orchestration-registry";
+import type { DshBridge } from "./dsh-bridge";
 
 /**
  * DeepSeek Harness sessions as a Project Agent's workers (docs/agents/project-agent.md): how one
@@ -96,10 +98,39 @@ export type DshLaneWatchOptions = {
     durationMs: number | null,
   ): Promise<void>;
   waiting(sessionId: string, turnId: string | null, status: string): Promise<void>;
+  taskStarts?: ReturnType<typeof dshTaskStarts>;
   /** DSH may publish the idle state before the turn's end is in its history. */
   retryMs?: number;
   retries?: number;
 };
+
+export function dshTaskStarts(
+  bridge: Pick<DshBridge, "events" | "nativeId" | "request">,
+  registry: () => LeadRegistry | undefined,
+  notify?: (sessionId: string, requestId: string) => void,
+) {
+  const pending = (id: string) => registry()?.leadOfLane(id)?.lane.pendingTaskTitles ?? [];
+  return {
+    pending,
+    async read(id: string): Promise<string[]> {
+      const requests = new Set(pending(id).map(({ requestId }) => requestId));
+      const nativeId = bridge.nativeId(id);
+      if (!requests.size || !nativeId) return [];
+      const queue = await bridge.request({ operation: "queue-list", sessionId: id });
+      if (isObject(queue) && Array.isArray(queue.data))
+        for (const item of queue.data)
+          if (isObject(item) && typeof item.clientUserMessageId === "string")
+            requests.delete(item.clientUserMessageId);
+      if (!requests.size) return [];
+      const { events } = await bridge.events(nativeId, null, 100);
+      // Processed user records carry the native rpcId. An inbox entry does not.
+      return events.flatMap(({ kind, worker_report_request_id: requestId }) =>
+        kind === "user-message" && requestId && requests.has(requestId) ? [requestId] : [],
+      );
+    },
+    notify,
+  };
+}
 
 /**
  * Reports a DSH worker's turns from the session states the bridge publishes: a turn ended when
@@ -110,9 +141,39 @@ export type DshLaneWatchOptions = {
 export class DshLaneWatch {
   #last = new Map<string, { status: string; turnId: string | null }>();
   #timers = new Set<ReturnType<typeof setTimeout>>();
+  #taskReads = new Map<string, { dirty: boolean }>();
   #closed = false;
 
   constructor(private readonly options: DshLaneWatchOptions) {}
+
+  observeTasks(sessionId: string, domains: unknown): void {
+    const tasks = this.options.taskStarts;
+    if (
+      this.#closed ||
+      !Array.isArray(domains) ||
+      (!domains.includes("history") && !domains.includes("queue")) ||
+      !tasks?.pending(sessionId).length
+    )
+      return;
+    const active = this.#taskReads.get(sessionId);
+    if (active) {
+      active.dirty = true;
+      return;
+    }
+    const read = { dirty: true };
+    this.#taskReads.set(sessionId, read);
+    void (async () => {
+      try {
+        while (read.dirty && !this.#closed) {
+          read.dirty = false;
+          const started = await tasks.read(sessionId).catch(() => []);
+          for (const requestId of started) if (!this.#closed) tasks.notify?.(sessionId, requestId);
+        }
+      } finally {
+        this.#taskReads.delete(sessionId);
+      }
+    })();
+  }
 
   observe(sessionId: string, live: Record<string, unknown>): void {
     if (this.#closed) return;

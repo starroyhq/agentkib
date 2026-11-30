@@ -19,6 +19,7 @@ const entries = [
   "hooks/lead-report-receipts.js",
   "hooks/lead-tools.js",
   "hooks/native-input-receipts.js",
+  "hooks/outbox.js",
   "hooks/terminal-subagents.js",
   "LICENSE",
   "NOTICE",

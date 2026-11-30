@@ -1,6 +1,23 @@
 import type { DatabaseSync } from "node:sqlite";
+import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
-import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
+import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
+
+export type TaskStartObserver = (sessionId: string, requestId: string) => void;
+
+export function observeScheduledStart(
+  store: Pick<ClaudeHostStateStore, "peek">,
+  sessionId: string,
+  requestId: string,
+  notify?: TaskStartObserver,
+): void {
+  if (!notify) return;
+  preserveWorkerOutcome(() => {
+    // A queued task is dispatched under a fresh ID. Edits replace its original request.
+    const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
+    notify(sessionId, scheduled?.originRequestId ?? requestId);
+  });
+}
 
 type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
 

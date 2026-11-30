@@ -26,6 +26,9 @@ export type LaneReport = {
   occurredAt: number;
   key: string | null;
   turnKeys?: readonly string[];
+  /** Verified native task identity, when history uses a completion record's ID as its key. */
+  taskTurnId?: string;
+  missingTerminalTask?: string;
   text: string | null;
   reply: string | null;
   meta?: WorkerReportPart;

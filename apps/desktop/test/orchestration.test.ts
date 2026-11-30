@@ -2246,6 +2246,102 @@ describe("Worker completion report identities", () => {
     expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
   });
 
+  it("reports only a settled, started task once even when its real result arrives after reboot", async () => {
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    let ended: Array<ReturnType<typeof completion> & { taskTurnId?: string }> = [];
+    let historyUnavailable = false;
+    const { lanes, lives, calls } = host({
+      endedTurns: async (id) => {
+        if (id !== WORKER) return [];
+        if (historyUnavailable) throw new Error("fixture history unavailable");
+        return ended;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const before = service(lanes, root, "before-restart", send);
+    await assignWorker(before);
+    const lane = before.status(LEAD)!.lanes[0]!;
+    const started = "original-started-request";
+    const queued = "original-queued-request";
+    const turnId = "worker-native-turn";
+    before.registry.rememberWorkerTask(LEAD, lane.id, started);
+    before.registry.rememberWorkerTask(LEAD, lane.id, queued);
+    expect(before.registry.taskStarted(WORKER, started, turnId)).toBe(true);
+
+    const idle = {
+      sessionId: WORKER,
+      executionMode: "codex-managed",
+      executionLocation: null,
+      ownershipReason: null,
+      runtimeBootId: "before-restart",
+      revision: 3,
+      status: "idle",
+      turnId: null,
+      approvals: [],
+      questions: [],
+    };
+    const running = { ...idle, executionLocation: "agentkib", status: "running", turnId };
+    const tick = (service: OrchestrationService, time: number) => {
+      vi.setSystemTime(now + time);
+      return service.catchUp();
+    };
+    lives.set(WORKER, running);
+    await tick(before, 20_000);
+    lives.set(WORKER, {
+      ...running,
+      revision: 4,
+      status: "awaiting-approval",
+      approvals: [{ id: "pending-approval" }],
+    });
+    await tick(before, 40_000);
+    lives.set(WORKER, { ...running, revision: 5, turnId: "replacement-turn" });
+    await tick(before, 60_000);
+    expect(send).not.toHaveBeenCalled();
+
+    lives.set(WORKER, { ...idle, revision: 6 });
+    historyUnavailable = true;
+    await tick(before, 70_000);
+    expect(send).not.toHaveBeenCalled();
+    historyUnavailable = false;
+    await tick(before, 80_000);
+    await tick(before, 100_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    expect(send.mock.calls[0]?.[2]).toContain(started);
+    expect(send.mock.calls[0]?.[2]).not.toContain(queued);
+    await before.close();
+
+    const after = service(lanes, root, "after-restart", send);
+    lives.set(WORKER, { ...idle, runtimeBootId: "after-restart" });
+    const late = completion(turnId, now + 1_000);
+    await after.laneTurnEnded(WORKER, turnId, late.outcome, 1_000, undefined, late.replyText);
+    ended = [{ ...late, turnId: "distinct-history-marker", taskTurnId: turnId }];
+    await tick(after, 120_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(calls).toEqual([]);
+
+    const proved = "original-task-with-history";
+    after.registry.rememberWorkerTask(LEAD, lane.id, proved);
+    expect(after.registry.taskStarted(WORKER, proved, "proved-turn")).toBe(true);
+    ended = [
+      ...ended,
+      {
+        ...completion("proved-history-marker", now + 125_000),
+        taskTurnId: "proved-turn",
+      },
+    ];
+    // A just-written native end does not trigger recovery during the ordinary catch-up grace.
+    await tick(after, 126_000);
+    expect(send).toHaveBeenCalledOnce();
+    await tick(after, 150_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain(proved);
+    expect(send.mock.calls[1]?.[2]).toContain("turn ended: completed");
+  });
+
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {
     const root = directory();
     const delivered: Array<{ text: string; id: string | undefined }> = [];

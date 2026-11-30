@@ -2,12 +2,14 @@ import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-pro
 import { stableJson } from "../../sessions/control-admission";
 import type {
   ClaudeManagedRunnerProcess,
+  ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
   validClaudeDeviceId,
   type ClaudeHostState,
+  type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
 
@@ -126,20 +128,63 @@ export function projectClaudeCatalogDefaults(
   };
 }
 
+/** Native initialization can report a default before any resumed turn actually uses a model. */
+export function projectClaudeCurrentSettings(
+  host: ClaudeHostState,
+  observed?: ClaudeRunnerOptionsSnapshot["settings"],
+): ClaudeRunnerOptionsSnapshot["settings"] {
+  const current = observed ?? { model: null, effort: null, permissionMode: null };
+  if (host.settings.model || host.nativeHandoverModel === undefined) return current;
+  return {
+    ...current,
+    model: host.nativeHandoverModel,
+    effort: host.nativeHandoverModel === null ? null : current.effort,
+  };
+}
+
+export function rememberClaudeConfirmedOptions(
+  store: ClaudeHostStateStore,
+  id: string,
+  runner:
+    | Pick<ClaudeManagedRunnerProcess, "hasWorker" | "observedPermissionMode" | "optionsSnapshot">
+    | undefined,
+  selection?: ClaudeSettings,
+): void {
+  if (!runner?.hasWorker) return;
+  const native = runner.optionsSnapshot;
+  if (!native.settingsAcknowledged) return;
+  const host = store.read(id);
+  const { settingsAcknowledged: _acknowledged, ...options } = native;
+  let permissionMode: ClaudeObservedPermissionMode | null;
+  try {
+    permissionMode = runner.observedPermissionMode;
+  } catch {
+    // Permission is a display-only observation; a broken view cannot fail a turn.
+    permissionMode = host.lastConfirmedOptions?.permissionMode ?? null;
+  }
+  const confirmed = { options, selection: selection ?? host.settings, permissionMode };
+  // Repeated native frames must not turn a settings read into repeated host state changes.
+  if (stableJson(host.lastConfirmedOptions) === stableJson(confirmed)) return;
+  store.update(id, (state) => {
+    state.lastConfirmedOptions = structuredClone(confirmed);
+  });
+}
+
 export function projectManagedClaudeSettings(
   host: ClaudeHostState,
   status: unknown,
   runner: Pick<ClaudeManagedRunnerProcess, "hasWorker" | "optionsSnapshot"> | undefined,
-): Record<string, unknown> {
+) {
   const observed = runner?.optionsSnapshot;
   const options = observed?.settingsAcknowledged ? observed : host.lastConfirmedOptions?.options;
   const confirmed =
+    (host.nativeHandoverModel !== null || !!host.settings.model) &&
     status !== "outcome-unknown" &&
     (!runner?.hasWorker || observed?.settingsAcknowledged) &&
     options !== undefined &&
     stableJson(host.lastConfirmedOptions?.selection) === stableJson(host.settings);
   return {
-    current: options?.settings ?? { model: null, effort: null, permissionMode: null },
+    current: projectClaudeCurrentSettings(host, options?.settings),
     selected: host.settings,
     applicationStatus: confirmed ? "confirmed" : "pending",
   };

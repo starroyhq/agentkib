@@ -5,11 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ClaudeHostStateStore,
-  claudeTurnTokens,
   scheduleRequiresReconcile,
   type ClaudeHostGoal,
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudeTurnTokens } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import { resumeClaudeScheduleQueue } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,

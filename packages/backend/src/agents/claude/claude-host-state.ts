@@ -40,6 +40,7 @@ import {
   unconfirmedQueuePause,
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
+import { claudeTurnTokens } from "./claude-context-usage";
 import { z } from "zod";
 
 const localTitleRequest = z.strictObject({
@@ -155,6 +156,8 @@ export type ClaudeHostState = {
   /** An AgentKib-only title, distinct from the title synced to Claude Code. */
   localTitle?: string;
   settings: ClaudeSettings;
+  /** Null until a native-resumed turn proves its model. Omitted for other model policies. */
+  nativeHandoverModel?: string | null;
   lastConfirmedOptions?: {
     options: Omit<ClaudeRunnerOptionsSnapshot, "settingsAcknowledged">;
     selection: ClaudeSettings;
@@ -934,6 +937,8 @@ export class ClaudeHostStateStore {
       throw new Error("claude-terminal-report-owner-unavailable");
     return this.update(sessionId, (state, database) => {
       state.settings = settings;
+      if (settings.model) delete state.nativeHandoverModel;
+      else state.nativeHandoverModel = null;
       delete state.lastConfirmedOptions;
       if (state.reason === "released") clearClaudeSchedulePause(state);
       if (continuation && !state.work.some((work) => work.id === continuation.id)) {
@@ -996,6 +1001,19 @@ export class ClaudeHostStateStore {
         }
       }
     });
+  }
+
+  confirmNativeHandoverModel(sessionId: string, model: string): boolean {
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        if (state.nativeHandoverModel !== null || state.settings.model) return false;
+        state.nativeHandoverModel = model;
+        state.revision++;
+        return true;
+      },
+      (confirmed) => confirmed,
+    );
   }
 
   claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
@@ -1468,26 +1486,4 @@ export class ClaudeHostStateStore {
           );
     });
   }
-}
-
-/** Native result usage is aggregate consumption, unlike the live context occupancy report. */
-export function claudeTurnTokens(usage: Record<string, unknown> | null): number | null {
-  if (
-    !usage ||
-    !Number.isSafeInteger(usage.input_tokens) ||
-    !Number.isSafeInteger(usage.output_tokens)
-  )
-    return null;
-  let total = 0;
-  for (const key of [
-    "input_tokens",
-    "output_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-  ]) {
-    const value = usage[key] ?? 0;
-    if (!Number.isSafeInteger(value) || Number(value) < 0) return null;
-    total += Number(value);
-  }
-  return Number.isSafeInteger(total) ? total : null;
 }

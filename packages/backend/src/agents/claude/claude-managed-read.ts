@@ -40,6 +40,7 @@ import {
   projectClaudeQueue,
   projectManagedClaudeSettings,
   readClaudeSettingsInput,
+  rememberClaudeConfirmedOptions,
   verifyClaudeCatalogSelection,
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
@@ -102,6 +103,7 @@ import {
   type LiveHandover,
 } from "./claude-terminal-handover-settings";
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
+import { ClaudeHandoverModelObservation } from "./claude-handover-model-observation";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { readClaudeForkHistory } from "./claude-fork-history";
 import { confirmedClaudeForkCutoff } from "./claude-steering-receipts";
@@ -332,6 +334,12 @@ export class ClaudeManagedReadOwner {
   #turnMeta: ClaudeTurnMetaStore;
   #transcriptProofs = new ClaudeTranscriptProofs((nativeId, workspace) =>
     this.sessions.verifiedClaudeControlTarget(nativeId, workspace),
+  );
+  #handoverModel = new ClaudeHandoverModelObservation(
+    ({ nativeId, workspace }) => this.sessions.verifiedClaudeControlTarget(nativeId, workspace),
+    (id) => (this.#shuttingDown ? null : this.#load(id)),
+    (id, model) => this.#hostState.confirmNativeHandoverModel(id, model),
+    (id) => this.#publishConversationEvent?.(id, "invalidate", { domains: ["settings"] }),
   );
   #workerObserver?: WorkerObserver;
   // Bumped when a turn end is stored, so cached history projections are read again with it.
@@ -5165,6 +5173,9 @@ export class ClaudeManagedReadOwner {
       (record.released ||
         ownershipReason ||
         (!runner?.hasWorker && live.status === "outcome-unknown"));
+    if (!settingsUnknown) void this.#handoverModel.observe(record, host);
+    if (host.nativeHandoverModel !== undefined && !host.settings.model)
+      live.model = settingsUnknown ? null : host.nativeHandoverModel;
     live.settings = settingsUnknown
       ? { available: false, current: {}, applicationStatus: "unknown" }
       : projectManagedClaudeSettings(host, live.status, runner);
@@ -5192,12 +5203,15 @@ export class ClaudeManagedReadOwner {
     // Streaming frames only publish progress; persist the options catalog at idle ACK/turn boundaries.
     if (snapshot.status === "idle") this.#rememberConfirmedOptions(id);
     const host = this.#hostState.read(id);
+    if (snapshot.status === "idle") void this.#handoverModel.observe(record, host);
     // Same version source as #live: the cached value, never a fresh probe per CLI frame.
     const version = this.#version?.value ?? null;
     const permission = this.#permissionView(id, version, () => host.settings.permissionMode);
     const pendingStartup = this.#runners.get(id)?.startupPending;
     const live: Record<string, unknown> = {
       ...snapshot,
+      ...(host.nativeHandoverModel !== undefined &&
+        !host.settings.model && { model: host.nativeHandoverModel }),
       backgroundTasks: publicBackgroundTasks(snapshot.backgroundTasks),
       ...(this.#starting.has(id) && (snapshot.status !== "outcome-unknown" || pendingStartup)
         ? {
@@ -6680,29 +6694,12 @@ export class ClaudeManagedReadOwner {
 
   #rememberConfirmedOptions(id: string): void {
     const runner = this.#runners.get(id);
-    if (!runner?.hasWorker) return;
-    const native = runner.optionsSnapshot;
-    if (!native.settingsAcknowledged) return;
-    const host = this.#hostState.read(id);
-    const { settingsAcknowledged: _acknowledged, ...options } = native;
-    let permissionMode: ClaudeObservedPermissionMode | null;
-    try {
-      permissionMode = runner.observedPermissionMode;
-    } catch {
-      // Permission is a display-only observation; a broken view cannot fail a turn.
-      permissionMode = host.lastConfirmedOptions?.permissionMode ?? null;
-    }
-    const confirmed = {
-      options,
-      selection: this.#runnerSelections.get(runner) ?? host.settings,
-      permissionMode,
-    };
-    // Native frames frequently repeat identical settings. They must not advance the CAS
-    // revision or turn a harmless read into a steady stream of host-state mutations.
-    if (stableJson(host.lastConfirmedOptions) === stableJson(confirmed)) return;
-    this.#hostState.update(id, (state) => {
-      state.lastConfirmedOptions = structuredClone(confirmed);
-    });
+    rememberClaudeConfirmedOptions(
+      this.#hostState,
+      id,
+      runner,
+      runner && this.#runnerSelections.get(runner),
+    );
   }
 
   async #prepareSettings(value: Record<string, unknown>, id: string) {
@@ -6906,7 +6903,16 @@ export class ClaudeManagedReadOwner {
   }
 
   async settingsState(id: string, prepared?: ClaudeRunnerOptionsSnapshot | "refresh") {
-    const live = await this.#live(id, true);
+    let live = await this.#live(id, true);
+    const handover = this.#load(id);
+    const observation =
+      handover?.terminalHandover && !live.ownershipReason
+        ? this.#handoverModel.observe(handover, this.#observedHostState(id))
+        : undefined;
+    if (observation) {
+      await observation;
+      live = await this.#live(id, true);
+    }
     if (isObject(live.settings) && live.settings.applicationStatus === "unknown")
       return { ...live.settings, revision: live.revision, executionMode: "claude-managed" };
     const record = this.#load(id);
@@ -6944,12 +6950,7 @@ export class ClaudeManagedReadOwner {
       effort: state.settings.effort ?? null,
       permissionMode: state.settings.permissionMode ?? null,
     };
-    const confirmed =
-      live.status !== "outcome-unknown" &&
-      (!runner?.hasWorker || runner.optionsSnapshot.settingsAcknowledged) &&
-      native !== undefined &&
-      stableJson(state.lastConfirmedOptions?.selection) === stableJson(state.settings);
-    const current = native?.settings ?? { model: null, effort: null, permissionMode: null };
+    const { current, applicationStatus } = projectManagedClaudeSettings(state, live.status, runner);
     const missingHandoverModel = record?.terminalHandover && !model && !current.model;
     const historicalModel =
       !missingHandoverModel && !runner?.hasWorker && !current.model
@@ -6985,7 +6986,7 @@ export class ClaudeManagedReadOwner {
       ...(historicalModel ? { historicalSettings: { model: historicalModel } } : {}),
       settings: selected,
       defaults: projectClaudeCatalogDefaults(models, defaults),
-      applicationStatus: confirmed ? "confirmed" : "pending",
+      applicationStatus,
       models: projectClaudeModelOptions(models),
       permissionModes: [
         ...CLAUDE_CREATION_PERMISSION_MODES.map((id) => ({ id, name: id })),

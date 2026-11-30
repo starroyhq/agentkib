@@ -2441,6 +2441,97 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each([false, true])(
+      "checks a change during native default restoration (competing settings: %s)",
+      async (competingSettings) => {
+        const turnId = randomUUID();
+        const finished = deferred<void>();
+        const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
+          if (live.status === "idle" && live.turnId === turnId) finished.resolve();
+        });
+        const initial = await f.owner.live(f.id, true);
+        expect(
+          await f.take({
+            operation: "adopt-terminal",
+            deviceId: "desktop-local",
+            requestId: randomUUID(),
+            expectedRevision: initial.revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        let runner: ClaudeManagedRunnerProcess | undefined;
+        const send = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+          this: ClaudeManagedRunnerProcess,
+          ...args
+        ) {
+          runner = this;
+          return send.apply(this, args);
+        });
+        expect(
+          await control(f.owner, f.id, "send", {
+            requestId: turnId,
+            text: "Finish the opening turn",
+          }),
+        ).toMatchObject({
+          accepted: true,
+        });
+        await finished.promise;
+        expect(runner?.hasWorker).toBe(true);
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const before = host.read(f.id);
+        expect(before.settings.model).toBe("fixture-model");
+
+        const shutdownEntered = deferred<void>();
+        const releaseShutdown = deferred<void>();
+        const shutdown = runner!.shutdown.bind(runner);
+        vi.spyOn(runner!, "shutdown").mockImplementationOnce(async () => {
+          shutdownEntered.resolve();
+          await releaseShutdown.promise;
+          await shutdown();
+        });
+        const resetting = control(f.owner, f.id, "settings", { resetDefaults: true });
+        try {
+          await Promise.race([
+            shutdownEntered.promise,
+            resetting.then(() => {
+              throw new Error("Settings reset finished before runner retirement");
+            }),
+          ]);
+          if (competingSettings)
+            host.update(f.id, (state) => {
+              state.settings.effort = "low";
+            });
+          else f.owner.queueReport(f.id, "lead-owner", "A concurrent Worker report", randomUUID());
+        } finally {
+          releaseShutdown.resolve();
+        }
+
+        if (competingSettings) {
+          await expect(resetting).rejects.toMatchObject({
+            message: "stale-Claude-revision",
+            result: { accepted: false, controlOutcome: "not-dispatched" },
+          });
+          expect(host.read(f.id).settings).toMatchObject({ model: "fixture-model", effort: "low" });
+        } else {
+          await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
+          expect(host.read(f.id).settings.model).toBeUndefined();
+          expect(
+            host
+              .read(f.id)
+              .work.map(({ input }) => input)
+              .join("\n"),
+          ).toContain("A concurrent Worker report");
+        }
+        expect(runner?.hasWorker).toBe(false);
+        expect(
+          f
+            .frames()
+            .filter((frame) => frame.type === "user")
+            .map((frame) => frame.uuid),
+        ).toEqual([turnId]);
+      },
+    );
+
     it("applies effort to a resolved inherited model without selecting model or permissions", async () => {
       const f = fixture("2.1.286", 0, "model-alias");
       const created = await create(f.owner);

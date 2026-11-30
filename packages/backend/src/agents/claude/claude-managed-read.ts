@@ -108,6 +108,7 @@ import {
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import { ClaudeHandoverModelObservation } from "./claude-handover-model-observation";
 import {
+  assertStagedSettingsRevision,
   commitClaudeSettings,
   isExplainedClaudeSettingsError,
   projectNativeHandoverModel,
@@ -2343,8 +2344,7 @@ export class ClaudeManagedReadOwner {
       (host) => {
         switch (operation) {
           case "settings":
-            if (stageSettings && host.revision !== state.revision)
-              throw new Error("stale-Claude-revision");
+            if (stageSettings) assertStagedSettingsRevision(state, host, resumeNativeDefaults);
             commitClaudeSettings(host, nextSettings!, live.turnId, value.resetDefaults);
             return {
               settings: host.settings,

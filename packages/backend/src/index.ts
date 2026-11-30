@@ -1262,6 +1262,7 @@ export class TypeScriptBackend {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
           sessions: () => this.#quitWorkSessions(),
+          manualCandidates: () => claudeOwner.manualQuitCandidates(),
           resumeByDefault: () => readPreferences(dataDir).resume_after_quit !== false,
           candidate: ({ sessionId, agent }, note) =>
             withQuitProvider(agent, (provider) => provider.quitCandidate(sessionId, note)),

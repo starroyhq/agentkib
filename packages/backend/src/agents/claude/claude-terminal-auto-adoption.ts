@@ -3,40 +3,38 @@ import { projectAgentRoleReason, REMOTE_ERROR_CODES as codes } from "@agentkib/r
 import { object } from "./claude-managed-io";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
-import { readClaudeTerminalResumeAfter } from "./claude-terminal-turn-evidence";
+import { readClaudeTerminalReturnEvidence } from "./claude-terminal-return-evidence";
 
-/** A new lease for the same terminal instance does not prove the person opened a new terminal. */
-export function automaticClaudeHandoverLeaseRefusal(
+export function automaticClaudeHandoverRefusal(
+  dataDir: string,
   record: ClaudeRecord | null,
-  source: ClaudeTerminalHandoverSource,
 ): string | undefined {
-  if (!record?.released) return;
-  if (source.lastLeaseId) {
-    if (
-      source.lastLeaseId === record.terminalHandoverLeaseId ||
-      (source.lastInstanceId !== undefined &&
-        source.lastInstanceId === record.terminalHandoverInstanceId)
-    )
-      return codes.claudeTerminalHandoverNotResumed;
-  } else if (!terminalResumeCutoff(record)) return codes.claudeTerminalHandoverResumeUnconfirmed;
+  if (!record?.released || record.terminalReturn === "terminal") return;
+  if (record.terminalReturn === "manual") return codes.claudeTerminalHandoverNotResumed;
+  if (!readClaudeTerminalReturnEvidence(dataDir, record.id, record.terminalHandoverAt))
+    return codes.claudeTerminalHandoverResumeUnconfirmed;
 }
 
-export async function verifyAutomaticClaudeHandover(
-  record: ClaudeRecord | null,
-  source: ClaudeTerminalHandoverSource,
-  transcript: string,
-): Promise<void> {
-  const refusal = automaticClaudeHandoverLeaseRefusal(record, source);
-  if (refusal) throw new Error(refusal);
-  if (!record?.released || source.lastLeaseId) return;
-  const cutoff = terminalResumeCutoff(record);
-  if (!cutoff || !(await readClaudeTerminalResumeAfter(transcript, source.target.nativeId, cutoff)))
-    throw new Error(codes.claudeTerminalHandoverResumeUnconfirmed);
-}
-
-function terminalResumeCutoff(record: ClaudeRecord): string | undefined {
-  // Compatibility: Pre-0.37.3 handbacks only recorded when the managed ownership began.
-  return record.terminalReleasedAt ?? record.terminalHandoverAt;
+export function installReturnedClaudeTerminal(
+  record: ClaudeRecord | undefined,
+  save: (record: ClaudeRecord) => void,
+  accept: (returned?: boolean) => void,
+) {
+  if (!record?.released || record.terminalReturn === "terminal")
+    return accept(record?.terminalHandover);
+  const returned = { ...record, terminalReturn: "terminal" as const };
+  if (record.terminalHandover) {
+    // The verified foreground process is already evidence of a return.
+    save(returned);
+    return accept(true);
+  }
+  accept();
+  try {
+    save(returned);
+  } catch {
+    // The terminal already holds the lease; a lost marker only delays future automatic adoption.
+    console.warn("Claude terminal return could not be recorded");
+  }
 }
 
 export async function adoptExitedClaudeTerminal(options: {
@@ -45,21 +43,29 @@ export async function adoptExitedClaudeTerminal(options: {
   canAdopt: () => boolean;
   record: () => ClaudeRecord | null;
   source: () => ClaudeTerminalHandoverSource | undefined;
+  returnRefusal: (record: ClaudeRecord | null) => string | undefined;
   live: () => Promise<unknown>;
   adopt: (value: Record<string, unknown>, bindingId: string) => Promise<unknown>;
-  refused: (reason: string) => void;
+  refused?: (reason: string, source?: ClaudeTerminalHandoverSource) => void;
 }): Promise<boolean> {
+  let source: ClaudeTerminalHandoverSource | undefined;
   const refuse = (reason: string) => {
-    options.refused(projectAgentRoleReason(reason) ?? codes.claudeTerminalHandoverUnavailable);
+    options.refused?.(
+      projectAgentRoleReason(reason) ?? codes.claudeTerminalHandoverUnavailable,
+      source,
+    );
     return false;
   };
   try {
-    if (!options.canAdopt()) return refuse("report-authorization-changed");
+    if (!options.canAdopt()) {
+      source = options.source();
+      return refuse("report-authorization-changed");
+    }
     const record = options.record();
     if (record && !record.released) return false;
-    const source = options.source();
+    source = options.source();
     if (!source) return refuse("claude-terminal-handover-unavailable");
-    const refusal = source.reason ?? automaticClaudeHandoverLeaseRefusal(record, source);
+    const refusal = source.reason ?? options.returnRefusal(record);
     if (refusal) return refuse(refusal);
     const live = await options.live();
     if (!object(live) || live.sendEnabled !== true)

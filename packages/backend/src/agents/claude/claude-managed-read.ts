@@ -108,7 +108,8 @@ import {
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import {
   adoptExitedClaudeTerminal,
-  verifyAutomaticClaudeHandover,
+  automaticClaudeHandoverRefusal,
+  installReturnedClaudeTerminal,
 } from "./claude-terminal-auto-adoption";
 import { ClaudeHandoverModelObservation } from "./claude-handover-model-observation";
 import {
@@ -3126,19 +3127,11 @@ export class ClaudeManagedReadOwner {
     return readClaudeHandoverSettings(transcript, source.target.nativeId, active);
   }
 
-  #terminalHandoverSettingsProof(
-    source: ClaudeTerminalHandoverSource,
-    active?: LiveHandover,
-    released?: ClaudeRecord | null,
-  ) {
+  #terminalHandoverSettingsProof(source: ClaudeTerminalHandoverSource, active?: LiveHandover) {
     const { nativeId, workspace } = source.target;
     return proveClaudeHandoverSettings(
       () => this.#transcriptProofs.resume(nativeId, workspace),
-      async () => {
-        const transcript = this.#terminalHandoverTranscript(source);
-        if (released?.released) await verifyAutomaticClaudeHandover(released, source, transcript);
-        return readClaudeHandoverSettings(transcript, nativeId, active);
-      },
+      () => this.#terminalHandoverSettings(source, active),
     );
   }
 
@@ -3148,15 +3141,18 @@ export class ClaudeManagedReadOwner {
     bridge: TerminalHandoverBridge,
     reportOwner: (id: string) => string | undefined,
     canAdopt: () => boolean,
-    refused: (reason: string) => void = () => {},
+    refused?: (reason: string, source?: ClaudeTerminalHandoverSource) => void,
   ): Promise<boolean> {
+    const live = { operation: "live", sessionId: id };
     return adoptExitedClaudeTerminal({
       sessionId: id,
       runtimeBootId: this.bootId,
       canAdopt: () => !this.#shuttingDown && canAdopt(),
       record: () => this.#load(id),
       source: () => bridge.terminalHandoverSource(id),
-      live: () => this.request({ operation: "live", sessionId: id, experimentalEnabled: true }),
+      returnRefusal: (record) => automaticClaudeHandoverRefusal(this.dataDir, record),
+      // Without a plugin, a terminal exit leaves no event to invalidate a cached owner.
+      live: () => this.#requestOperation(live, () => this.live(id, true, true)),
       adopt: (value, bindingId) =>
         this.adoptTerminal(value, bridge, reportOwner, { canAdopt, bindingId }),
       refused,
@@ -3340,7 +3336,6 @@ export class ClaudeManagedReadOwner {
           settingsProof = await this.#terminalHandoverSettingsProof(
             handoverSource,
             remote ? { liveModel: handoverSource.model ?? modelAtAdmission } : undefined,
-            automatic ? this.#load(id) : undefined,
           );
         } catch (error) {
           if (autoModelAtAdmission === undefined) throw error;
@@ -3385,6 +3380,8 @@ export class ClaudeManagedReadOwner {
             // Ownership checks awaited subprocesses. The lead can be paused or removed meanwhile.
             if (this.#shuttingDown || !automatic.canAdopt())
               return result("not-dispatched", "report-authorization-changed");
+            const refusal = automaticClaudeHandoverRefusal(this.dataDir, existing);
+            if (refusal) return result("not-dispatched", refusal);
             record.terminalAutoAdoptedAt = new Date().toISOString();
           }
           const replay = receipt.claim(id, deviceId, evidence);
@@ -3652,7 +3649,7 @@ export class ClaudeManagedReadOwner {
       )
         throw new Error("control-outcome-unconfirmed");
       if (cold) returning.snapshot = settledClaudeSnapshot(returning.snapshot, null);
-      this.#commitTerminalReturn(returning);
+      this.#commitTerminalReturn(returning, "manual");
       releasedOwned = true;
       const result = {
         accepted: true,
@@ -3674,14 +3671,14 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #commitTerminalReturn(record: ClaudeRecord) {
+  #commitTerminalReturn(record: ClaudeRecord, terminalReturn: "manual" | "terminal") {
     if (record.terminalHandover)
       this.#hostState.retireScheduleDispatchAfterReconcile(record.id, record.completedRequests);
     this.#runners.delete(record.id);
     this.invalidateSchedulePermits(record.id);
     this.#hostState.pause(record.id, "released");
     record.released = true;
-    if (record.terminalHandover) record.terminalReleasedAt = new Date().toISOString();
+    record.terminalReturn = terminalReturn;
     this.#save(record, true);
     this.#ownershipCache.forget(record.id);
     this.#catalogChanged?.();
@@ -4960,6 +4957,7 @@ export class ClaudeManagedReadOwner {
                 target.nativeId,
                 null,
                 this.continuation.maintenanceIntervalMs ?? 3000,
+                freshOwnership,
               );
       if (this.#load(id)) {
         this.#ownershipCache.forget(id);
@@ -5310,8 +5308,10 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  async live(id: string, controls = false) {
-    return this.#reconciliation.current(id, controls) ?? this.#live(id, controls);
+  async live(id: string, controls = false, freshOwnership = false) {
+    return (
+      this.#reconciliation.current(id, controls) ?? this.#live(id, controls, 0, freshOwnership)
+    );
   }
 
   #runningForQuit(id: string) {
@@ -5895,27 +5895,35 @@ export class ClaudeManagedReadOwner {
       if (claim.instanceId === record?.terminalHandoverInstanceId)
         throw new Error("stale-instance");
       this.validateNativeBridgeTarget(target, true, claim.bindingId, true);
-      if (record?.terminalHandover) {
-        if (!record.released)
-          this.#assertBridgeAvailable(
-            id,
-            record,
-            target.nativeId,
-            target.workspace,
-            undefined,
-            true,
-          );
-        const held = this.#ownerLocks.has(id);
-        const release = held ? undefined : this.#tryLock(id);
-        if (!held && !release) throw new Error("held:lease-pending");
+      const install = (returned?: ClaudeRecord) => {
+        claim.assertAuthorized();
+        this.validateNativeBridgeTarget(target, true, claim.bindingId);
+        installReturnedClaudeTerminal(returned, (current) => this.#save(current), accept);
+      };
+      if (record?.terminalHandover || record?.released) {
+        const release = this.#ownerLocks.has(id) ? undefined : this.#tryLock(id);
+        if (release === null) throw new Error("held:lease-pending");
         if (release) this.#ownerLocks.set(id, release);
         try {
-          if (record.released) {
-            await verifyCommittedClaudeRelease(this.#ownership, record, claim);
-            await this.#recoverOwnershipReceipts(id, false, claim);
-          } else if (!(await this.#returnToForeground(record, claim))) {
+          const current = this.#load(id);
+          if (!current || (!current.released && !current.terminalHandover))
             throw new Error("held:lease-pending");
+          if (!current.released) {
+            this.#assertBridgeAvailable(
+              id,
+              current,
+              target.nativeId,
+              target.workspace,
+              undefined,
+              true,
+            );
+            if (!(await this.#returnToForeground(current, claim)))
+              throw new Error("held:lease-pending");
+          } else if (current.terminalHandover) {
+            await verifyCommittedClaudeRelease(this.#ownership, current, claim);
+            await this.#recoverOwnershipReceipts(id, false, claim);
           }
+          return install(current);
         } finally {
           if (release && this.#ownerLocks.get(id) === release) {
             this.#ownerLocks.delete(id);
@@ -5923,9 +5931,7 @@ export class ClaudeManagedReadOwner {
           }
         }
       }
-      claim.assertAuthorized();
-      this.validateNativeBridgeTarget(target, true, claim.bindingId);
-      accept(record?.terminalHandover && record.released);
+      install();
     });
   }
 
@@ -6012,8 +6018,9 @@ export class ClaudeManagedReadOwner {
       throw new Error("held:lease-pending");
     if (current.snapshot.status !== "idle")
       current.snapshot = settledClaudeSnapshot(current.snapshot, null);
-    this.#commitTerminalReturn(current);
+    this.#commitTerminalReturn(current, "terminal");
     record.released = true;
+    record.terminalReturn = "terminal";
     this.#ownerLocks.get(id)?.();
     this.#ownerLocks.delete(id);
     void this.#publishReleasedPermission(id);

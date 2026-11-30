@@ -30,15 +30,11 @@ import {
   type SessionStreamEvent,
 } from "@agentkib/runtime-protocol";
 import {
-  bindingRegistrySchema,
   bridgeIdentitySchema,
   bridgeEventsSchema,
   bridgeLeadCallSchema,
   bridgePollSchema,
   bridgeResultSchema,
-  targetSchema,
-  type ClaudeBridgeBinding as Binding,
-  type ClaudeBridgeTarget,
 } from "./claude-bridge-schema";
 import {
   claudeBridgeToolEvent,
@@ -126,7 +122,6 @@ import {
   type StoreReturnedTerminalReports,
 } from "./claude-bridge-reports";
 export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
-export type { ClaudeBridgeTarget } from "./claude-bridge-schema";
 
 const MAX_BODY = 1024 * 1024;
 const HEARTBEAT_MS = 35_000;
@@ -139,6 +134,31 @@ const terminalAttachmentInputSchema = z.tuple([
     text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
   }),
 ]);
+const targetSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    nativeId: uuid,
+    workspaceId: z.string().min(1),
+    workspace: z.string().min(1),
+    registeredWorkspace: z.string().min(1),
+  })
+  .strict();
+export type ClaudeBridgeTarget = z.infer<typeof targetSchema>;
+const bindingSchema = z
+  .object({
+    version: z.literal(1),
+    bindingId: uuid,
+    target: targetSchema,
+    token: z.string().regex(/^[a-f0-9]{64}$/),
+    revoked: z.boolean(),
+    cliVersion: z.string().max(64).optional(),
+    inflight: z
+      .object({ requestId: uuid, commandId: uuid, turnId: uuid.nullable() })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+type Binding = z.infer<typeof bindingSchema>;
 type ClaudeBridgeSessionScope = {
   value: Record<string, unknown>;
   id: string;
@@ -146,6 +166,9 @@ type ClaudeBridgeSessionScope = {
   controls: boolean;
 };
 type ClaudeBridgeSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
+const bindingRegistrySchema = z
+  .object({ version: z.literal(1), bindings: z.array(bindingSchema).max(64) })
+  .strict();
 type Challenge = { target: ClaudeBridgeTarget; expires: number };
 type ConnectionAttempt = (
   | { challenge: Challenge; bindingId?: never; auto?: never }
@@ -321,6 +344,7 @@ export class ClaudeBridge {
   #terminalExitModels = new Map<string, string>();
   #compactStartedAt = new WeakMap<Binding, number>();
   #connections = new Map<string, Connection>();
+  #lastConnectionLease = new WeakMap<Binding, { leaseId: string; instanceId: string }>();
   #challenges = new Map<string, Challenge>();
   #connectionAttempts = new Map<string, ConnectionAttempt>();
   #server?: Server;
@@ -560,7 +584,7 @@ export class ClaudeBridge {
       !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
       this.#reportQueue(id),
       this.#revision,
-      row.lastConnectionLease,
+      this.#lastConnectionLease.get(row),
       connection && !connection.gap && this.#online(id)
         ? connection.snapshot?.model
         : this.#terminalExitModels.get(row.bindingId),
@@ -590,7 +614,7 @@ export class ClaudeBridge {
     const row = this.#bindings.get(id);
     if (!row) return Promise.resolve(false);
     const { target, inflight, revoked } = row;
-    const lease = row.lastConnectionLease;
+    const lease = this.#lastConnectionLease.get(row);
     return settleExitedClaudeTerminalInputs({
       dataDir: this.options.dataDir,
       row,
@@ -606,7 +630,7 @@ export class ClaudeBridge {
           row.target === target &&
           row.inflight === inflight &&
           row.revoked === revoked &&
-          row.lastConnectionLease === lease &&
+          this.#lastConnectionLease.get(row) === lease &&
           !active?.pending &&
           !(active && !revoked && Date.now() - active.lastSeen <= HEARTBEAT_MS)
         );
@@ -640,7 +664,10 @@ export class ClaudeBridge {
   confirmRemoteTerminalExit(source: ClaudeTerminalExitSource): void {
     const { sessionId } = source.target;
     const row = this.#bindings.get(sessionId);
-    if (row?.bindingId !== source.bindingId || row.lastConnectionLease?.leaseId !== source.leaseId)
+    if (
+      row?.bindingId !== source.bindingId ||
+      this.#lastConnectionLease.get(row)?.leaseId !== source.leaseId
+    )
       throw new Error("native-identity-changed");
     this.#disconnect(sessionId);
   }
@@ -652,10 +679,10 @@ export class ClaudeBridge {
     const imported = new Set(source.reports.map((report) => report.id));
     this.#retireReports(row, (report) => imported.has(report.id));
   }
-  #save(bindings = this.#bindings): void {
+  #save(): void {
     privateJson(path.join(this.root, "bindings-v1.json"), {
       version: 1,
-      bindings: [...bindings.values()],
+      bindings: [...this.#bindings.values()],
     });
   }
   #saveTerminalExitModels(): void {
@@ -1995,21 +2022,22 @@ export class ClaudeBridge {
       if (queued.length) this.#reportStore.saveQueue(row.bindingId, queued);
       if (receipts.size) this.#reportStore.saveReceipts(row.bindingId, receipts);
     }
-    const connection = this.#newConnection(row, hello, returned);
-    if (old) this.#autoBindings.delete(old.bindingId);
+    this.#disconnect(target.sessionId);
+    this.#bindings.set(target.sessionId, row);
+    this.#save();
+    this.#writeCredential(row);
+    if (old) {
+      if (this.#contextWindows.delete(old.bindingId)) this.#saveContextWindows();
+      this.#reportStore.forget(old.bindingId);
+      rmSync(this.#credentialPath(old.bindingId), { force: true });
+      this.#autoBindings.delete(old.bindingId);
+    }
     if (auto) this.#autoBindings.add(row.bindingId);
     // A new one-time code is explicit consent again after a disconnect.
     else this.#declined.delete(target.nativeId);
-    try {
-      if (old) {
-        if (this.#contextWindows.delete(old.bindingId)) this.#saveContextWindows();
-        this.#reportStore.forget(old.bindingId);
-        rmSync(this.#credentialPath(old.bindingId), { force: true });
-      }
-      this.#saveAuto();
-    } catch {
-      // The new lease is committed. The previous credential no longer authenticates.
-    }
+    this.#saveAuto();
+    this.#connectionAttempts.delete(target.sessionId);
+    const connection = this.#newConnection(row, hello, returned);
     return {
       protocol: 1,
       bindingId: row.bindingId,
@@ -2183,7 +2211,7 @@ export class ClaudeBridge {
       });
       chmodSync(socket, 0o600);
       this.#startupFailed = false;
-      // A Runtime restart keeps the native executor and credential identity, but needs a new active lease.
+      // A Runtime restart keeps the native executor and credential identity, but not its lease.
       for (const row of this.#bindings.values()) if (!row.revoked) this.#writeCredential(row);
       this.#writeDiscovery();
     })()
@@ -2498,6 +2526,11 @@ export class ClaudeBridge {
                 throw new Error("stale-bridge-lease");
             },
             (returned) => {
+              this.#disconnect(row.target.sessionId);
+              row.cliVersion = hello.cliVersion;
+              this.#save();
+              this.#writeCredential(row);
+              this.#connectionAttempts.delete(row.target.sessionId);
               const connection = this.#newConnection(row, hello, returned);
               return {
                 protocol: 1,
@@ -2880,31 +2913,10 @@ export class ClaudeBridge {
     identity: ClaudeBridgeIdentity,
     returnedReports?: boolean,
   ): Connection {
-    const id = row.target.sessionId;
-    this.#disconnect(id);
     if (this.#terminalExitModels.delete(row.bindingId)) this.#saveTerminalExitModels();
-    const lastConnectionLease = { leaseId: randomUUID(), instanceId: identity.instanceId };
-    const binding = { ...row, cliVersion: identity.cliVersion, lastConnectionLease };
-    const previous = this.#bindings.get(id);
-    this.#writeCredential(binding);
-    try {
-      // The binding and the lease commit together before it is installed in memory.
-      this.#save(new Map(this.#bindings).set(id, binding));
-    } catch (error) {
-      if (previous?.bindingId !== row.bindingId) {
-        try {
-          rmSync(this.#credentialPath(row.bindingId), { force: true });
-        } catch {
-          // The failed lease is absent from the registry and cannot authenticate.
-        }
-      }
-      throw error;
-    }
-    Object.assign(row, binding);
-    this.#bindings.set(id, row);
-    this.#connectionAttempts.delete(id);
     const connection: Connection = {
-      ...lastConnectionLease,
+      leaseId: randomUUID(),
+      instanceId: identity.instanceId,
       identity,
       lastSeen: Date.now(),
       seq: 0,
@@ -2920,8 +2932,12 @@ export class ClaudeBridge {
       turnTools: new Map(),
       publishedTools: new Map(),
     };
-    this.#connections.set(id, connection);
-    this.#publish(id);
+    this.#connections.set(row.target.sessionId, connection);
+    this.#lastConnectionLease.set(row, {
+      leaseId: connection.leaseId,
+      instanceId: identity.instanceId,
+    });
+    this.#publish(row.target.sessionId);
     return connection;
   }
   #apply(row: Binding, connection: Connection, event: ClaudeBridgeEvent): void {

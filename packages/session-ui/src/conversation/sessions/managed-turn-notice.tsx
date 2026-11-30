@@ -1,9 +1,8 @@
-import { AlertTriangle } from "lucide-react";
 import type { Live } from "@agentkib/web-client";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import type { SessionSurface } from "../../session-surface-copy";
-import { sessionReason } from "./session-copy";
+import { SessionStatusSlot } from "../../session-status-slot";
 
 type Retry = NonNullable<Live["apiRetry"]>;
 type Agent = "Claude Code" | "Codex";
@@ -28,18 +27,21 @@ export function retryText(locale: Locale, retry: Retry, agent: Agent = "Claude C
   }
 }
 
+const signedOut: Record<Locale, string> = {
+  "zh-CN": "未登录",
+  "zh-Hant": "未登入",
+  "en-US": "Signed out",
+  "ja-JP": "未ログイン",
+};
+
 /**
- * A managed Claude Code or Codex turn the CLI is retrying, a Claude turn it ended on a rejected
- * login or key, or a usage limit the session's agent met (any agent): when it resets and whether
- * AgentKib continues by itself. Text and an icon, never color alone; it only informs and never
- * blocks sending or stopping. A failed Codex turn shows its error in the conversation instead.
+ * A Claude turn the CLI ended on a rejected login or key: Slot B 未登录, without the CLI's long
+ * text. No client can open Claude Code's own login, so there is no button; sending stays as is.
+ * A retry reads 重试中 beside the title instead (sessionTurnStatusLabel).
  */
 export function ManagedTurnNotice({
-  Button,
-  unavailableReason,
   live,
   locale,
-  surface = "desktop",
   retriesOnly = false,
 }: {
   Button: SessionPlatform["components"]["Button"];
@@ -50,34 +52,12 @@ export function ManagedTurnNotice({
   /** Where the session's reason is already shown elsewhere. */
   retriesOnly?: boolean;
 }) {
-  const claude = live?.executionMode === "claude-managed";
-  if (!live || (!claude && live.executionMode !== "codex-managed")) return null;
-  let text: string | undefined;
-  let technical: string | undefined;
-  // A retry reads 重试中 beside the title (sessionTurnStatusLabel), never as a banner.
   if (
-    claude &&
-    !retriesOnly &&
-    live.status === "idle" &&
-    live.reason?.startsWith("claude-auth-failed")
-  ) {
-    const explained = sessionReason(locale, live.reason, surface, unavailableReason);
-    text = explained.text;
-    technical = explained.technical;
-  }
-  if (!text) return null;
-  return (
-    <div
-      role="status"
-      className="flex min-w-0 items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-200"
-    >
-      <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-      <span className="min-w-0">
-        {text}
-        {technical && (
-          <span className="mt-1 block break-words font-mono opacity-80">{technical}</span>
-        )}
-      </span>
-    </div>
-  );
+    live?.executionMode !== "claude-managed" ||
+    retriesOnly ||
+    live.status !== "idle" ||
+    !live.reason?.startsWith("claude-auth-failed")
+  )
+    return null;
+  return <SessionStatusSlot slot="B" tone="amber" label={signedOut[locale]} />;
 }

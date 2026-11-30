@@ -1,7 +1,8 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
 import type { Live } from "@agentkib/web-client";
-import { sessionTurnStatusLabel } from "@agentkib/session-ui";
+import { SessionPlatformProvider, sessionTurnStatusLabel } from "@agentkib/session-ui";
+import { webSessionPlatform } from "@/features/conversation/session-platform";
 import { ManagedTurnNotice, retryText } from "../conversation/web-session-display";
 import { sessionReason } from "../conversation/session-copy";
 import type { Locale } from "../conversation/i18n";
@@ -79,18 +80,21 @@ describe("managed turn notice", () => {
     ).toBeNull();
   });
 
-  it("shows the authentication failure of an idle session with the CLI's own text", () => {
+  it("shows a rejected login as Slot B 未登录 without the CLI's long text", () => {
     const reason = "claude-auth-failed: Not logged in · Please run /login; key source: none";
     render(
-      <ManagedTurnNotice
-        locale="zh-CN"
-        surface="web"
-        live={live({ status: "idle", sendEnabled: true, reason, apiRetry: null })}
-      />,
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <ManagedTurnNotice
+          locale="zh-CN"
+          surface="web"
+          live={live({ status: "idle", sendEnabled: true, reason, apiRetry: null })}
+        />
+      </SessionPlatformProvider>,
     );
-    const notice = screen.getByRole("status");
-    expect(notice).toHaveTextContent(sessionReason("zh-CN", reason, "web").text);
-    expect(notice).toHaveTextContent("Not logged in · Please run /login; key source: none");
+    expect(screen.getByText("未登录")).toBeVisible();
+    expect(screen.queryByText(/Please run \/login/)).toBeNull();
+    expect(screen.queryByText(sessionReason("zh-CN", reason, "web").text)).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("stays out of the way otherwise", () => {

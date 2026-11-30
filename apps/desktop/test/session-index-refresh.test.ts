@@ -184,6 +184,7 @@ describe("listener-driven directory refresh", () => {
     await vi.advanceTimersByTimeAsync(0);
     change("queued.jsonl");
 
+    // Cap the cooldown at 30 seconds to avoid a long wait after a slow scan.
     await vi.advanceTimersByTimeAsync(29_999);
     expect(f.catalogListing).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);

@@ -877,6 +877,7 @@ export class SessionStreamHub {
 
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
     const started = performance.now();
+    let retryDelay = 0;
     source.polling = true;
     source.catalog?.beginRead(this.catalogScope?.());
     try {
@@ -903,10 +904,7 @@ export class SessionStreamHub {
         }
         return;
       }
-      if (source.historyRevision !== historyRevision) {
-        source.nextPollAt = Date.now();
-        return;
-      }
+      if (source.historyRevision !== historyRevision) return;
       if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
@@ -914,10 +912,6 @@ export class SessionStreamHub {
         !source.scope?.needsSnapshot &&
         previousCacheEpoch === source.historyCacheEpoch &&
         JSON.stringify(source.snapshot) === JSON.stringify(snapshot);
-      source.nextPollAt = Math.max(
-        source.nextPollAt,
-        Date.now() + Math.min(2_000, Math.ceil((performance.now() - started) * 4)),
-      );
       if (unchanged) return;
       if (source.scope) source.scope.needsSnapshot = false;
       this.#flushProgress(sessionId, source);
@@ -927,14 +921,21 @@ export class SessionStreamHub {
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
       source.pollFailures = failures;
-      source.nextPollAt =
-        Date.now() +
-        Math.min(
-          MAX_SNAPSHOT_RETRY_MS,
-          (sessionId ? SNAPSHOT_INTERVAL_MS : 2_000) * 2 ** (failures - 1),
-        );
-      if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
+      retryDelay = Math.min(
+        MAX_SNAPSHOT_RETRY_MS,
+        (sessionId ? SNAPSHOT_INTERVAL_MS : 2_000) * 2 ** (failures - 1),
+      );
+      if (!sessionId) {
+        source.nextPollAt = Date.now() + retryDelay;
+        if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
+      }
     } finally {
+      // A successful scope recheck can request an immediate read during this poll.
+      if (sessionId && source.nextPollAt !== 0) {
+        const elapsedDelay = Math.min(2_000, Math.ceil((performance.now() - started) * 4));
+        const nextPollAt = Date.now() + Math.max(elapsedDelay, retryDelay);
+        source.nextPollAt = Math.max(source.nextPollAt, nextPollAt);
+      }
       source.catalog?.cancelRead();
       source.polling = false;
     }

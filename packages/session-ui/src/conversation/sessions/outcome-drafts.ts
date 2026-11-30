@@ -8,10 +8,7 @@ export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   text: string;
 }
 
-export interface DetachedOutcomeDraft extends Pick<
-  OutcomeDraftPayload,
-  "attachmentIds" | "resourceSelections"
-> {
+export interface DetachedOutcomeDraft extends Pick<OutcomeDraftPayload, "attachmentIds"> {
   sessionId: string;
   requestId: string;
 }
@@ -59,6 +56,7 @@ export function useOutcomeDrafts(
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>,
   setMessage: (value: string) => void,
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void,
+  settleResources: (submitted: readonly symbol[] | undefined) => void,
 ) {
   const [detachedOutcomeDraft, setDetachedOutcomeDraft] = useState<DetachedOutcomeDraft>();
   const drafts = useRef(new Map<string, OutcomeDraftRecord>());
@@ -73,14 +71,14 @@ export function useOutcomeDrafts(
         draft?.historyReferences,
       );
       if (remaining) setHistoryReferences(remaining);
+      settleResources(draft?.resourceSelections);
       setDetachedOutcomeDraft({
         sessionId,
         requestId,
         attachmentIds: draft?.attachmentIds ?? [],
-        resourceSelections: draft?.resourceSelections ?? [],
       });
     },
-    [messageValue, historyReferencesValue, setMessage, setHistoryReferences],
+    [messageValue, historyReferencesValue, setMessage, setHistoryReferences, settleResources],
   );
 
   const keep = useCallback(

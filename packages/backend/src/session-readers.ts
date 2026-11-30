@@ -304,7 +304,7 @@ export class SessionReaders {
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,
     matches?: (nativeRef: string) => boolean,
   ) {
-    return this.#codex.list(null, { nativeRefs, matchesScope, matches }).sessions;
+    return this.#codex.list(null, { nativeRefs, matchesScope, matches });
   }
   verifiedCodexIndexedIdentities(nativeRefs: Iterable<string>, rolloutHome: string) {
     return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome);
@@ -385,11 +385,17 @@ export class SessionReaders {
       : null;
   }
   /** A native EnterWorktree move keeps its original UUID and transcript, not its opening cwd. */
+  verifiedClaudeBridgeTranscript(nativeId: string, sourceWorkspace: string, workspace: string) {
+    return workspace === sourceWorkspace
+      ? this.verifiedClaudeControlTarget(nativeId, sourceWorkspace)
+      : this.verifyClaudeBridgeWorktree(nativeId, sourceWorkspace, workspace);
+  }
+
   verifyClaudeBridgeWorktree(
     nativeId: string,
     sourceWorkspace: string,
     candidateWorkspace: string,
-  ): void {
+  ): string {
     const fail = () => {
       throw new Error("session-workspace-mismatch");
     };
@@ -494,6 +500,7 @@ export class SessionReaders {
       layout() !== beforeLayout
     )
       fail();
+    return transcript;
   }
   /** Display metadata follows the same native identity and workspace proof as control. */
   verifiedClaudeControlMetadata(

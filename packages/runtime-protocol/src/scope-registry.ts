@@ -6,6 +6,9 @@ export const CATALOG_SCOPE_PROOF_CAPABILITY =
 export const SESSION_SCOPE_PROOF_CAPABILITY =
   "session-scope-proof" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
 
+export const SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY =
+  "session-scope-http-refusals" satisfies (typeof REMOTE_CAPABILITIES.runtime)[number];
+
 export const SESSION_SCOPE_REFUSAL_REASONS = [
   "alias",
   "binding-conflict",

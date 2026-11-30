@@ -251,6 +251,7 @@ const queue = z.looseObject({
   ...resultScope,
   paused: z.boolean().optional(),
   requiresResume: z.boolean().optional(),
+  unconfirmedItemIds: z.array(z.string()).optional(),
   data: z.array(queueItem),
 });
 const reportedCommands = z.array(

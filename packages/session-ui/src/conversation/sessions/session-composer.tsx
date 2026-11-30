@@ -86,7 +86,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     canStop: boolean;
-    settledOutcomeDraft?: {
+    detachedOutcomeDraft?: {
       sessionId: string;
       requestId: string;
       attachmentIds?: readonly string[];
@@ -475,32 +475,32 @@ export function SessionComposer({
       setSubmitted(false);
     }
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
-  const settledDraft =
-    session.settledOutcomeDraft?.sessionId === selected ? session.settledOutcomeDraft : undefined;
-  const settledDraftId = settledDraft?.requestId;
+  const detachedDraft =
+    session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
+  const detachedDraftId = detachedDraft?.requestId;
   const cleanedDraft = useRef<string | undefined>(undefined);
   const historyReferencesRef = useRef(historyReferences);
   historyReferencesRef.current = historyReferences;
   useEffect(() => {
-    if (!settledDraft || !settledDraftId || cleanedDraft.current === settledDraftId) return;
-    cleanedDraft.current = settledDraftId;
-    if (settledDraft.attachmentIds?.length) {
-      removeUploadsByIds(settledDraft.attachmentIds);
+    if (!detachedDraft || !detachedDraftId || cleanedDraft.current === detachedDraftId) return;
+    cleanedDraft.current = detachedDraftId;
+    if (detachedDraft.attachmentIds?.length) {
+      removeUploadsByIds(detachedDraft.attachmentIds);
     }
-    if (settledDraft.resourceIds?.length) {
-      const settledResources = new Set(settledDraft.resourceIds);
+    if (detachedDraft.resourceIds?.length) {
+      const detachedResources = new Set(detachedDraft.resourceIds);
       setResources((items) => {
-        const next = items.filter((item) => !settledResources.has(item.id));
+        const next = items.filter((item) => !detachedResources.has(item.id));
         return next.length === items.length ? items : next;
       });
     }
-    if (settledDraft.historyReferenceKeys?.length && setHistoryReferences) {
-      const settledKeys = new Set(settledDraft.historyReferenceKeys);
+    if (detachedDraft.historyReferenceKeys?.length && setHistoryReferences) {
+      const detachedKeys = new Set(detachedDraft.historyReferenceKeys);
       const current = historyReferencesRef.current;
-      const next = current.filter((item) => !settledKeys.has(historyReferenceKey(item.reference)));
+      const next = current.filter((item) => !detachedKeys.has(historyReferenceKey(item.reference)));
       if (next.length !== current.length) setHistoryReferences(next);
     }
-  }, [settledDraft, settledDraftId, removeUploadsByIds, setHistoryReferences]);
+  }, [detachedDraft, detachedDraftId, removeUploadsByIds, setHistoryReferences]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;

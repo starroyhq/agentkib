@@ -307,8 +307,9 @@
     }
   },
   "sessionHistoryLimits": {
-    "description": "Sender-side UTF-8 limits for peer history: a message body uses sessionMessageLimits.bytes and a page uses pageBytes. The receiver counts the same retained fields and must accept these limits. A sender may increase either limit only when the peer advertises a higher limit in accepts.",
-    "pageBytes": 2097152
+    "description": "UTF-8 limits for peer history. A message body uses sessionMessageLimits.bytes and a transmitted page uses pageBytes. The receiver counts the same retained fields and must accept these limits. A sender may increase either limit only when the peer advertises a higher limit in accepts. cacheBytes bounds the total serialized keys and pages in the controller's offline history cache.",
+    "pageBytes": 2097152,
+    "cacheBytes": 33554432
   },
   "sessionQuestion": {
     "option": {
@@ -411,7 +412,7 @@
         },
         "reconciliation": {
           "oneOf": [{ "$ref": "#/$defs/SessionReconciliation" }, { "const": null }],
-          "description": "Host-observed reconciliation for this session. Null clears a previous observation. The optional live.reconciliation field uses the same shape before the Provider negotiates session state."
+          "description": "Automatic receipt reconciliation. Null clears the earlier observation."
         },
         "unknownCommands": {
           "$ref": "#/$defs/SessionStateUnknownCommands"
@@ -497,10 +498,6 @@
             }
           }
         },
-        "SessionReconciliationFailureReason": {
-          "type": "string",
-          "enum": ["writer-unconfirmed", "outcome-unknown", "state-unknown"]
-        },
         "SessionReconciliation": {
           "oneOf": [
             {
@@ -513,13 +510,12 @@
               }
             },
             {
-              "title": "SessionReconciliationFailed",
+              "title": "SessionReconciliationUnconfirmed",
               "type": "object",
               "additionalProperties": false,
-              "required": ["phase", "reason"],
+              "required": ["phase"],
               "properties": {
-                "phase": { "const": "reconcile-failed" },
-                "reason": { "$ref": "#/$defs/SessionReconciliationFailureReason" }
+                "phase": { "const": "unconfirmed" }
               }
             }
           ]
@@ -576,7 +572,6 @@
             "no-active-turn",
             "awaiting-approval",
             "awaiting-answer",
-            "reconciling",
             "outcome-unknown",
             "command-outcome-unknown",
             "worker-ineligible",
@@ -593,9 +588,7 @@
         "SessionRecoveryAction": {
           "type": "string",
           "enum": [
-            "reconcile",
             "reconnect",
-            "retry",
             "takeover",
             "configure-handover",
             "stop",
@@ -618,7 +611,7 @@
             "control-readiness",
             "ownership-change",
             "receipt-reconciled",
-            "reconcile-ready",
+            "state-probe",
             "lease-change",
             "queue-change",
             "connection-change"
@@ -699,7 +692,7 @@
                   "items": {
                     "$ref": "#/$defs/SessionControlRecovery"
                   },
-                  "description": "Ordered recovery choices. The first entry retains the primary recovery. For a failed reconciliation, append eligible end-process and fork actions in that order without duplicating the primary. Mapped actions are available only when their target controls are enabled."
+                  "description": "Ordered recovery choices. The first entry is the primary outcome."
                 },
                 "detail": {
                   "type": "string",
@@ -794,7 +787,6 @@
             "steer",
             "queue",
             "handback",
-            "reconcile",
             "resumeQueue",
             "report",
             "approve",
@@ -825,9 +817,6 @@
               "$ref": "#/$defs/SessionControlAvailability"
             },
             "handback": {
-              "$ref": "#/$defs/SessionControlAvailability"
-            },
-            "reconcile": {
               "$ref": "#/$defs/SessionControlAvailability"
             },
             "resumeQueue": {
@@ -929,7 +918,7 @@
               "enum": [
                 null,
                 "user-paused",
-                "scheduled-outcome-unknown",
+                "scheduled-input-unconfirmed",
                 "scheduled-dispatch-unconfirmed",
                 "authorization-or-prepare-failed",
                 "system-paused"
@@ -1413,7 +1402,6 @@
       "resume-queue": "resumeQueue",
       "stop": "stop",
       "takeover": "takeover",
-      "reconcile": "reconcile",
       "approve": "approve",
       "answer": "answer",
       "end-process": "endProcess",
@@ -1474,6 +1462,7 @@
       "catalog-scope-proof",
       "catalog-read-caller",
       "session-scope-proof",
+      "session-scope-http-refusals",
       "memory",
       "native-memory",
       "git",
@@ -5811,6 +5800,51 @@
         "reason": "pause-original-goal-before-handoff"
       }
     },
+    "peerPairingAttemptsExhausted": {
+      "code": "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "REMOTE_PAIRING_ATTEMPTS_EXHAUSTED"
+      }
+    },
+    "peerPairingMismatch": {
+      "code": "REMOTE_PAIRING_MISMATCH",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "REMOTE_PAIRING_MISMATCH"
+      }
+    },
+    "peerPairingTimedOut": {
+      "code": "REMOTE_PAIRING_TIMED_OUT",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "REMOTE_PAIRING_TIMED_OUT"
+      }
+    },
+    "peerPairingUpdateRequired": {
+      "code": "REMOTE_PAIRING_UPDATE_REQUIRED",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "REMOTE_PAIRING_UPDATE_REQUIRED"
+      }
+    },
+    "peerPairingWrongCode": {
+      "code": "REMOTE_PAIRING_WRONG_CODE",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "REMOTE_PAIRING_WRONG_CODE"
+      }
+    },
     "pendingLimit": {
       "code": "pending_limit",
       "retry": "unclassified",
@@ -7335,6 +7369,26 @@
     "workerRestartInProgress": {
       "code": "worker-restart-in-progress",
       "retry": "after-backoff",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
+    "workerRestartNativeInputPending": {
+      "code": "worker-restart-native-input-pending",
+      "retry": "after-backoff",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "none"
+      }
+    },
+    "workerRestartNotReady": {
+      "code": "worker-restart-not-ready",
+      "retry": "after-refresh",
       "http": {
         "status": 409
       },

@@ -1279,11 +1279,11 @@ describe("idle conversation revision calibration", () => {
       await waitFor(() => expect(control).toHaveBeenCalledOnce());
       expect(sendButton).toBeDisabled();
 
-      // Late settled receipt for A arrives while B is in-flight.
+      // Detached outcome draft for A arrives while B is in-flight.
       state = {
         ...state,
         notice: "accepted",
-        settledOutcomeDraft: {
+        detachedOutcomeDraft: {
           sessionId: "s",
           requestId: "req-a",
           attachmentIds: ["att-a"],
@@ -1306,10 +1306,10 @@ describe("idle conversation revision calibration", () => {
       expect(screen.getByRole("textbox")).toHaveValue("Draft B");
       expect(sendButton).toBeDisabled();
 
-      // Settling another attachment-less request also never wipes B.
+      // Detaching another attachment-less request also never wipes B.
       state = {
         ...state,
-        settledOutcomeDraft: {
+        detachedOutcomeDraft: {
           sessionId: "s",
           requestId: "req-plain",
           attachmentIds: [],

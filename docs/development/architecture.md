@@ -25,6 +25,17 @@
 2. 主机校验设备凭据和工作区权限，将会话请求交给 `runtime-router`，经 `session.request` 到后台。后台的会话路由选择 Provider，由它核对原生会话和执行环境，再通过 app-server、托管 CLI、桥接插件或 ACP 执行。
 3. 控制结果经原请求返回。后台的会话事件通过 JSON-RPC 通知进入主进程，再由桌面会话事件订阅或远程 SSE 返回界面。
 
+五条单会话读取（已读、实时状态、能力、历史和图片）的范围证明默认关闭。主机管理员可以在 Electron 数据目录的 `web/session-scope-rollout.json` 内设置 `{"reads":"scoped"}`。局域网和中继共用这份文件，只能在主机本地修改。后台声明支持范围证明与 HTTP 拒绝分类时，主机在相关请求开始时各读一次设置。文件缺失、无效或 `reads` 为 `"legacy"` 时保留现有读取路径。 逐项授权配对设备的 `GET /managed/capabilities` 与 `GET /codex/capabilities` 在检查会话前即选用原读取路径，范围内外使用同一规则。其余四种读取，以及完全访问和局域网设备的能力读取，继续使用范围证明。带声明的读取被拒后结束请求。
+
+隔离验收时，可在 macOS 测试主机的终端中使用以下命令。所用路径指向该测试主机的数据目录。把 `scoped` 改成 `legacy` 后再执行，下一条请求即生效。
+
+```sh
+rollout_dir="$HOME/Library/Application Support/ai.agentkib/electron/web"
+rollout_tmp=$(mktemp "$rollout_dir/session-scope-rollout.XXXXXX") &&
+  printf '%s\n' '{"reads":"scoped"}' > "$rollout_tmp" &&
+  mv -f "$rollout_tmp" "$rollout_dir/session-scope-rollout.json"
+```
+
 ## 本机后台诊断
 
 本机后台和桌面主进程共用数据目录下的 `diagnostics/runtime-trace.ndjson`，最多保留四份，每份 4 MiB。按每六分钟写入 1 MiB 的现场流量估算，轮转后仍能回看约 72 分钟。异步写入按批串行轮转。排队满时后台优先保留卡顿和授权引发的委派暂停，并记录丢弃数。事件循环心跳延迟超过 2 秒时记录时间、时长及当时在途的请求，最多附八条方法和会话别名，别名每次后台启动重新生成。

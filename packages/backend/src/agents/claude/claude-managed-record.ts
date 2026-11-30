@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { restrictRemotePath } from "../../remote-tls";
 import type { ManagedAttributionChange } from "../../scope-versions";
 import { uuidPattern } from "./claude-quit-evidence";
@@ -49,6 +50,90 @@ export type ClaudeRecord = {
   forkCutoff?: string;
   nativeTitle?: string;
 };
+
+export type ClaudeAdoptionTarget = Pick<
+  ClaudeRecord,
+  "workspaceId" | "workspace" | "nativeId" | "fingerprint"
+>;
+
+export function claudeAdoptedRecord(
+  id: string,
+  existing: ClaudeRecord | null,
+  target: ClaudeAdoptionTarget,
+  revision: number,
+  source: {
+    registeredWorkspace: () => string;
+    home: () => string;
+    nativeTitle: () => string | null | undefined;
+  },
+): ClaudeRecord {
+  if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("stale-Claude-revision");
+  const namedCreate = existing && !existing.adopted && existing.title !== "Claude Code";
+  return {
+    version: 1,
+    id,
+    workspaceId: target.workspaceId,
+    workspace: target.workspace,
+    nativeId: target.nativeId,
+    fingerprint: target.fingerprint,
+    registeredWorkspace: source.registeredWorkspace(),
+    home: source.home(),
+    title:
+      existing && (existing.forkSourceNativeId || namedCreate)
+        ? existing.title
+        : (source.nativeTitle() ?? existing?.title ?? "Claude Code"),
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    adopted: existing?.adopted ?? true,
+    released: false,
+    fresh: existing?.fresh ?? false,
+    ...(existing?.terminalHandover ? { terminalHandover: true } : {}),
+    terminalHandoverLeaseId: existing?.terminalHandoverLeaseId,
+    terminalHandoverInstanceId: existing?.terminalHandoverInstanceId,
+    terminalHandoverAt: existing?.terminalHandoverAt,
+    ...(existing?.terminalAutoAdoptedAt
+      ? { terminalAutoAdoptedAt: existing.terminalAutoAdoptedAt }
+      : {}),
+    ...(existing?.forkSourceNativeId
+      ? { forkSourceNativeId: existing.forkSourceNativeId, forkCutoff: existing.forkCutoff }
+      : {}),
+    completedRequests: existing?.completedRequests ?? [],
+    snapshot: {
+      ...existing?.snapshot,
+      status: "idle",
+      revision,
+      turnId: null,
+      sendEnabled: true,
+      stopEnabled: false,
+      approvals: [],
+      questions: [],
+      streamText: "",
+    },
+  };
+}
+
+export function validateClaudeRecordLocation(
+  record: ClaudeRecord,
+  registeredWorkspace: string,
+  configHome: () => string,
+): void {
+  const root = canonicalize(registeredWorkspace);
+  const expected = record.registeredWorkspace ?? record.workspace;
+  if (pathIdentity(root) !== pathIdentity(canonicalize(expected)))
+    throw new Error("session-workspace-mismatch");
+  const actual = pathIdentity(canonicalize(record.workspace));
+  const registered = pathIdentity(root);
+  const relative = path.relative(registered, actual);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+    throw new Error("session-workspace-mismatch");
+  const home = lexicalPathIdentity(configHome());
+  // Direct records capture the canonical location, even before Claude creates the directory.
+  // Forks inherit the source record's home. Resolve it only while that entry still exists.
+  const recordedHome =
+    record.forkSourceNativeId && lstatSync(record.home, { throwIfNoEntry: false })
+      ? canonicalize(record.home)
+      : record.home;
+  if (home !== lexicalPathIdentity(recordedHome)) throw new Error("claude-home-changed");
+}
 
 export function claudeRecordScope(record: ClaudeRecord | null) {
   return (

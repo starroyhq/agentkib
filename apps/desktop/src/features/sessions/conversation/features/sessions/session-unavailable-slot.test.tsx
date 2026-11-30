@@ -66,7 +66,6 @@ const baseSessionState = (overrides: Partial<SessionState> = {}): SessionState =
     steer: { state: "hidden" },
     queue: { state: "hidden" },
     handback: { state: "hidden" },
-    reconcile: { state: "hidden" },
     resumeQueue: { state: "hidden" },
     report: { state: "hidden" },
     approve: { state: "hidden" },
@@ -956,9 +955,9 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     try {
       const refresh = vi.fn(async () => undefined);
       const client = {} as unknown as WebClient;
-      const unconfirmedReconciliation = {
+      const unconfirmedReconciliation: NonNullable<Live["reconciliation"]> = {
         phase: "unconfirmed",
-      } as unknown as NonNullable<Live["reconciliation"]>;
+      };
 
       // Paired peer cold start with idle snapshot reporting reconciling (no local pending outcomes).
       const view = render(

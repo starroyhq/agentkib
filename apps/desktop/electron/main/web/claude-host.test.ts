@@ -5,7 +5,8 @@ import { createServer, request } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebAccessService, type WebDevice } from "./service";
+import { createWebControlState, WebAccessService, type WebDevice } from "./service";
+import { projectClaudeCapabilities } from "./session-capability-projection";
 import { AttachmentStore } from "./attachments";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { ArtifactListing } from "./artifacts";
@@ -15,6 +16,7 @@ import {
   type SessionReconciliation,
 } from "@agentkib/runtime-protocol";
 import { LocalRuntimeTrace, localRuntimeTracePaths } from "@agentkib/backend/local-runtime-trace";
+import { DESKTOP_ARTIFACT_ORIGIN, desktopArtifactResponse } from "../desktop-artifact-protocol";
 import { readRuntimeDiagnostics } from "../runtime-diagnostics-report";
 import { RuntimeRequestError } from "../runtime-host";
 import { LocalConversationResponse } from "./conversation-transport";
@@ -29,6 +31,7 @@ function signal() {
 describe("Claude host control boundary", () => {
   let directory: string;
   let service: WebAccessService;
+  let control: ReturnType<typeof createWebControlState>;
   let trace: LocalRuntimeTrace | undefined;
   let port: number;
   let cookie: string;
@@ -181,6 +184,7 @@ describe("Claude host control boundary", () => {
     };
     runtime.mockImplementation(claudeRequest);
     managed.mockImplementation(claudeRequest);
+    control = createWebControlState();
     service = new WebAccessService({
       dataDir: directory,
       staticDir: directory,
@@ -188,6 +192,7 @@ describe("Claude host control boundary", () => {
       runtimeRequest: runtime,
       claudeManagedRequest: managed,
       managedRequest: codexManaged,
+      sharedControl: control,
       receiptRequest: receipt,
       workspaceRequest,
       verifiedClaudeManaged: true,
@@ -204,7 +209,7 @@ describe("Claude host control boundary", () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks();
-    await service.shutdown();
+    await service.dispose();
     await trace?.close();
     trace = undefined;
     await rm(directory, { recursive: true, force: true });
@@ -1024,12 +1029,17 @@ describe("Claude host control boundary", () => {
     };
     receipts.set(requestId, { ...sendReceipt, operation: "stop" });
     expect((await http(`/requests/${requestId}`)).status).toBe(200);
+    expect(control.receiptObservation.get(requestId)).toMatchObject({
+      operation: "send",
+      deviceId,
+    });
     expect((await service.localRequest("/live?sessionId=claude-session")).body).toMatchObject({
       status: "idle",
-      sendEnabled: false,
+      sendEnabled: true,
     });
     receipts.set(requestId, sendReceipt);
     await http(`/requests/${requestId}`);
+    expect(control.receiptObservation.get(requestId)).toBeUndefined();
     const localId = randomUUID();
     const managedImplementation = managed.getMockImplementation()!;
     let rejectLocal!: (error: Error) => void;
@@ -1057,22 +1067,20 @@ describe("Claude host control boundary", () => {
     );
     rejectLocal(new Error("receipt lost"));
     await failed;
-    expect((await service.localRequest("/live?sessionId=claude-session")).body).toMatchObject({
-      status: "idle",
-      sendEnabled: false,
-    });
+    managed.mockImplementation(managedImplementation);
+    expect(control.receiptObservation.get(localId)).toMatchObject({ operation: "send" });
     expect(
       await service.localClaude({
         operation: "send",
         sessionId: "claude-session",
         requestId: localId,
-        expectedRevision: 0,
+        expectedRevision: 4,
         text: "local",
       }),
     ).toMatchObject({ controlOutcome: "unknown" });
     expect(
       await service.localClaude({ operation: "live", sessionId: "claude-session" }),
-    ).toMatchObject({ status: "idle", sendEnabled: false });
+    ).toMatchObject({ status: "idle", sendEnabled: true });
     managed.mockImplementationOnce(async (value) => ({
       requestId: (value as Record<string, unknown>).requestId,
       accepted: false,
@@ -1085,9 +1093,7 @@ describe("Claude host control boundary", () => {
         requestId: randomUUID(),
       }),
     ).toMatchObject({ controlOutcome: "not-dispatched" });
-    expect(
-      await service.localClaude({ operation: "live", sessionId: "claude-session" }),
-    ).toMatchObject({ status: "idle", sendEnabled: false });
+    expect(control.receiptObservation.get(localId)).toMatchObject({ operation: "send" });
     receipts.set(localId, {
       found: true,
       requestId: localId,
@@ -1096,10 +1102,12 @@ describe("Claude host control boundary", () => {
       status: "accepted",
     });
     await service.localClaude({ operation: "receipt", requestId: localId });
-    expect((await service.localRequest("/live?sessionId=claude-session")).body).toMatchObject({
-      status: "idle",
-      sendEnabled: true,
-    });
+    expect(control.receiptObservation.get(localId)).toBeUndefined();
+    expect(
+      managed.mock.calls.filter(
+        ([value]) => (value as Record<string, unknown>).operation === "send",
+      ),
+    ).toHaveLength(1);
   });
   it("reports a missing staged file without changing the send receipt disposition", async () => {
     const { store, item } = await upload();
@@ -1447,7 +1455,7 @@ describe("Claude host control boundary", () => {
     { operation: "send", automatic: true },
     { operation: "stop", automatic: true },
   ] as const)(
-    "clears a $operation fence on exact proof after reconcile times out (automatic=$automatic)",
+    "keeps $operation usable and tracks exact proof after reconcile times out (automatic=$automatic)",
     async ({ operation, automatic }) => {
       const sessionId = "claude-session";
       const requestId = randomUUID();
@@ -1480,7 +1488,8 @@ describe("Claude host control boundary", () => {
         body: { controlOutcome: "unknown" },
       });
       const live = async () => (await http(`/live?sessionId=${sessionId}`)).body;
-      expect((await live())[controlField]).toBe(false);
+      expect((await live())[controlField]).toBe(true);
+      expect(control.receiptObservation.get(requestId)).toMatchObject({ operation, deviceId });
 
       const ack = {
         accepted: false,
@@ -1504,6 +1513,10 @@ describe("Claude host control boundary", () => {
       const started = signal();
       const release = signal();
       const lateRead = signal();
+      const settled = signal();
+      const unsubscribe = service.onControlChanged((changed) => {
+        if (changed === sessionId && !control.receiptObservation.get(requestId)) settled.resolve();
+      });
       managed.mockImplementationOnce(async () => {
         started.resolve();
         await release.promise;
@@ -1518,7 +1531,7 @@ describe("Claude host control boundary", () => {
           sessionId,
         };
       });
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       try {
         const response = http("/managed/reconcile", {
           agent: "claude-code",
@@ -1536,11 +1549,13 @@ describe("Claude host control boundary", () => {
           lateRead.resolve();
           return value;
         });
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await lateRead.promise;
       } finally {
         vi.useRealTimers();
         release.resolve();
       }
-      await lateRead.promise;
       expect(receipt).toHaveBeenCalledTimes(1);
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId });
       if (operation === "stop") {
@@ -1549,6 +1564,8 @@ describe("Claude host control boundary", () => {
         revision = 6;
       }
       if (automatic) {
+        await settled.promise;
+        unsubscribe();
         // A fresh browser sees usable controls without knowing the failed request ID.
         cookie = "";
         expect(await pairBrowser({ send: true })).not.toBe(deviceId);
@@ -1562,7 +1579,7 @@ describe("Claude host control boundary", () => {
         expect(managed).toHaveBeenCalledTimes(1);
         return;
       }
-      expect((await live())[controlField]).toBe(false);
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
 
       const receiptPath = `/requests/${requestId}`;
       for (const mismatch of [
@@ -1575,7 +1592,7 @@ describe("Claude host control boundary", () => {
       ]) {
         receipts.set(requestId, { ...retired, ...mismatch });
         expect((await http(receiptPath)).status).toBe(200);
-        expect((await live())[controlField]).toBe(false);
+        expect(control.receiptObservation.get(requestId)).toBeDefined();
       }
       receipts.set(requestId, retired);
       const originalAccess = { cookie, csrf, bootId };
@@ -1585,10 +1602,12 @@ describe("Claude host control boundary", () => {
       expect((await http(receiptPath)).status).toBe(200);
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId: anotherDevice });
       ({ cookie, csrf, bootId } = originalAccess);
-      expect((await live())[controlField]).toBe(false);
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
 
       expect(await http(receiptPath)).toMatchObject({ status: 200, body: retired });
       expect(receipt).toHaveBeenLastCalledWith({ requestId, deviceId });
+      expect(control.receiptObservation.get(requestId)).toBeUndefined();
+      unsubscribe();
       expect((await live())[controlField]).toBe(true);
       expect(
         runtime.mock.calls.filter(
@@ -1731,7 +1750,7 @@ describe("Claude host control boundary", () => {
     const capsPath = "/managed/capabilities?agent=claude-code&sessionId=claude-session";
     const observations: (SessionReconciliation | null)[] = [
       { phase: "reconciling" },
-      { phase: "reconcile-failed", reason: "writer-unconfirmed" },
+      { phase: "unconfirmed" },
       null,
     ];
     for (const observation of observations) {
@@ -1793,21 +1812,7 @@ describe("Claude host control boundary", () => {
         ]),
       ),
     );
-    const lan = new WebAccessService({
-      mode: "lan",
-      dataDir: join(directory, "lan"),
-      staticDir: directory,
-      runtimeRequest: runtime,
-      verifiedClaudeManaged: true,
-    });
-    const view = lan as unknown as {
-      projectClaudeCapabilities(
-        value: unknown,
-        device: WebDevice,
-        sessionId: string,
-      ): { features: Record<string, { available: boolean; reason?: string }> };
-    };
-    const caps = view.projectClaudeCapabilities(
+    const caps = projectClaudeCapabilities(
       { features },
       {
         id: "lan-phone",
@@ -1819,7 +1824,8 @@ describe("Claude host control boundary", () => {
         files: true,
         attachments: true,
       },
-      "claude-session",
+      { lan: true, controlsEnabled: true, fullAccess: false },
+      true,
     );
     expect(caps.features.attachments).toEqual({ available: false, reason: "same_origin_required" });
     expect(caps.features.files).toEqual({ available: false, reason: "same_origin_required" });
@@ -1879,7 +1885,7 @@ describe("Claude host control boundary", () => {
       }),
     ).rejects.toThrow("workspace_not_authorized");
   });
-  it("serves HTML on an isolated loopback preview and revokes its ticket when the workspace disappears", async () => {
+  it("serves HTML through the isolated desktop protocol and revokes its ticket when the workspace disappears", async () => {
     await writeFile(
       join(directory, "workspace", "index.html"),
       "<html><script>document.body.dataset.synthetic='yes'</script><p>synthetic preview</p></html>",
@@ -1889,22 +1895,38 @@ describe("Claude host control boundary", () => {
       sessionId: "claude-session",
     })) as ArtifactListing;
     const item = listing.entries[0];
-    const ticket = (await service.localClaude({
-      operation: "file-preview",
-      sessionId: "claude-session",
-      artifactId: item.id,
-      revision: item.revision,
-    })) as { url: string; revision: string };
-    const url = new URL(ticket.url);
-    expect(url.hostname).toBe("127.0.0.1");
-    expect(url.protocol).toBe("http:");
-    expect(url.port).not.toBe(String(port));
-    expect(url.port).not.toBe(String(service.relayTargets().preview.port));
-    expect(service.canDownloadDesktopArtifact(ticket.url)).toBe(true);
+    const issue = (download = false) =>
+      service.localClaude({
+        operation: "file-preview",
+        sessionId: "claude-session",
+        artifactId: item.id,
+        revision: item.revision,
+        download,
+      }) as Promise<{ url: string; revision: string }>;
+    const ticket = await issue();
+    expect(ticket.url.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    expect(service.canDownloadDesktopArtifact(ticket.url)).toBe(false);
+    const download = await issue(true);
+    const downloadUrl = new URL(download.url);
+    expect(downloadUrl.origin).toBe(service.desktopArtifactOrigin());
+    expect(downloadUrl.hostname).toBe("127.0.0.1");
+    expect(downloadUrl.protocol).toBe("http:");
+    expect(downloadUrl.port).not.toBe(String(port));
+    expect(downloadUrl.port).not.toBe(String(service.relayTargets().preview.port));
+    expect(service.canDownloadDesktopArtifact(download.url)).toBe(true);
+    const file = await fetch(downloadUrl, { headers: { Origin: "app://bundle" } });
+    expect(file.status).toBe(200);
+    expect(file.headers.get("content-disposition")).toMatch(/^attachment;/);
+    expect(await file.text()).toContain("synthetic preview");
     // HTML tickets describe a frozen bundle; its hash differs from the listing's file revision.
     expect(ticket.revision).toMatch(/^[a-f0-9]{64}$/);
     expect(ticket.revision).not.toBe(item.revision);
-    const preview = await fetch(url, { headers: { Origin: "app://bundle" } });
+    const readPreview = () =>
+      desktopArtifactResponse(
+        new Request(ticket.url, { headers: { Origin: "app://bundle" } }),
+        service.desktopArtifactOrigin(),
+      );
+    const preview = await readPreview();
     expect(preview.status).toBe(200);
     expect(preview.headers.get("content-security-policy")).toContain("sandbox allow-scripts;");
     expect(preview.headers.get("content-security-policy")).not.toContain("allow-same-origin");
@@ -1931,9 +1953,9 @@ describe("Claude host control boundary", () => {
       }),
     ).rejects.toThrow("artifact_changed");
     // An already issued ticket is the original frozen bundle, not a live pointer to the new file.
-    expect(await (await fetch(url)).text()).toContain("synthetic preview");
+    expect(await (await readPreview()).text()).toContain("synthetic preview");
     workspaceRegistered = false;
-    const revoked = await fetch(url);
+    const revoked = await readPreview();
     expect(revoked.ok).toBe(false);
     expect(await revoked.text()).not.toContain("synthetic preview");
   });

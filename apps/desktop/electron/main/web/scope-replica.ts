@@ -62,6 +62,15 @@ export class HostScopeReplica {
     return advanced;
   }
 
+  observeProof(stamp: ScopeStamp): void {
+    const connection = this.#connection;
+    if (!connection || stamp.boot !== connection.boot) return;
+    // The first proof seeds a watermark. No registration snapshot has been
+    // leased on this connection yet, so there is no previous digest to confirm.
+    if (!connection.registry) this.#remember(connection, stamp);
+    else this.observe(stamp);
+  }
+
   get pendingRegistrationNotice() {
     return this.#connection?.notice;
   }

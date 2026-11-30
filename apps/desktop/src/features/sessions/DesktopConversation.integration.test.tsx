@@ -1673,9 +1673,9 @@ describe("desktop embedded conversation", () => {
     it("projects host idle reconciliation phases in Slot B on cold open while keeping composer controls enabled and omitting retry without the original draft", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
-        const unconfirmedReconciliation = {
+        const unconfirmedReconciliation: NonNullable<Live["reconciliation"]> = {
           phase: "unconfirmed",
-        } as unknown as NonNullable<Live["reconciliation"]>;
+        };
         const initial: Live = {
           ...live(),
           status: "idle",

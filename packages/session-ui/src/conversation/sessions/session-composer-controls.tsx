@@ -315,9 +315,12 @@ export function SessionComposerControls({
     resourceScope.current.advancedControl === access?.device?.advancedControl;
   const scopedSettings = desktop || settingsScopeMatches ? settings : undefined;
   const settingsReceiptUncertain = settingsNotice?.status === "uncertain";
-  const settingsUnknown =
-    settingsReceiptUncertain ||
-    (settingsChangedHere && scopedSettings?.applicationStatus === "unknown");
+  const settingsApplicationUnknown =
+    settingsChangedHere && scopedSettings?.applicationStatus === "unknown";
+  const settingsUnknown = settingsReceiptUncertain || settingsApplicationUnknown;
+  const standaloneNoticeUnknown = !session.blocksOutcome && notice === "uncertain";
+  const settingsAdmissionUnknown =
+    settingsApplicationUnknown || (!session.blocksOutcome && settingsReceiptUncertain);
   const provider =
     (scopedSettings?.sessionId === selected ? scopedSettings?.provider : undefined) ??
     registeredSettings;
@@ -1205,9 +1208,7 @@ export function SessionComposerControls({
     busy: disabled || busy || saving || preparingSettings || turnActive,
     stale: settingsReadStale,
     uncertain:
-      settingsUnknown ||
-      !!session.blocksOutcome?.("settings") ||
-      (!session.blocksOutcome && notice === "uncertain"),
+      settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || standaloneNoticeUnknown,
     live,
     capabilities,
     feature: feature("settings"),
@@ -1319,7 +1320,7 @@ export function SessionComposerControls({
       compacting ||
       editingGoalDraft ||
       goalDirty ||
-      (!session.blocksOutcome && notice === "uncertain") ||
+      standaloneNoticeUnknown ||
       live?.sessionId !== selected ||
       live.status !== "idle" ||
       live.revision == null ||

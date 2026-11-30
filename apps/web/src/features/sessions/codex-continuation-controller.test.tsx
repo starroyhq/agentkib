@@ -22,19 +22,17 @@ vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-sessio
     selected,
     streamReady,
     refreshRequired,
-    hasDurablePending,
     setControlReady,
   }: {
     selected: string;
     streamReady: { current: boolean };
     refreshRequired: { current: boolean };
-    hasDurablePending: (id: string) => boolean;
     setControlReady: (ready: boolean) => void;
   }) => {
     useEffect(() => {
       streamReady.current = !!selected;
       setControlReady(!!selected && !refreshRequired.current);
-    }, [selected, streamReady, refreshRequired, hasDurablePending, setControlReady]);
+    }, [selected, streamReady, refreshRequired, setControlReady]);
   },
 }));
 
@@ -165,60 +163,72 @@ describe("stable capability observation", () => {
     },
   );
 
-  it("preserves an existing unknown receipt while attachment authorization is rechecked", async () => {
-    const host = baseFixture(baseIdle("original"), "codex");
-    const caps = (sessionId: string) => ({
-      sessionId,
-      status: "idle",
-      executionMode: "codex-managed",
-      features: { fork: { available: true }, attachments: { available: true } },
-    });
-    vi.mocked(host.client.sessionCapabilities).mockImplementation(async (id) => caps(id));
-    const access = await host.client.access();
-    vi.mocked(host.client.access).mockResolvedValue({
-      ...access,
-      device: { ...access.device!, attachments: true },
-    });
-    const { result } = await open(host);
-    await act(async () => result.current.setMessage("with an attachment"));
-    let finish!: (value: ReturnType<typeof caps>) => void;
-    vi.mocked(host.client.sessionCapabilities).mockReturnValueOnce(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
-    await act(async () => result.current.refresh(true));
-    let sending!: Promise<unknown>;
-    act(() => {
-      sending = result.current.control("send", undefined, undefined, undefined, undefined, {
-        attachmentIds: ["synthetic-file"],
+  it.each([true, false])(
+    "preserves a prior unknown receipt when attachment recheck allows sending: %s",
+    async (available) => {
+      const host = baseFixture(baseIdle("original"), "codex");
+      const caps = (sessionId: string, attachments = true) => ({
+        sessionId,
+        status: "idle",
+        executionMode: "codex-managed",
+        features: { fork: { available: true }, attachments: { available: attachments } },
       });
-    });
-    const requestId = crypto.randomUUID();
-    rememberPending(host.scope, { requestId, sessionId: "original", kind: "send" });
-    host.receipt.mockResolvedValue({
-      found: true,
-      requestId,
-      sessionId: "original",
-      operation: "send",
-      status: "unknown",
-      completionObserved: false,
-    });
-    await act(async () => result.current.refresh());
-    await act(async () => finish(caps("original")));
-    await sending;
-    expect(result.current.notice).toBe("accepted");
-    expect(host.request).toHaveBeenCalledExactlyOnceWith(
-      "send",
-      expect.objectContaining({ sessionId: "original", attachmentIds: ["synthetic-file"] }),
-    );
-    expect(host.request).not.toHaveBeenCalledWith("send", expect.objectContaining({ requestId }));
-    expect(readPending(host.scope)).toEqual([
-      expect.objectContaining({ requestId, sessionId: "original", kind: "send" }),
-    ]);
-  });
+      vi.mocked(host.client.sessionCapabilities).mockImplementation(async (id) => caps(id));
+      const access = await host.client.access();
+      vi.mocked(host.client.access).mockResolvedValue({
+        ...access,
+        device: { ...access.device!, attachments: true },
+      });
+      const { result } = await open(host);
+      await act(async () => result.current.setMessage("with an attachment"));
+      let finish!: (value: ReturnType<typeof caps>) => void;
+      vi.mocked(host.client.sessionCapabilities).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      await act(async () => result.current.refresh(true));
+      let sending!: Promise<unknown>;
+      act(() => {
+        sending = result.current.control("send", undefined, undefined, undefined, undefined, {
+          attachmentIds: ["synthetic-file"],
+        });
+      });
+      const requestId = crypto.randomUUID();
+      rememberPending(host.scope, { requestId, sessionId: "original", kind: "send" });
+      host.receipt.mockResolvedValue({
+        found: true,
+        requestId,
+        sessionId: "original",
+        operation: "send",
+        status: "unknown",
+        completionObserved: false,
+      });
+      await act(async () => result.current.refresh());
+      await act(async () => finish(caps("original", available)));
+      await sending;
+      if (available) {
+        expect(result.current.notice).toBe("accepted");
+        expect(host.request).toHaveBeenCalledExactlyOnceWith(
+          "send",
+          expect.objectContaining({
+            text: "with an attachment",
+            attachmentIds: ["synthetic-file"],
+          }),
+        );
+        expect(host.request.mock.calls[0]?.[1]).not.toMatchObject({ requestId });
+      } else {
+        expect(result.current.notice).toBe("notDispatched");
+        expect(result.current.message).toBe("with an attachment");
+        expect(host.request).not.toHaveBeenCalled();
+      }
+      expect(readPending(host.scope)).toEqual([
+        expect.objectContaining({ requestId, kind: "send" }),
+      ]);
+    },
+  );
 
-  it("keeps an unknown send fenced while an unrelated fork finishes its capability read", async () => {
+  it("retains the old send receipt and lets an authorized fork proceed while the native owner is busy", async () => {
     const host = baseFixture(baseOccupied("original"), "codex");
     const { result } = await open(host);
     let finish!: (value: Awaited<ReturnType<WebClient["sessionCapabilities"]>>) => void;
@@ -249,6 +259,7 @@ describe("stable capability observation", () => {
       expect.objectContaining({ requestId, kind: "send" }),
     ]);
     expect(result.current.blocksOutcome("send")).toBe(false);
+    expect(result.current.canSend).toBe(false);
     expect(result.current.blocksOutcome("fork")).toBe(false);
     await act(async () =>
       finish({
@@ -587,7 +598,7 @@ describe("Codex next-turn settings recovery", () => {
   );
 
   it.each(["unknown", "wrong-session", "wrong-operation"])(
-    "keeps a %s receipt fenced despite its model error",
+    "keeps the original receipt pending without attributing a %s receipt's model error",
     async (variant) => {
       const host = baseFixture(baseIdle("original"), "codex");
       const requestId = crypto.randomUUID();
@@ -633,6 +644,21 @@ describe("Codex next-turn settings recovery", () => {
         "send",
         expect.objectContaining({ requestId: pending.requestId, text: "Uncertain draft" }),
       );
+      await act(async () => result.current.setMessage("A different message"));
+      expect(result.current.canSend).toBe(true);
+      await act(async () => result.current.control("send"));
+      expect(host.request).toHaveBeenCalledTimes(2);
+      expect(host.request).toHaveBeenNthCalledWith(
+        2,
+        "send",
+        expect.objectContaining({
+          text: "A different message",
+        }),
+      );
+      expect(host.request.mock.calls[1]?.[1]).not.toMatchObject({ requestId: pending.requestId });
+      expect(readPending(host.scope)).toEqual([
+        expect.objectContaining({ requestId: pending.requestId }),
+      ]);
     },
   );
 
@@ -1197,7 +1223,7 @@ describe.each(["codex", "claude-code"] as const)(
       const requestId = crypto.randomUUID();
       rememberPending(host.scope, { requestId, sessionId: "original", kind: "send" });
       const { result } = await open(host);
-      await act(async () => result.current.setMessage("Keep the fenced draft"));
+      await act(async () => result.current.setMessage("Keep the draft"));
       host.live.mockClear();
 
       await act(async () => result.current.checkContinuation());
@@ -1206,6 +1232,7 @@ describe.each(["codex", "claude-code"] as const)(
         expect.objectContaining({ requestId, sessionId: "original", kind: "send" }),
       ]);
       expect(result.current.blocksOutcome("send")).toBe(false);
+      expect(result.current.canSend).toBe(false);
       expect(result.current.blocksOutcome("fork")).toBe(false);
       expect(host.request).not.toHaveBeenCalled();
       await act(async () => result.current.forkContinuation());
@@ -1216,7 +1243,7 @@ describe.each(["codex", "claude-code"] as const)(
         expect.objectContaining({ agent, operation: "fork", sessionId: "original" }),
       );
       expect(result.current.selected).toBe("forked");
-      expect(result.current.message).toBe("Keep the fenced draft");
+      expect(result.current.message).toBe("Keep the draft");
       expect(result.current.blocksOutcome("send")).toBe(false);
       expect(result.current.canSend).toBe(true);
       expect(readPending(host.scope)).toEqual([

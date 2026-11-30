@@ -1,12 +1,14 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { app, protocol } from "electron";
-import { LOCAL_PREVIEW_FRAME_SOURCES } from "./live-preview-frames";
+import { DESKTOP_ARTIFACT_ORIGIN } from "./desktop-artifact-protocol";
+import { DESKTOP_LIVE_PREVIEW_ORIGIN, type DesktopLivePreview } from "./desktop-live-preview";
 
-export async function registerRendererProtocol(): Promise<void> {
+export async function registerRendererProtocol(livePreview: DesktopLivePreview): Promise<void> {
   const rendererRoot = path.resolve(app.getAppPath(), "dist");
   await protocol.handle("app", async (request) => {
     const url = new URL(request.url);
+    if (livePreview.respondsTo(url)) return livePreview.response(request);
     if (url.host !== "bundle") return new Response("Not found", { status: 404 });
 
     const relativePath = decodeURIComponent(url.pathname).replace(/^\/+/, "") || "index.html";
@@ -27,10 +29,27 @@ export async function registerRendererProtocol(): Promise<void> {
     return new Response(contents as unknown as BodyInit, {
       headers: {
         "content-type": contentType(assetPath),
-        "content-security-policy": `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:*; media-src blob: http://127.0.0.1:*; frame-src http://127.0.0.1:* ${LOCAL_PREVIEW_FRAME_SOURCES}; font-src 'self' data:; connect-src 'self'; object-src 'none'`,
+        "content-security-policy": rendererContentSecurityPolicy(),
       },
     });
   });
+}
+
+export function rendererContentSecurityPolicy(): string {
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob: ${DESKTOP_ARTIFACT_ORIGIN}`,
+    `media-src blob: ${DESKTOP_ARTIFACT_ORIGIN}`,
+    `frame-src ${DESKTOP_LIVE_PREVIEW_ORIGIN} ${DESKTOP_ARTIFACT_ORIGIN}`,
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
 }
 
 function isWithin(root: string, candidate: string): boolean {

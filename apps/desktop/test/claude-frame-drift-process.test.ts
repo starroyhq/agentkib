@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -8,6 +8,7 @@ import {
   type ClaudeRunnerOptions,
 } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -706,15 +707,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         results: [],
       },
       {
-        label: "a failed terminal result",
-        preceding: [],
-        invalid: {
-          type: "result",
-          subtype: "error_during_execution",
-          is_error: true,
-          errors: ["synthetic failure"],
-        },
-        reason: "Claude turn failed: synthetic failure",
+        label: "an unrequested turn after a failed native result",
+        preceding: [
+          {
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["synthetic failure"],
+          },
+        ],
+        invalid: cliFrame({ message: { content: [{ type: "text", text: "unrequested" }] } }),
+        reason: "claude-unrequested-turn: Claude assistant frame outside an active turn",
         results: [false],
       },
     ])(
@@ -837,7 +840,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(runner.snapshot().reason).toBe("claude-protocol-violation: synthetic failure");
     }, 40_000);
 
-    it("leaves the failures that are not the CLI's output without a code", async () => {
+    it("preserves native failure and process errors without a protocol code", async () => {
       const failed = fake({
         onUser: [
           { type: "result", subtype: "error_during_execution", is_error: true, errors: ["boom"] },
@@ -846,8 +849,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const a = runnerFor(failed);
       await send(failed, a.runner).catch(() => undefined);
-      await settle(a.runner, "outcome-unknown");
-      expect(a.runner.snapshot().reason).toBe("Claude turn failed: boom");
+      await settle(a.runner, "idle");
+      expect(a.runner.snapshot()).toMatchObject({
+        reason: "Claude turn failed: boom",
+        lastOutcome: "failed",
+        sendEnabled: true,
+      });
 
       const exited = fake({ onUser: [{ __exit: true }] });
       const b = runnerFor(exited);
@@ -870,13 +877,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
 // What the host shows once a session has been stopped, and after a restart.
 const deviceId = "browser-device-a";
-function hostFor(f: Fake, version = "2.1.296") {
+function hostFor(f: Fake, publish?: (live: Record<string, unknown>) => void) {
   const commands = {
     run: vi.fn(async (command: string, args: string[]) => {
       if (command === "/bin/ps") return { success: true, bytes: Buffer.from("") };
       if (args[0] === "agents") return { success: true, bytes: Buffer.from("[]\n") };
       expect(args).toEqual(["--version"]);
-      return { success: true, bytes: Buffer.from(`${version} (Claude Code)\n`) };
+      return { success: true, bytes: Buffer.from("2.1.296 (Claude Code)\n") };
     }),
   } as unknown as Commands;
   const store = {
@@ -893,7 +900,12 @@ function hostFor(f: Fake, version = "2.1.296") {
     f.root,
     f.environment,
     randomUUID(),
-    { publish: () => undefined, alias: () => undefined },
+    {
+      publish: (_id, type, _payload, live) => {
+        if (type === "state" && live) publish?.(live);
+      },
+      alias: () => undefined,
+    },
   );
   cleanups.push(() => owner.shutdown());
   return owner;
@@ -932,7 +944,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ],
         noResult: true,
       });
-      const owner = hostFor(f);
+      const stopped = Promise.withResolvers<Record<string, unknown>>();
+      const owner = hostFor(f, (live) => {
+        if (
+          live.status === "outcome-unknown" &&
+          String(live.reason).startsWith("claude-background-task: ")
+        )
+          stopped.resolve(live);
+      });
       const created = (await owner.request({
         operation: "create",
         workspaceId: "workspace",
@@ -940,62 +959,74 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         deviceId,
       })) as Record<string, any>;
       const id = created.sessionId as string;
-      await request(owner, id, "send", { text: "synthetic turn" });
-      await expect
-        .poll(async () => (await liveOf(owner, id)).status, { timeout: 15_000 })
-        .toBe("outcome-unknown");
-      return { f, owner, id };
+      const requestId = randomUUID();
+      await request(owner, id, "send", { requestId, text: "synthetic turn" });
+      return { f, owner, id, requestId, stopped: await stopped.promise };
     }
 
-    it("is read-only: it explains why, and every later control is refused", async () => {
-      const { owner, id } = await stoppedSession();
-      const live = await liveOf(owner, id);
-      expect(live.reason).toMatch(/^claude-background-task: /);
-      expect(live).toMatchObject({ sendEnabled: false, stopEnabled: false });
-      expect(await owner.capabilities(id, true)).toMatchObject({
-        features: { reconcile: { available: false, reason: "claude-background-task" } },
-      });
-      for (const operation of ["send", "stop", "approve"])
-        await expect(
-          request(owner, id, operation, { text: "again", turnId: live.turnId }),
-        ).rejects.toThrow("control-outcome-unconfirmed");
+    it("reports the protocol stop and accepts a fresh send after the writer exits", async () => {
+      const { f, owner, id, requestId, stopped } = await stoppedSession();
+      expect(stopped).toMatchObject({ sendEnabled: false, stopEnabled: false });
+      const nativeId = String(stopped.sourceSessionId);
+      writeFileSync(
+        path.join(f.config, `${nativeId}.jsonl`),
+        `${JSON.stringify({
+          type: "user",
+          sessionId: nativeId,
+          uuid: requestId,
+          entrypoint: "sdk-cli",
+          cwd: f.workspace,
+          message: { role: "user", content: submittedText },
+        })}\n`,
+      );
+      await expect
+        .poll(() => liveOf(owner, id), { timeout: 15_000 })
+        .toMatchObject({ status: "idle", sendEnabled: true });
+      f.setPlan({});
+      const nextRequestId = randomUUID();
       await expect(
-        owner.request({
-          operation: "release",
-          sessionId: id,
-          deviceId,
-          requestId: randomUUID(),
-          runtimeBootId: owner.bootId,
-          expectedRevision: live.revision,
-        }),
-      ).rejects.toThrow("control-outcome-unconfirmed");
-      const reconciled = (await owner.request({
-        operation: "reconcile",
-        sessionId: id,
-        deviceId,
-        requestId: randomUUID(),
-      })) as Record<string, any>;
-      expect(reconciled.reconciled).toBe(false);
-      expect(reconciled.live.reason).toMatch(/^claude-background-task: /);
+        request(owner, id, "send", { requestId: nextRequestId, text: "Next input" }),
+      ).resolves.toMatchObject({ accepted: true, requestId: nextRequestId });
+      await expect
+        .poll(() => liveOf(owner, id), { timeout: 15_000 })
+        .toMatchObject({
+          status: "idle",
+          lastOutcome: "succeeded",
+        });
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([requestId, nextRequestId]);
     }, 60_000);
 
-    it("keeps the reason after a restart, and falls back to the generic one when a command is also unresolved", async () => {
-      const { f, owner, id } = await stoppedSession();
-      expect((await liveOf(owner, id)).reason).toMatch(/^claude-background-task: /);
-      await owner.shutdown();
-      const restarted = hostFor(f);
-      const live = await liveOf(restarted, id);
-      expect(live.status).toBe("outcome-unknown");
-      expect(live.reason).toMatch(/^claude-background-task: /);
-      expect(live).toMatchObject({ sendEnabled: false, stopEnabled: false });
-
-      // A command that was handed to the CLI and never resolved matters more than the stated reason.
+    it("keeps the old receipt unknown without blocking a session reopened after the writer exits", async () => {
+      const { f, owner, id, requestId: original } = await stoppedSession();
       const requestId = randomUUID();
-      claimManagedCommand(f.root, requestId, id, "fingerprint", deviceId, { operation: "send" });
+      claimManagedCommand(f.root, requestId, id, "fingerprint", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+        runtimeBootId: owner.bootId,
+      });
       dispatchManagedCommand(f.root, requestId);
       await owner.shutdown();
-      const unresolved = await liveOf(hostFor(f), id);
-      expect(unresolved.reason).toBe("control-outcome-unconfirmed");
+      expect(await liveOf(hostFor(f), id)).toMatchObject({
+        status: "idle",
+        sendEnabled: true,
+        stopEnabled: false,
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+      });
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([original]);
     }, 60_000);
   },
 );

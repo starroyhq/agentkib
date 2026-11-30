@@ -23,7 +23,6 @@ const controls = [
   "assign",
   "takeover",
   "handback",
-  "reconcile",
   "endProcess",
   "fork",
   "resumeQueue",
@@ -153,8 +152,16 @@ function stateWithRecovery(input: SessionStateFacts) {
       entry.recoveries.some(({ kind }) => kind === "terminal"),
       terminalReasons.has(entry.reason),
     );
-    if (entry.recoveries.some((exit) => exit.kind === "action" && exit.action === "retry"))
-      assert.equal(entry.reason, "state-unknown");
+    for (const exit of entry.recoveries) {
+      if (exit.kind !== "action") continue;
+      assert.notEqual(exit.action, "reconcile");
+      assert.notEqual(exit.action, "retry");
+      if (
+        exit.action === "end-process" ||
+        (exit.action === "fork" && entry.reason !== "handover-workspace-mismatch")
+      )
+        assert.equal(state.lease.reason, "writer-unconfirmed");
+    }
   }
   return state;
 }
@@ -174,7 +181,11 @@ function enabledFacts(control: SessionControl): SessionStateFacts {
       managedWriter: "cleanup-unconfirmed",
       recovery: hints({ canEndProcess: true }),
     });
-  if (control === "fork") return facts({ recovery: hints({ canFork: true }) });
+  if (control === "fork")
+    return facts({
+      managedWriter: "cleanup-unconfirmed",
+      recovery: hints({ canFork: true }),
+    });
   if (control === "resumeQueue")
     return facts({ queue: { state: "paused", reason: "user-paused", cause: "present" } });
   if (control === "answer") return facts({ turn: rawTurn("awaiting-answer") });
@@ -184,28 +195,8 @@ function enabledFacts(control: SessionControl): SessionStateFacts {
   return facts();
 }
 
-const alwaysFenced = ["lease", "unclassified"] as const;
-const expectedFences: Record<
-  Exclude<SessionControl, "reconcile" | "endProcess">,
-  readonly SessionUnknownCommandKind[]
-> = {
-  send: ["send", "steer", ...alwaysFenced],
-  steer: alwaysFenced,
-  queue: alwaysFenced,
-  stop: ["stop", ...alwaysFenced],
-  settings: ["settings", ...alwaysFenced],
-  assign: ["send", "steer", "stop", ...alwaysFenced],
-  takeover: ["send", "steer", "report", "interaction", ...alwaysFenced],
-  handback: alwaysFenced,
-  fork: [],
-  report: ["send", "report", ...alwaysFenced],
-  resumeQueue: alwaysFenced,
-  answer: ["interaction", ...alwaysFenced],
-  approve: ["interaction", ...alwaysFenced],
-};
-
 describe("session state v1", () => {
-  it("does not allow an unrelated turn update to recover unknown ownership", () => {
+  it("probes unknown ownership instead of exposing retry or waiting for a turn event", () => {
     const state = stateWithRecovery(
       facts({
         execution: { owner: "agentkib", evidence: "unknown" },
@@ -216,317 +207,160 @@ describe("session state v1", () => {
     expect(state.controls.send).toEqual({
       state: "disabled",
       reason: "state-unknown",
-      recoveries: [{ kind: "action", action: "retry" }],
+      recoveries: [{ kind: "automatic", signal: "state-probe" }],
     });
+    expect(state.controls).not.toHaveProperty("reconcile");
   });
 
-  it("falls back to a read retry and surfaces a diagnostic instead of turning missing proof into terminal", () => {
-    const input = facts({
-      turn: rawTurn("outcome-unknown"),
-      unknownCommands: commands(["steer", "send"]),
-      recovery: hints({ receiptUpdates: new Set(["settings"]), turnUpdates: true }),
-      supported: new Set(["send"]),
-    });
-    const outcome = deriveSessionStateWithDiagnostics(input);
-    expect(outcome.state.controls.send).toEqual({
+  it("reports missing takeover recovery and only announces receipt settlement once it is scheduled", () => {
+    const input = {
+      ...enabledFacts("takeover"),
+      unknownCommands: commands(["unclassified"], "unknown"),
+    };
+    const { state, missingRecovery } = deriveSessionStateWithDiagnostics(input);
+    expect(state.controls.takeover).toEqual({
       state: "disabled",
-      reason: "state-unknown",
-      recoveries: [{ kind: "action", action: "retry" }],
+      reason: "command-outcome-unknown",
+      recoveries: [{ kind: "automatic", signal: "state-probe" }],
     });
-    expect(outcome.missingRecovery).toEqual([
-      { control: "send", reason: "command-outcome-unknown" },
-    ]);
-    expect(outcome.state.controls.reconcile).toEqual({ state: "hidden" });
-    assert.throws(() => stateWithRecovery(input), /command-outcome-unknown/);
+    expect(missingRecovery).toContainEqual({
+      control: "takeover",
+      reason: "command-outcome-unknown",
+    });
+    expect(
+      deriveSessionState({ ...input, recovery: hints({ automaticReconcile: true }) }).controls
+        .takeover,
+    ).toMatchObject({ recoveries: [{ kind: "automatic", signal: "receipt-reconciled" }] });
   });
 
-  it("fences each command type in both directions and only blocks the same report", () => {
-    for (const [control, blocked] of Object.entries(expectedFences) as Array<
-      [Exclude<SessionControl, "reconcile" | "endProcess">, readonly SessionUnknownCommandKind[]]
-    >) {
+  it("guards the writer's lease and leaves ordinary pending receipts out of control admission", () => {
+    for (const control of controls) {
       const base = enabledFacts(control);
       assert.equal(deriveSessionState(base).controls[control].state, "enabled", control);
       for (const kind of kinds) {
         const state = deriveSessionState({
           ...base,
-          reportRequestId: "request-0",
           unknownCommands: commands([kind], control === "takeover" ? "terminal" : "agentkib"),
         });
+        const guarded =
+          kind === "lease" ||
+          (kind === "unclassified" && (control === "handback" || control === "takeover"));
         assert.equal(
           state.controls[control].state,
-          blocked.includes(kind) ? "disabled" : "enabled",
+          guarded ? "disabled" : "enabled",
           control + ":" + kind,
         );
       }
     }
-    expect(
-      deriveSessionState(
-        facts({
-          reportRequestId: "different",
-          unknownCommands: commands(["report"]),
-        }),
-      ).controls.report.state,
-    ).toBe("enabled");
   });
 
-  it("only fences an orphaned settings receipt while a writer may remain", () => {
-    const base = facts({ unknownCommands: commands(["settings"]) });
-    const live = deriveSessionState(base);
-    expect(live.controls.settings.state).toBe("disabled");
-    expect(live.controls.send.state).toBe("enabled");
-    expect(live.controls.assign.state).toBe("enabled");
-    expect(live.controls.handback.state).toBe("enabled");
-    const cold = deriveSessionState({ ...base, managedWriter: "absent" });
-    expect(cold.controls.settings.state).toBe("enabled");
-    expect(cold.controls.reconcile.state).toBe("enabled");
-  });
-
-  it("exposes the host's ongoing reconciliation without extending command fences", () => {
-    const state = deriveSessionState(
-      facts({
-        unknownCommands: commands(["settings"]),
-        reconciliation: { phase: "reconciling" },
-        recovery: hints({ canEndProcess: true, canFork: true }),
-      }),
-    );
-    expect(state.reconciliation).toEqual({ phase: "reconciling" });
-    const wait = [{ kind: "automatic", signal: "reconcile-ready" }];
-    for (const control of ["reconcile", "endProcess", "fork"] as const)
-      expect(state.controls[control]).toEqual({
-        state: "disabled",
-        reason: "reconciling",
-        recoveries: wait,
-      });
-    expect(state.controls.settings).toEqual({
-      state: "disabled",
-      reason: "command-outcome-unknown",
-      recoveries: wait,
-    });
-    expect(state.controls.send.state).toBe("enabled");
-    expect(state.controls.assign.state).toBe("enabled");
-    expect(parseSessionState(state)).toEqual(state);
-  });
-
-  it.each(["desktop", "remote"] as const)(
-    "projects independently authorized writer recovery actions on %s",
-    (surface) => {
-      const base = facts({
-        surface,
-        managedWriter: "cleanup-unconfirmed",
-        turn: rawTurn("outcome-unknown"),
-        reconciliation: { phase: "reconcile-failed", reason: "writer-unconfirmed" },
-        recovery: hints({ canEndProcess: true, canFork: true }),
-      });
-      const full = deriveSessionState(base);
-      expect(full.reconciliation).toEqual(base.reconciliation);
-      expect(full.controls.endProcess.state).toBe("enabled");
-      expect(full.controls.fork.state).toBe("enabled");
-      expect(full.controls.send).toEqual({
-        state: "disabled",
-        reason: "writer-unconfirmed",
-        recoveries: [
-          { kind: "action", action: "end-process" },
-          { kind: "action", action: "fork" },
-        ],
-      });
-      expect(parseSessionState(full)).toEqual(full);
-
-      const forkOnly = deriveSessionState({
-        ...base,
-        recovery: hints({ canFork: true }),
-      });
-      expect(forkOnly.controls.endProcess).toMatchObject({
-        state: "disabled",
-        reason: "not-applicable",
-      });
-      expect(forkOnly.controls.send).toMatchObject({
-        recoveries: [{ kind: "action", action: "fork" }],
-      });
-      const endOnly = deriveSessionState({
-        ...base,
-        permitted: new Set(controls.filter((control) => control !== "fork")),
-      });
-      expect(endOnly.controls.fork).toMatchObject({
-        state: "disabled",
-        reason: "permission-denied",
-      });
-      expect(endOnly.controls.send).toMatchObject({
-        recoveries: [{ kind: "action", action: "end-process" }],
-      });
+  it.each([undefined, null, { phase: "reconciling" }, { phase: "unconfirmed" }] as const)(
+    "projects receipt activity without changing the current writer's controls (%j)",
+    (reconciliation) => {
+      const base = facts({ reconciliation, turn: rawTurn("outcome-unknown") });
+      for (const managedWriter of ["absent", "live"] as const) {
+        const current = { ...base, managedWriter };
+        const outcome = deriveSessionState({
+          ...current,
+          unknownCommands: commands(["steer", "settings"]),
+        });
+        if (reconciliation === undefined) expect(outcome).not.toHaveProperty("reconciliation");
+        else expect(outcome.reconciliation).toEqual(reconciliation);
+        for (const control of ["send", "settings", "assign"] as const)
+          expect(outcome.controls[control]).toEqual({ state: "enabled" });
+        expect(outcome.turn.phase).toBe("outcome-unknown");
+        expect(outcome.controls.fork.state).toBe("disabled");
+        expect(outcome.controls.endProcess.state).toBe("disabled");
+        expect(parseSessionState(outcome)).toEqual(outcome);
+      }
     },
   );
 
-  it.each([false, true])(
-    "keeps the original primary recovery on failure (automatic=%s)",
-    (automaticReconcile) => {
-      const base = facts({
-        managedWriter: "absent",
-        turn: rawTurn("outcome-unknown"),
-        recovery: hints({ automaticReconcile, canFork: true }),
-      });
-      const primary = automaticReconcile
-        ? { kind: "automatic", signal: "receipt-reconciled" }
-        : { kind: "action", action: "reconcile" };
-      expect(deriveSessionState(base).controls.send).toMatchObject({ recoveries: [primary] });
-      const { state, missingRecovery } = deriveSessionStateWithDiagnostics({
-        ...base,
-        reconciliation: { phase: "reconcile-failed", reason: "outcome-unknown" },
-      });
-      expect(missingRecovery).toEqual([]);
-      expect(state.controls.send).toMatchObject({
-        reason: "outcome-unknown",
-        recoveries: [primary],
-      });
-      expect(state.controls.endProcess).toMatchObject({ state: "disabled" });
-      expect(state.controls.fork).toEqual({ state: "enabled" });
-      expect(parseSessionState(state)).toEqual(state);
-    },
-  );
-
-  it.each(["desktop", "remote"] as const)(
-    "keeps a contested lease's recovery when the saved reconciliation reason names a writer on %s",
-    (surface) => {
-      const input = facts({
-        surface,
-        execution: { owner: "external", evidence: "live" },
-        managedWriter: "absent",
-        recovery: hints({ ownershipUpdates: true, canFork: true }),
-      });
-      const primary =
-        surface === "desktop"
-          ? { kind: "action", action: "handback" }
-          : { kind: "automatic", signal: "ownership-change" };
-      const blocked = {
-        state: "disabled",
-        reason: "lease-contested",
-        recoveries: [primary],
-      };
-      expect(stateWithRecovery(input).controls.send).toEqual(blocked);
-
-      const reconciliation = { phase: "reconcile-failed", reason: "writer-unconfirmed" } as const;
-      const forkOnly = stateWithRecovery({ ...input, reconciliation });
-      expect(forkOnly.controls.endProcess).toMatchObject({ state: "disabled" });
-      expect(forkOnly.controls.fork).toEqual({ state: "enabled" });
-      expect(forkOnly.controls.send).toEqual(blocked);
-
-      const both = stateWithRecovery({
-        ...input,
-        managedWriter: "live",
-        reconciliation,
-        recovery: hints({ ownershipUpdates: true, canEndProcess: true, canFork: true }),
-      });
-      expect(both.lease).toMatchObject({ reason: "contested" });
-      expect(both.controls.endProcess).toMatchObject({ state: "disabled", reason: "not-applicable" });
-      expect(both.controls.fork).toEqual({ state: "enabled" });
-      expect(both.controls.send).toEqual(blocked);
-      expect(parseSessionState(both)).toEqual(both);
-    },
-  );
-
-  it("keeps the primary read retry when the session facts are still unknown", () => {
+  it("uses the no-writer admission path even when the previous turn's result is unknown", () => {
     const base = facts({
-      execution: { owner: "unknown", evidence: "unknown" },
-      reachability: "unknown",
-      recovery: hints({ canFork: true }),
-    });
-    const primary = { kind: "action", action: "retry" };
-    expect(deriveSessionState(base).controls.send).toMatchObject({
-      reason: "state-unknown",
-      recoveries: [primary],
-    });
-    const { state, missingRecovery } = deriveSessionStateWithDiagnostics({
-      ...base,
-      reconciliation: { phase: "reconcile-failed", reason: "state-unknown" },
-    });
-    expect(missingRecovery).toEqual([]);
-    expect(state.controls.send).toMatchObject({
-      reason: "state-unknown",
-      recoveries: [primary],
-    });
-    expect(parseSessionState(state)).toEqual(state);
-  });
-
-  it("requires verified writer absence to allow reconciliation and returns the correct recovery", () => {
-    const base = facts({ turn: rawTurn("outcome-unknown"), unknownCommands: commands(["steer"]) });
-    const absent = deriveSessionState({ ...base, managedWriter: "absent" });
-    expect(absent.controls.reconcile.state).toBe("enabled");
-    expect(absent.controls.send).toMatchObject({
-      reason: "outcome-unknown",
-      recoveries: [{ kind: "action", action: "reconcile" }],
-    });
-    expect(absent.controls.handback.state).toBe("enabled");
-    const automatic = deriveSessionState({
-      ...base,
+      execution: { owner: "none", evidence: "live" },
+      managedRecord: "none",
       managedWriter: "absent",
-      recovery: hints({ automaticReconcile: true }),
+      canActivate: true,
     });
-    expect(automatic.controls.send).toMatchObject({
-      recoveries: [{ kind: "automatic", signal: "receipt-reconciled" }],
-    });
-    const unverified = deriveSessionState({
+    const open = deriveSessionState({
       ...base,
-      managedWriter: "absent",
-      execution: { owner: "agentkib", evidence: "inferred" },
-      permitted: new Set(["reconcile", "send"]),
+      turn: rawTurn("outcome-unknown"),
+      unknownCommands: commands(["send"]),
+      reconciliation: { phase: "unconfirmed" },
     });
-    expect(unverified.controls.reconcile.state).toBe("disabled");
-    expect(unverified.controls.send).toMatchObject({
-      recoveries: [{ kind: "action", action: "retry" }],
-    });
-    expect(
-      deriveSessionState({
-        ...base,
-        managedWriter: "cleanup-unconfirmed",
-        recovery: hints({ canEndProcess: true, canFork: true }),
-      }).controls.send,
-    ).toMatchObject({
-      reason: "writer-unconfirmed",
-      recoveries: [
-        { kind: "action", action: "end-process" },
-        { kind: "action", action: "fork" },
-      ],
-    });
+    expect(open.controls.send).toEqual({ state: "enabled" });
+    expect(open.controls.takeover).toEqual({ state: "enabled" });
+    expect(open.controls.settings).toEqual({ state: "enabled" });
+    expect(open.turn.phase).toBe("outcome-unknown");
+    expect(open.controls.assign).toMatchObject({ reason: "activation-required" });
   });
 
   it.each(["desktop", "remote"] as const)(
-    "keeps the original takeover terminal but allows an authorized, verified fork on %s",
+    "offers a verified fork independently of process recovery after a workspace mismatch on %s",
     (surface) => {
-      const base = { ...enabledFacts("takeover"), surface, handover: "wrong-workspace" } as const;
-      const forkable = { ...base, recovery: hints({ canFork: true }) };
-      const state = deriveSessionState(forkable);
+      const base = {
+        ...enabledFacts("takeover"),
+        surface,
+        handover: "wrong-workspace",
+        recovery: hints({ canEndProcess: true, canFork: true }),
+      } as const;
       const mismatch = {
         state: "disabled",
         reason: "handover-workspace-mismatch",
         recoveries: [{ kind: "terminal" }, { kind: "action", action: "fork" }],
       };
+      const state = deriveSessionState(base);
       expect(state.controls.takeover).toEqual(mismatch);
       expect(state.controls.send.state).toBe("enabled");
       expect(state.controls.fork.state).toBe("enabled");
+      expect(state.controls.endProcess.state).toBe("disabled");
       expect(parseSessionState(state)).toEqual(state);
 
       const disconnected = deriveSessionState({
-        ...forkable,
+        ...base,
         execution: { owner: "none", evidence: "live" },
         terminalConnection: "none",
       });
       expect(disconnected.controls.send).toEqual(mismatch);
       expect(disconnected.controls.fork.state).toBe("enabled");
       expect(parseSessionState(disconnected)).toEqual(disconnected);
+    },
+  );
 
-      for (const blocked of [
-        deriveSessionState(base),
-        deriveSessionState({
-          ...forkable,
-          permitted: new Set(controls.filter((control) => control !== "fork")),
-        }),
-      ]) {
-        expect(blocked.controls.fork.state).toBe("disabled");
-        expect(blocked.controls.takeover).toEqual({
-          ...mismatch,
-          recoveries: [{ kind: "terminal" }],
-        });
-        expect(parseSessionState(blocked)).toEqual(blocked);
-      }
+  it.each(["desktop", "remote"] as const)(
+    "keeps fresh controls available beside historical receipts on %s",
+    (surface) => {
+      const base = facts({
+        surface,
+        managedWriter: "absent",
+        turn: rawTurn("outcome-unknown"),
+        recovery: hints({ automaticReconcile: true, canEndProcess: true, canFork: true }),
+      });
+      const historical = stateWithRecovery({
+        ...base,
+        unknownCommands: commands(
+          kinds.filter((kind) => kind !== "lease" && kind !== "unclassified"),
+        ),
+      });
+      expect(historical.turn.phase).toBe("outcome-unknown");
+      for (const control of ["send", "settings", "assign"] as const)
+        expect(historical.controls[control]).toEqual({ state: "enabled" });
+      expect(historical.controls.fork.state).toBe("disabled");
+      expect(historical.controls.endProcess.state).toBe("disabled");
+      expect(historical.controls.stop).toMatchObject({ reason: "no-active-turn" });
+      expect(historical.controls.approve).toMatchObject({ reason: "not-applicable" });
+      expect(parseSessionState(historical)).toEqual(historical);
+
+      const transfer = stateWithRecovery({
+        ...base,
+        recovery: hints({ leaseUpdates: true, automaticReconcile: true }),
+        unknownCommands: commands(["lease"]),
+      });
+      expect(transfer.controls.send).toMatchObject({
+        reason: "lease-pending",
+        recoveries: [{ kind: "automatic", signal: "lease-change" }],
+      });
     },
   );
 
@@ -536,7 +370,7 @@ describe("session state v1", () => {
       ["needs-settings", hints(), { kind: "action", action: "configure-handover" }],
       [
         "awaiting-report",
-        hints({ receiptUpdates: new Set(["report"]) }),
+        hints({ automaticReconcile: true }),
         { kind: "automatic", signal: "receipt-reconciled" },
       ],
       [
@@ -614,7 +448,7 @@ describe("session state v1", () => {
       state: "disabled",
       reason: "state-unknown",
       detail: REMOTE_ERROR_CODES.workerProbeFailed,
-      recoveries: [{ kind: "action", action: "retry" }],
+      recoveries: [{ kind: "automatic", signal: "state-probe" }],
     });
     expect(deriveSessionState(facts({ projectAgentToolsReady: false })).controls.assign.state).toBe(
       "enabled",
@@ -776,7 +610,7 @@ describe("session state v1", () => {
     ])
       expect(classifySessionCommand(operation, scope).kind).toBe(kind);
     expect(classifySessionCommand("queue-add", { ...scope, side: "terminal" }).kind).toBe("steer");
-    expect(classifySessionCommand("queue-add", scope).kind).toBe("unclassified");
+    expect(classifySessionCommand("queue-add", scope).kind).toBe("other");
   });
 
   it.each(["desktop", "remote"] as const)(
@@ -810,16 +644,16 @@ describe("session state v1", () => {
                       managedRecord === "held" && owner === "terminal" && level === "live",
                     recovery: hints({
                       // These are the events the owner, lease and ledger observers deliver.
-                      ownershipUpdates:
-                        owner === "external" || owner === "terminal" || owner === "native-app",
+                      automaticReconcile: true,
+                      ownershipUpdates: true,
                       leaseUpdates:
                         unknownCommands.knowledge === "known" &&
                         unknownCommands.entries.some(({ kind }) => kind === "lease"),
-                      turnUpdates: phase !== "idle" && phase !== "unknown",
+                      turnUpdates: phase !== "idle",
                       receiptUpdates: new Set(
                         unknownCommands.knowledge === "known"
                           ? ["turn", ...unknownCommands.entries.map(({ kind }) => kind)]
-                          : [],
+                          : ["ledger"],
                       ),
                     }),
                   }),

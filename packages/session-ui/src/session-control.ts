@@ -187,11 +187,13 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
   keepOutcomeDraft: (
+    sessionId: string,
     requestId: string,
     scope: string,
-    text: string,
+    text?: string,
     payload?: OutcomeDraftPayload,
   ) => void;
+  detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
@@ -239,6 +241,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   verifyCapabilities,
   blocksOutcome,
   keepOutcomeDraft,
+  detachOutcomeDraft,
   setBusy,
   setNotice,
   setControlReady,
@@ -417,16 +420,22 @@ export function createSessionControl<Pending extends SessionControlPending>({
           activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
           rememberPending(scope, { requestId, sessionId: id, kind });
           if (kind === "send")
-            keepOutcomeDraft(requestId, scope, command ?? (message || text), {
-              attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
-              resourceIds: extra?.resourceIds ? [...extra.resourceIds] : [],
-              historyReferenceKeys:
-                command === undefined && prompt === undefined
-                  ? historyReferencesValue.current.map((item) =>
-                      historyReferenceKey(item.reference),
-                    )
-                  : [],
-            });
+            keepOutcomeDraft(
+              id,
+              requestId,
+              scope,
+              command === undefined ? message || text : undefined,
+              {
+                attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
+                resourceIds: extra?.resourceIds ? [...extra.resourceIds] : [],
+                historyReferenceKeys:
+                  command === undefined && prompt === undefined
+                    ? historyReferencesValue.current.map((item) =>
+                        historyReferenceKey(item.reference),
+                      )
+                    : [],
+              },
+            );
           durablePending.current = readPending(scope);
         } catch {
           throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
@@ -529,7 +538,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
             await refresh();
           } else {
             setNotice("uncertain", undefined, kind);
-            if (scope && kind === "send" && command === undefined) setMessage("");
+            if (scope && kind === "send" && command === undefined)
+              detachOutcomeDraft(id, requestId);
             await refresh();
           }
         }

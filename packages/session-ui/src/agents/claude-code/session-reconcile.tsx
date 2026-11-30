@@ -56,9 +56,30 @@ function executionLeaseReason(execution: unknown): string | undefined {
   return typeof lease?.reason === "string" ? lease.reason : undefined;
 }
 
+export type HostReconciliationPhase = "reconciling" | "unconfirmed";
+
+/**
+ * Projects host-observed reconciliation phase from negotiated `live.state.reconciliation`
+ * (authoritative when present, including explicit `null`) or top-level `live.reconciliation`.
+ */
+export function hostReconciliationPhase(live: Live | undefined): HostReconciliationPhase | null {
+  if (!live) return null;
+  const source =
+    live.state && "reconciliation" in live.state && live.state.reconciliation !== undefined
+      ? live.state.reconciliation
+      : live.reconciliation;
+  if (!source || typeof source !== "object") return null;
+  const phase = (source as { phase?: unknown }).phase;
+  if (phase === "reconciling") return "reconciling";
+  if (phase === "unconfirmed" || phase === "reconcile-failed") return "unconfirmed";
+  return null;
+}
+
 /**
  * D7b / U118: End-process and recovery-fork controls belong strictly to physical
  * owned-child blockage (`writer-unconfirmed`), never ordinary outcome-unknown states.
+ * When current live session state carries an authoritative lease projection, trust it
+ * over stale capabilities or top-level execution fields for the same session.
  */
 export function isWriterUnconfirmed(
   live: Live | undefined,
@@ -67,9 +88,12 @@ export function isWriterUnconfirmed(
 ): boolean {
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const selectedCaps = capabilities?.sessionId === sessionId ? capabilities : undefined;
+  const liveLease = selectedLive?.state?.lease;
+  if (liveLease) {
+    return liveLease.reason === "writer-unconfirmed";
+  }
   const sendControl = selectedLive?.state?.controls?.send;
   return (
-    selectedLive?.state?.lease?.reason === "writer-unconfirmed" ||
     selectedLive?.state?.turn?.cause === "writer-unconfirmed" ||
     (sendControl?.state === "disabled" && sendControl.reason === "writer-unconfirmed") ||
     executionLeaseReason(selectedLive?.execution) === "writer-unconfirmed" ||
@@ -122,7 +146,10 @@ export function ClaudeSessionReconcile({
   const [failure, setFailure] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
-  const showChecking = useDelayedBusy(checking);
+  const writerBlocked = scope === undefined && isWriterUnconfirmed(live, capabilities, sessionId);
+  const hostReconciling =
+    visible && !writerBlocked && hostReconciliationPhase(live) === "reconciling";
+  const showChecking = useDelayedBusy(checking || hostReconciling);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -130,13 +157,13 @@ export function ClaudeSessionReconcile({
     };
   }, []);
   if (!visible) return null;
+  if (hostReconciling && !checking && !showChecking) return null;
   const canRefresh = access.status === "approved";
   const feature =
     capabilities?.sessionId === sessionId &&
     (scope !== undefined || capabilities.executionMode === "claude-managed")
       ? capabilities.features.reconcile
       : undefined;
-  const writerBlocked = scope === undefined && isWriterUnconfirmed(live, capabilities, sessionId);
   const canEnd =
     writerBlocked &&
     canRefresh &&
@@ -236,7 +263,8 @@ export function ClaudeSessionReconcile({
       tone={tone}
       label={status}
       scope={slotScope}
-      busy={checking}
+      busy={checking || hostReconciling}
+      busyImmediate={showChecking}
       actions={actions}
     />
   );

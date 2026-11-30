@@ -26,6 +26,13 @@ import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
+import { historyReferenceKey } from "./conversation/history/history-reference-model";
+
+export interface OutcomeDraftPayload {
+  attachmentIds: readonly string[];
+  resourceIds: readonly string[];
+  historyReferenceKeys: readonly string[];
+}
 
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
@@ -179,7 +186,12 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
-  keepOutcomeDraft: (requestId: string, scope: string, text: string) => void;
+  keepOutcomeDraft: (
+    requestId: string,
+    scope: string,
+    text: string,
+    payload?: OutcomeDraftPayload,
+  ) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
@@ -404,7 +416,17 @@ export function createSessionControl<Pending extends SessionControlPending>({
           if (!scope) throw new Error("missing_device_scope");
           activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
           rememberPending(scope, { requestId, sessionId: id, kind });
-          if (kind === "send") keepOutcomeDraft(requestId, scope, command ?? (message || text));
+          if (kind === "send")
+            keepOutcomeDraft(requestId, scope, command ?? (message || text), {
+              attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
+              resourceIds: extra?.resourceIds ? [...extra.resourceIds] : [],
+              historyReferenceKeys:
+                command === undefined && prompt === undefined
+                  ? historyReferencesValue.current.map((item) =>
+                      historyReferenceKey(item.reference),
+                    )
+                  : [],
+            });
           durablePending.current = readPending(scope);
         } catch {
           throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");

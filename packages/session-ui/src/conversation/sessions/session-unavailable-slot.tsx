@@ -9,7 +9,10 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
-import { ClaudeSessionReconcile } from "../../agents/claude-code/session-reconcile";
+import {
+  ClaudeSessionReconcile,
+  hostReconciliationPhase,
+} from "../../agents/claude-code/session-reconcile";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { useDelayedBusy } from "../../delayed-busy";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
@@ -225,6 +228,28 @@ export function SessionUnavailableSlot({
     !pendingSendSettled;
   // U44 + D7b: Keep Slot B silent for <300ms after auto-reconciliation begins.
   const showCheckingPendingSend = useDelayedBusy(checkingPendingSend);
+  const hostPhase = hostReconciliationPhase(selectedLive);
+  const hostReconcileActive =
+    !turnNeedsReconcile &&
+    !queueNeedsReconcile &&
+    !queuePaused &&
+    !codexUnavailable &&
+    !pendingSendOutcome &&
+    !showNotDispatched &&
+    hostPhase !== null;
+  const [hostReconcileShownFor, setHostReconcileShownFor] = useState<string>();
+  if (
+    hostReconcileShownFor !== undefined &&
+    (!hostReconcileActive || hostReconcileShownFor !== sessionId)
+  ) {
+    setHostReconcileShownFor(undefined);
+  }
+  useEffect(() => {
+    if (!hostReconcileActive) return;
+    const timer = setTimeout(() => setHostReconcileShownFor(sessionId), 300);
+    return () => clearTimeout(timer);
+  }, [hostReconcileActive, sessionId]);
+  const showHostReconciliation = hostReconcileActive && hostReconcileShownFor === sessionId;
 
   const [resuming, setResuming] = useState(false);
   const [resumeFailedRevision, setResumeFailedRevision] = useState<string>();
@@ -412,6 +437,23 @@ export function SessionUnavailableSlot({
         }
       />
     );
+  }
+
+  if (hostReconcileActive) {
+    if (!showHostReconciliation) return null;
+    if (hostPhase === "reconciling") {
+      return (
+        <SessionStatusSlot
+          slot="B"
+          tone="blue"
+          label={copy.checking}
+          busy
+          busyImmediate
+          actions={[]}
+        />
+      );
+    }
+    return <SessionStatusSlot slot="B" tone="amber" label={copy.outcomeUnconfirmed} actions={[]} />;
   }
 
   if (showUncertain) {

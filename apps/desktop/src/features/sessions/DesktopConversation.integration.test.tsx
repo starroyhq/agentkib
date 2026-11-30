@@ -1443,6 +1443,114 @@ describe("desktop embedded conversation", () => {
       }
     });
 
+    it("keeps draft B text and screenshot intact when a delayed receipt for earlier request A settles as accepted", async () => {
+      const createObjectURL = vi.fn((file: Blob) => `blob:${(file as File).name}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "idle",
+          sendEnabled: true,
+        };
+        let reqA: string | undefined;
+        let acceptA = false;
+        await open(initial, "zh-CN", false, ({ bridge }) => {
+          const original = vi.mocked(bridge.request).getMockImplementation()!;
+          vi.mocked(bridge.upload).mockImplementation(async () => ({
+            status: 200,
+            body: {
+              id: "att-b",
+              name: "b.png",
+              mime: "image/png",
+              size: 3,
+              version: "v1",
+            },
+          }));
+          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+            if (path.split("?")[0] === "access") {
+              const res = await original(path, body);
+              const resBody = res.body as { device?: Record<string, unknown> };
+              return {
+                ...res,
+                body: {
+                  ...resBody,
+                  device: { ...(resBody.device ?? {}), attachments: true },
+                },
+              };
+            }
+            if (path.startsWith("managed/capabilities")) {
+              const res = await original(path, body);
+              const resBody = res.body as { features?: Record<string, unknown> };
+              return {
+                ...res,
+                body: {
+                  ...resBody,
+                  features: {
+                    ...(resBody.features ?? {}),
+                    attachments: { available: true },
+                  },
+                },
+              };
+            }
+            if (path === "send") {
+              const payload = body as { requestId?: string };
+              reqA = payload.requestId;
+              return { status: 504, body: { error: "outcome_unknown" } };
+            }
+            if (reqA && path === `requests/${reqA}`) {
+              return acceptA
+                ? {
+                    status: 200,
+                    body: {
+                      found: true,
+                      requestId: reqA,
+                      sessionId: initial.sessionId,
+                      operation: "send",
+                      status: "accepted",
+                      ack: { accepted: true, requestId: reqA, sessionId: initial.sessionId },
+                    },
+                  }
+                : { status: 200, body: { found: false } };
+            }
+            return original(path, body);
+          });
+        });
+
+        // Send draft A and receive 504 (outcome unknown).
+        const input = screen.getByRole("textbox");
+        fireEvent.change(input, { target: { value: "Draft A" } });
+        fireEvent.click(screen.getByRole("button", { name: "发送" }));
+        await waitFor(() => expect(reqA).toBeTruthy());
+
+        // User writes draft B and attaches screenshot b.png while A is still unresolved.
+        fireEvent.change(input, { target: { value: "Draft B" } });
+        const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+        expect(fileInput).not.toBeNull();
+        fireEvent.change(fileInput, {
+          target: { files: [new File(["bbb"], "b.png", { type: "image/png" })] },
+        });
+        expect(await screen.findByRole("button", { name: "预览附件: b.png" })).toBeVisible();
+
+        // Delayed receipt for A now settles as accepted on the next automatic poll.
+        acceptA = true;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+
+        // B's draft text and screenshot preview must remain intact after A settles.
+        expect(screen.getByRole("textbox")).toHaveValue("Draft B");
+        const previewB = screen.getByRole("button", { name: "预览附件: b.png" });
+        expect(previewB).toBeVisible();
+        expect(previewB.querySelector("img")).toHaveAttribute("src", "blob:b.png");
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+
     it.each([undefined, false])(
       "does not release an old or unavailable Claude terminal handover (%s)",
       async (available) => {
@@ -1512,44 +1620,116 @@ describe("desktop embedded conversation", () => {
       expect(release).not.toHaveBeenCalled();
     });
 
-    it("checks only the original receipt when the return to terminal response is lost", async () => {
-      const release = vi.fn(async (_body: ManagedActionBody) => ({
-        status: 504,
-        body: { error: "outcome_unknown", controlOutcome: "unknown" },
-      }));
-      let correct = false;
-      const receipt = vi.fn(async () => {
-        const { sessionId, requestId, expectedRevision } = release.mock.calls[0]![0];
-        return {
-          status: 200,
-          body: {
-            found: true,
-            requestId,
-            sessionId,
-            operation: "release",
-            executionMode: "claude-managed",
-            runtimeBootId: "runtime",
-            expectedRevision: correct ? expectedRevision : 6,
-            status: "accepted",
-            completionObserved: false,
-            ack: { accepted: true, completed: true, requestId, sessionId },
-          },
+    it("automatically reconciles only the original receipt without a manual check button when return to terminal response is lost", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const release = vi.fn(async (_body: ManagedActionBody) => ({
+          status: 504,
+          body: { error: "outcome_unknown", controlOutcome: "unknown" },
+        }));
+        let correct = false;
+        const receipt = vi.fn(async () => {
+          const { sessionId, requestId, expectedRevision } = release.mock.calls[0]![0];
+          return {
+            status: 200,
+            body: {
+              found: true,
+              requestId,
+              sessionId,
+              operation: "release",
+              executionMode: "claude-managed",
+              runtimeBootId: "runtime",
+              expectedRevision: correct ? expectedRevision : 6,
+              status: "accepted",
+              completionObserved: false,
+              ack: { accepted: true, completed: true, requestId, sessionId },
+            },
+          };
+        });
+        await returnToTerminal(true, release, receipt);
+        fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
+
+        // No manual check button; automatic receipt check runs for the original request ID.
+        await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
+        expect(screen.getByText("交还结果未确认")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "核对交还结果" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
+        expect(release).toHaveBeenCalledTimes(1);
+
+        // Next automatic poll confirms the original request without re-sending release.
+        correct = true;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_000);
+        });
+        expect(await screen.findByText("已交还终端")).toBeVisible();
+        const path = `requests/${release.mock.calls[0]![0].requestId}`;
+        expect(receipt.mock.calls).toEqual([[path], [path]]);
+        expect(release).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("projects host idle reconciliation phases in Slot B on cold open while keeping composer controls enabled and omitting retry without the original draft", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const unconfirmedReconciliation = {
+          phase: "unconfirmed",
+        } as unknown as NonNullable<Live["reconciliation"]>;
+        const initial: Live = {
+          ...live(),
+          status: "idle",
+          sendEnabled: true,
+          reconciliation: { phase: "reconciling" },
         };
-      });
-      await returnToTerminal(true, release, receipt);
-      fireEvent.click(await screen.findByRole("button", { name: "交还终端" }));
-      const check = await screen.findByRole("button", { name: "核对交还结果" });
-      await waitFor(() => expect(check).toBeEnabled());
-      expect(receipt).not.toHaveBeenCalled();
-      await act(async () => fireEvent.click(check));
-      expect(screen.getByText("交还结果未确认")).toBeVisible();
-      expect(release).toHaveBeenCalledTimes(1);
-      correct = true;
-      await act(async () => fireEvent.click(check));
-      expect(await screen.findByText("已交还终端")).toBeVisible();
-      const path = `requests/${release.mock.calls[0]![0].requestId}`;
-      expect(receipt.mock.calls).toEqual([[path], [path]]);
-      expect(release).toHaveBeenCalledTimes(1);
+        const { patch } = await open(initial, "zh-CN", false);
+
+        // Controls stay enabled immediately and no Retry button appears on a cold-opened peer.
+        const input = screen.getByRole("textbox");
+        expect(input).toBeEnabled();
+        fireEvent.change(input, { target: { value: "Peer can still type" } });
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+
+        // Silent before 300ms, then shows 核对中 at 300ms with zero buttons in Slot B.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(150);
+        });
+        expect(screen.getByText("核对中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+
+        // Host transitions idle reconciliation phase -> unconfirmed.
+        act(() => {
+          patch({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: unconfirmedReconciliation,
+          });
+        });
+        expect(await screen.findByText("结果未确认")).toBeVisible();
+        expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+
+        // Host clears reconciliation with null -> Slot B collapses automatically.
+        act(() => {
+          patch({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: null,
+          });
+        });
+        await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
+        expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([

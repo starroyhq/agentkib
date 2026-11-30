@@ -55,7 +55,7 @@ import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { useComposerAttachments } from "../../use-composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
-import { validHistoryMessage } from "../history/history-reference-model";
+import { historyReferenceKey, validHistoryMessage } from "../history/history-reference-model";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -86,7 +86,13 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     canStop: boolean;
-    settledOutcomeDraft?: { sessionId: string; requestId: string };
+    settledOutcomeDraft?: {
+      sessionId: string;
+      requestId: string;
+      attachmentIds?: readonly string[];
+      resourceIds?: readonly string[];
+      historyReferenceKeys?: readonly string[];
+    };
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -328,6 +334,7 @@ export function SessionComposer({
     uploads,
     add,
     remove,
+    removeByIds: removeUploadsByIds,
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
@@ -453,7 +460,7 @@ export function SessionComposer({
     discardStartupGoal();
   }, [access?.device?.id, slotsGranted, discardStartupGoal]);
   useEffect(() => {
-    if (!submitted && !pendingAcceptedCleanup.current) return;
+    if (submitPending.current || (!submitted && !pendingAcceptedCleanup.current)) return;
     if (notice === "accepted" && !session.blocksOutcome) {
       pendingAcceptedCleanup.current = false;
       clearUploads();
@@ -468,19 +475,32 @@ export function SessionComposer({
       setSubmitted(false);
     }
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
-  const settledDraftId =
-    session.settledOutcomeDraft?.sessionId === selected
-      ? session.settledOutcomeDraft.requestId
-      : undefined;
+  const settledDraft =
+    session.settledOutcomeDraft?.sessionId === selected ? session.settledOutcomeDraft : undefined;
+  const settledDraftId = settledDraft?.requestId;
   const cleanedDraft = useRef<string | undefined>(undefined);
+  const historyReferencesRef = useRef(historyReferences);
+  historyReferencesRef.current = historyReferences;
   useEffect(() => {
-    if (!settledDraftId || cleanedDraft.current === settledDraftId) return;
+    if (!settledDraft || !settledDraftId || cleanedDraft.current === settledDraftId) return;
     cleanedDraft.current = settledDraftId;
-    clearUploads();
-    setResources([]);
-    setHistoryReferences?.([]);
-    setSubmitted(false);
-  }, [settledDraftId, clearUploads, setHistoryReferences]);
+    if (settledDraft.attachmentIds?.length) {
+      removeUploadsByIds(settledDraft.attachmentIds);
+    }
+    if (settledDraft.resourceIds?.length) {
+      const settledResources = new Set(settledDraft.resourceIds);
+      setResources((items) => {
+        const next = items.filter((item) => !settledResources.has(item.id));
+        return next.length === items.length ? items : next;
+      });
+    }
+    if (settledDraft.historyReferenceKeys?.length && setHistoryReferences) {
+      const settledKeys = new Set(settledDraft.historyReferenceKeys);
+      const current = historyReferencesRef.current;
+      const next = current.filter((item) => !settledKeys.has(historyReferenceKey(item.reference)));
+      if (next.length !== current.length) setHistoryReferences(next);
+    }
+  }, [settledDraft, settledDraftId, removeUploadsByIds, setHistoryReferences]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -1075,23 +1095,25 @@ export function SessionComposer({
         )}
         {planWriteStatus && !session.blocksOutcome?.("settings") && (
           <div
-            role="alert"
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
+            role={settingsNotice?.status === "uncertain" ? "status" : "alert"}
+            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background ${
+              settingsNotice?.status === "uncertain"
+                ? "text-muted-foreground"
+                : "text-destructive-text"
+            }`}
           >
             <span>{planWriteStatus}</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!online || busy}
-              onClick={
-                settingsNotice?.status === "uncertain"
-                  ? () => void session.refresh?.(true)
-                  : changeLimitedPlan
-              }
-            >
-              {settingsNotice?.status === "uncertain" ? layout.reloadDraft : layout.retry}
-            </Button>
+            {settingsNotice?.status === "notDispatched" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!canChangeLimitedPlan}
+                onClick={changeLimitedPlan}
+              >
+                {layout.retry}
+              </Button>
+            )}
           </div>
         )}
         {error && (

@@ -56,6 +56,7 @@ import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
 import { unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
+import * as drafts from "./outcome-drafts";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
@@ -559,13 +560,10 @@ export function useSessionController<Words extends ControllerWords>(
   const durableScope = useRef<string | undefined>(undefined);
   const durablePending = useRef<PendingControl[]>([]);
   const [pendingOutcomes, setPendingOutcomes] = useState<PendingControl[]>([]);
-  const [settledOutcomeDraft, setSettledOutcomeDraft] = useState<{
-    sessionId: string;
-    requestId: string;
-  }>();
+  const [settledOutcomeDraft, setSettledOutcomeDraft] = useState<drafts.SettledOutcomeDraft>();
   const outcomeReads = useRef(new Set<string>());
   const outcomeAbandonments = useRef(new Set<string>());
-  const outcomeDrafts = useRef(new Map<string, { scope: string; text: string }>());
+  const outcomeDrafts = useRef(new Map<string, drafts.OutcomeDraftRecord>());
   const restoredDrafts = useRef(new Map<string, string>());
   const pendingScopeKey =
     access?.status === "approved" && access.device?.id
@@ -580,13 +578,12 @@ export function useSessionController<Words extends ControllerWords>(
         const pending = pendingScopeKey ? readPending(pendingScopeKey) : [];
         durablePending.current = pending;
         setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
-        const active = new Set(pending.map((entry) => entry.requestId));
-        for (const [requestId, draft] of outcomeDrafts.current)
-          if (
-            draft.scope !== pendingScopeKey ||
-            (!active.has(requestId) && !outcomeReads.current.has(requestId))
-          )
-            outcomeDrafts.current.delete(requestId);
+        drafts.pruneOutcomeDrafts(
+          outcomeDrafts.current,
+          pendingScopeKey,
+          pending,
+          outcomeReads.current,
+        );
       } catch {
         // A broken store still fails closed when a command attempts to record its identity.
         setPendingOutcomes([]);
@@ -1111,20 +1108,17 @@ export function useSessionController<Words extends ControllerWords>(
                 reason,
                 source,
               );
-              if (result.status === "accepted" && draft && entry.sessionId) {
-                setSettledOutcomeDraft({ sessionId: entry.sessionId, requestId: entry.requestId });
-                if (messageValue.current === draft.text) {
-                  setMessage("");
-                  setHistoryReferences([]);
-                }
-              }
-              if (
-                result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-                draft &&
-                draft.text &&
-                !messageValue.current
-              )
-                setMessage(draft.text);
+              drafts.applySettledOutcomeDraft(
+                result.status,
+                entry.sessionId,
+                entry.requestId,
+                draft,
+                messageValue.current,
+                historyReferencesValue.current,
+                setSettledOutcomeDraft,
+                setMessage,
+                setHistoryReferences,
+              );
               // A receipt confirms admission, never resolves or removes native approvals.
               if (result.status === "accepted")
                 receipt.current =
@@ -2521,10 +2515,10 @@ export function useSessionController<Words extends ControllerWords>(
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
         rememberPending(scope, { requestId, sessionId: id, kind: action });
         if ((action === "steer" || action === "queue-add") && typeof fields.text === "string")
-          outcomeDrafts.current.set(requestId, {
-            scope,
-            text: messageValue.current || fields.text,
-          });
+          outcomeDrafts.current.set(
+            requestId,
+            drafts.outcomeDraftFromActionFields(scope, messageValue.current || fields.text, fields),
+          );
         durablePending.current = readPending(scope);
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
@@ -2626,8 +2620,8 @@ export function useSessionController<Words extends ControllerWords>(
     receipt,
     verifyCapabilities,
     blocksOutcome,
-    keepOutcomeDraft: (requestId, scope, text) =>
-      outcomeDrafts.current.set(requestId, { scope, text }),
+    keepOutcomeDraft: (requestId, scope, text, payload) =>
+      outcomeDrafts.current.set(requestId, drafts.createOutcomeDraftRecord(scope, text, payload)),
     setBusy,
     setNotice,
     setControlReady,

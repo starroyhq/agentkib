@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Access, Live, SessionCapabilities, WebClient } from "@agentkib/web-client";
+type SessionState = NonNullable<Live["state"]>;
 import {
   isCodexFollowerUnavailable,
   latestSessionSchedule,
@@ -47,6 +48,38 @@ const baseLive = (overrides: Partial<Live> = {}): Live => ({
   stopEnabled: false,
   revision: 3,
   approvals: [],
+  ...overrides,
+});
+
+const baseSessionState = (overrides: Partial<SessionState> = {}): SessionState => ({
+  version: 1,
+  revision: 7,
+  execution: { owner: "agentkib", evidence: "inferred" },
+  turn: { phase: "outcome-unknown", turnId: null, cause: "writer-unconfirmed" },
+  unknownCommands: { knowledge: "known", kinds: [] },
+  controls: {
+    send: { state: "enabled" },
+    stop: { state: "hidden" },
+    settings: { state: "enabled" },
+    assign: { state: "hidden" },
+    takeover: { state: "hidden" },
+    steer: { state: "hidden" },
+    queue: { state: "hidden" },
+    handback: { state: "hidden" },
+    reconcile: { state: "hidden" },
+    resumeQueue: { state: "hidden" },
+    report: { state: "hidden" },
+    approve: { state: "hidden" },
+    answer: { state: "hidden" },
+    endProcess: { state: "hidden" },
+    fork: { state: "hidden" },
+  },
+  role: { kind: "none" },
+  read: { status: "read", canAcknowledge: false },
+  lease: { state: "held", reason: "writer-unconfirmed" },
+  queue: { state: "running", reason: null },
+  modelEntry: "agentkib",
+  projectAgentToolsReady: null,
   ...overrides,
 });
 
@@ -529,20 +562,16 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
 
-    // writer-unconfirmed with missing process identity keeps End process visible and disabled in place (U16).
-    const writerLive = {
-      ...baseLive({
-        status: "outcome-unknown",
-        reason: "Claude process cleanup unconfirmed",
-        revision: 7,
-      }),
-      execution: {
-        owner: null,
-        observed: false,
-        confidence: "unknown",
+    // writer-unconfirmed projected through state.lease.reason with missing process identity
+    // keeps End process visible and disabled in place (U16).
+    const writerLive = baseLive({
+      status: "outcome-unknown",
+      reason: "Claude process cleanup unconfirmed",
+      revision: 7,
+      state: baseSessionState({
         lease: { state: "held", reason: "writer-unconfirmed" },
-      },
-    } as unknown as Live;
+      }),
+    });
     view.rerender(
       <SessionUnavailableSlot
         sessionId="s-1"
@@ -834,5 +863,245 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(screen.getByText("未执行")).toBeVisible();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+  });
+
+  it("trusts current live state.lease over stale capabilities for the same session", () => {
+    const managedAction = vi.fn(async () => ({ reconciled: true }));
+    const fork = vi.fn(async () => undefined);
+    const refresh = vi.fn(async () => undefined);
+
+    const staleCaps = {
+      ...baseCaps({
+        features: {
+          reconcile: { available: false, reason: "claude-owner-check-unavailable" },
+          "end-process": { available: true },
+          "recovery-fork": { available: true },
+        },
+      }),
+      execution: {
+        owner: null,
+        observed: false,
+        confidence: "unknown",
+        lease: { state: "held", reason: "writer-unconfirmed" },
+      },
+    } as unknown as SessionCapabilities;
+
+    const view = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          reason: "control-outcome-unconfirmed",
+          revision: 8,
+          state: baseSessionState({
+            revision: 8,
+            turn: { phase: "outcome-unknown", turnId: null, cause: "input-unconfirmed" },
+            lease: { state: "none", reason: null },
+          }),
+        })}
+        capabilities={staleCaps}
+        client={{ managedAction } as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome
+        revision={8}
+        fork={fork}
+        refresh={refresh}
+      />,
+    );
+
+    expect(screen.getByText("结果未确认")).toBeVisible();
+    expect(screen.queryByText("占用中")).not.toBeInTheDocument();
+    expect(screen.queryByText("后台进程")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+
+    // Contested lease (not writer-unconfirmed) also does not trigger owned-process recovery.
+    view.rerender(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          reason: "writer-unconfirmed",
+          revision: 9,
+          state: baseSessionState({
+            revision: 9,
+            lease: { state: "held", reason: "contested" },
+          }),
+        })}
+        capabilities={staleCaps}
+        client={{ managedAction } as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        bannerReconcileOutcome
+        revision={9}
+        fork={fork}
+        refresh={refresh}
+      />,
+    );
+
+    expect(screen.getByText("结果未确认")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "另开分叉继续" })).not.toBeInTheDocument();
+  });
+
+  it("projects host reconciliation.phase on idle snapshots for a cold-opened peer with 300ms delay, live phase updates, and null dismissal", () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(async () => undefined);
+      const client = {} as unknown as WebClient;
+      const unconfirmedReconciliation = {
+        phase: "unconfirmed",
+      } as unknown as NonNullable<Live["reconciliation"]>;
+
+      // Paired peer cold start with idle snapshot reporting reconciling (no local pending outcomes).
+      const view = render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: { phase: "reconciling" },
+          })}
+          capabilities={baseCaps()}
+          client={client}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          bannerReconcileOutcome={false}
+          refresh={refresh}
+        />,
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(299);
+      });
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.getByText("核对中")).toBeVisible();
+      expect(screen.queryAllByRole("button")).toHaveLength(0);
+
+      // Phase transition from reconciling -> unconfirmed updates immediately without re-delaying.
+      view.rerender(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: unconfirmedReconciliation,
+          })}
+          capabilities={baseCaps()}
+          client={client}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          bannerReconcileOutcome={false}
+          refresh={refresh}
+        />,
+      );
+      expect(screen.getByText("结果未确认")).toBeVisible();
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      expect(screen.queryAllByRole("button")).toHaveLength(0);
+
+      // Host emits null -> Slot B collapses immediately.
+      view.rerender(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: null,
+          })}
+          capabilities={baseCaps()}
+          client={client}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          bannerReconcileOutcome={false}
+          refresh={refresh}
+        />,
+      );
+      expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+      expect(screen.queryByText("核对中")).not.toBeInTheDocument();
+      view.unmount();
+
+      // Paired peer cold start directly with idle snapshot reporting unconfirmed.
+      const unconfirmedView = render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: unconfirmedReconciliation,
+          })}
+          capabilities={baseCaps()}
+          client={client}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          bannerReconcileOutcome={false}
+          refresh={refresh}
+        />,
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(299);
+      });
+      expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(2);
+      });
+      expect(screen.getByText("结果未确认")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+      expect(screen.queryAllByRole("button")).toHaveLength(0);
+
+      // Negotiated state.reconciliation: null clears even if top-level live.reconciliation lingers.
+      unconfirmedView.rerender(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            sendEnabled: true,
+            reconciliation: unconfirmedReconciliation,
+            state: baseSessionState({
+              turn: { phase: "idle", turnId: null, cause: null },
+              lease: { state: "none", reason: null },
+              reconciliation: null,
+            }),
+          })}
+          capabilities={baseCaps()}
+          client={client}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          bannerReconcileOutcome={false}
+          refresh={refresh}
+        />,
+      );
+      expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

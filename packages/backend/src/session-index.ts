@@ -341,7 +341,7 @@ export class SessionIndex {
       this.#observing = false;
       const delay =
         started !== undefined && this.#epoch === epoch
-          ? Math.ceil((performance.now() - started) * 10)
+          ? Math.min(30_000, Math.ceil((performance.now() - started) * 10))
           : 0;
       if (delay === 0) return this.#observeCatalog([]);
       // Repeated watcher hints share this delay. Manual refreshes still use the scan queue.

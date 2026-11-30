@@ -176,6 +176,20 @@ describe("listener-driven directory refresh", () => {
     ]);
   });
 
+  it("caps the delay after a five-second observation at thirty seconds", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    change("queued.jsonl");
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.catalogListing).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["invalidate", "close"] as const)(
     "cancels a queued observation on %s",
     async (action) => {

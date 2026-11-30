@@ -1,3 +1,4 @@
+import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import { projectCatalogSourceIssues, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import {
   conversationCatalogPatch,
@@ -9,6 +10,14 @@ import {
 const MAX_CATALOG_UPDATES = 256;
 // Leave room for the surrounding SSE frame and payload envelope.
 const MAX_CATALOG_PATCH_BYTES = 4 * 1024 * 1024 - 1024;
+
+export function catalogReadRequest(catalogCaller: CatalogReadCaller) {
+  return { operation: "catalog", catalogCaller };
+}
+
+export function canShareCatalogRequest(params: object) {
+  return Object.keys(params).every((key) => key === "operation" || key === "catalogCaller");
+}
 
 /** Retain only the latest change for each row while the subscriber is backpressured. */
 export class CatalogChanges {

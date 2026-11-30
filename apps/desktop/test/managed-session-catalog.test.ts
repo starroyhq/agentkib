@@ -290,7 +290,6 @@ function fixture(
     return async (ifCatalogVersion?: string | null) =>
       (await remote.serve!(
         "synthetic-peer",
-        "verification",
         { op: "catalog", ...(ifCatalogVersion !== undefined && { ifCatalogVersion }) },
         new AbortController().signal,
       )) as Catalog;
@@ -1476,7 +1475,6 @@ describe("managed directory ownership", () => {
     const history = (sessionId: string) =>
       remote.serve!(
         "synthetic-peer",
-        "verification",
         { op: "events", session_id: sessionId, cursor: null, limit: 20 },
         new AbortController().signal,
       );

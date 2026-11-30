@@ -4,6 +4,8 @@ import {
   type ScopeRegistry,
   type CatalogScopeProof,
 } from "@agentkib/runtime-protocol";
+import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
+import { catalogReadRequest } from "./catalog-stream";
 import { HttpError } from "./http-error";
 import { runtimeRequestDeadline } from "./read-request-errors";
 
@@ -83,6 +85,7 @@ export class CatalogHttpReads {
     trustedLocal: boolean,
     registry: ReadCatalogRegistry | undefined,
     deadline: ReturnType<typeof catalogDeadline>,
+    caller: CatalogReadCaller,
   ): Promise<CatalogHttpProjection> {
     const key = `${hash}:${display ? "display" : "summary"}:${registry ? "proof" : "legacy"}`;
     let flight: CatalogFlight | undefined;
@@ -96,7 +99,7 @@ export class CatalogHttpReads {
         const read = shared
           ? prior.read
           : this.request({
-              operation: "catalog",
+              ...catalogReadRequest(caller),
               ...(display && { catalogDisplay: true }),
               ...(registry && { catalogProof: true }),
             });

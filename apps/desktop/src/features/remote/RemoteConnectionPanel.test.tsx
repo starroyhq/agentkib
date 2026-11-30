@@ -111,6 +111,21 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it("keeps phone access separate when saved computer-connection data cannot be read", () => {
+  useRemoteStore.setState({
+    snapshot: null,
+    error: new Error("AgentKib command failed: invalid_saved_configuration"),
+  });
+  render(<RemoteConnectionSettings />);
+
+  expect(screen.getByRole("alert").textContent).toContain(tr("remote.error.unavailable"));
+  expect(screen.getByRole("switch", { name: page.share }).hasAttribute("data-disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: page.addComputer }).hasAttribute("disabled")).toBe(
+    true,
+  );
+  expect(screen.queryByRole("button", { name: tr("remote.retry") })).toBeNull();
+});
+
 it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
   "shows the nothing-found guidance only after discovery has finished in %s",
   async (locale) => {

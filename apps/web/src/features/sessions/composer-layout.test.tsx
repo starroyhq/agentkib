@@ -301,32 +301,33 @@ describe("responsive composer behavior", () => {
       );
     },
   );
-  it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
-    "keeps confirmation feedback outside the model panel after a local settings intent in %s",
-    async (locale) => {
-      state.locale = locale;
-      state.t = dictionaries[locale];
-      vi.mocked(state.client.sessionSettings).mockResolvedValue({
-        ...settings(),
-        applicationStatus: "unknown",
-      });
-      const view = render(<SessionComposer />);
-      const model = await screen.findByRole("button", { name: /Test Model/ });
-      fireEvent.click(model);
-      const panel = await screen.findByRole("dialog");
-      const unknown = composerLayoutCopy[locale].settingsUnknown;
-      expect(screen.queryByText(unknown)).not.toBeInTheDocument();
-      state = { ...state, settingsChangedHere: true };
-      view.rerender(<SessionComposer />);
-      expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
-      expect(
-        within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
-      ).toBeEnabled();
-      fireEvent.click(model);
-      expect(await screen.findByText(unknown)).toBeVisible();
-      expect(state.runSessionAction).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    ["zh-CN", "结果未确认"],
+    ["zh-Hant", "結果未確認"],
+    ["en-US", "Outcome unconfirmed"],
+    ["ja-JP", "結果未確認"],
+  ] as const)("keeps an unknown model result quiet in %s", async (locale, unknown) => {
+    state.locale = locale;
+    state.t = dictionaries[locale];
+    vi.mocked(state.client.sessionSettings).mockResolvedValue({
+      ...settings(),
+      applicationStatus: "unknown",
+    });
+    const view = render(<SessionComposer />);
+    const model = await screen.findByRole("button", { name: /Test Model/ });
+    fireEvent.click(model);
+    const panel = await screen.findByRole("dialog");
+    expect(screen.queryByText(unknown)).not.toBeInTheDocument();
+    state = { ...state, settingsChangedHere: true };
+    view.rerender(<SessionComposer />);
+    expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
+    expect(
+      within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
+    ).toBeEnabled();
+    fireEvent.click(model);
+    expect(screen.queryByText(unknown)).not.toBeInTheDocument();
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+  });
   it.each([
     ["zh-CN", "当前模型不在运行 AgentKib 的电脑已验证的模型列表中", "更改模型"],
     ["zh-Hant", "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中", "變更模型"],
@@ -1212,7 +1213,7 @@ describe("idle conversation revision calibration", () => {
 
     const view = render(<SessionComposer />);
 
-    expect(screen.getByText(composerLayoutCopy["zh-CN"].settingsUnknown)).toBeVisible();
+    expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: composerLayoutCopy["zh-CN"].reloadDraft }),
     ).not.toBeInTheDocument();

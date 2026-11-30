@@ -53,7 +53,35 @@ export const mcpDocumentSchema = z.object({
   schema_version: unsigned.max(4294967295).default(1),
   servers: z.array(serverSchema).default([]),
 });
+const managementDocumentSchema = mcpDocumentSchema.extend({
+  servers: z.array(z.unknown()).default([]),
+});
 export type McpServer = z.infer<typeof serverSchema>;
+
+function serverValidationError(
+  server: McpServer,
+  local: boolean,
+  duplicate: boolean,
+): string | undefined {
+  if (!server.id.trim() || !server.name.trim()) return "MCP server id and name cannot be empty";
+  if (duplicate) return `Duplicate MCP server id: ${server.id}`;
+  if (
+    !local &&
+    (Object.keys(server.env).length ||
+      Object.keys(server.headers).length ||
+      server.oauth_credentials != null)
+  )
+    return "env and headers must be stored in mcp.local.json";
+  if (server.transport === "stdio" && !server.command.trim())
+    return "MCP stdio command cannot be empty";
+  if (
+    server.transport !== "stdio" &&
+    !server.url.startsWith("http://") &&
+    !server.url.startsWith("https://")
+  )
+    return "MCP HTTP URL is invalid";
+}
+
 export function readMcpDocument(file: string): McpServer[] {
   let metadata;
   try {
@@ -76,29 +104,78 @@ export function readMcpDocument(file: string): McpServer[] {
   if (!result.success) throw new Error(`Invalid MCP JSON config ${file}`);
   if (result.data.schema_version !== 1)
     throw new Error("Only MCP config schema_version 1 is supported");
-  const ids = new Set<string>();
+  const ids = new Set<string>(),
+    local = path.basename(file) === "mcp.local.json";
   for (const server of result.data.servers) {
-    if (!server.id.trim() || !server.name.trim())
-      throw new Error("MCP server id and name cannot be empty");
-    if (ids.has(server.id)) throw new Error(`Duplicate MCP server id: ${server.id}`);
+    const validationError = serverValidationError(server, local, ids.has(server.id));
+    if (validationError) throw new Error(validationError);
     ids.add(server.id);
-    if (
-      path.basename(file) !== "mcp.local.json" &&
-      (Object.keys(server.env).length ||
-        Object.keys(server.headers).length ||
-        server.oauth_credentials != null)
-    )
-      throw new Error("env and headers must be stored in mcp.local.json");
-    if (server.transport === "stdio" && !server.command.trim())
-      throw new Error("MCP stdio command cannot be empty");
-    if (
-      server.transport !== "stdio" &&
-      !server.url.startsWith("http://") &&
-      !server.url.startsWith("https://")
-    )
-      throw new Error("MCP HTTP URL is invalid");
   }
   return result.data.servers;
+}
+
+function rawMcpId(entry: unknown): string | undefined {
+  if (entry && typeof entry === "object" && "id" in entry && typeof entry.id === "string")
+    return entry.id;
+}
+
+/** Management-only inventory. Runtime and write callers use strict document validation. */
+export function readMcpManagementDocuments(
+  snapshots: readonly { file: string; before: string | null }[],
+): { servers: McpServer[]; own: Set<string>; invalid: number } {
+  const documents: McpServer[][] = [];
+  let invalid = 0;
+  let rejectedPublicIds = new Set<string>();
+  for (const { file, before } of snapshots) {
+    const local = path.basename(file) === "mcp.local.json";
+    if (!local) rejectedPublicIds = new Set();
+    const accepted: McpServer[] = [];
+    documents.push(accepted);
+    if (before === null) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(before);
+    } catch {
+      throw new Error("Invalid MCP JSON config");
+    }
+    const result = managementDocumentSchema.safeParse(parsed);
+    if (!result.success) throw new Error("Invalid MCP JSON config");
+    if (result.data.schema_version !== 1)
+      throw new Error("Only MCP config schema_version 1 is supported");
+
+    const counts = new Map<string, number>();
+    for (const row of result.data.servers) {
+      const id = rawMcpId(row);
+      if (id !== undefined) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    for (const row of result.data.servers) {
+      const id = rawMcpId(row);
+      const server = serverSchema.safeParse(row);
+      if (
+        !server.success ||
+        (server.data.local_values_only && rejectedPublicIds.has(server.data.id)) ||
+        serverValidationError(server.data, local, (counts.get(server.data.id) ?? 0) > 1)
+      ) {
+        invalid++;
+        // Keep a rejected public definition's private values away from an inherited server.
+        if (!local && id !== undefined) rejectedPublicIds.add(id);
+        continue;
+      }
+      accepted.push(server.data);
+    }
+  }
+  return {
+    servers: mergeMcpDocuments(documents),
+    own: new Set(
+      documents
+        .slice(-2)
+        .flatMap((document) =>
+          document.filter((entry) => !entry.local_values_only).map((entry) => entry.id),
+        ),
+    ),
+    invalid,
+  };
 }
 export function effectiveMcp(project: string | null, environment: NodeJS.ProcessEnv): McpServer[] {
   const global = path.join(userHome(environment), ".agentkib"),

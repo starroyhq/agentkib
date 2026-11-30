@@ -41,6 +41,15 @@ export interface OutcomeDraftPayload extends OutcomeDraftItems {
   attachmentIds: readonly string[];
 }
 
+export interface PendingSend {
+  text: string;
+  requestId?: string;
+  afterEventId?: string;
+  /** Earlier sends at the same boundary, newest first. */
+  precedingRequestIds?: readonly string[];
+}
+export type PendingSendPreview = PendingSend & { requestId: string };
+
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
@@ -201,19 +210,24 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     entry: SessionControlPending & { interaction?: InteractionIdentity },
     status: "accepted",
   ) => void;
+  inputPreviews: (
+    entries: readonly Pending[],
+    scope: string | undefined,
+  ) => PendingSendPreview[] | undefined;
   keepOutcomeDraft: (
     sessionId: string,
     requestId: string,
     scope: string,
     text?: string,
     payload?: OutcomeDraftPayload,
+    preview?: PendingSendPreview,
   ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
-  setPendingSend: (pending?: { sessionId: string; text: string; afterEventId?: string }) => void;
+  setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
@@ -264,6 +278,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   blocksOutcome,
   interactionOutcome,
   recordInteractionOutcome,
+  inputPreviews,
   keepOutcomeDraft,
   detachOutcomeDraft,
   settleResources,
@@ -411,11 +426,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const g = generation.current,
       id = selected;
     const requestId = crypto.randomUUID();
-    if (
+    const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
-    )
-      setPendingSend({ sessionId: id, text, afterEventId: page?.events.at(-1)?.id });
+        ? { text, afterEventId: page?.events.at(-1)?.id }
+        : undefined;
+    // Managed Claude assigns the direct send request ID to the original user message.
+    // A host that doesn't prove this binding only gets the existing short-lived preview.
     const durableReceipt = needsDurableReceipt(
       sessions.find((session) => session.id === id)?.agent,
       live.executionMode,
@@ -432,6 +449,21 @@ export function createSessionControl<Pending extends SessionControlPending>({
           }
         : {}),
     };
+    const identifiedPreview =
+      preview && live.executionMode === "claude-managed" && command === undefined
+        ? {
+            ...preview,
+            requestId,
+            precedingRequestIds: inputPreviews(
+              durablePending.current.filter((entry) => entry.sessionId === id),
+              scope,
+            )
+              ?.filter((earlier) => earlier.afterEventId === preview.afterEventId)
+              .map((earlier) => earlier.requestId)
+              .reverse(),
+          }
+        : undefined;
+    if (preview) setPendingSend({ sessionId: id, ...(identifiedPreview ?? preview) });
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
         const accessBinding = capabilityAccessBinding(access);
@@ -474,6 +506,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 resourceSelections: extra?.resourceSelections ?? [],
                 historyReferences,
               },
+              identifiedPreview,
             );
           durablePending.current = readPending(scope);
         } catch {

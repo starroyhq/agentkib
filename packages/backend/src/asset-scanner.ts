@@ -6,7 +6,9 @@ import { parse as parseToml } from "smol-toml";
 import JSON5 from "json5";
 import { AGENTS } from "./rpc";
 import { ASSET_CANDIDATES } from "./asset-candidates";
+import { isIgnoredAssetDirectory, skillDirectoryScanMode } from "./asset-scan-ignored";
 import { canonicalProject, exists, isFile, readText, walk, withinLexical } from "./files";
+import { isReparseOrSymlink } from "./native-files";
 import { canonicalize, isDirectory, pathIdentity } from "./paths";
 import { loadManifest, manifestPath, type Manifest } from "./manifest";
 import { catalogId } from "./workspace-store";
@@ -46,7 +48,6 @@ export function fileTime(value: string): string | null {
     return null;
   }
 }
-const skipped = new Set([".git", "node_modules", "target", "dist", "build", "__pycache__"]);
 export function readableSkillPath(relative: string): boolean {
   const parts = relative.split(path.sep),
     base = path.basename(relative).toLowerCase(),
@@ -62,7 +63,7 @@ export function readableSkillPath(relative: string): boolean {
   if (relative === "SKILL.md") return true;
   return (
     ["references", "scripts", "assets"].includes(parts[0]!) &&
-    parts.every((part) => part && !part.startsWith(".") && !skipped.has(part))
+    parts.every((part) => part && !part.startsWith(".") && !isIgnoredAssetDirectory(part))
   );
 }
 export function inspectSkill(entrypoint: string) {
@@ -104,7 +105,7 @@ export function inspectSkill(entrypoint: string) {
       continue;
     }
     const item = entry.value;
-    if (item.isSymbolicLink() || skipped.has(item.name)) continue;
+    if (item.isSymbolicLink() || isIgnoredAssetDirectory(item.name)) continue;
     const value = path.join(frame.directory, item.name);
     entries++;
     let metadata;
@@ -131,6 +132,25 @@ export function inspectSkill(entrypoint: string) {
   }
   return { name, root, entrypoint: path.join(root, "SKILL.md"), size, modified_at };
 }
+function walkSkillFiles(root: string): string[] {
+  const directEntrypoints: string[] = [];
+  const files = walk(root, 4, (value, directory) => {
+    if (!directory) return true;
+    const mode = skillDirectoryScanMode(path.basename(value), path.dirname(value) === root);
+    if (mode === "entrypoint") {
+      const entrypoint = path.join(value, "SKILL.md");
+      try {
+        const metadata = lstatSync(entrypoint, { throwIfNoEntry: false });
+        if (metadata?.isFile() && !isReparseOrSymlink(entrypoint, metadata))
+          directEntrypoints.push(entrypoint);
+      } catch {
+        // Match walk's handling of inaccessible entries.
+      }
+    }
+    return mode === "recurse";
+  });
+  return files.concat(directEntrypoints);
+}
 export function scanWorkspace(project: string) {
   const root = canonicalProject(project),
     assets: Asset[] = [],
@@ -139,7 +159,7 @@ export function scanWorkspace(project: string) {
   // within this scan so the next request still sees edits and removals.
   const metadataCache = new Map<string, Stats | undefined>(),
     directoryCache = new Map<string, string[]>(),
-    skillSizeCache = new Map<string, number>(),
+    skillSizeCache = new Map<string, number | string>(),
     validationCache = new Map<string, string | null>();
   const metadataAt = (value: string): Stats | undefined => {
     if (metadataCache.has(value)) return metadataCache.get(value);
@@ -150,16 +170,22 @@ export function scanWorkspace(project: string) {
     metadataCache.set(value, metadata);
     return metadata;
   };
-  const scannedRecord = (agent: string, kind: string, value: string, summary: string): Asset => {
-    let size: number | undefined;
-    if (kind === "skill") {
-      size = skillSizeCache.get(value);
-      if (size === undefined) {
+  const addAsset = (agent: string, kind: string, value: string, summary: string): void => {
+    if (kind !== "skill") {
+      assets.push(record(agent, kind, value, summary, metadataAt(value)?.size));
+      return;
+    }
+    let size = skillSizeCache.get(value);
+    if (size === undefined) {
+      try {
         size = inspectSkill(value).size;
-        skillSizeCache.set(value, size);
+      } catch (error) {
+        size = `Skill could not be read: ${value} (${(error as Error).message})`;
       }
-    } else size = metadataAt(value)?.size;
-    return record(agent, kind, value, summary, size);
+      skillSizeCache.set(value, size);
+    }
+    if (typeof size === "string") validation.push({ agent, warning: size });
+    else assets.push(record(agent, kind, value, summary, size));
   };
   for (const agent of AGENTS) {
     for (const [candidate, kind, summary] of ASSET_CANDIDATES[agent]!) {
@@ -167,14 +193,14 @@ export function scanWorkspace(project: string) {
         metadata = metadataAt(absolute);
       if (!metadata) continue;
       if (metadata.isFile()) {
-        assets.push(scannedRecord(agent, kind, absolute, summary));
+        addAsset(agent, kind, absolute, summary);
         if (!validationCache.has(absolute)) validationCache.set(absolute, validateNative(absolute));
         const warning = validationCache.get(absolute);
         if (warning) validation.push({ agent, warning });
       } else if (metadata.isDirectory()) {
         let files = directoryCache.get(absolute);
         if (!files) {
-          files = walk(absolute, 4);
+          files = kind === "skill" ? walkSkillFiles(absolute) : walk(absolute, 4);
           directoryCache.set(absolute, files);
         }
         for (const value of files) {
@@ -187,7 +213,7 @@ export function scanWorkspace(project: string) {
                   [".opencode/plugins", ".opencode/tools"].includes(candidate) &&
                   /\.(js|ts)$/.test(name))
           )
-            assets.push(scannedRecord(agent, kind, value, summary));
+            addAsset(agent, kind, value, summary);
         }
       }
     }
@@ -225,7 +251,7 @@ export function scanWorkspace(project: string) {
       warnings: validation.filter((value) => value.agent === agent).map((value) => value.warning),
     };
   });
-  const warnings = validation.map((value) => value.warning),
+  const warnings = [...new Set(validation.map((value) => value.warning))],
     manifest_exists = exists(manifestPath(root));
   if (manifest_exists) {
     try {

@@ -91,7 +91,7 @@ interface LiveSyncOptions {
   refreshWake: RefObject<number>;
   clear: () => void;
   accessRef: RefObject<Access | undefined>;
-  setLive: Setter<Live | undefined>;
+  setLive: (live: Live | undefined, display?: Live, observationOnly?: boolean) => void;
   setOnline: Setter<boolean>;
   setError: Setter<boolean>;
   hasDurablePending: (sessionId: string) => boolean;
@@ -710,12 +710,34 @@ export function useSessionLive({
                 controlGeneration++;
             }
             if (next.live) {
+              const accepted = liveValue.current;
+              const phaseOnly =
+                event.type === "state" &&
+                "reconciliation" in event.payload &&
+                Object.keys(event.payload).length === 1;
               if (event.type === "snapshot") {
                 setUsageEpoch?.(JSON.stringify([next.runtimeBootId, next.epoch]));
                 streamReady.current = true;
                 snapshotSeen = true;
               }
-              setLive({ ...next.live, streamText: next.streamText });
+              if (event.type === "snapshot" || (event.type === "state" && !phaseOnly)) {
+                setLive({ ...next.live, streamText: next.streamText });
+              } else if (
+                (phaseOnly || next.streamText !== previous.streamText) &&
+                accepted?.sessionId === id &&
+                accepted.runtimeBootId === next.live.runtimeBootId &&
+                accepted.executionMode === next.live.executionMode
+              ) {
+                // A detail read may be ahead of the stream. Keep its controls when a
+                // packet observes reconciliation or text without observing controls.
+                const projected = {
+                  ...accepted,
+                  ...(phaseOnly && { reconciliation: next.live.reconciliation }),
+                  streamText: next.streamText,
+                };
+                store.replaceLive(projected);
+                setLive(projected, undefined, true);
+              }
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
               setControlReady(

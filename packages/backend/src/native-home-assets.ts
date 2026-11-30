@@ -4,21 +4,12 @@ import path from "node:path";
 import { canonicalize, pathIdentity } from "./paths";
 import { isReparseOrSymlink } from "./native-files";
 import { fileTime, inspectSkill } from "./asset-scanner";
+import { isIgnoredAssetDirectory } from "./asset-scan-ignored";
 import { resolveClaudeConfig } from "./agents/claude/claude-config";
 import { userHome } from "./mcp-config-read";
 import type { CatalogAsset } from "./workspaces";
 
-const ignored = new Set([
-  ".git",
-  "node_modules",
-  "target",
-  "dist",
-  "build",
-  ".cache",
-  "__pycache__",
-  ".venv",
-  "venv",
-]);
+const ignored = new Set([".cache", ".venv", "venv"]);
 
 const homeCandidates: Record<string, readonly string[]> = {
   codex: ["AGENTS.md", "config.toml", "skills", "agents", "hooks"],
@@ -61,21 +52,27 @@ const homeCandidates: Record<string, readonly string[]> = {
 };
 
 /** Read-only allowlisted files from agent homes; private/session state is excluded. */
-export function scanNativeHomeAssets(environment: NodeJS.ProcessEnv): CatalogAsset[] {
+export function scanNativeHomeAssets(
+  environment: NodeJS.ProcessEnv,
+  warnings: string[] = [],
+): CatalogAsset[] {
   const assets: CatalogAsset[] = [];
   for (const [agent, home] of homes(environment)) {
     try {
-      if (isDirectory(home)) assets.push(...scanKnownHome(agent, home, homeCandidates[agent]!));
+      if (isDirectory(home))
+        assets.push(...scanKnownHome(agent, home, homeCandidates[agent]!, warnings));
       if (agent === "antigravity") {
         for (const [suffix, names] of [
           ["antigravity-cli", ["settings.json", "skills", "rules", "plugins"]],
           ["config", ["mcp_config.json", "skills", "plugins"]],
         ] as const) {
           const root = path.join(home, suffix);
-          if (isDirectory(root)) assets.push(...scanKnownHome(agent, root, names));
+          if (isDirectory(root)) assets.push(...scanKnownHome(agent, root, names, warnings));
         }
       }
-    } catch {}
+    } catch (error) {
+      scanWarning(warnings, home, error);
+    }
   }
   const agentkibHome =
     environment.AGENTKIB_HOME ??
@@ -83,7 +80,7 @@ export function scanNativeHomeAssets(environment: NodeJS.ProcessEnv): CatalogAss
       userHome(environment),
       environment.AGENTKIB_APP_FLAVOR === "ai.agentkib.dev" ? ".agentkib-dev" : ".agentkib",
     );
-  assets.push(...scanSkillLibrary(agentkibHome));
+  assets.push(...scanSkillLibrary(agentkibHome, warnings));
   const unique = new Map<string, CatalogAsset>();
   for (const asset of assets) unique.set(`${asset.agent ?? ""}\0${asset.path}`, asset);
   return [...unique.values()].sort((left, right) =>
@@ -124,26 +121,46 @@ function homes(environment: NodeJS.ProcessEnv): [string, string][] {
   return entries;
 }
 
-function scanKnownHome(agent: string, homeValue: string, names: readonly string[]): CatalogAsset[] {
+function scanWarning(warnings: string[], file: string, error: unknown): void {
+  const { code, message } = error as NodeJS.ErrnoException;
+  if (code === "ENOENT" || code === "ENOTDIR") return;
+  warnings.push(`Home asset could not be read: ${file} (${message})`);
+}
+
+function scanKnownHome(
+  agent: string,
+  homeValue: string,
+  names: readonly string[],
+  warnings: string[],
+): CatalogAsset[] {
   let home: string;
   try {
     home = canonicalize(homeValue);
-  } catch {
+  } catch (error) {
+    scanWarning(warnings, homeValue, error);
     return [];
   }
   const allowed = new Set(names),
     output: CatalogAsset[] = [];
+  const addAsset = (file: string) => {
+    try {
+      output.push(homeAsset(agent, file));
+    } catch (error) {
+      scanWarning(warnings, file, error);
+    }
+  };
   for (const name of names) {
     const root = path.join(home, name);
     let metadata;
     try {
       metadata = lstatSync(root, { bigint: true });
       if (isReparseOrSymlink(root, metadata)) continue;
-    } catch {
+    } catch (error) {
+      scanWarning(warnings, root, error);
       continue;
     }
     if (metadata.isFile()) {
-      if (!isPrivate(root)) output.push(homeAsset(agent, root));
+      if (!isPrivate(root)) addAsset(root);
       continue;
     }
     if (!metadata.isDirectory()) continue;
@@ -151,22 +168,34 @@ function scanKnownHome(agent: string, homeValue: string, names: readonly string[
       stack = [{ directory: root, depth: 0 }];
     while (stack.length) {
       const current = stack.pop()!;
-      for (const entry of readdirSync(current.directory, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = readdirSync(current.directory, { withFileTypes: true });
+      } catch (error) {
+        scanWarning(warnings, current.directory, error);
+        continue;
+      }
+      for (const entry of entries) {
         const file = path.join(current.directory, entry.name);
         let item;
         try {
           item = lstatSync(file, { bigint: true });
           if (isReparseOrSymlink(file, item) || item.dev !== rootDevice) continue;
-        } catch {
+        } catch (error) {
+          scanWarning(warnings, file, error);
           continue;
         }
         if (item.isDirectory()) {
-          if (current.depth + 1 < 4 && !ignored.has(entry.name))
+          if (
+            current.depth + 1 < 4 &&
+            !ignored.has(entry.name) &&
+            !isIgnoredAssetDirectory(entry.name)
+          )
             stack.push({ directory: file, depth: current.depth + 1 });
         } else if (item.isFile() && !isPrivate(file)) {
           const relative = path.relative(home, file);
           if (hasComponent(relative, "skills") && path.basename(file) !== "SKILL.md") continue;
-          output.push(homeAsset(agent, file));
+          addAsset(file);
         }
       }
     }
@@ -199,14 +228,14 @@ function homeAsset(agent: string, file: string): CatalogAsset {
   };
 }
 
-function scanSkillLibrary(home: string): CatalogAsset[] {
+function scanSkillLibrary(home: string, warnings: string[]): CatalogAsset[] {
   const root = path.join(home, "skills");
   if (!isDirectory(root)) return [];
   const output: CatalogAsset[] = [];
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const directory = path.join(root, entry.name);
-    if (!entry.isDirectory() || isReparseOrSymlink(directory, entry)) continue;
     try {
+      if (!entry.isDirectory() || isReparseOrSymlink(directory, entry)) continue;
       const skill = inspectSkill(path.join(directory, "SKILL.md")),
         stable = createHash("sha256").update(pathIdentity(skill.root)).digest("hex");
       output.push({
@@ -223,7 +252,9 @@ function scanSkillLibrary(home: string): CatalogAsset[] {
         summary_key: "assets.summary.agentkibSkill",
         summary_params: {},
       });
-    } catch {}
+    } catch (error) {
+      scanWarning(warnings, directory, error);
+    }
   }
   return output.sort((left, right) =>
     Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)),

@@ -70,7 +70,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(dot?.className).toContain("bg-[var(--green)]");
   });
 
-  it("renders a warning dot when the session outcome is uncertain", () => {
+  it("does not show a connection warning for an uncertain operation outcome", () => {
     doubles.session.live = {
       ...doubles.session.live!,
       status: "outcome-unknown",
@@ -84,10 +84,7 @@ describe("ConversationWindowTools connection status indicator", () => {
         onStatusInToolbarChange={vi.fn()}
       />,
     );
-    const dot = host.querySelector<HTMLElement>("[data-connection-tone]");
-    expect(dot).not.toBeNull();
-    expect(dot).toHaveAttribute("data-connection-tone", "warning");
-    expect(dot?.className).toContain("bg-warning");
+    expect(host.querySelector("[data-connection-tone]")).toBeNull();
   });
 
   it("renders a red error dot when the session connection is offline", () => {

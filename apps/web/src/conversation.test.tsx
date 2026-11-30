@@ -1633,6 +1633,43 @@ describe("history pagination refresh compatibility", () => {
 });
 
 describe("busy full-refresh recovery", () => {
+  it("applies a valid running read alongside receipt-only stream activity", async () => {
+    const { client, streams } = fixture(false, { executionMode: "claude-managed" });
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    const idle = view.result.current.live!;
+    expect(idle.status).toBe("idle");
+
+    const liveStarted = deferred<void>(),
+      reply = deferred<Live>();
+    vi.spyOn(client, "live").mockImplementationOnce(() => {
+      liveStarted.resolve();
+      return reply.promise;
+    });
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = view.result.current.refresh(true);
+      await liveStarted.promise;
+    });
+    const stream = streams.get("first")!;
+    emitSession(stream, 1, "invalidate", { domains: ["receipts"] });
+    emitSession(stream, 2, "state", { reconciliation: { phase: "unconfirmed" } });
+    await act(async () => {
+      reply.resolve({
+        ...idle,
+        status: "running",
+        revision: idle.revision + 1,
+        sendEnabled: false,
+        stopEnabled: true,
+        turnId: "external-turn",
+      });
+      await refresh;
+    });
+    expect(view.result.current.live).toMatchObject({ status: "running", turnId: "external-turn" });
+    expect(view.result.current.canStop).toBe(true);
+  });
+
   it("inserts empty-scan history before the native tail and restores the original cursor", async () => {
     const { client, streams } = fixture();
     const row = (id: string): ConversationEvent => ({

@@ -1285,7 +1285,6 @@ export function SessionComposerControls({
       ? mutationError.reason
       : undefined;
   const writeStatus = composerSettingsStatus(
-    locale,
     settingsUnknown
       ? { status: "uncertain" }
       : (settingsNotice ??

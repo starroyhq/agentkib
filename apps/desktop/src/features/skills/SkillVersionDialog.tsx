@@ -33,7 +33,7 @@ export function SkillVersionDialog({
   onClose: () => void;
   onPrepared: (preview: SkillOperationPreview) => void;
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeMessage, localizeError } = useI18n();
   const [type, setType] = useState<VersionType>(source.ref_type ?? "tag");
   const [value, setValue] = useState(source.ref_type === "commit" ? source.resolved_commit : "");
   const [page, setPage] = useState(1);
@@ -139,7 +139,7 @@ export function SkillVersionDialog({
           <LoadingSkeleton label={tr("common.loading")} />
         ) : current?.error ? (
           <div role="alert" className="grid gap-2 text-sm text-destructive-text">
-            <p>{localizeMessage(current.error)}</p>
+            <p>{localizeError(current.error, "skills.manager.readFailed")}</p>
             <Button
               variant="outline"
               onClick={() => void versionsQuery.refetch({ cancelRefetch: false })}

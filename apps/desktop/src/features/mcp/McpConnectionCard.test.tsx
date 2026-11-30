@@ -408,7 +408,9 @@ describe("McpConnectionCard", () => {
     vi.mocked(api.mcpConnectionInfo).mockRejectedValueOnce("Details unavailable");
     vi.mocked(api.verifyMcpConnection).mockRejectedValueOnce("Hub timed out");
     render(<McpConnectionCard {...props} />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Details unavailable");
+    const infoAlert = await screen.findByRole("alert");
+    expect(infoAlert).toHaveTextContent(tr("errors.generic"));
+    expect(infoAlert).not.toHaveTextContent("Details unavailable");
     fireEvent.click(screen.getByRole("button", { name: tr("mcp.connection.retry") }));
     await screen.findByTestId("mcp-connection-url");
     fireEvent.click(screen.getByRole("button", { name: tr("mcp.connection.verify") }));

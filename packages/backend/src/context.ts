@@ -35,6 +35,7 @@ import {
 } from "./context-special";
 import { userHome, visibleMcpNames } from "./mcp-config-read";
 import { SkillManager } from "./skill-manager";
+import { skillDirectoryScanMode } from "./asset-scan-ignored";
 export interface ContextOptions {
   /**
    * Whether the contents of Claude Code sources outside the workspace are returned: imports
@@ -416,6 +417,8 @@ function workspaceSkillNames(
     try {
       if (!isInside(defaultIo.realpath(directory), root, process.platform)) return;
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const mode = skillDirectoryScanMode(entry.name, depth === 0);
+        if (mode === "skip") continue;
         if (++inspected > 1024) break;
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
         const candidate = path.join(directory, entry.name);
@@ -431,7 +434,7 @@ function workspaceSkillNames(
           // restrict it in personal policy, which this preview deliberately does not read.
           if (!personalRestrictions) names.add(entry.name);
         }
-        if (nested && entry.isDirectory()) visit(candidate, true, depth + 1);
+        if (nested && entry.isDirectory() && mode === "recurse") visit(candidate, true, depth + 1);
       }
     } catch {
       // Missing or externally linked locations are outside this restricted view.

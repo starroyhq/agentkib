@@ -1354,8 +1354,8 @@ export class ClaudeHostStateStore {
           previous: item && item.kind !== "queue" ? state.usageLimit : null,
           autoContinue: result.autoContinue,
         });
-        // Nothing queued goes out into the limit; the scheduler resumes at the continue time.
-        if (!state.paused) {
+        // The quota hold can settle independently of the queue's explicit resume requirement.
+        if (!state.paused || state.reason === unconfirmedQueuePause) {
           state.paused = true;
           state.reason = "usage-limit";
         }

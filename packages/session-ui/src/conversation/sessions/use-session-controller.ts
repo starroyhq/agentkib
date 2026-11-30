@@ -65,7 +65,7 @@ import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
 import { unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
-import { pendingInputPreviews, useOutcomeDrafts } from "./outcome-drafts";
+import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
@@ -579,6 +579,7 @@ export function useSessionController<Words extends ControllerWords>(
     detachedOutcomeDraft,
     drafts: outcomeDrafts,
     latestInput,
+    previews: inputPreviews,
     detach: detachOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
@@ -2891,11 +2892,7 @@ export function useSessionController<Words extends ControllerWords>(
     forkContinuation,
     takeContinuationDraft,
     pendingSend,
-    pendingMessagePreviews: pendingInputPreviews(
-      selectedOutcomes,
-      pendingScopeKey,
-      outcomeDrafts.current,
-    ),
+    pendingMessagePreviews: inputPreviews(selectedOutcomes, pendingScopeKey),
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

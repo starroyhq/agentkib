@@ -415,8 +415,8 @@ describe("conversation reading position", () => {
       expect(screen.getByText(text)).toBeVisible();
       expect(view.container.querySelector("[data-message-receipt-status]")).toBeNull();
 
-      const legacyUser = { ...message("legacy-native-id", text), kind: "user-message" as const };
-      state.page = { ...state.page!, events: [...state.page!.events, legacyUser] };
+      const storedUser = { ...message("legacy-native-id", text), kind: "user-message" as const };
+      state.page = { ...state.page!, events: [...state.page!.events, storedUser] };
       view.rerender(<SessionReader />);
       act(() => vi.advanceTimersByTime(301));
       expect(view.container.querySelector('[data-event-id="session-pending:user"]')).toBeNull();

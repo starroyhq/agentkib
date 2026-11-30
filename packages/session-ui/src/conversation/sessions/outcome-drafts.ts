@@ -13,7 +13,7 @@ export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   preview?: PendingSendPreview;
 }
 
-export function pendingInputPreviews(
+function pendingInputPreviews(
   entries: readonly PendingControl[],
   scope: string | undefined,
   drafts: ReadonlyMap<string, OutcomeDraftRecord>,
@@ -169,6 +169,8 @@ export function useOutcomeDrafts(
     detachedOutcomeDraft,
     drafts,
     latestInput,
+    previews: (entries: readonly PendingControl[], scope: string | undefined) =>
+      pendingInputPreviews(entries, scope, drafts.current),
     detach,
     keep,
     keepAction,

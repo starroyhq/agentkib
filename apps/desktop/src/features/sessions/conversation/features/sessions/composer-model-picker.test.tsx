@@ -306,6 +306,11 @@ describe("composer model picker", () => {
   });
 
   it("greys out history-only effort while still allowing the displayed model to be selected", async () => {
+    let finish!: () => void;
+    const changed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    props.onChange = vi.fn(async () => finish());
     props.selection = { modelId: "sol" };
     props.settings!.current = { modelId: "sol" };
     props.settings!.selected = {};
@@ -316,8 +321,11 @@ describe("composer model picker", () => {
     const models = await openModels();
     const displayed = within(models).getByRole("button", { name: "GPT Sol" });
     expect(displayed).toBeEnabled();
-    fireEvent.click(displayed);
-    await waitFor(() => expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ model: "sol" }));
+    await act(async () => {
+      fireEvent.click(displayed);
+      await changed;
+    });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ model: "sol" });
     const picker = await screen.findByRole("dialog");
     const slider = within(picker).getByRole("slider", { name: copy.chooseEffort });
     expect(slider).toBeDisabled();

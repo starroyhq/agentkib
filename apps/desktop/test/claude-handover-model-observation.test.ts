@@ -117,8 +117,13 @@ it("shares simultaneous live/settings proof attempts and skips an unchanged unsu
   await expect(first).resolves.toBe(false);
   for (let reading = 0; reading < 8; reading += 1) await expect(observe()).resolves.toBe(false);
   expect(list).not.toHaveBeenCalled();
-  expect(open.mock.calls).toEqual([[transcript], [transcript]]);
-  expect(proof).toHaveBeenCalledExactlyOnceWith(transcript, record.nativeId, reply.parentUuid);
+  expect(open.mock.calls).toEqual([[transcript]]);
+  expect(proof).toHaveBeenCalledExactlyOnceWith(
+    transcript,
+    record.nativeId,
+    reply.parentUuid,
+    expect.any(Function),
+  );
   expect(confirm).not.toHaveBeenCalled();
 
   appendFileSync(transcript, line(reply));
@@ -130,7 +135,7 @@ it("shares simultaneous live/settings proof attempts and skips an unchanged unsu
     reply.message.model,
   );
   expect(publish).toHaveBeenCalledExactlyOnceWith(record.id);
-  expect(open.mock.calls).toEqual([[transcript], [transcript], [transcript], [transcript]]);
+  expect(open.mock.calls).toEqual([[transcript], [transcript]]);
   expect(list).not.toHaveBeenCalled();
 });
 

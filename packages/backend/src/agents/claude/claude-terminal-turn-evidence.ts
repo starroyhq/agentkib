@@ -398,14 +398,13 @@ async function latestMainModel(
   return proof?.ancestorId === null ? proof.model : undefined;
 }
 
-async function readClaudeModelBeforeDeadline<T>(
-  transcript: string,
-  readProof: (
-    log: SessionLogSnapshot,
-    version: BigIntStats,
-    checkBudget: () => void,
-  ) => Promise<T | undefined>,
-) {
+type ClaudeModelRead<T> = (
+  log: SessionLogSnapshot,
+  version: BigIntStats,
+  checkBudget: () => void,
+) => Promise<T | undefined>;
+
+async function readClaudeModelBeforeDeadline<T>(transcript: string, readProof: ClaudeModelRead<T>) {
   const deadline = performance.now() + CLAUDE_MODEL_LOOKBACK_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const checkBudget = () => {
@@ -458,8 +457,10 @@ export function readClaudeManagedCompletionModel(
   transcript: string,
   nativeId: string,
   turnId: string,
+  verifyIdentity?: ClaudeModelRead<boolean>,
 ) {
   return readClaudeModelBeforeDeadline(transcript, async (log, version, checkBudget) => {
+    if (verifyIdentity && !(await verifyIdentity(log, version, checkBudget))) return;
     const turn = await latestTurn(
       completeClaudeTail(log, Number(version.size), {
         maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,

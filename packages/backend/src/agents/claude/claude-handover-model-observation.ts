@@ -4,10 +4,8 @@ import path from "node:path";
 import { lexicalPathIdentity } from "../../paths";
 import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
-import {
-  readClaudeManagedCompletionModel,
-  readVerifiedClaudeTail,
-} from "./claude-terminal-turn-evidence";
+import { SESSION_LOG_BLOCK_BYTES, type SessionLogSnapshot } from "../../session-log-reader";
+import { readClaudeManagedCompletionModel } from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
 function completedTurn(record: ClaudeRecord | null) {
@@ -55,32 +53,42 @@ async function isNativeTranscriptPath(record: ClaudeRecord, transcript: string) 
   return lexicalPathIdentity(path.resolve(root, relative)) === lexicalPathIdentity(file);
 }
 
-async function verifiedHeader(record: ClaudeRecord, transcript: string, observed: BigIntStats) {
-  if (!(await isNativeTranscriptPath(record, transcript))) return;
-  return readVerifiedClaudeTail(transcript, async (log, version) => {
-    if (!sameClaudeTranscript(observed, version)) return;
-    // Match the identity header budget used for mutation admission on this one proved path.
-    const header = Buffer.allocUnsafe(Math.min(Number(version.size), 256 * 1024));
-    const { bytesRead } = await log.readCurrent(header, 0, header.length, 0);
-    const lines = header.subarray(0, bytesRead).toString("utf8").split("\n");
-    if (bytesRead < Number(version.size)) lines.pop();
-    for (const line of lines) {
-      let row: Record<string, unknown> | null;
-      try {
-        row = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (typeof row?.sessionId !== "string") continue;
-      if (row.sessionId.toLowerCase() !== record.nativeId.toLowerCase() || row.isSidechain === true)
-        return;
-      if (typeof row.cwd === "string" && path.isAbsolute(row.cwd))
-        return lexicalPathIdentity(await realpath(row.cwd)) ===
-          lexicalPathIdentity(record.workspace)
-          ? true
-          : undefined;
+async function verifiedHeader(
+  record: ClaudeRecord,
+  log: SessionLogSnapshot,
+  version: BigIntStats,
+  checkBudget: () => void,
+) {
+  // Match mutation admission's header limit without a single large read.
+  const header = Buffer.allocUnsafe(Math.min(Number(version.size), 256 * 1024));
+  let filled = 0;
+  while (filled < header.length) {
+    checkBudget();
+    const length = Math.min(SESSION_LOG_BLOCK_BYTES, header.length - filled);
+    const { bytesRead } = await log.readCurrent(header, filled, length, filled);
+    checkBudget();
+    if (!bytesRead) break;
+    filled += bytesRead;
+  }
+  const lines = header.subarray(0, filled).toString("utf8").split("\n");
+  if (filled < Number(version.size)) lines.pop();
+  for (const line of lines) {
+    let row: Record<string, unknown> | null;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
     }
-  });
+    if (typeof row?.sessionId !== "string") continue;
+    if (row.sessionId.toLowerCase() !== record.nativeId.toLowerCase() || row.isSidechain === true)
+      return;
+    if (typeof row.cwd === "string" && path.isAbsolute(row.cwd)) {
+      const matches =
+        lexicalPathIdentity(await realpath(row.cwd)) === lexicalPathIdentity(record.workspace);
+      checkBudget();
+      return matches;
+    }
+  }
 }
 
 /** Display evidence for native resume. It never becomes a launch selection. */
@@ -144,8 +152,16 @@ export class ClaudeHandoverModelObservation {
     this.#versions.delete(key);
     if (this.#versions.size >= 64) this.#versions.delete(this.#versions.keys().next().value!);
     this.#versions.set(key, version);
-    if (!(await verifiedHeader(record, transcript, version))) return false;
-    const proof = await readClaudeManagedCompletionModel(transcript, nativeId, turnId);
+    if (!(await isNativeTranscriptPath(record, transcript))) return false;
+    const proof = await readClaudeManagedCompletionModel(
+      transcript,
+      nativeId,
+      turnId,
+      (log, opened, checkBudget) =>
+        sameClaudeTranscript(version, opened)
+          ? verifiedHeader(record, log, opened, checkBudget)
+          : Promise.resolve(false),
+    );
     if (
       !proof ||
       !sameClaudeTranscript(version, proof.version) ||

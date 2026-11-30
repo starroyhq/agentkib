@@ -1827,13 +1827,15 @@ export class ClaudeManagedReadOwner {
     return stableJson(this.#runnerSelections.get(runner)) !== stableJson(settings);
   }
 
-  /** A staged selection is used by the next worker, at the serialized send admission. */
-  async #retireForSelectedSettings(id: string): Promise<boolean> {
+  /** A new selection needs a fresh worker; restoring native defaults also fences self-turns. */
+  async #retireForSelectedSettings(id: string, reset = false): Promise<boolean> {
     const runner = this.#runners.get(id);
-    if (!runner || !this.#runnerSelectionPending(runner, this.#hostState.read(id).settings))
-      return false;
+    if (!runner) return false;
+    const selection = !reset && this.#hostState.read(id).settings;
+    if (selection && !this.#runnerSelectionPending(runner, selection)) return false;
     if (runner.hasWorker) {
-      if (this.#goalEndpoints.has(id)) throw new Error("session-busy");
+      if (this.#goalEndpoints.has(id) || (reset && runner.state.pendingWakes > 0))
+        throw new Error("session-busy");
       const release = runner.retireIfInactive();
       if (!release || !(await release)) throw new Error("session-busy");
     }
@@ -2143,9 +2145,9 @@ export class ClaudeManagedReadOwner {
     const stageSettings =
       operation === "settings" &&
       settingsRunner &&
-      (this.#canStageRunningSettings(id, live) ||
-        (idle &&
-          (resumeNativeDefaults || this.#runnerSelectionPending(settingsRunner, state.settings))));
+      (idle
+        ? resumeNativeDefaults || this.#runnerSelectionPending(settingsRunner, state.settings)
+        : !resumeNativeDefaults && this.#canStageRunningSettings(id, live));
     if ((operation === "settings" || operation === "rename") && live.ownershipReason)
       throw new Error(String(live.ownershipReason));
     if (
@@ -2234,7 +2236,8 @@ export class ClaudeManagedReadOwner {
         !(await this.#autoPermissionAvailable(record.workspace, model, true))
       )
         throw new Error("unsupported-permission-mode");
-      if (!stageSettings && (value.resetDefaults === true || value.effort === null)) {
+      if (resumeNativeDefaults) await this.#retireForSelectedSettings(id, true);
+      else if (!stageSettings && (value.resetDefaults === true || value.effort === null)) {
         claimExternalEffect();
         // Native effortLevel:null selects CLI defaults rather than inherited host settings.
         // Relaunch without only the cleared override so live and restarted behavior agree.
@@ -2562,7 +2565,6 @@ export class ClaudeManagedReadOwner {
       externallyDispatched,
     );
     this.invalidateSchedulePermits(id);
-    if (stageSettings && resumeNativeDefaults) this.#runnerSelections.delete(settingsRunner);
     if (["goal-pause", "goal-clear"].includes(operation)) {
       await this.#goalEndpoints.get(id)?.close();
       this.#goalEndpoints.delete(id);

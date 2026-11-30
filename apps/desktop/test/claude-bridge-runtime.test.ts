@@ -39,6 +39,7 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import * as nativeLogs from "../../../packages/backend/src/session-log-reader";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
@@ -1521,6 +1522,7 @@ describe.skipIf(process.platform !== "darwin")(
       "opened after a long terminal turn and later resumed in the terminal",
       "opened after a long terminal turn without a proved model",
       "opened after a long terminal turn and resumed without a model override",
+      "opened after a long terminal turn and a native wake prevents restoring defaults",
     ] as const)(
       "takes over a disconnected assigned Claude Worker when %s",
       async (scenario) => {
@@ -1624,7 +1626,11 @@ describe.skipIf(process.platform !== "darwin")(
             return settings;
           };
           expect(await call("worker_read", target)).toMatchObject({ status: "idle" });
+          const nativeWakePending =
+            scenario ===
+            "opened after a long terminal turn and a native wake prevents restoring defaults";
           const nativeModelResume =
+            nativeWakePending ||
             scenario === "opened after a long terminal turn and resumed without a model override";
           const unprovedModel =
             nativeModelResume ||
@@ -1976,6 +1982,39 @@ describe.skipIf(process.platform !== "darwin")(
               }
             };
 
+            // Change the otherwise stable transcript so model evidence tries a new read.
+            const title = JSON.stringify({ type: "custom-title", sessionId: nativeId }) + "\n";
+            appendFileSync(source, title);
+            sourceBytes += title;
+            const headerReading = Promise.withResolvers<number>();
+            const releaseHeader = Promise.withResolvers<void>();
+            const open = nativeLogs.openSessionLog;
+            const held = vi.spyOn(nativeLogs, "openSessionLog").mockImplementation(async (file) => {
+              const log = await open(file);
+              if (file !== source) return log;
+              return {
+                ...log,
+                readCurrent: async (buffer, offset, length, position) => {
+                  if (position === 0) {
+                    headerReading.resolve(length);
+                    await releaseHeader.promise;
+                  }
+                  return log.readCurrent(buffer, offset, length, position);
+                },
+              };
+            });
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+            const reading = claude("settings-state", { sessionId });
+            try {
+              expect(await headerReading.promise).toBe(64 * 1024);
+              await vi.advanceTimersByTimeAsync(1_000);
+              expect(await reading).toMatchObject({ current: { model: null } });
+            } finally {
+              releaseHeader.resolve();
+              vi.useRealTimers();
+              held.mockRestore();
+            }
+
             appendProof(input, resumedModel);
             const settings = await readSettings();
             expect(settings).toMatchObject({
@@ -2025,9 +2064,19 @@ describe.skipIf(process.platform !== "darwin")(
             expect(await readSettings()).toMatchObject({
               body: { selected: { modelId: selectedModel, effort: "max" } },
             });
+            const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
+            const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+            const capture = vi
+              .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+              .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, ...args) {
+                started.resolve(this);
+                return nativeSend.apply(this, args);
+              });
             const explicitInput = await completeWorkerTurn(
               "One delegation using the selected model",
             );
+            const runner = await started.promise;
+            capture.mockRestore();
             appendProof(explicitInput, selectedModel);
             const explicitFrames = cli.frames().slice(beforeExplicitSelection);
             const beforeExplicitInput = explicitFrames.slice(
@@ -2051,7 +2100,67 @@ describe.skipIf(process.platform !== "darwin")(
               );
             }
 
-            expect(await changeSettings({ resetDefaults: true })).toMatchObject({ accepted: true });
+            const pid = runner.processId;
+            expect(pid).not.toBeNull();
+            if (nativeWakePending) {
+              // The native scheduler can wake before AgentKib sends another input.
+              runner.state.backgroundTasksEnabled = true;
+              runner.state.durableJobs = () => true;
+              const observed = runner.optionsSnapshot.settings;
+              expect(observed.effort).toBe("max");
+              expect(await changeSettings({ resetDefaults: true })).toMatchObject({
+                accepted: false,
+                controlOutcome: "not-dispatched",
+              });
+              expect(runner.processId).toBe(pid);
+              expect(host.read(sessionId).settings).toMatchObject({
+                model: selectedModel,
+                effort: "max",
+              });
+              runner.state.frame({
+                type: "assistant",
+                parent_tool_use_id: null,
+                message: {
+                  id: randomUUID(),
+                  model: selectedModel,
+                  usage: { input_tokens: 7 },
+                  content: [{ type: "text", text: "Native scheduled turn" }],
+                },
+              });
+              expect(runner.state).toMatchObject({
+                turnOrigin: "self",
+                status: "running",
+                model: selectedModel,
+              });
+              expect(runner.state.turnId).not.toBe(explicitInput.uuid);
+              expect(runner.optionsSnapshot.settings).toEqual(observed);
+              expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(3);
+              return;
+            }
+            const shutdownEntered = Promise.withResolvers<void>();
+            const allowShutdown = Promise.withResolvers<void>();
+            const shutdown = runner.shutdown.bind(runner);
+            vi.spyOn(runner, "shutdown").mockImplementationOnce(async () => {
+              shutdownEntered.resolve();
+              await allowShutdown.promise;
+              await shutdown();
+            });
+            const reset = changeSettings({ resetDefaults: true });
+            try {
+              await Promise.race([
+                shutdownEntered.promise,
+                reset.then(() => {
+                  throw new Error("Reset finished before the old CLI started retiring");
+                }),
+              ]);
+              expect(processAlive(pid!)).toBe(true);
+              expect(host.read(sessionId).settings.model).toBe(selectedModel);
+            } finally {
+              allowShutdown.resolve();
+            }
+            expect(await reset).toMatchObject({ accepted: true });
+            expect(runner.hasWorker).toBe(false);
+            expect(processAlive(pid!)).toBe(false);
             await expectUnknownModel();
             expect(await live()).toMatchObject({ model: null });
             expect(host.read(sessionId).nativeHandoverModel).toMatchObject({

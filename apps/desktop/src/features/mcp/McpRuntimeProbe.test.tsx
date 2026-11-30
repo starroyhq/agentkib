@@ -72,7 +72,9 @@ describe("McpRuntimeProbe", () => {
       expect(screen.getByRole("button", { name: tr("mcp.probe") })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: tr("mcp.probe") }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Process failed");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(tr("errors.generic"));
+    expect(alert).not.toHaveTextContent("Process failed");
     expect(screen.queryByText("Upstream probe passed · 0 tools")).toBeNull();
   });
 });

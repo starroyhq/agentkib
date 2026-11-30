@@ -3138,7 +3138,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(stop).toMatchObject({ requestId: expect.any(String), deviceId: localDeviceId });
       expect(
         await rpc("control.receipt", { requestId: stop.requestId, deviceId: localDeviceId }),
-      ).toMatchObject({ found: false });
+      ).toMatchObject({
+        found: true,
+        requestId: stop.requestId,
+        sessionId: worker,
+        status: "not-dispatched",
+        ack: { accepted: false, completed: false, controlOutcome: "not-dispatched" },
+      });
       expect(frames()).toEqual(before);
     });
 

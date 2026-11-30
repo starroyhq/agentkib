@@ -111,7 +111,7 @@ export function HistorySearchSettings() {
         <>
           <HistoryCoverageStatus status={status} locale={locale} agentName={agentName} />
           <p className="text-xs text-muted-foreground">
-            {Math.ceil(status.bytes / 1024)} / {Math.ceil(status.limitBytes / 1024)} KiB
+            {historySize(status.bytes)} / {historySize(status.limitBytes)}
           </p>
         </>
       )}
@@ -154,4 +154,17 @@ export function HistorySearchSettings() {
       )}
     </SettingsSection>
   );
+}
+
+/** The index size in the largest unit that keeps it readable, never a raw KiB count. */
+export function historySize(bytes: number) {
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const rounded = value >= 10 || Number.isInteger(value) ? Math.round(value) : value.toFixed(1);
+  return `${rounded} ${units[unit]}`;
 }

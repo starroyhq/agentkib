@@ -44,7 +44,7 @@ describe("AppearanceSettings", () => {
     expect(screen.getByRole("button", { name: "Light" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Dark" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Follow System" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sakura" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sakura Pink" })).toBeTruthy();
     expect(
       screen.queryByText(
         "Applies a coordinated palette to actions, focus, selections, surfaces, and the sidebar.",
@@ -59,7 +59,7 @@ describe("AppearanceSettings", () => {
     setAccentThemePreference.mockResolvedValue(nextRuntime);
     render(<AppearanceSettings runtime={runtime} onChanged={onChanged} />);
 
-    await user.click(screen.getByRole("button", { name: "Sakura" }));
+    await user.click(screen.getByRole("button", { name: "Sakura Pink" }));
 
     await waitFor(() => expect(setAccentThemePreference).toHaveBeenCalledWith("sakura"));
     expect(onChanged).toHaveBeenCalledWith(nextRuntime);
@@ -93,7 +93,7 @@ describe("AppearanceSettings", () => {
     window.localStorage.setItem("agentkib.accent-theme", "vtron");
     render(<AppearanceSettings runtime={runtime} onChanged={onChanged} />);
 
-    await user.click(screen.getByRole("button", { name: "Sakura" }));
+    await user.click(screen.getByRole("button", { name: "Sakura Pink" }));
 
     expect((await screen.findByRole("alert")).textContent).toContain("preference write failed");
     expect(onChanged).not.toHaveBeenCalled();

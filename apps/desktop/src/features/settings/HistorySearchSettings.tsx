@@ -106,52 +106,55 @@ export function HistorySearchSettings() {
   const loadingTitle = busy ? c.loading : undefined;
   return (
     <SettingsSection title={c.settings}>
-      <p className="text-sm text-muted-foreground">{c.settingsInfo}</p>
-      {status && (
-        <>
-          <HistoryCoverageStatus status={status} locale={locale} agentName={agentName} />
-          <p className="text-xs text-muted-foreground">
-            {historySize(status.bytes)} / {historySize(status.limitBytes)}
-          </p>
-        </>
-      )}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          variant="outline"
-          disabled={busy || !status}
-          title={loadingTitle}
-          aria-busy={activeOperation === "toggle" || undefined}
-          onClick={() => void run("toggle")}
-        >
-          {activeOperation === "toggle" && spinner}
-          {status?.enabled ? c.disable : c.enable}
-        </Button>
-        <Button
-          variant="outline"
-          disabled={busy}
-          title={loadingTitle}
-          aria-busy={activeOperation === "clear" || undefined}
-          onClick={() => void run("clear")}
-        >
-          {activeOperation === "clear" && spinner}
-          {c.clear}
-        </Button>
-        <Button
-          variant="outline"
-          disabled={busy || !status?.enabled}
-          title={loadingTitle}
-          aria-busy={activeOperation === "rebuild" || undefined}
-          onClick={() => void run("rebuild")}
-        >
-          {activeOperation === "rebuild" && spinner}
-          {c.rebuild}
-        </Button>
+      {/* The card's own padding, like the rows of the other settings cards. */}
+      <div className="grid gap-3 p-4">
+        {status && (
+          <>
+            {/* One short line; the per-state counts stay in diagnostics. */}
+            <HistoryCoverageStatus status={status} locale={locale} agentName={agentName} compact />
+            <p className="text-xs text-muted-foreground">
+              {historySize(status.bytes)} / {historySize(status.limitBytes)}
+            </p>
+          </>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={busy || !status}
+            title={loadingTitle}
+            aria-busy={activeOperation === "toggle" || undefined}
+            onClick={() => void run("toggle")}
+          >
+            {activeOperation === "toggle" && spinner}
+            {status?.enabled ? c.disable : c.enable}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={busy}
+            title={loadingTitle}
+            aria-busy={activeOperation === "clear" || undefined}
+            onClick={() => void run("clear")}
+          >
+            {activeOperation === "clear" && spinner}
+            {c.clear}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={busy || !status?.enabled}
+            title={loadingTitle}
+            aria-busy={activeOperation === "rebuild" || undefined}
+            onClick={() => void run("rebuild")}
+          >
+            {activeOperation === "rebuild" && spinner}
+            {c.rebuild}
+          </Button>
+        </div>
+        {error && (
+          <SettingsNotice tone="error" role="alert">
+            {c.error}
+          </SettingsNotice>
+        )}
       </div>
-      {error && (
-        <SettingsNotice tone="error" role="alert">
-          {c.error}
-        </SettingsNotice>
-      )}
     </SettingsSection>
   );
 }

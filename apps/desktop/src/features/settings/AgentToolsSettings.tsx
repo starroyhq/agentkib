@@ -1151,9 +1151,24 @@ function BatchUpdateResults({ report }: { report: BatchUpdateReport }) {
 function AgentToolsLoading() {
   const { t: tr } = useTranslation();
   return (
-    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4" aria-label={tr("common.loading")}>
+    // The loaded list's own card and rows, so nothing jumps when the tools arrive.
+    <div
+      role="status"
+      aria-label={tr("common.loading")}
+      className="overflow-hidden rounded-xl border border-border/70 bg-card"
+    >
       {Array.from({ length: 7 }, (_, index) => (
-        <div key={index} className="h-[178px] animate-pulse rounded-xl border bg-muted/35" />
+        <div
+          key={index}
+          aria-hidden="true"
+          className="flex min-h-16 items-center gap-3 border-b border-border/60 px-5 py-3 last:border-b-0"
+        >
+          <span className="size-8 shrink-0 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />
+          <span className="grid flex-1 gap-1.5">
+            <span className="h-3.5 w-1/4 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+            <span className="h-3 w-2/5 animate-pulse rounded bg-muted/70 motion-reduce:animate-none" />
+          </span>
+        </div>
       ))}
     </div>
   );

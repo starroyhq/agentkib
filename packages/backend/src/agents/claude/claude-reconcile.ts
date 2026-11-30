@@ -777,7 +777,7 @@ export async function runClaudeReconcile(
   recover: (live: Record<string, unknown>) => Promise<boolean>,
   hasPending: () => boolean,
   started: (live: Record<string, unknown>) => void,
-  settled: (live: Record<string, unknown>, reason: string | null) => void,
+  settled: (live: Record<string, unknown>, reason: string | null, recovered?: boolean) => void,
 ) {
   let live = await readLive();
   const prior = receipt.claim(sessionId, deviceId, {
@@ -793,8 +793,9 @@ export async function runClaudeReconcile(
   try {
     started(live);
     let reason: string | undefined;
+    let recovered = false;
     if (live.status === "outcome-unknown" || hasPending()) {
-      await recover(live).catch((error: unknown) => {
+      recovered = await recover(live).catch((error: unknown) => {
         if (
           !(error instanceof Error) ||
           ![
@@ -807,13 +808,13 @@ export async function runClaudeReconcile(
         reason = error.message;
         return false;
       });
-      live = await readLive();
+      live = recovered ? await readLive() : await readLive().catch(() => live);
     }
     const pending = hasPending();
     const reconciled = live.status === "idle" && !pending;
     const failure = reconciled ? null : (reason ?? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     settling = true;
-    settled(live, pending || live.status === "outcome-unknown" ? failure : null);
+    settled(live, pending || live.status === "outcome-unknown" ? failure : null, recovered);
     const result = {
       ...identity,
       accepted: true,

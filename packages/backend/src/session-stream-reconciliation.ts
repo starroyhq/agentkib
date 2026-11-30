@@ -10,7 +10,13 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
 
 export function isReconciling(live: Live): boolean {
   const phase = live.reconciliation;
-  return !!phase && typeof phase === "object" && "phase" in phase && phase.phase === "reconciling";
+  return (
+    !!phase &&
+    typeof phase === "object" &&
+    !Array.isArray(phase) &&
+    "phase" in phase &&
+    phase.phase === "reconciling"
+  );
 }
 
 export function reconcilingSessionSnapshot(live: Live): SessionStreamSnapshot | undefined {

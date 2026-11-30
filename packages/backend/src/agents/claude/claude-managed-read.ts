@@ -4278,9 +4278,9 @@ export class ClaudeManagedReadOwner {
           hasOtherPendingClaudeReceipts(this.dataDir, id, requestId) ||
           hasPendingClaudeSteeringRecovery(this.dataDir, this.#load(id)),
         phase.started,
-        (live, failure) => {
+        (live, failure, recovered) => {
           if (!failure) this.#automaticReconciliation.forget(id);
-          phase.settled(live, failure);
+          phase.settled(live, failure, recovered);
         },
       );
     } finally {

@@ -36,11 +36,12 @@ export interface OutcomeDraftPayload extends OutcomeDraftItems {
   attachmentIds: readonly string[];
 }
 
-export interface PendingSendPreview {
+export interface PendingSend {
   text: string;
-  requestId: string;
+  requestId?: string;
   afterEventId?: string;
 }
+export type PendingSendPreview = PendingSend & { requestId: string };
 
 export type ControlNotice = "accepted" | "uncertain" | "notDispatched";
 /** The control call a notice came from; the interaction card shows its own outcomes. */
@@ -206,7 +207,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   setBusy: (busy: boolean) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
-  setPendingSend: (pending?: PendingSendPreview & { sessionId: string }) => void;
+  setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
@@ -393,9 +394,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
-        ? { requestId, text, afterEventId: page?.events.at(-1)?.id }
+        ? { text, afterEventId: page?.events.at(-1)?.id }
         : undefined;
-    if (preview) setPendingSend({ sessionId: id, ...preview });
+    // Managed Claude assigns the direct send request ID to the original user message.
+    // A host that doesn't prove this binding only gets the existing short-lived preview.
+    const identifiedPreview =
+      preview && live.executionMode === "claude-managed" && command === undefined
+        ? { ...preview, requestId }
+        : undefined;
+    if (preview) setPendingSend({ sessionId: id, ...(identifiedPreview ?? preview) });
     const durableReceipt = needsDurableReceipt(
       sessions.find((session) => session.id === id)?.agent,
       live.executionMode,
@@ -443,7 +450,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 resourceSelections: extra?.resourceSelections ?? [],
                 historyReferences,
               },
-              command === undefined ? preview : undefined,
+              identifiedPreview,
             );
           durablePending.current = readPending(scope);
         } catch {

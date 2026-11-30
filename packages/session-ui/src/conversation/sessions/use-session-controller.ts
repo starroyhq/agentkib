@@ -2,6 +2,7 @@ import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
   type OutcomeDraftItems,
+  type PendingSend,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
   type ControlKind,
@@ -64,7 +65,7 @@ import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
 import { unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
-import { useOutcomeDrafts } from "./outcome-drafts";
+import { pendingInputPreviews, useOutcomeDrafts } from "./outcome-drafts";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
@@ -490,12 +491,7 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const [pendingSend, setPendingSend] = useState<{
-    sessionId: string;
-    requestId?: string;
-    text: string;
-    afterEventId?: string;
-  }>();
+  const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -1783,11 +1779,6 @@ export function useSessionController<Words extends ControllerWords>(
           (entry) => entry.sessionId === selected && !awaitsReceiptResponse(entry.requestId),
         )
       : [];
-  // A local preview is owned by the original submission and is never persisted as history.
-  const pendingMessagePreviews = selectedOutcomes.flatMap(({ requestId }) => {
-    const draft = outcomeDrafts.current.get(requestId);
-    return draft?.scope === pendingScopeKey && draft?.preview ? [draft.preview] : [];
-  });
   const canContinueOutcome = (entry: PendingControl) =>
     entry.createdAt !== undefined &&
     outcomeClock - entry.createdAt >= SESSION_OUTCOME_GRACE_MS &&
@@ -2886,7 +2877,11 @@ export function useSessionController<Words extends ControllerWords>(
     forkContinuation,
     takeContinuationDraft,
     pendingSend,
-    pendingMessagePreviews: pendingMessagePreviews.length ? pendingMessagePreviews : undefined,
+    pendingMessagePreviews: pendingInputPreviews(
+      selectedOutcomes,
+      pendingScopeKey,
+      outcomeDrafts.current,
+    ),
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

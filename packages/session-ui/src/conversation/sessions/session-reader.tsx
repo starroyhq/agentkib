@@ -24,6 +24,8 @@ import { SessionDetailHeader } from "../../session-detail-header";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
+import { claudeComposerWriteLock } from "../../agents/claude-code/session-reconcile";
+import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
@@ -110,6 +112,7 @@ type SessionReaderProps = {
   Composer: ComponentType<{
     connectionStatusInBanner: boolean;
     connectionNoticeInToolbar?: boolean;
+    writeLockLabel?: string;
     retryRef?: { current: (() => Promise<unknown> | void) | null };
   }>;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
@@ -205,6 +208,14 @@ export function SessionReader({
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
   if (!access || !selected) return null;
   const composerSurface = sessionComposerSurface(current, access);
+  const writeLockLabel = claudeComposerWriteLock(
+    selected,
+    access,
+    locale,
+    selectedLive,
+    session.capabilities,
+    !!session.forkContinuation,
+  );
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
     sessionId: selected,
     live: selectedLive,
@@ -401,6 +412,7 @@ export function SessionReader({
               <Composer
                 connectionStatusInBanner={!!banner && !composerBanner}
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
+                writeLockLabel={writeLockLabel}
                 retryRef={retrySendRef}
                 key={selected}
               />
@@ -441,6 +453,8 @@ export function SessionReader({
                     />
                     {canStop ? (
                       action
+                    ) : writeLockLabel ? (
+                      <ComposerPrimaryStatus label={writeLockLabel} />
                     ) : (
                       <SessionOutcomeAction
                         session={session}

@@ -327,6 +327,109 @@ describe("conversation reading position", () => {
     }
   });
 
+  it("keeps same-text submissions in send order and settles each receipt independently", () => {
+    vi.useFakeTimers();
+    try {
+      const text = "Identical message";
+      const previewA = { requestId: "request-a", text, afterEventId: "tail" };
+      const previewB = { requestId: "request-b", text, afterEventId: "tail" };
+      const outcomeA = { sessionId: "first", requestId: previewA.requestId, kind: "send" as const };
+      const outcomeB = { ...outcomeA, requestId: previewB.requestId };
+      const nativeB = { ...message("native-b", text), kind: "user-message" as const };
+
+      state.pendingMessagePreviews = [previewA];
+      state.pendingSend = { ...previewB, sessionId: "first" };
+      state.selectedOutcomes = [outcomeA];
+      state.canContinueOutcome = (outcome) => outcome.requestId === outcomeA.requestId;
+      const view = render(<SessionReader />);
+      const userRows = () =>
+        Array.from(view.container.querySelectorAll('[data-message-role="user"] [data-event-id]'));
+      const rowIds = () => userRows().map((row) => row.getAttribute("data-event-id"));
+      const status = (id: string) =>
+        userRows()
+          .find((row) => row.getAttribute("data-event-id") === id)
+          ?.parentElement?.querySelector(
+            ":scope > [data-message-actions] > [data-message-receipt-status]",
+          ) ?? null;
+
+      act(() => vi.advanceTimersByTime(300));
+      expect(rowIds()).toEqual(["request-a", "request-b"]);
+      expect(status("request-a")).toHaveTextContent("结果未确认");
+      expect(status("request-b")).toBeNull();
+
+      const initialEvents = state.page!.events;
+      state.page = { ...state.page!, events: [...initialEvents, nativeB] };
+      view.rerender(<SessionReader />);
+      expect(rowIds()).toEqual(["request-a", "request-b", "native-b"]);
+      expect(status("request-a")).toHaveTextContent("结果未确认");
+      expect(status("request-b")).toBeNull();
+      expect(status("native-b")).toBeNull();
+
+      state.pendingSend = undefined;
+      state.pendingMessagePreviews = [previewA, previewB];
+      state.selectedOutcomes = [outcomeA, outcomeB];
+      view.rerender(<SessionReader />);
+      act(() => vi.advanceTimersByTime(300));
+      expect(rowIds()).toEqual(["request-a", "request-b", "native-b"]);
+      expect(status("request-a")).toHaveTextContent("结果未确认");
+      expect(status("request-b")).toHaveTextContent("核对中");
+      expect(status("native-b")).toBeNull();
+
+      const nativeA = {
+        ...message("request-a", "Recorded message A"),
+        kind: "user-message" as const,
+      };
+      state.page = { ...state.page, events: [...initialEvents, nativeA, nativeB] };
+      view.rerender(<SessionReader />);
+      expect(rowIds()).toEqual(["request-a", "request-b", "native-b"]);
+      expect(screen.getByText("Recorded message A")).toBeVisible();
+      expect(status("request-a")).toHaveTextContent("结果未确认");
+      expect(status("request-b")).toHaveTextContent("核对中");
+      expect(status("native-b")).toBeNull();
+
+      state.pendingMessagePreviews = [previewB];
+      state.selectedOutcomes = [outcomeB];
+      view.rerender(<SessionReader />);
+      expect(rowIds()).toContain("request-a");
+      expect(rowIds()).toContain("request-b");
+      expect(rowIds()).toContain("native-b");
+      expect(status("request-a")).toBeNull();
+      expect(status("request-b")).toHaveTextContent("核对中");
+      expect(status("native-b")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an older host's unbound send and history row free of receipt labels", () => {
+    vi.useFakeTimers();
+    try {
+      const text = "Older host text";
+      state.pendingSend = { sessionId: "first", text, afterEventId: "tail" };
+      state.selectedOutcomes = [
+        { sessionId: "first", requestId: "original-request", kind: "send" },
+      ];
+      state.canContinueOutcome = () => true;
+      const view = render(<SessionReader />);
+      act(() => vi.advanceTimersByTime(301));
+      expect(screen.getByText(text)).toBeVisible();
+      expect(view.container.querySelector("[data-message-receipt-status]")).toBeNull();
+
+      const legacyUser = { ...message("legacy-native-id", text), kind: "user-message" as const };
+      state.page = { ...state.page!, events: [...state.page!.events, legacyUser] };
+      view.rerender(<SessionReader />);
+      act(() => vi.advanceTimersByTime(301));
+      expect(view.container.querySelector('[data-event-id="session-pending:user"]')).toBeNull();
+      expect(view.container.querySelector('[data-event-id="legacy-native-id"]')).toHaveTextContent(
+        text,
+      );
+      expect(view.container.querySelector("[data-message-receipt-status]")).toBeNull();
+      expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("places an empty-history pending user before the live stream fallback", () => {
     state.page = { events: [], warnings: [] };
     state.pendingSend = { sessionId: "first", text: "question" };

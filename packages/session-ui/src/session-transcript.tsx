@@ -5,7 +5,7 @@ import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
-import type { PendingSendPreview } from "./session-control";
+import type { PendingSend, PendingSendPreview } from "./session-control";
 import {
   ConversationImages,
   conversationImageCopy,
@@ -661,7 +661,7 @@ function MessageBlock({
 
 export interface SessionTranscriptProps {
   events: ConversationEvent[];
-  pendingMessage?: { text: string; requestId?: string; afterEventId?: string };
+  pendingMessage?: PendingSend;
   pendingMessagePreviews?: readonly PendingSendPreview[];
   messageReceiptPhases?: ReadonlyMap<string, MessageReceiptPhase>;
   streamText?: string;
@@ -768,40 +768,52 @@ export function SessionTranscript({
         continue;
       projected.push({ ...event, turn_meta: undefined });
     }
-    const previews = [
-      ...(pendingMessage ? [pendingMessage] : []),
-      ...(pendingMessagePreviews ?? []).filter(
-        (preview) => preview.requestId !== pendingMessage?.requestId,
-      ),
-    ];
+    const previews: PendingSend[] = [...(pendingMessagePreviews ?? [])];
+    if (
+      pendingMessage &&
+      !previews.some((preview) => preview.requestId === pendingMessage.requestId)
+    )
+      previews.push(pendingMessage);
+    const anchors = new Set(projected.map((event) => event.id));
+    const insertedAfter = new Map<string | undefined, string>();
     for (const preview of previews) {
-      const anchor = preview.afterEventId
-        ? projected.findIndex((item) => item.id === preview.afterEventId) + 1
-        : 0;
-      // Native replies can precede persistence of their user message. Keep the
-      // temporary row at the send-time boundary, rather than after those replies.
+      const boundary =
+        preview.afterEventId && anchors.has(preview.afterEventId)
+          ? preview.afterEventId
+          : undefined;
+      const previous = insertedAfter.get(boundary) ?? boundary;
+      const index = previous ? projected.findIndex((item) => item.id === previous) + 1 : 0;
       if (
-        !projected.some(
-          (event) => event.kind === "user-message" && event.id === preview.requestId,
-        ) &&
-        !projected
-          .slice(anchor)
+        preview.requestId &&
+        projected.some((event) => event.kind === "user-message" && event.id === preview.requestId)
+      ) {
+        insertedAfter.set(boundary, preview.requestId);
+        continue;
+      }
+      // Only the old, single transient preview uses this visual deduplication.
+      // A receipt-bound preview remains until that exact native ID arrives.
+      if (
+        !preview.requestId &&
+        projected
+          .slice(index)
           .some(
             (item) =>
               item.kind === "user-message" &&
               !item.ephemeral &&
               item.content?.trim() === preview.text.trim(),
           )
-      ) {
-        projected.splice(anchor, 0, {
-          id: preview.requestId ?? "session-pending:user",
-          kind: "user-message",
-          content: preview.text,
-          attachment_count: 0,
-          truncated: false,
-          ephemeral: true,
-        });
-      }
+      )
+        continue;
+      const id = preview.requestId ?? "session-pending:user";
+      projected.splice(index, 0, {
+        id,
+        kind: "user-message",
+        content: preview.text,
+        attachment_count: 0,
+        truncated: false,
+        ephemeral: true,
+      });
+      insertedAfter.set(boundary, id);
     }
     if (streamText) {
       projected.push({

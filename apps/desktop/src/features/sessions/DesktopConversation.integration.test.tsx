@@ -358,8 +358,11 @@ describe("desktop embedded conversation", () => {
       reason: "control-outcome-unconfirmed",
     };
     act(() => emitLive(1));
-    await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeDisabled());
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(
+      await screen.findByText("写入锁定", { selector: '[data-slot="composer-primary-status"]' }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "发送" })).not.toBeInTheDocument();
+    fireEvent.submit(screen.getByRole("textbox", { name: "发送消息" }).closest("form")!);
     expect(mutations()).toEqual([]);
     expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue("保留桌面草稿");
     expect(screen.queryByText(claudeConnectionCopy["zh-CN"].managedUnconfirmed)).toBeNull();
@@ -889,7 +892,10 @@ describe("desktop embedded conversation", () => {
       expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+      expect(
+        screen.getByText("写入锁定", { selector: '[data-slot="composer-primary-status"]' }),
+      ).toBeVisible();
+      expect(screen.queryByRole("button", { name: "发送" })).not.toBeInTheDocument();
       expect(readPending(scope)).toContainEqual(expect.objectContaining({ requestId }));
       const mutations = vi
         .mocked(bridge.request)
@@ -902,23 +908,28 @@ describe("desktop embedded conversation", () => {
       {
         reason: "claude-owner-check-unavailable",
         liveReason: "claude-owner-check-unavailable",
-        label: undefined,
+        label: "写入锁定",
         manage: true,
       },
       {
         reason: "claude-owner-check-unavailable",
         liveReason: "writer-unconfirmed",
         label: "占用中",
-        scope: "后台进程",
-        hasDisabledEndProcess: true,
         manage: true,
       },
-      { reason: "claude-protocol-violation", label: undefined, manage: true },
-      { reason: undefined, label: undefined, manage: true },
-      { reason: undefined, label: undefined, manage: false },
+      {
+        reason: "claude-owner-check-unavailable",
+        liveReason: "writer-unconfirmed",
+        label: "占用中",
+        canEnd: true,
+        manage: true,
+      },
+      { reason: "claude-protocol-violation", label: "写入锁定", manage: true },
+      { reason: undefined, label: "写入锁定", manage: true },
+      { reason: undefined, label: "写入锁定", manage: false },
     ])(
-      "renders status for $label with manage=$manage (liveReason=$liveReason)",
-      async ({ reason, liveReason, label, scope, hasDisabledEndProcess, manage }) => {
+      "renders a host write fence with manage=$manage and end-process=$canEnd (liveReason=$liveReason)",
+      async ({ reason, liveReason, label, canEnd, manage }) => {
         vi.spyOn(window, "scrollTo").mockImplementation(() => {});
         const current = {
           ...live(),
@@ -943,11 +954,10 @@ describe("desktop embedded conversation", () => {
                   sessionId: current.sessionId,
                   executionMode: "claude-managed",
                   status: current.status,
-                  features: available
-                    ? { reconcile: { available } }
-                    : reason
-                      ? { reconcile: { available, reason } }
-                      : {},
+                  features: {
+                    ...(available || reason ? { reconcile: { available, reason } } : {}),
+                    ...(canEnd ? { "end-process": { available: true } } : {}),
+                  },
                 },
               };
             default:
@@ -969,20 +979,23 @@ describe("desktop embedded conversation", () => {
             />,
           );
         });
-        if (label) expect(screen.getByText(label)).toHaveAttribute("role", "status");
-        else expect(document.querySelector('[data-session-status-slot="B"]')).toBeNull();
-        if (scope) expect(screen.getByText(scope)).toBeVisible();
-        if (hasDisabledEndProcess) {
-          const endBtn = screen.getByRole("button", { name: "结束进程" });
-          expect(endBtn).toBeDisabled();
-          expect(endBtn).not.toHaveAttribute("title");
+        const slot = document.querySelector('[data-session-status-slot="B"]');
+        const primaryStatus = document.querySelector('[data-slot="composer-primary-status"]');
+        if (canEnd) {
+          expect(slot).toHaveTextContent(label);
+          expect(slot).toHaveTextContent("后台进程");
+          expect(screen.getByRole("button", { name: "结束进程" })).toBeEnabled();
+          expect(primaryStatus).toBeNull();
+          expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
         } else {
+          expect(slot).toBeNull();
+          expect(primaryStatus).toHaveTextContent(label);
           expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+          expect(screen.queryByRole("button", { name: "发送" })).not.toBeInTheDocument();
         }
         expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);

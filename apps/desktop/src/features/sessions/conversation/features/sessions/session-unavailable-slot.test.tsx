@@ -96,9 +96,10 @@ const baseCaps = (overrides: Partial<SessionCapabilities> = {}): SessionCapabili
 });
 
 describe("SessionUnavailableSlot (Slot B)", () => {
-  it("keeps a queue that still requires reconciliation out of Slot B when it cannot resume", async () => {
+  it("keeps a paused queue visible when unresolved input prevents resuming it", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const refresh = vi.fn(async () => undefined);
+    const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const client = { managedAction } as unknown as WebClient;
     const schedule = {
       paused: true,
@@ -125,11 +126,13 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         busy={false}
         locale="zh-CN"
         refresh={refresh}
+        runSessionAction={runSessionAction}
       />,
     );
 
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
-    expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
@@ -144,6 +147,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           schedule,
           features: {
             reconcile: { available: false, reason: "session-busy" },
+            "queue-resume": { available: true },
           },
         })}
         client={client}
@@ -152,8 +156,14 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         busy={false}
         locale="zh-CN"
         refresh={refresh}
+        runSessionAction={runSessionAction}
       />,
     );
+    const resume = screen.getByRole("button", { name: "恢复" });
+    expect(resume).toBeDisabled();
+    expect(resume).not.toHaveAttribute("title");
+    fireEvent.click(resume);
+    expect(runSessionAction).not.toHaveBeenCalled();
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
   });
@@ -424,6 +434,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
     expect(screen.queryByText("跟随不可用")).not.toBeInTheDocument();
+    expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
   });
 
   it("gates end-process and recovery-fork strictly to writer-unconfirmed and keeps ordinary outcome-unknown buttonless", async () => {
@@ -502,6 +513,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // keeps End process visible and disabled in place (U16).
     const writerLive = baseLive({
       status: "outcome-unknown",
+      sendEnabled: false,
       reason: "Claude process cleanup unconfirmed",
       revision: 7,
       state: baseSessionState({
@@ -578,7 +590,6 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       paused: true,
       reason: "scheduled-outcome-unknown",
       revision: 3,
-      requiresReconcile: true as const,
     };
 
     render(
@@ -606,6 +617,56 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.getByText("排队已暂停")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
+  });
+
+  it("keeps an unresolved paused queue and writer recovery in the same slot", async () => {
+    const runSessionAction = vi.fn(async () => ({ resumed: true }));
+    const managedAction = vi.fn(async () => ({ reconciled: true }));
+    const { container } = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          state: baseSessionState(),
+          schedule: {
+            paused: true,
+            reason: "scheduled-outcome-unknown",
+            revision: 2,
+            requiresReconcile: true,
+          },
+        })}
+        capabilities={baseCaps({
+          features: {
+            "end-process": { available: true },
+            "queue-resume": { available: true },
+          },
+        })}
+        client={{ managedAction } as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        revision={3}
+        runSessionAction={runSessionAction}
+        refresh={async () => undefined}
+      />,
+    );
+    expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
+    expect(screen.getByText("占用中")).toBeVisible();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    const resume = screen.getByRole("button", { name: "恢复" });
+    expect(resume).toBeDisabled();
+    fireEvent.click(resume);
+    expect(runSessionAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "结束进程" }));
+    await waitFor(() =>
+      expect(managedAction).toHaveBeenCalledWith(
+        "reconcile",
+        expect.objectContaining({ endOwnedProcess: true, expectedRevision: 3 }),
+      ),
+    );
   });
 
   it("renders notDispatched with bound Retry action and omits Retry when no action is bound", async () => {

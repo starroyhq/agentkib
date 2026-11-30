@@ -11,24 +11,36 @@ import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-s
 const recoveryCopy = {
   "zh-CN": {
     occupied: "占用中",
+    takeover: "接管确认中",
+    handback: "交还确认中",
+    writeLocked: "写入锁定",
     backgroundProcess: "后台进程",
     endProcess: "结束进程",
     fork: "另开分叉继续",
   },
   "zh-Hant": {
     occupied: "佔用中",
+    takeover: "接管確認中",
+    handback: "交還確認中",
+    writeLocked: "寫入鎖定",
     backgroundProcess: "背景程序",
     endProcess: "結束程序",
     fork: "另開分支繼續",
   },
   "en-US": {
     occupied: "In use",
+    takeover: "Confirming takeover",
+    handback: "Confirming return",
+    writeLocked: "Writes locked",
     backgroundProcess: "Background process",
     endProcess: "End process",
     fork: "Fork & continue",
   },
   "ja-JP": {
     occupied: "使用中",
+    takeover: "引き継ぎ確認中",
+    handback: "返却確認中",
+    writeLocked: "書き込みロック中",
     backgroundProcess: "バックグラウンドプロセス",
     endProcess: "プロセスを終了",
     fork: "分岐して続ける",
@@ -54,6 +66,12 @@ export function isWriterUnconfirmed(
 ): boolean {
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const selectedCaps = capabilities?.sessionId === sessionId ? capabilities : undefined;
+  if (
+    selectedLive?.executionMode !== "claude-managed" ||
+    selectedLive.status !== "outcome-unknown" ||
+    selectedLive.sendEnabled !== false
+  )
+    return false;
   const liveLease = selectedLive?.state?.lease;
   if (liveLease) {
     return liveLease.reason === "writer-unconfirmed";
@@ -68,6 +86,68 @@ export function isWriterUnconfirmed(
   );
 }
 
+export function writerRecoveryActions(
+  sessionId: string,
+  access: Access,
+  capabilities?: SessionCapabilities,
+  revision?: number,
+  hasFork = false,
+) {
+  const features = capabilities?.sessionId === sessionId ? capabilities.features : undefined;
+  const canManage = access.status === "approved" && access.device?.manage;
+  return {
+    canEnd: !!(
+      canManage &&
+      access.protocolVersion === 2 &&
+      access.experimentalEnabled &&
+      features?.["end-process"]?.available &&
+      Number.isSafeInteger(revision)
+    ),
+    canFork: !!(canManage && hasFork && features?.["recovery-fork"]?.available),
+    hasRecoveryForkFeature: hasFork && features?.["recovery-fork"] !== undefined,
+  };
+}
+
+export function claudeComposerWriteLock(
+  sessionId: string,
+  access: Access,
+  locale: InteractionLocale,
+  live?: Live,
+  capabilities?: SessionCapabilities,
+  hasFork = false,
+): string | undefined {
+  if (
+    live?.sessionId !== sessionId ||
+    live.executionMode !== "claude-managed" ||
+    live.sendEnabled !== false ||
+    live.status !== "outcome-unknown" ||
+    access.status !== "approved" ||
+    !access.device?.send
+  )
+    return;
+  const copy = recoveryCopy[locale];
+  const lease = live.state?.lease?.reason;
+  if (lease === "takeover-unconfirmed") return copy.takeover;
+  if (lease === "handback-unconfirmed") return copy.handback;
+  if (isWriterUnconfirmed(live, capabilities, sessionId)) {
+    const { canEnd, canFork } = writerRecoveryActions(
+      sessionId,
+      access,
+      capabilities,
+      live.revision,
+      hasFork,
+    );
+    return canEnd || canFork ? undefined : copy.occupied;
+  }
+  // Older hosts can prove the write fence without describing the pending lease.
+  if (!live.state) return copy.writeLocked;
+}
+
+export type ClaudePausedQueueStatus = {
+  label: string;
+  resume: SessionStatusSlotAction;
+};
+
 export function ClaudeSessionReconcile({
   sessionId,
   access,
@@ -79,6 +159,7 @@ export function ClaudeSessionReconcile({
   revision,
   fork,
   refresh,
+  pausedQueue,
 }: {
   sessionId: string;
   access: Access;
@@ -90,6 +171,7 @@ export function ClaudeSessionReconcile({
   revision?: number;
   fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
+  pausedQueue?: ClaudePausedQueueStatus;
 }) {
   const [checking, setChecking] = useState(false);
   const pending = useRef(false);
@@ -100,29 +182,18 @@ export function ClaudeSessionReconcile({
       mounted.current = false;
     };
   }, []);
-  if (!isWriterUnconfirmed(live, capabilities, sessionId)) return null;
-  const canRefresh = access.status === "approved";
-  const canEnd =
-    canRefresh &&
-    access.protocolVersion === 2 &&
-    access.experimentalEnabled &&
-    access.device?.manage &&
-    capabilities?.sessionId === sessionId &&
-    capabilities?.features["end-process"]?.available === true &&
-    Number.isSafeInteger(revision);
-  const hasRecoveryForkFeature =
-    capabilities?.sessionId === sessionId &&
-    capabilities.features["recovery-fork"] !== undefined &&
-    fork !== undefined;
-  const canFork =
-    hasRecoveryForkFeature &&
-    canRefresh &&
-    access.device?.manage &&
-    capabilities?.features["recovery-fork"]?.available === true;
+  const { canEnd, canFork, hasRecoveryForkFeature } = writerRecoveryActions(
+    sessionId,
+    access,
+    capabilities,
+    revision,
+    fork !== undefined,
+  );
+  if ((!canEnd && !canFork) || !isWriterUnconfirmed(live, capabilities, sessionId)) return null;
   const recovery = recoveryCopy[locale];
 
   async function endOwnedProcess() {
-    if (!canRefresh || !canEnd || pending.current || busy) return;
+    if (!canEnd || pending.current || busy) return;
     pending.current = true;
     setChecking(true);
     try {
@@ -163,16 +234,17 @@ export function ClaudeSessionReconcile({
       label: recovery.fork,
       variant: "outline",
       disabled: !canFork || busy || checking,
-      onClick: () => void fork(),
+      onClick: () => void fork?.(),
     });
   }
+  if (pausedQueue) actions.push(pausedQueue.resume);
 
   return (
     <SessionStatusSlot
       slot="B"
       tone="red"
       label={recovery.occupied}
-      scope={recovery.backgroundProcess}
+      scope={pausedQueue?.label ?? recovery.backgroundProcess}
       busy={checking}
       actions={actions}
     />

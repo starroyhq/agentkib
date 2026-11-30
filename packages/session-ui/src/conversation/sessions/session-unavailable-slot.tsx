@@ -12,9 +12,11 @@ import type { InteractionLocale } from "../../interaction-model";
 import {
   ClaudeSessionReconcile,
   isWriterUnconfirmed,
+  type ClaudePausedQueueStatus,
+  writerRecoveryActions,
 } from "../../agents/claude-code/session-reconcile";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
-import { SessionStatusSlot } from "../../session-status-slot";
+import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
 
 const slotCopy = {
   "zh-CN": {
@@ -153,17 +155,20 @@ export function SessionUnavailableSlot({
   const copy = slotCopy[locale];
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const schedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
-  const writerBlocked =
-    selectedLive?.executionMode === "claude-managed" &&
-    isWriterUnconfirmed(selectedLive, capabilities, sessionId);
+  const writerActions = writerRecoveryActions(
+    sessionId,
+    access,
+    capabilities,
+    revision,
+    fork !== undefined,
+  );
+  const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
+  const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
   const usageLimitScheduled =
     selectedLive?.status === "idle" && selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
-  const queuePaused =
-    schedule?.paused === true &&
-    !usageLimitScheduled &&
-    (!schedule.requiresReconcile || resumeFeature?.available === true);
+  const queuePaused = schedule?.paused === true && !usageLimitScheduled;
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -188,26 +193,27 @@ export function SessionUnavailableSlot({
     };
   }, []);
 
-  if (writerBlocked) {
-    return (
-      <ClaudeSessionReconcile
-        key={JSON.stringify([sessionId, access.bootId, access.device?.id])}
-        sessionId={sessionId}
-        access={access}
-        live={selectedLive}
-        capabilities={capabilities}
-        client={client}
-        busy={busy}
-        locale={locale}
-        revision={revision}
-        fork={fork}
-        refresh={refresh}
-      />
-    );
-  }
+  const writerRecovery = (pausedQueue?: ClaudePausedQueueStatus) => (
+    <ClaudeSessionReconcile
+      key={JSON.stringify([sessionId, access.bootId, access.device?.id])}
+      sessionId={sessionId}
+      access={access}
+      live={selectedLive}
+      capabilities={capabilities}
+      client={client}
+      busy={busy}
+      locale={locale}
+      revision={revision}
+      fork={fork}
+      refresh={refresh}
+      pausedQueue={pausedQueue}
+    />
+  );
 
   if (queuePaused) {
-    const resumeFailed = resumeFailedRevision === scheduleScope;
+    const resumeUnblocked =
+      !writerBlocked && !schedule.requiresReconcile && resumeFeature?.available === true;
+    const resumeFailed = resumeUnblocked && resumeFailedRevision === scheduleScope;
     const canResume = !!(
       runSessionAction &&
       access.status === "approved" &&
@@ -217,7 +223,7 @@ export function SessionUnavailableSlot({
       !busy &&
       !resuming &&
       !blocksOutcome?.("queue-resume") &&
-      resumeFeature?.available === true
+      resumeUnblocked
     );
     const resumeQueue = async () => {
       if (!canResume || pendingResume.current || !runSessionAction) return;
@@ -237,25 +243,27 @@ export function SessionUnavailableSlot({
         }
       }
     };
+    const resume: SessionStatusSlotAction = {
+      id: "queue-resume",
+      label: resuming ? copy.resuming : resumeFailed ? copy.retry : copy.resume,
+      variant: "outline",
+      disabled: !canResume,
+      busy: resuming,
+      onClick: () => void resumeQueue(),
+    };
+    if (writerRecoverable) return writerRecovery({ label: copy.queuePaused, resume });
     return (
       <SessionStatusSlot
         slot="B"
         tone={resuming ? "blue" : resumeFailed ? "red" : "amber"}
         label={resumeFailed ? copy.resumeFailed : copy.queuePaused}
         busy={resuming}
-        actions={[
-          {
-            id: "queue-resume",
-            label: resuming ? copy.resuming : resumeFailed ? copy.retry : copy.resume,
-            variant: "outline",
-            disabled: !canResume,
-            busy: resuming,
-            onClick: () => void resumeQueue(),
-          },
-        ]}
+        actions={[resume]}
       />
     );
   }
+
+  if (writerRecoverable) return writerRecovery();
 
   const canRefreshSlot = access.status === "approved" && !busy && !refreshing;
   const runSlotRefresh = async () => {

@@ -9,6 +9,32 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDesktopNotificationStartup } from "./desktop-notification-startup";
 import { NotificationPolicyStore } from "./policy";
 
+const markerIO = vi.hoisted(() => ({
+  path: "",
+  afterWrite: undefined as (() => Promise<void>) | undefined,
+  beforeRemove: undefined as (() => Promise<void>) | undefined,
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async writeFile(...args: Parameters<typeof fs.writeFile>) {
+      await fs.writeFile(...args);
+      if (args[0] === markerIO.path) await markerIO.afterWrite?.();
+    },
+    async rm(...args: Parameters<typeof fs.rm>) {
+      if (args[0] === markerIO.path) await markerIO.beforeRemove?.();
+      await fs.rm(...args);
+    },
+  };
+});
+
+function barrier() {
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => (release = resolve));
+  return { reached, release };
+}
+
 function mainWindow() {
   const events = new EventEmitter();
   let notify!: () => void;
@@ -46,6 +72,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  markerIO.path = "";
+  markerIO.afterWrite = undefined;
+  markerIO.beforeRemove = undefined;
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -115,6 +144,41 @@ it("rechecks visibility after reading permission and prompts when the window ret
   await main.notified;
   expect(main.send).toHaveBeenCalledOnce();
   expect(platform.requestPermission).toHaveBeenCalledOnce();
+});
+
+it("replays a ready signal received while removing an unused first-request marker", async () => {
+  const { platform, main, report } = await fixture();
+  const written = barrier();
+  const finishWrite = barrier();
+  const removing = barrier();
+  const finishRemove = barrier();
+  markerIO.path = join(directory, marker);
+  markerIO.afterWrite = () => {
+    written.release();
+    return finishWrite.reached;
+  };
+  markerIO.beforeRemove = () => {
+    removing.release();
+    return finishRemove.reached;
+  };
+  main.ready();
+  main.show();
+
+  const initialCheck = report(true);
+  await written.reached;
+  await report(false);
+  finishWrite.release();
+  await removing.reached;
+  await report(true);
+  await report(true);
+  expect(platform.requestPermission).not.toHaveBeenCalled();
+  finishRemove.release();
+  await initialCheck;
+
+  expect(platform.status).toHaveBeenCalledTimes(2);
+  expect(platform.requestPermission).toHaveBeenCalledOnce();
+  expect(main.send).toHaveBeenCalledOnce();
+  expect(await readdir(directory)).toEqual([marker]);
 });
 
 it.each(["authorized", "denied", "unsupported", "unknown"] as const)(

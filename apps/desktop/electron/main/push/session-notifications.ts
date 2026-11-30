@@ -43,14 +43,18 @@ export function createSessionNotifications(
     desktop.click(id);
     options.open(id);
   });
+  const mac = process.platform === "darwin";
   let permission: DesktopNotificationPermission = "unsupported";
   let permissionRead = 0;
-  const desktopEnabled = () =>
-    policy.desktopEnabled() &&
-    (permission === "authorized" || (permission === "unknown" && process.platform !== "darwin"));
+  let awaitingPermissionDecision = false;
+  let stopped = false;
+  const permitted = () => permission === "authorized" || (!mac && permission === "unknown");
+  const keepFollowing = () =>
+    policy.desktopEnabled() && (permitted() || (mac && permission === "unknown"));
   const desktop = new DesktopSessionNotifier({
     platform,
-    enabled: desktopEnabled,
+    enabled: keepFollowing,
+    permitted,
     delivery: (kind) => policy.desktopDelivery(kind),
     workerResults: () => policy.read().workerResults,
     workerStatus: options.workerStatus,
@@ -62,6 +66,7 @@ export function createSessionNotifications(
     void desktop.observeInteractions(id, evidence, seed);
   });
   const setPermission = (next: DesktopNotificationPermission) => {
+    if (next !== "unknown") awaitingPermissionDecision = false;
     if (permission === next) return;
     permission = next;
     desktop.refresh();
@@ -70,25 +75,58 @@ export function createSessionNotifications(
   const permissions = {
     async status() {
       const read = ++permissionRead;
-      const next = await platform.status();
-      if (read === permissionRead) setPermission(next);
+      const result = await platform.status();
+      // After the native wait times out the system dialog can still be open.
+      const next = awaitingPermissionDecision && result === "not-determined" ? "unknown" : result;
+      if (read === permissionRead && !stopped) {
+        const resolved = mac && permission === "unknown" && next !== "unknown";
+        setPermission(next);
+        if (resolved) startup.notifyPermissionChanged();
+      }
       return next;
     },
     async requestPermission() {
       const next = await platform.requestPermission();
       permissionRead++;
-      setPermission(next);
-      return next;
+      if (!stopped) {
+        awaitingPermissionDecision = mac && next === "unknown";
+        setPermission(next);
+      }
+      return permission;
     },
     openSettings: platform.openSettings,
   };
   const startup = createDesktopNotificationStartup({ policy, platform: permissions });
   const refreshPermission = () => void permissions.status().catch(() => undefined);
   refreshPermission();
+  let checkingPermission = false;
+  let nextPermissionCheck = 0;
+  const revalidatePermission = () => {
+    if (
+      stopped ||
+      !mac ||
+      permission !== "unknown" ||
+      !keepFollowing() ||
+      checkingPermission ||
+      performance.now() < nextPermissionCheck
+    )
+      return;
+    checkingPermission = true;
+    nextPermissionCheck = performance.now() + 1000;
+    void permissions
+      .status()
+      .catch(() => undefined)
+      .finally(() => {
+        checkingPermission = false;
+      });
+  };
   const runtimeNotification = (method: string, params: unknown) => {
-    if (method !== SESSION_NOTIFICATION_INTERACTIONS_CHANGED || !desktopEnabled()) return;
+    if (method !== SESSION_NOTIFICATION_INTERACTIONS_CHANGED || !keepFollowing()) return;
     const evidence = parseSessionNotificationInteractions(params);
-    if (evidence) interactions.changed(evidence.sessionId, evidence);
+    if (evidence) {
+      interactions.changed(evidence.sessionId, evidence);
+      revalidatePermission();
+    }
   };
   const runtimeExit = () => {
     interactions.invalidate();
@@ -134,7 +172,7 @@ export function createSessionNotifications(
   });
   return {
     desktop,
-    desktopEnabled,
+    keepFollowing,
     refresh,
     watchWindow: startup.watchWindow,
     windowFocused() {
@@ -144,10 +182,12 @@ export function createSessionNotifications(
     update(sessions: readonly HomeSession[] | undefined) {
       push.update(sessions);
       desktop.update(sessions);
-      if (desktopEnabled()) interactions.update(sessions);
+      if (keepFollowing()) interactions.update(sessions);
       else interactions.disable();
+      if (sessions) revalidatePermission();
     },
     async stop() {
+      stopped = true;
       startup.stop();
       runtime.off("notification", runtimeNotification);
       runtime.off("exit", runtimeExit);

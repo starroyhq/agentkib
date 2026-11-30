@@ -604,7 +604,7 @@ async function startApplication(): Promise<void> {
     (status) => nativeShell?.setSessionStatus(status),
     {
       onSessions: sessionNotifications.update,
-      keepFollowing: sessionNotifications.desktopEnabled,
+      keepFollowing: sessionNotifications.keepFollowing,
     },
   );
   conversationHub.on("catalog-invalidated", (event) =>

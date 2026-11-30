@@ -24,6 +24,7 @@ export function createDesktopNotificationStartup({
   let windowReady = false;
   let onboardingReady = false;
   let checking = false;
+  let checkAgain = false;
   let checked = false;
   const ready = () =>
     !!mainWindow &&
@@ -33,8 +34,17 @@ export function createDesktopNotificationStartup({
     mainWindow.isVisible() &&
     !mainWindow.isMinimized();
 
-  const check = async () => {
-    if (disabled || checking || checked || !policy.desktopEnabled() || !ready()) return;
+  const notifyPermissionChanged = () => {
+    if (mainWindow && !mainWindow.isDestroyed())
+      mainWindow.webContents.send("agentkib:notifications:permission-changed");
+  };
+  const check = async (): Promise<void> => {
+    if (disabled || checked || !policy.desktopEnabled() || !ready()) return;
+    if (checking) {
+      // Keep the wake if readiness returns while an unused marker is being removed.
+      checkAgain = true;
+      return;
+    }
     checking = true;
     try {
       const permission = await platform.status();
@@ -42,19 +52,23 @@ export function createDesktopNotificationStartup({
       if (permission === "not-determined") {
         checked = await policy.requestDesktopPermissionOnce(ready, async () => {
           await platform.requestPermission();
-          if (mainWindow && !mainWindow.isDestroyed())
-            mainWindow.webContents.send("agentkib:notifications:permission-changed");
+          notifyPermissionChanged();
         });
       } else {
         checked = permission !== "unknown";
       }
     } finally {
       checking = false;
+      if (checkAgain) {
+        checkAgain = false;
+        await check();
+      }
     }
   };
 
   const wake = () => void check().catch(() => undefined);
   return {
+    notifyPermissionChanged,
     watchWindow(window: BrowserWindow) {
       if (disabled) return;
       mainWindow = window;

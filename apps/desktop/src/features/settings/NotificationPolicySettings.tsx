@@ -184,6 +184,8 @@ function NotificationSettingsEditor({
   const [pendingCount, setPendingCount] = useState(0);
   const [requestingPermission, setRequestingPermission] = useState(false);
   const confirmedRef = useRef(initialSettings);
+  const permissionVersion = useRef(0);
+  const policyVersion = useRef(0);
   const pendingRef = useRef(0);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
@@ -204,14 +206,12 @@ function NotificationSettingsEditor({
   useEffect(() => {
     let active = true;
     let reading = false;
-    let permissionVersion = 0;
     const refreshPermission = () => {
-      const version = ++permissionVersion;
+      const version = ++permissionVersion.current;
       void bridge
         .status()
-        .then(async ({ permission }) => {
-          await queueRef.current;
-          if (!active || version !== permissionVersion) return;
+        .then(({ permission }) => {
+          if (!active || version !== permissionVersion.current) return;
           confirmedRef.current = { ...confirmedRef.current, permission };
           setSettings((current) =>
             current.permission === permission ? current : { ...current, permission },
@@ -221,18 +221,20 @@ function NotificationSettingsEditor({
     };
     const stopPermission = bridge.onPermissionChanged?.(refreshPermission);
     // Authorization may finish between the initial status read and this subscription.
-    if (initialSettings.permission === "not-determined") refreshPermission();
+    if (initialSettings.permission === "not-determined" || initialSettings.permission === "unknown")
+      refreshPermission();
 
     const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
-      const version = permissionVersion;
+      const version = ++permissionVersion.current;
+      const policyReadVersion = policyVersion.current;
       void Promise.all([bridge.status().catch(() => undefined), readPhoneAvailable()])
         .then(([latest, latestPhoneAvailable]) => {
           if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
-          if (latest) {
+          if (latest && policyReadVersion === policyVersion.current) {
             const current =
-              version === permissionVersion
+              version === permissionVersion.current
                 ? latest
                 : { ...latest, permission: confirmedRef.current.permission };
             confirmedRef.current = current;
@@ -255,6 +257,7 @@ function NotificationSettingsEditor({
   }, [bridge, initialSettings.permission]);
 
   const enqueue = (task: () => Promise<void>) => {
+    policyVersion.current += 1;
     pendingRef.current += 1;
     setPendingCount(pendingRef.current);
     queueRef.current = queueRef.current
@@ -269,6 +272,14 @@ function NotificationSettingsEditor({
       .catch(() => undefined);
   };
 
+  const confirmSettings = (updated: DesktopNotificationSettings, version: number) => {
+    confirmedRef.current =
+      version === permissionVersion.current
+        ? updated
+        : { ...updated, permission: confirmedRef.current.permission };
+    return confirmedRef.current;
+  };
+
   const commitPatch = (row: RowKey, patch: DesktopNotificationSettingsPatch) => {
     setFailedRow(null);
     setSettings((current) => applyOptimisticPatch(current, patch));
@@ -277,8 +288,8 @@ function NotificationSettingsEditor({
     }
     enqueue(async () => {
       try {
-        const updated = await bridge.update(patch);
-        confirmedRef.current = updated;
+        const version = ++permissionVersion.current;
+        const updated = confirmSettings(await bridge.update(patch), version);
         if (!mountedRef.current) return;
         if (pendingRef.current === 1) {
           setSettings(updated);
@@ -308,10 +319,10 @@ function NotificationSettingsEditor({
       setRequestingPermission(true);
       enqueue(async () => {
         try {
-          const saved = await bridge.update({ desktopEnabled: true });
-          confirmedRef.current = saved;
-          const prompted = await bridge.requestPermission();
-          confirmedRef.current = prompted;
+          const saveVersion = ++permissionVersion.current;
+          confirmSettings(await bridge.update({ desktopEnabled: true }), saveVersion);
+          const promptVersion = ++permissionVersion.current;
+          const prompted = confirmSettings(await bridge.requestPermission(), promptVersion);
           if (!mountedRef.current) return;
           if (pendingRef.current === 1) {
             setSettings(prompted);
@@ -347,7 +358,10 @@ function NotificationSettingsEditor({
     failedRow === row ? tr("settings.notifications.saveFailed") : undefined;
 
   const { policy, permission } = settings;
-  const desktopBlocked = permission === "denied" || permission === "unsupported";
+  const desktopBlocked =
+    permission === "denied" ||
+    permission === "unsupported" ||
+    (permission === "unknown" && window.agentkibDesktop?.platform === "darwin");
   const desktopChecked =
     permission === "not-determined"
       ? requestingPermission

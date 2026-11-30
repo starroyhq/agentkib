@@ -16,6 +16,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
 function fixture({
   permission = "authorized",
   desktopEnabled = false,
@@ -30,6 +36,7 @@ function fixture({
   failRead = false,
   failWrite = false,
   permissionAfterRequest = "authorized",
+  platform,
 }: {
   permission?: DesktopNotificationPermission;
   desktopEnabled?: boolean;
@@ -44,6 +51,7 @@ function fixture({
   failRead?: boolean;
   failWrite?: boolean;
   permissionAfterRequest?: DesktopNotificationPermission;
+  platform?: NodeJS.Platform;
 } = {}) {
   let state: DesktopNotificationSettings = {
     desktopEnabled,
@@ -118,6 +126,7 @@ function fixture({
 
   vi.stubGlobal("agentkibDesktop", {
     ...window.agentkibDesktop,
+    platform,
     notifications: {
       status,
       update,
@@ -316,22 +325,21 @@ describe("desktop notification settings", () => {
       const desktopSwitch = await screen.findByRole("switch", {
         name: "Allow desktop notifications",
       });
-      await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+      expect(status).toHaveBeenCalledTimes(2);
       const before = await status.mock.results[0]!.value;
-      let finishForeground!: (settings: DesktopNotificationSettings) => void;
-      status.mockImplementationOnce(() => new Promise((resolve) => (finishForeground = resolve)));
+      const foreground = deferred<DesktopNotificationSettings>();
+      status.mockReturnValueOnce(foreground.promise);
       fireEvent(window, new Event("focus"));
       expect(status).toHaveBeenCalledTimes(3);
 
       replaceState({ permission });
-      act(emitPermissionChanged);
-      await waitFor(() => {
-        expect(desktopSwitch.getAttribute("aria-checked")).toBe(
-          String(permission === "authorized"),
-        );
-        expect(desktopSwitch.hasAttribute("data-disabled")).toBe(permission === "denied");
+      await act(async () => {
+        emitPermissionChanged();
+        await status.mock.results[3]!.value;
       });
-      await act(async () => finishForeground(before));
+      expect(desktopSwitch.getAttribute("aria-checked")).toBe(String(permission === "authorized"));
+      expect(desktopSwitch.hasAttribute("data-disabled")).toBe(permission === "denied");
+      await act(async () => foreground.resolve(before));
 
       expect(desktopSwitch.getAttribute("aria-checked")).toBe(String(permission === "authorized"));
       expect(desktopSwitch.hasAttribute("data-disabled")).toBe(permission === "denied");
@@ -342,6 +350,79 @@ describe("desktop notification settings", () => {
       expect(requestPermission).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps a newer foreground denial when an older permission event finishes last", async () => {
+    const { emitPermissionChanged, replaceState, status } = fixture({ desktopEnabled: true });
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    const before = await status.mock.results[0]!.value;
+    const older = deferred<DesktopNotificationSettings>();
+    status.mockReturnValueOnce(older.promise);
+    act(emitPermissionChanged);
+    replaceState({ permission: "denied" });
+    await act(async () => {
+      fireEvent(window, new Event("focus"));
+      await status.mock.results[2]!.value;
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => older.resolve(before));
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("button", { name: "Open System Settings" })).toBeTruthy();
+  });
+
+  it("keeps explicit permission when an earlier event finishes during the save", async () => {
+    const { emitPermissionChanged, requestPermission, status, update } = fixture({
+      permission: "not-determined",
+    });
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    const before = await status.mock.results[0]!.value;
+    const older = deferred<DesktopNotificationSettings>();
+    status.mockReturnValueOnce(older.promise);
+    act(emitPermissionChanged);
+
+    const saving = deferred<DesktopNotificationSettings>();
+    update.mockReturnValueOnce(saving.promise);
+    const asked = deferred<void>();
+    const prompted = { ...before, desktopEnabled: true, permission: "authorized" } as const;
+    requestPermission.mockImplementationOnce(async () => {
+      asked.resolve();
+      return prompted;
+    });
+    fireEvent.click(desktopSwitch);
+    await act(async () => {
+      older.resolve({ ...before, permission: "denied" });
+      saving.resolve({ ...before, desktopEnabled: true });
+      await asked.promise;
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
+  });
+
+  it("keeps macOS notifications off until a temporarily unknown permission is verified", async () => {
+    const { emitPermissionChanged, replaceState, status } = fixture({
+      permission: "unknown",
+      desktopEnabled: true,
+      platform: "darwin",
+    });
+    const desktopSwitch = await screen.findByRole("switch", {
+      name: "Allow desktop notifications",
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(desktopSwitch.hasAttribute("data-disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Open System Settings" })).toBeNull();
+
+    replaceState({ permission: "authorized" });
+    await act(async () => {
+      emitPermissionChanged();
+      await status.mock.results.at(-1)!.value;
+    });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(desktopSwitch.hasAttribute("data-disabled")).toBe(false);
+  });
 
   it("shows the desktop notifications switch off and disabled when unsupported", async () => {
     fixture({ permission: "unsupported", desktopEnabled: true });

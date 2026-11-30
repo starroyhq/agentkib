@@ -127,24 +127,29 @@ const RETRY_DELAYS_MS = [250, 1_000, 3_000];
 const RETRY_COOLDOWN_MS = 30_000;
 const MAX_OBSERVATIONS = 8;
 const MAX_NEGATIVE_VERSIONS = 64;
+const MAX_COOLDOWNS = 64;
 
-type Observation = {
+type ObservationTarget = {
   key: string;
   binding: string;
   record: ClaudeRecord;
   transcript: string;
   generation: number;
   turnId: string;
+};
+
+type Observation = ObservationTarget & {
   failures: number;
   attempt?: Promise<boolean>;
   timer?: ReturnType<typeof setTimeout>;
-  retryAt?: number;
+  pending?: ObservationTarget;
 };
 
 /** Display evidence for native resume. It never becomes a launch selection. */
 export class ClaudeHandoverModelObservation {
   #work = new Map<string, Observation>();
   #versions = new Map<string, BigIntStats>();
+  #cooldowns = new Map<string, number>();
   #closed = false;
 
   constructor(
@@ -163,6 +168,7 @@ export class ClaudeHandoverModelObservation {
     for (const work of this.#work.values()) clearTimeout(work.timer);
     this.#work.clear();
     this.#versions.clear();
+    this.#cooldowns.clear();
   }
 
   observe(record: ClaudeRecord | null, host: ClaudeHostState): Promise<boolean> | undefined {
@@ -181,36 +187,35 @@ export class ClaudeHandoverModelObservation {
     const binding = recordBinding(record);
     const key = JSON.stringify([record.id, binding, policy.generation, turnId]);
     const previous = this.#work.get(record.id);
-    // Keep one physical read per session, even if an expired filesystem call is still draining.
-    if (previous?.attempt) return previous.key === key ? previous.attempt : undefined;
-    if (previous?.key === key && (previous.timer || Date.now() < (previous.retryAt ?? 0))) return;
-    if (previous) {
-      clearTimeout(previous.timer);
-      this.#work.delete(record.id);
-    }
-    if (this.#work.size >= MAX_OBSERVATIONS) {
-      // An idle cooldown should not prevent observing a different session.
-      for (const [id, work] of this.#work) {
-        if (work.attempt || work.timer) continue;
-        this.#work.delete(id);
-        break;
-      }
-      if (this.#work.size >= MAX_OBSERVATIONS) return;
-    }
-    const work: Observation = {
+    if (previous?.key === key) return previous.attempt;
+    if (Date.now() < (this.#cooldowns.get(key) ?? 0)) return;
+    this.#cooldowns.delete(key);
+    const target: ObservationTarget = {
       key,
       binding,
       record,
       transcript: record.terminalHandoverTranscript,
       generation: policy.generation,
       turnId,
-      failures: 0,
     };
-    this.#work.set(record.id, work);
+    // Keep one physical read per session, even if an expired filesystem call is still draining.
+    // Another turn only replaces the queued target, so a burst cannot grow the waiting set.
+    if (previous?.attempt) {
+      previous.pending = target;
+      return;
+    }
+    if (previous) clearTimeout(previous.timer);
+    else if (this.#work.size >= MAX_OBSERVATIONS) return;
+    return this.#begin(target);
+  }
+
+  #begin(target: ObservationTarget): Promise<boolean> {
+    const work: Observation = { ...target, failures: 0 };
+    this.#work.set(target.record.id, work);
     return this.#start(work);
   }
 
-  #current({ record, turnId, binding }: Observation): boolean {
+  #current({ record, turnId, binding }: ObservationTarget): boolean {
     try {
       const current = this.load(record.id);
       return !!current && completedTurn(current) === turnId && recordBinding(current) === binding;
@@ -227,14 +232,22 @@ export class ClaudeHandoverModelObservation {
     const finish = () => {
       if (this.#work.get(record.id) !== work) return;
       delete work.attempt;
+      if (work.pending) {
+        this.#work.delete(record.id);
+        if (this.#current(work.pending)) void this.#begin(work.pending);
+        return;
+      }
       if (conclusive || !this.#current(work)) {
         this.#work.delete(record.id);
         return;
       }
       const delay = RETRY_DELAYS_MS[work.failures++];
       if (delay === undefined) {
-        // Continue only on demand after the burst. A temporary failure is never permanent.
-        work.retryAt = Date.now() + RETRY_COOLDOWN_MS;
+        // Continue only on demand after the burst, without occupying a physical read slot.
+        this.#work.delete(record.id);
+        if (this.#cooldowns.size >= MAX_COOLDOWNS)
+          this.#cooldowns.delete(this.#cooldowns.keys().next().value!);
+        this.#cooldowns.set(key, Date.now() + RETRY_COOLDOWN_MS);
         return;
       }
       work.timer = setTimeout(() => {
@@ -258,7 +271,7 @@ export class ClaudeHandoverModelObservation {
     })
       .catch(() => undefined)
       .then((proof) => {
-        if (!proof || this.#work.get(record.id) !== work) return false;
+        if (!proof || work.pending || this.#work.get(record.id) !== work) return false;
         conclusive = true;
         if (!this.#current(work)) return false;
         if (!proof.model) {
@@ -281,7 +294,7 @@ export class ClaudeHandoverModelObservation {
     return attempt;
   }
 
-  async #read({ record, transcript, key, turnId }: Observation, checkBudget: () => void) {
+  async #read({ record, transcript, key, turnId }: ObservationTarget, checkBudget: () => void) {
     const version = await lstat(transcript, { bigint: true });
     checkBudget();
     if (!version.isFile()) return;

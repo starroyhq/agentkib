@@ -348,3 +348,116 @@ it("stops automatic retries after a bounded burst and allows a read after cooldo
   await expect(observe()).resolves.toBe(false);
   expect(verify).toHaveBeenCalledTimes(5);
 });
+
+it.each([false, true])(
+  "proves the latest completion after expired I/O drains (superseded pending turn: %s)",
+  async (superseded) => {
+    const {
+      record,
+      host,
+      observer,
+      load,
+      confirm,
+      publish,
+      observe,
+      user,
+      reply,
+      line,
+      transcript,
+    } = fixture();
+    appendFileSync(transcript, line(reply));
+    const entered = Promise.withResolvers<void>();
+    const unblock = Promise.withResolvers<void>();
+    const published = Promise.withResolvers<void>();
+    const resolvePath = vi.mocked(fs.realpath);
+    resolvePath.mockImplementationOnce((async () => {
+      entered.resolve();
+      await unblock.promise;
+      return path.join(record.home, "projects");
+    }) as typeof fs.realpath);
+    const verify = vi.spyOn(evidence, "verifyClaudeManagedCompletionModel");
+    publish.mockImplementation(() => published.resolve());
+
+    const newCompletion = (model: string) => {
+      const turnId = randomUUID();
+      appendFileSync(
+        transcript,
+        line({ ...user, uuid: turnId }) +
+          line({
+            ...reply,
+            uuid: randomUUID(),
+            parentUuid: turnId,
+            message: { ...reply.message, model },
+          }),
+      );
+      const completed: ClaudeRecord = {
+        ...record,
+        snapshot: { status: "idle", turnId, terminalResult: { turnId, success: true } },
+      };
+      load.mockReturnValue(completed);
+      return { completed, turnId, model };
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const attempt = observe();
+    await entered.promise;
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(attempt).resolves.toBe(false);
+
+      let latest = newCompletion("claude-sonnet-4-5");
+      expect(observer.observe(latest.completed, host)).toBeUndefined();
+      if (superseded) {
+        latest = newCompletion("claude-opus-4-8");
+        expect(observer.observe(latest.completed, host)).toBeUndefined();
+      }
+      expect(resolvePath).toHaveBeenCalledTimes(1);
+      expect(verify).not.toHaveBeenCalled();
+
+      unblock.resolve();
+      await published.promise;
+      expect(verify).toHaveBeenCalledExactlyOnceWith(
+        transcript,
+        record.nativeId,
+        latest.turnId,
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(record.id, 1, latest.turnId, latest.model);
+      expect(publish).toHaveBeenCalledExactlyOnceWith(record.id);
+    } finally {
+      unblock.resolve();
+    }
+  },
+);
+
+it("keeps a failed session in cooldown when a ninth session starts observing", async () => {
+  const sessions = Array.from({ length: 9 }, () => fixture());
+  const records = new Map(sessions.map(({ record }) => [record.id, record]));
+  const observer = new ClaudeHandoverModelObservation(
+    (id) => records.get(id) ?? null,
+    () => false,
+    vi.fn(),
+  );
+  observations.push(observer);
+  const verify = vi.spyOn(evidence, "verifyClaudeManagedCompletionModel");
+  verify.mockResolvedValue(undefined);
+  const version = await fs.lstat(sessions[0]!.transcript, { bigint: true });
+  vi.mocked(fs.lstat).mockResolvedValue(version);
+  vi.mocked(fs.realpath).mockImplementation((async (file) => file) as typeof fs.realpath);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+
+  const read = ({ record, host }: (typeof sessions)[number]) => observer.observe(record, host);
+  await Promise.all(sessions.slice(0, 8).map(read));
+  for (const delay of [250, 1_000, 3_000]) await vi.advanceTimersByTimeAsync(delay);
+  expect(verify).toHaveBeenCalledTimes(32);
+
+  await expect(read(sessions[8]!)).resolves.toBe(false);
+  expect(verify).toHaveBeenCalledTimes(33);
+  expect(read(sessions[0]!)).toBeUndefined();
+  expect(verify.mock.calls.filter(([file]) => file === sessions[0]!.transcript)).toHaveLength(4);
+
+  await vi.advanceTimersByTimeAsync(30_000);
+  await expect(read(sessions[0]!)).resolves.toBe(false);
+  expect(verify.mock.calls.filter(([file]) => file === sessions[0]!.transcript)).toHaveLength(5);
+});

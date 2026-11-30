@@ -36,10 +36,10 @@ import {
 import {
   assertClaudeEffortSelection,
   prepareClaudeSettingsRevision,
-  projectClaudeCatalogDefaults,
+  captureClaudeSettings,
+  projectClaudeSettingsMenu,
   projectClaudeModelOptions,
   projectClaudeQueue,
-  projectClaudeWritableEffort,
   projectManagedClaudeSettings,
   readClaudeSettingsInput,
   rememberClaudeConfirmedOptions,
@@ -1810,7 +1810,11 @@ export class ClaudeManagedReadOwner {
     this.#leadToolKeys.delete(id);
   }
 
-  #canStageRunningSettings(id: string, live: Record<string, unknown>): boolean {
+  #canStageRunningSettings(
+    id: string,
+    live: Record<string, unknown>,
+    changed?: () => void,
+  ): boolean {
     const runner = this.#runners.get(id);
     // The first frame of a native self-turn arrives after Claude can start using its settings.
     return (
@@ -1819,7 +1823,7 @@ export class ClaudeManagedReadOwner {
       !live.ownershipReason &&
       runner?.hasWorker === true &&
       !runner.state.backgroundTasksEnabled &&
-      !runner.state.hasScheduledWork() &&
+      (changed ? runner.noObservedScheduledWork(changed) : !runner.state.hasScheduledWork()) &&
       runner.optionsSnapshot.settingsAcknowledged
     );
   }
@@ -1829,15 +1833,21 @@ export class ClaudeManagedReadOwner {
   }
 
   /** A new selection needs a fresh worker; restoring native defaults also fences self-turns. */
-  async #retireForSelectedSettings(id: string, reset = false): Promise<boolean> {
+  async #retireForSelectedSettings(id: string, expectedHostRevision?: number): Promise<boolean> {
+    const reset = expectedHostRevision !== undefined;
     const runner = this.#runners.get(id);
     if (!runner) return false;
     const selection = !reset && this.#hostState.read(id).settings;
     if (selection && !this.#runnerSelectionPending(runner, selection)) return false;
     if (runner.hasWorker) {
       if (this.#goalEndpoints.has(id)) throw new Error("session-busy");
-      const release = runner.retireIfInactive(reset);
-      if (!release || !(await release)) throw new Error("session-busy");
+      if (
+        !(await runner.retireIfInactive(reset, () => {
+          if (this.#hostState.peek(id)?.revision !== expectedHostRevision)
+            throw new Error("stale-Claude-revision");
+        }))
+      )
+        throw new Error("session-busy");
     }
     await this.#retireGoalRunner(id);
     return true;
@@ -2236,7 +2246,7 @@ export class ClaudeManagedReadOwner {
         !(await this.#autoPermissionAvailable(record.workspace, model, true))
       )
         throw new Error("unsupported-permission-mode");
-      if (resumeNativeDefaults) await this.#retireForSelectedSettings(id, true);
+      if (resumeNativeDefaults) await this.#retireForSelectedSettings(id, state.revision);
       else if (!stageSettings && (value.resetDefaults === true || value.effort === null)) {
         claimExternalEffect();
         // Native effortLevel:null selects CLI defaults rather than inherited host settings.
@@ -4942,6 +4952,7 @@ export class ClaudeManagedReadOwner {
     controls: boolean,
     ownershipReadAttempt = 0,
     freshOwnership = false,
+    captureSettings?: (snapshot: ReturnType<typeof captureClaudeSettings>) => void,
   ): Promise<Record<string, unknown>> {
     if (
       this.#continuationNotices.get(id) === "background-ended" &&
@@ -4973,9 +4984,11 @@ export class ClaudeManagedReadOwner {
       if (this.#load(id)) {
         this.#ownershipCache.forget(id);
         if (ownershipReadAttempt > 0) throw new Error("claude-owner-check-unavailable");
-        return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership);
+        return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership, captureSettings);
       }
       const unconfirmed = claudeHasPendingOwnership(this.dataDir, id);
+      const host = this.#observedHostState(id);
+      captureSettings?.(captureClaudeSettings(host, null, null, undefined, unconfirmed));
       return {
         sessionId: id,
         workspaceId: target.workspaceId,
@@ -4988,7 +5001,7 @@ export class ClaudeManagedReadOwner {
             : null,
         ownershipReason: reason,
         status: unconfirmed ? "outcome-unknown" : version ? "idle" : "unsupported",
-        revision: this.#observedHostState(id).revision,
+        revision: host.revision,
         turnId: null,
         sendEnabled: controls && !reason && !unconfirmed,
         stopEnabled: false,
@@ -5037,7 +5050,7 @@ export class ClaudeManagedReadOwner {
       // startup needs a fresh check, never the old worker's cached idle result.
       this.#ownershipCache.forget(id);
       if (ownershipReadAttempt > 0) throw new Error("claude-owner-check-unavailable");
-      return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership);
+      return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership, captureSettings);
     }
     // No later await may let a captured starting snapshot outlive cleanup/retirement.
     record = current;
@@ -5203,6 +5216,7 @@ export class ClaudeManagedReadOwner {
       live,
       this.#automaticReconciliation.has(id),
     );
+    captureSettings?.(captureClaudeSettings(host, live.status, record, runner, unconfirmed));
     return controls ? live : restrictClaudeLiveControls(live);
   }
 
@@ -6780,14 +6794,14 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #inactiveDraftAvailable(id: string, live: Record<string, unknown>): boolean {
+  #inactiveDraftAvailable(id: string, live: Record<string, unknown>, hasWorker?: boolean) {
     const ownership = live.ownershipReason;
     const externalOwner =
       ownership === "claude-owner-busy" ||
       ownership === "claude-background-session-running" ||
       ownership === "owner-opened-elsewhere";
     return (
-      !this.#runners.get(id)?.hasWorker &&
+      !(hasWorker ?? this.#runners.get(id)?.hasWorker) &&
       live.status === "idle" &&
       live.activity !== "compacting" &&
       (!ownership || externalOwner) &&
@@ -6907,21 +6921,21 @@ export class ClaudeManagedReadOwner {
     return result;
   }
 
-  async settingsState(id: string, prepared?: ClaudeRunnerOptionsSnapshot | "refresh") {
-    const live = await this.#live(id, true);
+  async settingsState(
+    id: string,
+    prepared?: ClaudeRunnerOptionsSnapshot | "refresh",
+  ): Promise<Record<string, unknown>> {
+    let snapshot!: ReturnType<typeof captureClaudeSettings>;
+    const live = await this.#live(id, true, 0, false, (captured) => {
+      snapshot = captured;
+    });
     if (isObject(live.settings) && live.settings.applicationStatus === "unknown")
       return { ...live.settings, revision: live.revision, executionMode: "claude-managed" };
-    const record = this.#load(id);
-    const cliVersion = await this.#installationVersion();
-    if (!cliVersion || !supportsClaudeVersion(cliVersion, "2.1.286"))
+    const cliVersion = live.cliVersion;
+    if (typeof cliVersion !== "string" || !supportsClaudeVersion(cliVersion, "2.1.286"))
       return { available: false, reason: "unsupported-Claude-version", revision: live.revision };
-    const settingsBlocked = claudeHasPendingOwnership(this.dataDir, id);
-    const inactiveDraft = this.#inactiveDraftAvailable(id, live) && !settingsBlocked;
-    const state = this.#hostState.read(id);
-    const runner = this.#runners.get(id);
-    const native = runner?.optionsSnapshot.settingsAcknowledged
-      ? runner.optionsSnapshot
-      : state.lastConfirmedOptions?.options;
+    const { host: state, record, runner, blocked: settingsBlocked, native, hasWorker } = snapshot;
+    const inactiveDraft = this.#inactiveDraftAvailable(id, live, hasWorker) && !settingsBlocked;
     let importedCatalog: ClaudeRunnerOptionsSnapshot | undefined;
     if (inactiveDraft && !native) {
       const workspace = record?.workspace ?? this.sessions.verifiedClaudeReadSource(id).workspace;
@@ -6936,6 +6950,7 @@ export class ClaudeManagedReadOwner {
         ).catch(() => undefined);
         if (!importedCatalog?.settingsAcknowledged || !importedCatalog.models.length)
           throw new Error(REMOTE_ERROR_CODES.claudeStartupModelsUnavailable);
+        return this.settingsState(id, importedCatalog);
       } else
         importedCatalog = prepared ?? this.#cachedNewSessionCatalog(workspace, cliVersion, resume);
     }
@@ -6946,21 +6961,25 @@ export class ClaudeManagedReadOwner {
       effort: state.settings.effort ?? null,
       permissionMode: state.settings.permissionMode ?? null,
     };
-    const { current, applicationStatus } = projectManagedClaudeSettings(state, live.status, runner);
+    const { current } = snapshot.settings;
     const missingHandoverModel = record?.terminalHandover && !model && !current.model;
     const historicalModel =
-      !record?.terminalHandover && !runner?.hasWorker && !current.model
+      !record?.terminalHandover && !hasWorker && !current.model
         ? this.#savedTranscriptModel(id)
         : undefined;
     const defaults = missingHandoverModel ? undefined : importedCatalog?.settings;
     const idle = live.status === "idle" && live.activity !== "compacting";
+    const changed = () => {
+      if (!this.#shuttingDown && this.#runners.get(id) === runner)
+        this.#publishConversationEvent?.(id, "invalidate", { domains: ["settings"] });
+    };
     const mutable =
       inactiveDraft ||
       (!settingsBlocked &&
-        this.#runners.get(id)?.hasWorker === true &&
+        hasWorker &&
         record?.released === false &&
         !live.ownershipReason &&
-        (idle || this.#canStageRunningSettings(id, live)));
+        (idle || this.#canStageRunningSettings(id, live, changed)));
     const autoModel = selected.model ?? current.model ?? historicalModel ?? defaults?.model;
     const autoOption = claudeModelOption(models, autoModel ?? "default");
     const autoAvailable =
@@ -6972,39 +6991,17 @@ export class ClaudeManagedReadOwner {
         cliVersion,
         autoModel ?? null,
       );
-    return {
-      available: true,
-      executionMode: "claude-managed",
-      revision: live.revision,
-      tokenUsage: live.tokenUsage ?? null,
-      current,
-      selected,
-      ...(historicalModel ? { historicalSettings: { model: historicalModel } } : {}),
-      settings: selected,
-      defaults: projectClaudeCatalogDefaults(models, defaults),
-      applicationStatus,
-      models: projectClaudeModelOptions(models),
-      permissionModes: [
-        ...CLAUDE_CREATION_PERMISSION_MODES.map((id) => ({ id, name: id })),
-        { id: "auto", name: "auto", available: autoAvailable },
-      ],
-      writable: {
-        model: { available: mutable && models.length > 0 },
-        effort: projectClaudeWritableEffort(mutable, models, state),
-        permissionMode: { available: mutable },
-        restoreDefaults: {
-          available:
-            mutable &&
-            (!state.nativeHandoverModel ||
-              inactiveDraft ||
-              (idle && !this.#goalEndpoints.has(id) && runner?.canRetireInactive(true) === true)),
-        },
-      },
-      skills: [],
-      plugins: [],
-      apps: [],
-      contextReferences: { supportedTypes: ["file", "directory", "skill"] },
-    };
+    return projectClaudeSettingsMenu(live, snapshot, models, selected, defaults, historicalModel, {
+      mutable,
+      auto: autoAvailable,
+      restoreDefaults:
+        mutable &&
+        (!state.nativeHandoverModel ||
+          inactiveDraft ||
+          (idle &&
+            !this.#goalEndpoints.has(id) &&
+            runner?.canRestoreNativeDefaults(changed) === true)),
+    });
   }
 
   #nativeTarget(

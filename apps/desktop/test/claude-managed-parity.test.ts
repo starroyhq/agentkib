@@ -2488,8 +2488,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it.each([
       "report during verification",
       "report during exit",
+      "other device pause",
       "settings",
       "authorization",
+      "ledger write failure",
       "exit failure",
     ])("checks concurrent activity during native default restoration (%s)", async (change) => {
       const turnId = randomUUID();
@@ -2528,6 +2530,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await finished.promise;
       expect(runner?.hasWorker).toBe(true);
       const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const otherDevice = "other-device";
+      if (change === "other device pause")
+        await control(f.owner, f.id, "queue-add", { deviceId: otherDevice, text: "Device B task" });
+      const beforeRevision = Number((await f.owner.live(f.id, true)).revision);
       const before = host.read(f.id);
       expect(before.settings.model).toBe("fixture-model");
 
@@ -2553,8 +2559,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await shutdown();
         });
       }
-      const resetting = control(f.owner, f.id, "settings", { resetDefaults: true });
+      const resetRequestId = randomUUID();
+      const resetting = control(f.owner, f.id, "settings", {
+        resetDefaults: true,
+        requestId: resetRequestId,
+      });
       const reportId = randomUUID();
+      let pausing: Promise<unknown> | undefined;
+      const keepsReport = change.startsWith("report") || change === "other device pause";
       try {
         await Promise.race([
           entered.promise,
@@ -2569,22 +2581,45 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           });
         if (change === "authorization")
           await f.owner.request({ operation: "schedule-invalidate", deviceId: "browser-device-a" });
-        if (change.startsWith("report")) {
+        if (change === "ledger write failure")
+          vi.spyOn(ClaudeHostStateStore.prototype, "command").mockImplementationOnce(() => {
+            throw new Error("fixture settings ledger write failed");
+          });
+        if (keepsReport) {
           f.owner.queueReport(f.id, "lead-owner", "A concurrent Worker report", reportId);
           // Invalidating a different device is independent of the requesting device.
-          await f.owner.request({ operation: "schedule-invalidate", deviceId: "other-device" });
+          await f.owner.request({ operation: "schedule-invalidate", deviceId: otherDevice });
+        }
+        if (change === "other device pause") {
+          // The session permit is invalidated synchronously while the pause itself waits behind A.
+          pausing = f.owner.request({
+            operation: "schedule-pause",
+            sessionId: f.id,
+            deviceId: otherDevice,
+            requestId: randomUUID(),
+            runtimeBootId: f.owner.bootId,
+            reason: "authorization-revoked",
+          });
         }
       } finally {
         release.resolve();
       }
 
-      if (change.startsWith("report")) {
+      if (keepsReport) {
+        await pausing;
         await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
         const after = host.read(f.id);
         expect(after.settings.model).toBeUndefined();
         expect(
           after.work.filter(({ workerReportIds }) => workerReportIds?.includes(reportId)),
         ).toEqual([expect.objectContaining({ status: "pending" })]);
+        if (pausing)
+          expect(after).toMatchObject({
+            paused: true,
+            work: expect.arrayContaining([
+              expect.objectContaining({ deviceId: otherDevice, status: "pending" }),
+            ]),
+          });
         expect(publications).toHaveLength(1);
       } else {
         await expect(resetting).rejects.toMatchObject({
@@ -2593,12 +2628,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               ? "stale-Claude-revision"
               : change === "authorization"
                 ? "authorization-changed"
-                : "Claude process cleanup unconfirmed",
-          result: { accepted: false, controlOutcome: "not-dispatched" },
+                : change === "ledger write failure"
+                  ? "fixture settings ledger write failed"
+                  : "Claude process cleanup unconfirmed",
+          result: {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            ...(change === "authorization" && { reason: "authorization-changed" }),
+          },
+        });
+        expect(
+          readControlReceipt(f.root, { requestId: resetRequestId, deviceId: "browser-device-a" }),
+        ).toMatchObject({
+          status: "not-dispatched",
+          operation: "settings",
+          sessionId: f.id,
+          requestId: resetRequestId,
         });
         expect(host.read(f.id).settings).toEqual(
           change === "settings" ? { ...before.settings, effort: "low" } : before.settings,
         );
+        if (change !== "exit failure") {
+          const current = await f.owner.live(f.id, true);
+          expect(publications).toEqual([
+            expect.objectContaining({ revision: current.revision, executionLocation: null }),
+          ]);
+          expect(Number(current.revision)).toBeGreaterThan(beforeRevision);
+        } else expect(publications).toEqual([]);
       }
       expect(runner?.hasWorker).toBe(change === "exit failure");
       expect(

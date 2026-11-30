@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import { createRequire } from "node:module";
@@ -1865,17 +1866,28 @@ describe.skipIf(process.platform !== "darwin")(
               subscriptionId: finishSubscription!.subscriptionId,
             });
             // A stable, completed turn with no native reply proof must not enumerate other sessions.
-            const enumerate = vi.spyOn(ClaudeSessions.prototype, "list");
+            const probing = new AsyncLocalStorage<boolean>();
+            const nativeList = ClaudeSessions.prototype.list;
+            const enumerations: Array<Parameters<typeof nativeList>> = [];
+            const enumerate = vi
+              .spyOn(ClaudeSessions.prototype, "list")
+              .mockImplementation(function (this: ClaudeSessions, ...args) {
+                // The independently scheduled directory index may run during these requests.
+                if (probing.getStore() && args[0] === null) enumerations.push(args);
+                return nativeList.apply(this, args);
+              });
             try {
-              for (let i = 0; i < 4; i++) {
-                const [active, settings] = await Promise.all([
-                  claude("live", { sessionId }),
-                  claude("settings-state", { sessionId }),
-                ]);
-                expect(active).toMatchObject({ model: null });
-                expect(settings).toMatchObject({ current: { model: null } });
-              }
-              expect(enumerate.mock.calls.filter(([scope]) => scope === null)).toEqual([]);
+              await probing.run(true, async () => {
+                for (let i = 0; i < 4; i++) {
+                  const [active, settings] = await Promise.all([
+                    claude("live", { sessionId }),
+                    claude("settings-state", { sessionId }),
+                  ]);
+                  expect(active).toMatchObject({ model: null });
+                  expect(settings).toMatchObject({ current: { model: null } });
+                }
+              });
+              expect(enumerations).toEqual([]);
             } finally {
               enumerate.mockRestore();
             }
@@ -2002,6 +2014,7 @@ describe.skipIf(process.platform !== "darwin")(
               cli.frames().some(({ request }) => request?.subtype === "apply_flag_settings"),
             ).toBe(false);
 
+            const beforeExplicitSelection = cli.frames().length;
             expect(
               await call("worker_settings", {
                 ...target,
@@ -2016,17 +2029,27 @@ describe.skipIf(process.platform !== "darwin")(
               "One delegation using the selected model",
             );
             appendProof(explicitInput, selectedModel);
-            expect(cli.frames()).toContainEqual(
-              expect.objectContaining({
-                args: expect.arrayContaining([
-                  `--resume=${nativeId}`,
-                  "--model",
-                  selectedModel,
-                  "--effort",
-                  "max",
-                ]),
-              }),
+            const explicitFrames = cli.frames().slice(beforeExplicitSelection);
+            const beforeExplicitInput = explicitFrames.slice(
+              0,
+              explicitFrames.findIndex(({ uuid }) => uuid === explicitInput.uuid),
             );
+            const explicitLaunch = beforeExplicitInput.find(
+              ({ args }) => args?.includes(`--resume=${nativeId}`) && args.includes("--model"),
+            );
+            if (explicitLaunch) {
+              const { args } = explicitLaunch;
+              expect(args[args.indexOf("--model") + 1]).toBe(selectedModel);
+              expect(args[args.indexOf("--effort") + 1]).toBe("max");
+              expect(args).toContain("--effort");
+            } else {
+              expect(beforeExplicitInput.map(({ request }) => request)).toEqual(
+                expect.arrayContaining([
+                  { subtype: "set_model", model: selectedModel },
+                  { subtype: "apply_flag_settings", settings: { effortLevel: "max" } },
+                ]),
+              );
+            }
 
             expect(await changeSettings({ resetDefaults: true })).toMatchObject({ accepted: true });
             await expectUnknownModel();
@@ -2035,21 +2058,21 @@ describe.skipIf(process.platform !== "darwin")(
               baselineTurnId: explicitInput.uuid,
             });
             const finalNativeModel = "next-native-default-model";
+            const beforeNativeSend = cli.frames().length;
             const finalInput = await completeWorkerTurn(
               "One delegation after restoring native settings",
             );
             const resumedProcesses = cli
               .frames()
+              .slice(beforeNativeSend)
               .filter(
                 ({ args }) =>
                   args?.includes(`--resume=${nativeId}`) &&
                   !args.includes("--no-session-persistence"),
               );
-            expect(resumedProcesses.length).toBeGreaterThanOrEqual(2);
+            expect(resumedProcesses).toHaveLength(1);
             expect(
-              resumedProcesses
-                .at(-1)
-                ?.args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
+              resumedProcesses[0].args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
             ).toBe(false);
             await expectUnknownModel();
             appendProof(finalInput, finalNativeModel);

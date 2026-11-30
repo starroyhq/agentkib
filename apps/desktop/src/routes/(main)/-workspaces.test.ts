@@ -56,6 +56,13 @@ describe("workspace discovery status", () => {
     },
   );
 
+  it("never says none were found above workspaces added by hand", () => {
+    const discovery: DiscoveryReport = { ...report, discovered_count: 0, source_diagnostics: [] };
+    expect(discoveryStatusSummary(discovery, false, tr, () => "now", 2).label).toBe(
+      tr("workspace.discoveryFound", { count: 2 }),
+    );
+  });
+
   it.each(["failed", "permission-denied", "partial"])(
     "uses warning color for an actual source error (%s)",
     (status) => {

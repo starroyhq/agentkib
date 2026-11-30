@@ -579,7 +579,7 @@
   "settings.search.overallHealth": "整體健康",
   "settings.page.discovery.description": "管理工作區的自動探索範圍與排除項目。",
   "settings.page.tools.description": "查看 AgentKib 與本機 Agent 的版本狀態並安全更新。",
-  "settings.diagnostics.healthStatus": "設定服務狀態",
+  "settings.diagnostics.healthStatus": "額度與洞察資料",
   "settings.diagnostics.healthy": "運作正常",
   "settings.diagnostics.needsAttention": "需要處理",
   "settings.diagnostics.export": "匯出診斷",

@@ -413,15 +413,16 @@ export function GlobalSettings({
         </SettingsAnchor>
       </SettingsPage>
     );
+  // An agent that is not installed has no usage data; only a reported failure needs handling.
   const providerIssues =
     insightsStatus?.providers.filter(
-      (provider) => agentSupportsInsights(provider.agent) && !provider.available,
+      (provider) =>
+        agentSupportsInsights(provider.agent) &&
+        !provider.available &&
+        Boolean(provider.error_key || provider.error),
     ).length ?? 0;
-  const diagnosticsHealthy =
-    quotaStatus !== undefined &&
-    insightsStatus !== undefined &&
-    !quotaStatus.error_key &&
-    providerIssues === 0;
+  const diagnosticsLoaded = quotaStatus !== undefined && insightsStatus !== undefined;
+  const diagnosticsHealthy = diagnosticsLoaded && !quotaStatus.error_key && providerIssues === 0;
   return (
     <SettingsPage variant="management">
       <SettingsPageHeader
@@ -433,13 +434,15 @@ export function GlobalSettings({
           <SettingsCopy>
             <strong>{tr("settings.diagnostics.healthStatus")}</strong>
           </SettingsCopy>
-          <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
-            {tr(
-              diagnosticsHealthy
-                ? "settings.diagnostics.healthy"
-                : "settings.diagnostics.needsAttention",
-            )}
-          </SettingsStatus>
+          {(diagnosticsLoaded || diagnosticsFailed) && (
+            <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
+              {tr(
+                diagnosticsHealthy
+                  ? "settings.diagnostics.healthy"
+                  : "settings.diagnostics.needsAttention",
+              )}
+            </SettingsStatus>
+          )}
           {(diagnosticsFailed || quotaStatus?.error_key || retryingDiagnostics) && (
             <Button
               variant="outline"

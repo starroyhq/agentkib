@@ -579,7 +579,7 @@
   "settings.search.overallHealth": "全体の状態",
   "settings.page.discovery.description": "ワークスペースの自動検出範囲、スキャン場所、除外項目を管理します。",
   "settings.page.tools.description": "AgentKib とローカル Agent のバージョンを確認し、安全に更新します。",
-  "settings.diagnostics.healthStatus": "設定サービスの状態",
+  "settings.diagnostics.healthStatus": "利用枠とインサイトのデータ",
   "settings.diagnostics.healthy": "正常に稼働中",
   "settings.diagnostics.needsAttention": "対応が必要",
   "settings.diagnostics.export": "診断情報をエクスポート",

@@ -99,7 +99,13 @@ export function WorkspacesPage({
     () => tree.slice((activePage - 1) * WORKSPACES_PER_PAGE, activePage * WORKSPACES_PER_PAGE),
     [activePage, tree],
   );
-  const discoveryStatus = discoveryStatusSummary(discovery, false, tr, relativeTime);
+  const discoveryStatus = discoveryStatusSummary(
+    discovery,
+    false,
+    tr,
+    relativeTime,
+    workspaces.length,
+  );
   const scanningEmpty = discoveryRefreshing && !workspaces.length && !discovery;
   const showDiscoveryBusy = useDelayedBusy(discoveryRefreshing);
 
@@ -207,6 +213,8 @@ export function discoveryStatusSummary(
   refreshing: boolean,
   translateFn: typeof i18nTr,
   relativeTime: (value: string | Date) => string,
+  /** Workspaces in the list, including ones added by hand. */
+  listed = 0,
 ) {
   if (!discovery) {
     return {
@@ -256,10 +264,13 @@ export function discoveryStatusSummary(
   return {
     label: sources.length
       ? translateFn("workspace.discoveryFoundFrom", {
-          count: discovery.discovered_count,
+          count: Math.max(discovery.discovered_count, listed),
           sources: sources.join(" · "),
         })
-      : translateFn("workspace.discoveryFound", { count: discovery.discovered_count }),
+      : // Never "0 found" above a list that has workspaces added by hand.
+        translateFn("workspace.discoveryFound", {
+          count: Math.max(discovery.discovered_count, listed),
+        }),
     reportedAt: reportedAt ? relativeTime(reportedAt) : undefined,
     tone: "neutral" as const,
   };

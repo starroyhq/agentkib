@@ -579,7 +579,7 @@
   "settings.search.overallHealth": "Overall health",
   "settings.page.discovery.description": "Manage automatic workspace discovery, scan locations, and exclusions.",
   "settings.page.tools.description": "Review AgentKib and local Agent versions, then update them safely.",
-  "settings.diagnostics.healthStatus": "Settings service status",
+  "settings.diagnostics.healthStatus": "Quota and insights data",
   "settings.diagnostics.healthy": "Running normally",
   "settings.diagnostics.needsAttention": "Needs attention",
   "settings.diagnostics.export": "Export diagnostics",

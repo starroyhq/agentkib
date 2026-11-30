@@ -22,7 +22,13 @@ export function observeScheduledStart(
   });
 }
 
-type SchedulePermit = { sessionId: string; item: ClaudeHostWork };
+export type ClaudeSchedulePermit = {
+  sessionId: string;
+  item: ClaudeHostWork;
+  expiresAt: number;
+  revision: number;
+  turnId: unknown;
+};
 
 export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
@@ -318,7 +324,7 @@ export function armClaudeScheduleUsageLimit(state: ClaudeHostState, bootId: stri
 }
 
 export function fenceClaudeSchedulePermit(
-  permits: Map<string, SchedulePermit>,
+  permits: Map<string, ClaudeSchedulePermit>,
   sessionId: string,
   bootId: string,
   target: Record<string, unknown>,
@@ -327,7 +333,7 @@ export function fenceClaudeSchedulePermit(
   if (typeof itemId !== "string" || !itemId || typeof permitId !== "string" || !permitId)
     return false;
 
-  const matches = (permit: SchedulePermit) =>
+  const matches = (permit: ClaudeSchedulePermit) =>
     permit.sessionId === sessionId &&
     permit.item.id === itemId &&
     permit.item.requestId === requestId &&

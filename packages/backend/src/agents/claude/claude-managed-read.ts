@@ -226,6 +226,7 @@ import {
   claudeScheduleNeedsUser,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
+  type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
@@ -368,10 +369,7 @@ export class ClaudeManagedReadOwner {
   #scheduleEpoch = 0;
   #sessionScheduleEpochs = new Map<string, number>();
   #deviceScheduleEpochs = new Map<string, number>();
-  #permits = new Map<
-    string,
-    { sessionId: string; item: ClaudeHostWork; expiresAt: number; revision: number }
-  >();
+  #permits = new Map<string, ClaudeSchedulePermit>();
   #goalEndpoints = new Map<string, { close(): Promise<void> }>();
   #goalRunners = new Set<string>();
   #ownerLocks = new Map<string, () => void>();
@@ -940,7 +938,8 @@ export class ClaudeManagedReadOwner {
     quit?: QuitEvidence,
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
-    const report = this.#permits.get(value.schedulePermitId)?.item.kind === "report";
+    const scheduled = this.#permits.get(value.schedulePermitId);
+    const report = scheduled?.item.kind === "report";
     const allowed = new Set([
       "operation",
       "sessionId",
@@ -1032,10 +1031,15 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
+    // The report's permit binds its idle turn. Native status frames can advance the display revision.
+    const staleRevision =
+      operation === "send" && report && typeof scheduled.turnId === "string"
+        ? scheduled.revision !== value.expectedRevision || scheduled.turnId !== live.turnId
+        : value.expectedRevision !== live.revision;
     if (
       operation === "stop" || operation === "steer"
         ? value.turnId !== live.turnId || !(value.expectedRevision <= Number(live.revision))
-        : value.expectedRevision !== live.revision
+        : staleRevision
     )
       throw new Error("stale-Claude-revision");
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
@@ -2702,11 +2706,15 @@ export class ClaudeManagedReadOwner {
       );
     if (!supportsClaudeVersion((await this.#installationVersion()) ?? "", "2.1.286"))
       throw new Error("unsupported-Claude-version");
+    const dispatch = value.operation === "schedule-dispatch";
+    const permit = dispatch ? this.#permits.get(value.permitId) : undefined;
     const live = await this.#live(id, true);
-    if (!Number.isSafeInteger(value.expectedRevision) || value.expectedRevision !== live.revision)
+    if (
+      !Number.isSafeInteger(value.expectedRevision) ||
+      (permit?.item.kind !== "report" && value.expectedRevision !== live.revision)
+    )
       throw new Error("stale-Claude-revision");
-    if (value.operation === "schedule-dispatch") {
-      const permit = this.#permits.get(value.permitId);
+    if (dispatch) {
       if (
         !permit ||
         permit.sessionId !== id ||
@@ -2784,6 +2792,7 @@ export class ClaudeManagedReadOwner {
         item,
         expiresAt,
         revision: Number(latest.revision),
+        turnId: latest.turnId,
       });
       return {
         accepted: true,

@@ -77,6 +77,7 @@ import {
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
+  todoWriteSteps,
   validateClaudeContent,
   type FinalizedClaudeTextBlock,
   type JsonObject,
@@ -108,12 +109,6 @@ const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function* todoWriteSteps(todos: unknown[]) {
-  for (const todo of todos) {
-    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
-    yield { text: record?.content, status: record?.status };
-  }
-}
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /**
  * Modes the CLI can report in the initialize response and system frames. Only
@@ -176,7 +171,7 @@ export type ClaudeRunnerOptions = {
     result: ClaudeRunnerTerminalResult,
     observation: { durationMs: number | null; itemId?: string; replyText?: string },
   ) => void;
-  onTaskStarted?: (requestId: string) => void;
+  onTaskStarted?: (requestId: string, turnId?: string) => void;
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
@@ -1491,6 +1486,13 @@ export class ClaudeRunnerState {
 
   #turnActive(): boolean {
     return ["running", "waiting-approval", "waiting-input"].includes(this.status);
+  }
+
+  startedTaskTurn(requestId: string): string | undefined {
+    if (!this.#turnActive()) return;
+    if (this.#steering.started.has(requestId)) return this.turnId;
+    if (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
+      return this.turnId;
   }
 
   /**
@@ -2987,7 +2989,10 @@ export class ClaudeManagedRunnerProcess {
           frame.state === "started" &&
           typeof frame.command_uuid === "string"
         )
-          this.options.onTaskStarted?.(frame.command_uuid);
+          this.options.onTaskStarted?.(
+            frame.command_uuid,
+            this.state.startedTaskTurn(frame.command_uuid),
+          );
         if (
           this.state.turnOrigin === "self" &&
           this.state.status !== "idle" &&

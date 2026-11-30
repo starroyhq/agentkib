@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane, Lead } from "./orchestration-registry";
+import { linkWorkerTurn, readWorkerTurnSources } from "./orchestration-turn-sources";
 
 export const REPORT_KEYS_TABLE = `
   CREATE TABLE IF NOT EXISTS orchestration_report_keys (
@@ -19,13 +20,24 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   );
   const has = (lane: Lane, key: string | null) =>
     key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
+  const remember = (lane: Lane, key: string) => {
+    if (lane.reportedTurns.includes(key) || !insert.run(leadId, lane.id, key).changes) return false;
+    lane.reportedTurns.push(key);
+    return true;
+  };
   return {
     has,
-    remember(lane: Lane, key: string) {
-      if (lane.reportedTurns.includes(key) || !insert.run(leadId, lane.id, key).changes)
-        return false;
-      lane.reportedTurns.push(key);
-      return true;
+    remember,
+    turnKeys(lane: Lane, key: string, aliases: readonly string[]) {
+      return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
+    },
+    rememberTurn(lane: Lane, keys: readonly string[]) {
+      const seen = keys.some((key) => has(lane, key));
+      for (const key of keys) remember(lane, key);
+      return !seen;
+    },
+    taskSources(lane: Lane, turnId: string) {
+      return readWorkerTurnSources(database, leadId, lane.id, turnId);
     },
   };
 }

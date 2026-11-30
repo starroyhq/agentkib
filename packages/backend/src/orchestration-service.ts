@@ -2,6 +2,7 @@ import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
+  REMOTE_CONTROL_OUTCOMES,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
   sessionProviderCapabilities,
@@ -46,6 +47,7 @@ import {
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
+  attributeTurnReport,
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
@@ -159,7 +161,7 @@ export type LaneEndedTurn = {
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -1551,21 +1553,33 @@ export class OrchestrationService {
             .filter((lane) => this.#inAssignedWorkspace(lane))
             .map((lane) => [lane.id, lane]),
         );
-        const pending = (waiting?.reports ?? []).filter(({ laneId, key }) => {
-          const lane = lanes.get(laneId);
-          return lane && !keys.has(lane, key);
-        });
+        const pending: LaneReport[] = [];
         const ready: LaneReport[] = [];
         let until = waiting?.until ?? Infinity;
-        for (const report of reports) {
+        for (const report of [...(waiting?.reports ?? []), ...reports]) {
           const lane = lanes.get(report.laneId);
-          if (!lane || keys.has(lane, report.key)) continue;
+          if (!lane) continue;
+          const turnKeys =
+            report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+          if (turnKeys?.some((key) => keys.has(lane, key))) {
+            keys.rememberTurn(lane, turnKeys);
+            continue;
+          }
+          if (keys.has(lane, report.key)) continue;
           if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
-            if (!pending.some(({ laneId, key }) => laneId === report.laneId && key === report.key))
-              pending.push(report);
+            const index = pending.findIndex(
+              (item) =>
+                item.laneId === report.laneId &&
+                (item.key === report.key || item.turnKeys?.some((key) => turnKeys?.includes(key))),
+            );
+            if (index === -1) pending.push({ ...report, turnKeys });
+            else if (turnKeys)
+              pending[index]!.turnKeys = [
+                ...new Set([...turnKeys, ...(pending[index]!.turnKeys ?? [])]),
+              ];
             until = Math.min(until, report.coalesceUntil);
           } else {
-            ready.push(report);
+            ready.push({ ...report, turnKeys });
           }
         }
         if (ready.some(({ text }) => text !== null) || lead.paused || hold || now >= until)
@@ -1586,11 +1600,27 @@ export class OrchestrationService {
         }
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
-          const { laneId, key, text, reply, occurredAt, meta } = report;
+          const { laneId, key, text, reply, occurredAt, meta, turnKeys } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
-          if (key !== null && !keys.remember(lane, key)) continue;
+          const turnId = turnKeys?.[0];
+          if (
+            turnKeys
+              ? !keys.rememberTurn(lane, turnKeys)
+              : key !== null && !keys.remember(lane, key)
+          )
+            continue;
           if (text === null) continue;
+          const content =
+            turnId && meta
+              ? attributeTurnReport(
+                  lane,
+                  text,
+                  meta,
+                  turnId,
+                  keys.taskSources(lane, turnId).map(({ requestId }) => requestId),
+                )
+              : { text, ...(meta && { meta }) };
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {
               at: new Date().toISOString(),
@@ -1598,13 +1628,12 @@ export class OrchestrationService {
             };
             previews.add(laneId);
           }
-          addLeadRecord(lead, "report", laneId, held ? null : reportId, key ?? "notice");
+          addLeadRecord(lead, "report", laneId, held ? null : reportId, turnId ?? key ?? "notice");
           parts.push({
-            text,
+            ...content,
             occurredAt,
             sourceLaneIds: [laneId],
             urgent: report.coalesceUntil === undefined,
-            ...(meta && { meta }),
           });
         }
         recordReports(lead, reportId, parts, held);
@@ -2449,18 +2478,27 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    if (title)
-      preserveWorkerOutcome(() =>
-        this.registry.rememberTaskTitle(lead.sessionId, lane.id, request.requestId, title),
-      );
-    const reply = await workerControl(this.registry.dataDir, request, () =>
-      defer
+    const reply = await workerControl(this.registry.dataDir, request, async () => {
+      try {
+        this.registry.rememberWorkerTask(lead.sessionId, lane.id, request.requestId, title);
+      } catch {
+        return {
+          accepted: false,
+          controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+          reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
+        };
+      }
+      return defer
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
         : intent
           ? this.lanes.control(request, intent)
-          : this.lanes.control(request),
-    );
+          : this.lanes.control(request);
+    });
     const { result } = reply;
+    if (result.controlOutcome === "not-dispatched")
+      preserveWorkerOutcome(() =>
+        this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
+      );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);

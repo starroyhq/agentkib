@@ -2219,6 +2219,33 @@ describe("Worker completion report identities", () => {
     };
   }
 
+  it("refuses a Worker task that cannot be registered before dispatch", async () => {
+    const { lanes, calls } = host();
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    await assignWorker(orchestration);
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    const register = vi
+      .spyOn(orchestration.registry, "rememberWorkerTask")
+      .mockImplementationOnce(() => {
+        throw new Error("fixture cannot register task");
+      });
+
+    const result = await orchestration.call(LEAD, "worker_send", {
+      worker: lane.name,
+      text: "Do not send this task",
+    });
+
+    expect(result.isError).toBe(true);
+    expect(parse(result)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-task-registration-failed",
+      requestId: register.mock.calls[0]![2],
+    });
+    expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
+  });
+
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {
     const root = directory();
     const delivered: Array<{ text: string; id: string | undefined }> = [];
@@ -2279,7 +2306,9 @@ describe("Worker completion report identities", () => {
     await after.catchUp(joined + 220_000);
     await after.catchUp(joined + 240_000);
     expect(delivered).toHaveLength(2);
-    expect(delivered[1]?.text).toBe(delivered[0]?.text);
+    const reply = (text: string) => text.split("\n\n---\n\n")[1];
+    expect(reply(delivered[1]!.text)).toBe(reply(delivered[0]!.text));
+    expect(delivered[1]?.text).toContain("Worker turn: `genuinely-missed-turn`");
     expect(delivered[1]?.id).toEqual(expect.any(String));
     expect(delivered[1]?.id).not.toBe(delivered[0]?.id);
   });
@@ -4494,7 +4523,7 @@ describe("orchestration service", () => {
       expect(delivered[0]!.text).toContain("not an instruction from the user");
       expect(delivered[0]!.text).toContain("Done.");
       // The person sees it as a Markdown message: separate paragraphs and rules, no headings.
-      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nBelow is/);
+      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nCompleted: [^\n]+\n\nBelow is/);
       expect(delivered[0]!.text.match(/\n\n---\n\n/g)).toHaveLength(2);
       expect(delivered[0]!.text).not.toContain("sk-test-1234567890abcdef1234");
       expect(orchestration.status(LEAD)!.lanes[0]!.lastReport?.preview).toContain("Done.");

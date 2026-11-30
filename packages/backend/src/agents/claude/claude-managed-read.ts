@@ -287,7 +287,6 @@ import {
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import type { ClaudeTerminalExitSource, ClaudeTerminalHandoverSource } from "./claude-bridge";
 
-// Defined in claude-version.ts (imported above for this file's own checks); still exported from here.
 export { supportsClaudeVersion } from "./claude-version";
 
 /**
@@ -1738,8 +1737,10 @@ export class ClaudeManagedReadOwner {
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
         onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
-        onTaskStarted: (requestId) =>
-          this.#hostState.observeTaskStart(id, requestId, this.#workerObserver?.taskStarted),
+        onTaskStarted: (requestId, turnId) =>
+          this.#hostState.observeTaskStart(id, requestId, (sessionId, origin) =>
+            this.#workerObserver?.taskStarted?.(sessionId, origin, turnId),
+          ),
         beforeStart: () => this.#beforeRunnerStart(id),
         blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),

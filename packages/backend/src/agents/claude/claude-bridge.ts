@@ -2787,68 +2787,42 @@ export class ClaudeBridge {
           return;
         }
         if (recovering) {
-          if (lateClaim?.evidence?.operation === "handover-terminal") {
-            // A late plugin ACK can't prove host process exit or the managed commit.
+          // A late plugin ACK cannot prove a managed handover committed.
+          const operation = lateClaim?.evidence?.operation;
+          if (operation === "handover-terminal") {
             reply(200, { ok: true });
             return;
           }
-          // A late receipt settles a message handed to the outbox, or its withdrawal. They
-          // start no turn of their own here, so nothing waits for a completion.
-          if (
-            lateClaim &&
-            ["steer", "queue-add", "queue-delete", "open-model-picker"].includes(
-              String(lateClaim.evidence?.operation),
-            )
-          ) {
-            if (input.status !== "unknown")
-              finishManagedCommand(
-                this.options.dataDir,
-                lateClaim.requestId,
-                this.#result(
-                  row,
-                  lateClaim.requestId,
-                  input.status === "accepted" ? "accepted" : "not-dispatched",
-                ),
-              );
-            this.#publish(row.target.sessionId);
-            reply(200, { ok: true });
-            return;
-          }
-          if (lateClaim?.evidence?.operation === "stop") {
-            if (input.status === "accepted" && input.turnId !== lateClaim.evidence.turnId)
+          const { sessionId } = row.target;
+          const { turnId, status } = input;
+          const accepted = status === "accepted";
+          const finish = (id: string, accepted: boolean, done?: boolean) => {
+            const result = this.#result(row, id, accepted ? "accepted" : "not-dispatched", done);
+            finishManagedCommand(this.options.dataDir, id, result);
+          };
+          if (lateClaim && operation === "stop") {
+            if (accepted && turnId !== lateClaim.evidence?.turnId)
               throw new Error("bridge-turn-mismatch");
-            if (input.status !== "unknown")
-              finishManagedCommand(
-                this.options.dataDir,
-                lateClaim.requestId,
-                this.#result(
-                  row,
-                  lateClaim.requestId,
-                  input.status === "accepted" ? "accepted" : "not-dispatched",
-                  !!input.turnId && connection.completed.get(input.turnId) === true,
-                ),
-              );
-            this.#publish(row.target.sessionId);
-            reply(200, { ok: true });
-            return;
+            const done = !!turnId && connection.completed.get(turnId) === true;
+            if (status !== "unknown") finish(lateClaim.requestId, accepted, done);
+          } else if (
+            lateClaim &&
+            ["steer", "queue-add", "queue-delete", "open-model-picker"].includes(String(operation))
+          ) {
+            // An outbox receipt settles the request without waiting for a separate turn.
+            if (status !== "unknown") finish(lateClaim.requestId, accepted);
+          } else {
+            const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
+            if (send) {
+              if (send.saveBinding) this.#save();
+              if (send.accepted) {
+                const latest = connection.workerStarts.isLatestTurn(turnId);
+                this.#workerObserver?.taskStarted?.(sessionId, send.requestId, turnId, latest);
+              }
+              finish(send.requestId, send.accepted, send.done);
+            }
           }
-          const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
-          if (send) {
-            if (send.saveBinding) this.#save();
-            finishManagedCommand(
-              this.options.dataDir,
-              send.requestId,
-              this.#result(
-                row,
-                send.requestId,
-                send.accepted ? "accepted" : "not-dispatched",
-                send.done,
-              ),
-            );
-            if (send.accepted && connection.workerStarts.isLatestTurn(input.turnId))
-              this.#workerObserver?.taskStarted?.(row.target.sessionId, send.requestId);
-          }
-          this.#publish(row.target.sessionId);
+          this.#publish(sessionId);
           reply(200, { ok: true });
           return;
         }
@@ -2886,7 +2860,11 @@ export class ClaudeBridge {
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
         if (outcome === "accepted" && pending.command.kind === "send")
-          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
+          this.#workerObserver?.taskStarted?.(
+            row.target.sessionId,
+            pending.requestId,
+            input.turnId,
+          );
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -3059,7 +3037,14 @@ export class ClaudeBridge {
       }
     }
     const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
-    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
+    if (startedRequestId)
+      this.#workerObserver?.taskStarted?.(
+        id,
+        startedRequestId,
+        event.type === "turn-start" || event.type === "steer-started"
+          ? event.turnId
+          : (connection.snapshot?.currentTurnId ?? undefined),
+      );
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     let inflight: string | undefined;

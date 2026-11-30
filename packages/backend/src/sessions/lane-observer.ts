@@ -1,6 +1,6 @@
 /** Notifications from session execution to Project Agent orchestration. */
 export type LaneObserver = {
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   turnEnded(
     sessionId: string,
     turnId: string,

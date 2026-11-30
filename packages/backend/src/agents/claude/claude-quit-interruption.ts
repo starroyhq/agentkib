@@ -1,62 +1,130 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { Commands } from "../../commands";
+import { stableJson } from "../../sessions/control-admission";
 import {
   quitWorkBlocked,
   quitWorkReason,
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
+import type { ClaudeSettings } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeManagedRunnerProcess, ClaudeRunnerSnapshot } from "./claude-managed-runner";
-import type { QuitEvidence } from "./claude-quit-evidence";
+import type { QuitEvidence, QuitIdentity } from "./claude-quit-evidence";
 import { ClaudeSessionOwnerProbe } from "./claude-session-owner";
-import { claudeWorkerHistoryHasOpenTurn } from "./claude-worker-turns";
+import { observeClaudeQuitStop, observeClaudeQuitTurn } from "./claude-quit-transcript";
 
 type RunningTurn = {
   record: ClaudeRecord;
   runner: ClaudeManagedRunnerProcess;
   pid: number;
   snapshot: ClaudeRunnerSnapshot;
-  settingsKey: string;
-  launch: QuitEvidence["launch"];
+  automatic?: Pick<QuitEvidence, "settingsKey" | "launch">;
 };
+
+export function automaticClaudeQuitSettings(
+  runner: ClaudeManagedRunnerProcess,
+  snapshot: ClaudeRunnerSnapshot,
+  settings: ClaudeSettings,
+): RunningTurn["automatic"] {
+  const { settings: effective, settingsAcknowledged } = runner.optionsSnapshot;
+  const model = snapshot.model ?? effective.model;
+  if (!settingsAcknowledged || !model || !effective.permissionMode || !runner.canInterruptForQuit())
+    return;
+  return {
+    settingsKey: stableJson(settings),
+    launch: {
+      model,
+      permissionMode: effective.permissionMode,
+      ...(effective.effort ? { effort: effective.effort } : {}),
+    },
+  };
+}
 
 export type ClaudeQuitObservation = {
   current: () => RunningTurn | undefined;
   verifyOwner: (turn: RunningTurn, probe?: ClaudeSessionOwnerProbe) => Promise<void>;
   transcript: (record: ClaudeRecord) => string;
+  mark: (record: ClaudeRecord, turnId: string) => unknown;
 };
+
+export function collectClaudeQuitTurns(
+  ids: Iterable<string>,
+  current: (id: string) => RunningTurn | undefined,
+) {
+  const turns = [];
+  for (const id of ids) {
+    try {
+      const turn = current(id);
+      if (turn)
+        turns.push({
+          sessionId: id,
+          agent: "claude-code",
+          title: turn.record.title.slice(0, 512),
+          turnId: turn.snapshot.turnId,
+        });
+    } catch {
+      // A record that cannot verify its owner does not authorize a stop.
+    }
+  }
+  return turns;
+}
 
 type Interruption = ClaudeQuitObservation & {
   environment: NodeJS.ProcessEnv;
   quitCommands: () => Commands | undefined;
   prepareStop: () => boolean;
   recordStop: () => Promise<void>;
-  fingerprint: (record: ClaudeRecord) => string;
   clearInterruption: () => void;
 };
 
-function historyOpen(sources: ClaudeQuitObservation, record: ClaudeRecord, turnId: string) {
-  return claudeWorkerHistoryHasOpenTurn(sources.transcript(record), record.nativeId, turnId);
+function sameTurn(previous: RunningTurn, current: RunningTurn | undefined): current is RunningTurn {
+  return (
+    !!current &&
+    current.runner === previous.runner &&
+    current.pid === previous.pid &&
+    current.snapshot.turnId === previous.snapshot.turnId &&
+    current.record.nativeId === previous.record.nativeId &&
+    current.record.workspaceId === previous.record.workspaceId &&
+    current.record.workspace === previous.record.workspace &&
+    current.record.createdAt === previous.record.createdAt
+  );
+}
+
+async function beforeStop(sources: ClaudeQuitObservation, { record, snapshot }: RunningTurn) {
+  try {
+    const transcript = sources.transcript(record);
+    const observation = await observeClaudeQuitTurn(
+      transcript,
+      record.nativeId,
+      snapshot.turnId,
+      sources.mark(record, snapshot.turnId),
+    );
+    if (observation) return { transcript, observation };
+  } catch {
+    // An inaccessible transcript can only lead to a manual continuation.
+  }
 }
 
 export async function inspectClaudeQuitCandidate(
   sources: ClaudeQuitObservation,
   note?: NoteQuitWorkReason,
-): Promise<{ turnId: string } | undefined> {
+): Promise<{ turnId: string; manualOnly?: true } | undefined> {
   try {
     const candidate = sources.current();
     if (!candidate) return;
     await sources.verifyOwner(candidate);
+    if (!sameTurn(candidate, sources.current())) return;
+    const before = await beforeStop(sources, candidate);
     const current = sources.current();
-    if (
-      !current ||
-      current.runner !== candidate.runner ||
-      current.pid !== candidate.pid ||
-      current.snapshot.turnId !== candidate.snapshot.turnId ||
-      !historyOpen(sources, current.record, current.snapshot.turnId)
-    )
-      return;
-    return { turnId: current.snapshot.turnId };
+    if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
+    const turnId = current.snapshot.turnId;
+    return current.automatic && before?.observation.state === "open"
+      ? { turnId }
+      : quitWorkBlocked(
+          { turnId, manualOnly: true as const },
+          note,
+          REMOTE_ERROR_CODES.quitWorkCandidateUnavailable,
+        );
   } catch (error) {
     return quitWorkBlocked(
       undefined,
@@ -81,44 +149,89 @@ export async function interruptClaudeForQuit(
     } finally {
       commands.close();
     }
+    if (!sameTurn(candidate, sources.current())) return;
+    const before = await beforeStop(sources, candidate);
     const current = sources.current();
-    if (
-      !current ||
-      current.runner !== candidate.runner ||
-      current.pid !== candidate.pid ||
-      current.snapshot.turnId !== turnId
-    )
-      return;
-    const { record, runner, snapshot, launch, settingsKey } = current;
-    if (!historyOpen(sources, record, turnId)) return;
-    // Reuse the owned-process retirement, including its guards against native-only work.
-    // The quit journal will report this interruption once, with the continuation outcome.
+    if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
+    const { record, runner, snapshot } = current;
+    const automatic = before?.observation.state === "open" ? current.automatic : undefined;
     let resumeQueue = false;
-    await runner.restartForDelegation(snapshot.revision, () => {
+    const prepare = () => {
       resumeQueue = sources.prepareStop();
-    });
+    };
+    if (automatic) await runner.restartForDelegation(snapshot.revision, prepare);
+    else await runner.stopForQuit(turnId, snapshot.revision, prepare);
     if (runner.hasWorker) return;
     const stopped = runner.snapshot();
     if (stopped.turnId !== turnId || stopped.lastOutcome !== "cancelled") return;
-    await sources.recordStop();
-    // Claude can flush progress while stopping. The post-stop transcript must still prove
-    // the same open turn, and its final fingerprint anchors the next boot's revalidation.
-    const fingerprint = sources.fingerprint(record);
-    if (!historyOpen(sources, record, turnId)) return;
-    return {
+    const identity = {
       turnId,
       nativeId: record.nativeId,
       workspaceId: record.workspaceId,
       createdAt: record.createdAt,
-      fingerprint,
-      settingsKey,
-      resumeQueue,
-      launch,
-    } satisfies QuitEvidence;
+    } satisfies QuitIdentity;
+    // Flushes during process exit must not turn a completed native round into a replay.
+    const after =
+      before &&
+      (await observeClaudeQuitStop(before.transcript, record.nativeId, turnId, before.observation));
+    const manual = {
+      ...identity,
+      manualOnly: true,
+      reason: REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+    };
+    try {
+      await sources.recordStop();
+    } catch {
+      return after?.state === "finished" ? undefined : manual;
+    }
+    if (after?.state === "finished") return;
+    return automatic && after?.state === "open"
+      ? ({
+          ...identity,
+          ...automatic,
+          transcript: after.proof,
+          resumeQueue,
+        } satisfies QuitEvidence)
+      : manual;
   } catch {
     // Ambiguous retirement, completion or identity can never authorize a new prompt.
     return undefined;
   } finally {
     sources.clearInterruption();
   }
+}
+
+export async function canResumeClaudeQuit(
+  turnId: string,
+  sources: {
+    record: () => ClaudeRecord | undefined;
+    verifyOwner: (record: ClaudeRecord) => Promise<void>;
+    available: () => boolean;
+    matchesTranscript: (record: ClaudeRecord) => Promise<boolean> | boolean;
+  },
+  note?: NoteQuitWorkReason,
+): Promise<boolean> {
+  try {
+    const record = sources.record();
+    if (record) {
+      await sources.verifyOwner(record);
+      const current = sources.record();
+      if (
+        current &&
+        sources.available() &&
+        current.snapshot.status === "idle" &&
+        current.snapshot.lastOutcome === "cancelled" &&
+        current.snapshot.turnId === turnId &&
+        (await sources.matchesTranscript(current))
+      )
+        return true;
+    }
+  } catch (error) {
+    return quitWorkBlocked(
+      false,
+      note,
+      quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+    );
+  }
+  return quitWorkBlocked(false, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
 }

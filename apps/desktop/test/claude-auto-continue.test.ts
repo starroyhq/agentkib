@@ -8,6 +8,8 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,7 +36,9 @@ import {
   type WorkerRestartRequest,
 } from "../../../packages/backend/src/orchestration-service";
 import type { Commands } from "../../../packages/backend/src/commands";
+import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import type { BackendStore } from "../../../packages/backend/src/store";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -54,6 +58,7 @@ function fixture(
     isSessionObserved?: (id: string) => boolean;
     registerWorkers?: boolean;
     quitSettings?: boolean;
+    quitTranscript?: "long" | "invalid";
     changeHistoryDuringResume?: boolean;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
@@ -128,6 +133,25 @@ if (process.env.AUTO_EXTERNAL === "1") {
       const transcript = process.env.CLAUDE_CONFIG_DIR + "/" + frame.session_id + ".jsonl";
       fs.appendFileSync(transcript, JSON.stringify({ type: "user", uuid: frame.uuid,
         sessionId: frame.session_id, cwd: process.cwd(), message: frame.message }) + "\n");
+      if (process.env.AUTO_QUIT_TRANSCRIPT && frame.message.content === "hold result") {
+        if (process.env.AUTO_QUIT_TRANSCRIPT === "invalid")
+          fs.appendFileSync(transcript, "{invalid fixture record}\n");
+        const uuid = require("node:crypto").randomUUID;
+        let parentUuid = frame.uuid;
+        const appendReply = (text) => {
+          const row = { type: "assistant", uuid: uuid(), parentUuid, sessionId: frame.session_id,
+            cwd: process.cwd(), entrypoint: "sdk-cli", timestamp: new Date().toISOString(),
+            message: { id: "msg_" + uuid(), role: "assistant", model: "synthetic-model",
+              content: [{ type: "text", text }] } };
+          fs.appendFileSync(transcript, JSON.stringify(row) + "\n");
+          parentUuid = row.uuid;
+          return row;
+        };
+        if (process.env.AUTO_QUIT_TRANSCRIPT === "long")
+          for (let chunk = 0; chunk < 20; chunk++) appendReply("x".repeat(256 * 1024));
+        const row = appendReply("Quit fixture transcript ready");
+        send({ type: "assistant", uuid: row.uuid, parent_tool_use_id: null, message: row.message });
+      }
       const finish = () => {
         send({ type: "assistant", parent_tool_use_id: null, message: {
           id: frame.uuid, model: "synthetic-model", usage: { input_tokens: 10 }, content: [],
@@ -170,10 +194,21 @@ child.on("exit", (code) => process.exit(code ?? 1));
     AUTO_AGENTS: agentsFile,
     AUTO_REGISTER_WORKERS: options.registerWorkers ? "1" : "0",
     AUTO_QUIT_SETTINGS: options.quitSettings ? "1" : "0",
+    AUTO_QUIT_TRANSCRIPT: options.quitTranscript ?? "",
     AUTO_QUIT_CHANGE_HISTORY: options.changeHistoryDuringResume ? "1" : "0",
     AUTO_REAL_CLI: cli,
   };
   const events: Array<{ id: string; type: string; live: Record<string, unknown> }> = [];
+  const stateListeners = new Set<(id: string, live: Record<string, unknown>) => void>();
+  const nextState = (id: string, matches: (live: Record<string, unknown>) => boolean) =>
+    new Promise<void>((resolve) => {
+      const listener = (sessionId: string, live: Record<string, unknown>) => {
+        if (sessionId !== id || !matches(live)) return;
+        stateListeners.delete(listener);
+        resolve();
+      };
+      stateListeners.add(listener);
+    });
   let commandsClosed = false;
   const makeCommands = (closed: () => boolean) =>
     ({
@@ -207,7 +242,10 @@ child.on("exit", (code) => process.exit(code ?? 1));
       environment,
       randomUUID(),
       {
-        publish: (id, type, _payload, live) => events.push({ id, type, live }),
+        publish: (id, type, _payload, live) => {
+          events.push({ id, type, live });
+          if (type === "state") for (const listener of stateListeners) listener(id, live);
+        },
         alias: () => undefined,
       },
       { ...options, quitCommands: () => makeCommands(() => false) },
@@ -367,6 +405,7 @@ child.on("exit", (code) => process.exit(code ?? 1));
     startExternal,
     resultGate,
     events,
+    nextState,
   };
 }
 
@@ -513,6 +552,224 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       return transcript;
     }
+
+    async function startTurnWithQuitTranscript(quitTranscript: "long" | "invalid") {
+      const f = fixture({ quitSettings: true, quitTranscript });
+      const { id, nativeId } = f.create();
+      const transcript = path.join(f.root, "home", ".claude", `${nativeId}.jsonl`);
+      const warmup = randomUUID();
+      const warmed = f.nextState(
+        id,
+        (state) => state.turnId === warmup && state.lastOutcome === "succeeded",
+      );
+      await expect(f.control(id, "send", { requestId: warmup })).resolves.toMatchObject({
+        accepted: true,
+      });
+      await warmed;
+
+      const prehistoryBytes = 1152 * 1024 ** 2;
+      if (quitTranscript === "long") {
+        // Keep the earlier valid record and leave a sparse gap before the next input receipt.
+        truncateSync(transcript, prehistoryBytes - 1);
+        appendFileSync(transcript, "\n");
+      }
+      const turnId = randomUUID();
+      const ready = f.nextState(
+        id,
+        (state) =>
+          state.turnId === turnId &&
+          typeof state.streamText === "string" &&
+          state.streamText.includes("Quit fixture transcript ready"),
+      );
+      await expect(
+        f.control(id, "send", { requestId: turnId, text: "hold result" }),
+      ).resolves.toMatchObject({ accepted: true });
+      await ready;
+      if (quitTranscript === "long")
+        expect(statSync(transcript).size - prehistoryBytes).toBeGreaterThan(4 * 1024 ** 2);
+      return { f, id, nativeId, transcript, warmup, turnId };
+    }
+
+    const assignment = { leadId: "fixture-project-agent", laneId: "fixture-worker" };
+
+    function quitJournal(
+      f: ReturnType<typeof fixture>,
+      id: string,
+      report: ConstructorParameters<typeof QuitWork>[1]["report"],
+    ) {
+      return new QuitWork(f.root, {
+        sessions: async () => [{ sessionId: id, agent: "claude-code", title: "Synthetic" }],
+        resumeByDefault: () => true,
+        candidate: (session, note) => f.owner.quitCandidate(session.sessionId, note),
+        assignment: () => assignment,
+        interrupt: (session, turnId) => f.owner.interruptForQuit(session.sessionId, turnId),
+        check: (entry, note) => f.owner.checkAfterQuit(entry.sessionId, entry.evidence, note),
+        dispatch: (entry, text, note) =>
+          f.owner.resumeAfterQuit(entry.sessionId, entry.evidence, entry.id, text, note),
+        receipt: () => "unknown",
+        report,
+      });
+    }
+
+    it("continues a long Claude turn once after quit without reading the sparse prehistory", async () => {
+      const { f, id, nativeId, transcript, warmup, turnId } =
+        await startTurnWithQuitTranscript("long");
+      await expect(f.control(id, "queue-add", { text: "Already queued" })).resolves.toMatchObject({
+        accepted: true,
+      });
+      let bytes = 0;
+      const open = sessionLog.openSessionLog;
+      vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (file) => {
+        const log = await open(file);
+        if (file !== transcript) return log;
+        return {
+          ...log,
+          readCurrent: async (...args) => {
+            const result = await log.readCurrent(...args);
+            bytes += result.bytesRead;
+            return result;
+          },
+        };
+      });
+      const report = vi.fn();
+      const before = quitJournal(f, id, report);
+      const preview = await before.prepare();
+      expect(preview.work).toMatchObject([{ resumable: true }]);
+      const requestId = preview.work[0]!.id;
+      await before.stop({ ticket: preview.ticket, resume: true });
+      expect(f.runner(nativeId).hasWorker).toBe(false);
+
+      await f.reopen();
+      const finished = f.nextState(
+        id,
+        (state) => state.turnId === requestId && state.lastOutcome === "succeeded",
+      );
+      const after = quitJournal(f, id, report);
+      after.start();
+      await after.list();
+      expect(report).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: requestId, turnId }),
+        assignment,
+        "continued",
+      );
+      await finished;
+      await expect(f.owner.request({ operation: "schedule-list" })).resolves.toMatchObject({
+        sessions: [{ sessionId: id, paused: false, next: { kind: "queue" } }],
+      });
+      expect(bytes).toBeGreaterThan(4 * 1024 ** 2);
+      expect(bytes).toBeLessThan(32 * 1024 ** 2);
+      await after.stop();
+      const reopened = quitJournal(f, id, report);
+      reopened.start();
+      await reopened.list();
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([warmup, turnId, requestId]);
+      expect(f.frames().findLast((frame) => frame.started)).toMatchObject({
+        args: expect.arrayContaining([
+          `--resume=${nativeId}`,
+          "--model",
+          "synthetic-model",
+          "--permission-mode",
+          "default",
+        ]),
+      });
+    });
+
+    it("records a stopped turn with invalid history as manual and never sends a continuation", async () => {
+      const { f, id, nativeId, warmup, turnId } = await startTurnWithQuitTranscript("invalid");
+      const terminal = vi.fn();
+      f.owner.observeWorkers({ isWorker: () => true, waiting: vi.fn(), turnEnded: terminal });
+      const report = vi.fn();
+      const before = quitJournal(f, id, report);
+      const preview = await before.prepare();
+      expect(preview.work).toMatchObject([{ resumable: false, reason: expect.any(String) }]);
+      const requestId = preview.work[0]!.id;
+      await before.stop({ ticket: preview.ticket, resume: true });
+      expect(f.runner(nativeId).hasWorker).toBe(false);
+      expect(terminal).not.toHaveBeenCalled();
+      const journal = JSON.parse(readFileSync(path.join(f.root, "quit-work.json"), "utf8"));
+      expect(journal).toMatchObject({
+        version: 1,
+        entries: [{ id: requestId, turnId, phase: "manual", evidence: { manualOnly: true } }],
+      });
+
+      await f.reopen();
+      const after = quitJournal(f, id, report);
+      after.start();
+      await expect(after.list()).resolves.toMatchObject([
+        { id: requestId, status: "interrupted", openSession: true, resumable: false },
+      ]);
+      await expect(after.resume(requestId)).resolves.toMatchObject({ outcome: "manual-required" });
+      expect(report).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: requestId, turnId }),
+        assignment,
+        "not-continued",
+      );
+      await after.stop();
+      const reopened = quitJournal(f, id, report);
+      reopened.start();
+      await reopened.list();
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([warmup, turnId]);
+    });
+
+    it("does not record a manual interruption when the owned Claude process could not stop", async () => {
+      const { f, id, nativeId } = await startTurnWithQuitTranscript("invalid");
+      const runner = f.runner(nativeId);
+      const report = vi.fn();
+      const before = quitJournal(f, id, report);
+      const preview = await before.prepare();
+      const interrupted = vi
+        .spyOn(runner, "stopForQuit")
+        .mockImplementationOnce(async (_, __, prepare) => {
+          prepare();
+          throw new Error("Synthetic process cleanup failure");
+        });
+      await before.stop({ ticket: preview.ticket, resume: true });
+      expect(interrupted).toHaveBeenCalledOnce();
+      expect(runner.hasWorker).toBe(true);
+      expect(JSON.parse(readFileSync(path.join(f.root, "quit-work.json"), "utf8"))).toEqual({
+        version: 1,
+        entries: [],
+      });
+      expect(report).not.toHaveBeenCalled();
+    });
+
+    it("does not record a manual interruption when an unprovable Claude turn finishes while stopping", async () => {
+      const { f, id, nativeId, transcript, turnId } = await startTurnWithQuitTranscript("invalid");
+      const runner = f.runner(nativeId);
+      const report = vi.fn();
+      const before = quitJournal(f, id, report);
+      const preview = await before.prepare();
+      expect(preview.work).toMatchObject([{ resumable: false }]);
+      const stop = runner.stopForQuit.bind(runner);
+      vi.spyOn(runner, "stopForQuit").mockImplementationOnce((id, revision, prepare) =>
+        stop(id, revision, () => {
+          prepare();
+          appendFileSync(
+            transcript,
+            `${JSON.stringify({ type: "system", subtype: "turn_duration", sessionId: nativeId, turn_id: turnId })}\n`,
+          );
+        }),
+      );
+      await before.stop({ ticket: preview.ticket, resume: true });
+      expect(runner.hasWorker).toBe(false);
+      expect(JSON.parse(readFileSync(path.join(f.root, "quit-work.json"), "utf8"))).toEqual({
+        version: 1,
+        entries: [],
+      });
+      expect(report).not.toHaveBeenCalled();
+    });
 
     it("keeps the accepted quit continuation when reopening the paused queue fails", async () => {
       const f = fixture({ quitSettings: true });

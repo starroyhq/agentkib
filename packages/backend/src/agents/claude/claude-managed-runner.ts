@@ -2602,10 +2602,22 @@ export class ClaudeManagedRunnerProcess {
     if (this.#steeringIds.size > 0) throw new Error("worker-restart-native-input-pending");
     this.state.assertCanStop(this.state.turnId, revision);
     dispatch();
+    await this.#stopActiveProcess(false);
+  }
+
+  /** Explicit app shutdown also stops turns that cannot be continued automatically. */
+  stopForQuit(turnId: string, revision: number, prepare: () => void): Promise<void> | undefined {
+    if (!this.#child || this.isRetiring || this.#terminating) return;
+    this.state.assertCanStop(turnId, revision);
+    prepare();
+    return this.#stopActiveProcess(true);
+  }
+
+  async #stopActiveProcess(preserveSteering: boolean): Promise<void> {
     this.#retiring = true;
     try {
       await this.#terminate();
-      this.state.processStopped();
+      this.state.processStopped(preserveSteering);
       this.#notify();
     } finally {
       this.#retiring = false;

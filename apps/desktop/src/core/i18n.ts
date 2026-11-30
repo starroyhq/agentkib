@@ -266,11 +266,18 @@ export function localizeMessage(
     message !== null &&
     "key" in message &&
     typeof message.key === "string" &&
-    Object.hasOwn(enUS, message.key) &&
-    message.key !== "errors.withDetail"
+    Object.hasOwn(enUS, message.key)
   ) {
     const localized = message as LocalizedMessage;
-    return translate(localized.key, localized.params);
+    if (defaultMessageKey === undefined) {
+      const label = translate(localized.key, localized.params);
+      return localized.detail
+        ? translate("errors.withDetail", { message: label, detail: localized.detail })
+        : label;
+    }
+    // Read surfaces accept fixed labels. Interpolations can carry diagnostic text.
+    const label = enUS[message.key as keyof typeof enUS];
+    if (!label.includes("{{")) return translate(localized.key);
   }
 
   const text =

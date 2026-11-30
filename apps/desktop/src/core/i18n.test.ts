@@ -72,17 +72,24 @@ describe("i18n resources", () => {
     );
   });
 
-  it("keeps known translations but omits their diagnostic detail", async () => {
+  it("preserves trusted handoff details and shows fixed labels at read boundaries", async () => {
     await initializeI18n("en-US");
-    expect(
-      localizeMessage({ key: "errors.openSystemSettings", detail: "raw path /private/config" }),
-    ).toBe("Unable to open System Settings");
-    expect(
-      localizeMessage({
-        key: "errors.withDetail",
-        params: { message: "Failure", detail: "raw details" },
-      }),
-    ).toBe("Something went wrong");
+    const handoff = {
+      key: "errors.handoff.launchAfterApplyFailed",
+      detail: "The terminal application is unavailable",
+    };
+    const title = "The file was saved, but the target Agent could not be opened";
+    expect(localizeMessage(handoff)).toBe(`${title}: ${handoff.detail}`);
+    expect(localizeMessage(handoff, tr, "skills.manager.readFailed")).toBe(title);
+
+    const diagnostic = {
+      key: "errors.withDetail",
+      params: { message: "Configuration unavailable", detail: "/private/config.json" },
+    };
+    expect(localizeMessage(diagnostic)).toBe("Configuration unavailable: /private/config.json");
+    expect(localizeMessage(diagnostic, tr, "skills.manager.readFailed")).toBe(
+      "Could not read Skills",
+    );
     expect(localizeMessage({ key: "/private/config" })).toBe("Something went wrong");
     expect(localizeMessage("Already translated")).toBe("Already translated");
     expect(localizeMessage("Error: Local validation failed")).toBe(

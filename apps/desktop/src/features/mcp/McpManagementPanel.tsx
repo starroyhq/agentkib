@@ -180,8 +180,14 @@ export function McpManagementPanel({
     return count ? [{ project: sourceProject, count }] : [];
   });
   const operationProject = writeTarget ?? undefined;
-  const operationState = writeTarget !== undefined ? snapshot(operationProject) : undefined;
+  const operationSnapshot = writeTarget !== undefined ? snapshot(operationProject) : undefined;
+  const destinationIsGlobalAlias = operationSnapshot?.scopeAlias === "mcp-scope-is-global";
+  const operationState = destinationIsGlobalAlias ? undefined : operationSnapshot;
   useEffect(() => {
+    if (destinationIsGlobalAlias) {
+      setWriteTarget(undefined);
+      return;
+    }
     if (open !== "add" || writeTarget === undefined || !operationState) return;
     setEditor({
       revision: operationState.revision,
@@ -189,7 +195,7 @@ export function McpManagementPanel({
       project: operationProject,
     });
     setOpen(undefined);
-  }, [open, writeTarget, operationState, operationProject]);
+  }, [open, writeTarget, operationState, operationProject, destinationIsGlobalAlias]);
   async function refresh() {
     await Promise.all(queries.map((query) => query.refetch()));
     if (alive.current) setCatalogEpoch((value) => value + 1);
@@ -302,17 +308,20 @@ export function McpManagementPanel({
   function begin(kind: "add" | "import") {
     setPolicy(undefined);
     setWriteTarget(allScopes ? undefined : (project ?? null));
-    if (kind === "add" && !allScopes && snapshot(project)) {
-      setEditor({ revision: snapshot(project)!.revision, draft: newMcpDraft(), project });
+    const state = snapshot(project);
+    if (kind === "add" && !allScopes && state && !state.scopeAlias) {
+      setEditor({ revision: state.revision, draft: newMcpDraft(), project });
       setOpen(undefined);
     } else setOpen(open === kind ? undefined : kind);
   }
   function chooseDestination(value: string) {
     const nextProject = value === globalChoice ? undefined : value;
+    const state = snapshot(nextProject);
+    if (state?.scopeAlias) return;
     setWriteTarget(nextProject ?? null);
-    if (open === "add" && snapshot(nextProject)) {
+    if (open === "add" && state) {
       setEditor({
-        revision: snapshot(nextProject)!.revision,
+        revision: state.revision,
         draft: newMcpDraft(),
         project: nextProject,
       });
@@ -484,7 +493,7 @@ export function McpManagementPanel({
           ])}
         />
       )}
-      {open === "import" && writeTarget !== undefined && (
+      {open === "import" && writeTarget !== undefined && !destinationIsGlobalAlias && (
         <div className="grid gap-2">
           <p className="text-sm text-muted-foreground">
             {tr("mcp.scope")}: {scopeName(operationProject)}

@@ -699,7 +699,8 @@ describe("McpHubPage management", () => {
       .mockResolvedValue([]);
     await renderHub();
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Package inventory unavailable");
+    expect(alert).toHaveTextContent(tr("errors.generic"));
+    expect(alert).not.toHaveTextContent("Package inventory unavailable");
     expect(screen.getByRole("button", { name: tr("mcp.manage.advanced") })).toHaveAttribute(
       "aria-expanded",
       "false",

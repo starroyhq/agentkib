@@ -25,6 +25,7 @@ vi.mock("@/core/useI18n", async () => {
       tr: (key: string) => (key === "common.retry" ? copy["common.retry"] : key),
       localizeMessage: (reason: unknown) =>
         reason instanceof Error ? reason.message : String(reason),
+      localizeError: (_reason: unknown, key: string) => key,
     }),
   };
 });

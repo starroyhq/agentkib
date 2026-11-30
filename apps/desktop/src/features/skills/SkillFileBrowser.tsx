@@ -143,7 +143,7 @@ export function SkillFileBrowser({
   files: SkillFileEntry[];
   readFile: (path: string) => Promise<SkillReadableContent>;
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeError } = useI18n();
   const readableFiles = files.filter((file) => !isSkillDirectory(file.path));
   const defaultPath =
     readableFiles.find((file) => file.path === "SKILL.md")?.path ?? readableFiles[0]?.path ?? "";
@@ -233,7 +233,7 @@ export function SkillFileBrowser({
         {loading && <LoadingSkeleton label={tr("common.loading")} layout="code" rows={5} />}
         {error != null && (
           <p role="alert" className="break-words text-sm text-destructive-text">
-            {localizeMessage(error)}
+            {localizeError(error, "skills.manager.readFailed")}
           </p>
         )}
         {value?.reason && <p className="text-sm text-muted-foreground">{value.reason}</p>}

@@ -561,7 +561,7 @@ export function McpHubPage({
   focusNetworkSettings?: boolean;
   onNetworkSettingsFocused?: () => void;
 }) {
-  const { localizeMessage, tr } = useI18n();
+  const { localizeMessage, localizeError, tr } = useI18n();
   const workspaces = suppliedWorkspaces.filter((workspace) => !workspace.remote);
   const navigation = useOptionalAppNavigationContext();
   const networkSettings = useRef<HTMLDivElement>(null);
@@ -664,7 +664,7 @@ export function McpHubPage({
         : item.project === (project ?? null)),
   );
   const queryError = installationsQuery.error ?? runtimesQuery.error ?? runtimeQuery.error;
-  const error = actionError || (queryError ? localizeMessage(queryError) : "");
+  const error = actionError || (queryError ? localizeError(queryError, "errors.generic") : "");
   const runtimeChanged = useRef(onRuntimeChanged);
   useEffect(() => {
     runtimeChanged.current = onRuntimeChanged;

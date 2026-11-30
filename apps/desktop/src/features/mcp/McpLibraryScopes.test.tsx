@@ -126,6 +126,32 @@ it("shows HOME and links to HOME only as the global scope", async () => {
   expect(screen.queryByRole("option", { name: alias.name })).toBeNull();
 });
 
+it("requires an explicit new destination when a pending selection resolves as a HOME alias", async () => {
+  const alias = { ...workspace, id: "alias", name: "Home alias", path: "/fixture/home" };
+  const read = deferred<Awaited<ReturnType<typeof api.mcpManagementState>>>();
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) =>
+    project === alias.path ? read.promise : { revision: "global", servers: [entry("global")] },
+  );
+  show("__all_scopes__", [alias]);
+  await screen.findByText("Global service");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: tr("mcp.manage.add") }));
+  await user.click(screen.getByRole("combobox", { name: tr("mcp.manage.targetScope") }));
+  await user.click(await screen.findByRole("option", { name: alias.name }));
+  expect(screen.queryByText(/^Target:/)).toBeNull();
+
+  await act(async () =>
+    read.resolve({ revision: "", scopeAlias: "mcp-scope-is-global", servers: [] }),
+  );
+  const destination = await screen.findByRole("combobox", { name: tr("mcp.manage.targetScope") });
+  expect(screen.queryByText(/^Target:/)).toBeNull();
+  await user.click(destination);
+  expect(screen.queryByRole("option", { name: alias.name })).toBeNull();
+  await user.click(await screen.findByRole("option", { name: tr("mcp.globalScope") }));
+  expect(await screen.findByText("Target: global")).toBeVisible();
+  expect(api.saveMcpConfiguration).not.toHaveBeenCalled();
+});
+
 it("retains readable services when configuration contains invalid rows", async () => {
   vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
     revision: "partial",

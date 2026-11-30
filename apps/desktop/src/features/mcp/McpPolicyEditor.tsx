@@ -27,7 +27,7 @@ export function McpPolicyEditor({
   revision: string;
   onSaved: () => Promise<void>;
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeMessage, localizeError } = useI18n();
   const [snapshot, setSnapshot] = useState<McpToolPolicySnapshot>();
   const [agent, setAgent] = useState<McpAgent>("codex");
   const [rules, setRules] = useState<McpToolPolicyRule[]>([]);
@@ -112,7 +112,7 @@ export function McpPolicyEditor({
       ) : (
         readError != null && (
           <p role="alert" className="text-destructive-text">
-            {localizeMessage(readError)}
+            {localizeError(readError, "errors.generic")}
           </p>
         )
       )}

@@ -71,14 +71,29 @@ it("encodes the pairing hash and verification code in a fixed role order", () =>
 it("pairs through the desktop controller and shows the same verification digits on both peers", async () => {
   const f = await peerFixture({ pair: false });
   const viewer = f.makeController();
-  const requests: Record<string, unknown>[] = [];
-  peerWire.beforeRequest = (request) => {
-    requests.push(request);
+  const requests: Array<{ request: Record<string, unknown>; peerId: string }> = [];
+  peerWire.beforeRequest = (request, _signal, peerId) => {
+    requests.push({ request, peerId });
   };
+  const viewerId = (await status(viewer)).local.id;
   const gate = holdReply("pair-begin");
   const pairing = startControllerPairing(f, viewer);
+  let challenge: string;
   try {
-    await Promise.race([gate.settled, pairing]);
+    const outcome = await Promise.race([
+      gate.settled,
+      pairing.then(() => {
+        throw new Error("Pairing completed before the TLS challenge reply");
+      }),
+    ]);
+    expect(outcome).toEqual({ result: { nonce: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    challenge = (outcome as { result: { nonce: string } }).result.nonce;
+    expect(requests).toEqual([
+      {
+        peerId: viewerId,
+        request: { op: "pair-begin", commitment: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      },
+    ]);
     expect(await status(viewer)).toMatchObject({
       outgoing_pairing: [{ address: f.address, phase: "waiting-for-peer" }],
       connections: [],
@@ -90,18 +105,29 @@ it("pairs through the desktop controller and shows the same verification digits 
   const response = await pairing;
   const { pending, authorized } = await status(f.host);
 
-  expect(requests[0]).toEqual({
-    op: "pair-begin",
-    commitment: expect.stringMatching(/^[a-f0-9]{64}$/),
+  expect(requests[1]).toMatchObject({
+    peerId: viewerId,
+    request: {
+      op: "pair-finish",
+      challenge,
+      nonce: expect.stringMatching(/^[a-f0-9]{64}$/),
+      code: expect.stringMatching(/^\d{8}$/),
+    },
   });
-  expect(requests[1]).toMatchObject({ op: "pair-finish", code: expect.stringMatching(/^\d{8}$/) });
+  const nonce = requests[1]!.request.nonce as string;
+  expect(requests[0]!.request.commitment).toBe(peerPairingCommitment(nonce));
+  expect(challenge).not.toBe(nonce);
   expect(response).toMatchObject({
     name: "Fixture host",
     phase: "compare-digits",
-    verification: expect.stringMatching(/^\d{3} \d{3}$/),
+    verification: peerPairingVerification(viewerId, f.hostId, nonce, challenge),
   });
   expect(pending).toEqual([
-    expect.objectContaining({ phase: "compare-digits", verification: response.verification }),
+    expect.objectContaining({
+      device_id: viewerId,
+      phase: "compare-digits",
+      verification: response.verification,
+    }),
   ]);
   expect(await status(viewer)).not.toHaveProperty("outgoing_pairing");
   expect(authorized).toEqual([]);
@@ -271,6 +297,36 @@ it("refuses an unmatching reveal with a fixed error and keeps approval empty", a
   ).rejects.toHaveProperty("message", "REMOTE_PAIRING_MISMATCH");
   expect(await status(f.host)).toMatchObject({ pending: [], authorized: [] });
   await expect(f.requestPairing(code)).resolves.toHaveProperty("id", expect.any(String));
+});
+
+it("keeps a TLS pairing challenge bound to its original authenticated client", async () => {
+  const f = await peerFixture({ pair: false });
+  const code = await f.generateCode();
+  const otherIdentity = f.newIdentity();
+  expect(otherIdentity.id).not.toBe(f.viewer.id);
+  const original = await f.beginPairing();
+
+  await expect(f.finishPairing(original, code, otherIdentity)).rejects.toHaveProperty(
+    "message",
+    pairingInvalid,
+  );
+  expect(await status(f.host)).toMatchObject({ pairing_code: code, pending: [], authorized: [] });
+
+  const { id } = await f.finishPairing(original, code);
+  expect((await status(f.host)).pending).toEqual([
+    expect.objectContaining({
+      id,
+      device_id: f.viewer.id,
+      phase: "compare-digits",
+      verification: peerPairingVerification(
+        f.viewer.id,
+        f.hostId,
+        original.nonce,
+        original.challenge,
+      ),
+    }),
+  ]);
+  expect((await status(f.host)).authorized).toEqual([]);
 });
 
 it("only completes the latest challenge once for the same TLS peer", async () => {

@@ -6,7 +6,7 @@ Antigravity 不能直接复用 Gemini CLI 的会话适配器。两者共享 `GEM
 
 Google 限制在消费者登录下使用 Antigravity 作为第三方 Agent 或后台编排的执行端。AgentKib 因此停用 Antigravity 的 ACP 控制，也暂停已有项目 Agent、Worker 指派和待发队列的自动发送。桌面、Web 和手机的相关操作保持可见并置灰。ACP 连接实现保留给内部兼容测试。参见 [Google Antigravity FAQ](https://antigravity.google/docs/faq)、[附加服务条款第 6 节](https://antigravity.google/terms)和[官方协作者说明](https://github.com/google-antigravity/antigravity-cli/issues/1493)。
 
-Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地核验的会话，以及配置资产管理仍然可用。本地有可读内容时，可以预览并导入 Codex、Claude Code 或 OpenCode 等现有目标。只在 ACP 服务中可回放的旧会话保留已索引的元数据，正文需要原生 `session/load`。
+Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地核验的会话，以及配置资产管理仍然可用。本地有可读内容时，可以预览并导入 Codex、Claude Code 或 OpenCode 等支持的目标。桌面、Web 和手机上的 Antigravity 会话只支持读取。只在 ACP 服务中可回放的旧会话保留已索引的元数据。
 
 ## 当前适配基线
 

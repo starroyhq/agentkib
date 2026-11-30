@@ -1,4 +1,4 @@
-# 手机访问、Codex 远控与产物查看
+# 手机访问、配对 Web 与产物查看
 
 这条链路在电脑上的 AgentKib 内运行。关闭手机页面不会停止任务；桌面应选择关闭窗口后保留后台运行。完全退出 AgentKib、休眠或关机会使远程服务不可用，没有安装系统守护进程。
 
@@ -38,6 +38,15 @@ Electron 与手机在安全存储保留账号快照和刷新恢复记录，重�
 
 证书提前 21 天续期，临时续期失败继续使用尚未到期的有效证书并提示；过期或校验失败关闭公网入口。首版只有一个节点，节点描述和传输适配接口用于后续扩展，不提供多节点自动切换。
 
+## 手机与配对 Web 能做什么
+
+手机 App 和配对 Web 都能查看授权范围内的会话历史、运行状态、文件与产物。「只读」档提供查看权限。「完整控制」设备可在主机、Agent 和当前会话均支持时发送、停止本轮、处理审批和提问，以及使用新建、附件、队列、会话整理或设置。独立的 [局域网直连](hosted-web-lan.md) 有单独的授权与操作范围。通知及符合条件的锁屏审批由兼容的 iPhone App 经官方中继提供，配对 Web 在打开时显示待处理事项。见 [手机通知](#手机通知)。
+
+- **Claude Code 终端**：在 macOS 上连接兼容插件后，发送、排队、加入本轮、附件和停止本轮分别按终端报告的能力开放。终端仍占用会话时，手机和 Web 只查看它的审批与提问，在原终端处理。符合条件且有授权时，可另行确认结束该终端会话并由 AgentKib 接管。托管后可处理重新提出且允许远程决定的请求。安装插件和生成终端连接码在电脑上完成。见 [Claude Code 终端](../agents/claude-code-terminal.md)。
+- **Codex 已被占用**：只有 macOS 上能核实 Codex 桌面端持锁和归属时，才可由桌面端代发，并按能力停止本轮或审批。原生问答和普通队列操作仍在 Codex 中处理。无法跟随时可保留草稿，等原生写锁释放后继续。见 [Codex 托管执行](../agents/codex-managed.md)。
+- **DeepSeek Harness**：符合能力和授权时可经 macOS 上已连接的 DSH 插件发送和处理请求，执行者仍是原生 DSH。见 [DeepSeek Harness](../agents/deepseek-harness.md)。
+- **Antigravity**：可查看 App 和 IDE 的可用本机历史。ACP 控制和委派已停用。见 [Antigravity](../agents/antigravity.md)。
+
 ## Codex 执行
 
 - 空闲 Codex 会话在发送时自动通过电脑上的 `codex app-server` 续接。macOS 上若 Codex 桌面端持锁且可以验证归属，消息交给原进程发送。打开会话只建立观察，执行前核对 CLI 版本、原生会话身份、工作区和同一 `CODEX_HOME`。
@@ -53,7 +62,7 @@ Electron 与手机在安全存储保留账号快照和刷新恢复记录，重�
 - Codex 发送、停止、审批、问答以及创建/交接使用持久命令回执；浏览器仅在 sessionStorage 保存按主机和设备隔离的请求标识，不保存消息正文。页面刷新后查询原请求，`unknown` 或未找到回执不会因手动刷新、空闲状态而解锁。accepted 仅表示请求被接受，审批是否完成仍看原生状态。
 - 停止表示中断当前轮次，不代表所有外部后台进程均已退出。
 
-实现与恢复细节见 [Codex 托管说明](../agents/codex-managed.md)。follower 模块暂时保留但主路由不调用。隔离 native writer-lock 与合成 app-server 测试不替代真实 CLI、桌面/Web 或手机全流程验收。
+实现与恢复细节见 [Codex 托管说明](../agents/codex-managed.md)。隔离 native writer-lock 与合成 app-server 测试不替代真实 CLI、桌面/Web 或手机全流程验收。
 
 ## 产物、文件和差异
 
@@ -121,7 +130,7 @@ HTML 以入口所在目录生成明确清单和固定版本快照，默认限制
 
 ## 计划进度与本轮摘要
 
-- `GET /api/web/v1/managed/capabilities?sessionId=…` 在该执行模式能报告原生计划步骤时带有 `planProgress.live: true`。Codex 托管和桌面跟随、Claude 托管、Devin ACP 与 Antigravity ACP 支持该投影。客户端在字段缺失或当前没有可验证的计划时将计划入口置灰。
+- `GET /api/web/v1/managed/capabilities?sessionId=…` 在该执行模式能报告原生计划步骤时带有 `planProgress.live: true`。Codex 托管和桌面跟随、Claude 托管与 Devin ACP 支持该投影。客户端在字段缺失或当前没有可验证的计划时将计划入口置灰。
 - `GET /api/web/v1/live` 与会话流的 `snapshot.payload.live` 可带 `planProgress`。其 `turnId` 关联原生轮次，`steps` 按来源顺序给出 `id`、`text` 和 `status`，状态为 `pending`、`in_progress` 或 `completed`。仅能确认一项正在进行时，`currentStepId` 标记该项。步骤文本或列表不全时带 `truncated: true`。
 - 会话流 `state.payload.planProgress` 是对整个计划字段的替换。增量沿用现有会话流的 epoch、序号和 cursor。重连时应用可重放的增量或新的快照，`null` 清除先前计划。同一轮的重复上报可忽略。计划读取沿用现有会话授权。
 - 本轮结束元数据 `turn_meta` 可带 `summary`。 `files` 中每项提供工作区相对路径及有证据的 `added`／`removed`，`checks` 中每项提供检查名、`status` 与可用的 `exit_code`。摘要来自该轮已有的工具证据，`partial: true` 表示当前证据可能不全。旧主机缺少摘要时继续显示原有结束状态。

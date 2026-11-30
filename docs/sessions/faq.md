@@ -39,13 +39,13 @@ Skill 资源库默认使用 `~/.agentkib/`。备份时，原生 Agent 数据和 
 让电脑保持唤醒，并让 AgentKib 继续运行。使用官方远程服务时，电脑和手机登录同一个 AgentKib 账号，并保留设备配对，无需配置路由器端口转发。可以从配对的手机 App 或浏览器跟进。[手机访问](../remote/phone-access.md) · [账号与官方远程服务](../remote/account-relay.md)
 
 - **只读设备**可以查看获准范围内的会话历史和文件。
-- **完整控制设备**可以在支持的会话里发消息、停止任务、处理审批和回答问题，仍受主机授权和 Agent 能力约束。
+- **完整控制设备**可以在支持的会话里发消息、停止当前轮、处理审批和回答问题，仍受主机授权和 Agent 能力约束。Claude Code 被原终端占用时，审批和提问在原终端处理。发送等操作取决于已连接插件的能力，符合条件时可以单独确认接管。[终端与远程能力](../remote/phone-access.md#手机与配对-web-能做什么)
 - **经官方服务配对并开启推送的兼容 iPhone App** 可以从锁屏通知处理符合条件的审批。仅提醒的通知需要打开会话查看。[手机通知](../remote/phone-access.md#手机通知)
 
 ### 有哪些限制？
 
 - 退出 AgentKib、让电脑休眠或关机后，远程访问不可用。关闭手机页面不会停止电脑上仍在运行的任务。[手机访问](../remote/phone-access.md)
-- Antigravity 只支持读取可用的本机历史。Claude Code 的实时终端连接需要 macOS。可发送、审批和续接的范围以各 Agent 的能力为准。[Antigravity](../agents/antigravity.md) · [Claude Code 终端](../agents/claude-code-terminal.md) · [功能与兼容矩阵](../FEATURES.md#简体中文)
+- Windows 11 x64 可继续符合条件的 Codex 会话，也可浏览 Claude Code 历史。Claude Code 终端连接、Codex App 实时跟随和项目 Agent 以 macOS 主机为支持范围。Linux x64 为 Beta，Windows 与 Linux 的 ARM64 为预览。Antigravity 会话只读，Devin 角色待真实账号验收。[Antigravity](../agents/antigravity.md) · [Claude Code 终端](../agents/claude-code-terminal.md) · [功能与兼容矩阵](../FEATURES.md#简体中文)
 - 远程的 Git 差异视图只读，不能从该视图提交、推送或回滚。[产物、文件和差异](../remote/phone-access.md#产物文件和差异)
 
 ---
@@ -87,11 +87,11 @@ Basic Live Activity fields such as counts, timestamps, and waiting categories ar
 Keep your computer awake and AgentKib running. The official remote service uses the same AgentKib account on the computer and phone, plus device pairing. It works without configuring router port forwarding. Use the paired phone app or browser to check on work. [Phone access](../remote/phone-access.md) · [Accounts and official remote access](../remote/account-relay.md)
 
 - **Read-only devices** can view authorized conversation history and files.
-- **Full-control devices** can send messages, stop tasks, handle approvals, and answer questions in supported sessions. Host authorization and agent capabilities still apply.
+- **Full-control devices** can send messages, stop the current turn, handle approvals, and answer questions in supported sessions. Host authorization and agent capabilities still apply. While a Claude Code terminal owns a session, handle its approval and question requests in that terminal. Messaging depends on the connected plugin’s capabilities. Eligible sessions can be taken over after confirmation. [Terminal and remote capabilities](../remote/phone-access.md#手机与配对-web-能做什么)
 - **A compatible iPhone app** paired through the official service can act on eligible approvals from the lock screen when push is enabled. Open the session to view requests that only show an alert. [Phone notifications](../remote/phone-access.md#手机通知)
 
 ### What isn’t supported?
 
 - Remote access is unavailable when you quit AgentKib or the computer sleeps or shuts down. Closing the phone page leaves tasks running on the computer. [Phone access](../remote/phone-access.md)
-- Antigravity provides read-only access to available local history. Live Claude Code terminal connections require macOS. Sending, approvals, and continuation depend on what each agent supports. [Antigravity](../agents/antigravity.md) · [Claude Code terminal](../agents/claude-code-terminal.md) · [Features and compatibility](../FEATURES.md#english)
+- Windows 11 x64 can continue eligible Codex sessions and browse Claude Code history. Live Claude Code terminal connections, Codex app following, and Project Agents are supported on macOS hosts. Linux x64 is in beta, and Windows and Linux ARM64 are previews. Antigravity is read-only. Devin’s delegation roles are pending validation with a live account. [Antigravity](../agents/antigravity.md) · [Claude Code terminal](../agents/claude-code-terminal.md) · [Features and compatibility](../FEATURES.md#english)
 - The remote Git diff view is read-only. It has no commit, push, or rollback actions. [Artifacts, files, and diffs](../remote/phone-access.md#产物文件和差异)

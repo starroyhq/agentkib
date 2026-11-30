@@ -1,6 +1,6 @@
 # DeepSeek Harness 接入
 
-DeepSeek Harness（DSH）的会话经 AgentKib 插件连接这台电脑上的 AgentKib。已核实的会话可在桌面、Web 和具备对应能力的手机 App 中发送、停止、排队以及处理审批和提问。会话仍由 DSH 执行。DSH 未运行时，可按设置在电脑后台启动后继续。各阶段的版本和验收记录见 §7。
+DeepSeek Harness（DSH）会话的实时连接和续接在 macOS 主机上为 Beta。已核实的会话可在桌面、配对 Web 和具备对应能力的手机 App 中，按宿主权限和插件当前能力发送、停止、排队以及处理审批和提问。会话仍由 DSH 执行。DSH 未运行时，可按设置在电脑后台启动后继续。本机历史有可读记录时，可独立浏览。各阶段的版本和验收记录见 §7。
 
 ## 1. 会话和数据归属
 
@@ -382,7 +382,7 @@ DSH 0.2.2-rc.5 的带工具调用 ID 问答还由原生 `userQuestions` 投影�
 
 ### 项目 Agent 与 Worker（2026-11-14）
 
-DSH 会话可以作 Worker，也可以作项目 Agent，行为见[项目 Agent](project-agent.md)。
+在 macOS 主机上，符合条件的 DSH 会话可以作 Worker，也可以作项目 Agent，行为见[项目 Agent](project-agent.md)。
 
 - 用户通过「指派 Worker」把已有 DSH 会话加入项目 Agent。会话保留原有权限预设。AgentKib 根据插件上报的会话状态发现轮次结束，再从会话记录里的 `turn-start`、`turn-end` 取原因与用时（`DshBridge.endedTurns`，这项读取无需启动 DSH）。
 - 项目 Agent：插件 0.8.0 报告服务 `leadTools`（DSH 有 `agents` 与 `tools` 服务时）。Host 在轮询回复里给出 `leads`：全部 DSH 项目 Agent 的原生会话 ID 与工具说明，不只限于这个 DSH 已列出的会话，因为 Host 刚启动的 DSH 可能在第一次报告之前就从轮询拿到发给项目 Agent 的消息；没有那个会话的 DSH 也就没有它的 Agent 可注册。新注册且有 `leadTools` 的 DSH 第一次轮询立即返回，项目 Agent 变化时 Host 唤醒轮询。插件先处理 `leads` 再执行同一回复里的命令，在会话自己的 Agent 上注册工具（`agent.ctx.tools.register`，DSH 的 Agent 作用域登记只对这个 Agent 生效），`agent/created` 时为再次加载的会话重新注册；调用发到 `/v1/lead-call`，Host 核对会话仍是项目 Agent、而且由这个 DSH 列出或运行，再交给编排服务。工具定义按 DSH `ToolDefinition` 的最小形状写（名称、说明、JSON Schema 参数、字符串输出与 `render`、`execute`），不依赖插件无法加载的 `@deepseek-ai/dsh-tools`。拒绝以工具失败返回，这一轮继续。没有选用 DSH 的 MCP 管理器：插件登记的服务器对整个 DSH 生效，其他会话也会拿到项目 Agent 的工具。

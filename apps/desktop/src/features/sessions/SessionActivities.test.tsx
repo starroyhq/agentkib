@@ -6,7 +6,7 @@ import {
   type SessionActivityCapabilities,
   WebClient,
 } from "@agentkib/web-client";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
@@ -79,7 +79,7 @@ afterEach(() => {
 });
 
 describe("session activities", () => {
-  it("toggles the list with titles, statuses and observed durations", () => {
+  it("toggles the list with titles, statuses and observed durations", async () => {
     const entry = { ...task, actions: { stop: { available: true } } };
     render(activities({ live: { sessionId: parentId, activities: [entry, child] } }));
 
@@ -93,45 +93,76 @@ describe("session activities", () => {
     expect(screen.getByText("Completed")).toBeVisible();
     expect(screen.getByText("42 sec")).toBeVisible();
     expect(screen.getByText("Check references")).toBeVisible();
-    expect(screen.getByText("Running")).toBeVisible();
+    // A running row turns a spinner instead of a word; no close button and no "View history" text.
+    expect(screen.getByLabelText("Running")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close session activities" })).toBeNull();
+    expect(screen.queryByText("View history")).toBeNull();
     expect(screen.queryByRole("button", { name: /^Stop/ })).toBeNull();
     fireEvent.click(button, { detail: 1 });
     expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument(),
+    );
   });
 
-  it("stays open through outside clicks, transcript scrolling and live updates", async () => {
+  it("lists running activities first, then the newest, each once, without an unknown status", () => {
+    const older = { ...task, id: "older", title: "Older", endedAt: "2026-11-20T00:00:00Z" };
+    const unknown: SessionActivity = {
+      id: "u",
+      kind: "subagent",
+      title: "Explore",
+      status: "unknown",
+    };
+    render(
+      activities({
+        live: { sessionId: parentId, activities: [older, task, child, task, unknown] },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    const rows = within(screen.getByRole("region", { name: label }))
+      .getAllByRole("listitem")
+      .map((row) => row.textContent ?? "");
+    expect(rows[0]).toContain("Check references");
+    expect(rows.filter((row) => row.includes("Generate index"))).toHaveLength(1);
+    expect(rows.indexOf(rows.find((row) => row.includes("Generate index"))!)).toBeLessThan(
+      rows.indexOf(rows.find((row) => row.includes("Older"))!),
+    );
+    expect(screen.queryByText("Unknown")).toBeNull();
+  });
+
+  it("closes on Esc or an outside click and stays open through scrolling and live updates", async () => {
     const user = userEvent.setup();
     const { rerender } = render(activities({ live: { sessionId: parentId, activities: [task] } }));
     const button = screen.getByRole("button", { name: label });
     await user.click(button);
-    await user.click(screen.getByRole("button", { name: "Outside" }));
-    expect(screen.getByRole("button", { name: "Outside" })).toHaveFocus();
-    expect(button).toHaveAttribute("aria-expanded", "true");
     fireEvent.scroll(screen.getByLabelText("Transcript"));
     expect(screen.getByRole("region", { name: label })).toBeVisible();
-
     rerender(activities({ live: { sessionId: parentId, activities: [task, child] } }));
     expect(screen.getByText(child.title)).toBeVisible();
+
+    await user.keyboard("{Escape}");
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(button).toHaveFocus();
+    await user.click(button);
     expect(button).toHaveAttribute("aria-expanded", "true");
-    rerender(activities({ live: { sessionId: parentId, activities: [] } }));
-    expect(button).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText("No session activities")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Outside" }));
+    expect(button).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("allows supported sessions to open when activity is missing or empty", () => {
+  it("never opens an empty panel when activity is missing or empty", () => {
     const { rerender } = render(activities());
     const button = screen.getByRole("button", { name: label });
     expect(button).toBeEnabled();
     fireEvent.click(button);
-    expect(screen.getByText("Session activities are unavailable")).toBeVisible();
+    expect(screen.queryByRole("region", { name: label })).toBeNull();
 
     rerender(activities({ live: { sessionId: "another-parent", activities: [child] } }));
     expect(screen.queryByText(child.title)).toBeNull();
-    expect(screen.getByText("Session activities are unavailable")).toBeVisible();
     rerender(activities({ live: { sessionId: parentId, activities: [] } }));
     expect(button).toBeEnabled();
-    expect(screen.getByText("No session activities")).toBeVisible();
+    expect(screen.queryByRole("region", { name: label })).toBeNull();
+    rerender(activities({ live: { sessionId: parentId, activities: [child] } }));
+    expect(screen.getByText(child.title)).toBeVisible();
   });
 
   it("leaves a disabled button visible when activity kinds are undeclared", () => {
@@ -190,7 +221,8 @@ describe("session activities", () => {
   });
 
   it("persists both open and closed states across session switches and remounts", () => {
-    const first = render(activities({ live: { sessionId: parentId, activities: [child] } }));
+    const live = { sessionId: parentId, activities: [child] };
+    const first = render(activities({ live }));
     fireEvent.click(screen.getByRole("button", { name: label }));
     expect(localStorage.getItem(panelOpenKey)).toBe("true");
     first.rerender(activities({ sessionId: "another-parent" }));
@@ -198,30 +230,30 @@ describe("session activities", () => {
     expect(screen.queryByText(child.title)).not.toBeInTheDocument();
     first.unmount();
 
-    const second = render(activities());
+    const second = render(activities({ live }));
     expect(screen.getByRole("region", { name: label })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Close session activities" }));
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(localStorage.getItem(panelOpenKey)).toBe("false");
     second.rerender(activities({ sessionId: "another-parent" }));
     expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
     second.unmount();
 
-    render(activities());
+    render(activities({ live }));
     expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
   });
 
   it("moves focus into the panel and back to the trigger when opened and closed by keyboard", async () => {
     const user = userEvent.setup();
-    render(activities());
+    render(activities({ live: { sessionId: parentId, activities: [child] } }));
     const button = screen.getByRole("button", { name: label });
     button.focus();
     await user.keyboard("{Enter}");
     expect(screen.getByRole("region", { name: label })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByRole("button", { name: "Close session activities" })).toHaveFocus();
-    await user.keyboard("{Enter}");
-    expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
     expect(button).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument(),
+    );
   });
 
   it("uses the activity kind when the title is blank", () => {
@@ -230,7 +262,7 @@ describe("session activities", () => {
     expect(screen.getByText("Background task", { exact: true })).toBeVisible();
   });
 
-  it("keeps the existing stop action when individual stopping is supported and available", () => {
+  it("offers stop only on a running activity that can be stopped", () => {
     const onStop = vi.fn();
     const entry = { ...task, actions: { stop: { available: false, reason: "operation_busy" } } };
     const running = { ...child, actions: { stop: { available: true } } };
@@ -242,9 +274,7 @@ describe("session activities", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: label }));
-    const unavailable = screen.getByRole("button", { name: "Stop · Generate index" });
-    expect(unavailable).toBeDisabled();
-    expect(unavailable).not.toHaveAttribute("title");
+    expect(screen.queryByRole("button", { name: "Stop · Generate index" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Stop · Check references" }));
     expect(onStop).toHaveBeenCalledExactlyOnceWith(child.id);
   });

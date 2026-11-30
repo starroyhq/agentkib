@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.37.2
+
+### Conversations and recovery
+
+- AgentKib checks send results automatically. The yellow banner and **Verify** button from earlier releases are gone. The composer shows **Checking**, **Outcome unconfirmed**, or **Not sent** with **Retry**. When an earlier outcome is unconfirmed, you can send a new message without resending the original input.
+- **Return to terminal** automatically checks the original receipt before returning a Claude Code session. If a send queue pauses because an outcome is unconfirmed, choose **Resume** to continue with the remaining messages.
+- Claude Code Workers can receive tasks again after switching between the terminal and AgentKib. AgentKib can take over long conversations without requiring context compaction first. If no model or reasoning effort is selected, new managed turns use Claude Code’s own settings. The model stays blank until AgentKib can confirm it from the conversation history.
+- When a supported Claude Code Worker reaches its usage limit, its availability shows when it can take work again.
+
+### Conversation list and history
+
+- The desktop keeps the last conversation list when a refresh fails. It retries automatically and shows **Catalog not updated** with **Retry** if the problem continues. In the sidebar, running indicators respond sooner when a session starts or stops.
+- Supported Codex and Claude Code sessions accept messages up to 640 KiB in UTF-8. Sending to Claude Code in a terminal requires an up-to-date bridge plugin for the higher limit.
+
+### Read-only connections between computers
+
+- New pairings use two exchanges. Both computers display the same six-digit verification number for you to compare before approval. Update both computers before pairing. Existing connections continue to work.
+- A shared catalog shows only conversations in workspaces the sharing computer makes available. Remote catalogs and history pages have size limits, and the desktop keeps recently read pages within a memory budget.
+
+### Fixes
+
+- Fix duplicate text in live Claude Code replies.
+- Keep a history reference you add again to a new draft when a receipt for the earlier message arrives late.
+- Fix a Claude Code session-read error that could appear after restarting AgentKib.
+
+### Known limitations
+
+- On Windows, recovery after restarting AgentKib is limited to messages added to a running Claude Code turn whose original input can be verified.
+- After taking over a Claude Code session, its settings can take longer to load while AgentKib checks the conversation history. If that check is interrupted, the model can stay blank until the history changes. **Restore defaults** can appear available while a pending task in Claude Code prevents the change.
+
 ## 0.37.1
 
 ### Managed sessions and Workers

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Approval, ConversationSessionSummary, Live } from "@agentkib/web-client";
 import {
+  catalogCopy,
   homeSessionCopy,
   interactionCardCopy,
   readStateCopy,
@@ -107,12 +108,14 @@ function setup({
   error,
   list = sessions,
   answerNotesVersion,
+  catalogStatus = "ready",
 }: {
   wide?: boolean;
   device?: { send: boolean; manage: boolean };
   error?: string;
   list?: ConversationSessionSummary[];
   answerNotesVersion?: 1;
+  catalogStatus?: "ready" | "error";
 } = {}) {
   const fake = client();
   window.matchMedia = vi.fn(() => ({
@@ -137,7 +140,7 @@ function setup({
     origin: "http://127.0.0.1:1423",
     client: fake,
     indexEnabled: true,
-    catalogStatus: "ready",
+    catalogStatus,
     error,
     choose: vi.fn(),
     refresh: vi.fn(),
@@ -200,6 +203,12 @@ describe("Web home", () => {
     setup({ list: sessions.slice(3) });
     expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument();
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
+  });
+
+  it("never says all caught up when the catalog could not be read", () => {
+    setup({ list: [], catalogStatus: "error", error: "request_failed" });
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    expect(screen.getByText(catalogCopy["en-US"].catalogNotUpdated)).toBeInTheDocument();
   });
 
   it("answers an approval in its row through the shared checks and drops the row", async () => {

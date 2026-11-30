@@ -3715,8 +3715,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(state).toMatchObject({ status: "running", stopEnabled: true });
           expect(state.revision).toBeGreaterThan(old.revision);
           const body = { bootId, sessionId, expectedRevision: old.revision, turnId: state.turnId };
-          const stale = await request({ ...body, requestId: randomUUID(), turnId: randomUUID() });
-          expect(stale).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+          const stale = { ...body, requestId: randomUUID(), turnId: randomUUID() };
+          const refused = { status: 409, body: { controlOutcome: "not-dispatched" } };
+          expect(await request(stale)).toMatchObject(refused);
+          expect(await request(stale)).toMatchObject(refused);
           expect(nativeStops).toBe(0);
 
           const clicks = await Promise.all([

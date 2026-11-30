@@ -2233,6 +2233,11 @@ describe("WebAccessService loopback security boundary", () => {
     const stale = await http("/api/web/v1/send", { method: "POST", body });
     expect(stale.json()).toMatchObject({ error: "stale_state", controlOutcome: "not-dispatched" });
     expect(runtime).toHaveBeenCalledTimes(1);
+    expect((await http("/api/web/v1/send", { method: "POST", body })).json()).toMatchObject({
+      error: "stale_state",
+      controlOutcome: "not-dispatched",
+    });
+    expect(runtime).toHaveBeenCalledTimes(2);
     runtime.mockRejectedValueOnce(new Error("preflight failed"));
     expect(
       (

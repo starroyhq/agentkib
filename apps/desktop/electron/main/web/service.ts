@@ -7669,7 +7669,6 @@ export class WebAccessService {
       }
       if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
       this.rate(`control:${hash}`, 30);
-      if (!interactionDecisionId) rememberRequest(this.requests, requestId);
       this.active.add(sessionId);
       this.admission = true;
       const boot = this.bootId;
@@ -8110,6 +8109,7 @@ export class WebAccessService {
           result.runtimeBootId === snapshot.runtimeBootId
         ) {
           this.settleOutcome(sessionId, requestId);
+          this.requests.delete(requestId);
           control.dispatched = false;
           control.priorUncertain = false;
           if (newlyPinnedDevice || snapshot.executionMode === "claude-managed")
@@ -8117,7 +8117,6 @@ export class WebAccessService {
           this.grant(hash, permission);
           if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
           if (interactionDecisionId && expiredInteractionRefusal(result)) {
-            this.requests.delete(requestId);
             throw HttpError.fromContract(
               REMOTE_ERROR_CONTRACT.interactionExpired,
               REMOTE_ERROR_CODES.interactionStateChanged,

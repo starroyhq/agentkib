@@ -96,6 +96,7 @@ vi.mock("../../../packages/backend/src/remote-tls", async (original) => ({
 }));
 
 type Catalog = {
+  catalogVersion?: string;
   complete?: boolean;
   incompleteSources?: Array<{ workspaceId: string; agent: string }>;
   codexRuntimeReason?: "codex-cli-version-too-old" | null;
@@ -140,7 +141,9 @@ function fixture(
     "2026-10-06T00:00:00Z",
   );
   const nativeDatabase = new DatabaseSync(path.join(home, "state_1.sqlite"));
-  cleanups.push(() => nativeDatabase.close());
+  cleanups.push(() => {
+    if (nativeDatabase.isOpen) nativeDatabase.close();
+  });
   nativeDatabase.exec(
     "CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,title TEXT,source TEXT,thread_source TEXT,forked_from_id TEXT)",
   );
@@ -284,11 +287,10 @@ function fixture(
       address: "192.168.50.10:42987",
       name: "Synthetic host",
     });
-    return async () =>
+    return async (ifCatalogVersion?: string | null) =>
       (await remote.serve!(
         "synthetic-peer",
-        "verification",
-        { op: "catalog" },
+        { op: "catalog", ...(ifCatalogVersion !== undefined && { ifCatalogVersion }) },
         new AbortController().signal,
       )) as Catalog;
   }
@@ -1473,7 +1475,6 @@ describe("managed directory ownership", () => {
     const history = (sessionId: string) =>
       remote.serve!(
         "synthetic-peer",
-        "verification",
         { op: "events", session_id: sessionId, cursor: null, limit: 20 },
         new AbortController().signal,
       );
@@ -1862,6 +1863,87 @@ describe("managed directory ownership", () => {
 });
 
 describe("paired optional ownership failures", () => {
+  it.each(["exception", "incomplete SQLite listing", "missing home", "missing SQLite"] as const)(
+    "refreshes a directory after a transient Codex candidate %s without an index revision",
+    async (failure) => {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+      const scope = new ScopeVersions(() => {});
+      const f = fixture(false, undefined, scope);
+      f.addNative(f.owner.native_id!);
+      f.sync();
+      f.saveOwners([f.owner]);
+      const read = await f.startRemote();
+      const stamp = scope.stamp();
+      const generation = f.index.generation();
+      const indexed = f.store.sessions.list("workspace")[0];
+      expect(indexed.origin).toBe("execution");
+
+      const degraded = await (async () => {
+        if (failure === "exception") {
+          vi.spyOn(f.readers, "managedCodexCandidates").mockImplementationOnce(() => {
+            throw new Error("Synthetic native candidate read failure");
+          });
+          return read(null);
+        }
+        if (failure === "incomplete SQLite listing") {
+          f.nativeDatabase.exec("ALTER TABLE threads RENAME TO unavailable_threads");
+          return read(null).finally(() => {
+            f.nativeDatabase.exec("ALTER TABLE unavailable_threads RENAME TO threads");
+          });
+        }
+        f.nativeDatabase.close();
+        const source = failure === "missing home" ? f.home : path.join(f.home, "state_1.sqlite");
+        const moved = source + ".unavailable";
+        renameSync(source, moved);
+        return read(null).finally(() => renameSync(moved, source));
+      })();
+      expect(degraded.sessions).toMatchObject([{ id: indexed.id, origin: "execution" }]);
+
+      now.mockReturnValue(32_000);
+      // A client reuses the advertised version, or requests a full catalog if none was served.
+      const recovered = await read(degraded.catalogVersion ?? null);
+      expect(recovered).not.toHaveProperty("notModified");
+      expect(degraded).not.toHaveProperty("catalogVersion");
+      expect(recovered).toMatchObject({
+        catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+        sessions: [{ id: indexed.id, origin: "interactive" }],
+      });
+      expect(scope.stamp()).toEqual(stamp);
+      expect(f.index.generation()).toBe(generation);
+      await expect(read(recovered.catalogVersion)).resolves.toEqual({
+        notModified: true,
+        catalogVersion: recovered.catalogVersion,
+      });
+    },
+  );
+
+  it.each(["healthy empty listing", "no candidate to verify"] as const)(
+    "retains a directory version for a %s",
+    async (condition) => {
+      const f = fixture();
+      f.addNative(f.owner.native_id!);
+      f.sync();
+      if (condition === "healthy empty listing") {
+        f.saveOwners([f.owner]);
+        f.nativeDatabase.exec("DELETE FROM threads");
+      } else {
+        f.saveOwners([{ ...f.owner, native_id: null }]);
+        f.nativeDatabase.close();
+        renameSync(f.home, f.home + ".unavailable");
+      }
+      const read = await f.startRemote();
+      const catalog = await read(null);
+      expect(catalog).toMatchObject({
+        catalogVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+        sessions: [{ id: f.store.sessions.list("workspace")[0].id, origin: "execution" }],
+      });
+      await expect(read(catalog.catalogVersion)).resolves.toEqual({
+        notModified: true,
+        catalogVersion: catalog.catalogVersion,
+      });
+    },
+  );
+
   it.each(["missing-table", "corrupt-database", "corrupt-json", "locked"])(
     "retains ordinary native catalog after %s and keeps strict control errors",
     async (kind) => {

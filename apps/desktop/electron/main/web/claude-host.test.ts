@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebAccessService, type WebDevice } from "./service";
+import { projectClaudeCapabilities } from "./session-capability-projection";
 import { AttachmentStore } from "./attachments";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import type { ArtifactListing } from "./artifacts";
@@ -15,6 +16,7 @@ import {
   type SessionReconciliation,
 } from "@agentkib/runtime-protocol";
 import { LocalRuntimeTrace, localRuntimeTracePaths } from "@agentkib/backend/local-runtime-trace";
+import { DESKTOP_ARTIFACT_ORIGIN, desktopArtifactResponse } from "../desktop-artifact-protocol";
 import { readRuntimeDiagnostics } from "../runtime-diagnostics-report";
 import { RuntimeRequestError } from "../runtime-host";
 import { LocalConversationResponse } from "./conversation-transport";
@@ -1793,21 +1795,7 @@ describe("Claude host control boundary", () => {
         ]),
       ),
     );
-    const lan = new WebAccessService({
-      mode: "lan",
-      dataDir: join(directory, "lan"),
-      staticDir: directory,
-      runtimeRequest: runtime,
-      verifiedClaudeManaged: true,
-    });
-    const view = lan as unknown as {
-      projectClaudeCapabilities(
-        value: unknown,
-        device: WebDevice,
-        sessionId: string,
-      ): { features: Record<string, { available: boolean; reason?: string }> };
-    };
-    const caps = view.projectClaudeCapabilities(
+    const caps = projectClaudeCapabilities(
       { features },
       {
         id: "lan-phone",
@@ -1819,7 +1807,8 @@ describe("Claude host control boundary", () => {
         files: true,
         attachments: true,
       },
-      "claude-session",
+      { lan: true, controlsEnabled: true, fullAccess: false },
+      true,
     );
     expect(caps.features.attachments).toEqual({ available: false, reason: "same_origin_required" });
     expect(caps.features.files).toEqual({ available: false, reason: "same_origin_required" });
@@ -1879,7 +1868,7 @@ describe("Claude host control boundary", () => {
       }),
     ).rejects.toThrow("workspace_not_authorized");
   });
-  it("serves HTML on an isolated loopback preview and revokes its ticket when the workspace disappears", async () => {
+  it("serves HTML through the isolated desktop protocol and revokes its ticket when the workspace disappears", async () => {
     await writeFile(
       join(directory, "workspace", "index.html"),
       "<html><script>document.body.dataset.synthetic='yes'</script><p>synthetic preview</p></html>",
@@ -1889,22 +1878,38 @@ describe("Claude host control boundary", () => {
       sessionId: "claude-session",
     })) as ArtifactListing;
     const item = listing.entries[0];
-    const ticket = (await service.localClaude({
-      operation: "file-preview",
-      sessionId: "claude-session",
-      artifactId: item.id,
-      revision: item.revision,
-    })) as { url: string; revision: string };
-    const url = new URL(ticket.url);
-    expect(url.hostname).toBe("127.0.0.1");
-    expect(url.protocol).toBe("http:");
-    expect(url.port).not.toBe(String(port));
-    expect(url.port).not.toBe(String(service.relayTargets().preview.port));
-    expect(service.canDownloadDesktopArtifact(ticket.url)).toBe(true);
+    const issue = (download = false) =>
+      service.localClaude({
+        operation: "file-preview",
+        sessionId: "claude-session",
+        artifactId: item.id,
+        revision: item.revision,
+        download,
+      }) as Promise<{ url: string; revision: string }>;
+    const ticket = await issue();
+    expect(ticket.url.startsWith(`${DESKTOP_ARTIFACT_ORIGIN}/p/`)).toBe(true);
+    expect(service.canDownloadDesktopArtifact(ticket.url)).toBe(false);
+    const download = await issue(true);
+    const downloadUrl = new URL(download.url);
+    expect(downloadUrl.origin).toBe(service.desktopArtifactOrigin());
+    expect(downloadUrl.hostname).toBe("127.0.0.1");
+    expect(downloadUrl.protocol).toBe("http:");
+    expect(downloadUrl.port).not.toBe(String(port));
+    expect(downloadUrl.port).not.toBe(String(service.relayTargets().preview.port));
+    expect(service.canDownloadDesktopArtifact(download.url)).toBe(true);
+    const file = await fetch(downloadUrl, { headers: { Origin: "app://bundle" } });
+    expect(file.status).toBe(200);
+    expect(file.headers.get("content-disposition")).toMatch(/^attachment;/);
+    expect(await file.text()).toContain("synthetic preview");
     // HTML tickets describe a frozen bundle; its hash differs from the listing's file revision.
     expect(ticket.revision).toMatch(/^[a-f0-9]{64}$/);
     expect(ticket.revision).not.toBe(item.revision);
-    const preview = await fetch(url, { headers: { Origin: "app://bundle" } });
+    const readPreview = () =>
+      desktopArtifactResponse(
+        new Request(ticket.url, { headers: { Origin: "app://bundle" } }),
+        service.desktopArtifactOrigin(),
+      );
+    const preview = await readPreview();
     expect(preview.status).toBe(200);
     expect(preview.headers.get("content-security-policy")).toContain("sandbox allow-scripts;");
     expect(preview.headers.get("content-security-policy")).not.toContain("allow-same-origin");
@@ -1931,9 +1936,9 @@ describe("Claude host control boundary", () => {
       }),
     ).rejects.toThrow("artifact_changed");
     // An already issued ticket is the original frozen bundle, not a live pointer to the new file.
-    expect(await (await fetch(url)).text()).toContain("synthetic preview");
+    expect(await (await readPreview()).text()).toContain("synthetic preview");
     workspaceRegistered = false;
-    const revoked = await fetch(url);
+    const revoked = await readPreview();
     expect(revoked.ok).toBe(false);
     expect(await revoked.text()).not.toContain("synthetic preview");
   });

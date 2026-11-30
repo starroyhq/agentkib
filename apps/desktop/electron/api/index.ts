@@ -461,6 +461,7 @@ export interface DesktopApi {
     >;
     openDirectory(title?: string): Promise<string | undefined>;
     openExternal(url: string): Promise<void>;
+    prepareLivePreview(url: string): Promise<string>;
     openFilesAndFoldersSettings(): Promise<void>;
     /** Shows the main window, at the page or session named; from the menu bar popover. */
     openMain(request?: AppNavigationRequest): Promise<void>;

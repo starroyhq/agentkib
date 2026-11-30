@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { homedir } from "node:os";
 import { WebAccessService, createWebControlState } from "./web/service";
+import { scopedSessionReadsEnabled } from "./web/session-scope-rollout";
 import { SessionScopeShadow } from "./web/session-scope-shadow";
 import {
   ANTIGRAVITY_ACP_DISABLED,
@@ -82,6 +83,11 @@ import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
 import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
+import { DesktopLivePreview } from "./desktop-live-preview";
+import {
+  desktopArtifactScheme,
+  registerDesktopArtifactProtocol,
+} from "./desktop-artifact-protocol";
 import {
   optionalCloseBehavior,
   optionalPositiveInteger,
@@ -103,11 +109,13 @@ protocol.registerSchemesAsPrivileged([
     scheme: "app",
     privileges: { standard: true, secure: true, supportFetchAPI: true },
   },
+  desktopArtifactScheme,
 ]);
 
 const isDevelopmentApp = process.env.AGENTKIB_DEV === "1" || !app.isPackaged;
 const updatesManagedByStore = process.windowsStore === true;
 const devServerUrl = process.env.ELECTRON_RENDERER_URL ?? process.env.VITE_DEV_SERVER_URL;
+const desktopLivePreview = new DesktopLivePreview();
 const appDisplayName = isDevelopmentApp ? "AgentKib Dev" : "AgentKib";
 const appFlavor = isDevelopmentApp ? "ai.agentkib.dev" : "ai.agentkib";
 app.setName(appDisplayName);
@@ -313,10 +321,17 @@ async function startStoreRuntime(): Promise<void> {
 async function startApplication(): Promise<void> {
   startupBenchmark.mark("app-ready");
   const runtimeLoginShell = resolveRuntimeLoginShell(process.env);
-  await registerRendererProtocol();
+  await registerRendererProtocol(desktopLivePreview);
+  registerDesktopArtifactProtocol(protocol, () => webAccess?.desktopArtifactOrigin());
   allowLocalPreviewFraming(
     session.defaultSession,
     (contents) => !!mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents,
+    (parent, destination) => {
+      if (devServerUrl) return parent.parent === null;
+      return (
+        parent.parent?.parent === null && desktopLivePreview.allowsFrame(parent.url, destination)
+      );
+    },
   );
 
   const profile = await resolveDesktopRuntimeProfile(
@@ -439,6 +454,8 @@ async function startApplication(): Promise<void> {
   const sharedWebOptions = {
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
     scopeShadow,
+    scopeRuntime: () => runtimeHandshake,
+    scopedSessionReads: () => scopedSessionReadsEnabled(webDataDir),
     notificationPolicy,
     onNotificationRead: (sessionId, resultId) =>
       sessionNotifications?.desktop.acknowledge(sessionId, resultId),
@@ -874,6 +891,14 @@ function registerShellIpc(): void {
       throw new Error("Only HTTP(S) external URLs are supported");
     }
     await shell.openExternal(target.toString());
+  });
+  handle("agentkib:shell:prepare-live-preview", (event, value: unknown) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame)
+      throw new Error("Local preview requires the main renderer");
+    return desktopLivePreview.open(
+      requireText(value, "url"),
+      (port) => webAccess?.previewPorts().includes(port) === false,
+    );
   });
   handle("agentkib:shell:open-files-and-folders-settings", () => {
     const settingsUrl =
@@ -1454,6 +1479,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   window.once("closed", () => {
     if (mainWindow === window) {
       mainWindow = undefined;
+      desktopLivePreview.clear();
       viewingSession = null;
       observeVisibleWorker();
       pendingQuitTicket = undefined;

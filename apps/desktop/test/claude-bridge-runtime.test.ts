@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { createServer, request } from "node:http";
+import { createServer, request, Server, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import {
   appendFileSync,
@@ -4935,6 +4935,149 @@ describe.skipIf(process.platform !== "darwin")(
         released: true,
         snapshot: { status: "idle", lastOutcome: "cancelled" },
       });
+    });
+
+    it("preserves the binding when an auto-pair claimant disconnects during managed handback", async () => {
+      const cli = installScriptedCli("ak-claude-disconnected-handback-");
+      cli.setPlan({ noResult: true, lifecycle: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const local = "agentkib-local-owner";
+      const control = async (operation: string, fields: Record<string, unknown> = {}) => {
+        const current = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: current.runtimeBootId,
+          expectedRevision: current.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      };
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      const turnId = randomUUID();
+      expect(
+        await control("send", { requestId: turnId, text: "Hold the managed turn" }),
+      ).toMatchObject({
+        accepted: true,
+      });
+      expect(await live()).toMatchObject({ status: "running", turnId });
+
+      const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      const ownershipRechecked = Promise.withResolvers<void>();
+      const allowOwnershipProof = Promise.withResolvers<void>();
+      const foreground = mockResumedTerminal(managedRecord);
+      const proveForeground = foreground.getMockImplementation()!;
+      foreground.mockImplementationOnce(proveForeground).mockImplementationOnce(async (...args) => {
+        ownershipRechecked.resolve();
+        await allowOwnershipProof.promise;
+        return proveForeground(...args);
+      });
+      const shutdown = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown");
+      const hello = {
+        protocol: snapshot.protocol,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        nativeId,
+        cwd: workspace,
+      };
+      const abandonedInstance = randomUUID();
+      const claimFinished = Promise.withResolvers<void>();
+      const acquire = ClaudeManagedReadOwner.prototype.acquireNativeTerminal;
+      const observeAcquisition = vi
+        .spyOn(ClaudeManagedReadOwner.prototype, "acquireNativeTerminal")
+        .mockImplementation(async function (this: ClaudeManagedReadOwner, ...args) {
+          try {
+            await acquire.apply(this, args);
+          } finally {
+            if (args[1].instanceId === abandonedInstance) claimFinished.resolve();
+          }
+        });
+      const responseClosed = Promise.withResolvers<ServerResponse>();
+      const emit = Server.prototype.emit;
+      const observeResponse = vi.spyOn(Server.prototype, "emit").mockImplementation(function (
+        this: Server,
+        event,
+        ...args
+      ) {
+        const response = args[1];
+        if (
+          event === "request" &&
+          response instanceof ServerResponse &&
+          response.req.url === CLAUDE_BRIDGE_PATHS.autoPair
+        )
+          response.once("close", () => responseClosed.resolve(response));
+        return emit.call(this, event, ...args);
+      });
+      const { autoKey, socketPath } = JSON.parse(
+        readFileSync(join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json"), "utf8"),
+      ) as { autoKey: string; socketPath: string };
+      const unexpectedReply = Promise.withResolvers<Error>();
+      const claimant = request({
+        socketPath,
+        path: CLAUDE_BRIDGE_PATHS.autoPair,
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+      });
+      claimant.once("error", (error) => unexpectedReply.resolve(error));
+      claimant.once("response", (response) => {
+        response.resume();
+        unexpectedReply.resolve(new Error(`Auto-pair replied early with ${response.statusCode}`));
+      });
+      claimant.end(JSON.stringify({ ...hello, autoKey, instanceId: abandonedInstance }));
+      try {
+        await Promise.race([
+          ownershipRechecked.promise,
+          claimFinished.promise.then(() => {
+            throw new Error("Auto-pair completed before the second foreground check");
+          }),
+          unexpectedReply.promise.then((error) => {
+            throw error;
+          }),
+        ]);
+        expect(shutdown).toHaveBeenCalledOnce();
+        claimant.destroy();
+        const closed = await responseClosed.promise;
+        expect(closed.destroyed).toBe(true);
+        expect(closed.writableEnded).toBe(false);
+        allowOwnershipProof.resolve();
+        await claimFinished.promise;
+      } finally {
+        claimant.destroy();
+        allowOwnershipProof.resolve();
+        observeResponse.mockRestore();
+        observeAcquisition.mockRestore();
+      }
+
+      const readRecord = () => JSON.parse(readFileSync(managedRecord, "utf8"));
+      const current = readRecord();
+      expect(current).toMatchObject({ released: true, snapshot: { status: "idle" } });
+      if ("terminalReturn" in current) expect(current.terminalReturn).toBe("terminal");
+      expect(existsSync(binding.credentialPath)).toBe(true);
+      expect(
+        await rpc("claude.managed", { operation: "bridge-status", sessionId, deviceId: local }),
+      ).toMatchObject({ hasBinding: true, connected: false });
+      const resumedInstance = randomUUID();
+      const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        ...hello,
+        bindingId: binding.bindingId,
+        instanceId: resumedInstance,
+      });
+      expect(resumed.status).toBe(200);
+      expect(resumed.body.bindingId).toBe(binding.bindingId);
+      expect(resumed.body.leaseId).not.toBe(binding.leaseId);
+      binding = resumed.body;
+      instanceId = resumedInstance;
+      seq = 0;
+      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      expect(await live()).toMatchObject({ executionMode: "claude-follower", status: "idle" });
+      const returned = readRecord();
+      expect(returned).toMatchObject({ released: true });
+      if ("terminalReturn" in returned) expect(returned.terminalReturn).toBe("terminal");
     });
 
     it("keeps the original receipt readable after the bound terminal disconnects", async () => {

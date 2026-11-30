@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertClaudeConfigWritable,
   claudeConfigDirVariable,
@@ -20,16 +20,18 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+// These path-only assertions cover synthetic platforms and operating system path
+// limits without accessing any filesystem path.
+const { resolveClaudeConfig: resolveLexically } = await vi.importActual<
+  typeof import("../../../packages/backend/src/agents/claude/claude-config")
+>("../../../packages/backend/src/agents/claude/claude-config");
+
 const posixHome = "/Users/alice";
 const windowsHome = "C:\\Users\\alice";
 const posix = (value: string | undefined) =>
-  resolveClaudeConfig(value === undefined ? {} : { CLAUDE_CONFIG_DIR: value }, posixHome, "linux");
+  resolveLexically(value === undefined ? {} : { CLAUDE_CONFIG_DIR: value }, posixHome, "linux");
 const windows = (value: string | undefined) =>
-  resolveClaudeConfig(
-    value === undefined ? {} : { CLAUDE_CONFIG_DIR: value },
-    windowsHome,
-    "win32",
-  );
+  resolveLexically(value === undefined ? {} : { CLAUDE_CONFIG_DIR: value }, windowsHome, "win32");
 
 describe("resolveClaudeConfig", () => {
   describe("an unset variable", () => {
@@ -43,13 +45,15 @@ describe("resolveClaudeConfig", () => {
 
     it("is byte-identical to what path.join(home, '.claude') produced before", () => {
       for (const home of ["/Users/alice", "/Users/alice/", "/", "relative/home", ""])
-        expect(resolveClaudeConfig({}, home, "linux").dir).toBe(path.posix.join(home, ".claude"));
+        expect(resolveLexically({}, home, "linux").dir).toBe(path.posix.join(home, ".claude"));
       for (const home of ["C:\\Users\\alice", "C:\\Users\\alice\\", "C:\\", "\\\\server\\share\\u"])
-        expect(resolveClaudeConfig({}, home, "win32").dir).toBe(path.win32.join(home, ".claude"));
+        expect(resolveLexically({}, home, "win32").dir).toBe(path.win32.join(home, ".claude"));
     });
 
     it("defaults to the running platform", () => {
-      expect(resolveClaudeConfig({}, os.homedir()).dir).toBe(path.join(os.homedir(), ".claude"));
+      const home = mkdtempSync(path.join(os.tmpdir(), "claude-config-default-"));
+      roots.push(home);
+      expect(resolveClaudeConfig({}, home).dir).toBe(path.join(home, ".claude"));
     });
   });
 
@@ -200,7 +204,7 @@ describe("resolveClaudeConfig", () => {
     ];
     it.each(usable)("holds for %j", (_expected, value, platform) => {
       const p = platform === "win32" ? path.win32 : path.posix;
-      const config = resolveClaudeConfig({ CLAUDE_CONFIG_DIR: value }, "/h", platform);
+      const config = resolveLexically({ CLAUDE_CONFIG_DIR: value }, "/h", platform);
       expect(config.invalid).toBeUndefined();
       expect(config.overridden).toBe(true);
       expect(p.isAbsolute(config.dir)).toBe(true);

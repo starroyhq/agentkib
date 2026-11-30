@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
 | `apps/desktop/electron/main/web/session-scope-rollout.ts` | `Local operator setting shared by both web services. Missing or invalid settings keep legacy reads.` | 主机本机设置控制五条 GET 是否使用后台范围证明。缺少开关或运行时未声明能力，使用原来的逐路核权。已选带声明的路由拒绝后不重试旧路。 | 从 6-1 发版到范围证明迁移完成，以及仍可共享旧 IPC 后台的构建 | 确认所有受支持的后台都声明 `session-scope-proof` 和 `session-scope-http-refusals`，各开关切换后的真包验收通过，且写入切换至少经过一个正式版本，再删除老路和配置。 |
 | `apps/desktop/electron/main/web/session-read-routes.ts` | `Scoped capability compatibility for paired devices with a workspace allowlist.` | 逐项授权设备的 `GET /managed/capabilities` 和 `GET /codex/capabilities` 统一使用原有核权及回包，范围外的已知 Codex 会话仍返回 HTTP 200 和置灰能力。 | 依赖这一回包显示控件的已配对旧 Web 和手机。 | 最低受支持的 Web 和手机版本均能将能力读取的 403 `workspace_not_authorized` 显示为全部置灰后，切到带声明的读取并移除两道结构测试的例外。若逐项授权档位先退役，一并删除。 |
 | `apps/desktop/electron/main/web/session-read-routes.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |

@@ -42,14 +42,43 @@ export function normalizeSessionDirectoryOrder(savedOrder: string[], availableId
   ];
 }
 
-function initialSessionDirectoryOrder() {
+function isLocalDirectoryId(id: string): boolean {
+  // Peer records have a reserved prefix. Repository groups without a main checkout encode
+  // the host first, using an empty host for local workspaces.
+  return (
+    !id.startsWith("remote:") && (!id.startsWith("repository:") || id.startsWith('repository:["",'))
+  );
+}
+
+type DirectoryOrder = { workspaceOrder: string[]; sessionOrder: Record<string, string[]> };
+
+function storedDirectoryOrder({ workspaceOrder, sessionOrder }: DirectoryOrder): DirectoryOrder {
+  return {
+    workspaceOrder: workspaceOrder.filter(isLocalDirectoryId),
+    sessionOrder: Object.fromEntries(
+      Object.entries(sessionOrder)
+        .filter(([workspaceId]) => isLocalDirectoryId(workspaceId))
+        .map(([workspaceId, ids]) => [workspaceId, ids.filter(isLocalDirectoryId)]),
+    ),
+  };
+}
+
+function storeDirectoryPreference(key: string, value: unknown) {
+  try {
+    localStorage?.setItem(key, JSON.stringify(value));
+  } catch {
+    // Sidebar preferences are best-effort in restricted webviews.
+  }
+}
+
+function initialSessionDirectoryOrder(): DirectoryOrder {
   try {
     const value = localStorage?.getItem(SESSION_DIRECTORY_ORDER_STORAGE_KEY);
     if (!value) return { workspaceOrder: [], sessionOrder: {} };
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== "object") return { workspaceOrder: [], sessionOrder: {} };
     const record = parsed as Record<string, unknown>;
-    return {
+    const order: DirectoryOrder = {
       workspaceOrder: Array.isArray(record.workspaceOrder)
         ? record.workspaceOrder.filter((id): id is string => typeof id === "string")
         : [],
@@ -64,6 +93,16 @@ function initialSessionDirectoryOrder() {
             )
           : {},
     };
+    const stored = storedDirectoryOrder(order);
+    // Scrub legacy sidebar preferences containing remote record IDs.
+    if (
+      stored.workspaceOrder.length !== order.workspaceOrder.length ||
+      Object.entries(order.sessionOrder).some(
+        ([id, sessions]) => stored.sessionOrder[id]?.length !== sessions.length,
+      )
+    )
+      storeDirectoryPreference(SESSION_DIRECTORY_ORDER_STORAGE_KEY, stored);
+    return stored;
   } catch {
     return { workspaceOrder: [], sessionOrder: {} };
   }
@@ -73,14 +112,10 @@ function persistSessionDirectoryOrder(
   workspaceOrder: string[],
   sessionOrder: Record<string, string[]>,
 ) {
-  try {
-    localStorage?.setItem(
-      SESSION_DIRECTORY_ORDER_STORAGE_KEY,
-      JSON.stringify({ workspaceOrder, sessionOrder }),
-    );
-  } catch {
-    // Persisting sidebar order is best-effort in restricted webviews.
-  }
+  storeDirectoryPreference(
+    SESSION_DIRECTORY_ORDER_STORAGE_KEY,
+    storedDirectoryOrder({ workspaceOrder, sessionOrder }),
+  );
 }
 
 function initialCollapsedLeads(): Record<string, boolean> {
@@ -89,25 +124,25 @@ function initialCollapsedLeads(): Record<string, boolean> {
     if (!value) return {};
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(
-      Object.entries(parsed).flatMap(([id, collapsed]) =>
-        typeof collapsed === "boolean" && collapsed ? [[id, true]] : [],
+    const entries = Object.entries(parsed);
+    const collapsed = Object.fromEntries(
+      entries.flatMap(([id, collapsed]) =>
+        collapsed === true && isLocalDirectoryId(id) ? [[id, true]] : [],
       ),
     );
+    if (entries.some(([id]) => !isLocalDirectoryId(id)))
+      storeDirectoryPreference(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY, collapsed);
+    return collapsed;
   } catch {
     return {};
   }
 }
 
 function persistCollapsedLeads(collapsedLeads: Record<string, boolean>) {
-  try {
-    const active = Object.fromEntries(
-      Object.entries(collapsedLeads).filter(([, collapsed]) => collapsed),
-    );
-    localStorage?.setItem(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY, JSON.stringify(active));
-  } catch {
-    // Persisting collapsed lead groups is best-effort in restricted webviews.
-  }
+  const active = Object.fromEntries(
+    Object.entries(collapsedLeads).filter(([id, collapsed]) => collapsed && isLocalDirectoryId(id)),
+  );
+  storeDirectoryPreference(SESSION_DIRECTORY_COLLAPSED_LEADS_STORAGE_KEY, active);
 }
 
 const initialDirectoryOrder = initialSessionDirectoryOrder();

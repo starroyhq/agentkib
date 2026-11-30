@@ -17,7 +17,7 @@ export const webRecoveryCopy = {
       deviceMissing: "这台设备的授权已不存在。请重新读取设置，仍需连接时重新配对。",
       pairingExpired: "手机配对请求已过期。请生成新码后重新配对。",
       deviceLimit: "设备数已达上限。请撤销不再使用的设备授权后重试。",
-      savedConfigurationInvalid: "已保存的 Web 配置无效。请在高级设置中检查并重新保存。",
+      savedConfigurationInvalid: "已保存的 Web 配置无效",
       serverInterrupted: "本机 Web 服务意外中断。请重启 Web 服务后重试。",
       loginRequired: "远程访问需要登录这台电脑所属的账号。请登录后重试。",
       claimPending: "电脑绑定结果待核对。请重新登录原账号，核对绑定后重试。",
@@ -56,7 +56,7 @@ export const webRecoveryCopy = {
       deviceMissing: "這台裝置的授權已不存在。請重新讀取設定，仍需連線時重新配對。",
       pairingExpired: "手機配對請求已過期。請產生新代碼後重新配對。",
       deviceLimit: "裝置數已達上限。請撤銷不再使用的裝置授權後再試一次。",
-      savedConfigurationInvalid: "已儲存的 Web 設定無效。請在進階設定中檢查並重新儲存。",
+      savedConfigurationInvalid: "已儲存的 Web 設定無效",
       serverInterrupted: "本機 Web 服務意外中斷。請重新啟動 Web 服務後再試一次。",
       loginRequired: "遠端存取需要登入這台電腦所屬的帳號。請在帳號設定中登入後再試一次。",
       claimPending: "電腦綁定結果待核對。請重新登入原帳號，核對綁定後再試一次。",
@@ -106,8 +106,7 @@ export const webRecoveryCopy = {
         "This device is no longer authorized. Reload settings and pair again if you still need access.",
       pairingExpired: "The phone pairing request expired. Generate a new code and pair again.",
       deviceLimit: "The device limit has been reached. Revoke an unused device and retry.",
-      savedConfigurationInvalid:
-        "The saved Web configuration is invalid. Review and save it in Advanced settings.",
+      savedConfigurationInvalid: "Invalid saved Web configuration",
       serverInterrupted:
         "The local Web service was interrupted. Restart the Web service and retry.",
       loginRequired:
@@ -169,8 +168,7 @@ export const webRecoveryCopy = {
       pairingExpired:
         "スマートフォンのペアリングリクエストの有効期限が切れました。新しいコードを生成してペアリングし直してください。",
       deviceLimit: "登録端末数の上限に達しました。未使用の端末の認証を解除して再試行してください。",
-      savedConfigurationInvalid:
-        "保存済みの Web 設定が無効です。詳細設定で内容を確認して保存し直してください。",
+      savedConfigurationInvalid: "保存済みの Web 設定が無効",
       serverInterrupted:
         "ローカルの Web サービスが中断しました。Web サービスを再起動して再試行してください。",
       loginRequired:

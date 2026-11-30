@@ -1,22 +1,81 @@
 import { assertPrivateRuntimePath } from "@agentkib/backend/local-runtime-ipc";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { constants } from "node:fs";
-import { open, rename, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WebDevice } from "./service";
 
+function unconfirmedSnapshot(cause?: unknown) {
+  return new Error(REMOTE_ERROR_CODES.invalidSavedConfiguration, { cause });
+}
+
+async function snapshotBytes(file: string) {
+  try {
+    return await readFile(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      try {
+        await lstat(file);
+      } catch (pathError) {
+        if ((pathError as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw unconfirmedSnapshot(pathError);
+      }
+    }
+    throw unconfirmedSnapshot(error);
+  }
+}
+
+async function requireSnapshot(file: string, previous: Buffer | null | undefined) {
+  if (previous === undefined) throw unconfirmedSnapshot();
+  const current = await snapshotBytes(file);
+  if (current === null ? previous !== null : !previous?.equals(current))
+    throw unconfirmedSnapshot();
+  return previous;
+}
+
+/** The last snapshot this service successfully loaded or persisted. */
+export class WebAccessSnapshot {
+  private confirmed?: Buffer | null;
+
+  async load<T>(directory: string, decode: (value: unknown) => T): Promise<T | undefined> {
+    this.confirmed = undefined;
+    const bytes = await snapshotBytes(join(directory, "web-access.json"));
+    const state = bytes === null ? undefined : decode(JSON.parse(bytes.toString("utf8")));
+    this.confirmed = bytes;
+    return state;
+  }
+
+  requireCurrent(directory: string) {
+    return requireSnapshot(join(directory, "web-access.json"), this.confirmed);
+  }
+
+  async save(directory: string, contents: string, revoking: boolean) {
+    const previous = await this.requireCurrent(directory);
+    await writeWebAccessSnapshot(directory, contents, revoking, previous);
+    this.confirmed = Buffer.from(contents);
+  }
+}
+
 /** Write revocations to the existing snapshot when staging or replacing it fails. */
-export async function writeWebAccessSnapshot(
+async function writeWebAccessSnapshot(
   directory: string,
   contents: string,
   revoking: boolean,
+  previous: Buffer | null,
 ) {
   const file = join(directory, "web-access.json");
   try {
     await writeFile(`${file}.tmp`, contents, { mode: 0o600 });
+    await requireSnapshot(file, previous);
     await rename(`${file}.tmp`, file);
     return;
   } catch (error) {
-    if (!revoking) throw error;
+    if (
+      !revoking ||
+      previous === null ||
+      (error instanceof Error && error.message === REMOTE_ERROR_CODES.invalidSavedConfiguration)
+    )
+      throw error;
   }
 
   const parent = assertPrivateRuntimePath(directory, "directory", false);
@@ -25,7 +84,7 @@ export async function writeWebAccessSnapshot(
     throw new Error("Unsafe Web access snapshot");
   const handle = await open(
     file,
-    constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
   );
   try {
     const opened = await handle.stat();
@@ -34,9 +93,15 @@ export async function writeWebAccessSnapshot(
       opened.nlink !== 1 ||
       opened.dev !== existing.dev ||
       opened.ino !== existing.ino ||
-      opened.uid !== existing.uid
+      opened.uid !== existing.uid ||
+      opened.size !== previous.length
     )
       throw new Error("Unsafe Web access snapshot");
+
+    // Positional reads leave the write cursor at the start of the snapshot.
+    const current = Buffer.alloc(previous.length);
+    const { bytesRead } = await handle.read(current, 0, current.length, 0);
+    if (bytesRead !== previous.length || !previous.equals(current)) throw unconfirmedSnapshot();
 
     // An interrupted rewrite must leave invalid JSON instead of reviving a saved credential.
     await handle.truncate(0);

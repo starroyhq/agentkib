@@ -66,7 +66,7 @@ import { LivePreviewError, LivePreviewService } from "./live-preview";
 import {
   isStoredCredential,
   SESSION_ID,
-  writeWebAccessSnapshot,
+  WebAccessSnapshot,
   type AccountBinding,
   type Credential,
   type PushSubscription,
@@ -663,6 +663,7 @@ export class WebAccessService {
   private readonly rateDiagnostics = new RemoteRateDiagnostics();
   private adminQueue: Promise<unknown> = Promise.resolve();
   private persistence: Promise<void> = Promise.resolve();
+  private readonly accessSnapshot = new WebAccessSnapshot();
   private revocationPending = false;
   private expiringDeviceIds = new Set<string>();
   private serviceGrantEpoch = 0;
@@ -1165,37 +1166,38 @@ export class WebAccessService {
   async initialize() {
     await mkdir(this.options.dataDir, { recursive: true, mode: 0o700 });
     try {
-      const saved = JSON.parse(
-        await readFile(join(this.options.dataDir, "web-access.json"), "utf8"),
-      );
-      await this.changeAuthorization({
-        config: validateWebConfig(
+      const state = await this.accessSnapshot.load(this.options.dataDir, (value) => {
+        const saved = value as {
+          config: WebConfig;
+          credentials: Credential[];
+          remotePairingInitialized?: boolean;
+        };
+        const config = validateWebConfig(
           saved.config,
           this.options.mode,
           this.options.acceptanceSessionId,
-        ),
-        initialized: saved.remotePairingInitialized === true,
+        );
+        if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
+        // An unreadable subscription only stops notifications; the phone subscribes again.
+        const credentials = saved.credentials
+          .filter((c) =>
+            isStoredCredential(c, this.options.mode === "lan" ? this.binding : undefined),
+          )
+          .map((credential) =>
+            credential.push !== undefined && !validPushSubscription(credential.push)
+              ? { ...credential, push: undefined }
+              : credential,
+          );
+        return { config, credentials, initialized: saved.remotePairingInitialized === true };
       });
-      if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
-      const credentials = (saved.credentials as Credential[]).filter((c) =>
-        isStoredCredential(c, this.options.mode === "lan" ? this.binding : undefined),
-      );
-      // An unreadable subscription only stops notifications; the phone subscribes again.
+      if (state) await this.changeAuthorization(state);
+      if (this.error === REMOTE_ERROR_CODES.invalidSavedConfiguration) this.error = undefined;
+    } catch {
       await this.changeAuthorization({
-        credentials: credentials.map((credential) =>
-          credential.push !== undefined && !validPushSubscription(credential.push)
-            ? { ...credential, push: undefined }
-            : credential,
-        ),
+        config: { ...this.config, enabled: false },
+        credentials: [],
       });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        await this.changeAuthorization({
-          config: { ...this.config, enabled: false },
-          credentials: [],
-        });
-        this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
-      }
+      this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
     }
     this.checkCredentialExpiry();
     if (this.config.enabled) await this.start();
@@ -2041,7 +2043,8 @@ export class WebAccessService {
         try {
           await this.save(next, initialized, credentials);
         } catch (error) {
-          this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
+          if (this.error !== REMOTE_ERROR_CODES.invalidSavedConfiguration)
+            this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
           if (input.operation === "relay-start") throw error;
           // A disabled service is not polled continuously; return its failure
           // stage to the one-click caller without publishing the uncommitted config.
@@ -2098,6 +2101,12 @@ export class WebAccessService {
           this.options.mode,
           this.options.acceptanceSessionId,
         );
+        await this.persistence
+          .then(() => this.accessSnapshot.requireCurrent(this.options.dataDir))
+          .catch((error) => {
+            this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+            throw error;
+          });
         const wasListening = this.server?.listening === true;
         const previousWorkspaces = new Set(this.config.allowedWorkspaceIds);
         const workspaceIds = config.allowedWorkspaceIds ?? [];
@@ -2678,8 +2687,15 @@ export class WebAccessService {
   ) {
     const contents = JSON.stringify({ config, credentials, remotePairingInitialized });
     const result = this.persistence
-      .then(() => writeWebAccessSnapshot(this.options.dataDir, contents, revoking))
+      .then(() => this.accessSnapshot.save(this.options.dataDir, contents, revoking))
       .catch((cause) => {
+        if (
+          cause instanceof Error &&
+          cause.message === REMOTE_ERROR_CODES.invalidSavedConfiguration
+        ) {
+          this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+          throw cause;
+        }
         throw new Error(REMOTE_ERROR_CODES.webStateSaveFailed, { cause });
       });
     this.persistence = result.catch(() => undefined);
@@ -3004,7 +3020,8 @@ export class WebAccessService {
           if (!this.code || this.code.expiresAt <= Date.now()) this.code = newPairingCode();
         });
         this.adminQueue = update.catch(() => {
-          this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
+          if (this.error !== REMOTE_ERROR_CODES.invalidSavedConfiguration)
+            this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
         });
       },
     });

@@ -95,6 +95,7 @@ interface LiveSyncOptions {
   setPage: Setter<ConversationEventPage | undefined>;
   setLiveContentVersion?: Setter<number>;
   setUsageEpoch?: Setter<string>;
+  setSettingsObservation?: Setter<number>;
 }
 export function useSessionLive({
   surface,
@@ -130,6 +131,7 @@ export function useSessionLive({
   liveDelivery,
   setLiveContentVersion,
   setUsageEpoch,
+  setSettingsObservation,
   settingsInFlight,
   readSettingsControls,
   isSettingsWriteActive,
@@ -612,6 +614,7 @@ export function useSessionLive({
               progressPatch = undefined;
               controlReconciliationPending.current = false;
             } else if (event.type === "state") {
+              if (next.live) setSettingsObservation?.((observation) => observation + 1);
               const before = previous.live as (Live & Record<string, unknown>) | undefined;
               const revision = next.live?.revision;
               for (const [field, value] of Object.entries(event.payload)) {
@@ -755,6 +758,7 @@ export function useSessionLive({
     setControlReady,
     setPage,
     setLiveContentVersion,
+    setSettingsObservation,
     selection,
     generation,
     streamEpoch,

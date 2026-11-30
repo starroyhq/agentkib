@@ -13,6 +13,7 @@ import type {
 import { pendingScope, readPending, rememberPending, catalogCopy } from "@agentkib/session-ui";
 import { WebApplication, makeRouter } from "@/router";
 import { TestSseConnection } from "@/sse-test-fixture";
+import userEvent from "@testing-library/user-event";
 
 let foregroundTime = 0;
 function refocusWindow() {
@@ -42,7 +43,7 @@ class SessionConnection extends TestSseConnection {
       });
   }
 
-  sessionEvent(type: "snapshot" | "invalidate", value: unknown) {
+  sessionEvent(type: "snapshot" | "state" | "invalidate", value: unknown) {
     const sessionId =
       type === "snapshot"
         ? (value as Live).sessionId
@@ -61,7 +62,7 @@ class SessionConnection extends TestSseConnection {
   }
 
   override emit(type: string, value: unknown) {
-    if (type === "snapshot" || type === "invalidate") {
+    if (type === "snapshot" || type === "state" || type === "invalidate") {
       super.emit("session-event", this.sessionEvent(type, value));
     } else super.emit(type, value);
   }
@@ -978,6 +979,86 @@ it("keeps capability reads stable during streaming and refreshes the catalog on 
   expect(screen.queryByRole("button", { name: "刷新" })).not.toBeInTheDocument();
   refocusWindow();
   await waitFor(() => expect(catalogReads()).toBeGreaterThan(readsBeforeFocus));
+});
+
+it("uses an accepted DSH state frame to recover settings and dispatches a granted running preset once", async () => {
+  const server = createServer({
+    ...idleLive,
+    status: "running",
+    executionMode: "dsh-follower",
+    turnId: "dsh-turn",
+  });
+  server.state.catalog = {
+    ...catalog,
+    sessions: [{ ...catalog.sessions[0], agent: "deepseek-harness" }],
+  };
+  server.state.access = {
+    ...approvedAccess,
+    device: { ...approvedAccess.device!, accessMode: "full", advancedControl: true },
+  };
+  server.state.capabilities = {
+    sessionId: "session",
+    executionMode: "dsh-follower",
+    status: "running",
+    features: { settings: { available: true }, "settings-state": { available: true } },
+  };
+  const settingsReads = () =>
+    server.fetcher.mock.calls.filter(([path]) => String(path).includes("/managed/settings?"));
+  await openSession();
+  expect(settingsReads()).toHaveLength(1);
+
+  const busy = { available: false, reason: "session-busy" };
+  server.state.settings = {
+    sessionId: "session",
+    available: true,
+    revision: 1,
+    current: { modelId: "dsh-model", policyId: "workspace-write" },
+    defaults: {},
+    writable: {
+      model: busy,
+      effort: busy,
+      mode: busy,
+      serviceTier: busy,
+      restoreDefaults: busy,
+      policy: { available: true },
+    },
+    options: {
+      models: [{ id: "dsh-model", name: "DSH Model", efforts: [], serviceTierIds: [] }],
+      policies: [
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "read-only", name: "Read Only" },
+      ],
+      serviceTiers: [],
+    },
+  };
+  const stream = SessionConnection.instances.find(
+    (candidate) => !candidate.closed && candidate.path.includes("sessionId=session"),
+  )!;
+  await act(async () => stream.emit("state", { revision: 1 }));
+  expect(settingsReads()).toHaveLength(2);
+  await act(async () => stream.emit("state", { revision: 1 }));
+  expect(settingsReads()).toHaveLength(2);
+
+  server.state.live = { ...server.state.live, revision: 2 };
+  server.state.settings = { ...server.state.settings, revision: 2 };
+  await act(async () => stream.emit("state", { revision: 2 }));
+  expect(settingsReads()).toHaveLength(3);
+  expect(screen.getByRole("button", { name: /DSH Model/ })).toBeDisabled();
+
+  const mutate = vi.fn(async (_path: string, init?: RequestInit) => {
+    const { requestId } = JSON.parse(String(init?.body)) as { requestId: string };
+    return json({ accepted: true, requestId, sessionId: "session" });
+  });
+  server.state.mutation = mutate;
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /执行策略:/ }));
+  await user.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "仅可查看" }));
+  expect(mutate).toHaveBeenCalledOnce();
+  expect(JSON.parse(String(mutate.mock.calls[0]?.[1]?.body))).toMatchObject({
+    operation: "settings",
+    expectedRevision: 2,
+    policyId: "read-only",
+  });
 });
 
 describe("Codex composer with the real session controller", () => {

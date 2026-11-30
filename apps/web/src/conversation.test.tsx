@@ -690,6 +690,142 @@ describe("active control receipt ownership", () => {
     ]);
     expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
   });
+  it("keeps each interaction card unconfirmed after its own receipt is missing", async () => {
+    const nativeId = 7;
+    const turnId = "shared-turn";
+    const { client, bridge, streams } = fixture(false, {
+      executionMode: "claude-managed",
+      executionLocation: "agentkib",
+      status: "awaiting-approval",
+      turnId,
+      approvals: [
+        {
+          requestId: nativeId,
+          turnId,
+          method: "claude/can_use_tool",
+          toolName: "Bash",
+          input: { command: "echo fixture" },
+          supported: true,
+          availableDecisions: ["allow", "deny"],
+        },
+      ],
+      questions: [
+        {
+          requestId: nativeId,
+          turnId,
+          supported: true,
+          questions: [
+            {
+              id: "question",
+              question: "Which fixture?",
+              options: [{ label: "Fixture B" }],
+              multiSelect: false,
+              allowCustom: false,
+            },
+          ],
+        },
+      ],
+    });
+    const operation = () => ({
+      posted: deferred<string>(),
+      response: deferred<never>(),
+      receiptRequested: deferred<string>(),
+      receipt: deferred<{ found: false; requestId: string }>(),
+    });
+    const attempts = { approve: operation(), answer: operation() };
+    const byRequestId = new Map<string, ReturnType<typeof operation>>();
+    const writes: { operation: string; body: Record<string, unknown> }[] = [];
+    const reads: string[] = [];
+    const original = bridge.request.bind(bridge);
+    vi.spyOn(bridge, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path === "approve" || path === "answer") {
+          const payload = body as { requestId: string };
+          writes.push({ operation: path, body: payload });
+          const attempt = attempts[path];
+          byRequestId.set(payload.requestId, attempt);
+          attempt.posted.resolve(payload.requestId);
+          return attempt.response.promise;
+        }
+        if (path.startsWith("requests/")) {
+          const requestId = path.slice("requests/".length);
+          const attempt = byRequestId.get(requestId);
+          reads.push(requestId);
+          if (attempt) {
+            attempt.receiptRequested.resolve(requestId);
+            return (await attempt.receipt.promise) as T;
+          }
+        }
+        return original<T>(path, body, signal);
+      },
+    );
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    const approval = () => within(screen.getByRole("region", { name: "Approval required" }));
+    const question = () => within(screen.getByRole("region", { name: "Question waiting" }));
+    const settleMissing = async (kind: keyof typeof attempts, button: HTMLElement) => {
+      const attempt = attempts[kind];
+      expect(button).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(button);
+        await attempt.posted.promise;
+      });
+      const requestId = await attempt.posted.promise;
+      await act(async () =>
+        attempt.response.reject(new ApiError(504, "outcome_unknown", "unknown")),
+      );
+      await act(async () => {
+        streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
+        expect(await attempt.receiptRequested.promise).toBe(requestId);
+        attempt.receipt.resolve({ found: false, requestId });
+      });
+      return requestId;
+    };
+    const outcome = (card: ReturnType<typeof within>, action: string) => ({
+      status: card.queryByText("Outcome unconfirmed")?.textContent,
+      canSubmit: card
+        .queryAllByRole("button", { name: action })
+        .some((button: HTMLElement) => !button.hasAttribute("disabled")),
+    });
+
+    const firstId = await settleMissing(
+      "approve",
+      approval().getByRole("button", { name: "Allow" }),
+    );
+    const firstBefore = outcome(approval(), "Allow");
+    fireEvent.click(approval().getByRole("button", { name: "Next" }));
+
+    const secondId = await settleMissing(
+      "answer",
+      question().getByRole("button", { name: "Fixture B" }),
+    );
+    const second = outcome(question(), "Fixture B");
+    fireEvent.click(question().getByRole("button", { name: "Previous" }));
+    const firstAfter = outcome(approval(), "Allow");
+
+    expect(firstId).not.toBe(secondId);
+    expect(new Set(reads)).toEqual(new Set([firstId, secondId]));
+    expect(writes).toEqual([
+      {
+        operation: "approve",
+        body: expect.objectContaining({ requestId: firstId, approvalId: nativeId, turnId }),
+      },
+      {
+        operation: "answer",
+        body: expect.objectContaining({ requestId: secondId, questionId: nativeId, turnId }),
+      },
+    ]);
+    const unconfirmed = { status: "Outcome unconfirmed", canSubmit: false };
+    expect([firstBefore, second, firstAfter]).toEqual([unconfirmed, unconfirmed, unconfirmed]);
+  });
 });
 
 describe("stale queue append", () => {

@@ -1,4 +1,5 @@
 import { managedAgentOf, type ManagedAgent, type SessionAction } from "@agentkib/web-client";
+import { isInteractionOperation, type InteractionIdentity } from "../../interaction-outcomes";
 /** Only command identity and timestamps are persisted; never prompts, answers or approval details. */
 export type PendingControl = {
   requestId: string;
@@ -8,6 +9,7 @@ export type PendingControl = {
   createdAt?: number;
   expectedRevision?: number;
   runtimeBootId?: string;
+  interaction?: InteractionIdentity;
   kind:
     | "send"
     | "stop"
@@ -87,6 +89,19 @@ function invalidTimestamp(value: unknown): boolean {
   );
 }
 
+// Compatibility with pending attempts recorded without a card identity.
+function interactionIdentity(kind: string, value: unknown): InteractionIdentity | undefined {
+  if (!isInteractionOperation(kind) || !value || typeof value !== "object") return;
+  const { requestId, turnId } = value as Partial<InteractionIdentity>;
+  if (
+    (typeof requestId === "string" ||
+      (typeof requestId === "number" && Number.isFinite(requestId))) &&
+    typeof turnId === "string" &&
+    turnId.length
+  )
+    return { requestId, turnId };
+}
+
 function readStored(scope: string): StoredPendingControl[] {
   const raw = sessionStorage.getItem(scope);
   if (raw === null) return [];
@@ -135,12 +150,14 @@ function readStored(scope: string): StoredPendingControl[] {
     abandonedAt,
     expectedRevision,
     runtimeBootId,
+    interaction,
   } of entries) {
     // A workspace-scoped creation only gets a session ID in its receipt. Other
     // identities without a session cannot fence or recover a specific operation.
     if (!sessionId && !(kind === "create" && workspaceId)) continue;
     if (abandonedAt !== undefined && now - abandonedAt >= ABANDONED_PENDING_TTL_MS) continue;
     migrated ||= createdAt === undefined;
+    const card = interactionIdentity(kind, interaction);
     retained.push({
       requestId,
       sessionId,
@@ -150,6 +167,7 @@ function readStored(scope: string): StoredPendingControl[] {
       createdAt: createdAt ?? now,
       expectedRevision,
       runtimeBootId,
+      ...(card ? { interaction: card } : {}),
       ...(abandonedAt !== undefined ? { abandonedAt } : {}),
     });
   }
@@ -188,8 +206,16 @@ export function newestPendingInputIds(entries: readonly PendingControl[]): Map<s
 export function rememberPending(scope: string, pending: PendingControl): void {
   const entries = readStored(scope);
   const active = entries.filter((entry) => entry.abandonedAt === undefined);
-  const { requestId, sessionId, workspaceId, kind, agent, expectedRevision, runtimeBootId } =
-    pending;
+  const {
+    requestId,
+    sessionId,
+    workspaceId,
+    kind,
+    agent,
+    expectedRevision,
+    runtimeBootId,
+    interaction,
+  } = pending;
   if (!sessionId && !(kind === "create" && workspaceId))
     throw new Error("pending_control_storage_invalid");
   // U118: Existing sessions never lock subsequent controls behind an unconfirmed receipt, so a new
@@ -213,6 +239,7 @@ export function rememberPending(scope: string, pending: PendingControl): void {
       createdAt: Date.now(),
       expectedRevision,
       runtimeBootId,
+      ...(interaction ? { interaction } : {}),
     },
   ]);
   changed();

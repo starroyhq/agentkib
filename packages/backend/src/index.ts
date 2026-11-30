@@ -191,11 +191,8 @@ import {
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
-import {
-  reconcilingSessionSnapshot,
-  SessionStreamHub,
-  sessionStreamNotifier,
-} from "./session-stream";
+import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
+import { reconcilingSessionSnapshot } from "./session-stream-reconciliation";
 import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
@@ -3683,6 +3680,10 @@ export class TypeScriptBackend {
     catalogFromBridge = false,
     observationOnly = false,
   ) {
+    if (observationOnly && type === "state") {
+      this.#sessionStream?.publish(sessionId, type, payload, live, undefined, true);
+      return;
+    }
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);

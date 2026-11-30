@@ -18,6 +18,7 @@ export interface SessionActionSnapshot {
   runtimeBootId: string;
   workspaceId?: string;
   status?: string;
+  turnId?: string;
   executionMode?: string;
   executionLocation?: string | null;
   ownershipReason?: string | null;
@@ -55,12 +56,23 @@ export function validateSessionActionSnapshot(
     queueAppendScope &&
     Number.isSafeInteger(snapshot.revision) &&
     Number(body.expectedRevision) < snapshot.revision;
+  const managedClaudeSteer =
+    operation === "steer" &&
+    executionMode === "claude-managed" &&
+    snapshot.executionMode === executionMode;
+  const sameTurn =
+    managedClaudeSteer &&
+    typeof body.turnId === "string" &&
+    !!body.turnId &&
+    body.turnId === snapshot.turnId;
   if (
     !snapshot.runtimeBootId ||
     (suppliedScope !== undefined && !queueAppendScope) ||
+    (managedClaudeSteer && !sameTurn) ||
     (operation !== "resume" &&
       snapshot.revision !== body.expectedRevision &&
-      !earlierQueueRevision) ||
+      !earlierQueueRevision &&
+      !(sameTurn && Number(body.expectedRevision) < snapshot.revision)) ||
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&
       (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))

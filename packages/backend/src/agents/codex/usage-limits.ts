@@ -50,7 +50,12 @@ export class CodexUsageLimits {
    */
   #limits = new Map<
     string,
-    { limit: UsageLimit; timer?: ReturnType<typeof setTimeout>; continuing?: string }
+    {
+      limit: UsageLimit;
+      timer?: ReturnType<typeof setTimeout>;
+      continuing?: string;
+      pendingRead?: { cancelled: boolean };
+    }
   >();
   /** The device whose message each managed Codex session last took. */
   #senders = new Map<string, { deviceId: string; restrictNativePolicy: boolean }>();
@@ -64,7 +69,8 @@ export class CodexUsageLimits {
   }
 
   view(sessionId: string): UsageLimitView | null {
-    return usageLimitView(this.#limits.get(sessionId)?.limit, this.dependencies.runtimeBootId);
+    const held = this.#limits.get(sessionId);
+    return usageLimitView(held?.pendingRead ? null : held?.limit, this.dependencies.runtimeBootId);
   }
 
   canCancel(sessionId: string): boolean {
@@ -82,7 +88,7 @@ export class CodexUsageLimits {
     // and the turn it starts clears what the state shows.
     const held = this.#limits.get(request.sessionId);
     if (held && held.continuing !== request.requestId)
-      this.#arm(request.sessionId, null, undefined, false);
+      this.#arm(request.sessionId, null, { publish: false });
     if (request.deviceId)
       this.#senders.set(request.sessionId, {
         deviceId: request.deviceId,
@@ -114,7 +120,7 @@ export class CodexUsageLimits {
    */
   onTurnCompleted(
     sessionId: string,
-    session: CodexAppServerSession,
+    session: Pick<CodexAppServerSession, "request">,
     limited: ManagedCodexState["limitedTurn"],
     turn: Record<string, unknown>,
   ): void {
@@ -155,7 +161,8 @@ export class CodexUsageLimits {
   }
 
   refreshWorker(sessionId: string): Promise<boolean> {
-    if (this.dependencies.isShuttingDown()) return Promise.resolve(false);
+    if (this.dependencies.isShuttingDown() || this.#limits.get(sessionId)?.pendingRead)
+      return Promise.resolve(false);
     if (this.#refreshing) return this.#refreshing;
     if (!this.#limits.has(sessionId)) return Promise.resolve(true);
     return (this.#refreshing = this.#refreshAccount(sessionId).finally(() => {
@@ -165,7 +172,7 @@ export class CodexUsageLimits {
 
   async #refreshAccount(sessionId: string): Promise<boolean> {
     const version = this.#credentials();
-    const held = [...this.#limits];
+    const held = [...this.#limits].filter(([, entry]) => !entry.pendingRead);
     const read = await this.dependencies.readAccountLimit(sessionId).catch(() => null);
     if (!isObject(read) || version !== this.#credentials() || this.dependencies.isShuttingDown())
       return false;
@@ -214,30 +221,58 @@ export class CodexUsageLimits {
     });
   }
 
-  async #hold(sessionId: string, session: CodexAppServerSession, message: string): Promise<void> {
-    // Codex's error carries no reset time; the account's limits do, as the Codex app reads them.
-    if (this.#limits.size === 0) this.#credentialVersion = this.#credentials();
+  async #hold(
+    sessionId: string,
+    session: Pick<CodexAppServerSession, "request">,
+    message: string,
+  ): Promise<void> {
+    const credentialVersion = this.#credentials();
+    if (this.#limits.size === 0) this.#credentialVersion = credentialVersion;
+    const held = this.#limits.get(sessionId);
+    const context = {
+      deviceId: this.#senders.get(sessionId)?.deviceId ?? held?.limit.deviceId ?? "",
+      bootId: this.dependencies.runtimeBootId,
+      // Only a turn AgentKib's continue started counts toward the three in a row.
+      previous: held?.continuing ? held.limit : null,
+      autoContinue: usageLimitAutoContinue(this.dependencies.dataDir),
+    };
+    // The terminal event proves the limit before the account read supplies a reset time.
+    // Publish after the account read so the ordered live events and Worker report agree.
+    const pendingRead = { cancelled: false };
+    this.#arm(sessionId, holdUsageLimit("codex", codexUsageLimitHit(null, message), context), {
+      publish: false,
+      pendingRead,
+    });
     const read = await session
       .request(CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS)
       .catch(() => null);
-    const held = this.#limits.get(sessionId);
+    if (
+      this.#limits.get(sessionId)?.pendingRead !== pendingRead ||
+      this.dependencies.isShuttingDown()
+    )
+      return;
+    const currentAccount = credentialVersion === this.#credentials();
+    const limit = holdUsageLimit(
+      "codex",
+      codexUsageLimitHit(currentAccount ? read : null, message),
+      context,
+    );
     this.#arm(
       sessionId,
-      holdUsageLimit("codex", codexUsageLimitHit(read, message), {
-        deviceId: this.#senders.get(sessionId)?.deviceId ?? held?.limit.deviceId ?? "",
-        bootId: this.dependencies.runtimeBootId,
-        // Only a turn AgentKib's continue started counts toward the three in a row.
-        previous: held?.continuing ? held.limit : null,
-        autoContinue: usageLimitAutoContinue(this.dependencies.dataDir),
-      }),
+      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit,
     );
+    if (!currentAccount) this.observeAccount(true);
   }
 
   /**
-   * Holds `limit` (null ends the hold) and arms its continue; `show` puts it on the live state,
-   * which moves its revision, so never in the middle of a control.
+   * Holds the limit (null ends the hold) and arms its continue. Publication moves the live
+   * revision, so defer it when a control or a terminal notification already owns that revision.
    */
-  #arm(sessionId: string, limit: UsageLimit | null, continuing?: string, show = true): void {
+  #arm(
+    sessionId: string,
+    limit: UsageLimit | null,
+    options: { continuing?: string; publish?: boolean; pendingRead?: { cancelled: boolean } } = {},
+  ): void {
     const held = this.#limits.get(sessionId);
     clearTimeout(held?.timer);
     if (!limit) this.#limits.delete(sessionId);
@@ -250,9 +285,14 @@ export class CodexUsageLimits {
               Math.max(0, limit.continueAt - Date.now()),
             );
       timer?.unref?.();
-      this.#limits.set(sessionId, { limit, timer, continuing });
+      this.#limits.set(sessionId, {
+        limit,
+        timer,
+        continuing: options.continuing,
+        pendingRead: options.pendingRead,
+      });
     }
-    if (show)
+    if (options.publish !== false)
       this.dependencies.publishLimit(
         sessionId,
         usageLimitView(limit, this.dependencies.runtimeBootId),
@@ -275,8 +315,7 @@ export class CodexUsageLimits {
     this.#arm(
       sessionId,
       { ...held.limit, continueAt: null, autoContinues: held.limit.autoContinues + 1 },
-      requestId,
-      false,
+      { continuing: requestId, publish: false },
     );
     const live = await this.dependencies.readLive(sessionId).catch(() => null);
     if (this.#limits.get(sessionId)?.continuing !== requestId) return;
@@ -348,9 +387,12 @@ export class CodexUsageLimits {
 
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
   invalidateDevice(deviceId: string): void {
-    for (const [sessionId, held] of this.#limits)
-      if (held.limit.deviceId === deviceId && held.limit.continueAt !== null)
+    for (const [sessionId, held] of this.#limits) {
+      if (held.limit.deviceId !== deviceId) continue;
+      if (held.pendingRead) held.pendingRead.cancelled = true;
+      else if (held.limit.continueAt !== null)
         this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
+    }
   }
 }
 

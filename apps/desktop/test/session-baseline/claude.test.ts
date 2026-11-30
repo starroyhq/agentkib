@@ -511,7 +511,11 @@ describe.skipIf(process.platform === "win32")(
         body: { data: [{ text: "Queued text", status: "pending" }] },
       });
       const stopped = await control(sessionId, "/stop", "stop", { turnId: running.turnId });
-      expect(stop).toHaveBeenCalledExactlyOnceWith(running.turnId, expect.any(Number));
+      expect(stop).toHaveBeenCalledExactlyOnceWith(
+        running.turnId,
+        expect.any(Number),
+        expect.any(Function),
+      );
       expect((stop.mock.contexts[0] as ClaudeManagedRunnerProcess).hasWorker).toBe(false);
       expect(commands()).toEqual([{ subtype: "initialize", hooks: null }]);
       await expect

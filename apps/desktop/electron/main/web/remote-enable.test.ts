@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import type { HomeSession } from "@agentkib/session-catalog";
 import type { Access } from "@agentkib/web-client";
@@ -58,7 +58,10 @@ vi.mock("./relay/manager", async (importOriginal) => ({
 import { WebAccessService, type WebConfig } from "./service";
 
 const brokerUrl = "https://api.agentkib.com";
-const ready: RelayStatus = { phase: "ready", publicUrl: "https://device.control.example.com" };
+const ready = {
+  phase: "ready",
+  publicUrl: "https://device.control.example.com",
+} satisfies RelayStatus;
 const account = {
   signedIn: vi.fn(() => true),
   accountId: vi.fn<() => string | undefined>(() => "owner"),
@@ -201,28 +204,113 @@ describe("relay broker validation", () => {
 });
 
 describe("recovering saved Web settings", () => {
-  it("clears an invalid saved configuration only after a successful disabled save", async () => {
-    await service.shutdown();
+  it.each(["unreadable settings", '{"config":null,"credentials":[]}'])(
+    "preserves a corrupt snapshot until the repaired file has actually been loaded",
+    async (broken) => {
+      await service.request({ operation: "remote-enable", brokerUrl });
+      const paired = await pairBrowser();
+      await service.shutdown();
+      const configuration = join(dir, "web-access.json");
+      const previous = await readFile(configuration);
+      await writeFile(configuration, broken);
+      await service.initialize();
+      const initial = await status();
+      expect(initial).toMatchObject({
+        running: false,
+        error: "invalid_saved_configuration",
+        config: { enabled: false },
+        devices: [],
+      });
+
+      const request = { operation: "configure", ...initial.config } as const;
+      await expect(service.request(request)).rejects.toThrow("invalid_saved_configuration");
+      expect(await readFile(configuration, "utf8")).toBe(broken);
+      expect((await status()).error).toBe("invalid_saved_configuration");
+
+      await writeFile(configuration, previous);
+      await expect(service.request(request)).rejects.toThrow("invalid_saved_configuration");
+      expect(await readFile(configuration)).toEqual(previous);
+      await service.initialize();
+      expect(await status()).toMatchObject({ running: true, error: undefined });
+      const live = await fetch(`http://127.0.0.1:${port}/api/web/v1/access`, { headers: paired });
+      expect((await live.json()).status).toBe("approved");
+    },
+  );
+
+  it("fences and stops a ready relay even when saving the disabled intent fails", async () => {
+    await service.request({ operation: "remote-enable", brokerUrl });
+    const relay = relays[0];
+    relay.report(ready);
+    const headers = await pairBrowser();
+    const previewUrl = "https://device.preview.example.com";
+    await relay.options.onOrigins?.({ publicUrl: ready.publicUrl, previewUrl });
+    const probe = () =>
+      new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+        get(
+          `http://127.0.0.1:${port}/api/web/v1/info`,
+          { headers: { Host: new URL(ready.publicUrl).host, Origin: ready.publicUrl } },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk: string) => (body += chunk));
+            res.on("end", () => resolve({ status: res.statusCode, body }));
+            res.on("error", reject);
+          },
+        ).on("error", reject);
+      });
+    expect(await probe()).toMatchObject({ status: 200 });
     const configuration = join(dir, "web-access.json");
-    await writeFile(configuration, "unreadable settings");
-    await service.initialize();
-    const initial = await status();
-    expect(initial).toMatchObject({
-      running: false,
+    const broken = Buffer.from('{"credentials":');
+    await writeFile(configuration, broken);
+
+    const save = pauseNextSave();
+    const stopped = expect(service.request({ operation: "relay-stop" })).rejects.toThrow(
+      "invalid_saved_configuration",
+    );
+    try {
+      await save.started;
+      expect(await probe()).toMatchObject({ status: 403, body: '{"error":"invalid_host"}' });
+    } finally {
+      save.release();
+      await stopped;
+    }
+
+    expect(relay.stop).toHaveBeenCalledOnce();
+    await relay.options.onOrigins?.({ publicUrl: ready.publicUrl, previewUrl });
+    expect(await status()).toMatchObject({
+      running: true,
+      relay: { phase: "disabled" },
+      config: { externalOrigin: "", relay: { enabled: false } },
       error: "invalid_saved_configuration",
-      config: { enabled: false },
     });
+    expect(await readFile(configuration)).toEqual(broken);
+    const local = await fetch(`http://127.0.0.1:${port}/api/web/v1/access`, { headers });
+    expect((await local.json()).status).toBe("approved");
+  });
 
-    await mkdir(`${configuration}.tmp`);
-    const request = { operation: "configure", ...initial.config } as const;
-    await expect(service.request(request)).rejects.toThrow("web_state_save_failed");
-    expect((await status()).error).toBe("invalid_saved_configuration");
-    await rm(`${configuration}.tmp`, { recursive: true });
+  it("keeps a live revocation in memory when the saved snapshot becomes unreadable", async () => {
+    await service.request({ operation: "remote-enable", brokerUrl });
+    const paired = await pairBrowser();
+    const id = (await status()).devices[0].id;
+    const revoke = { operation: "revoke", id } as const;
+    const configuration = join(dir, "web-access.json");
+    const previous = await readFile(configuration);
+    const broken = '{"credentials":';
+    await writeFile(configuration, broken);
 
-    const repaired = await service.request(request);
-    expect(repaired.error).toBeUndefined();
-    expect(repaired.running).toBe(false);
-    expect(JSON.parse(await readFile(configuration, "utf8")).config).toEqual(repaired.config);
+    await expect(service.request(revoke)).rejects.toThrow("invalid_saved_configuration");
+    expect(await status()).toMatchObject({ devices: [], error: "invalid_saved_configuration" });
+    expect(await readFile(configuration, "utf8")).toBe(broken);
+    const denied = await fetch(`http://127.0.0.1:${port}/api/web/v1/access`, { headers: paired });
+    expect((await denied.json()).status).toBe("ended");
+
+    // Restoring the exact previously loaded file lets the pending revocation persist.
+    await writeFile(configuration, previous);
+    await service.request(revoke);
+    expect(JSON.parse(await readFile(configuration, "utf8")).credentials).toEqual([]);
+    await service.shutdown();
+    await service.initialize();
+    expect((await status()).devices).toEqual([]);
   });
 
   it("reports an invalid external origin with a fixed reason", async () => {

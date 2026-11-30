@@ -363,6 +363,7 @@ function enqueueLeadReport(
   deviceId: string,
   text: string,
   reportIds: readonly string[],
+  preferredWorkId?: string,
 ) {
   // Appending to an earlier batch would let this report overtake the tail.
   const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
@@ -391,7 +392,7 @@ function enqueueLeadReport(
   }
   const requestId = randomUUID();
   state.work.push({
-    id: randomUUID(),
+    id: preferredWorkId ?? randomUUID(),
     requestId,
     deviceId,
     originDeviceId: deviceId,
@@ -972,7 +973,23 @@ export class ClaudeHostStateStore {
               );
             }
           } else if (returning || replayed === undefined) {
-            enqueueLeadReport(state, database, sessionId, reportDeviceId, text, [id, ...mergedIds]);
+            // Keep the original work identity on first import. A returned batch needs a new
+            // work ID so the preceding handback cannot settle the newly queued occurrence.
+            const workId =
+              !returning &&
+              !hasClaudeReportHandback(database, sessionId, id) &&
+              !state.work.some((work) => work.id === id)
+                ? id
+                : undefined;
+            enqueueLeadReport(
+              state,
+              database,
+              sessionId,
+              reportDeviceId,
+              text,
+              [id, ...mergedIds],
+              workId,
+            );
           }
           imports[id] = {
             ...(returnWorkId ? { returnWorkId } : {}),

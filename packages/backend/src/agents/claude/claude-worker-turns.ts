@@ -24,8 +24,8 @@ type NativeLink = {
   end: boolean;
   reply: string | null | undefined;
 };
-type HistoryTurn = LaneEndedTurn & { nativeTerminal: boolean };
-type ObservedTurn = LaneEndedTurn & { legacyTerminal: boolean };
+type HistoryTurn = { turn: LaneEndedTurn; nativeTerminal: boolean };
+type ObservedTurn = { turn: LaneEndedTurn; legacyTerminal: boolean };
 
 function nativeTurnIdentity(
   prompt: string | null,
@@ -72,7 +72,11 @@ export function claudeWorkerHistoryHasOpenTurn(file: string, nativeId: string, t
 }
 
 /** Only native completion markers in the verified parent transcript can prove an offline turn. */
-export function claudeWorkerHistoryTurns(file: string, nativeId: string): HistoryTurn[] {
+export function claudeWorkerHistoryTurns(file: string, nativeId: string): LaneEndedTurn[] {
+  return readClaudeWorkerHistory(file, nativeId).map(({ turn }) => turn);
+}
+
+function readClaudeWorkerHistory(file: string, nativeId: string): HistoryTurn[] {
   const cursor: ReadCheckpoint = {
     file,
     identity: "",
@@ -82,7 +86,7 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): Histor
     lastTurnId: null,
   };
   const links = new Map<string, NativeLink | null>();
-  const turns: Array<{ turn: HistoryTurn; marker: NativeLink; prompt: string | null }> = [];
+  const turns: Array<HistoryTurn & { marker: NativeLink; prompt: string | null }> = [];
   let startedAt: string | null = null;
   let startedFromSdk = false;
   for (const [position, line] of verifiedNativeJsonlTail(file).entries()) {
@@ -141,9 +145,9 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): Histor
           outcome: result.outcome === "ended" ? "completed" : result.outcome,
           startedAt: beganAt,
           endedAt,
-          nativeTerminal: !startedFromSdk && row.entrypoint !== "sdk-cli",
           ...(result.itemId ? { historyTurnId: result.itemId } : {}),
         },
+        nativeTerminal: !startedFromSdk && row.entrypoint !== "sdk-cli",
         marker: link,
         prompt: nativeIdOf(cursor.lastTurnId),
       });
@@ -153,18 +157,21 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): Histor
     startedAt = null;
     startedFromSdk = false;
   }
-  return turns.slice(-MAX_TURNS).map(({ turn, marker, prompt }) => {
+  return turns.slice(-MAX_TURNS).map(({ turn, nativeTerminal, marker, prompt }) => {
     const identity = nativeTurnIdentity(prompt, marker, links);
-    if (!identity) return turn;
+    if (!identity) return { turn, nativeTerminal };
     return {
-      ...turn,
-      historyTurnId: identity.reply || undefined,
-      reportTurnIds: [identity.prompt, ...claudeWorkerReplyReportIds(identity.reply)],
+      turn: {
+        ...turn,
+        historyTurnId: identity.reply || undefined,
+        reportTurnIds: [identity.prompt, ...claudeWorkerReplyReportIds(identity.reply)],
+      },
+      nativeTerminal,
     };
   });
 }
 
-function matchingIdentity(native: HistoryTurn, live: ObservedTurn): boolean {
+function matchingIdentity(native: LaneEndedTurn, live: LaneEndedTurn): boolean {
   return (
     native.turnId === live.turnId ||
     native.reportTurnIds?.some((id) => id === live.turnId || live.reportTurnIds?.includes(id)) ===
@@ -173,8 +180,11 @@ function matchingIdentity(native: HistoryTurn, live: ObservedTurn): boolean {
 }
 
 /** Plugins without a native reply anchor send an opaque hook ID. Defer only a one-to-one overlap. */
-function legacyOverlap(native: HistoryTurn, live: ObservedTurn): boolean {
-  if (!native.nativeTerminal || !live.legacyTerminal || !native.startedAt) return false;
+function legacyOverlap(
+  { turn: native, nativeTerminal }: HistoryTurn,
+  { turn: live, legacyTerminal }: ObservedTurn,
+): boolean {
+  if (!nativeTerminal || !legacyTerminal || !native.startedAt) return false;
   const end = Date.parse(native.endedAt ?? "");
   const liveEnd = Date.parse(live.endedAt ?? "");
   return (
@@ -196,27 +206,32 @@ export function claudeWorkerEndedTurns(
       result.turnId && result.completedAt
         ? [
             {
-              turnId: result.turnId,
-              outcome: result.outcome === "ended" ? "completed" : result.outcome,
-              startedAt,
-              endedAt: result.completedAt,
+              turn: {
+                turnId: result.turnId,
+                outcome: result.outcome === "ended" ? "completed" : result.outcome,
+                startedAt,
+                endedAt: result.completedAt,
+                ...(result.itemId
+                  ? {
+                      historyTurnId: result.itemId,
+                      reportTurnIds: claudeWorkerReplyReportIds(result.itemId),
+                    }
+                  : {}),
+              },
               legacyTerminal:
                 result.itemId === null &&
                 (result.outcome === "ended" || result.outcome === "cancelled"),
-              ...(result.itemId
-                ? {
-                    historyTurnId: result.itemId,
-                    reportTurnIds: claudeWorkerReplyReportIds(result.itemId),
-                  }
-                : {}),
             },
           ]
         : [],
     );
-  const history = file ? claudeWorkerHistoryTurns(file, nativeId) : [];
-  const liveOnly = observed.filter((live) => !history.some((turn) => matchingIdentity(turn, live)));
-  const recovered = history.flatMap((turn): LaneEndedTurn[] => {
-    const exact = observed.find((live) => matchingIdentity(turn, live));
+  const history = file ? readClaudeWorkerHistory(file, nativeId) : [];
+  const liveOnly = observed.filter(
+    (live) => !history.some(({ turn }) => matchingIdentity(turn, live.turn)),
+  );
+  const recovered = history.flatMap((native): LaneEndedTurn[] => {
+    const { turn } = native;
+    const exact = observed.find((live) => matchingIdentity(turn, live.turn))?.turn;
     if (exact)
       return [
         {
@@ -225,7 +240,7 @@ export function claudeWorkerEndedTurns(
           reportTurnIds: [...new Set([exact.turnId, ...(turn.reportTurnIds ?? [])])],
         },
       ];
-    const overlapping = liveOnly.filter((live) => legacyOverlap(turn, live));
+    const overlapping = liveOnly.filter((live) => legacyOverlap(native, live));
     if (
       overlapping.length === 1 &&
       history.filter((candidate) => legacyOverlap(candidate, overlapping[0]!)).length === 1
@@ -233,7 +248,7 @@ export function claudeWorkerEndedTurns(
       return [];
     return [turn];
   });
-  return [...liveOnly.filter((turn) => turn.startedAt !== null), ...recovered]
+  return [...liveOnly.flatMap(({ turn }) => (turn.startedAt !== null ? [turn] : [])), ...recovered]
     .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
     .slice(-MAX_TURNS);
 }

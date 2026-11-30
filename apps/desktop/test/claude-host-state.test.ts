@@ -204,6 +204,7 @@ describe("terminal Project Agent report import", () => {
       // The next process acquires the returned lease before the source outbox was trimmed.
       bridge = new ClaudeBridgeReportStore(root);
       const pending = claudeReportsForTerminal(store.peek(sessionId)!.work);
+      expect(pending.map(({ workId }) => workId)).toEqual([primary]);
       const reports = pending.map(({ report }) => report);
       expect(bridge.importReturned(binding, sessionId, reports, true).moved).toEqual(
         new Set(reports),
@@ -225,6 +226,7 @@ describe("terminal Project Agent report import", () => {
       restarted.importTerminalHandover(sessionId, {}, roundTrip, "device-a");
       bridge.remove(binding, sessionId, roundTrip);
       const work = dispatch(restarted, sessionId);
+      expect(work.id).not.toBe(primary);
       expect(work).toMatchObject({ input: "one\n\ntwo", workerReportIds: [primary, alias] });
       expect(restarted.peek(sessionId)?.work).toHaveLength(1);
       expect(bridge.queue(binding, sessionId)).toEqual([]);

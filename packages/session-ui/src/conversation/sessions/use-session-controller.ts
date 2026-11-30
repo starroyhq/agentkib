@@ -1955,6 +1955,7 @@ export function useSessionController<Words extends ControllerWords>(
         const wake = refreshWake.current;
         let historyScope: { epoch?: string } | undefined;
         try {
+          const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };

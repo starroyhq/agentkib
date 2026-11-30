@@ -3739,7 +3739,7 @@ describe("orchestration service", () => {
           mode,
         }),
       );
-    const paused = { paused: true, reason: "cancelled" };
+    const paused = { paused: true, reason: "cancelled", workerQueueRequiresResume: true };
     const idle = {
       status: "idle",
       executionMode: "claude-managed",
@@ -3768,9 +3768,13 @@ describe("orchestration service", () => {
         .then(parse);
     expect(await snapshot("worker_list")).toMatchObject({
       paused: false,
-      workers: [{ title: "Current task", queue: { paused: true } }],
+      workers: [
+        { title: "Current task", queue: { paused: true, reason: "user", requiresResume: true } },
+      ],
     });
-    expect(await snapshot("worker_read")).toMatchObject({ queue: { paused: true } });
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { paused: true, reason: "user", requiresResume: true },
+    });
     const controls = () => calls.filter((call) => call.kind === "control");
     const before = controls();
     expect(await send("Refused follow-up")).toMatchObject({
@@ -3784,7 +3788,11 @@ describe("orchestration service", () => {
       accepted: true,
       operation: "steer",
     });
-    lives.set(session, { ...running, revision: 5, schedule: { paused: false } });
+    lives.set(session, {
+      ...running,
+      revision: 5,
+      schedule: { paused: false, workerQueueRequiresResume: false },
+    });
     expect((await snapshot("worker_list")).workers[0]).not.toHaveProperty("queue");
     expect(await send("Queue after resume")).toMatchObject({
       accepted: true,

@@ -22,20 +22,30 @@ export function workerMessageOperation(
 ): "send" | "queue-add" | "steer" {
   if (canWaitForOwner) return "send";
   if (running) return mode === "steer" ? "steer" : "queue-add";
-  // A terminal can accept a queue entry while its outbox prevents a direct send.
   if (
     mode === "queue" &&
-    live.executionMode === "claude-follower" &&
-    live.sendEnabled !== true &&
-    live.queueEnabled === true
+    (workerHostQueue(live)?.requiresResume === false ||
+      // A terminal can accept a queue entry while its outbox prevents a direct send.
+      (live.executionMode === "claude-follower" &&
+        live.sendEnabled !== true &&
+        live.queueEnabled === true))
   )
     return "queue-add";
   return "send";
 }
 
-export function workerQueuePaused(live: Record<string, unknown> | null): boolean {
+export function workerHostQueue(live: Record<string, unknown> | null) {
   const schedule = live?.schedule;
-  return isObject(schedule) && schedule.paused === true;
+  if (!isObject(schedule) || typeof schedule.workerQueueRequiresResume !== "boolean") return;
+  const requiresResume = schedule.workerQueueRequiresResume;
+  if (schedule.paused !== true && !requiresResume) return;
+  const reason =
+    schedule.reason === "usage-limit"
+      ? "usage-limit"
+      : requiresResume && (schedule.reason === "user-paused" || schedule.reason === "cancelled")
+        ? "user"
+        : "system";
+  return { paused: true, reason, requiresResume } as const;
 }
 
 export function reasonCode(value: unknown): string | null {

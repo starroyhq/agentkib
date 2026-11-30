@@ -24,13 +24,13 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
       name: "worker_list",
       readOnly: true,
       description:
-        "List assigned workers with their agent, state, model settings, role, task and latest report. The result says whether delegation or a worker's host queue is paused and may include host resources.",
+        "List assigned workers with their agent, state, model settings, role, task and latest report. The result says whether delegation is paused and may include host resources. A paused host queue reports reason user, system or usage-limit, and whether it requires the user to resume it.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "worker_send",
       readOnly: false,
-      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. A paused host queue rejects new queued work with \`worker-queue-paused\`. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
+      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. Host queues that resume automatically accept queued work during a pause. If a host queue requires user action, queued work is refused with \`worker-queue-paused\`. \`title\` names the task in worker_list. An unknown outcome remains pending verification of this same request. Do not send it again. worker_read shows current state and history but cannot verify a receipt.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -47,7 +47,7 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
       name: "worker_read",
       readOnly: true,
       description:
-        "Read a worker's state, model settings and role, its latest replies (most recent last, each cut to 4,000 characters) and what it waits for from the user.",
+        "Read a worker's state, model settings and role, its latest replies (most recent last, each cut to 4,000 characters) and what it waits for from the user. A paused host queue reports the same reason and resume requirement as worker_list.",
       inputSchema: {
         type: "object",
         properties: { worker, limit: { type: "integer", minimum: 1, maximum: 10 } },

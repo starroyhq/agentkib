@@ -139,10 +139,10 @@ import {
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
+  workerHostQueue,
   workerIsRunning,
   workerLimit,
   workerMessageOperation,
-  workerQueuePaused,
   workerReason,
   workerStatus,
   type WorkerLimit,
@@ -2245,9 +2245,10 @@ export class OrchestrationService {
         : live;
     const now = Date.now();
     const progress = this.#workerWatch.get(lane.id)?.progress;
+    const queue = workerHostQueue(live);
     return {
       ...(limit ? { usageLimit: limit } : {}),
-      ...(workerQueuePaused(live) ? { queue: { paused: true } } : {}),
+      ...(queue && { queue }),
       ...(offline
         ? {
             offline: {
@@ -2357,7 +2358,8 @@ export class OrchestrationService {
     }
     if (!live) return workerControlUnavailable(stateReason);
     let limit = workerLimit(live);
-    if (limit) {
+    const queue = workerHostQueue(live);
+    if (limit && !(mode === "queue" && queue?.reason === "usage-limit" && !queue.requiresResume)) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const refreshed = await this.lanes
@@ -2425,7 +2427,7 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);
-    if (operation === "queue-add" && workerQueuePaused(live)) {
+    if (operation === "queue-add" && workerHostQueue(live)?.requiresResume) {
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
     }

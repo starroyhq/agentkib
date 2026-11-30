@@ -3964,7 +3964,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["user", "system"] as const)(
+    it.each(["user", "system", "usage-limit"] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
         const lead = await create();
@@ -4010,12 +4010,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await initialized.text();
         await (await call("notifications/initialized")).text();
 
-        writeFileSync(modeFile, "hold");
-        const first = await send(worker, "The first Worker turn");
-        expect(first.status, JSON.stringify(first.body)).toBe(200);
-        const state = await live(worker);
-        expect(state).toMatchObject({ status: "running" });
         const userPaused = pause === "user";
+        if (userPaused) writeFileSync(modeFile, "hold");
+        const dispatchFirst = async () => {
+          const first = await send(worker, "The first Worker turn");
+          expect(first.status, JSON.stringify(first.body)).toBe(200);
+        };
+        if (userPaused) await dispatchFirst();
+        else await awaitTurnResult(worker, dispatchFirst);
+        const state = await live(worker);
+        const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        const continueAt = Date.now() + 60_000;
         if (userPaused) {
           const stopped = await http("/stop", {
             bootId,
@@ -4030,12 +4035,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const followup = await send(worker, "Keep the Worker busy");
           expect(followup.status, JSON.stringify(followup.body)).toBe(200);
           expect(await live(worker)).toMatchObject({ status: "running" });
-        } else {
-          const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        } else if (pause === "system") {
           host.pause(worker, "turn-failed");
+        } else {
+          host.update(worker, (snapshot) => {
+            snapshot.paused = true;
+            snapshot.reason = "usage-limit";
+            snapshot.usageLimit = {
+              agent: "claude-code",
+              resetsAt: continueAt,
+              continueAt,
+              kind: "five-hour",
+              scope: null,
+              message: "Synthetic quota hold",
+              manual: null,
+              autoContinues: 0,
+              deviceId: "agentkib-local-owner",
+              bootId: state.runtimeBootId,
+            };
+          });
         }
         expect(await live(worker)).toMatchObject({
-          status: "running",
+          status: userPaused ? "running" : "idle",
           schedule: { paused: true, workerQueueRequiresResume: userPaused },
         });
         const queuedTask = await call(
@@ -4052,7 +4073,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             reason: "worker-queue-paused",
             controlOutcome: "not-dispatched",
           });
-        else expect(receipt).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        else
+          expect(receipt).toMatchObject({
+            accepted: true,
+            controlOutcome: "accepted",
+            operation: "queue-add",
+          });
+        const read = await call(
+          "tools/call",
+          { name: "worker_read", arguments: { worker: "worker-1" } },
+          3,
+        );
+        const summary = JSON.parse((await read.json()).result.content[0].text);
+        expect(summary.queue).toEqual({ paused: true, reason: pause, requiresResume: userPaused });
         const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
         expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
@@ -4064,14 +4097,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             { text: "Keep this queued draft", status: "pending" },
           ],
         });
-        expect(
-          frames()
-            .filter((row) => row.type === "user")
-            .map((row) => row.message.content),
-        ).toEqual([
+        const originalInputs = [
           "Start the Project Agent",
           "The first Worker turn",
           ...(userPaused ? ["Keep the Worker busy"] : []),
+        ];
+        const taskInputs = () =>
+          nativeUserInputs().filter(
+            (input) => typeof input !== "string" || !input.startsWith("[AgentKib report]"),
+          );
+        expect(taskInputs()).toEqual(originalInputs);
+        if (userPaused) return;
+
+        if (pause === "usage-limit") {
+          await shared.claudeScheduler!.tick();
+          expect(taskInputs()).toEqual(originalInputs);
+          const clock = vi.spyOn(Date, "now").mockReturnValue(continueAt);
+          try {
+            await shared.claudeScheduler!.tick();
+          } finally {
+            clock.mockRestore();
+          }
+        }
+        await awaitScheduledResult(worker);
+        await awaitScheduledResult(worker);
+        await shared.claudeScheduler!.tick();
+        expect(taskInputs()).toEqual([
+          ...originalInputs,
+          expect.stringContaining("Worker follow-up"),
+          "Keep this queued draft",
         ]);
       },
     );

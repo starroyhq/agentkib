@@ -154,3 +154,23 @@ export function projectRemoteCatalog(catalog: unknown): unknown {
       .map(projectRemoteRow),
   };
 }
+
+/** The backend's completeness flag spans all workspaces; clients see their own projection. */
+export function projectCatalogForClient(result: unknown, remote: boolean): unknown {
+  const value = remote ? projectRemoteCatalog(result) : result;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const catalog = { ...value } as Record<string, unknown>;
+  delete catalog.taskSummarySourceCoverage;
+  if (remote) delete catalog.orchestrationUnavailable;
+  return catalog;
+}
+
+export function catalogNeedsRegistration(result: unknown, lan: boolean, shared = false) {
+  const incomplete = snapshotField(result, "incompleteSources");
+  return (
+    !lan ||
+    shared ||
+    snapshotField(result, "sourceIssues") !== undefined ||
+    (Array.isArray(incomplete) && incomplete.length > 0)
+  );
+}

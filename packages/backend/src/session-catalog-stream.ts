@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type CatalogScopeProof,
+  type ScopeStamp,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   catalogReadCaller,
@@ -9,7 +13,6 @@ import {
   startCatalogReadStage,
 } from "./catalog-read-trace";
 import type { CatalogReadCaller } from "./catalog-read-trace";
-import type { ConversationReadStates } from "./conversation-read-state";
 import { parameters } from "./rpc";
 
 const CATALOG_SETTLE_MS = 2_500;
@@ -110,6 +113,11 @@ interface CatalogReadOptions {
   caller?: CatalogReadCaller;
 }
 
+interface CatalogProjectionOptions {
+  catalogDisplay?: true;
+  catalogProof?: true;
+}
+
 /** Reuse a completed projection only for display. Admission still takes a current read. */
 export class SessionCatalogRead {
   #generation = 0;
@@ -134,6 +142,10 @@ export class SessionCatalogRead {
       scope: this.scopeStamp?.(),
       index: this.indexGeneration?.(),
     };
+  }
+
+  revision(): number {
+    return this.#revision;
   }
 
   invalidate() {
@@ -177,6 +189,47 @@ export class SessionCatalogRead {
       }
       flight.continuations.set(update.sessionId, update);
     }
+  }
+
+  readProjection(
+    read: () => Promise<unknown>,
+    options: CatalogProjectionOptions & {
+      assignmentScopeCheck: boolean;
+      readerScope?: string;
+      caller?: CatalogReadCaller;
+    },
+    projectReadState: (rows: unknown[], readerScope: string) => unknown[],
+  ): Promise<unknown> {
+    const {
+      assignmentScopeCheck: fresh,
+      catalogDisplay: display,
+      catalogProof,
+      readerScope,
+      caller,
+    } = options;
+    const requiresScope = catalogProof && !fresh;
+    const scopeAtStart = requiresScope ? this.scopeStamp?.() : undefined;
+    const confirmScope = () => {
+      if (requiresScope && (!scopeAtStart || !isDeepStrictEqual(scopeAtStart, this.scopeStamp?.())))
+        throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+      return scopeAtStart;
+    };
+    return this.read(read, { fresh, display, caller }).then(
+      (value) => {
+        let result = value;
+        if (readerScope && isCatalogRecord(value) && Array.isArray(value.sessions)) {
+          const startedAt = startCatalogReadStage();
+          result = { ...value, sessions: projectReadState(value.sessions, readerScope) };
+          finishCatalogReadStage("projection", startedAt);
+        }
+        const scope = confirmScope();
+        return scope ? ({ result, scope } satisfies CatalogScopeProof) : result;
+      },
+      (error: unknown) => {
+        confirmScope();
+        throw error;
+      },
+    );
   }
 
   read<T>(read: () => Promise<T>, options: CatalogReadOptions = {}): Promise<T> {
@@ -248,18 +301,6 @@ export class SessionCatalogRead {
 
 export function isCatalogRecord(value: unknown): value is RecordValue {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-export function projectCatalogReadState(
-  value: unknown,
-  readerScope: string | undefined,
-  readStates: ConversationReadStates,
-): unknown {
-  if (!readerScope || !isCatalogRecord(value) || !Array.isArray(value.sessions)) return value;
-  const startedAt = startCatalogReadStage();
-  const result = { ...value, sessions: readStates.project(value.sessions, readerScope) };
-  finishCatalogReadStage("projection", startedAt);
-  return result;
 }
 
 function sameContinuationRow(row: RecordValue, update: CatalogContinuationUpdate) {

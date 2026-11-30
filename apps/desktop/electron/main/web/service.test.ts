@@ -19,6 +19,7 @@ import {
   sessionRouteMessageLimit,
   SESSION_MESSAGE_LIMITS,
   SESSION_OUTCOME_GRACE_MS,
+  type ScopeRegistry,
 } from "@agentkib/runtime-protocol";
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
@@ -1077,27 +1078,253 @@ describe("WebAccessService loopback security boundary", () => {
     },
   );
 
-  it("reports a slow local catalog request as a read timeout", async () => {
-    let begin!: () => void;
-    const started = new Promise<void>((resolve) => {
-      begin = resolve;
+  describe("catalog request deadline", () => {
+    const workspaces = () => [{ id: "workspace", name: "Workspace", path: dir }];
+    const workspaceRequest = vi.fn(async () => workspaces());
+    const catalogRegistry = vi.fn<() => Promise<ScopeRegistry>>();
+    const scope = { boot: "backend", registry: 1, attribution: 1 };
+    const registryForRead = vi.fn<() => (() => Promise<ScopeRegistry>) | undefined>();
+    const catalog = (id: string) => ({
+      sessions: [{ id, workspace_id: "workspace", agent: "codex", origin: "interactive" }],
+      workspaces: workspaces(),
     });
-    let finish!: (value: unknown) => void;
-    runtime.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-          begin();
-        }),
+    const timeout = { status: 504, body: { error: REMOTE_ERROR_CODES.catalogReadTimeout } };
+
+    beforeEach(async () => {
+      await service.shutdown();
+      workspaceRequest.mockReset();
+      workspaceRequest.mockImplementation(async () => workspaces());
+      catalogRegistry.mockReset();
+      registryForRead.mockReset();
+      service = new WebAccessService({
+        dataDir: dir,
+        staticDir: dir,
+        runtimeRequest: runtime,
+        workspaceRequest,
+        catalogRegistry: registryForRead,
+      });
+      await service.initialize();
+      await service.request({
+        operation: "configure",
+        enabled: true,
+        port,
+        externalOrigin: "",
+        experimentalEnabled: false,
+        allowedWorkspaceIds: ["workspace"],
+      });
+    });
+
+    it("times out at 20 seconds and joins a retry to the pending read", async () => {
+      const started = deferred<void>();
+      const raw = deferred<unknown>();
+      runtime.mockImplementation(() => {
+        started.resolve();
+        return raw.promise;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const initial = service.localRequest("catalog");
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await initial).toEqual(timeout);
+      expect(runtime).toHaveBeenCalledExactlyOnceWith({
+        operation: "catalog",
+        readerScope: "local",
+        catalogCaller: "ui-refresh",
+      });
+      expect(workspaceRequest).not.toHaveBeenCalled();
+
+      const retry = service.localRequest("catalog");
+      await vi.advanceTimersByTimeAsync(5_000);
+      raw.resolve(catalog("finished"));
+      expect(await retry).toMatchObject({
+        status: 200,
+        body: { sessions: [{ id: "finished" }] },
+      });
+      expect(runtime).toHaveBeenCalledTimes(1);
+      expect(workspaceRequest).toHaveBeenCalledTimes(1);
+
+      runtime.mockResolvedValueOnce(catalog("next"));
+      expect(await service.localRequest("catalog")).toMatchObject({
+        status: 200,
+        body: { sessions: [{ id: "next" }] },
+      });
+      expect(runtime).toHaveBeenCalledTimes(2);
+      expect(workspaceRequest).toHaveBeenCalledTimes(2);
+    });
+
+    it("lets the backend handle another catalog request while the first waiter is active", async () => {
+      const started = deferred<void>();
+      const secondStarted = deferred<void>();
+      const oldProjection = deferred<ReturnType<typeof catalog>>();
+      runtime
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return oldProjection.promise;
+        })
+        .mockImplementationOnce(() => {
+          secondStarted.resolve();
+          return Promise.resolve(catalog("new"));
+        });
+      const first = service.localRequest("catalog");
+      await started.promise;
+
+      const second = service.localRequest("catalog");
+      await secondStarted.promise;
+      oldProjection.resolve(catalog("old"));
+
+      expect(await first).toMatchObject({ status: 200, body: { sessions: [{ id: "old" }] } });
+      expect(await second).toMatchObject({ status: 200, body: { sessions: [{ id: "new" }] } });
+      expect(runtime).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["catalog", "catalog?taskSummary=1"])(
+      "shares the deadline between the catalog and workspace reads for %s",
+      async (path) => {
+        const catalogStarted = deferred<void>();
+        const scopeStarted = deferred<void>();
+        const raw = deferred<unknown>();
+        const scope = deferred<ReturnType<typeof workspaces>>();
+        runtime.mockImplementationOnce(() => {
+          catalogStarted.resolve();
+          return raw.promise;
+        });
+        workspaceRequest.mockImplementationOnce(() => {
+          scopeStarted.resolve();
+          return scope.promise;
+        });
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+        const completed = vi.fn();
+        const pending = service.localRequest(path);
+        void pending.then(completed);
+        await catalogStarted.promise;
+        await vi.advanceTimersByTimeAsync(19_000);
+        raw.resolve(catalog("pending"));
+        await scopeStarted.promise;
+        try {
+          await vi.advanceTimersByTimeAsync(999);
+          expect(completed).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(completed).toHaveBeenCalledExactlyOnceWith(timeout);
+        } finally {
+          scope.resolve(workspaces());
+          await pending;
+        }
+      },
     );
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const pending = service.localRequest("catalog");
-    await started;
-    await vi.advanceTimersByTimeAsync(20_000);
-    const response = await pending;
-    finish({ sessions: [], workspaces: [] });
-    expect(response).toEqual({ status: 504, body: { error: "catalog_read_timeout" } });
-    expect(runtime).toHaveBeenCalledTimes(1);
+
+    it("keeps desktop and two paired readers on separate pending catalog reads", async () => {
+      await bootstrap();
+      await pair();
+      const firstCookie = cookie;
+      cookie = "";
+      await bootstrap();
+      await pair();
+      const firstStarted = deferred<void>();
+      const firstRaw = deferred<unknown>();
+      runtime
+        .mockImplementationOnce(() => {
+          firstStarted.resolve();
+          return firstRaw.promise;
+        })
+        .mockResolvedValueOnce(catalog("second"))
+        .mockResolvedValueOnce(catalog("desktop"));
+      const first = http("/api/web/v1/catalog", { headers: { Cookie: firstCookie } });
+      await firstStarted.promise;
+      try {
+        const second = await http("/api/web/v1/catalog");
+        expect(second.status).toBe(200);
+        expect(second.json()).toMatchObject({ sessions: [{ id: "second" }] });
+        expect(await service.localRequest("catalog")).toMatchObject({
+          status: 200,
+          body: { sessions: [{ id: "desktop" }] },
+        });
+      } finally {
+        firstRaw.resolve(catalog("first"));
+        await first;
+      }
+      const response = await first;
+      expect(response.status).toBe(200);
+      expect(response.json()).toMatchObject({ sessions: [{ id: "first" }] });
+      expect(runtime.mock.calls.map(([input]) => input)).toEqual([
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "remote" },
+        { operation: "catalog", readerScope: "local", catalogCaller: "ui-refresh" },
+      ]);
+      expect(workspaceRequest).toHaveBeenCalledTimes(3);
+    });
+
+    it("rejects shared catalog replies when their attribution version is no longer current", async () => {
+      await bootstrap();
+      await pair();
+      const started = deferred<void>();
+      const secondWaiting = deferred<void>();
+      const raw = deferred<unknown>();
+      catalogRegistry.mockResolvedValue({
+        ...scope,
+        attribution: 2,
+        digest: "fixture",
+        indexEnabled: true,
+        workspaces: workspaces(),
+      });
+      registryForRead
+        .mockReturnValueOnce(catalogRegistry)
+        .mockImplementationOnce(() => {
+          secondWaiting.resolve();
+          return catalogRegistry;
+        })
+        .mockReturnValue(catalogRegistry);
+      runtime.mockImplementationOnce(() => {
+        started.resolve();
+        return raw.promise;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const initial = http("/api/web/v1/catalog");
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      const timedOut = await initial;
+      expect(timedOut.status).toBe(504);
+      expect(timedOut.json()).toEqual(timeout.body);
+      const retry = http("/api/web/v1/catalog");
+      await secondWaiting.promise;
+      raw.resolve({ result: catalog("older"), scope });
+      const response = await retry;
+      expect(response.status).toBe(409);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.catalogStale });
+      expect(runtime).toHaveBeenCalledOnce();
+      expect(catalogRegistry).toHaveBeenCalledOnce();
+      expect(workspaceRequest).not.toHaveBeenCalled();
+
+      runtime.mockResolvedValueOnce({
+        result: catalog("current"),
+        scope: { ...scope, attribution: 2 },
+      });
+      const result = await http("/api/web/v1/catalog");
+      expect(result.status).toBe(200);
+      expect(result.json()).toMatchObject({ sessions: [{ id: "current" }] });
+      expect(result.json()).not.toHaveProperty("scope");
+    });
+
+    it("keeps revocation authoritative when the workspace read fails", async () => {
+      await bootstrap();
+      const id = await pair();
+      const scopeStarted = deferred<void>();
+      const scope = deferred<ReturnType<typeof workspaces>>();
+      workspaceRequest.mockImplementationOnce(() => {
+        scopeStarted.resolve();
+        return scope.promise;
+      });
+      runtime.mockResolvedValueOnce(catalog("private"));
+      const pending = http("/api/web/v1/catalog");
+      await scopeStarted.promise;
+      try {
+        await service.request({ operation: "revoke", id });
+      } finally {
+        scope.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+      }
+      const response = await pending;
+      expect(response.status).toBe(401);
+      expect(response.json()).toEqual({ error: REMOTE_ERROR_CODES.accessEnded });
+    });
   });
 
   it.each(["succeeds", "becomes stale"])(

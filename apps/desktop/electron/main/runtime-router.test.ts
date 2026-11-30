@@ -1,6 +1,7 @@
 import { EventEmitter, once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CATALOG_SCOPE_PROOF_CAPABILITY,
   HISTORY_SEARCH_METHODS,
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
@@ -388,13 +389,13 @@ describe("RuntimeRouter session controls", () => {
     }
   });
 
-  it("negotiates catalog display and caller metadata independently", async () => {
+  it("negotiates catalog display, scope proof and caller metadata independently", async () => {
     const host = new Host();
     const router = new RuntimeRouter(host);
     await router.start();
     const request = { operation: "catalog", readerScope: "local" };
     const tagged = { ...request, catalogCaller: "ui-refresh" };
-    const params = { host: { request: tagged, catalogDisplay: true } };
+    const params = { host: { request: tagged, catalogDisplay: true, catalogProof: true } };
     const result = { sessions: [] };
     const received = vi.fn((_params: unknown) => result);
     const handle = host.handler;
@@ -410,7 +411,22 @@ describe("RuntimeRouter session controls", () => {
         expected: { host: { request, catalogDisplay: true } },
       },
       { capabilities: ["catalog-read-caller"], expected: { host: { request: tagged } } },
-      { capabilities: ["catalog-display-cache", "catalog-read-caller"], expected: params },
+      {
+        capabilities: [CATALOG_SCOPE_PROOF_CAPABILITY],
+        expected: { host: { request, catalogProof: true } },
+      },
+      {
+        capabilities: ["catalog-display-cache", CATALOG_SCOPE_PROOF_CAPABILITY],
+        expected: { host: { request, catalogDisplay: true, catalogProof: true } },
+      },
+      {
+        capabilities: [
+          "catalog-display-cache",
+          "catalog-read-caller",
+          CATALOG_SCOPE_PROOF_CAPABILITY,
+        ],
+        expected: params,
+      },
     ];
     for (const { capabilities, expected } of handshakes) {
       host.crash();
@@ -420,7 +436,7 @@ describe("RuntimeRouter session controls", () => {
       expect(received).toHaveBeenLastCalledWith(expected);
     }
     expect(received.mock.lastCall?.[0]).toBe(params);
-    expect(received).toHaveBeenCalledTimes(4);
+    expect(received).toHaveBeenCalledTimes(6);
     await router.stop();
   });
 

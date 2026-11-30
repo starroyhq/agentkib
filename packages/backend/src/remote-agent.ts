@@ -1,6 +1,7 @@
 import {
   isConversationReadStateMark,
   isPeerResponseDeclaration,
+  isPeerCatalogVersion,
   peerResponseCapabilities,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
@@ -8,7 +9,8 @@ import {
   REMOTE_FEATURE_VERSIONS,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
@@ -41,8 +43,19 @@ import type { SessionIndex } from "./session-index";
 import { retainIncompleteSessionSource } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
+import { exchangePeerAtKnownAddress } from "./remote-peer-address";
 import { projectPairedManagedSessions } from "./agents/codex/managed-session-catalog";
-import { catalogCheckouts } from "./git-checkouts";
+import {
+  CATALOG_CHECKOUT_TIMEOUT_MS,
+  catalogCheckoutInput,
+  readCatalogCheckoutWithinBudget,
+  type CatalogCheckoutWork,
+} from "./catalog-checkout-work";
+import {
+  readCatalogCheckoutFacts,
+  type CatalogCheckoutInput,
+  type CheckoutWorkspace,
+} from "./git-checkouts";
 import { projectCatalog } from "./sessions/scoped-catalog";
 import type { ConversationReadStates } from "./conversation-read-state";
 
@@ -77,8 +90,24 @@ type Config = {
   connections: Record<string, Connection>;
 };
 type PairingCode = { value: string; expires_at: number; attempts: number };
+type CatalogCheckoutEvidence = {
+  revision: string;
+  input: CatalogCheckoutInput;
+  fingerprint: string;
+  checkedAt: number;
+  refresh?: { done: Promise<void>; deadlineAt: number };
+};
 
 const codeTtl = 300;
+const LISTENER_CHECK_MS = 30_000;
+const LAST_SEEN_FLUSH_MS = 60_000;
+const catalogRowLimit = 20_000;
+const catalogCheckoutRecheckMs = 15_000;
+function catalogCheckoutFingerprint(facts: ReturnType<typeof readCatalogCheckoutFacts>): string {
+  return createHash("sha256")
+    .update(JSON.stringify([[...facts.workspaces], facts.sessions]))
+    .digest("hex");
+}
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -190,52 +219,55 @@ function localInterfaces() {
 export class RemoteAgent {
   readonly #identity: RemoteTlsIdentity;
   readonly #file: string;
-  #config: Config;
-  #restoreEnabled: boolean;
+  #config = defaultConfig();
   #code: PairingCode | null = null;
   #pending = new Map<string, Pending>();
   #discovered = new Map<string, { id: string; name: string; address: string }>();
   #mdns: { instance: Bonjour; browser: Browser; service: Service | null } | null = null;
   #listener: RemoteTlsListener | null = null;
+  #listenerWork?: Promise<void>;
+  #listenerMonitor?: ReturnType<typeof setInterval>;
+  #lastSeenTimer?: ReturnType<typeof setTimeout>;
   #closing?: Promise<void>;
   #generation = 0;
   #pairAttempts = new Map<string, symbol>();
   #stopped = false;
   #heartbeat = new Map<string, ReturnType<typeof setInterval>>();
+  #catalogCheckout?: CatalogCheckoutEvidence;
 
   constructor(
     directory: string,
     readonly store: BackendStore,
     readonly readers: SessionReaders,
     readonly index: SessionIndex,
-    readonly readStates: Pick<ConversationReadStates, "get" | "update" | "project"> | undefined,
+    readonly readStates:
+      | (Pick<ConversationReadStates, "get" | "update" | "project"> &
+          Partial<Pick<ConversationReadStates, "touchCatalogObservation">>)
+      | undefined,
     readonly scopeStamp: () => ScopeStamp,
+    readonly catalogRevision: () => number = () => 0,
+    readonly checkoutWork?: Pick<CatalogCheckoutWork, "read">,
   ) {
     const remoteDirectory = path.join(directory, "remote");
     mkdirSync(remoteDirectory, { recursive: true, mode: 0o700 });
     this.#file = path.join(remoteDirectory, "devices.json");
     this.#identity = loadRemoteTlsIdentity(directory);
-    this.#config = readConfig(this.#file);
-    this.#restoreEnabled = this.#config.enabled;
-    this.#config.enabled = false;
+    this.#updateConfig((config) => Object.assign(config, readConfig(this.#file)), "load");
   }
 
   async start(): Promise<void> {
-    this.#refreshMdns();
-    if (this.#restoreEnabled && this.#config.address) {
-      try {
-        await this.#configure(true, this.#config.address, this.#config.name);
-      } catch {
-        this.#config.enabled = false;
-        this.#persist(this.#config);
-      }
-    }
+    if (this.#stopped || this.#listenerMonitor) return;
+    this.#listenerMonitor = setInterval(() => this.#recoverListener(), LISTENER_CHECK_MS);
+    this.#listenerMonitor.unref();
+    await this.#recoverListener();
   }
 
   close(): Promise<void> {
     if (this.#stopped) return this.#closing ?? Promise.resolve();
     this.#stopped = true;
     this.#generation++;
+    clearInterval(this.#listenerMonitor);
+    this.#flushLastSeen();
     this.#pairAttempts.clear();
     for (const timer of this.#heartbeat.values()) clearInterval(timer);
     this.#heartbeat.clear();
@@ -246,7 +278,9 @@ export class RemoteAgent {
     this.#discovered.clear();
     const listener = this.#listener;
     this.#listener = null;
-    return (this.#closing = listener?.close() ?? Promise.resolve());
+    return (this.#closing = Promise.all([listener?.close(), this.#listenerWork]).then(
+      () => undefined,
+    ));
   }
 
   async request(value: unknown): Promise<unknown> {
@@ -267,7 +301,7 @@ export class RemoteAgent {
           validName(value.name),
         );
       case "generate-code": {
-        if (!this.#config.enabled) throw new Error("enable sharing first");
+        if (!this.#listener) throw new Error("enable sharing first");
         let n: number;
         do {
           n = randomBytes(4).readUInt32BE();
@@ -303,6 +337,43 @@ export class RemoteAgent {
 
   #now(): number {
     return Math.floor(Date.now() / 1000);
+  }
+
+  #updateConfig(
+    edit: (next: Config) => void,
+    write: "now" | "batch" | "load" | "best-effort" = "now",
+  ): void {
+    const next = structuredClone(this.#config);
+    edit(next);
+    if (write === "now" || write === "best-effort") {
+      try {
+        this.#persist(next);
+        clearTimeout(this.#lastSeenTimer);
+        this.#lastSeenTimer = undefined;
+      } catch (error) {
+        if (write === "now") throw error;
+        this.#scheduleLastSeen();
+      }
+    }
+    this.#config = next;
+    if (write === "batch") this.#scheduleLastSeen();
+  }
+
+  #scheduleLastSeen(): void {
+    if (this.#lastSeenTimer || this.#stopped) return;
+    this.#lastSeenTimer = setTimeout(() => this.#flushLastSeen(), LAST_SEEN_FLUSH_MS);
+    this.#lastSeenTimer.unref();
+  }
+
+  #flushLastSeen(): void {
+    if (!this.#lastSeenTimer) return;
+    clearTimeout(this.#lastSeenTimer);
+    this.#lastSeenTimer = undefined;
+    try {
+      this.#persist(this.#config);
+    } catch {
+      this.#scheduleLastSeen();
+    }
   }
   #persist(config: Config): void {
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
@@ -344,6 +415,7 @@ export class RemoteAgent {
         id: this.#identity.id,
         name: this.#config.name,
         enabled: this.#config.enabled,
+        listening: this.#listener !== null,
         address: this.#config.address,
       },
       interfaces: localInterfaces(),
@@ -355,48 +427,106 @@ export class RemoteAgent {
       pairing_expires_at: this.#code?.expires_at ?? null,
     };
   }
-  async #configure(enabled: boolean, address: string, name: string) {
-    const target = enabled ? privateAddress(address) : null;
-    if (target && !localInterfaces().some((item) => item.address === target.host))
-      throw new Error("select a local network interface");
-    const current = this.#config;
-    const same =
-      enabled && current.enabled && current.address === target!.address && this.#listener !== null;
-    const nextListener =
-      same || !target
-        ? null
-        : await listenRemoteAgent(
-            this.#identity,
-            target.address,
-            (peer, verify, request, signal, guardWrite) =>
-              this.#serveRequest(peer, verify, request, signal, guardWrite),
-          );
-    const next = {
-      ...current,
-      enabled,
-      name,
-      address: target
-        ? (nextListener?.address ?? current.address ?? target.address)
-        : current.address,
-    };
-    if (!enabled) next.address = current.address;
-    try {
-      this.#persist(next);
-    } catch (error) {
-      await nextListener?.close();
-      throw error;
-    }
-    if (!same) {
-      this.#generation++;
-      this.#code = null;
-      this.#pending.clear();
-      const old = this.#listener;
-      this.#listener = nextListener;
-      await old?.close();
-    }
-    this.#config = next;
+  #serializeListener<T>(operation: () => Promise<T>): Promise<T> {
+    const work = this.#listenerWork ? this.#listenerWork.then(operation) : operation();
+    const finished = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#listenerWork = finished;
+    void finished.then(() => {
+      if (this.#listenerWork === finished) this.#listenerWork = undefined;
+    });
+    return work;
+  }
+
+  async #bind(address: string): Promise<RemoteTlsListener> {
+    let listener: RemoteTlsListener | undefined;
+    listener = await listenRemoteAgent(
+      this.#identity,
+      address,
+      (peer, verify, request, signal, guard) => {
+        const assertListening = () => {
+          if (!listener || listener !== this.#listener || this.#stopped)
+            throw new Error("sharing-disabled");
+        };
+        assertListening();
+        guard?.(assertListening);
+        return this.#serveRequest(
+          peer,
+          verify,
+          request,
+          signal,
+          guard &&
+            ((authorize) => {
+              guard(() => {
+                assertListening();
+                authorize();
+              });
+            }),
+        );
+      },
+    );
+    return listener;
+  }
+
+  #replaceListener(listener: RemoteTlsListener | null): Promise<void> | undefined {
+    const old = this.#listener;
+    this.#listener = listener;
+    this.#generation++;
+    this.#code = null;
+    this.#pending.clear();
     this.#advertise();
-    return this.#status();
+    return old?.close();
+  }
+
+  #configure(enabled: boolean, address: string, name: string) {
+    return this.#serializeListener(async () => {
+      if (this.#stopped) throw new Error("remote service stopped");
+      const target = enabled ? privateAddress(address) : null;
+      if (target && !localInterfaces().some((item) => item.address === target.host))
+        throw new Error("select a local network interface");
+      const same = target?.address === this.#listener?.address;
+      const candidate = target && !same ? await this.#bind(target.address) : null;
+      try {
+        if (this.#stopped) throw new Error("remote service stopped");
+        if (candidate && !localInterfaces().some((item) => item.address === target?.host))
+          throw new Error("select a local network interface");
+        this.#updateConfig((config) => {
+          config.enabled = enabled;
+          config.name = name;
+          if (target) config.address = candidate?.address ?? target.address;
+        });
+      } catch (error) {
+        await candidate?.close();
+        throw error;
+      }
+      if (same) this.#advertise();
+      else await this.#replaceListener(candidate);
+      return this.#status();
+    });
+  }
+
+  async #recoverListener(): Promise<void> {
+    if (this.#stopped || this.#listenerWork) return;
+    await this.#serializeListener(async () => {
+      this.#refreshMdns();
+      const { enabled, address } = this.#config;
+      if (!enabled || !address) return;
+      const available = () =>
+        localInterfaces().some((item) => item.address === privateAddress(address).host);
+      try {
+        if (!available()) {
+          if (this.#listener) await this.#replaceListener(null);
+        } else if (!this.#listener) {
+          const listener = await this.#bind(address);
+          if (this.#stopped || !available()) await listener.close();
+          else await this.#replaceListener(listener);
+        }
+      } catch {
+        // Preserve the saved sharing intent so the next interface check can recover.
+      }
+    });
   }
 
   #refreshMdns(): void {
@@ -406,6 +536,7 @@ export class RemoteAgent {
     const browser = instance.find({ type: "agentkib", protocol: "tcp" });
     browser.on("up", (service) => this.#serviceUp(service));
     browser.on("down", (service) => this.#discovered.delete(service.fqdn));
+    browser.on("srv-update", (service) => this.#serviceUp(service));
     browser.on("txt-update", (service) => this.#serviceUp(service));
     this.#mdns = { instance, browser, service: null };
     browser.start();
@@ -416,7 +547,14 @@ export class RemoteAgent {
     const properties = service.txt;
     const id = properties && typeof properties.id === "string" ? properties.id : "";
     if (!/^[a-fA-F0-9]{64}$/.test(id) || id === this.#identity.id) return;
-    const address = service.addresses?.find(isPrivateHost);
+    const listenIp: unknown = properties.listenIp;
+    // Bonjour omits some interfaces from A records. The address is only a hint;
+    // the paired device certificate is still verified before saving it.
+    // Legacy announcements omitted the listener IP.
+    const address =
+      typeof listenIp === "string" && isIPv4(listenIp) && isPrivateHost(listenIp)
+        ? listenIp
+        : service.addresses?.find(isPrivateHost);
     if (!address || !Number.isInteger(service.port) || service.port < 1 || service.port > 65535)
       return;
     let name = "AgentKib";
@@ -433,8 +571,8 @@ export class RemoteAgent {
     if (!this.#mdns) return;
     this.#mdns.service?.stop();
     this.#mdns.service = null;
-    if (!this.#config.enabled || !this.#config.address) return;
-    const target = privateAddress(this.#config.address);
+    if (!this.#listener) return;
+    const target = privateAddress(this.#listener.address);
     const name = this.#identity.id.slice(0, 32);
     try {
       this.#mdns.service = this.#mdns.instance.publish({
@@ -443,7 +581,13 @@ export class RemoteAgent {
         protocol: "tcp",
         host: `${name}.local.`,
         port: target.port,
-        txt: { id: this.#identity.id, name: this.#config.name, version: "1" },
+        // Bonjour publishes all interface addresses and only detects SRV and TXT changes.
+        txt: {
+          id: this.#identity.id,
+          name: this.#config.name,
+          version: "1",
+          listenIp: target.host,
+        },
         disableIPv6: true,
       });
       this.#mdns.service.on("error", () => undefined);
@@ -458,16 +602,15 @@ export class RemoteAgent {
     if (operation === "approve") {
       if (Object.keys(this.#config.authorized).length >= 128)
         throw new Error("device limit reached");
-      const next = structuredClone(this.#config);
-      next.authorized[pending.device_id] = {
-        id: pending.device_id,
-        name: pending.name,
-        approved_at: this.#now(),
-        last_seen: null,
-        grant_id: pending.id,
-      };
-      this.#persist(next);
-      this.#config = next;
+      this.#updateConfig((config) => {
+        config.authorized[pending.device_id] = {
+          id: pending.device_id,
+          name: pending.name,
+          approved_at: this.#now(),
+          last_seen: null,
+          grant_id: pending.id,
+        };
+      });
     }
     pending.status = operation === "approve" ? "approved" : "rejected";
     this.#code = null;
@@ -475,10 +618,9 @@ export class RemoteAgent {
     return this.#status();
   }
   #revoke(id: string) {
-    const next = structuredClone(this.#config);
-    delete next.authorized[id];
-    this.#persist(next);
-    this.#config = next;
+    this.#updateConfig((config) => {
+      delete config.authorized[id];
+    });
     this.#listener?.disconnectPeer(id);
     this.#pending.forEach((item, key) => {
       if (item.device_id === id) this.#pending.delete(key);
@@ -506,8 +648,8 @@ export class RemoteAgent {
       !this.#config.connections[result.peerId]
     )
       throw new Error("host limit reached");
-    const next = structuredClone(this.#config);
-    next.connections[result.peerId] = {
+    if (this.#stopped) throw new Error("remote service stopped");
+    const connection = {
       id: result.peerId,
       name: validName(result.result.name),
       address,
@@ -515,8 +657,9 @@ export class RemoteAgent {
       last_seen: null,
       error: null,
     };
-    this.#persist(next);
-    this.#config = next;
+    this.#updateConfig((config) => {
+      config.connections[result.peerId] = connection;
+    });
     const heartbeat = this.#heartbeat.get(result.peerId);
     if (heartbeat) clearInterval(heartbeat);
     this.#heartbeat.delete(result.peerId);
@@ -553,54 +696,59 @@ export class RemoteAgent {
           record(response.result) &&
           ["approved", "rejected"].includes(String(response.result.status))
         ) {
-          const next = structuredClone(this.#config);
-          next.connections[peerId]!.status =
-            response.result.status === "approved" ? "online" : "rejected";
-          next.connections[peerId]!.error = null;
-          next.connections[peerId]!.last_seen = this.#now();
-          this.#persist(next);
-          this.#config = next;
-          if (response.result.status === "approved") this.#startHeartbeat(peerId);
+          const approved = response.result.status === "approved";
+          this.#updateConfig((config) => {
+            const entry = config.connections[peerId]!;
+            entry.status = approved ? "online" : "rejected";
+            entry.error = null;
+            entry.last_seen = this.#now();
+          });
+          if (approved) this.#startHeartbeat(peerId);
           return;
         }
       } catch (error) {
         if (!current()) return;
         if (error instanceof Error && error.message.includes("IDENTITY_CHANGED")) {
-          const next = structuredClone(this.#config);
-          if (next.connections[peerId]) {
-            next.connections[peerId]!.status = "identity-changed";
-            next.connections[peerId]!.error = "identity-changed";
-            this.#persist(next);
-            this.#config = next;
-          }
+          this.#updateConfig((config) => {
+            const entry = config.connections[peerId]!;
+            entry.status = "identity-changed";
+            entry.error = "identity-changed";
+          });
           return;
         }
         if (error instanceof Error && error.message.includes("PAIRING_INVALID")) {
-          const next = structuredClone(this.#config);
-          if (next.connections[peerId]) next.connections[peerId]!.status = "expired";
-          this.#persist(next);
-          this.#config = next;
+          this.#expirePairing(peerId);
           return;
         }
       }
       await new Promise((resolve) => setTimeout(resolve, 1500));
     }
     if (!current()) return;
-    const next = structuredClone(this.#config);
-    if (next.connections[peerId]?.status === "pending") {
-      next.connections[peerId]!.status = "expired";
-      this.#persist(next);
-      this.#config = next;
-    }
+    this.#expirePairing(peerId);
   }
+
+  #expirePairing(id: string) {
+    this.#updateConfig((config) => {
+      config.connections[id]!.status = "expired";
+    });
+  }
+
   #startHeartbeat(peerId: string) {
     if (this.#stopped || this.#heartbeat.has(peerId)) return;
-    const timer = setInterval(() => {
-      void this.#heartbeatPeer(peerId, timer);
-    }, 10_000);
+    let pending = false;
+    const check = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await this.#heartbeatPeer(peerId, timer);
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = setInterval(check, 10_000);
     timer.unref();
     this.#heartbeat.set(peerId, timer);
-    void this.#heartbeatPeer(peerId, timer);
+    void check();
   }
   async #heartbeatPeer(peerId: string, timer: ReturnType<typeof setInterval>) {
     const connection = this.#config.connections[peerId];
@@ -609,12 +757,13 @@ export class RemoteAgent {
       !this.#stopped &&
       generation === this.#generation &&
       this.#heartbeat.get(peerId) === timer &&
+      this.#config.connections[peerId]?.address === connection?.address &&
       ["online", "offline"].includes(this.#config.connections[peerId]?.status ?? "");
     if (!connection || !current()) return;
     try {
-      await exchangeRemotePeer(this.#identity, connection.address, peerId, { op: "heartbeat" });
+      const { address } = await this.#exchangePaired(connection, { op: "heartbeat" }, current);
       if (!current()) return;
-      this.#updateConnection(peerId, "online", null);
+      this.#updateConnection(peerId, "online", null, address);
     } catch (error) {
       if (!current()) return;
       const status = this.#errorStatus(error);
@@ -625,28 +774,35 @@ export class RemoteAgent {
       }
     }
   }
-  #updateConnection(id: string, status: string, error: string | null) {
+  #updateConnection(id: string, status: string, error: string | null, address?: string) {
     const current = this.#config.connections[id];
     if (!current) return;
-    const next = structuredClone(this.#config);
-    next.connections[id]!.status = status;
-    next.connections[id]!.error = error;
-    if (status === "online") next.connections[id]!.last_seen = this.#now();
-    this.#config = next;
-    try {
-      this.#persist(next);
-    } catch {}
+    const lastSeen = status === "online" ? this.#now() : current.last_seen;
+    const endpoint = address ?? current.address;
+    const changed =
+      status !== current.status || error !== current.error || endpoint !== current.address;
+    if (!changed && lastSeen === current.last_seen) return;
+    this.#updateConfig(
+      (config) => {
+        const entry = config.connections[id]!;
+        entry.status = status;
+        entry.error = error;
+        entry.address = endpoint;
+        entry.last_seen = lastSeen;
+      },
+      changed ? "best-effort" : "batch",
+    );
   }
+
   #disconnect(id: string, operation: "disconnect" | "remove") {
-    const next = structuredClone(this.#config);
-    if (operation === "remove") {
-      delete next.connections[id];
-    } else if (next.connections[id]) {
-      next.connections[id]!.status = "disconnected";
-      next.connections[id]!.error = null;
-    }
-    this.#persist(next);
-    this.#config = next;
+    this.#updateConfig((config) => {
+      const entry = config.connections[id];
+      if (operation === "remove") delete config.connections[id];
+      else if (entry) {
+        entry.status = "disconnected";
+        entry.error = null;
+      }
+    });
     const timer = this.#heartbeat.get(id);
     if (timer) clearInterval(timer);
     this.#heartbeat.delete(id);
@@ -654,6 +810,19 @@ export class RemoteAgent {
     this.#generation++;
     return this.#status();
   }
+
+  #exchangePaired(connection: Connection, body: Record<string, unknown>, current: () => boolean) {
+    const { id, address } = connection;
+    return exchangePeerAtKnownAddress({
+      id,
+      address,
+      discover: () => this.#discovered.values(),
+      isCurrent: current,
+      send: (target) => exchangeRemotePeer(this.#identity, target, id, body),
+      replayable: body.op !== "read-state-update",
+    });
+  }
+
   async #requestPeer(value: Record<string, unknown>) {
     const id = validText(value.id, "id");
     const connection = this.#config.connections[id];
@@ -687,16 +856,33 @@ export class RemoteAgent {
     }
     if ((body.op === "catalog" || body.op === "events") && isPeerResponseDeclaration(value.accepts))
       body.accepts = value.accepts;
+    if (
+      body.op === "catalog" &&
+      (value.ifCatalogVersion === null || isPeerCatalogVersion(value.ifCatalogVersion))
+    )
+      body.ifCatalogVersion = value.ifCatalogVersion;
     const generation = this.#generation;
+    const current = () => {
+      const latest = this.#config.connections[id];
+      return (
+        !this.#stopped &&
+        generation === this.#generation &&
+        latest?.address === connection.address &&
+        (latest.status === connection.status || ["online", "offline"].includes(latest.status))
+      );
+    };
     let result;
     try {
-      result = await exchangeRemotePeer(this.#identity, connection.address, id, body);
+      result = await this.#exchangePaired(connection, body, current);
     } catch (error) {
-      if (this.#stopped || generation !== this.#generation) throw new Error("REMOTE_DISCONNECTED");
+      if (!current()) throw new Error("REMOTE_DISCONNECTED");
       if (
         error instanceof Error &&
         (/^REMOTE_READ_STATE_(CONFLICT|UNAVAILABLE|UNSUPPORTED)$/.test(error.message) ||
-          (value.operation === "events" && sessionHistoryReadReason(error.message)))
+          (value.operation === "events" && sessionHistoryReadReason(error.message)) ||
+          (value.operation === "catalog" &&
+            (error.message === "REMOTE_CATALOG_TOO_LARGE" ||
+              error.message === REMOTE_ERROR_CODES.catalogStaleDetail)))
       )
         throw error;
       const status = this.#errorStatus(error);
@@ -708,10 +894,10 @@ export class RemoteAgent {
       }
       throw error;
     }
-    if (this.#stopped || generation !== this.#generation) throw new Error("REMOTE_DISCONNECTED");
-    this.#updateConnection(id, "online", null);
+    if (!current()) throw new Error("REMOTE_DISCONNECTED");
+    this.#updateConnection(id, "online", null, result.address);
     this.#startHeartbeat(id);
-    return value.operation === "connect" ? this.#status() : result.result;
+    return value.operation === "connect" ? this.#status() : result.response.result;
   }
   #errorStatus(error: unknown) {
     const code = error instanceof Error ? error.message : "REMOTE_OFFLINE";
@@ -806,9 +992,32 @@ export class RemoteAgent {
     guardWrite?.(authorize);
     if (op === "catalog") {
       const { agents } = peerResponseCapabilities(request.accepts);
+      const previous = request.ifCatalogVersion;
+      const legacyCatalogResponse = previous !== null && !isPeerCatalogVersion(previous);
+      const catalogVersion = () => this.#catalogVersion(peerId, device.grant_id, agents);
+      let checkoutDeadline: number | undefined;
+      if (isPeerCatalogVersion(previous) && previous === catalogVersion()) {
+        const refresh = this.#refreshCatalogCheckout();
+        if (refresh) {
+          checkoutDeadline = refresh.deadlineAt;
+          await refresh.done;
+          authorize();
+        }
+        if (previous === catalogVersion()) {
+          guardWrite?.(() => {
+            authorize();
+            if (previous !== catalogVersion())
+              throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
+          });
+          this.readStates?.touchCatalogObservation?.();
+          this.#touchDevice(peerId);
+          return { notModified: true, catalogVersion: previous };
+        }
+      }
       // A directory assembled across ownership changes may carry an old workspace ID.
       for (let attempt = 0; attempt < 2; attempt++) {
         const stamp = this.scopeStamp();
+        const revision = this.#catalogRevisionKey();
         const current = () => {
           authorize();
           return this.#sameScope(stamp);
@@ -816,22 +1025,36 @@ export class RemoteAgent {
         guardWrite?.(() => {
           if (!current()) throw new RemotePeerScopeError("request-failed");
         });
-        let catalog;
+        let assembled;
         try {
-          catalog = await this.#catalog();
+          assembled = await this.#catalog(checkoutDeadline);
         } catch (error) {
           if (current()) throw error;
           continue;
         }
         if (!current()) continue;
         this.#touchDevice(peerId);
+        const { catalog, input, facts, checkedAt, ownershipComplete } = assembled;
         const registrations = this.store.workspaces.registrations();
         const workspaces = new Set(registrations.map(({ id }) => id));
         const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
+        const version =
+          !legacyCatalogResponse &&
+          ownershipComplete &&
+          input &&
+          facts &&
+          input.workspaces.length <= catalogRowLimit &&
+          input.directories.length <= catalogRowLimit &&
+          revision === this.#catalogRevisionKey() &&
+          this.#recordCatalogCheckout(revision, input, facts, checkedAt)
+            ? catalogVersion()
+            : undefined;
+        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
           ...(catalog.sourceIssues && { sourceIssues: projected.sourceIssues ?? [] }),
+          ...(version && { catalogVersion: version }),
         };
       }
       throw new RemotePeerScopeError("request-failed");
@@ -888,6 +1111,69 @@ export class RemoteAgent {
     this.#touchDevice(peerId);
     return output;
   }
+  #catalogVersion(peerId: string, grant: string, agents: ReadonlySet<string>) {
+    const checkout = this.#catalogCheckout;
+    if (!checkout || checkout.revision !== this.#catalogRevisionKey()) return;
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          checkout.revision,
+          checkout.fingerprint,
+          peerId,
+          grant,
+          [...agents].sort(),
+        ]),
+      )
+      .digest("hex");
+  }
+  #catalogRevisionKey(): string {
+    return JSON.stringify([
+      this.scopeStamp(),
+      this.index.generation().toString(),
+      this.catalogRevision(),
+    ]);
+  }
+  #readCatalogCheckout(input: CatalogCheckoutInput, deadlineAt: number) {
+    return readCatalogCheckoutWithinBudget(
+      input,
+      this.checkoutWork?.read.bind(this.checkoutWork) ?? readCatalogCheckoutFacts,
+      deadlineAt,
+    );
+  }
+  #recordCatalogCheckout(
+    revision: string,
+    input: CatalogCheckoutInput,
+    facts: ReturnType<typeof readCatalogCheckoutFacts>,
+    checkedAt: number,
+  ): boolean {
+    const fingerprint = catalogCheckoutFingerprint(facts);
+    const current = this.#catalogCheckout;
+    if (current?.revision === revision && current.checkedAt > checkedAt)
+      return current.fingerprint === fingerprint;
+    this.#catalogCheckout = { revision, input, fingerprint, checkedAt };
+    return true;
+  }
+  #refreshCatalogCheckout() {
+    const evidence = this.#catalogCheckout;
+    const checkedAt = performance.now();
+    if (!evidence || checkedAt - evidence.checkedAt < catalogCheckoutRecheckMs) return;
+    // The time limit controls only when to check Git. It never changes the token by itself.
+    if (!evidence.refresh) {
+      const deadlineAt = Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+      const done = this.#readCatalogCheckout({ ...evidence.input, fresh: true }, deadlineAt)
+        .then((facts) => {
+          if (this.#catalogCheckout !== evidence) return;
+          if (facts)
+            this.#recordCatalogCheckout(evidence.revision, evidence.input, facts, checkedAt);
+          else this.#catalogCheckout = undefined;
+        })
+        .finally(() => {
+          evidence.refresh = undefined;
+        });
+      evidence.refresh = { done, deadlineAt };
+    }
+    return evidence.refresh;
+  }
   #sameScope(stamp: ScopeStamp): boolean {
     const current = this.scopeStamp();
     return (
@@ -919,13 +1205,13 @@ export class RemoteAgent {
     return history && scope?.availability !== "readable" ? undefined : scope;
   }
   async #indexedSessions(workspaceIds: string[]) {
-    let sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
+    const sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
     for (const id of workspaceIds) {
       sessions.push(...(await this.index.read(id)));
-      if (sessions.length > 20_000) throw new Error("response-too-large");
+      if (sessions.length > catalogRowLimit) throw new Error("response-too-large");
     }
     try {
-      sessions = await projectPairedManagedSessions(
+      return await projectPairedManagedSessions(
         this.store,
         this.readers,
         path.dirname(path.dirname(this.#file)),
@@ -935,47 +1221,67 @@ export class RemoteAgent {
       // Ownership enrichment is optional. Never log native/ledger paths or IDs,
       // and retain the untouched native catalog when ownership cannot be proved.
       console.warn("Managed session catalog projection unavailable");
+      return { sessions, complete: false };
     }
-    return sessions;
   }
-  async #catalog() {
-    const workspaces = this.store.listWorkspaces() as Array<Record<string, unknown>>;
-    const indexed = await this.#indexedSessions(
-      workspaces.map((workspace) => String(workspace.id)),
+  async #catalog(checkoutDeadline?: number) {
+    const pendingWorkspaces = this.store.listWorkspaces() as Array<
+      CheckoutWorkspace & Record<string, unknown>
+    >;
+    const { sessions: indexed, complete: ownershipComplete } = await this.#indexedSessions(
+      pendingWorkspaces.map(({ id }) => id),
     );
     const registered = new Set(this.store.workspaces.registrations().map(({ id }) => id));
+    const workspaces = pendingWorkspaces.filter(({ id }) => registered.has(id));
     const sessions = indexed.filter((session) => registered.has(session.workspace_id));
-    const checkouts = catalogCheckouts(this.store, this.readers.env);
-    const sources = this.index.catalogSources(
-      workspaces.map((workspace) => String(workspace.id)).filter((id) => registered.has(id)),
-    );
+    const deadlineAt = checkoutDeadline ?? Date.now() + CATALOG_CHECKOUT_TIMEOUT_MS;
+    const checkedAt = performance.now();
+    const input =
+      Date.now() < deadlineAt
+        ? catalogCheckoutInput(
+            this.store,
+            this.readers.env,
+            workspaces.map(({ id, path, repository_group_id }) => ({
+              id,
+              path,
+              repository_group_id,
+            })),
+            sessions,
+          )
+        : undefined;
+    const facts = input && (await this.#readCatalogCheckout(input, deadlineAt));
+    const sources = this.index.catalogSources(workspaces.map(({ id }) => id));
     const incompleteSources = sources.flatMap(({ reasons, workspaceId, agent }) =>
       reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
     );
     const sourceIssues = projectCatalogSourceIssues(sources, registered);
-    return {
+    const catalog = {
       complete: incompleteSources.length === 0,
       incompleteSources,
       ...(this.readStates
         ? { readStateMarkVersion: REMOTE_FEATURE_VERSIONS.readStateMarkVersion }
         : {}),
       ...(sourceIssues.length ? { sourceIssues } : {}),
-      workspaces: checkouts.workspaces(
-        workspaces
-          .filter((workspace) => registered.has(String(workspace.id)))
-          .map((workspace) => ({
-            id: workspace.id,
-            path: workspace.path,
-            name: workspace.name,
-            status: workspace.status,
-            asset_count: workspace.asset_count,
-            warning_count: workspace.warning_count,
-            last_active_at: workspace.last_active_at,
-            last_scanned_at: workspace.last_scanned_at,
-          })),
-      ),
-      sessions: checkouts.sessions(this.readStates?.project(sessions, "local") ?? sessions),
+      workspaces: workspaces.map((workspace) => {
+        const checkout = facts?.workspaces.get(workspace.id);
+        return {
+          id: workspace.id,
+          path: workspace.path,
+          name: workspace.name,
+          status: workspace.status,
+          asset_count: workspace.asset_count,
+          warning_count: workspace.warning_count,
+          last_active_at: workspace.last_active_at,
+          last_scanned_at: workspace.last_scanned_at,
+          ...(checkout && { checkout }),
+        };
+      }),
+      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
+        const worktree = facts?.sessions[index];
+        return worktree ? { ...row, worktree } : row;
+      }),
     };
+    return { catalog, input, facts, checkedAt, ownershipComplete };
   }
   #prepareReadState(request: Record<string, unknown>, sessionId: string, update: boolean) {
     const states = this.readStates;
@@ -1019,13 +1325,11 @@ export class RemoteAgent {
     };
   }
   #touchDevice(id: string) {
-    const next = structuredClone(this.#config);
-    const device = next.authorized[id];
-    if (!device) return;
-    device.last_seen = this.#now();
-    try {
-      this.#persist(next);
-      this.#config = next;
-    } catch {}
+    const now = this.#now();
+    const device = this.#config.authorized[id];
+    if (!device || device.last_seen === now) return;
+    this.#updateConfig((config) => {
+      config.authorized[id]!.last_seen = now;
+    }, "batch");
   }
 }

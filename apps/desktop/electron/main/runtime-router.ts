@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { CATALOG_SCOPE_PROOF_CAPABILITY } from "@agentkib/runtime-protocol";
 import { LOCAL_RUNTIME_PRESENCE } from "@agentkib/backend/local-runtime-ipc";
 import {
   BACKEND_INITIALIZE,
@@ -64,17 +65,22 @@ function withoutCatalogCaller(params: unknown): unknown {
 }
 
 /** Legacy shared backends reject new keys in the host envelope. */
-function withoutCatalogDisplay(params: unknown): unknown {
+function supportedCatalogRequest(params: unknown, capabilities: readonly string[]): unknown {
   if (!params || typeof params !== "object" || !("host" in params)) return params;
   const { host } = params;
-  if (
-    !host ||
-    typeof host !== "object" ||
-    !("catalogDisplay" in host) ||
-    host.catalogDisplay !== true
-  )
-    return params;
-  const { catalogDisplay: _display, ...request } = host;
+  if (!host || typeof host !== "object") return params;
+  const display =
+    "catalogDisplay" in host &&
+    host.catalogDisplay === true &&
+    !capabilities.includes("catalog-display-cache");
+  const proof =
+    "catalogProof" in host &&
+    host.catalogProof === true &&
+    !capabilities.includes(CATALOG_SCOPE_PROOF_CAPABILITY);
+  if (!display && !proof) return params;
+  const request = { ...host } as Record<string, unknown>;
+  if (display) delete request.catalogDisplay;
+  if (proof) delete request.catalogProof;
   return { ...params, host: request };
 }
 
@@ -232,13 +238,11 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
     if (method === RUNTIME_METHODS.controlReceipt)
       return this.typescript.request<TResult>(method, params);
     if (method === RUNTIME_METHODS.sessionRequest) {
-      const capabilities = this.#typescriptHandshake?.capabilities;
-      const displayParams = capabilities?.includes("catalog-display-cache")
-        ? params
-        : withoutCatalogDisplay(params);
-      const backendParams = capabilities?.includes("catalog-read-caller")
-        ? displayParams
-        : withoutCatalogCaller(displayParams);
+      const capabilities = this.#typescriptHandshake?.capabilities ?? [];
+      const supported = supportedCatalogRequest(params, capabilities);
+      const backendParams = capabilities.includes("catalog-read-caller")
+        ? supported
+        : withoutCatalogCaller(supported);
       return this.typescript.request<TResult>(method, backendParams);
     }
 

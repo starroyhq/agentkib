@@ -10,6 +10,7 @@ import {
   catalogIncompletePhrase,
   dshCachedHistoryPhrase,
   historyAccessScope,
+  presentCatalogNotUpdated,
   presentCatalogReadError,
   presentCatalogSourceReason,
   presentHistoryFailure,
@@ -201,6 +202,19 @@ describe("reason-code presentation", () => {
     });
     expect(catalogIncompletePhrase("zh-CN")).toBe("会话目录未完整读取");
   });
+
+  it.each([
+    ["zh-CN", "目录未更新", "重试"],
+    ["zh-Hant", "目錄未更新", "重試"],
+    ["en-US", "Catalog not updated", "Retry"],
+    ["ja-JP", "一覧未更新", "再試行"],
+  ] as const)(
+    "uses a short retained-directory status and retry label in %s",
+    (locale, phrase, actionLabel) => {
+      expect(presentCatalogNotUpdated(locale)).toEqual({ phrase, action: "retry", actionLabel });
+      expect(catalogIncompletePhrase(locale)).not.toBe(phrase);
+    },
+  );
 
   it("maps catalog read errors including rate_limited and response_too_large", () => {
     expect(presentCatalogReadError(new ApiError(504, "outcome_unknown"), "zh-CN")).toEqual({

@@ -4,7 +4,12 @@ import {
   parseRemoteCatalog as parseCatalog037,
   parseRemoteEvents as parseEvents037,
 } from "../../../test/fixtures/remote-payload-v0.37";
-import { parseRemoteCatalog, parseRemoteEvents, parseRemoteReadState } from "./remote-payload";
+import {
+  parseRemoteCatalog,
+  parseRemoteCatalogResponse,
+  parseRemoteEvents,
+  parseRemoteReadState,
+} from "./remote-payload";
 
 const workspace = { id: "w", name: "Demo", path: "/projects/demo" };
 const session = {
@@ -21,7 +26,33 @@ const event = {
   attachment_count: 0,
   truncated: false,
 };
+const catalogVersion = "ab".repeat(32);
 describe("remote payload validation", () => {
+  it("parses flat directories with and without a supported version", () => {
+    const directory = { workspaces: [workspace], sessions: [session] };
+    expect(parseRemoteCatalogResponse(directory)).toEqual(parseRemoteCatalog(directory));
+    expect(parseRemoteCatalogResponse({ ...directory, catalogVersion })).toMatchObject({
+      catalogVersion,
+    });
+    expect(parseRemoteCatalogResponse({ ...directory, catalogVersion: "wrong" })).not.toMatchObject(
+      { catalogVersion: "wrong" },
+    );
+  });
+
+  it("parses a valid unchanged response", () => {
+    const response = { notModified: true, catalogVersion };
+    expect(parseRemoteCatalogResponse(response)).toEqual(response);
+  });
+
+  it.each([
+    { notModified: true },
+    { notModified: true, catalogVersion: "wrong" },
+    { notModified: true, catalogVersion, workspaces: [], sessions: [] },
+    { notModified: false, catalogVersion, workspaces: [], sessions: [] },
+  ])("rejects malformed unchanged responses %j", (response) => {
+    expect(() => parseRemoteCatalogResponse(response)).toThrow("REMOTE_INVALID_RESPONSE");
+  });
+
   it("keeps valid git worktree facts and drops malformed ones without rejecting the catalog", () => {
     const checkout = {
       repository_group_id: "repo",

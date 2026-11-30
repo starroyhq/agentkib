@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { localPreviewLabel, type LocalPreviewTarget } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
@@ -13,11 +13,28 @@ import {
 /** Pages served on this computer, shown directly: the desktop app runs where the server runs. */
 export function LivePreview({ page, live, locale }: LivePreviewProps) {
   const copy = livePreviewCopy(locale);
-  const [target, setTarget] = useState<LocalPreviewTarget>();
+  const [selected, setSelected] = useState<{ target: LocalPreviewTarget; frameUrl: string }>();
   const [address, setAddress] = useState("");
   const [invalid, setInvalid] = useState(false);
   const [revision, setRevision] = useState(0);
-  if (target)
+  const opening = useRef(0);
+  const open = (target: LocalPreviewTarget) => {
+    if (location.protocol !== "app:") {
+      setSelected({ target, frameUrl: target.url });
+      return;
+    }
+    const attempt = ++opening.current;
+    void api.prepareLivePreview(target.url).then(
+      (frameUrl) => {
+        if (attempt === opening.current) setSelected({ target, frameUrl });
+      },
+      () => {
+        if (attempt === opening.current) setInvalid(true);
+      },
+    );
+  };
+  if (selected) {
+    const { target, frameUrl } = selected;
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex shrink-0 items-center gap-1 border-b border-border/60 px-2 py-1">
@@ -27,7 +44,7 @@ export function LivePreview({ page, live, locale }: LivePreviewProps) {
             className="size-8 shrink-0 rounded-md text-muted-foreground"
             aria-label={copy.back}
             title={copy.back}
-            onClick={() => setTarget(undefined)}
+            onClick={() => setSelected(undefined)}
           >
             <ArrowLeft className="size-4" aria-hidden="true" />
           </Button>
@@ -51,7 +68,7 @@ export function LivePreview({ page, live, locale }: LivePreviewProps) {
         <LivePreviewFrame
           key={revision}
           title={copy.frame}
-          url={target.url}
+          url={frameUrl}
           openingLabel={copy.opening}
           timeoutHint={copy.blank}
           retryLabel={copy.reload}
@@ -59,6 +76,7 @@ export function LivePreview({ page, live, locale }: LivePreviewProps) {
         />
       </div>
     );
+  }
   return (
     <LivePreviewPicker
       locale={locale}
@@ -69,7 +87,7 @@ export function LivePreview({ page, live, locale }: LivePreviewProps) {
       invalid={invalid}
       onAddressChange={setAddress}
       onInvalidChange={setInvalid}
-      onOpen={setTarget}
+      onOpen={open}
     />
   );
 }

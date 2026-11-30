@@ -3,36 +3,37 @@ import type {
   OnHeadersReceivedListenerDetails,
   Session,
   WebContents,
+  WebFrameMain,
 } from "electron";
-
-/** Where the conversation's web preview frames pages directly (renderer live-preview.tsx). */
-export const LOCAL_PREVIEW_FRAME_SOURCES = "http://localhost:* https://localhost:*";
 
 type FrameResponseDetails = Pick<
   OnHeadersReceivedListenerDetails,
   "url" | "resourceType" | "frame" | "webContents" | "responseHeaders"
 >;
+type AllowsFrame = (parent: WebFrameMain, destination: URL) => boolean;
 
 /**
  * Many local servers forbid framing by default (Django and Rails send X-Frame-Options). The web
- * preview still shows them, but only a localhost document framed directly by the main window:
- * frames inside that page keep their protection.
+ * preview can show the selected origin. Frames inside the page keep their own protection.
  */
 export function allowLocalPreviewFraming(
   session: Pick<Session, "webRequest">,
   isPreviewWindow: (contents: WebContents) => boolean,
+  allowsFrame: AllowsFrame,
 ): void {
   // Electron allows one listener per event: this is the session's only onHeadersReceived.
   // An unspecified port in these patterns matches every port.
   session.webRequest.onHeadersReceived(
     { urls: ["http://localhost/*", "https://localhost/*"] },
-    (details, callback) => callback(localPreviewFrameResponse(details, isPreviewWindow)),
+    (details, callback) =>
+      callback(localPreviewFrameResponse(details, isPreviewWindow, allowsFrame)),
   );
 }
 
 export function localPreviewFrameResponse(
   details: FrameResponseDetails,
   isPreviewWindow: (contents: WebContents) => boolean,
+  allowsFrame: AllowsFrame,
 ): HeadersReceivedResponse {
   // details.frame is the frame receiving the document.
   const parent = details.frame?.parent;
@@ -40,12 +41,13 @@ export function localPreviewFrameResponse(
     details.resourceType !== "subFrame" ||
     !details.responseHeaders ||
     !parent ||
-    parent.parent ||
     !details.webContents ||
     !isPreviewWindow(details.webContents) ||
-    hostname(details.url) !== "localhost"
+    !URL.canParse(details.url)
   )
     return {};
+  const destination = new URL(details.url);
+  if (destination.hostname !== "localhost" || !allowsFrame(parent, destination)) return {};
   const responseHeaders = framableHeaders(details.responseHeaders);
   return responseHeaders ? { responseHeaders } : {};
 }
@@ -95,12 +97,4 @@ export function withoutFrameAncestors(value: string): string {
     )
     .filter((policy) => policy.replaceAll(";", "").trim())
     .join(", ");
-}
-
-function hostname(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "";
-  }
 }

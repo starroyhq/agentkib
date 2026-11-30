@@ -196,7 +196,7 @@ describe("peer TLS transport limits", () => {
     const drained = Promise.withResolvers<void>();
     const active = new Set<AbortSignal>();
     const limit = 16;
-    const handle = vi.fn<RemoteTlsRequestHandler>(async (_id, _verification, _request, signal) => {
+    const handle = vi.fn<RemoteTlsRequestHandler>(async (_id, _request, signal) => {
       active.add(signal);
       signal.addEventListener(
         "abort",

@@ -42,7 +42,11 @@ function recordBinding(record: ClaudeRecord) {
   ]);
 }
 
-async function isNativeTranscriptPath(record: ClaudeRecord, transcript: string) {
+async function isNativeTranscriptPath(
+  record: ClaudeRecord,
+  transcript: string,
+  checkBudget: () => void,
+) {
   const projects = path.join(record.home, "projects");
   const relative = path.relative(projects, transcript);
   const parts = relative.split(path.sep);
@@ -53,7 +57,10 @@ async function isNativeTranscriptPath(record: ClaudeRecord, transcript: string) 
     path.basename(transcript).toLowerCase() !== `${record.nativeId.toLowerCase()}.jsonl`
   )
     return false;
-  const [root, file] = await Promise.all([realpath(projects), realpath(transcript)]);
+  const root = await realpath(projects);
+  checkBudget();
+  const file = await realpath(transcript);
+  checkBudget();
   return lexicalPathIdentity(path.resolve(root, relative)) === lexicalPathIdentity(file);
 }
 
@@ -281,7 +288,7 @@ export class ClaudeHandoverModelObservation {
     const previous = this.#versions.get(key);
     if (previous && sameClaudeTranscript(previous, version)) return { version, model: undefined };
 
-    const source = await isNativeTranscriptPath(record, transcript);
+    const source = await isNativeTranscriptPath(record, transcript, checkBudget);
     checkBudget();
     if (!source) return;
     const proof = await verifyClaudeManagedCompletionModel(
@@ -296,7 +303,7 @@ export class ClaudeHandoverModelObservation {
     );
     checkBudget();
     if (!proof || !sameClaudeTranscript(version, proof.version)) return;
-    const stillSource = await isNativeTranscriptPath(record, transcript);
+    const stillSource = await isNativeTranscriptPath(record, transcript, checkBudget);
     checkBudget();
     if (!stillSource) return;
     const current = await lstat(transcript, { bigint: true });

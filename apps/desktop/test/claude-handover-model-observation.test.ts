@@ -284,6 +284,21 @@ it.each(["initial stat", "realpath", "final stat"] as const)(
   },
 );
 
+it("does not leave a sibling path lookup in flight after a failed root lookup", async () => {
+  const { observe, record, transcript } = fixture();
+  const resolvePath = vi.mocked(fs.realpath);
+  const realpath = resolvePath.getMockImplementation()!;
+  const projects = path.join(record.home, "projects");
+  resolvePath.mockImplementation((async (file, options) => {
+    if (file === projects) throw new Error("projects temporarily unavailable");
+    return realpath(file, options);
+  }) as typeof fs.realpath);
+
+  await expect(observe()).resolves.toBe(false);
+  expect(resolvePath.mock.calls).toEqual([[projects]]);
+  expect(resolvePath.mock.calls.some(([file]) => file === transcript)).toBe(false);
+});
+
 it("backs off and retries a transient failure on an unchanged proved transcript", async () => {
   const { observe, reply, line, transcript, confirm, publish } = fixture();
   appendFileSync(transcript, line(reply));

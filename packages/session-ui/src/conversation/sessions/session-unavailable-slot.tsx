@@ -166,8 +166,8 @@ export function SessionUnavailableSlot({
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
   const usageLimitPause =
     !schedule?.requiresReconcile &&
-    (schedule?.reason === "usage-limit" ||
-      (selectedLive?.status === "idle" && selectedLive.usageLimit?.continueAt != null));
+    selectedLive?.status === "idle" &&
+    selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
   const queuePaused = schedule?.paused === true && !usageLimitPause;

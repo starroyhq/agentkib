@@ -619,9 +619,14 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
   });
 
-  it.each([false, true])(
-    "hides the quota-only queue pause and keeps a real reconciliation hold (%s)",
-    (requiresReconcile) => {
+  it.each([
+    { scheduled: true, requiresReconcile: false },
+    { scheduled: true, requiresReconcile: true },
+    { scheduled: false, requiresReconcile: false },
+  ])(
+    "shows queue recovery when needed during a quota pause ($scheduled, $requiresReconcile)",
+    async ({ scheduled, requiresReconcile }) => {
+      const runSessionAction = vi.fn(async () => ({ resumed: true }));
       render(
         <SessionUnavailableSlot
           sessionId="s-1"
@@ -634,18 +639,40 @@ describe("SessionUnavailableSlot (Slot B)", () => {
               revision: 3,
               ...(requiresReconcile ? { requiresReconcile: true } : {}),
             },
+            usageLimit: {
+              agent: "claude-code",
+              message: "Usage limit",
+              kind: "weekly",
+              scope: null,
+              resetsAt: Date.now() - 60_000,
+              continueAt: scheduled ? Date.now() + 60_000 : null,
+              manual: scheduled ? null : "off",
+              autoContinues: 0,
+            },
           })}
-          capabilities={baseCaps()}
+          capabilities={baseCaps({ features: { "queue-resume": { available: true } } })}
           client={{} as unknown as WebClient}
           online
           controlReady
           busy={false}
           locale="zh-CN"
+          runSessionAction={runSessionAction}
           refresh={async () => undefined}
         />,
       );
-      if (requiresReconcile) expect(screen.getByText("排队已暂停")).toBeVisible();
-      else expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      if (scheduled && !requiresReconcile) {
+        expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+        return;
+      }
+      expect(screen.getByText("排队已暂停")).toBeVisible();
+      const resume = screen.getByRole("button", { name: "恢复" });
+      if (requiresReconcile) {
+        expect(resume).toBeDisabled();
+        return;
+      }
+      expect(resume).toBeEnabled();
+      fireEvent.click(resume);
+      await waitFor(() => expect(runSessionAction).toHaveBeenCalledOnce());
     },
   );
 

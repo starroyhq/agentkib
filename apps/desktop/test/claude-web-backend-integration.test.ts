@@ -3190,6 +3190,47 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("worker_send steers the observed turn after its revision advances", async () => {
+      const { sessionId, nativeId } = await terminalSession();
+      const { local, post } = await connectTerminal(sessionId, nativeId);
+      const worker = await create();
+      await post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+      expect((await local("lead-assign-workers", { workers: [worker] })).lead.workers).toHaveLength(
+        1,
+      );
+      writeFileSync(modeFile, "hold-stream");
+      expect((await send(worker)).status).toBe(200);
+      const active = await live(worker);
+      expect(active).toMatchObject({ status: "running", turnId: expect.any(String) });
+      const read = ClaudeSessionProvider.prototype.native;
+      const observed = vi
+        .spyOn(ClaudeSessionProvider.prototype, "native")
+        .mockImplementation(async function (this: ClaudeSessionProvider, fields) {
+          const result = await read.call(this, fields);
+          return fields.operation === "live" && fields.sessionId === worker
+            ? { ...(result as Record<string, unknown>), revision: active.revision - 1 }
+            : result;
+        });
+      try {
+        expect(
+          JSON.parse(
+            (
+              await post("/v1/lead-call", {
+                name: "worker_send",
+                input: { worker: "worker-1", mode: "steer", text: "Join this turn" },
+              })
+            ).text,
+          ),
+        ).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      } finally {
+        observed.mockRestore();
+      }
+      expect(frames().filter((frame) => frame.type === "user")).toMatchObject([
+        { uuid: active.turnId },
+        { priority: "next", message: { content: "Join this turn" } },
+      ]);
+    });
+
     it("keeps goal completion pending until a bound MCP report and native success both exist", async () => {
       const sessionId = await create();
       expect(
@@ -3739,6 +3780,63 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           sessionNotifications = undefined;
           await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
         }
+      },
+    );
+
+    it.each(["desktop", "paired HTTP"])(
+      "steers an advancing Claude turn exactly once via %s",
+      async (channel) => {
+        writeFileSync(modeFile, "hold-stream");
+        const sessionId = await create();
+        const before = await live(sessionId);
+        expect((await send(sessionId)).status).toBe(200);
+        const current = await live(sessionId);
+        expect(current).toMatchObject({ status: "running", turnId: expect.any(String) });
+        expect(current.revision).toBeGreaterThan(before.revision);
+        const request = (body: Record<string, unknown>) =>
+          channel === "desktop"
+            ? service.localRequest("/managed/action", body)
+            : http("/managed/action", body);
+        const resourcesRoute = `/managed/resources?sessionId=${sessionId}`;
+        const resources =
+          channel === "desktop"
+            ? await service.localRequest(resourcesRoute)
+            : await http(resourcesRoute);
+        expect(resources.status).toBe(200);
+        const file = (
+          resources.body as { resources: { id: string; name: string }[] }
+        ).resources.find((item: { name: string }) => item.name === "notes.txt");
+        expect(file).toBeDefined();
+        const body = {
+          operation: "steer",
+          agent: "claude-code",
+          sessionId,
+          bootId,
+          requestId: randomUUID(),
+          expectedRevision: before.revision,
+          turnId: current.turnId,
+          text: "Join the observed turn",
+          resourceIds: [file!.id],
+        };
+        const refused = { status: 409, body: { controlOutcome: "not-dispatched" } };
+        expect(await request({ ...body, turnId: randomUUID() })).toMatchObject(refused);
+        expect(await request({ ...body, expectedRevision: current.revision + 1000 })).toMatchObject(
+          refused,
+        );
+        const accepted = await request(body);
+        expect(accepted).toMatchObject({
+          status: 200,
+          body: { accepted: true, requestId: body.requestId },
+        });
+        expect(await request(body)).toMatchObject({
+          status: 200,
+          body: { accepted: true, requestId: body.requestId },
+        });
+        expect(
+          frames()
+            .filter((frame) => frame.type === "user")
+            .map((frame) => frame.uuid),
+        ).toEqual([current.turnId, body.requestId]);
       },
     );
 

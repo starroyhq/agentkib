@@ -4022,7 +4022,7 @@ export class WebAccessService {
     sessionId: string,
     hash: string,
     value: unknown,
-    expectedRevision: unknown,
+    expectedRevision: number | { minimum: number },
     reserved = false,
     draftAgent?: ManagedAgent,
   ) {
@@ -4044,7 +4044,11 @@ export class WebAccessService {
       undefined,
       reserved,
     );
-    if (response.revision !== expectedRevision)
+    if (
+      typeof expectedRevision === "number"
+        ? response.revision !== expectedRevision
+        : response.revision < expectedRevision.minimum
+    )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
     const resolved: ContextResourceReference[] = [];
     for (const id of value) {
@@ -4909,7 +4913,11 @@ export class WebAccessService {
           sessionId,
           hash,
           body.resourceIds,
-          body.expectedRevision,
+          operation === "steer" &&
+            capabilities.executionMode === "claude-managed" &&
+            snapshot.executionMode === "claude-managed"
+            ? { minimum: snapshot.revision }
+            : Number(body.expectedRevision),
           true,
         )) ?? [];
       const inputRows = Array.isArray(params.input) ? params.input.length : 1;
@@ -8016,7 +8024,7 @@ export class WebAccessService {
               sessionId,
               hash,
               body.resourceIds,
-              body.expectedRevision,
+              Number(body.expectedRevision),
               true,
               snapshot.executionMode === "codex-managed"
                 ? "codex"

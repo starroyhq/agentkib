@@ -172,7 +172,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    return;
   }
   const steering = mode==='steer' || mode==='steer-rollover';
-  const gatedTurn = mode === 'turn-control-gate';
+  const gatedTurn = mode === 'turn-control-gate' || mode === 'turn-control-stream';
   if(gatedTurn) {
    lifecycle(frame.uuid,'queued');
    if(frame.priority) {
@@ -219,6 +219,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
+  if(mode==='turn-control-stream') afterInputGate('stream-'+frame.uuid, () => {
+   send({type:'stream_event',parent_tool_use_id:null,event:{type:'content_block_delta',index:0,
+     delta:{type:'text_delta',text:'Synthetic streamed progress'}}});
+  });
   if(mode==='queue-append'||gatedTurn) afterInputGate(frame.uuid, finish);
   else if(mode==='steer-rollover') {
    const gate = process.env.PARITY_RESULT_GATE;
@@ -2750,7 +2754,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       await expect(
         f.owner.request({ ...request, requestId: randomUUID(), runtimeBootId: randomUUID() }),
-      ).rejects.toThrow("invalid-managed-control");
+      ).resolves.toMatchObject({ controlOutcome: "not-dispatched", error: "stale-runtime-boot" });
       const state = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
       expect(state.work).toMatchObject([
         { input: "Follow-up input", originRequestId: request.requestId, status: "pending" },
@@ -3518,19 +3522,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["stop", "steer"])(
+    it.each(["stop", "steer", "approve", "answer"])(
       "settles %s as not dispatched when no runner is registered",
       async (operation) => {
         const { owner, frames, root } = fixture();
         const { sessionId } = await create(owner);
         const deviceId = "browser-device-a";
         const requestId = randomUUID();
-        const declined = await control(owner, sessionId, operation, {
+        const request = {
+          operation,
+          sessionId,
           deviceId,
           requestId,
+          runtimeBootId: owner.bootId,
+          expectedRevision: (await owner.live(sessionId, true)).revision,
+          experimentalEnabled: true,
           turnId: randomUUID(),
           ...(operation === "steer" ? { text: "No active turn" } : {}),
-        });
+          ...(operation === "approve" ? { approvalId: "fixture-approval", decision: "allow" } : {}),
+          ...(operation === "answer"
+            ? { questionId: "fixture-question", answers: { Choice: ["A"] } }
+            : {}),
+        };
+        const declined = await owner.request(request);
         expect(declined).toMatchObject({
           accepted: false,
           completed: false,
@@ -3538,13 +3552,73 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           error: "session-runner-unavailable",
           requestId,
         });
+        expect(await owner.request(request)).toEqual(declined);
         expect(readControlReceipt(root, { requestId, deviceId })).toMatchObject({
+          operation,
           requestId,
           status: "not-dispatched",
         });
         expect(frames()).toEqual([]);
       },
     );
+
+    it("steers the same turn once using a revision from before its streamed output", async () => {
+      const turnId = randomUUID();
+      const advanced = deferred<void>();
+      const f = fixture("2.1.332", 0, "turn-control-stream", (live) => {
+        if (live.turnId === turnId && live.streamText === "Synthetic streamed progress")
+          advanced.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      await control(f.owner, sessionId, "send", { requestId: turnId, text: "Open a turn" });
+      await f.waitForResultGate(turnId);
+      const before = await f.owner.live(sessionId, true);
+      expect(before).toMatchObject({ status: "running", turnId });
+      f.releaseResult(`stream-${turnId}`);
+      await advanced.promise;
+      const after = await f.owner.live(sessionId, true);
+      expect(after).toMatchObject({ status: "running", turnId });
+      expect(Number(after.revision)).toBeGreaterThan(Number(before.revision));
+
+      const deviceId = "browser-device-a";
+      const request = {
+        operation: "steer",
+        sessionId,
+        deviceId,
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: before.revision,
+        experimentalEnabled: true,
+        turnId,
+        text: "Join the current turn",
+      };
+      for (const invalid of [
+        { turnId: randomUUID() },
+        { expectedRevision: Number(after.revision) + 1 },
+      ]) {
+        const requestId = randomUUID();
+        expect(await f.owner.request({ ...request, ...invalid, requestId })).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "stale-Claude-revision",
+          requestId,
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+        });
+      }
+      const requestId = randomUUID();
+      const command = { ...request, requestId };
+      const accepted = await f.owner.request(command);
+      expect(accepted).toMatchObject({ accepted: true, controlOutcome: "accepted", requestId });
+      await f.waitForResultGate(requestId);
+      expect(await f.owner.request(command)).toEqual(accepted);
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([turnId, requestId]);
+    });
 
     it.each(["stop", "steer"])(
       "refuses %s for a different turn before native dispatch",
@@ -3576,6 +3650,60 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
         expect(f.frames()).toEqual(frames);
         expect(await f.owner.live(sessionId, true)).toMatchObject({ status: "running", turnId });
+      },
+    );
+
+    it.each(["stale-runtime-boot", "session-unavailable"])(
+      "records %s refusals before dispatch without claiming any native operation",
+      async (reason) => {
+        const f = fixture();
+        const { sessionId } = await create(f.owner);
+        const { revision } = await f.owner.live(sessionId, true);
+        const runtimeBootId = reason === "stale-runtime-boot" ? randomUUID() : f.owner.bootId;
+        if (reason === "session-unavailable") await f.owner.shutdown();
+        const deviceId = "browser-device-a";
+        const turnId = randomUUID();
+        const operations = [
+          { operation: "stop", turnId },
+          { operation: "steer", turnId, text: "Not dispatched" },
+          { operation: "approve", turnId, approvalId: "fixture-approval", decision: "allow" },
+          {
+            operation: "answer",
+            turnId,
+            questionId: "fixture-question",
+            answers: { Choice: ["A"] },
+          },
+          { operation: "settings", permissionMode: "plan" },
+          { operation: "queue-add", text: "No queue mutation" },
+        ];
+        for (const operation of operations) {
+          const requestId = randomUUID();
+          const request = {
+            ...operation,
+            deviceId,
+            requestId,
+            sessionId,
+            expectedRevision: revision,
+            runtimeBootId,
+            experimentalEnabled: true,
+          };
+          const declined = await f.owner.request(request);
+          expect(declined).toMatchObject({
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            error: reason,
+            requestId,
+            runtimeBootId,
+          });
+          expect(await f.owner.request(request)).toEqual(declined);
+          expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+            status: "not-dispatched",
+            operation: operation.operation,
+            requestId,
+          });
+        }
+        expect(f.frames()).toEqual([]);
       },
     );
 
@@ -3676,12 +3804,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           throw new Error("Synthetic lost steering acknowledgement");
         },
       );
-      const result = await control(f.owner, sessionId, "steer", {
+      const request = {
+        operation: "steer",
+        sessionId,
         deviceId,
         requestId,
+        expectedRevision: (await f.owner.live(sessionId, true)).revision,
+        runtimeBootId: f.owner.bootId,
+        experimentalEnabled: true,
         turnId,
         text: "Join the original turn",
-      });
+      };
+      const result = await f.owner.request(request);
       expect(result).toMatchObject({
         accepted: false,
         completed: false,
@@ -3689,6 +3823,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         controlOutcome: "unknown",
       });
       expect(phaseAfterWrite).toBe("dispatched");
+      await expect(f.owner.request({ ...request, runtimeBootId: randomUUID() })).rejects.toThrow(
+        "invalid-managed-control",
+      );
       expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
         requestId,
         status: "unknown",
@@ -5267,9 +5404,53 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         available: false,
         reason: "unsupported-Claude-version",
       });
-      await expect(
-        control(f.owner, id, "queue-add", { text: "no advanced dispatch" }),
-      ).rejects.toThrow("unsupported-Claude-version");
+      const controls = [
+        { operation: "steer", turnId: randomUUID(), text: "No advanced dispatch" },
+        { operation: "settings", permissionMode: "plan" },
+        { operation: "queue-add", text: "No advanced dispatch" },
+        { operation: "queue-update", queuedSubmissionId: queuedId, text: "Keep original" },
+        { operation: "queue-delete", queuedSubmissionId: queuedId },
+        { operation: "queue-steer", queuedSubmissionId: queuedId },
+        { operation: "queue-reorder", queuedSubmissionIds: [queuedId] },
+        { operation: "queue-pause" },
+        { operation: "queue-resume" },
+      ];
+      const deviceId = "browser-device-a";
+      const { revision } = await f.owner.live(id, true);
+      for (const fields of controls) {
+        const requestId = randomUUID();
+        const request = {
+          ...fields,
+          sessionId: id,
+          requestId,
+          deviceId,
+          expectedRevision: revision,
+          runtimeBootId: f.owner.bootId,
+          experimentalEnabled: true,
+        };
+        const declined = await f.owner.request(request).catch((error: unknown) => {
+          if (!(error instanceof ClaudeHostControlPreflightError)) throw error;
+          expect(error.message).toBe("unsupported-Claude-version");
+          return error.result;
+        });
+        expect(declined).toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          requestId,
+        });
+        expect(await f.owner.request(request)).toEqual(declined);
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+          operation: fields.operation,
+          requestId,
+        });
+      }
+      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(id)).toMatchObject({
+        paused: true,
+        settings: {},
+        work: [{ id: queuedId, input: "Previously queued", status: "pending" }],
+      });
       expect(f.frames()).toHaveLength(0);
     });
 

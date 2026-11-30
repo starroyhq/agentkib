@@ -778,7 +778,13 @@ export class ClaudeManagedReadOwner {
         id,
         typeof value.deviceId === "string" ? value.deviceId : undefined,
       );
-    if (this.#shuttingDown) throw new Error("session-unavailable");
+    if (this.#shuttingDown) {
+      const reason = "session-unavailable";
+      const refusal =
+        id && recordClaudeControlPreflightRefusal(this.dataDir, this.bootId, id, value, reason);
+      if (refusal) return refusal;
+      throw new Error(reason);
+    }
     // Media reads do not acquire execution ownership or wait for controls.
     if (name === "session-image") return operation(value, id);
     if (id && this.continuation.isSessionObserved?.(id)) this.#observed.add(id);
@@ -786,20 +792,12 @@ export class ClaudeManagedReadOwner {
       ["send", "steer", "stop", "approve", "answer"].includes(name)
         ? operation(value, id)
         : this.#requestLocked(name, () => operation(value, id), id).catch((error: unknown) => {
-            if (
+            if (error instanceof ClaudeHostControlPreflightError) throw error;
+            const reason = error instanceof Error ? error.message : "";
+            const refusal =
               id &&
-              error instanceof Error &&
-              error.message === "session-managed-by-another-runtime"
-            ) {
-              const refusal = recordClaudeControlPreflightRefusal(
-                this.dataDir,
-                this.bootId,
-                id,
-                value,
-                error.message,
-              );
-              if (refusal) return refusal;
-            }
+              recordClaudeControlPreflightRefusal(this.dataDir, this.bootId, id, value, reason);
+            if (refusal) return refusal;
             throw error;
           });
     if (!id) return run();
@@ -1026,8 +1024,8 @@ export class ClaudeManagedReadOwner {
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
     if (
-      operation === "stop"
-        ? value.turnId !== live.turnId || value.expectedRevision > Number(live.revision)
+      operation === "stop" || operation === "steer"
+        ? value.turnId !== live.turnId || !(value.expectedRevision <= Number(live.revision))
         : value.expectedRevision !== live.revision
     )
       throw new Error("stale-Claude-revision");
@@ -1966,6 +1964,7 @@ export class ClaudeManagedReadOwner {
     } catch (error) {
       if (
         externalClaimStarted ||
+        value.runtimeBootId !== this.bootId ||
         !sessionIdPattern.test(id) ||
         !validClaudeDeviceId(value.deviceId) ||
         typeof value.requestId !== "string" ||

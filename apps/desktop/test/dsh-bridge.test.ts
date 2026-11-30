@@ -39,6 +39,7 @@ import {
   type DshLaneBridge,
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
 import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerTaskWithContext } from "../../../packages/backend/src/orchestration-worker-text";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -794,6 +795,7 @@ async function fixture({
   supportsCreateModelSelection = true,
   supportsPins = true,
   initiallyPinned = false,
+  initialTitle = "First DSH session",
   dshVersion = "0.2.2-rc.3",
   contextPressure,
   lead,
@@ -804,6 +806,7 @@ async function fixture({
   supportsCreateModelSelection?: boolean;
   supportsPins?: boolean;
   initiallyPinned?: boolean;
+  initialTitle?: string;
   dshVersion?: string;
   contextPressure?: () => FakeContextPressure;
   lead?: DshBridgeOptions["lead"];
@@ -856,7 +859,7 @@ async function fixture({
       return projection;
     };
   }
-  dsh.create("session-a", "First DSH session");
+  dsh.create("session-a", initialTitle);
   if (initiallyPinned) dsh.pinInDsh("session-a", true);
   const plugin = createBridge(dsh.ctx, {
     roots: [agentkibHome],
@@ -1255,6 +1258,14 @@ describe("DeepSeek Harness bridge", () => {
       }
     },
   );
+
+  it("shows the task without its policy in a native catalog title", async () => {
+    const task = "Review the workspace";
+    const initialTitle = workerTaskWithContext(task, "");
+    const f = await fixture({ initialTitle, waitForWatch: false });
+    expect(f.bridge.list(f.workspace).sessions).toMatchObject([{ title: task }]);
+    expect(f.dsh.sessions.get("session-a")?.title).toBe(initialTitle);
+  });
 
   it("publishes a private discovery file and lists sessions of registered workspaces", async () => {
     const f = await fixture();

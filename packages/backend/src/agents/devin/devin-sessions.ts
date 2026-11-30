@@ -12,6 +12,7 @@ import { sessionTitle } from "../codex/codex-sessions";
 import { acpToolCall, toolEventBytes, type ToolContext } from "../../conversation-tools";
 import { within } from "../../files";
 import { userHome } from "../../mcp-config-read";
+import { workerTaskDisplayTitle } from "../../orchestration-worker-text";
 import { isProbeWorkspace } from "../../paths";
 import { finishDocument, type DocumentSource } from "../../session-document-providers";
 import {
@@ -322,10 +323,11 @@ function readCatalog(source: Source): Catalog {
       issues.add(REMOTE_ERROR_CODES.devinSourceRecord);
       continue;
     }
+    const prompt = workerTaskDisplayTitle(String(firstInput?.get(session.id)?.text ?? ""));
     sessions.push({
       native_ref: session.id,
       agent: "devin",
-      title: sessionTitle(session.title) ?? sessionTitle(firstInput?.get(session.id)?.text),
+      title: sessionTitle(session.title) ?? sessionTitle(prompt),
       created_at: session.created,
       updated_at: session.updated,
       message_count: null,

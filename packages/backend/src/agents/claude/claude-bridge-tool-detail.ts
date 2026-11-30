@@ -5,11 +5,20 @@ import {
   type ClaudeBridgeTool,
 } from "@agentkib/runtime-protocol";
 import { claudeToolDetail, claudeToolResult } from "../../conversation-tools";
+import { workerTaskDisplayTitle } from "../../orchestration-worker-text";
 import { sanitizeSessionText } from "../../session-handoff";
 import { claudeQuestionnaire } from "./claude-question-history";
 
 const BRIDGE_PREVIEW_SUFFIX =
   "\n[AgentKib preview truncated; read the original history for full content]";
+
+function terminalQueueText(text: string): string {
+  if (!text.endsWith(BRIDGE_PREVIEW_SUFFIX)) return text;
+  const prefix = text.slice(0, -BRIDGE_PREVIEW_SUFFIX.length);
+  const body = workerTaskDisplayTitle(prefix);
+  // A preview cut inside the context already contains the complete task.
+  return body === prefix ? text : body;
+}
 
 /** The terminal's waiting messages, in the shape of a managed queue; read-only. */
 export function terminalQueueList(
@@ -25,7 +34,7 @@ export function terminalQueueList(
     data: (snapshot?.outbox ?? []).map((item) => ({
       id: item.id,
       kind: item.kind,
-      input: [{ type: "text", text: item.text }],
+      input: [{ type: "text", text: terminalQueueText(item.text) }],
       status: item.status === "dispatching" ? "dispatched" : item.status,
       createdAt: new Date(item.createdAt).toISOString(),
       requiresAttachments: false,

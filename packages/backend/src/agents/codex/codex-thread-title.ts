@@ -8,6 +8,7 @@
  */
 
 import type { CodexAppServerSession } from "./codex-app-server";
+import { workerTaskDisplayText, workerTaskDisplayTitle } from "../../orchestration-worker-text";
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json =>
@@ -222,7 +223,8 @@ export class CodexTitleThreads {
       if (!thread) return;
       // Codex's preview is the thread's first message; a new thread may not show it yet.
       const message =
-        (typeof thread.preview === "string" ? thread.preview.trim() : "") || observedMessage.trim();
+        (typeof thread.preview === "string" ? workerTaskDisplayTitle(thread.preview).trim() : "") ||
+        workerTaskDisplayText(observedMessage).trim();
       if (!message) return;
       const choice = threadTitleModel(
         await session.request("model/list", { limit: 100 }),

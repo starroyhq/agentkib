@@ -599,7 +599,12 @@ export class TypeScriptBackend {
           { key: workspaceSessionsReadKey, until: "start" },
         ),
         [rpc.sessionEvents]: readMethod((params) =>
-          readSessionHistory(() => this.#sessions!.events(params)),
+          readSessionHistory(async () =>
+            this.#sentAttachments!.projectConversation(
+              (params as { sessionId?: unknown })?.sessionId,
+              await this.#sessions!.events(params),
+            ),
+          ),
         ),
         [rpc.sessionDocument]: readMethod((params) => {
           const { sessionId } = parameters(z.object({ sessionId: z.string() }), params);
@@ -2682,12 +2687,13 @@ export class TypeScriptBackend {
       autoAdoptTerminalLead: (sessionId, canAdopt) =>
         this.#claudeSessionProvider?.autoAdoptTerminalLead(sessionId, canAdopt) ??
         Promise.resolve(false),
-      deferCodexSend: (value, binding, handoff) =>
+      deferCodexSend: (value, binding, handoff, previousWorkerText) =>
         this.#withWebRead((owner) =>
           (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(
             value,
             binding,
             handoff,
+            previousWorkerText,
           ),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
@@ -2874,7 +2880,7 @@ export class TypeScriptBackend {
       const run = withScopeDispatch(invoke, check);
       const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, run);
       return (
-        this.#sentAttachments?.response(host?.request, result) ??
+        this.#sentAttachments?.response(host?.request ?? params, result) ??
         afterCatalogMutation(hostOperation ?? params.operation, result, !!host, () =>
           this.#catalogChanged("session-publish", false),
         )

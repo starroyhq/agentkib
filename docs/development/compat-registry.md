@@ -29,6 +29,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-bridge-runtime.test.ts` | `legacyBytes` | 验证未协商的桥接租约仍限制输入。 | 旧 Claude 桥接插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyBytes` | 旧桥接租约只接受原来的字符和字节预算。 | 未协商长消息的 Claude 插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/codex/session-provider.ts` | `legacyBytes` | 跟随 Codex App 的原生 IPC 保留原有文本和帧预算。 | 使用 Codex App IPC 的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/codex/owner-wait.ts` | `Compatibility: Match deferred Worker tasks saved before the decision defaults.` | 暂停的 Codex 派工仍可按原文字核对和恢复，继续使用已保存的请求号和正文。 | 0.37.2 及更早宿主写入的等待归属任务 | 按 U45 保留至 0.38.0（含）。确认受支持的升级来源均不会遗留旧形状的待发任务后移除。 |
 | `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
@@ -135,6 +136,12 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | --- | --- | --- | --- | --- |
 | `packages/runtime-protocol/remote-contract.json` 的 `leadRequiresManagedClaude` | `lead-requires-managed-claude` | 旧调用方读取 HTTP `error` 和 RPC `detail`。新调用方读取同一拒绝上可选的 `reason`。 | 仍受支持的 0.36.2 及更早客户端 | 所有受支持客户端已读取具体原因。 |
 | `packages/runtime-protocol/remote-contract.json` 的 `workerUnavailable` | `worker-unavailable` | 旧调用方仍能识别旧的冲突响应。新原因区分已移出、终端断连、不可控和探测失败。 | 仍受支持的 0.36.2 及更早客户端 | 所有受支持客户端已读取具体原因，旧主机的回执也无需解析该值。 |
+
+## 项目 Agent 指令的文本兼容
+
+- 新宿主用既有的 MCP `instructions` 和桥接 `worker_list.description` 传递主控约定。受支持的旧 Claude、DSH 插件照常接收工具描述及任务正文。Codex、Claude Code 和 DSH 的新派工共用宿主生成的信封。
+- 旧宿主继续用原来的指令和正文，桥接无需协商新字段。已入队任务和暂停等候的 Codex 派工保留原正文、请求号和回执。支持范围和删除条件见上面的 Codex 等待登记。
+- 新派工把指令和角色放在原生正文末尾的 `agentkib-worker-context` 区块。宿主的会话、队列、派生标题和搜索投影只显示任务正文。原生客户端仍能显示带区块的原文。此格式会保留在原生记录里，换格式时须继续识别现有区块，直到所有仍可读取的记录和待派发队列都不再含该格式。
 
 ## 手机端待清理分支
 

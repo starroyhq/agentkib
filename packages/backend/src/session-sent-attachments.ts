@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { readText } from "./files";
 import { isReparseOrSymlink } from "./native-files";
+import { projectWorkerQueue, projectWorkerTaskMessage } from "./orchestration-worker-text";
 import { canonicalize } from "./paths";
 import { sanitizeSessionText } from "./session-handoff";
 import { MAX_SESSION_IMAGE_BYTES } from "./session-images";
@@ -230,9 +231,10 @@ export class SessionSentAttachments {
   project<T>(sessionId: unknown, value: T): T {
     if (typeof sessionId !== "string" || !record(value)) return value;
     let indexes: ReadonlyMap<string, ReadonlyMap<string, IndexItem>> | undefined;
-    const item = (event: unknown) => {
+    const item = (raw: unknown) => {
+      if (!record(raw)) return raw;
+      const event = projectWorkerTaskMessage(raw);
       if (
-        !record(event) ||
         event.kind !== "user-message" ||
         typeof event.content !== "string" ||
         !event.content.includes("User attached file [")
@@ -289,6 +291,8 @@ export class SessionSentAttachments {
       return Promise.resolve(result).then((page) =>
         this.projectConversation(request.sessionId, page),
       );
+    if (request?.operation === "queue-list")
+      return Promise.resolve(result).then(projectWorkerQueue);
     if (request?.operation === "desktop-events")
       return Promise.resolve(result).then((response) =>
         record(response) && response.handled === true

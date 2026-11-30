@@ -5,6 +5,7 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "./orchestration-registry";
+import { workerTaskWithContext } from "./orchestration-worker-text";
 
 const { input } = REMOTE_WORKER_ROLE_CONTRACT;
 
@@ -64,8 +65,12 @@ export function applyWorkerRole(
   return lane.role ?? null;
 }
 
-export function workerTaskWithRole(body: string, role: WorkerRole | undefined): string {
-  return role
-    ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}\n\nTask from your Project Agent:\n${body}`
-    : body;
+export function workerTaskWithRole(
+  body: string,
+  role: WorkerRole | undefined,
+  includeDefaults = true,
+): string {
+  if (includeDefaults) return workerTaskWithContext(body, role);
+  const roleText = role ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}` : "";
+  return role ? `${roleText}\n\nTask from your Project Agent:\n${body}` : body;
 }

@@ -18,6 +18,7 @@ import { claudeConfigFiles, resolveClaudeConfig } from "./claude-config";
 import { isFile, readText, safeAncestors, within, withinLexical } from "../../files";
 import { isProbeWorkspace, pathIdentity } from "../../paths";
 import { jsonLines } from "../../jsonl";
+import { workerTaskDisplayText, workerTaskDisplayTitle } from "../../orchestration-worker-text";
 import { sessionTitle, type NativeSessionSource } from "../codex/codex-sessions";
 import { isClaudeEcho } from "../../session-document-providers";
 import type { NativeCatalogListing, NativeListing } from "../../sessions/history-provider";
@@ -89,7 +90,9 @@ function userTitle(row: Record<string, unknown>): string | null {
   const message = record(row.message);
   if (!message || (message.role !== undefined && message.role !== "user")) return null;
   const titleText = (value: unknown) =>
-    typeof value === "string" && !isClaudeEcho(value) ? sessionTitle(value) : null;
+    typeof value === "string" && !isClaudeEcho(value)
+      ? sessionTitle(workerTaskDisplayText(value))
+      : null;
   if (typeof message.content === "string") return titleText(message.content);
   if (!Array.isArray(message.content)) return null;
   return sessionTitle(
@@ -199,7 +202,10 @@ function noteTitle(
   const internal = row.isMeta === true || row.isCompactSummary === true || row.isSidechain === true;
   const custom = row.type === "custom-title";
   const id = text(row.sessionId),
-    title = sessionTitle(custom ? row.customTitle : row.aiTitle);
+    source = custom ? row.customTitle : row.aiTitle,
+    title = sessionTitle(
+      !custom && typeof source === "string" ? workerTaskDisplayTitle(source) : source,
+    );
   if (!internal && id && title) (custom ? customTitles : aiTitles).set(id, title);
 }
 /** Reads at most TAIL_BYTES from the end; the first (possibly partial) line is dropped. */
@@ -398,7 +404,9 @@ function indexedSession(
     session: {
       native_ref: nativeRef,
       agent: "claude-code",
-      title: sessionTitle(summary?.trim() ? summary : row.firstPrompt),
+      title: sessionTitle(
+        workerTaskDisplayTitle(summary?.trim() ? summary : (text(row.firstPrompt) ?? "")),
+      ),
       origin: sidechain ? "auxiliary" : "interactive",
       created_at: parseTime(row.created),
       updated_at: parseTime("modified" in row ? row.modified : row.fileMtime),

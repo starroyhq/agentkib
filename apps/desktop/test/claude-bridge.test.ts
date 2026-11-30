@@ -34,11 +34,14 @@ import {
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
-import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
+import {
+  previewText,
+  register as registerPlugin,
+} from "../../../packages/claude-bridge-plugin/hooks/register.js";
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
-import { projectAgentFixture } from "./fixtures/project-agent";
+import { expectedWorkerTask, projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import {
   projectWorkerReports,
@@ -502,6 +505,25 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
   });
 
+  it("shows the complete task when a terminal outbox preview clips only Worker context", async () => {
+    const f = await fixture();
+    const body = "Review the fixture. ".repeat(90).trimEnd();
+    const native = expectedWorkerTask(body);
+    const input = previewText(native, 2 * 1024);
+    expect(input).not.toBe(native);
+    expect(input).toContain("<agentkib-worker-context>");
+    await f.events({
+      type: "snapshot",
+      snapshot: {
+        ...f.snapshot,
+        outbox: [{ id: randomUUID(), kind: "queue", text: input, status: "pending", createdAt: 1 }],
+      },
+    });
+    expect(
+      await f.bridge.request({ operation: "queue-list", sessionId: f.target.sessionId }),
+    ).toMatchObject({ data: [{ input: [{ type: "text", text: body }] }] });
+  });
+
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {
     const f = await fixture(5_000);
     const leadId = "fixture-project-agent";
@@ -549,8 +571,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         .toBe(expectedKind);
       return offered!;
     }
+    const role = { label: "Reviewer", description: "Check the result against the brief." };
+    orchestration.setWorkerRole(leadId, workerId, role);
     const sent = call("worker_send", { text: "Synthetic assignment" });
     const send = await command("send");
+    expect(send.text).toBe(expectedWorkerTask("Synthetic assignment", role));
     const turnId = randomUUID();
     await f.events({ type: "turn-start", turnId, revision: 1, origin: "agentkib" });
     await f.post("/v1/results", {
@@ -563,6 +588,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     for (const mode of ["queue", "steer"]) {
       const sent = call("worker_send", { text: `Synthetic ${mode}`, mode });
       const offered = await command(mode);
+      expect(offered.text).toBe(expectedWorkerTask(`Synthetic ${mode}`, role));
       await f.post("/v1/results", {
         commandId: offered.commandId,
         status: "accepted",

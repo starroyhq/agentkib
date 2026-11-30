@@ -32,6 +32,7 @@ import { Commands } from "../../../packages/backend/src/commands";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
 import { discoverConfiguredWorkspaces } from "../../../packages/backend/src/native-discovery-configured";
 import { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
+import { workerTaskWithContext } from "../../../packages/backend/src/orchestration-worker-text";
 import { conversationReadKey } from "../../../packages/backend/src/read-state-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -838,6 +839,34 @@ describe("Devin sessions", () => {
     expect(
       readers.list(null).sessions.find((session) => session.native_ref === "far-away")!.title,
     ).toBeNull();
+  });
+
+  it("derives a delegated fallback title from the task and preserves an explicit title", () => {
+    const { project, file, readers, id } = fixture();
+    const task = "Review the workspace";
+    const envelope = workerTaskWithContext(task, "");
+    const update = new DatabaseSync(file);
+    try {
+      update.prepare("UPDATE sessions SET title=NULL WHERE id=?").run(id);
+      update
+        .prepare(
+          "UPDATE message_nodes SET chat_message=json_set(chat_message,'$.content',?) WHERE session_id=? AND node_id=1",
+        )
+        .run(envelope, id);
+      expect(readers.list(project).sessions[0]!.title).toBe(task);
+      expect(
+        update
+          .prepare(
+            "SELECT json_extract(chat_message,'$.content') AS content FROM message_nodes WHERE session_id=? AND node_id=1",
+          )
+          .get(id)?.content,
+      ).toBe(envelope);
+      const chosen = "Exact name <agentkib-worker-context>";
+      update.prepare("UPDATE sessions SET title=? WHERE id=?").run(chosen, id);
+      expect(readers.list(project).sessions[0]!.title).toBe(chosen);
+    } finally {
+      update.close();
+    }
   });
 
   it("follows compactions into one timeline with answers and tool details", () => {

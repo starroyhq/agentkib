@@ -69,6 +69,7 @@ import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import conversationBlockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 interface TranscriptReads {
   file: string;
@@ -203,6 +204,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 // The real backend starts this offline executable.
+const offlineWorkerTask = "Offline Worker task";
+const offlineWorkerPrompt = expectedWorkerTask(offlineWorkerTask);
+
 const syntheticCli = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
@@ -357,7 +361,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       steering=frame.uuid;
       send({type:'command_lifecycle',command_uuid:steering,state:'started'});
     }
-    while(mode()==='hold-worker' && frame.message.content==='Offline Worker task') await new Promise(resolve=>setTimeout(resolve,25).unref());
+    while(mode()==='hold-worker' && frame.message.content===${JSON.stringify(offlineWorkerPrompt)}) await new Promise(resolve=>setTimeout(resolve,25).unref());
     if(mode()==='approval' || mode()==='question') {
       const question=mode()==='question';
       const input=question?{questions:[{question:'Choose fixture?',header:'Fixture',options:[{label:'A',description:'First',preview:'Preview A'},{label:'B',description:'Second'}],multiSelect:false}]}:{file_path:path.join(process.cwd(),'notes.txt')};
@@ -2777,7 +2781,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         writeFileSync(modeFile, "hold-worker");
         const dispatched = await post("/v1/lead-call", {
           name: "worker_send",
-          input: { worker: "worker-1", text: "Offline Worker task" },
+          input: { worker: "worker-1", text: offlineWorkerTask },
         });
         expect(JSON.parse(dispatched.text)).toMatchObject({ accepted: true });
         expect(await live(worker)).toMatchObject({ status: "running" });
@@ -2921,7 +2925,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             { timeout: 12_000 },
           )
           .toEqual([
-            '"Offline Worker task"',
+            JSON.stringify(offlineWorkerPrompt),
             ...(desktopSends ? [JSON.stringify(personText)] : []),
             expect.stringContaining("Offline response"),
           ]);

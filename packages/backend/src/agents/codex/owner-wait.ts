@@ -5,7 +5,7 @@ import type { z } from "zod";
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
-import type { managedControlSchema } from "../../sessions/control-admission";
+import { stableJson, type managedControlSchema } from "../../sessions/control-admission";
 import { finishControlReceiptInTransaction } from "../../sessions/control-receipts";
 
 export const OWNER_WAIT_REASON = "codex-waiting-for-owner";
@@ -24,6 +24,19 @@ export type OwnerWaitEntry = {
   restrictNativePolicy: boolean;
   worker?: DeferredCodexSendOwner;
 };
+
+export function sameWaitingCodexInput(
+  left: OwnerWaitEntry["request"],
+  right: OwnerWaitEntry["request"],
+  previousWorkerText?: string,
+): boolean {
+  const input = (value: OwnerWaitEntry["request"], text = value.text) =>
+    stableJson([text, value.input, value.resourceRefs]);
+  const expected = input(right);
+  if (input(left) === expected) return true;
+  // Compatibility: Match deferred Worker tasks saved before the decision defaults.
+  return previousWorkerText !== undefined && input(left, previousWorkerText) === expected;
+}
 
 type StoredWait = OwnerWaitEntry & { bootId: string; delivering: boolean };
 type Delivery = DeferredCodexSendResult | { status: "retry" | "paused" };

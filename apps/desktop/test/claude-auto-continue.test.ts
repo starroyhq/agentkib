@@ -36,6 +36,7 @@ import {
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { BackendStore } from "../../../packages/backend/src/store";
+import { expectedWorkerTask } from "./fixtures/project-agent";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -820,7 +821,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           operation: "send",
           sessionId: id,
           requestId: expect.any(String),
-          text: "New assignment",
+          text: expectedWorkerTask("New assignment"),
         }),
       );
       expect(control.mock.calls[0]?.[0].requestId).not.toBe(previous);

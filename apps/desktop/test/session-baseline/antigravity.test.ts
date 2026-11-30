@@ -16,6 +16,7 @@ import { SessionReaders } from "../../../../packages/backend/src/session-readers
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { startBackend, startHost } from "./harness";
+import { expectedWorkerTask } from "../fixtures/project-agent";
 
 const nativeId = "baseline-antigravity-acp";
 const localId = "antigravity-local-v1-app-baseline";
@@ -482,7 +483,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const prompt = acp.frames.find((frame) => frame.method === "session/prompt")!;
     expect(prompt.params).toEqual({
       sessionId: nativeId,
-      prompt: [{ type: "text", text: "Read the handoff" }],
+      prompt: [{ type: "text", text: expectedWorkerTask("Read the handoff") }],
     });
     const queuePath = `/managed/queue?${new URLSearchParams({ sessionId, agent: "antigravity" })}`;
     const queue = (operation: string, fields: Record<string, unknown> = {}) =>
@@ -505,7 +506,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(queued).toMatchObject({
       status: 200,
       body: {
-        data: [{ id: expect.any(String), status: "pending", text: "Queued by the project Agent" }],
+        data: [
+          {
+            id: expect.any(String),
+            status: "pending",
+            text: "Queued by the project Agent",
+          },
+        ],
       },
     });
     const [{ id: queuedSubmissionId }] = queued.body.data as Array<{ id: string }>;

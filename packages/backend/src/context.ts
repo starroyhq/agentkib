@@ -35,6 +35,7 @@ import {
 } from "./context-special";
 import { userHome, visibleMcpNames } from "./mcp-config-read";
 import { SkillManager } from "./skill-manager";
+import { isIgnoredAssetDirectory } from "./asset-scan-ignored";
 export interface ContextOptions {
   /**
    * Whether the contents of Claude Code sources outside the workspace are returned: imports
@@ -416,6 +417,7 @@ function workspaceSkillNames(
     try {
       if (!isInside(defaultIo.realpath(directory), root, process.platform)) return;
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (isIgnoredAssetDirectory(entry.name)) continue;
         if (++inspected > 1024) break;
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
         const candidate = path.join(directory, entry.name);

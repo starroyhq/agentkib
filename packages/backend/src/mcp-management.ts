@@ -1,7 +1,11 @@
-import type { McpDiagnosticMessage, McpManagementState } from "@agentkib/runtime-protocol";
+import type {
+  McpDiagnosticMessage,
+  McpInvalidEntry,
+  McpManagementState,
+} from "@agentkib/runtime-protocol";
 import { mcpDiagnostic, mcpErrorDiagnostic } from "./mcp-diagnostics";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { applyChanges } from "./change-apply";
@@ -17,8 +21,10 @@ import {
   readMcpManagementDocuments,
   serverSchema,
   userHome,
+  type McpManagementDocument,
   type McpServer,
 } from "./mcp-config-read";
+import { editMcpConfigRow } from "./mcp-config-edit";
 import {
   hasInlineMcpCredentials,
   McpRedactionLimitError,
@@ -89,7 +95,10 @@ const saveSchema = scopeSchema
     overrideInherited: z.boolean().optional(),
   })
   .strict();
-const removeSchema = scopeSchema.extend({ revision: z.string(), id: z.string() }).strict();
+const removeSchema = z.union([
+  scopeSchema.extend({ revision: z.string(), id: z.string() }).strict(),
+  scopeSchema.extend({ revision: z.string(), invalidKey: z.string() }).strict(),
+]);
 const previewSchema = scopeSchema
   .extend({
     text: z.string().optional(),
@@ -136,6 +145,50 @@ const encode = (servers: McpServer[]) =>
     null,
     2,
   ) + "\n";
+const MAX_INVALID_SERVER_ROWS = 128;
+
+function unreadableEntries(scope: Scope, documents: readonly McpManagementDocument[]) {
+  return documents
+    .slice(-2)
+    .flatMap((document) =>
+      document.invalid.slice(0, MAX_INVALID_SERVER_ROWS).map(({ id, index }) => ({
+        document,
+        index,
+        entry: {
+          key: createHash("sha256")
+            .update(JSON.stringify([scope.revision, document.file, index]))
+            .digest("hex"),
+          ...(id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? { id } : {}),
+          scope: scope.project ? "workspace" : "global",
+          configPath: document.file,
+          reason: "mcp-invalid-server",
+        } satisfies McpInvalidEntry,
+      })),
+    )
+    .slice(0, MAX_INVALID_SERVER_ROWS);
+}
+
+function editableDocuments(documents: McpManagementDocument[], id: string) {
+  const publicDocument = documents.at(-2),
+    localDocument = documents.at(-1);
+  if (!publicDocument || !localDocument) throw new Error("Missing MCP scope");
+  if ([publicDocument, localDocument].some(({ invalid }) => invalid.some((row) => row.id === id)))
+    throw new Error("Remove the unreadable MCP entry with this ID before changing the server");
+  return { id, publicDocument, localDocument };
+}
+
+function encodeServerChange(
+  document: McpManagementDocument,
+  servers: McpServer[],
+  id: string,
+): string {
+  if (!document.preserveRaw) return encode(servers);
+  const index = document.indexes.get(id);
+  const server = servers.find((item) => item.id === id);
+  if (!server && index === undefined) return document.before!;
+  return editMcpConfigRow(document.before!, index, server ? JSON.stringify(server) : null);
+}
+
 const equal = (a: unknown, b: unknown): boolean => stable(a) === stable(b);
 function connectionText(config: McpServer): Record<string, string> {
   return config.transport === "stdio"
@@ -181,13 +234,13 @@ function sameDefinition(imported: McpServer, existing: McpServer): boolean {
   }
   return equal(a, b);
 }
-function snapshot(file: string, managementRead = false): Snapshot {
+function snapshot(file: string): Snapshot {
   safeAgentHomePath(file);
   try {
     const metadata = lstatSync(file);
     if (!metadata.isFile() || metadata.size > 1024 * 1024)
       throw new Error("MCP configuration must be a regular file of at most 1 MiB");
-    return { file, before: managementRead ? readText(file) : readFileSync(file, "utf8") };
+    return { file, before: readText(file) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { file, before: null };
     throw error;
@@ -256,8 +309,8 @@ export class McpManagement {
         "Workspace MCP scope overlaps global configuration; use the explicit global scope",
       );
     const snapshots = [...new Set([global, directory])].flatMap((dir) => [
-      snapshot(path.join(dir, "mcp.json"), managementRead),
-      snapshot(path.join(dir, "mcp.local.json"), managementRead),
+      snapshot(path.join(dir, "mcp.json")),
+      snapshot(path.join(dir, "mcp.local.json")),
     ]);
     const revision = createHash("sha256")
       .update(stable([identity, snapshots]))
@@ -270,8 +323,11 @@ export class McpManagement {
     const scope = this.#scope(project, true);
     if (scope.scopeAlias)
       return { revision: scope.revision, scopeAlias: scope.scopeAlias, servers: [] };
-    const { servers, own, invalid } = readMcpManagementDocuments(scope.snapshots);
-    let rejected = invalid;
+    const { servers, own, documents } = readMcpManagementDocuments(scope.snapshots);
+    let rejected = documents
+      .slice(-2)
+      .reduce((count, document) => count + document.invalid.length, 0);
+    const invalidServers = unreadableEntries(scope, documents).map(({ entry }) => entry);
     const entries: McpManagementState["servers"] = [];
     for (const server of servers) {
       let config;
@@ -296,6 +352,7 @@ export class McpManagement {
     return {
       revision: scope.revision,
       servers: entries,
+      ...(invalidServers.length ? { invalidServers } : {}),
       ...(rejected ? { diagnostics: [{ reason: "mcp-invalid-server", count: rejected }] } : {}),
     };
   }
@@ -347,14 +404,15 @@ export class McpManagement {
       throw new Error("SSE requires an explicit supported transport conversion");
     if (Object.keys(server.env).length || Object.keys(server.headers).length)
       throw new Error("Use secretOperations for private values");
-    const current = effectiveMcp(scope.project, this.environment).find(
-      (item) => item.id === server.id,
-    );
+    const catalog = readMcpManagementDocuments(scope.snapshots);
+    const current = catalog.servers.find((item) => item.id === server.id);
     if (current && !input.originalId && !input.overrideInherited)
       throw new Error("MCP server ID already exists; explicitly edit it or choose a different ID");
     if (input.originalId && !current) throw new Error("MCP server no longer exists");
-    const own = readMcpDocument(path.join(scope.directory, "mcp.json"));
-    const local = readMcpDocument(path.join(scope.directory, "mcp.local.json"));
+    const edit = editableDocuments(catalog.documents, server.id);
+    const { publicDocument, localDocument } = edit;
+    const own = publicDocument.servers,
+      local = localDocument.servers;
     const inherited =
       !!current &&
       ![...own, ...local.filter((item) => !item.local_values_only)].some(
@@ -462,6 +520,7 @@ export class McpManagement {
       scope,
       [...own.filter((item) => item.id !== server.id), cleanPublic(server)],
       [...local.filter((item) => item.id !== server.id), privateServer],
+      edit,
     );
     return this.state({ project: input.project });
   }
@@ -470,8 +529,22 @@ export class McpManagement {
     const input = removeSchema.parse(request),
       scope = this.#scope(input.project);
     this.#revision(scope, input.revision);
-    const own = readMcpDocument(path.join(scope.directory, "mcp.json")),
-      local = readMcpDocument(path.join(scope.directory, "mcp.local.json"));
+    const { documents } = readMcpManagementDocuments(scope.snapshots);
+    if ("invalidKey" in input) {
+      const row = unreadableEntries(scope, documents).find(
+        ({ entry }) => entry.key === input.invalidKey,
+      );
+      if (!row || row.document.before === null)
+        throw new Error("Unreadable MCP entry no longer exists");
+      this.#apply(scope, [
+        [row.document.file, editMcpConfigRow(row.document.before, row.index, null)],
+      ]);
+      return this.state({ project: input.project });
+    }
+    const edit = editableDocuments(documents, input.id);
+    const { publicDocument, localDocument } = edit;
+    const own = publicDocument.servers,
+      local = localDocument.servers;
     if (![...own, ...local].some((server) => server.id === input.id))
       throw new Error(
         "This scope has no local definition to remove; inherited definitions are unchanged",
@@ -480,6 +553,7 @@ export class McpManagement {
       scope,
       own.filter((server) => server.id !== input.id),
       local.filter((server) => server.id !== input.id),
+      edit,
     );
     return this.state({ project: input.project });
   }
@@ -822,26 +896,43 @@ export class McpManagement {
     if (scope.revision !== expected)
       throw new Error("MCP configuration changed; refresh and review again");
   }
-  #write(scope: Scope, publicServers: McpServer[], localServers: McpServer[]) {
+  #write(
+    scope: Scope,
+    publicServers: McpServer[],
+    localServers: McpServer[],
+    edit?: {
+      id: string;
+      publicDocument: McpManagementDocument;
+      localDocument: McpManagementDocument;
+    },
+  ) {
     const publicFile = path.join(scope.directory, "mcp.json"),
       privateFile = path.join(scope.directory, "mcp.local.json");
+    const own = publicServers.map((server) => serverSchema.parse(server));
+    const local = localServers.map((server) => serverSchema.parse(server));
     const outputs: [string, string][] = [
-      [publicFile, encode(publicServers.map((server) => serverSchema.parse(server)))],
-      [privateFile, encode(localServers.map((server) => serverSchema.parse(server)))],
+      [publicFile, edit ? encodeServerChange(edit.publicDocument, own, edit.id) : encode(own)],
+      [privateFile, edit ? encodeServerChange(edit.localDocument, local, edit.id) : encode(local)],
     ];
+    const effective = edit
+      ? readMcpManagementDocuments([
+          ...scope.snapshots.slice(0, -2),
+          ...outputs.map(([file, before]) => ({ file, before })),
+        ]).servers
+      : mergeMcpDocuments([scope.project ? effectiveMcp(null, this.environment) : [], own, local]);
+    // Reject unrenderable configuration before writing, including inherited private values.
+    for (const server of effective) publicMcpConfig(server);
+    this.#apply(scope, outputs);
+  }
+
+  #apply(scope: Scope, outputs: [string, string][]) {
+    const privateFile = path.join(scope.directory, "mcp.local.json");
+    const writesPrivate = outputs.some(([file]) => file === privateFile);
     for (const [, after] of outputs)
       if (Buffer.byteLength(after) > 1024 * 1024)
         throw new Error("MCP configuration exceeds the 1 MiB limit");
-    // Reject an unrenderable effective configuration before either file changes,
-    // including private values inherited from global scope.
-    for (const server of mergeMcpDocuments([
-      scope.project ? effectiveMcp(null, this.environment) : [],
-      publicServers,
-      localServers,
-    ]))
-      publicMcpConfig(server);
     const snapshots = [...scope.snapshots];
-    if (scope.project) {
+    if (scope.project && writesPrivate) {
       const ignore = snapshot(path.join(scope.project, ".gitignore"));
       snapshots.push(ignore);
       // An earlier ignore rule can be undone by a later negation. Keep a private-file
@@ -878,7 +969,8 @@ export class McpManagement {
     });
     this.#revision(this.#scope(scope.project ?? undefined), scope.revision);
     if (!changes.length) return;
-    if (existsSync(privateFile) && process.platform !== "win32") chmodSync(privateFile, 0o600);
+    if (writesPrivate && existsSync(privateFile) && process.platform !== "win32")
+      chmodSync(privateFile, 0o600);
     const backups = path.join(this.dataDir, "mcp-config-backups");
     mkdirSync(backups, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") chmodSync(backups, 0o700);
@@ -895,7 +987,7 @@ export class McpManagement {
       protectedHome: [],
       approvedApplication: changes.map((change) => change.target),
     });
-    if (process.platform !== "win32") chmodSync(privateFile, 0o600);
+    if (writesPrivate && process.platform !== "win32") chmodSync(privateFile, 0o600);
   }
 }
 

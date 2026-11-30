@@ -20,8 +20,10 @@ import { Commands } from "./commands";
 import { resolveCommand } from "./command-resolution";
 import {
   type McpServer,
+  availableMcp,
   effectiveMcp,
   mcpDocumentSchema,
+  readAvailableMcp,
   readMcpDocument,
   userHome,
 } from "./mcp-config-read";
@@ -168,7 +170,7 @@ export class McpManager {
   }
 
   list(project?: string): McpServer[] {
-    return effectiveMcp(this.#project(project), this.environment).map(maskServer);
+    return availableMcp(this.#project(project), this.environment).map(maskServer);
   }
 
   get(serverId: string, project?: string): McpServer | null {
@@ -177,7 +179,7 @@ export class McpManager {
 
   getPrivate(serverId: string, project?: string): McpServer | null {
     return (
-      effectiveMcp(this.#project(project), this.environment).find(
+      availableMcp(this.#project(project), this.environment).find(
         (server) => server.id === serverId,
       ) ?? null
     );
@@ -217,7 +219,7 @@ export class McpManager {
 
   serversForHub(project: string, agent: string): McpServer[] {
     if (!AGENTS.has(agent)) throw new Error("Unsupported MCP target agent");
-    return effectiveMcp(this.#project(project), this.environment).filter(
+    return availableMcp(this.#project(project), this.environment).filter(
       (server) =>
         server.enabled && (!server.targets.length || server.targets.includes(agent as never)),
     );
@@ -241,7 +243,7 @@ export class McpManager {
             read_only: tool.readOnlyHint,
           })),
         },
-        ...effectiveMcp(scope, this.environment).map((server) => {
+        ...availableMcp(scope, this.environment).map((server) => {
           const cached = this.#cachedCatalog(server, scope);
           return {
             server_id: server.id,
@@ -305,7 +307,10 @@ export class McpManager {
 
   #publicToolNamespace(project: string) {
     const scope = this.#project(project);
-    return effectiveMcp(scope, this.environment).map((server) => {
+    const { servers, documents } = readAvailableMcp(scope, this.environment);
+    const blockedIds = new Set(documents.flatMap(({ blockedIds }) => [...blockedIds]));
+    const namespace = servers.map((server) => {
+      blockedIds.delete(server.id);
       const catalog = this.#cachedCatalog(server, scope);
       return {
         serverId: server.id,
@@ -313,6 +318,10 @@ export class McpManager {
         tools: catalog === null ? null : new Set(catalog.map((tool) => tool.name)),
       };
     });
+    // Reserve broken definitions' prefixes so stale public tool names cannot change owners.
+    for (const serverId of blockedIds)
+      namespace.push({ serverId, prefix: `${serverId}__`, tools: null });
+    return namespace;
   }
 
   #resolvePublicTool(
@@ -371,13 +380,13 @@ export class McpManager {
 
   cachedTools(serverId: string, project?: string): ToolDescriptor[] {
     const scope = this.#project(project);
-    const server = effectiveMcp(scope, this.environment).find((item) => item.id === serverId);
+    const server = availableMcp(scope, this.environment).find((item) => item.id === serverId);
     return server ? (this.#cachedCatalog(server, scope) ?? []) : [];
   }
 
   hasCurrentProbe(serverId: string, project?: string): boolean {
     const scope = this.#project(project);
-    const server = effectiveMcp(scope, this.environment).find((item) => item.id === serverId);
+    const server = availableMcp(scope, this.environment).find((item) => item.id === serverId);
     return server !== undefined && this.#cachedCatalog(server, scope) !== null;
   }
 
@@ -831,7 +840,7 @@ export class McpManager {
       installation.installed_at,
       installation.updated_at,
     );
-    const serverConfig = effectiveMcp(this.#project(project), this.environment).find(
+    const serverConfig = availableMcp(this.#project(project), this.environment).find(
       (item) => item.id === installationId,
     );
     const tools = serverConfig ? await this.#connect(serverConfig, false).catch(() => []) : [];
@@ -885,7 +894,7 @@ export class McpManager {
   }
 
   async probe(serverId: string, project?: string): Promise<ToolDescriptor[]> {
-    const server = effectiveMcp(this.#project(project), this.environment).find(
+    const server = availableMcp(this.#project(project), this.environment).find(
       (item) => item.id === serverId,
     );
     if (!server) throw new Error("Unknown MCP server");
@@ -916,7 +925,7 @@ export class McpManager {
       await Promise.allSettled([...connecting, ...closing]);
       if (children.some((child) => child.exitCode === null && child.signalCode === null))
         throw new Error("MCP server did not exit before restart");
-      const server = effectiveMcp(this.#project(project), this.environment).find(
+      const server = availableMcp(this.#project(project), this.environment).find(
         (item) => item.id === serverId,
       );
       if (!server) throw new Error("Unknown MCP server");

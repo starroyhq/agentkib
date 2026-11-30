@@ -4,6 +4,7 @@ import { useQueries } from "@tanstack/react-query";
 import { LoadingSkeleton } from "@agentkib/session-ui";
 import type {
   ManagedMcpServer,
+  McpInvalidEntryTarget,
   McpManagedEntry,
   McpManagementState,
 } from "@agentkib/runtime-protocol";
@@ -30,6 +31,7 @@ import {
 import { useAppDialogs } from "@/components/AppDialogProvider";
 import { McpChoice } from "./McpControls";
 import { McpRuntimeProbe } from "./McpRuntimeProbe";
+import { McpInvalidServiceRow } from "./McpInvalidServiceRow";
 import { McpBatchConnectionPanel } from "./McpBatchConnectionPanel";
 import { McpImportPanel } from "./McpImportPanel";
 import { McpPolicyEditor } from "./McpPolicyEditor";
@@ -68,7 +70,7 @@ export function McpManagementPanel({
   onGlobalAliasesChange?: (paths: string[]) => void;
   onOpenIntegrations?: () => void;
 }) {
-  const { tr, localizeMessage, locale } = useI18n();
+  const { tr, localizeMessage, localizeError, locale } = useI18n();
   // Controller records belong to another computer even when their paths match locally.
   const workspaces = suppliedWorkspaces.filter((workspace) => !workspace.remote);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -160,23 +162,42 @@ export function McpManagementPanel({
   const failedQueries = queries.flatMap((query, index) =>
     !query.isFetching && query.error ? [{ query, project: projects[index] }] : [],
   );
-  const hasInvalidServers = queries.some(
-    (query, index) =>
+  const invalidRows = projects.flatMap((sourceProject, index) => {
+    if (!allScopes && sourceProject !== project) return [];
+    const state = queries[index].data;
+    if (!state?.invalidServers) return [];
+    return state.invalidServers.map((entry) => ({
+      entry,
+      target: { project: sourceProject, revision: state.revision, invalidKey: entry.key },
+    }));
+  });
+  const visibleInvalid = invalidRows.filter(
+    ({ entry }) => !search || entry.id?.toLowerCase().includes(search.toLowerCase()),
+  );
+  // Older local backends only report the count.
+  const unlistedInvalidServers = queries.some(
+    ({ data }, index) =>
       (allScopes || projects[index] === project) &&
-      query.data?.diagnostics?.some((item) => item.reason === "mcp-invalid-server"),
+      data?.diagnostics?.some((item) => item.count > (data.invalidServers?.length ?? 0)),
   );
   const currentQuery = queries[projects.indexOf(project)];
   const reading = allScopes ? queries.some((query) => query.isPending) : currentQuery?.isPending;
   const knownScope = allScopes
     ? queries.every((query) => Boolean(query.data))
     : Boolean(currentQuery?.data);
-  const filtered = Boolean(rows.length && (search || agentFilter !== "all"));
-  const empty = knownScope && !reading && !hasInvalidServers && !rows.length;
+  const countVisible = visible.length + visibleInvalid.length;
+  const filtered = Boolean(
+    (rows.length || invalidRows.length) && (search || agentFilter !== "all"),
+  );
+  const empty =
+    knownScope && !reading && !unlistedInvalidServers && !rows.length && !invalidRows.length;
   const others = projects.flatMap((sourceProject, index) => {
     if (sourceProject === project) return [];
-    const count = (queries[index].data?.servers ?? []).filter(
-      (entry) => !sourceProject || (!entry.inherited && entry.scope === "workspace"),
-    ).length;
+    const state = queries[index].data;
+    const count =
+      (state?.servers ?? []).filter(
+        (entry) => !sourceProject || (!entry.inherited && entry.scope === "workspace"),
+      ).length + (state?.invalidServers?.length ?? 0);
     return count ? [{ project: sourceProject, count }] : [];
   });
   const operationProject = writeTarget ?? undefined;
@@ -201,7 +222,7 @@ export function McpManagementPanel({
     if (alive.current) setCatalogEpoch((value) => value + 1);
     await onChanged();
   }
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, failureKey?: string) {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
@@ -209,11 +230,31 @@ export function McpManagementPanel({
     try {
       await action();
     } catch (reason) {
-      if (alive.current) setError(localizeMessage(reason));
+      if (alive.current)
+        setError(failureKey ? localizeError(reason, failureKey) : localizeMessage(reason));
     } finally {
       pending.current = false;
       if (alive.current) setBusy(false);
     }
+  }
+  function openInvalidConfiguration(target: McpInvalidEntryTarget) {
+    void run(() => api.openMcpConfiguration(target), "mcp.manage.openConfigurationFailed");
+  }
+  function removeInvalidConfiguration(target: McpInvalidEntryTarget, name: string) {
+    void run(async () => {
+      if (
+        !(await dialogs.confirm({
+          title: tr("mcp.manage.removeNamedTitle", { name }),
+          description: scopeName(target.project),
+          confirmLabel: tr("common.remove"),
+          tone: "destructive",
+        }))
+      )
+        return;
+      if (!alive.current) return;
+      await api.removeMcpConfiguration(target);
+      if (alive.current) await refresh();
+    }, "mcp.manage.removeConfigurationFailed");
   }
   async function save(entry: LibraryEntry, patch: Partial<ManagedMcpServer>) {
     await run(async () => {
@@ -425,7 +466,7 @@ export function McpManagementPanel({
           {error}
         </p>
       )}
-      {hasInvalidServers && (
+      {unlistedInvalidServers && (
         <p role="status" className="text-sm text-muted-foreground">
           {tr("mcp.manage.invalidServers")}
         </p>
@@ -578,26 +619,28 @@ export function McpManagementPanel({
           )}
         </div>
       )}
-      {!!visible.length && (
+      {countVisible > 0 && (
         <div className="overflow-x-auto rounded-xl border">
           <table className="w-full text-sm">
             <thead>
               <tr>
                 <th className="w-10 p-3">
-                  <Checkbox
-                    aria-label={tr("mcp.manage.selectVisible")}
-                    checked={
-                      visible.length > 0 && visible.every((entry) => selected.includes(entry.key))
-                    }
-                    onCheckedChange={(checked) =>
-                      setSelected(checked ? visible.map((entry) => entry.key) : [])
-                    }
-                  />
+                  {visible.length > 0 && (
+                    <Checkbox
+                      aria-label={tr("mcp.manage.selectVisible")}
+                      checked={
+                        visible.length > 0 && visible.every((entry) => selected.includes(entry.key))
+                      }
+                      onCheckedChange={(checked) =>
+                        setSelected(checked ? visible.map((entry) => entry.key) : [])
+                      }
+                    />
+                  )}
                 </th>
                 <th className="p-3 text-left">{tr("mcp.manage.services")}</th>
                 <th className="p-3 text-right">
                   <span className="text-xs text-muted-foreground">
-                    {tr("mcp.manage.serviceCount", { count: visible.length })}
+                    {tr("mcp.manage.serviceCount", { count: countVisible })}
                   </span>
                 </th>
               </tr>
@@ -803,14 +846,25 @@ export function McpManagementPanel({
                   </td>
                 </tr>
               ))}
+              {visibleInvalid.map(({ entry, target }) => (
+                <McpInvalidServiceRow
+                  key={`invalid:${rowKey(target.project, entry.key)}`}
+                  entry={entry}
+                  target={target}
+                  scopeName={scopeName(target.project)}
+                  busy={busy}
+                  onOpen={openInvalidConfiguration}
+                  onRemove={removeInvalidConfiguration}
+                />
+              ))}
             </tbody>
           </table>
         </div>
       )}
-      {!visible.length &&
+      {countVisible === 0 &&
         (reading ? (
           <LoadingSkeleton label={tr("common.loading")} rows={4} className="p-5" />
-        ) : knownScope && (filtered || !hasInvalidServers) ? (
+        ) : knownScope && (filtered || !unlistedInvalidServers) ? (
           <div className="grid justify-items-center gap-3 rounded-xl border bg-card p-8 text-center">
             <h3>
               {filtered

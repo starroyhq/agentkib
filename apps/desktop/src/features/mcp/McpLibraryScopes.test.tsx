@@ -11,7 +11,13 @@ import type { McpManagedEntry } from "@agentkib/runtime-protocol";
 import type { WorkspaceSummary } from "@/core/types";
 import { McpManagementPanel } from "./McpManagementPanel";
 vi.mock("@/core/api", () => ({
-  api: { mcpManagementState: vi.fn(), saveMcpConfiguration: vi.fn(), probeMcpRuntime: vi.fn() },
+  api: {
+    mcpManagementState: vi.fn(),
+    saveMcpConfiguration: vi.fn(),
+    removeMcpConfiguration: vi.fn(),
+    openMcpConfiguration: vi.fn(),
+    probeMcpRuntime: vi.fn(),
+  },
 }));
 vi.mock("@/components/AppDialogProvider", () => ({
   useAppDialogs: () => ({ confirm: vi.fn().mockResolvedValue(true) }),
@@ -164,6 +170,66 @@ it("retains readable services when configuration contains invalid rows", async (
   expect(screen.getByText("Global service")).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();
 });
+it("opens and removes a specific unreadable row without affecting a readable service with the same ID", async () => {
+  const invalidKey = "public:1";
+  const deleted = new Set<string | undefined>();
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
+    revision: project ? "project-revision" : "global-revision",
+    servers: [entry(project ? "workspace" : "global")],
+    ...(deleted.has(project)
+      ? {}
+      : {
+          diagnostics: [{ reason: "mcp-invalid-server" as const, count: 1 }],
+          invalidServers: [
+            {
+              key: invalidKey,
+              id: "same",
+              scope: project ? "workspace" : "global",
+              configPath: project
+                ? "/fixture/one/.agentkib/mcp.json"
+                : "/fixture/home/.agentkib/mcp.json",
+              reason: "mcp-invalid-server",
+            },
+          ],
+        }),
+  }));
+  vi.mocked(api.removeMcpConfiguration).mockImplementation(async ({ project }) => {
+    deleted.add(project);
+    return { revision: "removed", servers: [] };
+  });
+  vi.mocked(api.openMcpConfiguration).mockResolvedValue(undefined);
+  show();
+
+  await waitFor(() => expect(screen.getAllByText("Unreadable")).toHaveLength(2));
+  const [globalInvalid, workspaceInvalid] = screen.getAllByText("Unreadable");
+  const globalRow = within(globalInvalid.closest("tr")!);
+  const projectRow = within(workspaceInvalid.closest("tr")!);
+  expect(globalRow.getByText("Global")).toBeVisible();
+  expect(projectRow.getByText("Project northstar-api")).toBeVisible();
+  expect(globalRow.queryByRole("switch")).toBeNull();
+  expect(projectRow.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByText("Some services unavailable")).toBeNull();
+  expect(screen.getByText("Global service")).toBeVisible();
+  expect(screen.getByText("Project service")).toBeVisible();
+
+  const user = userEvent.setup();
+  await user.click(projectRow.getByRole("button", { name: "More actions for same" }));
+  await screen.findByRole("menuitem", { name: "Open Configuration" });
+  expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+    "Open Configuration",
+    "Remove",
+  ]);
+  await user.click(screen.getByRole("menuitem", { name: "Open Configuration" }));
+  const target = { project: workspace.path, revision: "project-revision", invalidKey };
+  expect(api.openMcpConfiguration).toHaveBeenCalledExactlyOnceWith(target);
+  await user.click(projectRow.getByRole("button", { name: "More actions for same" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+  await waitFor(() => expect(screen.getAllByText("Unreadable")).toHaveLength(1));
+  expect(api.removeMcpConfiguration).toHaveBeenCalledExactlyOnceWith(target);
+  expect(screen.getByText("Global service")).toBeVisible();
+  expect(screen.getByText("Project service")).toBeVisible();
+});
+
 it("keeps the global and eight workspace reads within the same concurrency limit", async () => {
   vi.useFakeTimers();
   const workspaces = Array.from({ length: 8 }, (_, index) => ({

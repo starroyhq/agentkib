@@ -56,6 +56,7 @@ export function McpManagementPanel({
   drafts,
   scope,
   onScopeChange,
+  onGlobalAliasesChange,
   onOpenIntegrations,
 }: {
   project?: string;
@@ -64,6 +65,7 @@ export function McpManagementPanel({
   drafts: Map<string, McpEditorState>;
   scope?: string;
   onScopeChange?: (scope: string) => void;
+  onGlobalAliasesChange?: (paths: string[]) => void;
   onOpenIntegrations?: () => void;
 }) {
   const { tr, localizeMessage, locale } = useI18n();
@@ -88,6 +90,14 @@ export function McpManagementPanel({
     })),
   });
   const snapshot = (sourceProject?: string) => queries[projects.indexOf(sourceProject)]?.data;
+  const globalAliases = projects.filter(
+    (path): path is string => !!path && snapshot(path)?.scopeAlias === "mcp-scope-is-global",
+  );
+  useEffect(() => {
+    onGlobalAliasesChange?.(globalAliases);
+    if (project && globalAliases.includes(project)) onScopeChange?.("");
+  }, [globalAliases, project, onGlobalAliasesChange, onScopeChange]);
+  const projectScopes = workspaces.filter((workspace) => !globalAliases.includes(workspace.path));
   const scopeName = (sourceProject?: string) =>
     sourceProject
       ? tr("mcp.manage.projectScope", {
@@ -126,6 +136,7 @@ export function McpManagementPanel({
   const rows: LibraryEntry[] = projects.flatMap((sourceProject, index) => {
     if (!allScopes && sourceProject !== project) return [];
     const state = queries[index].data;
+    if (state?.scopeAlias) return [];
     return (state?.servers ?? [])
       .filter(
         (entry) =>
@@ -149,13 +160,18 @@ export function McpManagementPanel({
   const failedQueries = queries.flatMap((query, index) =>
     !query.isFetching && query.error ? [{ query, project: projects[index] }] : [],
   );
+  const hasInvalidServers = queries.some(
+    (query, index) =>
+      (allScopes || projects[index] === project) &&
+      query.data?.diagnostics?.some((item) => item.reason === "mcp-invalid-server"),
+  );
   const currentQuery = queries[projects.indexOf(project)];
   const reading = allScopes ? queries.some((query) => query.isPending) : currentQuery?.isPending;
   const knownScope = allScopes
     ? queries.every((query) => Boolean(query.data))
     : Boolean(currentQuery?.data);
   const filtered = Boolean(rows.length && (search || agentFilter !== "all"));
-  const empty = knownScope && !reading && !rows.length;
+  const empty = knownScope && !reading && !hasInvalidServers && !rows.length;
   const others = projects.flatMap((sourceProject, index) => {
     if (sourceProject === project) return [];
     const count = (queries[index].data?.servers ?? []).filter(
@@ -308,7 +324,7 @@ export function McpManagementPanel({
     <SelectItem key="global" value={globalChoice}>
       {tr("mcp.globalScope")}
     </SelectItem>,
-    ...workspaces.map((workspace) => (
+    ...projectScopes.map((workspace) => (
       <SelectItem key={workspace.id} value={workspace.path}>
         {workspace.name}
       </SelectItem>
@@ -335,7 +351,9 @@ export function McpManagementPanel({
         />
         {catalog && (
           <McpChoice
-            value={scope === "" ? globalChoice : scope!}
+            value={
+              scope === "" || (project && globalAliases.includes(project)) ? globalChoice : scope!
+            }
             aria-label={tr("mcp.scope")}
             onValueChange={(value) => onScopeChange?.(value === globalChoice ? "" : value)}
           >
@@ -398,6 +416,11 @@ export function McpManagementPanel({
           {error}
         </p>
       )}
+      {hasInvalidServers && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {tr("mcp.manage.invalidServers")}
+        </p>
+      )}
       {failedQueries.map(({ query, project: sourceProject }) => {
         const busyRead = isMcpReadQueueFull(query.error);
         return (
@@ -411,10 +434,7 @@ export function McpManagementPanel({
                 {tr("mcp.manage.readBusy")} · {scopeName(sourceProject)}
               </p>
             ) : (
-              <>
-                <p>{tr("mcp.manage.scopeReadFailed", { scope: scopeName(sourceProject) })}</p>
-                <p>{localizeMessage(query.error)}</p>
-              </>
+              <p>{tr("mcp.manage.scopeReadFailed", { scope: scopeName(sourceProject) })}</p>
             )}
             <Button variant="outline" onClick={() => void query.refetch()}>
               {tr("common.retry")}
@@ -456,7 +476,7 @@ export function McpManagementPanel({
       )}
       {open === "connect" && (
         <McpBatchConnectionPanel
-          workspaces={workspaces}
+          workspaces={projectScopes}
           project={project}
           servicesRevision={JSON.stringify([
             projects.map((p) => [p, snapshot(p)?.revision]),
@@ -781,7 +801,7 @@ export function McpManagementPanel({
       {!visible.length &&
         (reading ? (
           <LoadingSkeleton label={tr("common.loading")} rows={4} className="p-5" />
-        ) : knownScope ? (
+        ) : knownScope && (filtered || !hasInvalidServers) ? (
           <div className="grid justify-items-center gap-3 rounded-xl border bg-card p-8 text-center">
             <h3>
               {filtered

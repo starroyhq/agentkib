@@ -608,7 +608,7 @@ describe("McpHubPage management", () => {
       fireEvent.click(screen.getByRole("button", { name: tr("common.search") }));
       const alert = await screen.findByRole("alert");
       expect(alert).toHaveTextContent(tr("mcp.registrySearchFailed"));
-      expect(alert).toHaveTextContent("Registry unavailable");
+      expect(alert).not.toHaveTextContent("Registry unavailable");
       expect(screen.getAllByRole("alert")).toHaveLength(1);
       expect(screen.queryByText(tr("mcp.registryEmpty"))).not.toBeInTheDocument();
       expect(screen.queryByText(tr("mcp.registryNoResults"))).not.toBeInTheDocument();

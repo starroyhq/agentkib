@@ -7,6 +7,19 @@ import { queryDefaults, useOptionalQueryClient } from "@/features/home/home-quer
 
 export type SkillLibrary = { installed: InstalledSkill[]; removed: RemovedSkill[] };
 
+export function summarizeSkillErrors(
+  operationErrors: readonly unknown[],
+  queryErrors: readonly unknown[],
+  localizeError: (reason: unknown, messageKey: string) => string,
+): string {
+  const readErrors = new Set(queryErrors.filter(Boolean));
+  const errors = new Set([...operationErrors, ...readErrors]);
+  const messages = Array.from(errors, (reason) =>
+    localizeError(reason, readErrors.has(reason) ? "skills.manager.readFailed" : "errors.generic"),
+  );
+  return [...new Set(messages)].join(" · ");
+}
+
 export const skillKeys = {
   all: ["skills"] as const,
   inventory: () => [...skillKeys.all, "inventory"] as const,

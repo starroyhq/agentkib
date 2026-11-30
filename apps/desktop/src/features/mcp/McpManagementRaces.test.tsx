@@ -18,11 +18,16 @@ import { McpPolicyEditor } from "./McpPolicyEditor";
 import { McpImportPanel } from "./McpImportPanel";
 import { McpBatchConnectionPanel } from "./McpBatchConnectionPanel";
 
-const messages = vi.hoisted(() => ({
-  tr: (key: string) => key,
-  localizeMessage: (reason: unknown) => (reason instanceof Error ? reason.message : String(reason)),
-}));
-vi.mock("@/core/useI18n", () => ({ useI18n: () => messages }));
+vi.mock("@/core/useI18n", async () => {
+  const { default: copy } = await import("../../locales/en-US.json");
+  return {
+    useI18n: () => ({
+      tr: (key: string) => (key === "common.retry" ? copy["common.retry"] : key),
+      localizeMessage: (reason: unknown) =>
+        reason instanceof Error ? reason.message : String(reason),
+    }),
+  };
+});
 vi.mock("@/components/AppDialogProvider", () => ({
   useAppDialogs: () => ({ confirm: vi.fn().mockResolvedValue(true) }),
 }));
@@ -347,19 +352,19 @@ describe("MCP management review regressions", () => {
       expect(save).toBeDisabled();
       expect(read).toHaveBeenCalledOnce();
       expect(screen.queryByRole("alert")).toBeNull();
-      expect(screen.queryByRole("button", { name: "common.retry" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       await act(() => vi.advanceTimersByTimeAsync(310));
       if (persistent) {
         expect(read).toHaveBeenCalledTimes(3);
         expect(save).toBeDisabled();
         expect(screen.getByRole("status")).toHaveTextContent("mcp.manage.readBusy");
         read.mockResolvedValue(directory());
-        fireEvent.click(screen.getByRole("button", { name: "common.retry" }));
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
         await act(() => vi.advanceTimersByTimeAsync(10));
         expect(read).toHaveBeenCalledTimes(4);
       } else expect(read).toHaveBeenCalledTimes(2);
       expect(save).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "common.retry" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
       expect(api.saveMcpPolicy).not.toHaveBeenCalled();
     },

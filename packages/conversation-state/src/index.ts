@@ -203,6 +203,11 @@ export function reduceSessionStreamEvent<Live extends object>(
   const sameEpoch = state.epoch === event.epoch && state.runtimeBootId === event.runtimeBootId;
   const eventEpoch = JSON.stringify([event.runtimeBootId, event.epoch]);
   if (state.retiredEpochs.includes(eventEpoch)) return state;
+  // A new subscription epoch cannot reopen a retired runtime's transcript.
+  if (state.runtimeBootId !== event.runtimeBootId) {
+    const runtimePrefix = `[${JSON.stringify(event.runtimeBootId)},`;
+    if (state.retiredEpochs.some((epoch) => epoch.startsWith(runtimePrefix))) return state;
+  }
   if (event.type === "snapshot") {
     // A new subscription may replay its baseline; it must never overwrite newer items.
     if (sameEpoch && event.seq < state.seq) return state;

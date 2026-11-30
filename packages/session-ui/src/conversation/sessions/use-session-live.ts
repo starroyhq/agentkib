@@ -606,7 +606,7 @@ export function useSessionLive({
           try {
             const event = JSON.parse(data) as SessionStreamEvent<Live>;
             if (event.sessionId !== id) return false;
-            const previous = store.getSnapshot();
+            let previous = store.getSnapshot();
             const pagination = nativeCoverage.current.historyPagination;
             if (
               pagination?.blockSourceScope &&
@@ -616,12 +616,12 @@ export function useSessionLive({
             ) {
               // Manual refresh and stale-cursor recovery can establish a new
               // source while the stream remains open.
-              const synced = store.reconcileNativeBlockScopes(
+              previous = store.reconcileNativeBlockScopes(
                 pagination.nativeBlockScopes,
                 pagination.blockSourceScope,
               );
-              sourceItems = synced.items;
-              nativeCoverage.current.items = synced.items;
+              sourceItems = previous.items;
+              nativeCoverage.current.items = previous.items;
             }
             const next = store.dispatch(
               event,

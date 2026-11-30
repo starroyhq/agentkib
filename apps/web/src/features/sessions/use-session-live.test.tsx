@@ -388,6 +388,13 @@ describe("native conversation event delivery", () => {
     await act(async () => deliver(snapshot(0)));
     expect(view.result.current.page?.events).toEqual([row("new-http")]);
     view.emit(2, "snapshot", { ...initialSnapshot, items: [row("late-old")] });
+    await act(async () =>
+      deliver({
+        ...envelope(0, "snapshot", { ...initialSnapshot, items: [row("late-old-other-epoch")] }),
+        epoch: "late-old-epoch",
+      }),
+    );
+    expect(view.result.current.page?.events).toEqual([row("new-http")]);
     await act(async () => deliver(snapshot(1)));
     expect(view.result.current.page?.events).toEqual([row("new-http")]);
     expect(view.client.events).toHaveBeenCalledTimes(2);

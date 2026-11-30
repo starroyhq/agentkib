@@ -30,14 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.37.1 更新
+## 0.37.2 更新
 
-- macOS 和 Linux 上，AgentKib 启动的 Agent 可以使用登录 Shell 的 PATH。从程序坞打开 AgentKib 后，Claude Code 等 Agent 也能找到 Homebrew 工具和用 nvm 安装的 Node.js。
-- 修复重启 AgentKib 后 Worker 汇报可能重复送达的问题。
-- Linux 和 Windows 上，托管 Claude Code 的插话结果未确认时，确认旧进程退出后可以点「核对」。核对不会重发原输入。
-- Claude Code 会话交回终端后，等终端报告当前设置才显示模型和权限标签。连接断开或主机暂时不可用时，会重试首次状态同步。
-- 电脑间只读连接按共享电脑当前登记的工作区读取历史和已读状态，并在返回结果前再核对一次。
-- 电脑间只读连接可以显示 Cursor 和 DeepSeek Harness 的会话，以及历史中的上下文压缩分界。遇到不认识的记录时，其余有效记录仍可读。
+- AgentKib 自动核对发送结果。输入框上方的黄条和「核对」按钮已移除。上一条结果未确认时，可以继续发下一条，原消息不会自动重发。
+- Claude Code Worker 在终端和 AgentKib 之间切换后，可以继续接收任务，未压缩的长会话也能接管。未选模型或推理强度时，沿用 Claude Code 自己的设置。
+- 侧栏更快显示会话开始和停止运行。目录更新失败时保留上次的列表，需要时可点「重试」。
+- 迟到的发送回执会保留新草稿里重新加入的历史引用。
+- 支持的 Codex、Claude Code 会话可发送最多 640 KiB（UTF-8）的消息。
+- 电脑间配对时，比对两端显示的六位校验数字。新配对需要两台电脑都升级，已配对的连接照常使用。
 
 详细内容见[更新记录](CHANGELOG.md)。
 

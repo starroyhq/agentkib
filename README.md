@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.1
+## What’s new in 0.37.2
 
-- Managed agents on macOS and Linux can use tools on your login shell's PATH, including Homebrew tools and Node.js installed with nvm, even when AgentKib is opened from the Dock.
-- Fix duplicate Worker reports after restarting AgentKib.
-- On Linux and Windows, **Verify** can recover an unconfirmed message added to a running Claude Code turn once the previous process has exited. Verification leaves the original input alone.
-- After returning a Claude Code session to the terminal, model and permission labels wait for its current settings. AgentKib retries the first status update if the connection drops or the host is temporarily unavailable.
-- Read-only desktop connections check the sharing computer’s current workspace scope before returning history and read status.
-- Read-only desktop connections display Cursor and DeepSeek Harness conversations and context compaction markers. Other valid records stay visible when a record is unrecognized.
+- AgentKib checks send results automatically. The **Verify** button and the banner above the composer are gone. You can send another message when the previous outcome is unconfirmed, and AgentKib leaves the original input alone.
+- Claude Code Workers can keep receiving tasks after switching between the terminal and AgentKib, including long conversations that haven’t been compacted. Without a model or reasoning-effort selection, Claude Code uses its own settings.
+- The sidebar shows when a session starts or stops running sooner. If the conversation list can’t refresh, it keeps the last list and offers **Retry** when needed.
+- Late send receipts preserve history references you add again to a new draft.
+- Supported Codex and Claude Code sessions accept messages up to 640 KiB in UTF-8.
+- When pairing computers, compare the six-digit verification number shown on both. New pairing requires both computers to update. Existing connections continue to work.
 
 See the [changelog](CHANGELOG.md) for details.
 

@@ -1,6 +1,7 @@
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  type OutcomeDraftItems,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
   type ControlKind,
@@ -2247,6 +2248,7 @@ export function useSessionController<Words extends ControllerWords>(
       Partial<SessionActionBody>,
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
+    draftItems?: OutcomeDraftItems,
   ) {
     const settingsAction = isSessionSettingsAction(action);
     const canDismissOwnerWait = (state: Live | undefined) =>
@@ -2377,6 +2379,7 @@ export function useSessionController<Words extends ControllerWords>(
             generation: g,
             action,
             fields,
+            draftItems,
           });
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
@@ -2503,7 +2506,8 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
         rememberPending(scope, { requestId, sessionId: id, kind: action });
-        if (isSessionInputControl(action)) keepActionOutcomeDraft(id, requestId, scope, fields);
+        if (isSessionInputControl(action))
+          keepActionOutcomeDraft(id, requestId, scope, fields, draftItems);
         durablePending.current = readPending(scope);
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
@@ -2555,7 +2559,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields });
+        retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields, draftItems });
         setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;
@@ -2822,7 +2826,7 @@ export function useSessionController<Words extends ControllerWords>(
       )
     )
       return;
-    const next = [...prior, reference];
+    const next = [...prior, { ...reference }];
     if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
     setHistoryReferences(next);
   }

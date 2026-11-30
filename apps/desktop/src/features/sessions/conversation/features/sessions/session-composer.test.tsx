@@ -486,7 +486,7 @@ describe("composer sending shortcuts", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: [], resourceIds: ["file"] },
+        { attachmentIds: [], resourceIds: ["file"], resourceSelections: [expect.any(Symbol)] },
       ),
     );
   });
@@ -1111,6 +1111,7 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control.mock.lastCall?.[5]).toEqual({
       attachmentIds: ["attachment"],
       resourceIds: ["file"],
+      resourceSelections: [expect.any(Symbol)],
     });
   });
 
@@ -1151,6 +1152,7 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control.mock.lastCall?.[5]).toEqual({
       attachmentIds: ["attachment"],
       resourceIds: ["file"],
+      resourceSelections: [expect.any(Symbol)],
     });
   });
 
@@ -1325,7 +1327,11 @@ describe("composer sending shortcuts", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: ["spec"], resourceIds: ["draft-resource"] },
+        {
+          attachmentIds: ["spec"],
+          resourceIds: ["draft-resource"],
+          resourceSelections: [expect.any(Symbol)],
+        },
       ),
     );
     rerender(<SessionComposer />);

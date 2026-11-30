@@ -95,6 +95,7 @@
   "apps/desktop/test/live-tool-details.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/local-runtime-trace.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mac-owned-process-tree.test.ts": {"jobs": ["macos"]},
+  "apps/desktop/test/managed-ledger-io.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/managed-session-lock.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mcp-agent-home.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mcp-claude-scopes.test.ts": {"jobs": ["desktop"]},

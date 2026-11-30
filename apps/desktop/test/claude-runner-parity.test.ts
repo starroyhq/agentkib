@@ -143,6 +143,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       send({type:'system',subtype:'init',model:'fixture-actual-model',permissionMode:'plan'});
     if(frame.request.subtype === 'initialize' && process.env.PARITY_MODE === 'inherited-plan')
       send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
+    if(frame.request.subtype === 'initialize' && mode === 'handover-effort')
+      send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
     if(first && frame.request.subtype === 'set_model' && process.env.PARITY_MODE.startsWith('model-replay-')) {
       send({type:'user',isReplay:true,parent_tool_use_id:null,session_id:firstSession,uuid:first,
         message:{role:'user',content:process.env.PARITY_MODE === 'model-replay-output'
@@ -154,6 +156,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
         : mode === 'fable-concrete-catalog'
           ? [{value:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['low','max']}]
+          : mode === 'handover-effort'
+            ? [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:['low','high']},
+                {value:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['low','max']}]
           : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:mode === 'hold-startup-effort' ? ['low','high','max'] : ['low','high'],
               ...(process.env.PARITY_MODE === 'bad-resolved-model' ? {resolvedModel:[]} : {})}],
       commands: [{name:'fixture:check',description:'Synthetic command'}],
@@ -553,6 +558,39 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
         f.runner.configure({ model: "FABLE" }, f.runner.snapshot().revision),
       ).resolves.toMatchObject({ settings: { model: "claude-fable-5-2", effort: "max" } });
       expect(controls().at(-1)).toEqual({ subtype: "set_model", model: "claude-fable-5-2" });
+    });
+
+    it("requires an explicit effort model when native handover initialized with a different model", async () => {
+      const f = fixture(
+        "handover-effort",
+        { terminalHandover: true, requireExplicitEffortModel: true },
+        false,
+      );
+      const prepared = await f.runner.prepare(f.executable);
+      expect(prepared.settings.model).toBe("fixture-model");
+      expect(f.frames()[0].args).not.toContain("--model");
+      expect(f.frames()[0].args).not.toContain("--effort");
+
+      const claim = vi.fn();
+      const revision = f.runner.snapshot().revision;
+      for (const effort of ["high", "max", null] as const) {
+        await expect(f.runner.configure({ effort }, revision, claim)).rejects.toThrow(
+          "native-model-unconfirmed",
+        );
+      }
+      expect(claim).not.toHaveBeenCalled();
+      expect(f.frames().filter((frame) => frame.type === "control_request")).toHaveLength(1);
+
+      await expect(
+        f.runner.configure({ model: "fable", effort: "max" }, revision, claim),
+      ).resolves.toMatchObject({ settings: { model: "claude-fable-5-2", effort: "max" } });
+      expect(claim).toHaveBeenCalledOnce();
+      expect(f.frames().filter((frame) => frame.request?.subtype === "set_model")).toMatchObject([
+        { request: { model: "claude-fable-5-2" } },
+      ]);
+      await expect(
+        f.runner.configure({ effort: "low" }, f.runner.snapshot().revision),
+      ).resolves.toMatchObject({ settings: { effort: "low" } });
     });
 
     it("validates effort against the resolved inherited model without selecting the alias", async () => {

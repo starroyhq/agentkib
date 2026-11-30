@@ -1,3 +1,4 @@
+import type { OutcomeDraftItems } from "../../session-control";
 import {
   useCallback,
   useEffect,
@@ -95,6 +96,7 @@ type ComposerControlsSession = {
   runSessionAction: (
     action: SessionAction,
     fields?: Partial<SessionActionBody>,
+    draftItems?: OutcomeDraftItems,
   ) => Promise<unknown>;
   capabilities?: SessionCapabilities;
   usageEpoch: string;
@@ -1064,6 +1066,7 @@ export function SessionComposerControls({
     displayFallback: displayModelFallback,
     retainedEffortOptions,
     canBrowseModelSettings,
+    canShowDefaultModel,
   } = useComposerModelDisplay({
     client,
     access,
@@ -1565,7 +1568,7 @@ export function SessionComposerControls({
                   ? (provider?.models.effortDefault ?? managedAgent !== null)
                   : undefined,
                 modelDefault:
-                  !settingsUnavailable &&
+                  canShowDefaultModel &&
                   provider?.models.modelDefault &&
                   (desktop ? !preparesSettings : !reservesModelSlot || settingsReadable),
                 clearEffort: desktop

@@ -157,7 +157,7 @@ export function discoverConfiguredWorkspaces(environment: NodeJS.ProcessEnv) {
     candidates: normalizeDiscoveryCandidates(candidates, environment),
     errors,
     source_diagnostics,
-    home_assets: scanNativeHomeAssets(environment),
+    home_assets: scanNativeHomeAssets(environment, errors),
     installations: agentInstallations(environment),
   };
 }

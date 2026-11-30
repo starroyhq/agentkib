@@ -2,6 +2,9 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createClaudeFixtureDirectoryGuard } from "./claude-config-isolation";
+
+const guardConfigDirectory = createClaudeFixtureDirectoryGuard();
 
 /**
  * A scripted stand-in for the Claude CLI, built from hand-made stream-json frames. It records
@@ -49,6 +52,7 @@ export function createFakeClaude(prefix = "agentkib-claude-drift-") {
   const workspace = path.join(root, "workspace");
   const home = path.join(root, "home");
   const config = path.join(root, "config");
+  guardConfigDirectory(config);
   const bin = path.join(root, "bin");
   for (const directory of [workspace, home, config, bin]) mkdirSync(directory, { mode: 0o700 });
   const log = path.join(root, "frames.jsonl");

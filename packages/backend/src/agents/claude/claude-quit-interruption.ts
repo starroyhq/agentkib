@@ -98,6 +98,7 @@ async function beforeStop(sources: ClaudeQuitObservation, { record, snapshot }: 
       record.nativeId,
       snapshot.turnId,
       sources.mark(record, snapshot.turnId),
+      snapshot.pendingSteeringIds,
     );
     if (observation) return { transcript, observation };
   } catch {
@@ -113,8 +114,9 @@ export async function inspectClaudeQuitCandidate(
     const candidate = sources.current();
     if (!candidate) return;
     await sources.verifyOwner(candidate);
-    if (!sameTurn(candidate, sources.current())) return;
-    const before = await beforeStop(sources, candidate);
+    const verified = sources.current();
+    if (!sameTurn(candidate, verified)) return;
+    const before = await beforeStop(sources, verified);
     const current = sources.current();
     if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
     const turnId = current.snapshot.turnId;
@@ -149,8 +151,9 @@ export async function interruptClaudeForQuit(
     } finally {
       commands.close();
     }
-    if (!sameTurn(candidate, sources.current())) return;
-    const before = await beforeStop(sources, candidate);
+    const verified = sources.current();
+    if (!sameTurn(candidate, verified)) return;
+    const before = await beforeStop(sources, verified);
     const current = sources.current();
     if (!sameTurn(candidate, current) || before?.observation.state === "finished") return;
     const { record, runner, snapshot } = current;

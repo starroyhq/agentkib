@@ -58,7 +58,7 @@ function fixture(
     isSessionObserved?: (id: string) => boolean;
     registerWorkers?: boolean;
     quitSettings?: boolean;
-    quitTranscript?: "long" | "invalid";
+    quitTranscript?: "long" | "invalid" | "steered";
     changeHistoryDuringResume?: boolean;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
@@ -131,8 +131,17 @@ if (process.env.AUTO_EXTERNAL === "1") {
       } });
     } else if (frame.type === "user") {
       const transcript = process.env.CLAUDE_CONFIG_DIR + "/" + frame.session_id + ".jsonl";
+      const steered = process.env.AUTO_QUIT_TRANSCRIPT === "steered" && frame.priority === "next";
       fs.appendFileSync(transcript, JSON.stringify({ type: "user", uuid: frame.uuid,
-        sessionId: frame.session_id, cwd: process.cwd(), message: frame.message }) + "\n");
+        sessionId: frame.session_id, cwd: process.cwd(), message: frame.message,
+        ...(steered && { entrypoint: "sdk-cli" }) }) + "\n");
+      if (steered) {
+        send({ type: "command_lifecycle", state: "started", command_uuid: frame.uuid,
+          session_id: frame.session_id });
+        send({ type: "assistant", uuid: require("node:crypto").randomUUID(), parent_tool_use_id: null,
+          message: { model: "synthetic-model", content: [{ type: "text", text: "Quit fixture steer started" }] } });
+        return;
+      }
       if (process.env.AUTO_QUIT_TRANSCRIPT && frame.message.content === "hold result") {
         if (process.env.AUTO_QUIT_TRANSCRIPT === "invalid")
           fs.appendFileSync(transcript, "{invalid fixture record}\n");
@@ -553,7 +562,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return transcript;
     }
 
-    async function startTurnWithQuitTranscript(quitTranscript: "long" | "invalid") {
+    async function startTurnWithQuitTranscript(quitTranscript: "long" | "invalid" | "steered") {
       const f = fixture({ quitSettings: true, quitTranscript });
       const { id, nativeId } = f.create();
       const transcript = path.join(f.root, "home", ".claude", `${nativeId}.jsonl`);
@@ -599,6 +608,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     ) {
       return new QuitWork(f.root, {
         sessions: async () => [{ sessionId: id, agent: "claude-code", title: "Synthetic" }],
+        manualCandidates: () => f.owner.manualQuitCandidates(),
         resumeByDefault: () => true,
         candidate: (session, note) => f.owner.quitCandidate(session.sessionId, note),
         assignment: () => assignment,
@@ -721,6 +731,64 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           .filter((frame) => frame.type === "user")
           .map((frame) => frame.uuid),
       ).toEqual([warmup, turnId]);
+    });
+
+    it("records the active opener as manual when Claude has started a separate steering input", async () => {
+      const { f, id, nativeId, warmup, turnId } = await startTurnWithQuitTranscript("steered");
+      const steerId = randomUUID();
+      const steered = f.nextState(
+        id,
+        (state) =>
+          state.turnId === turnId &&
+          typeof state.streamText === "string" &&
+          state.streamText.includes("Quit fixture steer started"),
+      );
+      await expect(
+        f.control(id, "steer", { requestId: steerId, turnId, text: "Steer the opener" }),
+      ).resolves.toMatchObject({ accepted: true });
+      await steered;
+      const runner = f.runner(nativeId);
+      expect(runner.snapshot()).toMatchObject({
+        turnId,
+        status: "running",
+        pendingSteeringIds: [steerId],
+      });
+
+      const report = vi.fn();
+      const before = quitJournal(f, id, report);
+      const preview = await before.prepare();
+      expect(preview.work).toMatchObject([{ resumable: false }]);
+      const requestId = preview.work[0]!.id;
+      await before.stop({ ticket: preview.ticket, resume: true });
+      expect(runner.hasWorker).toBe(false);
+      const record = JSON.parse(
+        readFileSync(path.join(f.root, "claude-managed", `${id}.json`), "utf8"),
+      );
+      expect(record.snapshot).toMatchObject({ turnId, pendingSteeringIds: [steerId] });
+      expect(
+        readControlReceipt(f.root, { requestId: steerId, deviceId: "agentkib-local-owner" }),
+      ).toMatchObject({
+        found: true,
+        status: "accepted",
+      });
+
+      await f.reopen();
+      const after = quitJournal(f, id, report);
+      after.start();
+      await expect(after.list()).resolves.toMatchObject([
+        { id: requestId, status: "interrupted", openSession: true, resumable: false },
+      ]);
+      expect(report).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: requestId, turnId }),
+        assignment,
+        "not-continued",
+      );
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([warmup, turnId, steerId]);
     });
 
     it("does not record a manual interruption when the owned Claude process could not stop", async () => {

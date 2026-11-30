@@ -19,6 +19,7 @@ import {
 // The checkpoint hashes the last 64 KiB at its offset, regardless of log size.
 const MAX_SUFFIX_BYTES = 64 * 1024 * 1024;
 const MAX_ROW_BYTES = 512 * 1024;
+const MAX_STEERING_IDS = 128;
 const TAIL_BYTES = SESSION_LOG_BLOCK_BYTES;
 const DEADLINE_MS = 1_000;
 const NEWLINE = 10;
@@ -33,10 +34,10 @@ export type ClaudeQuitTranscriptProof = {
   tailDigest: string;
 };
 
-export type ClaudeQuitTurnObservation = {
-  proof: ClaudeQuitTranscriptProof;
-  state: "open" | "finished" | "unknown";
-};
+export type ClaudeQuitTurnObservation = { proof: ClaudeQuitTranscriptProof } & (
+  | { state: "open"; admissionOffset: number; steeringIds: ReadonlySet<string> }
+  | { state: "finished" | "unknown" }
+);
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -213,13 +214,14 @@ async function scanSuffix(
   transcript: string,
   nativeId: string,
   turnId: string,
-  from: number,
-  to: number,
-  initial: ScanState,
-  terminalOnly = false,
+  {
+    from,
+    to,
+    terminalOnly = false,
+    steeringIds,
+  }: { from: number; to: number; terminalOnly?: boolean; steeringIds?: ReadonlySet<string> },
 ): Promise<ScanState> {
-  if (to - from > MAX_SUFFIX_BYTES) return "unknown";
-  if (from === to) return initial;
+  if (from >= to || to - from > MAX_SUFFIX_BYTES) return "unknown";
   const preceding = from === 0 ? NEWLINE : (await readRange(log, budget, from - 1, 1))?.[0];
   if (preceding === undefined) return "unknown";
   // Admission can race an older row already being appended. Its remaining bytes
@@ -231,10 +233,10 @@ async function scanSuffix(
     offset: from,
     baselineEnd: from,
     lastItemId: null,
-    lastTurnId: initial === "open" ? turnId : null,
+    lastTurnId: null,
   };
   const decoder = new TextDecoder("utf8", { fatal: true });
-  let state = initial;
+  let state: ScanState = "unknown";
   let rowStart = from;
   let parts: Buffer[] = [];
   for (let position = from, blocks = 0; position < to; blocks++) {
@@ -260,7 +262,11 @@ async function scanSuffix(
           } catch {
             return "unknown";
           }
-          if (object(row) && row.sessionId === nativeId) {
+          if (
+            object(row) &&
+            row.sessionId === nativeId &&
+            !(row.type === "user" && typeof row.uuid === "string" && steeringIds?.has(row.uuid))
+          ) {
             state = applyRow(row, rowStart, cursor, turnId, state, terminalOnly);
             if (state === "finished") return state;
           }
@@ -282,30 +288,31 @@ export function observeClaudeQuitTurn(
   nativeId: string,
   turnId: string,
   value: unknown,
+  steeringIds?: readonly string[],
 ): Promise<ClaudeQuitTurnObservation | undefined> {
   const mark = parseClaudeTranscriptMark(value, nativeId);
   return readWithinBudget(transcript, async (log, file, budget) => {
     const proof = await checkpoint(log, file, budget);
     if (!proof) return;
-    const state =
-      mark &&
-      mark.size <= proof.offset &&
-      (mark.dev === undefined ||
-        (proof.dev === mark.dev &&
-          proof.ino === mark.ino &&
-          proof.birthtimeNs === mark.birthtimeNs))
-        ? await scanSuffix(
-            log,
-            budget,
-            transcript,
-            nativeId,
-            turnId,
-            mark.size,
-            proof.offset,
-            "unknown",
-          )
-        : "unknown";
-    return { proof, state };
+    if (
+      !mark ||
+      mark.size > proof.offset ||
+      (steeringIds?.length ?? 0) > MAX_STEERING_IDS ||
+      (mark.dev !== undefined &&
+        (proof.dev !== mark.dev ||
+          proof.ino !== mark.ino ||
+          proof.birthtimeNs !== mark.birthtimeNs))
+    )
+      return { proof, state: "unknown" };
+    const steering = new Set(steeringIds?.filter((id) => id !== turnId));
+    const state = await scanSuffix(log, budget, transcript, nativeId, turnId, {
+      from: mark.size,
+      to: proof.offset,
+      steeringIds: steering,
+    });
+    return state === "open"
+      ? { proof, state, admissionOffset: mark.size, steeringIds: steering }
+      : { proof, state };
   });
 }
 
@@ -325,25 +332,28 @@ export function observeClaudeQuitStop(
       (await tailDigest(log, budget, old.offset)) !== old.tailDigest
     )
       return;
-    const proof = sameVersion ? old : await checkpoint(log, file, budget);
+    if (sameVersion) return before;
+    const proof = await checkpoint(log, file, budget);
     if (!proof) return;
+    if (before.state === "finished") return { proof, state: "finished" };
+    if (before.state === "open") {
+      // Growth and a matching boundary do not rule out a rewrite earlier in
+      // the marked suffix. Prove the open turn again before saving the checkpoint.
+      const state = await scanSuffix(log, budget, transcript, nativeId, turnId, {
+        from: before.admissionOffset,
+        to: proof.offset,
+        steeringIds: before.steeringIds,
+      });
+      return state === "open" ? { ...before, proof } : { proof, state };
+    }
     // After an uncertain start, only a native terminal naming this precise turn
     // can prove it finished. The append cannot authorize a continuation.
-    const state =
-      before.state === "finished"
-        ? before.state
-        : await scanSuffix(
-            log,
-            budget,
-            transcript,
-            nativeId,
-            turnId,
-            old.offset,
-            proof.offset,
-            before.state,
-            before.state === "unknown",
-          );
-    return { proof, state };
+    const state = await scanSuffix(log, budget, transcript, nativeId, turnId, {
+      from: old.offset,
+      to: proof.offset,
+      terminalOnly: true,
+    });
+    return { proof, state: state === "finished" ? state : "unknown" };
   });
 }
 

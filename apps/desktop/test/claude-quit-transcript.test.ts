@@ -133,6 +133,13 @@ it("proves an open turn beyond the 4 MiB tail without reading the 1152 MiB prefi
     sessionLogs.SESSION_LOG_BLOCK_BYTES,
   );
   expect(reads.reduce((sum, { length }) => sum + length, 0)).toBeLessThan(6 * MiB);
+  reads.length = 0;
+  expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, observation!)).toEqual(
+    observation,
+  );
+  expect(reads.reduce((sum, { length }) => sum + length, 0)).toBe(
+    sessionLogs.SESSION_LOG_BLOCK_BYTES,
+  );
 });
 
 it("anchors a flushed append at the old offset and verifies the new checkpoint", async () => {
@@ -233,6 +240,63 @@ it("checks the old-offset digest even when the transcript grew on the same inode
   const rewritten = readFileSync(f.file, "utf8").replace("Synthetic", "Different");
   writeFileSync(f.file, rewritten + f.row({ type: "assistant", message: { content: "Progress" } }));
   expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before)).toBeUndefined();
+});
+
+it("finds a terminal inserted before the tail anchor when the same file also grew", async () => {
+  const f = fixture();
+  const oldInput = f.input(randomUUID());
+  writeFileSync(f.file, oldInput);
+  const mark = f.mark();
+  const opener = f.input(f.turnId);
+  const terminal = f.row({ type: "system", subtype: "turn_duration", turn_id: f.turnId });
+  const previousRow =
+    f
+      .row({ type: "assistant" })
+      .trimEnd()
+      .padEnd(terminal.length - 1) + "\n";
+  appendFileSync(
+    f.file,
+    opener +
+      previousRow +
+      f.row({ type: "assistant", message: { content: "x".repeat(128 * 1024) } }),
+  );
+  const before = await f.observe(mark);
+  expect(before).toMatchObject({ state: "open" });
+
+  const handle = openSync(f.file, "r+");
+  try {
+    writeSync(handle, terminal, Buffer.byteLength(oldInput + opener));
+  } finally {
+    closeSync(handle);
+  }
+  appendFileSync(f.file, f.row({ type: "assistant", message: { content: "Trailing progress" } }));
+  expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before!)).toMatchObject({
+    state: "finished",
+  });
+});
+
+it("keeps the opener across identified steering and still detects other prompts or terminals", async () => {
+  const f = fixture();
+  const mark = f.mark();
+  const steeringId = randomUUID();
+  appendFileSync(f.file, f.input(f.turnId) + f.input(steeringId));
+  expect(await f.observe(mark)).toMatchObject({ state: "finished" });
+  const before = await observeClaudeQuitTurn(f.file, f.nativeId, f.turnId, mark, [steeringId]);
+  expect(before).toMatchObject({ state: "open" });
+
+  appendFileSync(f.file, f.row({ type: "assistant", message: { content: "Trailing progress" } }));
+  const stopped = await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before!);
+  expect(stopped).toMatchObject({ state: "open" });
+  const afterProgress = readFileSync(f.file);
+  appendFileSync(f.file, f.input(randomUUID()));
+  expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before!)).toMatchObject({
+    state: "finished",
+  });
+  writeFileSync(f.file, afterProgress);
+  appendFileSync(f.file, f.row({ type: "system", subtype: "turn_duration" }));
+  expect(await observeClaudeQuitStop(f.file, f.nativeId, f.turnId, before!)).toMatchObject({
+    state: "finished",
+  });
 });
 
 it("does not accept a prompt that began before the mark or an ambiguous partial suffix", async () => {

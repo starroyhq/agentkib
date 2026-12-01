@@ -261,6 +261,7 @@ export function SessionComposer({
     discard: discardStartupGoal,
   } = useNewSessionGoalDraft(selected, draftAuthority);
   const fileInput = useRef<HTMLInputElement>(null);
+  const composerRoot = useRef<HTMLDivElement>(null);
   const [addMenuScope, setAddMenuScope] = useState<string>();
   const firstMessage = useRef<{ sessionId: string; text: string; shown?: boolean }>(undefined);
   const generation = useRef(0);
@@ -340,6 +341,7 @@ export function SessionComposer({
     sessionId: selected,
     legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
   });
+  const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
   const {
     uploads,
     add,
@@ -357,7 +359,7 @@ export function SessionComposer({
     sessionId: selected,
     authority: draftAuthority,
     granted: access?.device?.attachments === true,
-    canUpload: uploadPermission && !busy && !submitted && !sendOutcomePending,
+    canUpload: canUploadDraft,
     copy,
     onError: setError,
   });
@@ -581,7 +583,7 @@ export function SessionComposer({
   useLayoutEffect(
     () =>
       registerSendDraft?.({
-        hasContext: !!(uploads.length || resources.length),
+        hasContext: !!(uploads.length || resources.length || startupGoal),
         take: () => {
           const visit = generation.current;
           clearUploads();
@@ -589,15 +591,24 @@ export function SessionComposer({
           return {
             attachmentNames: uploads.map(({ name }) => name),
             attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
+            resources,
             restore: () => {
-              if (visit !== generation.current) return;
+              if (visit !== generation.current) return false;
               restoreSubmitted();
-              setResources(resources);
+              return true;
             },
           };
         },
+        restore: (context) => {
+          if (!context.restore() && context.attachmentFiles.length) {
+            if (canUploadDraft) add(context.attachmentFiles);
+            else keepUnavailable(context.attachmentFiles);
+          }
+          setResources(context.resources);
+        },
+        focus: () => composerRoot.current?.querySelector("textarea")?.focus(),
       }),
-    [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal],
+    [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal, canUploadDraft],
   );
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
@@ -924,7 +935,7 @@ export function SessionComposer({
     );
   }
   return (
-    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+    <div ref={composerRoot} className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {provider && !("controls" in provider) && (
         <TurnNotice live={live} locale={locale} surface={surface} />
       )}

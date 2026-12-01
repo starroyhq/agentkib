@@ -74,6 +74,23 @@ describe("request-bound user previews", () => {
     ]);
   });
 
+  it.each(["evicted page", "native removal"] as const)(
+    "only uses a verified preview as an anchor after %s",
+    (change) => {
+      const { result, rerender } = fixture([native(a.requestId)]);
+      act(() => result.current.setPendingSend({ ...a, sessionId: "session", sending: true }));
+      const events = change === "evicted page" ? [native("later message")] : [];
+      if (change === "evicted page") rerender({ sessionId: "other", scope: "device", events: [] });
+      rerender({ sessionId: "session", scope: "device", events });
+      expect(result.current.pendingSend).toBeUndefined();
+      expect(result.current.read("device", "session").map(({ requestId }) => requestId)).toEqual([
+        a.requestId,
+        b.requestId,
+      ]);
+      expect(result.current.projection.pendingMessagePreviews).toEqual([b]);
+    },
+  );
+
   it("reconciles the published alias, null retirement and missing-field fixtures in their own scopes", () => {
     const terminal = { ...a, requestId: sample.terminalReceipt.requestId };
     const retired = { ...a, requestId: sample.exitedWriterReceipt.requestId };
@@ -98,7 +115,7 @@ describe("request-bound user previews", () => {
         { ...sample.pendingReceipt, found: true, status: "unknown" },
       );
     });
-    expect(result.current.projection.pendingMessagePreviews).toHaveLength(3);
+    expect(result.current.projection.pendingMessagePreviews).toHaveLength(2);
     expect([...result.current.projection.sendPreviewCorrelation.nativeIds]).toEqual([
       [terminal.requestId, sample.terminalReceipt.ack.nativeMessageId],
     ]);
@@ -116,6 +133,6 @@ describe("request-bound user previews", () => {
     );
     expect(
       result.current.projection.pendingMessagePreviews?.map(({ requestId }) => requestId),
-    ).toEqual([terminal.requestId, pending.requestId]);
+    ).toEqual([pending.requestId]);
   });
 });

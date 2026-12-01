@@ -110,6 +110,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -140,6 +141,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -177,6 +179,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     };
     const { container } = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ status: "outcome-unknown", schedule })}
@@ -210,6 +213,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -234,6 +238,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // U16: unavailable queue-resume stays visible and disabled without hover title.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -257,6 +262,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // Usage limit with scheduled auto-continue takes precedence over queue-paused bar.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -341,6 +347,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={codexLive}
@@ -400,6 +407,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={undefined}
@@ -419,6 +427,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // After refresh returns healthy idle + sendable live/capabilities, stale refusal notice must not keep the slot open.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={healthyLive}
@@ -445,6 +454,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // Ordinary outcome-unknown must stay buttonless even when host advertises end-process and recovery-fork.
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -478,6 +488,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // must NOT be classified as physical background-process occupancy.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -522,6 +533,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     });
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={writerLive}
@@ -552,6 +564,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // writer-unconfirmed with identified process enables both actions.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={writerLive}
@@ -584,6 +597,32 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(fork).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [false, "user-paused"],
+    [true, "released"],
+  ] as const)(
+    "hides a pause without pending work or a released session (%s, %s)",
+    (hasPendingQueue, reason) => {
+      render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({ schedule: { paused: true, reason, revision: 1 } })}
+          hasPendingQueue={hasPendingQueue}
+          capabilities={baseCaps({ features: { "queue-resume": { available: true } } })}
+          client={{} as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          refresh={async () => undefined}
+        />,
+      );
+      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    },
+  );
+
   it("shows Queue paused + Resume when host queue paused with queue-resume available (U122)", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const schedule = {
@@ -594,6 +633,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -629,6 +669,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       const runSessionAction = vi.fn(async () => ({ resumed: true }));
       render(
         <SessionUnavailableSlot
+          hasPendingQueue
           sessionId="s-1"
           access={baseAccess}
           live={baseLive({
@@ -681,6 +722,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const { container } = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -732,6 +774,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     const refresh = vi.fn(async () => undefined);
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -759,6 +802,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -781,6 +825,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -822,6 +867,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -855,6 +901,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // Contested lease (not writer-unconfirmed) also does not trigger owned-process recovery.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -890,6 +937,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       try {
         const view = render(
           <SessionUnavailableSlot
+            hasPendingQueue
             sessionId="s-1"
             access={baseAccess}
             live={baseLive({ reconciliation: { phase } })}

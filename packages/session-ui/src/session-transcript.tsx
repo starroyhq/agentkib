@@ -388,11 +388,13 @@ function MessageRows({
   events,
   beforeActions,
   receiptPhase,
+  recover,
   ...rowProps
 }: Omit<ComponentProps<typeof EventRow>, "event"> & {
   events: ConversationEvent[];
   beforeActions?: ReactNode;
   receiptPhase?: MessageReceiptPhase;
+  recover?: () => void;
 }) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
@@ -416,6 +418,7 @@ function MessageRows({
         role={isUser ? "user" : "assistant"}
         align={isUser ? "end" : "start"}
         receiptPhase={isUser ? receiptPhase : undefined}
+        recover={isUser ? recover : undefined}
       />
     </div>
   );
@@ -424,6 +427,7 @@ function MessageRows({
 function MessageBlock({
   message,
   messageReceiptPhases,
+  recoverPending,
   labels,
   locale,
   imageLoader,
@@ -437,6 +441,7 @@ function MessageBlock({
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
+  recoverPending?: PendingSend;
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
@@ -536,6 +541,11 @@ function MessageBlock({
                     key={group.events[0].id}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
                     receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
+                    recover={
+                      recoverPending?.requestId === group.events[0].id
+                        ? recoverPending?.recover
+                        : undefined
+                    }
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
@@ -814,7 +824,7 @@ export function SessionTranscript({
       projected.splice(index, 0, {
         id,
         kind: "user-message",
-        content: preview.text,
+        content: [preview.text, ...(preview.attachmentNames ?? [])].filter(Boolean).join("\n"),
         attachment_count: 0,
         truncated: false,
         ephemeral: true,
@@ -894,6 +904,7 @@ export function SessionTranscript({
           <MessageBlock
             message={message}
             messageReceiptPhases={messageReceiptPhases}
+            recoverPending={pendingMessage}
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}

@@ -870,6 +870,49 @@ describe("stale direct send", () => {
     return { client, host, sessions, view, live, nativeLive, writes, send, perform };
   }
 
+  it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.message).toBe("");
+    act(() => view.result.current.setMessage("Next draft"));
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await sending;
+    });
+    expect(view.result.current.message).toBe("Next draft");
+  });
+
+  it("keeps a refused message available without overwriting a newer draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    act(() => view.result.current.setMessage("New draft"));
+    await act(async () => {
+      response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+      await sending;
+    });
+    expect(view.result.current.message).toBe("New draft");
+    expect(view.result.current.pendingSend).toMatchObject({ text: "First message after takeover" });
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("New draft");
+    act(() => view.result.current.setMessage(""));
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
+    expect(writes).toHaveLength(1);
+  });
+
   it("retries the same first message exactly once with the freshly read revision", async () => {
     const { live, nativeLive, send, writes, perform, view } = await openIdleSession();
     send.mockImplementationOnce(async () => {

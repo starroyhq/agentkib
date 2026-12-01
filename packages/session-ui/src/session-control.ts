@@ -51,6 +51,9 @@ export interface PendingSend {
   afterEventId?: string;
   /** Earlier sends at the same boundary, newest first. */
   precedingRequestIds?: readonly string[];
+  sending?: boolean;
+  recover?: () => void;
+  attachmentNames?: readonly string[];
 }
 export type PendingSendPreview = PendingSend & { requestId: string };
 
@@ -178,11 +181,15 @@ interface LastControlReceipt {
   observedActive: boolean;
 }
 
-/** A new attachment or resource selection invalidates the submitted draft. */
+type ComposerSendDraft = {
+  hasContext: boolean;
+  take: () => { restore: () => void; attachmentNames: string[] };
+};
+
 export function useSendDraftRegistration() {
-  const sendDraftVersion = useRef<symbol>(undefined);
-  const registerSendDraft = useCallback(() => {
-    const version = Symbol();
+  const sendDraftVersion = useRef<{ draft?: ComposerSendDraft }>(undefined);
+  const registerSendDraft = useCallback((draft?: ComposerSendDraft) => {
+    const version = { draft };
     sendDraftVersion.current = version;
     return () => {
       if (sendDraftVersion.current === version) sendDraftVersion.current = undefined;
@@ -234,7 +241,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   capabilities?: SessionCapabilities;
   message: string;
   messageValue: RefObject<string>;
-  sendDraftVersion: RefObject<symbol | undefined>;
+  sendDraftVersion: ReturnType<typeof useSendDraftRegistration>["sendDraftVersion"];
   sessions: ConversationSessionSummary[];
   page?: ConversationEventPage;
   accessRef: RefObject<Access | undefined>;
@@ -518,11 +525,50 @@ export function createSessionControl<Pending extends SessionControlPending>({
               .reverse(),
           }
         : undefined;
+    const detachInput = !!identifiedPreview;
+    const submittedDraftVersion = sendDraftVersion.current;
+    const setDraftText = (value: string) => {
+      messageValue.current = value;
+      setMessage(value);
+    };
+    const context = detachInput ? submittedDraftVersion?.draft?.take() : undefined;
+    if (detachInput) {
+      setDraftText("");
+      setHistoryReferences([]);
+    }
+    const sameDraftContext = () =>
+      sendDraftVersion.current === submittedDraftVersion ||
+      (context !== undefined && sendDraftVersion.current?.draft?.hasContext === false);
+    const restoreDraft = () => {
+      if (
+        generation.current !== g ||
+        selection.current !== id ||
+        capabilityAccessBinding(accessRef.current) !== capabilityAccessBinding(access) ||
+        messageValue.current ||
+        historyReferencesValue.current.length ||
+        (sendDraftVersion.current?.draft?.hasContext &&
+          sendDraftVersion.current !== submittedDraftVersion)
+      )
+        return false;
+      context?.restore();
+      setHistoryReferences(historyReferences);
+      setDraftText(message || text);
+      setPendingSend(undefined);
+      return true;
+    };
+    let keepRefusedPreview = false;
     function showPendingSend() {
       if (preview)
         setPendingSend({
           sessionId: id,
-          ...(identifiedPreview ? { ...identifiedPreview, requestId } : preview),
+          ...(identifiedPreview
+            ? {
+                ...identifiedPreview,
+                requestId,
+                sending: true,
+                attachmentNames: context?.attachmentNames,
+              }
+            : preview),
         });
     }
     showPendingSend();
@@ -530,7 +576,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const resourceIds = [...(extra?.resourceIds ?? [])];
     const session = catalogSessions.current.find((item) => item.id === id);
     const accessBinding = capabilityAccessBinding(access);
-    const submittedDraftVersion = sendDraftVersion.current;
     const sameReferences = () => {
       const current = historyReferencesValue.current;
       return (
@@ -549,9 +594,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
       capabilityAccessBinding(accessRef.current) === accessBinding &&
       accessRef.current?.historySearchScope === access.historySearchScope &&
       accessRef.current?.messageTextLimitBytes === access.messageTextLimitBytes &&
-      messageValue.current === message &&
-      (command !== undefined || prompt !== undefined || sameReferences()) &&
-      sendDraftVersion.current === submittedDraftVersion &&
+      messageValue.current === (detachInput ? "" : message) &&
+      (detachInput
+        ? !historyReferencesValue.current.length
+        : command !== undefined || prompt !== undefined || sameReferences()) &&
+      sameDraftContext() &&
       sameIdleSender(live, liveValue.current);
     const sameWorkspace = (rows: readonly ConversationSessionSummary[]) =>
       !!session &&
@@ -742,7 +789,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               observedActive: kind !== "send",
             };
       setNotice("accepted", undefined, kind);
-      if (kind === "send" && command === undefined) {
+      if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
         setMessage("");
         setHistoryReferences([]);
@@ -766,6 +813,18 @@ export function createSessionControl<Pending extends SessionControlPending>({
           setControlReady(false);
           refreshRequired.current = true;
           if (e instanceof ApiError && e.controlOutcome === "not-dispatched") {
+            if (identifiedPreview && !restoreDraft()) {
+              keepRefusedPreview = true;
+              setPendingSend({
+                ...identifiedPreview,
+                sessionId: id,
+                requestId,
+                attachmentNames: context?.attachmentNames,
+                recover: () => {
+                  if (restoreDraft()) setNotice("notDispatched", undefined, "send");
+                },
+              });
+            }
             setNotice(
               "notDispatched",
               sessionControlRefusalReason(
@@ -778,7 +837,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             await refresh();
           } else {
             if (!card || !scope) setNotice("uncertain", undefined, kind);
-            if (scope && kind === "send" && command === undefined)
+            if (scope && kind === "send" && command === undefined && !detachInput)
               detachOutcomeDraft(id, requestId);
             await refresh();
           }
@@ -786,7 +845,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
     } finally {
       activeReceipts.current.delete(requestId);
-      if (g === generation.current) setPendingSend(undefined);
+      if (g === generation.current && !keepRefusedPreview) setPendingSend(undefined);
       mutating.current = false;
       setBusy(false);
     }

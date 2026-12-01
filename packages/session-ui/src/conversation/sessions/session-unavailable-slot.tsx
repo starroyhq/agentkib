@@ -115,6 +115,7 @@ export function SessionUnavailableSlot({
   client,
   online,
   controlReady,
+  hasPendingQueue = false,
   busy,
   locale,
   notice,
@@ -137,6 +138,7 @@ export function SessionUnavailableSlot({
   client: WebClient;
   online: boolean;
   controlReady: boolean;
+  hasPendingQueue?: boolean;
   busy: boolean;
   locale: InteractionLocale;
   notice?: string;
@@ -170,7 +172,12 @@ export function SessionUnavailableSlot({
     selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
-  const queuePaused = schedule?.paused === true && !usageLimitPause;
+  const queuePaused =
+    schedule?.paused === true &&
+    hasPendingQueue &&
+    !usageLimitPause &&
+    schedule.reason !== "released" &&
+    selectedLive?.state?.lease.reason !== "takeover-unconfirmed";
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,

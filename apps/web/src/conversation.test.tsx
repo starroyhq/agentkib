@@ -1033,6 +1033,8 @@ describe("stale queue append", () => {
       status: "running",
       features: { "queue-add": { available: true } },
     }));
+    const nativeLive = client.live.bind(client);
+    const live = vi.spyOn(client, "live");
     const write = vi.spyOn(client, "sessionAction");
     const view = renderHook(() => useSessionController({ client, embedded: true }));
     await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));

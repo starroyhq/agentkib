@@ -1,13 +1,15 @@
 // @vitest-environment node
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
+import { setImmediate } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type HostSessionRequest } from "./service";
+import { WebAccessSnapshot } from "./access-state";
 import {
   SessionScopeShadow,
   type ShadowScopeEnvelope,
@@ -128,10 +130,14 @@ async function pairedHost(
   };
   expect(device).toMatchObject({ accessMode: "full", send: false, approve: false });
   const owner = service as unknown as {
+    server: Server;
     credentials: Array<{ device: { id: string; accessMode?: string }; expiresAt: number }>;
   };
   const credential = owner.credentials.find((item) => item.device.id === device.id)!;
   return {
+    dataDir,
+    service,
+    listener: owner.server,
     http,
     local: (path: string) => service.localRequest(path),
     expires: () => (credential.expiresAt = Date.now() - 1),
@@ -357,6 +363,69 @@ it.each(["revoked", "expired"] as const)(
       outcome: "window",
     });
     expect(f.shadow).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["expiry", "quit", "deadline"] as const)(
+  "handles the pending revocation snapshot during %s",
+  async (kind) => {
+    const f = await fixture();
+    const started = deferred<void>();
+    const flush = deferred<void>();
+    const saved = deferred<void>();
+    const original = WebAccessSnapshot.prototype.save;
+    const save = vi
+      .spyOn(WebAccessSnapshot.prototype, "save")
+      .mockImplementationOnce(
+        async function (this: WebAccessSnapshot, directory, contents, revoking) {
+          started.resolve();
+          await flush.promise;
+          await original.call(this, directory, contents, revoking);
+          saved.resolve();
+        },
+      );
+    try {
+      let revoke: Promise<unknown> | undefined;
+      if (kind !== "quit") {
+        f.enable();
+        const read = holdCurrentRead(f);
+        await read.started;
+        f.expires();
+        read.release();
+        expect((await read.pending).status).toBe(401);
+      } else {
+        revoke = f.revoke();
+      }
+      await started.promise;
+      const closed = kind !== "quit" ? once(f.listener, "close") : undefined;
+      if (kind === "deadline") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      let returned = false;
+      const stopped = (kind === "quit" ? f.service.dispose() : f.service.shutdown()).then(() => {
+        returned = true;
+      });
+      try {
+        if (closed) await closed;
+        await setImmediate();
+        expect(returned).toBe(false);
+        if (kind === "deadline") {
+          await vi.advanceTimersByTimeAsync(1_999);
+          expect(returned).toBe(false);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(returned).toBe(true);
+          expect((await new WebAccessSnapshot().load(f.dataDir, {}))?.credentials).toHaveLength(1);
+        }
+      } finally {
+        vi.useRealTimers();
+        flush.resolve();
+        await stopped;
+        await saved.promise;
+        await revoke;
+      }
+      expect((await new WebAccessSnapshot().load(f.dataDir, {}))?.credentials).toEqual([]);
+    } finally {
+      flush.resolve();
+      save.mockRestore();
+    }
   },
 );
 

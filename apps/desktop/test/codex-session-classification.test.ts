@@ -499,9 +499,13 @@ describe("Codex indexed identity verification", () => {
         matchesScope: (_id, cwd) => cwd === f.workspace,
       }).sessions,
     ).toMatchObject([{ cwd: f.workspace, transcript }]);
-    expect(new Set(vi.mocked(openSync).mock.calls.map(([file]) => file))).toEqual(
-      new Set([transcript]),
-    );
+    // Nothing outside the matching scope is opened; the unchanged transcript itself may come
+    // from the listing cache without opening it again.
+    expect(
+      [...new Set(vi.mocked(openSync).mock.calls.map(([file]) => file))].filter(
+        (file) => file !== transcript,
+      ),
+    ).toEqual([]);
     expect(f.reader.verifiedIndexedIdentities([nativeId]).size).toBe(0);
   });
 

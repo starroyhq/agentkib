@@ -121,8 +121,10 @@ export class AntigravityLocalHistory {
       );
   }
   /**
-   * The local read still finds this record in this workspace, with no read failure for its
-   * source, and has no readable body for it: only the title is left.
+   * The local read still finds this record in this workspace and has no readable body for it,
+   * and nothing failed in the sources it depends on: its own surface, and the other surface
+   * when that one's summary proved the workspace. A failure in an unrelated surface does not
+   * hide an otherwise proven title-only record.
    */
   #titleOnly(record: AntigravityLocalRecord, workspace: string) {
     const listing = this.#local.list(workspace, record.id);
@@ -133,11 +135,9 @@ export class AntigravityLocalHistory {
         value.id === record.id &&
         pathIdentity(value.workspace) === workspaceKey,
     );
-    return (
-      found?.availability === "metadata-only" &&
-      !listing.incomplete &&
-      !listing.issues?.some((issue) => issue.surface === record.surface)
-    );
+    if (found?.availability !== "metadata-only") return false;
+    const sources = new Set([found.surface, found.evidenceSurface]);
+    return !listing.issues?.some((issue) => !issue.surface || sources.has(issue.surface));
   }
   /** Local pages; a session with only its title left reads as empty rather than failing. */
   #localEvents(

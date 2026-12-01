@@ -280,6 +280,33 @@ describe("Antigravity read-only history aggregation", () => {
     expect(sources.runtime.events).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["app", "ide", undefined, true],
+    ["ide", "app", undefined, true],
+    ["app", "ide", "ide", false],
+  ] as const)(
+    "reads a %s title-only record when only %s fails, unless that summary proved it (%s)",
+    async (surface, failing, evidenceSurface, empty) => {
+      const ref = antigravityLocalRef(surface, ID);
+      const titleOnly = {
+        ...record(surface),
+        availability: "metadata-only" as const,
+        ...(evidenceSurface && { evidenceSurface }),
+      };
+      sources.local.events.mockImplementation(() => {
+        throw new Error("session-workspace-mismatch");
+      });
+      sources.local.list.mockImplementation(() => ({
+        records: [titleOnly],
+        incomplete: true,
+        issues: [{ surface: failing, code: "antigravity-database-source", scope: "source" }],
+      }));
+      const read = new AntigravityHistory({}).readEvents(ref, null, 20, workspace);
+      if (empty) await expect(read).resolves.toMatchObject({ events: [], next_cursor: null });
+      else await expect(read).rejects.toThrow("session-workspace-mismatch");
+    },
+  );
+
   it("prefers verified native body over offline search text", async () => {
     const source = record("app");
     localRecords([source]);

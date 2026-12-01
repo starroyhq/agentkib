@@ -612,6 +612,33 @@ describe("conversation read-state coordination", () => {
     expect(f.changed).not.toHaveBeenCalled();
   });
 
+  it("broadcasts a new terminal result but does not broadcast its duplicate", () => {
+    const f = fixture();
+    const owner = f.makeOwner();
+    const target = {
+      provider: "claude-code" as const,
+      nativeId: randomUUID(),
+      home: f.home,
+      workspace: f.workspace,
+    };
+    const result = {
+      id: "result",
+      turnId: "turn",
+      itemId: null,
+      outcome: "ended" as const,
+      completedAt: null,
+    };
+    owner.recordTerminal(target, result);
+    owner.recordTerminal(target, result);
+    expect(f.changed).toHaveBeenCalledTimes(1);
+    expect(
+      owner.ledger.get(conversationReadKey(target.provider, target.home, target.nativeId), "local"),
+    ).toMatchObject({
+      latestResult: result,
+      status: "unread",
+    });
+  });
+
   it("does not broadcast unchanged polling cycles but still detects native manual unread", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture(),

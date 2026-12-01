@@ -393,6 +393,37 @@ describe("authoritative native Codex receipt observation", () => {
     });
   });
 
+  it("broadcasts stale and changed native receipts once per observable transition", async () => {
+    const f = fixture();
+    const initial = await f.owner.refresh(f.target, "a");
+    f.changed.mockClear();
+    f.manualUnread();
+    f.manualUnread();
+    f.manualUnread();
+    expect(f.changed).toHaveBeenCalledTimes(1);
+    const unread = await f.owner.refresh(f.target, "a");
+    expect(unread).toMatchObject({
+      firstUnread: { type: "threadStart" },
+      freshness: "current",
+    });
+    expect(unread?.version).not.toBe(initial?.version);
+    expect(f.changed).toHaveBeenCalledTimes(2);
+    f.manualUnread();
+    expect(f.changed).toHaveBeenCalledTimes(2);
+
+    f.changed.mockClear();
+    for (let attempt = 0; attempt < 3; attempt++)
+      await expect(
+        f.owner.update(f.target, "a", initial!.version!, "turn:turn-one"),
+      ).rejects.toThrow("read-state-conflict");
+    expect(f.changed).toHaveBeenCalledTimes(1);
+    f.changed.mockClear();
+    f.fail();
+    await f.owner.refresh(f.target, "a");
+    await f.owner.refresh(f.target, "a");
+    expect(f.changed).not.toHaveBeenCalled();
+  });
+
   it("rechecks authoritative receipts without decoding unchanged rollouts or notifying again", async () => {
     vi.useFakeTimers();
     const f = fixture({ metadata: true });

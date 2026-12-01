@@ -207,10 +207,20 @@ export class CodexReadStateObserver {
                 return;
               this.#directory.delete(`${key}\0${event.params.threadId}`);
               this.#invalidateDirectory(key);
-              // Notifications invalidate receipts without granting permission to change them.
+              // A notice can invalidate a receipt, never supply a new authoritative one.
+              let announced: NativeRead | undefined;
+              try {
+                announced = receipt(event.params.readState);
+              } catch {
+                // An older event without a receipt still requests a fresh read.
+              }
               let changed = false;
               for (const [id, snapshot] of this.#snapshots) {
-                if (id.startsWith(`${key}\0${event.params.threadId}\0`) && markStale(snapshot))
+                if (
+                  id.startsWith(`${key}\0${event.params.threadId}\0`) &&
+                  (!announced || !isDeepStrictEqual(snapshot.receipt, announced)) &&
+                  markStale(snapshot)
+                )
                   changed = true;
               }
               if (changed) this.changed();
@@ -707,10 +717,11 @@ export class CodexReadStateObserver {
       this.#unsupportedThreads.has(this.#cacheKey(target))
     )
       throw new Error(REMOTE_ERROR_CODES.readStateConflictDetail);
+    const key = this.#cacheKey(target);
+    let previous = observationOf(this.#snapshots.get(key));
     return this.#serialized(target, async (session) => {
-      const key = this.#cacheKey(target);
+      previous = observationOf(this.#snapshots.get(key));
       const fresh = await this.#read(session, target);
-      const previous = observationOf(this.#snapshots.get(key));
       this.#snapshots.set(key, fresh);
       const projected = this.#project(target, scope, fresh);
       if (projected.freshness !== "current")
@@ -743,8 +754,9 @@ export class CodexReadStateObserver {
       if (!isDeepStrictEqual(previous, observationOf(fresh))) this.changed();
       return this.#project(target, scope, fresh);
     }).catch((error: unknown) => {
-      const snapshot = this.#snapshots.get(this.#cacheKey(target));
-      if (markStale(snapshot)) this.changed();
+      const snapshot = this.#snapshots.get(key);
+      markStale(snapshot);
+      if (!isDeepStrictEqual(previous, observationOf(snapshot))) this.changed();
       if (error instanceof Error && error.message === REMOTE_ERROR_CODES.readStateConflictDetail)
         throw error;
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);

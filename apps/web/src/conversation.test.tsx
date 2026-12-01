@@ -1118,6 +1118,53 @@ describe("direct send draft", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps the new draft when continuing the original explicit send (%s)",
+    async (settingsRefused) => {
+      const { view, writes } = await openIdleSession();
+      act(() => view.result.current.setMessage("Typed after clicking Send"));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: {
+            message: "Original text",
+            references: [],
+            preserveText: true,
+            settingsRefused,
+          },
+        }),
+      );
+      expect(view.result.current.message).toBe("Typed after clicking Send");
+      if (settingsRefused) {
+        expect(writes).toHaveLength(0);
+        expect(view.result.current.pendingSend).toMatchObject({ text: "Original text" });
+        expect(view.result.current.pendingSend?.recover).toBeTypeOf("function");
+      } else {
+        expect(writes).toHaveLength(1);
+        expect(writes[0]?.text).toBe("Original text");
+      }
+    },
+  );
+
+  it("classifies model settings declined before dispatch while another write is busy", async () => {
+    const { client, view, send, writes, perform } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    const settingsWrite = vi.spyOn(client, "sessionAction");
+    let pending: ReturnType<typeof perform>;
+    act(() => {
+      pending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await expect(
+      view.result.current.writeModelSettings({ model: "explicit" }, { detached: false }),
+    ).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(settingsWrite).not.toHaveBeenCalled();
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await pending;
+    });
+  });
+
   it("restores an empty draft after a stale refusal and waits for an explicit retry", async () => {
     const { send, perform, view, writes } = await openIdleSession();
     send.mockRejectedValueOnce(new ApiError(409, "stale_state", "not-dispatched"));

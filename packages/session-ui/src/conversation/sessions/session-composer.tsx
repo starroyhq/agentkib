@@ -748,16 +748,27 @@ export function SessionComposer({
         action === "send" && (!mapped || mapped.action === "send")
           ? controls.current?.flushModelDraft?.()
           : undefined;
+      let settingsRefused = false;
       if (settings) {
         setWaitingForSettings(true);
-        if (!(await settings) || requestGeneration !== generation.current) return;
+        settingsRefused = !(await settings);
+        if (requestGeneration !== generation.current) return;
         setWaitingForSettings(false);
       }
       const preserveText = draftEdits.current !== editAtClick || latestMessage.current !== message;
+      if (settingsRefused && !preserveText) return;
       const sendDraft = settings
-        ? { draft: { message, references: historyReferences, take: takeSendDraft, preserveText } }
+        ? {
+            draft: {
+              message,
+              references: historyReferences,
+              take: takeSendDraft,
+              preserveText,
+              ...(settingsRefused && { settingsRefused: true }),
+            },
+          }
         : undefined;
-      setSubmitted(!detached);
+      setSubmitted(!settingsRefused && !detached);
       // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"

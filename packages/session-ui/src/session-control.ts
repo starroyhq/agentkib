@@ -556,11 +556,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
         references: ResolvedHistoryReference[];
         take?: () => SendDraftContext;
         preserveText: boolean;
+        settingsRefused?: boolean;
       };
     },
   ) {
+    const settingsRefused = kind === "send" && extra?.draft?.settingsRefused === true;
     if (
-      mutating.current ||
+      (!settingsRefused && mutating.current) ||
       !access ||
       !live ||
       !online ||
@@ -660,10 +662,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
         ? { kind, item: kind === "approve" ? approval! : question! }
         : undefined;
     if (card && interactionOutcome(card.kind, card.item)) return;
-    mutating.current = true;
-    setBusy(true);
-    setNotice(undefined);
-    readinessEpoch.current++;
+    if (!settingsRefused) {
+      mutating.current = true;
+      setBusy(true);
+      setNotice(undefined);
+      readinessEpoch.current++;
+    }
     const g = generation.current,
       id = selected;
     const requestId = crypto.randomUUID();
@@ -703,7 +707,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         : undefined;
     // Claude can rewrite a native slash command and assign a different UUID.
     const canRetainPreview = prompt !== undefined || !parseClaudeSlashCommand(text);
-    const detachInput = !!identifiedPreview;
+    const detachInput = !!identifiedPreview || settingsRefused;
     const setDraftText = (value: string) => {
       messageValue.current = value;
       setMessage(value);
@@ -747,14 +751,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("notDispatched", undefined, "send");
       return true;
     };
-    const handleRefusal = identifiedPreview
+    const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
+    const handleRefusal = refusedPreview
       ? () => {
           if (capabilityAccessBinding(accessRef.current) !== accessBinding) return;
           keepRefusedSend(
             id,
             accessBinding,
             {
-              ...identifiedPreview,
+              ...refusedPreview,
               requestId,
               attachmentNames: context?.attachmentNames,
               attachmentFiles: context?.attachmentFiles,
@@ -763,6 +768,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
           );
         }
       : undefined;
+    if (settingsRefused) {
+      handleRefusal?.();
+      return;
+    }
     const previewForRequest = (sending: boolean) =>
       identifiedPreview && {
         ...identifiedPreview,

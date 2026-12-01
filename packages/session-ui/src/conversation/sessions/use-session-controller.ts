@@ -1078,17 +1078,7 @@ export function useSessionController<Words extends ControllerWords>(
             const orphaned = result.status === "unknown";
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
-            if (settings)
-              settleModelDraftReceipt(
-                client,
-                entry.requestId,
-                result.status === "unknown"
-                  ? undefined
-                  : {
-                      status: result.status,
-                      reason: result.ack?.reason ?? result.ack?.error,
-                    },
-              );
+            if (settings) settleModelDraftReceipt(client, entry.requestId, result);
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -2290,7 +2280,9 @@ export function useSessionController<Words extends ControllerWords>(
       accessRef.current?.device?.advancedControl === true &&
       isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
+    const scope = durableScope.current;
     if (
+      !scope ||
       mutating.current ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
@@ -2305,11 +2297,6 @@ export function useSessionController<Words extends ControllerWords>(
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
       blocksOutcome(selected, action)
     ) {
-      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
-      return;
-    }
-    const scope = durableScope.current;
-    if (!scope) {
       if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }

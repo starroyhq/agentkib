@@ -1310,7 +1310,7 @@ describe("Claude Remote parity", () => {
         String(url).includes("/managed/settings?"),
       ).length;
       expect(input).toBeEnabled();
-      expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-busy", "true");
       await act(async () => reply(outcome));
       if (outcome === "accepted") {
         await waitFor(() => expect(host.state.mutations).toHaveLength(2));
@@ -1322,7 +1322,13 @@ describe("Claude Remote parity", () => {
           host.fetcher.mock.calls.filter(([url]) => String(url).includes("/managed/settings?")),
         ).toHaveLength(reads);
       } else {
-        expect(host.state.mutations).toHaveLength(1);
+        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+        expect(host.state.mutations[1]).toMatchObject({
+          operation: "settings",
+          model: "second-model",
+          effort: "high",
+        });
+        expect(host.state.mutations[1]?.requestId).not.toBe(host.state.mutations[0]?.requestId);
         expect(input).toHaveValue("Use the selected model");
         expect(screen.getByRole("alert")).toHaveTextContent("模型不可用");
         expect(screen.getByRole("button", { name: /^选择推理强度: Host Claude/ })).toBeEnabled();

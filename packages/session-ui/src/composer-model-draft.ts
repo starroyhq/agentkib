@@ -10,6 +10,7 @@ import {
 import {
   ApiError,
   type Access,
+  type ControlReceipt,
   type Live,
   type ManagedAgent,
   type SessionActionBody,
@@ -123,12 +124,15 @@ export function trackModelDraftReceipt(client: WebClient, requestId: string, mod
 export function settleModelDraftReceipt(
   client: WebClient,
   requestId: string,
-  result?: ModelSettlement,
+  result?: ControlReceipt,
 ) {
   const receipts = modelReceipts.get(client);
   const deliver = receipts?.get(requestId);
   receipts?.delete(requestId);
-  if (result) deliver?.(result);
+  if (result?.found && result.status !== "unknown") {
+    const ack = "ack" in result ? result.ack : undefined;
+    deliver?.({ status: result.status, reason: ack?.reason ?? ack?.error });
+  }
 }
 type DraftNotice = { draft?: Draft; refusedField?: RefusedField };
 type DraftVisit = {
@@ -297,7 +301,11 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
           visit.draft = Object.keys(fields).length ? { fields } : undefined;
         } else {
           const fields = { ...pending.fields };
-          const refused = result instanceof ApiError && result.controlOutcome === "not-dispatched";
+          const refusal =
+            result instanceof ApiError && result.controlOutcome === "not-dispatched"
+              ? result
+              : undefined;
+          const refused = !!refusal;
           if (visit.detached && refused && pending !== draft) {
             for (const key of ["model", "effort", "serviceTierId"] as const)
               if (fields[key] === draft.fields[key]) delete fields[key];
@@ -306,7 +314,7 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
               continue;
             }
           }
-          const reason = refused ? (result.reason ?? result.code).replaceAll("_", "-") : undefined;
+          const reason = refusal && (refusal.reason ?? refusal.code).replaceAll("_", "-");
           if (reason === "unsupported-model" && fields.model === draft.fields.model)
             delete fields.model;
           if (reason === "unsupported-effort" && fields.effort === draft.fields.effort)
@@ -365,7 +373,11 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
       if (visit.draft?.failed !== "refused" && (await flush(visit))) return true;
       if (current.current !== visit || visit.detached) return false;
       if (visit.draft?.failed === "refused") await flush(visit, true);
-      return !visit.draft || visit.draft.failed === "unknown";
+      return (
+        current.current === visit &&
+        !visit.detached &&
+        (!visit.draft || visit.draft.failed === "unknown")
+      );
     })();
   }
 

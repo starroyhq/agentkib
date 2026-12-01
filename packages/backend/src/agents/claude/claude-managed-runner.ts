@@ -1938,7 +1938,7 @@ export class ClaudeManagedRunnerProcess {
     fresh: boolean,
     revision: number,
     readonly environment: NodeJS.ProcessEnv,
-    readonly onSnapshot: (snapshot: ClaudeRunnerSnapshot) => void,
+    readonly onSnapshot: (snapshot: ClaudeRunnerSnapshot, deferPublish?: boolean) => void,
     foregroundBashContract = false,
     readonly onConversationEvent?: (
       type: "text-delta" | "item-upsert" | "item-alias" | "snapshot",
@@ -2336,7 +2336,8 @@ export class ClaudeManagedRunnerProcess {
           reason: "connection-unavailable",
         };
         this.state.revision++;
-        this.#notify();
+        // The owner publishes an explicit defaults reset after committing the new selection.
+        this.#notify(revalidate !== undefined);
         return true;
       } finally {
         this.#retiring = false;
@@ -3595,12 +3596,13 @@ export class ClaudeManagedRunnerProcess {
     this.#controls.clear();
   }
 
-  #notify(): void {
+  #notify(deferPublish?: boolean): void {
     this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
       this.#fail("claude-steering-start-unconfirmed"),
     );
     try {
-      this.onSnapshot(this.snapshot());
+      if (deferPublish) this.onSnapshot(this.snapshot(), true);
+      else this.onSnapshot(this.snapshot());
     } catch (error) {
       if (this.state.status !== "outcome-unknown") {
         this.state.fail(errorMessage(error));

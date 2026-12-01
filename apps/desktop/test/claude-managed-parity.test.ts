@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../src/test/deferred";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
+import { ClaudeDurableJobs } from "../../../packages/backend/src/agents/claude/claude-durable-jobs";
 import {
   ClaudeManagedReadOwner,
   ClaudeHostControlPreflightError,
@@ -29,7 +30,10 @@ import {
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
-import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import {
+  ClaudeOwnershipCache,
+  ClaudeSessionOwnerProbe,
+} from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
 import {
@@ -2533,6 +2537,186 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each([
+      "report during verification",
+      "report during exit",
+      "other device pause",
+      "settings",
+      "authorization",
+      "ledger write failure",
+      "exit failure",
+    ])("checks concurrent activity during native default restoration (%s)", async (change) => {
+      const turnId = randomUUID();
+      const finished = deferred<void>();
+      const publications: Record<string, unknown>[] = [];
+      const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
+        publications.push(live);
+        if (live.status === "idle" && live.turnId === turnId) finished.resolve();
+      });
+      const initial = await f.owner.live(f.id, true);
+      expect(
+        await f.take({
+          operation: "adopt-terminal",
+          deviceId: "desktop-local",
+          requestId: randomUUID(),
+          expectedRevision: initial.revision,
+        }),
+      ).toMatchObject({ accepted: true });
+      let runner: ClaudeManagedRunnerProcess | undefined;
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        runner = this;
+        return send.apply(this, args);
+      });
+      expect(
+        await control(f.owner, f.id, "send", {
+          requestId: turnId,
+          text: "Finish the opening turn",
+        }),
+      ).toMatchObject({
+        accepted: true,
+      });
+      await finished.promise;
+      expect(runner?.hasWorker).toBe(true);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const otherDevice = "other-device";
+      if (change === "other device pause")
+        await control(f.owner, f.id, "queue-add", { deviceId: otherDevice, text: "Device B task" });
+      const beforeRevision = Number((await f.owner.live(f.id, true)).revision);
+      const before = host.read(f.id);
+      expect(before.settings.model).toBe("fixture-model");
+
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const wait = async () => {
+        entered.resolve();
+        await release.promise;
+      };
+      if (change === "report during verification") {
+        const verifyEmpty = ClaudeDurableJobs.prototype.verifyEmpty;
+        vi.spyOn(ClaudeDurableJobs.prototype, "verifyEmpty").mockImplementationOnce(
+          async function (this: ClaudeDurableJobs) {
+            await wait();
+            return verifyEmpty.call(this);
+          },
+        );
+      } else {
+        const shutdown = runner!.shutdown.bind(runner);
+        vi.spyOn(runner!, "shutdown").mockImplementationOnce(async () => {
+          await wait();
+          if (change === "exit failure") throw new Error("Claude process cleanup unconfirmed");
+          await shutdown();
+        });
+      }
+      const resetRequestId = randomUUID();
+      const resetting = control(f.owner, f.id, "settings", {
+        resetDefaults: true,
+        requestId: resetRequestId,
+      });
+      const reportId = randomUUID();
+      let pausing: Promise<unknown> | undefined;
+      const keepsReport = change.startsWith("report") || change === "other device pause";
+      try {
+        await Promise.race([
+          entered.promise,
+          resetting.then(() => {
+            throw new Error("Settings reset finished before the retirement barrier");
+          }),
+        ]);
+        publications.length = 0;
+        if (change === "settings")
+          host.update(f.id, (state) => {
+            state.settings.effort = "low";
+          });
+        if (change === "authorization")
+          await f.owner.request({ operation: "schedule-invalidate", deviceId: "browser-device-a" });
+        if (change === "ledger write failure")
+          vi.spyOn(ClaudeHostStateStore.prototype, "command").mockImplementationOnce(() => {
+            throw new Error("fixture settings ledger write failed");
+          });
+        if (keepsReport) {
+          f.owner.queueReport(f.id, "lead-owner", "A concurrent Worker report", reportId);
+          // Invalidating a different device is independent of the requesting device.
+          await f.owner.request({ operation: "schedule-invalidate", deviceId: otherDevice });
+        }
+        if (change === "other device pause") {
+          // The session permit is invalidated synchronously while the pause itself waits behind A.
+          pausing = f.owner.request({
+            operation: "schedule-pause",
+            sessionId: f.id,
+            deviceId: otherDevice,
+            requestId: randomUUID(),
+            runtimeBootId: f.owner.bootId,
+            reason: "authorization-revoked",
+          });
+        }
+      } finally {
+        release.resolve();
+      }
+
+      if (keepsReport) {
+        await pausing;
+        await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
+        const after = host.read(f.id);
+        expect(after.settings.model).toBeUndefined();
+        expect(
+          after.work.filter(({ workerReportIds }) => workerReportIds?.includes(reportId)),
+        ).toEqual([expect.objectContaining({ status: "pending" })]);
+        if (pausing)
+          expect(after).toMatchObject({
+            paused: true,
+            work: expect.arrayContaining([
+              expect.objectContaining({ deviceId: otherDevice, status: "pending" }),
+            ]),
+          });
+        expect(publications).toHaveLength(1);
+      } else {
+        await expect(resetting).rejects.toMatchObject({
+          message:
+            change === "settings"
+              ? "stale-Claude-revision"
+              : change === "authorization"
+                ? "authorization-changed"
+                : change === "ledger write failure"
+                  ? "fixture settings ledger write failed"
+                  : "Claude process cleanup unconfirmed",
+          result: {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            ...(change === "authorization" && { reason: "authorization-changed" }),
+          },
+        });
+        expect(
+          readControlReceipt(f.root, { requestId: resetRequestId, deviceId: "browser-device-a" }),
+        ).toMatchObject({
+          status: "not-dispatched",
+          operation: "settings",
+          sessionId: f.id,
+          requestId: resetRequestId,
+        });
+        expect(host.read(f.id).settings).toEqual(
+          change === "settings" ? { ...before.settings, effort: "low" } : before.settings,
+        );
+        if (change !== "exit failure") {
+          const current = await f.owner.live(f.id, true);
+          expect(publications).toEqual([
+            expect.objectContaining({ revision: current.revision, executionLocation: null }),
+          ]);
+          expect(Number(current.revision)).toBeGreaterThan(beforeRevision);
+        } else expect(publications).toEqual([]);
+      }
+      expect(runner?.hasWorker).toBe(change === "exit failure");
+      expect(
+        f
+          .frames()
+          .filter((frame) => frame.type === "user")
+          .map((frame) => frame.uuid),
+      ).toEqual([turnId]);
+    });
+
     it("applies effort to a resolved inherited model without selecting model or permissions", async () => {
       const f = fixture("2.1.286", 0, "model-alias");
       const created = await create(f.owner);
@@ -3345,6 +3529,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("commits an accepted send without waiting for a second ownership read", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const requestId = randomUUID();
+      const readStarted = deferred<void>();
+      const releaseRead = deferred<void>();
+      let written = false;
+      const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(async function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        await nativeSend.apply(this, args);
+        written = true;
+      });
+      const read = ClaudeOwnershipCache.prototype.reason;
+      vi.spyOn(ClaudeOwnershipCache.prototype, "reason").mockImplementation(async function (
+        this: ClaudeOwnershipCache,
+        ...args
+      ) {
+        if (written && args[1] === sessionId) {
+          readStarted.resolve();
+          await releaseRead.promise;
+        }
+        return read.apply(this, args);
+      });
+      const send = control(f.owner, sessionId, "send", {
+        requestId,
+        text: "Persist the acknowledged native input",
+      });
+      try {
+        const first = await Promise.race([send, readStarted.promise.then(() => "read before ack")]);
+        expect(first).toMatchObject({ accepted: true, controlOutcome: "accepted", requestId });
+        expect(written).toBe(true);
+        expect(
+          readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" }),
+        ).toMatchObject({ status: "accepted" });
+      } finally {
+        releaseRead.resolve();
+        await send;
+      }
+    });
+
     it.each([false, true])(
       "preserves a lazy fork through release and the next send (restart=%s)",
       async (restart) => {
@@ -3373,8 +3600,39 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           owner = f.makeOwner();
         }
         expect(f.frames()).toHaveLength(before);
-        await control(owner, fork.sessionId, "send", { text: "child continuation" });
+        expect(await owner.live(fork.sessionId, true)).toMatchObject({
+          schedule: { paused: false, reason: null },
+        });
+        const starting = deferred<void>();
+        const release = deferred<void>();
+        const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(
+          async function (this: ClaudeManagedRunnerProcess, ...args) {
+            starting.resolve();
+            await release.promise;
+            await nativeSend.apply(this, args);
+          },
+        );
+        const sending = control(owner, fork.sessionId, "send", { text: "child continuation" });
+        try {
+          await Promise.race([
+            starting.promise,
+            sending.then(() => {
+              throw new Error("The send returned before the resumed runner started");
+            }),
+          ]);
+          expect(await owner.live(fork.sessionId, true)).toMatchObject({
+            schedule: { paused: false, reason: null },
+          });
+        } finally {
+          release.resolve();
+          expect(await sending).toMatchObject({ accepted: true });
+        }
         await expect.poll(async () => (await owner.live(fork.sessionId, true)).status).toBe("idle");
+        expect(new ClaudeHostStateStore(f.root, owner.bootId).read(fork.sessionId)).toMatchObject({
+          paused: false,
+          reason: null,
+        });
         expect(
           f
             .frames()
@@ -5544,6 +5802,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .toBe(initializations + 1);
       f.owner.invalidateSchedulePermits(undefined, "device-c");
       await rejected;
+      // The scheduler fences the pending item when its device loses permission.
+      await f.owner.request({
+        operation: "schedule-pause",
+        sessionId: third.sessionId,
+        deviceId: "device-c",
+        requestId: randomUUID(),
+        runtimeBootId: f.owner.bootId,
+        reason: "authorization-revoked",
+      });
+      await expect(f.owner.live(third.sessionId, true)).resolves.toMatchObject({
+        schedule: { paused: true, reason: "authorization-revoked" },
+      });
+      await expect(
+        f.owner.request({ operation: "queue-list", sessionId: third.sessionId }),
+      ).resolves.toMatchObject({
+        paused: true,
+        requiresResume: true,
+        data: [{ status: "pending", deviceId: "device-c" }],
+      });
+      await expect(f.owner.live(second.sessionId, true)).resolves.toMatchObject({
+        schedule: { paused: false, reason: null },
+      });
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
 

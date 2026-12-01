@@ -37,7 +37,8 @@ export function SessionHeaderStatus({
       </span>
     );
   if (!status.label || status.label === copy.ready) return null;
-  if (status.continuation === "status-unknown")
+  // 结果未确认 is said once, in Slot B; the title keeps only its dot.
+  if (status.continuation === "status-unknown" || status.label === copy.uncertain)
     return (
       <span role="status" aria-label={status.reason || status.label} title={status.label}>
         <span aria-hidden className="block size-1.5 rounded-full bg-amber-500" />

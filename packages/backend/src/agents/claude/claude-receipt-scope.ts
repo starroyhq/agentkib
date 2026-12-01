@@ -44,6 +44,37 @@ export function claudeHasPendingOwnership(
   return claudeOwnershipPending(readPendingManagedCommands(dataDir, sessionId), transferring);
 }
 
+export function claudeAcceptedReceipt(
+  sessionId: string,
+  requestId: string,
+  runtimeBootId: string,
+  publicInputHash?: string,
+  live?: Record<string, unknown>,
+) {
+  return {
+    accepted: true,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId,
+    controlOutcome: "accepted",
+    ...(publicInputHash ? { publicInputHash } : {}),
+    ...(live ? { live } : {}),
+  };
+}
+
+export function claudeCommandRecorded(dataDir: string, requestId: string): boolean {
+  const database = openManagedLedger(dataDir);
+  if (!database) return false;
+  try {
+    return Boolean(
+      database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId),
+    );
+  } finally {
+    database.close();
+  }
+}
+
 /** Preserve the original request's receipt if a valid control is refused before dispatch. */
 export function recordClaudeControlPreflightRefusal(
   dataDir: string,

@@ -26,6 +26,7 @@ import {
 } from "@agentkib/web-client";
 import { isValidMessage } from "@agentkib/conversation-state";
 import { sessionMessageLimit } from "@agentkib/web-client";
+import { sameModelSendState } from "./composer-model-draft";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -551,6 +552,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
        * without attachments or history quotes, and clears the draft like any send.
        */
       prompt?: string;
+      draft?: {
+        message: string;
+        references: ResolvedHistoryReference[];
+        take?: () => SendDraftContext;
+        preserveText: boolean;
+      };
     },
   ) {
     if (
@@ -566,9 +573,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return;
     const command = kind === "send" ? extra?.command : undefined;
     const prompt = kind === "send" && command === undefined ? extra?.prompt : undefined;
-    const text = command ?? prompt ?? message.trim();
+    const submittedMessage = extra?.draft?.message ?? message;
+    const text = command ?? prompt ?? submittedMessage.trim();
     const historyReferences =
-      command === undefined && prompt === undefined ? historyReferencesValue.current : [];
+      command === undefined && prompt === undefined
+        ? (extra?.draft?.references ?? historyReferencesValue.current)
+        : [];
     const messageLimit = sessionMessageLimit(
       access.messageTextLimitBytes,
       live.messageTextLimitBytes,
@@ -586,7 +596,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               !!extra?.attachmentIds?.length ||
               !!extra?.resourceIds?.length
             : !isValidMessage(
-                historyMessageText(message, historyReferences),
+                historyMessageText(submittedMessage, historyReferences),
                 !!extra?.attachmentIds?.length,
                 messageLimit,
               )))
@@ -695,16 +705,24 @@ export function createSessionControl<Pending extends SessionControlPending>({
     // Claude can rewrite a native slash command and assign a different UUID.
     const canRetainPreview = prompt !== undefined || !parseClaudeSlashCommand(text);
     const detachInput = !!identifiedPreview;
-    const submittedDraftVersion = sendDraftVersion.current;
     const setDraftText = (value: string) => {
       messageValue.current = value;
       setMessage(value);
     };
-    const context = detachInput ? submittedDraftVersion?.draft?.take() : undefined;
-    if (detachInput) {
-      setDraftText("");
-      setHistoryReferences([]);
-    }
+    const removeSubmittedText = () => {
+      if (!extra?.draft || (!extra.draft.preserveText && messageValue.current === submittedMessage))
+        setDraftText("");
+      setHistoryReferences(
+        extra?.draft
+          ? historyReferencesValue.current.filter(
+              (reference) => !historyReferences.includes(reference),
+            )
+          : [],
+      );
+    };
+    const takeContext = extra?.draft?.take ?? sendDraftVersion.current?.draft?.take;
+    const context = detachInput ? takeContext?.() : undefined;
+    if (detachInput) removeSubmittedText();
     const accessBinding = capabilityAccessBinding(access);
     const restoreDraft = (focus: boolean) => {
       if (
@@ -725,7 +743,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       if (context) composer?.restore(context);
       setHistoryReferences(historyReferences);
-      setDraftText(message || text);
+      setDraftText(submittedMessage || text);
       if (focus) composer?.focus();
       setNotice("notDispatched", undefined, "send");
       return true;
@@ -781,6 +799,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         }
       }
+      const currentLive = extra?.draft ? liveValue.current : undefined;
+      if (
+        extra?.draft &&
+        (!currentLive ||
+          !sameModelSendState(live, currentLive) ||
+          capabilityAccessBinding(accessRef.current) !== accessBinding)
+      )
+        throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       if (durableReceipt) {
         try {
           if (!scope) throw new Error("missing_device_scope");
@@ -791,7 +817,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               id,
               requestId,
               scope,
-              command === undefined ? message || text : undefined,
+              command === undefined ? submittedMessage || text : undefined,
               {
                 attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
                 resourceSelections: extra?.resourceSelections ?? [],
@@ -813,7 +839,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         sessionId: id,
         requestId,
         bootId: access.bootId,
-        expectedRevision: (kind === "send" ? modelRevision() : undefined) ?? live.revision,
+        expectedRevision:
+          (kind === "send" ? modelRevision() : undefined) ?? currentLive?.revision ?? live.revision,
         ...(kind === "send"
           ? {
               text,
@@ -882,8 +909,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        setMessage("");
-        setHistoryReferences([]);
+        removeSubmittedText();
       }
       setModal(undefined);
       await refresh();

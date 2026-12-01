@@ -242,6 +242,8 @@ export function SessionComposer({
   const setComposerText = setMessage;
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
+  const [waitingForSettings, setWaitingForSettings] = useState(false);
+  const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
@@ -575,30 +577,28 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
-  const sendSnapshot = useRef({ uploads, resources, historyReferences, message });
-  const snapshot = { uploads, resources, historyReferences, message };
-  sendSnapshot.current = snapshot;
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
+  const takeSendDraft = () => {
+    const visit = generation.current;
+    removeUploadsByIds(attachmentIds);
+    session.resourceDraft?.settleResources(resourceSelections);
+    return {
+      attachmentNames: uploads.map(({ name }) => name),
+      attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
+      resources,
+      restore: () => {
+        if (visit !== generation.current) return false;
+        restoreSubmitted();
+        return true;
+      },
+    };
+  };
   useLayoutEffect(
     () =>
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
-        take: () => {
-          const visit = generation.current;
-          clearUploads();
-          setResources([]);
-          return {
-            attachmentNames: uploads.map(({ name }) => name),
-            attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
-            resources,
-            restore: () => {
-              if (visit !== generation.current) return false;
-              restoreSubmitted();
-              return true;
-            },
-          };
-        },
+        take: takeSendDraft,
         restore: (context) => {
           if (!context.restore() && context.attachmentFiles.length) {
             if (canUploadDraft) add(context.attachmentFiles);
@@ -610,6 +610,8 @@ export function SessionComposer({
       }),
     [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal, canUploadDraft],
   );
+  const latestMessage = useRef(message);
+  latestMessage.current = message;
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -740,35 +742,35 @@ export function SessionComposer({
         : [];
     const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
+    const editAtClick = draftEdits.current;
     try {
       const settings =
         action === "send" && (!mapped || mapped.action === "send")
           ? controls.current?.flushModelDraft?.()
           : undefined;
       if (settings) {
+        setWaitingForSettings(true);
         if (!(await settings) || requestGeneration !== generation.current) return;
-        const latest = sendSnapshot.current;
-        if (
-          latest.message !== snapshot.message ||
-          latest.uploads !== snapshot.uploads ||
-          latest.resources !== snapshot.resources ||
-          latest.historyReferences.length !== snapshot.historyReferences.length ||
-          latest.historyReferences.some((item, index) => item !== snapshot.historyReferences[index])
-        )
-          return;
+        setWaitingForSettings(false);
       }
+      const preserveText = draftEdits.current !== editAtClick || latestMessage.current !== message;
+      const sendDraft = settings
+        ? { draft: { message, references: historyReferences, take: takeSendDraft, preserveText } }
+        : undefined;
       setSubmitted(!detached);
       // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              ...sendDraft,
             })
           : mapped
             ? await runSessionAction(mapped.action, "fields" in mapped ? mapped.fields : undefined)
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
                   ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
                 })
@@ -789,18 +791,22 @@ export function SessionComposer({
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
         if (!detached) {
-          clearUploads();
-          setHistoryReferences?.([]);
-          setComposerText("");
-          setMessage(keptDraft ?? "");
+          if (settings) removeUploadsByIds(attachmentIds);
+          else {
+            clearUploads();
+            setHistoryReferences?.([]);
+            setComposerText("");
+            setMessage(keptDraft ?? "");
+          }
         }
         setSubmitted(false);
-      } else if (!result && !detached && requestGeneration === generation.current) {
+      } else if (!result && !settings && !detached && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = true;
       }
     } finally {
       if (requestGeneration === generation.current) {
         submitPending.current = false;
+        setWaitingForSettings(false);
         setSubmitted(false);
       }
     }
@@ -902,7 +908,7 @@ export function SessionComposer({
     <ComposerPrimaryAction
       label={runningReady ? runningLabel : t.send}
       title={runningReady ? runningTitle : undefined}
-      loading={showSending}
+      loading={waitingForSettings || showSending}
       disabled={
         (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
       }
@@ -968,7 +974,10 @@ export function SessionComposer({
           id: "message",
           "aria-label": t.message,
           value: composerValue,
-          onChange: (event) => setMessage(event.currentTarget.value),
+          onChange: (event) => {
+            draftEdits.current++;
+            setMessage(event.currentTarget.value);
+          },
           placeholder: planState.on
             ? copy.planPlaceholder
             : resume

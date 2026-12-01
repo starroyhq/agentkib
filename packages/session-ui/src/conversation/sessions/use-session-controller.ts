@@ -1,6 +1,8 @@
 import {
   committedSettingsReceipt,
   settingsRevisionForSend,
+  settleModelDraftReceipt,
+  trackModelDraftReceipt,
   verifySettingsReadback,
   writeDetachedModelDraft,
   type DraftWrite,
@@ -51,11 +53,7 @@ import {
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import {
-  historyMessageText,
-  historyReferenceKey,
-  referencesWithinBudget,
-} from "../history/history-reference-model";
+import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
   abandonPending,
   forgetPending,
@@ -1083,6 +1081,10 @@ export function useSessionController<Words extends ControllerWords>(
             const orphaned = result.status === "unknown";
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
+            if (settings)
+              settleModelDraftReceipt(client, entry.requestId, result.status === "unknown" ? undefined : {
+                status: result.status, reason: result.ack?.reason ?? result.ack?.error,
+              });
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -2272,8 +2274,9 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
-    modelDraftWrite = false,
+    modelDraftMode?: DraftWrite,
   ) {
+    const modelDraftWrite = !!modelDraftMode;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
       settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
@@ -2297,10 +2300,15 @@ export function useSessionController<Words extends ControllerWords>(
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
       blocksOutcome(selected, action)
-    )
+    ) {
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
+    }
     const scope = durableScope.current;
-    if (!scope) return;
+    if (!scope) {
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      return;
+    }
     mutating.current = true;
     let requestId = crypto.randomUUID();
     const id = selected;
@@ -2324,6 +2332,7 @@ export function useSessionController<Words extends ControllerWords>(
       matchesQueueAppendState(live, liveValue.current) &&
       sameQueueAppendSession(session, catalogSessions.current);
     const finishPending = () => {
+      settleModelDraftReceipt(client, requestId);
       forgetPending(scope, requestId);
       if (durableScope.current === scope) durablePending.current = readPending(scope);
     };
@@ -2425,9 +2434,11 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         try {
           rememberPending(scope, entry);
+          trackModelDraftReceipt(client, requestId, modelDraftMode);
           durablePending.current = readPending(scope);
         } catch {
-          if (desktop) throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
+          if (desktop || modelDraftWrite)
+            throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
           if (stillCurrent()) reportSettings("notDispatched");
           return;
         }
@@ -2815,26 +2826,13 @@ export function useSessionController<Words extends ControllerWords>(
     sessionStopCapabilityAllows(live, capabilities, selected, turnProvider) &&
     !!live.turnId;
   const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
-  function addHistoryReference(reference: ResolvedHistoryReference, targetId: string) {
-    if (
-      mutating.current ||
-      targetId !== selection.current ||
-      !targetId ||
-      !accessRef.current?.device?.send ||
-      !accessRef.current?.historySearch
-    )
-      throw new Error("history_reference_unavailable");
-    const prior = historyReferencesValue.current;
-    if (
-      prior.some(
-        (item) => historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
-      )
-    )
-      return;
-    const next = [...prior, { ...reference }];
-    if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
-    setHistoryReferences(next);
-  }
+  const addHistoryReference = historyReferenceDraft({
+    mutating,
+    selection,
+    accessRef,
+    historyReferencesValue,
+    setHistoryReferences,
+  });
   return {
     historySearchOpen,
     setHistorySearchOpen,
@@ -2878,7 +2876,7 @@ export function useSessionController<Words extends ControllerWords>(
     runSessionAction,
     writeModelSettings: (fields: Partial<SessionActionBody>, mode?: DraftWrite) =>
       !mode?.detached
-        ? runSessionAction("settings", fields, undefined, true)
+        ? runSessionAction("settings", fields, undefined, mode)
         : writeDetachedModelDraft({
             client,
             scope: pendingScopeKey,

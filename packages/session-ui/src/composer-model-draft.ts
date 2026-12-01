@@ -26,6 +26,7 @@ type Draft = {
   fields: ModelFields;
   failed?: "refused" | "unknown";
   failedAtRevision?: number;
+  refusedFields?: ModelFields;
 };
 
 export function isComposerModelDraft(fields: object): boolean {
@@ -103,7 +104,27 @@ export function draftModelSelection(base: SessionSettingValues | undefined, fiel
 }
 
 type DraftScope = { client: WebClient; sessionId: string; key: string };
-export type DraftWrite = { detached: boolean; revision?: number; readRevision?: boolean };
+type ModelSettlement = { status: "accepted" | "not-dispatched"; reason?: string };
+export type DraftWrite = {
+  detached: boolean;
+  revision?: number;
+  readRevision?: boolean;
+  settled?: (result: ModelSettlement) => void;
+};
+const modelReceipts = new WeakMap<WebClient, Map<string, NonNullable<DraftWrite["settled"]>>>();
+export function trackModelDraftReceipt(client: WebClient, requestId: string, mode?: DraftWrite) {
+  if (!mode?.settled) return;
+  let receipts = modelReceipts.get(client);
+  if (!receipts) modelReceipts.set(client, (receipts = new Map()));
+  receipts.set(requestId, mode.settled);
+  if (receipts.size > 128) receipts.delete(receipts.keys().next().value!);
+}
+export function settleModelDraftReceipt(client: WebClient, requestId: string, result?: ModelSettlement) {
+  const receipts = modelReceipts.get(client);
+  const deliver = receipts?.get(requestId);
+  receipts?.delete(requestId);
+  if (result) deliver?.(result);
+}
 type DraftNotice = { draft?: Draft; refusedField?: RefusedField };
 type DraftVisit = {
   scope: DraftScope;
@@ -180,7 +201,7 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
     savedNotices.set(scope.client, notices);
     if (notice.draft?.failed || notice.refusedField) notices.set(scope.key, notice);
     else notices.delete(scope.key);
-    if (!visit.detached && current.current === visit) setShown({ scope, ...notice });
+    if (!visit.detached && current.current === visit) setShown({ scope: visit.scope, ...notice });
   }
 
   useLayoutEffect(() => {
@@ -220,18 +241,41 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
         retry = false;
         visit.ready = false;
         const baseline = visit.actions.observed?.revision;
-        const result = await visit.actions.submit(draft.fields, {
+        const submitted = draft.refusedFields ?? draft.fields;
+        let settlement: ModelSettlement | undefined;
+        let unconfirmed: Draft | undefined;
+        let result = await visit.actions.submit(submitted, {
           detached: visit.detached === true,
           revision: visit.revision,
           readRevision: visit.readRevision,
+          settled: (receipt) => {
+            settlement = receipt;
+            if (!unconfirmed) return;
+            const selected = current.current;
+            const target = selected.draft === unconfirmed ? selected : visit;
+            if (target.draft !== unconfirmed || savedNotices.get(scope.client)?.get(scope.key)?.draft !== unconfirmed)
+              return;
+            target.draft = receipt.status === "accepted"
+              ? undefined
+              : { ...unconfirmed, failed: "refused", refusedFields: submitted };
+            publish(target, {
+              draft: target.draft,
+              refusedField: target.draft ? "settings" : undefined,
+            });
+          },
         });
+        if (!result || (result instanceof ApiError && result.controlOutcome !== "not-dispatched")) {
+          if (settlement?.status === "accepted") result = true;
+          else if (settlement?.status === "not-dispatched")
+            result = new ApiError(409, settlement.reason ?? "session-state-unavailable", "not-dispatched");
+        }
         if (!visit.detached && current.current !== visit) return false;
         const pending = visit.draft;
         const ack = nextTurnSettingsAck(result);
         if (result && !(result instanceof Error)) {
           visit.revision = ack?.revision;
           visit.readRevision = !ack;
-          if (ack && !visit.detached) visit.actions.accept(ack, draft.fields);
+          if (ack && !visit.detached) visit.actions.accept(ack, submitted);
         }
         if (result && !(result instanceof Error)) {
           const fields = { ...pending.fields };
@@ -254,10 +298,13 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
             delete fields.model;
           if (reason === "unsupported-effort" && fields.effort === draft.fields.effort)
             delete fields.effort;
-          visit.draft =
-            refused && !Object.keys(fields).length
-              ? undefined
-              : { fields, failed: refused ? "refused" : "unknown", failedAtRevision: baseline };
+          visit.draft = {
+            fields,
+            failed: refused ? "refused" : "unknown",
+            failedAtRevision: baseline,
+            ...(refused && { refusedFields: { ...submitted, ...pending.fields } }),
+          };
+          if (!refused) unconfirmed = visit.draft;
           publish(visit, {
             draft: visit.draft,
             refusedField: refused
@@ -298,16 +345,25 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
     }, 300);
   }
 
+  function flushPending() {
+    const visit = current.current;
+    if ((!visit.draft && !visit.flight) || visit.draft?.failed === "unknown") return;
+    return (async () => {
+      if (visit.draft?.failed !== "refused" && (await flush(visit))) return true;
+      if (current.current !== visit || visit.detached) return false;
+      if (visit.draft?.failed === "refused") await flush(visit, true);
+      return !visit.draft || visit.draft.failed === "unknown";
+    })();
+  }
+
+  const shownDraft = shown?.scope === scope ? shown.draft : undefined;
   return {
     stage,
     flush: (retry?: boolean) => flush(current.current, retry),
     refusedField: shown?.scope === scope ? shown.refusedField : undefined,
-    flushPending: () => (current.current.draft || current.current.flight ? flush() : undefined),
-    fields: shown?.scope === scope ? shown.draft?.fields : undefined,
-    canRetry:
-      shown?.scope === scope &&
-      shown.draft?.failed === "refused" &&
-      Object.keys(shown.draft.fields).length > 0,
+    flushPending,
+    fields: shownDraft && Object.keys(shownDraft.fields).length ? shownDraft.fields : undefined,
+    canRetry: shownDraft?.failed === "refused",
   };
 }
 
@@ -316,19 +372,28 @@ export function settingsRevisionForSend(
   current: Live | undefined,
   generation: number,
 ) {
-  if (!receipt || !current || receipt.generation !== generation) return;
-  const previous = receipt.live;
   if (
+    receipt &&
+    current &&
+    receipt.generation === generation &&
+    sameModelSendState(receipt.live, current) &&
+    current.revision <= receipt.revision
+  )
+    return receipt.revision;
+}
+
+export function sameModelSendState(previous: Live, current: Live) {
+  return (
     previous.sessionId === current.sessionId &&
     previous.runtimeBootId === current.runtimeBootId &&
     previous.executionMode === current.executionMode &&
     previous.execution?.owner === current.execution?.owner &&
     previous.connectionGeneration === current.connectionGeneration &&
+    previous.executionLocation === current.executionLocation &&
+    previous.ownershipReason === current.ownershipReason &&
     previous.status === current.status &&
-    previous.turnId === current.turnId &&
-    current.revision <= receipt.revision
-  )
-    return receipt.revision;
+    previous.turnId === current.turnId
+  );
 }
 
 type SettingsSource = {

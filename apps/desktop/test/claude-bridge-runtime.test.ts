@@ -2166,6 +2166,12 @@ describe.skipIf(process.platform !== "darwin")(
         staged: "plan",
       },
       { sourceKind: "unbound terminal", recordedMode: "plan", launchMode: "plan", staged: "auto" },
+      {
+        sourceKind: "unbound terminal",
+        recordedMode: "acceptEdits",
+        launchMode: "default",
+        staged: "future-mode",
+      },
       { sourceKind: "fresh managed", recordedMode: null, launchMode: null },
       { sourceKind: "idle managed", recordedMode: null, launchMode: null },
     ] as const)(
@@ -2322,9 +2328,9 @@ describe.skipIf(process.platform !== "darwin")(
                 permissionMode: "plan",
               }),
             ).toMatchObject({ accepted: true });
-          } else if (staged === "auto") {
+          } else if (staged === "auto" || staged === "future-mode") {
             host.update(worker.sessionId, (state) => {
-              state.settings.permissionMode = "auto";
+              Object.assign(state.settings, { permissionMode: staged });
             });
           }
           if (!staged && sourceKind === "unbound terminal" && recordedMode === "acceptEdits") {

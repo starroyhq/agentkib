@@ -222,6 +222,8 @@ async function localClaudeRequestInner(
       ...(operation === "lead-worker-remove" || operation === "lead-worker-stop"
         ? { worker: field(input.worker) }
         : {}),
+      ...(operation === "lead-pause" &&
+        input.resumeOnMessage === true && { resumeOnMessage: true }),
       deviceId: OWNER,
     });
   if (operation === "receipt")

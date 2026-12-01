@@ -1,3 +1,4 @@
+import type { CatalogWorkspace } from "./agents/codex/catalog-observation";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import {
   closeSync,
@@ -59,6 +60,7 @@ import {
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { getSessionProviderReader } from "./sessions/providers";
+import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -215,6 +217,19 @@ export class SessionReaders {
     } catch {
       if (this.#codexRefLoad === load) this.#codexRefLoad = undefined;
     }
+  }
+
+  catalogSweepAgents() {
+    return SESSION_AGENTS.filter((agent) => this.#history.get(agent)?.observeCatalog);
+  }
+  /** Only the display observer can reuse raw thread metadata. */
+  observeCatalog(
+    agent: SessionAgent,
+    generation: string,
+    workspaces: CatalogWorkspace[],
+    sweep: boolean,
+  ) {
+    return this.#history.get(agent)?.observeCatalog?.(generation, workspaces, sweep);
   }
 
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
@@ -541,6 +556,10 @@ export class SessionReaders {
   }
   /** Read-only resolution checks the indexed identity without parsing or hashing its history. */
   verifiedClaudeReadSource(id: string) {
+    return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
+  }
+
+  #locateClaudeReadSource(id: string) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("session-unavailable");
     if (summary.agent !== "claude-code" || summary.sidechain)

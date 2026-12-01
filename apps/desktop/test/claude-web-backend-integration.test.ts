@@ -407,6 +407,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let csrf: string;
     let bootId: string;
     let deviceId: string;
+    let fetchWorkspaceScope: () => Promise<Array<{ id: string; name: string; path: string }>>;
     let environment: NodeJS.ProcessEnv;
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
@@ -495,9 +496,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
         }),
         receiptRequest: (params) => rpc("control.receipt", params),
-        workspaceRequest: async () => [
-          { id: "workspace", name: "Offline workspace", path: workspace },
-        ],
+        workspaceRequest: () => fetchWorkspaceScope(),
         verifiedClaudeManaged: true,
         enableClaudeScheduler: true,
         sharedControl: shared,
@@ -742,6 +741,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
       scopeNotifications = [];
+      fetchWorkspaceScope = async () => [
+        { id: "workspace", name: "Offline workspace", path: workspace },
+      ];
       await startBackend();
       await startService();
       cookie = csrf = bootId = "";
@@ -4121,7 +4123,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["user", "system"] as const)(
+    it.each(["user", "worker-stop", "system", "usage-limit", "expired-usage-limit"] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
         const lead = await create();
@@ -4167,13 +4169,38 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await initialized.text();
         await (await call("notifications/initialized")).text();
 
-        writeFileSync(modeFile, "hold");
-        const first = await send(worker, "The first Worker turn");
-        expect(first.status, JSON.stringify(first.body)).toBe(200);
-        const state = await live(worker);
-        expect(state).toMatchObject({ status: "running" });
         const userPaused = pause === "user";
+        const workerStopped = pause === "worker-stop";
+        const expired = pause === "expired-usage-limit";
+        if (userPaused || workerStopped) writeFileSync(modeFile, "hold");
+        const dispatchFirst = async () => {
+          const first = await send(worker, "The first Worker turn");
+          expect(first.status, JSON.stringify(first.body)).toBe(200);
+        };
+        if (userPaused || workerStopped) await dispatchFirst();
+        else await awaitTurnResult(worker, dispatchFirst);
+        const state = await live(worker);
+        expect(state.sourceSessionId).toEqual(expect.any(String));
+        const taskInputs = () =>
+          frames()
+            .filter((row) => row.type === "user" && row.session_id === state.sourceSessionId)
+            .map((row) => row.message.content);
+        const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        const resetsAt = Date.now() + (expired ? -1 : 60_000);
+        const workerSend = async (text: string, id: number) => {
+          const response = await call(
+            "tools/call",
+            { name: "worker_send", arguments: { worker: "worker-1", text } },
+            id,
+          );
+          expect(response.ok).toBe(true);
+          return JSON.parse((await response.json()).result.content[0].text);
+        };
         if (userPaused) {
+          const queuedBeforeStop = await action(worker, "queue-add", {
+            text: "Keep the old queue",
+          });
+          expect(queuedBeforeStop.status).toBe(200);
           const stopped = await http("/stop", {
             bootId,
             sessionId: worker,
@@ -4182,18 +4209,73 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             turnId: state.turnId,
           });
           expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
-          expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
-
-          const followup = await send(worker, "Keep the Worker busy");
-          expect(followup.status, JSON.stringify(followup.body)).toBe(200);
+          expect(await live(worker)).toMatchObject({
+            status: "idle",
+            lastOutcome: "cancelled",
+            schedule: { paused: true },
+          });
+          const readWhileIdle = await call(
+            "tools/call",
+            { name: "worker_read", arguments: { worker: "worker-1" } },
+            10,
+          );
+          expect(JSON.parse((await readWhileIdle.json()).result.content[0].text)).toMatchObject({
+            queue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
+          });
+          expect(await workerSend("Keep the Worker busy", 11)).toMatchObject({
+            accepted: true,
+            operation: "send",
+            controlOutcome: "accepted",
+          });
           expect(await live(worker)).toMatchObject({ status: "running" });
-        } else {
-          const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        } else if (workerStopped) {
+          const stopped = await call(
+            "tools/call",
+            { name: "worker_stop", arguments: { worker: "worker-1" } },
+            11,
+          );
+          expect(JSON.parse((await stopped.json()).result.content[0].text)).toMatchObject({
+            accepted: true,
+          });
+          expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        } else if (pause === "system") {
           host.pause(worker, "turn-failed");
+        } else {
+          host.update(worker, (snapshot) => {
+            snapshot.paused = true;
+            snapshot.reason = "usage-limit";
+            snapshot.usageLimit = {
+              agent: "claude-code",
+              resetsAt,
+              continueAt: expired ? null : resetsAt,
+              kind: "five-hour",
+              scope: null,
+              message: "Synthetic quota hold",
+              manual: expired ? "off" : null,
+              autoContinues: 0,
+              deviceId: "agentkib-local-owner",
+              bootId: state.runtimeBootId,
+            };
+          });
+        }
+        if (workerStopped || expired) {
+          writeFileSync(modeFile, "ordinary");
+          const task = "Dispatch once while the Worker is idle";
+          await awaitTurnResult(worker, async () => {
+            expect(await workerSend(task, 12)).toMatchObject({
+              accepted: true,
+              controlOutcome: "accepted",
+              operation: "send",
+            });
+          });
+          expect(
+            taskInputs().filter((input) => typeof input === "string" && input.includes(task)),
+          ).toHaveLength(1);
+          return;
         }
         expect(await live(worker)).toMatchObject({
-          status: "running",
-          schedule: { paused: false, workerQueueRequiresResume: userPaused },
+          status: userPaused ? "running" : "idle",
+          schedule: { paused: userPaused, workerQueueRequiresResume: userPaused },
         });
         const queuedTask = await call(
           "tools/call",
@@ -4209,27 +4291,148 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             reason: "worker-queue-paused",
             controlOutcome: "not-dispatched",
           });
-        else expect(receipt).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        else
+          expect(receipt).toMatchObject({
+            accepted: true,
+            controlOutcome: "accepted",
+            operation: "queue-add",
+          });
+        const read = await call(
+          "tools/call",
+          { name: "worker_read", arguments: { worker: "worker-1" } },
+          3,
+        );
+        const summary = JSON.parse((await read.json()).result.content[0].text);
+        const queue = {
+          paused: true,
+          reason: pause,
+          requiresResume: userPaused,
+          canQueue: !userPaused,
+        };
+        expect(summary.queue).toEqual(queue);
+        const listed = await call("tools/call", { name: "worker_list", arguments: {} }, 4);
+        expect(JSON.parse((await listed.json()).result.content[0].text)).toMatchObject({
+          workers: [{ worker: "worker-1", queue }],
+        });
         const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(await live(worker)).toMatchObject({ schedule: { paused: userPaused } });
         expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
           paused: userPaused,
+          requiresResume: userPaused,
           data: [
             ...(userPaused
-              ? []
+              ? [{ text: "Keep the old queue", status: "pending" }]
               : [{ text: expect.stringContaining("Worker follow-up"), status: "pending" }]),
             { text: "Keep this queued draft", status: "pending" },
           ],
         });
-        expect(
-          frames()
-            .filter((row) => row.type === "user")
-            .map((row) => row.message.content),
-        ).toEqual([
-          "Start the Project Agent",
+        const originalInputs = [
           "The first Worker turn",
-          ...(userPaused ? ["Keep the Worker busy"] : []),
+          ...(userPaused ? [expect.stringContaining("Keep the Worker busy")] : []),
+        ];
+        expect(taskInputs()).toEqual(originalInputs);
+        if (userPaused) return;
+
+        if (pause === "usage-limit") {
+          await shared.claudeScheduler!.tick();
+          expect(taskInputs()).toEqual(originalInputs);
+          const clock = vi.spyOn(Date, "now").mockReturnValue(resetsAt);
+          try {
+            await shared.claudeScheduler!.tick();
+          } finally {
+            clock.mockRestore();
+          }
+        }
+        await awaitScheduledResult(worker);
+        await awaitScheduledResult(worker);
+        await shared.claudeScheduler!.tick();
+        expect(taskInputs()).toEqual([
+          ...originalInputs,
+          expect.stringContaining("Worker follow-up"),
+          "Keep this queued draft",
         ]);
+      },
+    );
+
+    it.each([
+      "read-only device",
+      "revocation in flight",
+      "another workspace",
+      "invalid stop",
+      "receipt replay",
+    ])(
+      "does not pause delegation after a stop denied or replayed by the host: %s",
+      async (scenario) => {
+        writeFileSync(modeFile, "hold");
+        const sessionId = await createReportLead();
+        expect((await send(sessionId)).status).toBe(200);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "running", stopEnabled: true });
+        const body = {
+          bootId,
+          sessionId,
+          expectedRevision: state.revision,
+          requestId: randomUUID(),
+          turnId: state.turnId,
+        };
+        const status = async () =>
+          (
+            await rpc("claude.managed", {
+              operation: "lead-status",
+              sessionId,
+              deviceId: "desktop-local",
+            })
+          ).lead;
+        if (scenario === "read-only device") {
+          await service.request({ operation: "set-access", id: deviceId, access: "read" });
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "revocation in flight") {
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const currentScope = fetchWorkspaceScope;
+          fetchWorkspaceScope = async () => {
+            fetchWorkspaceScope = currentScope;
+            entered.resolve();
+            await release.promise;
+            return currentScope();
+          };
+          const denied = http("/stop", body);
+          await entered.promise;
+          try {
+            await service.request({ operation: "revoke", id: deviceId });
+          } finally {
+            release.resolve();
+          }
+          expect((await denied).status).toBeGreaterThanOrEqual(400);
+        } else if (scenario === "another workspace") {
+          fetchWorkspaceScope = async () => [
+            { id: "another-workspace", name: "Another", path: workspace },
+          ];
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "invalid stop") {
+          // The HTTP body validation cannot stand in for the provider's native turn check.
+          expect((await http("/stop", { ...body, turnId: [] })).status).toBe(400);
+          expect(
+            await http("/stop", { ...body, requestId: randomUUID(), turnId: randomUUID() }),
+          ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        } else {
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+          expect(await status()).toMatchObject({ paused: true, reason: "user-paused" });
+          await rpc("claude.managed", {
+            operation: "lead-resume",
+            sessionId,
+            deviceId: "desktop-local",
+          });
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+        }
+        expect(await status()).toMatchObject({ paused: false, reason: null });
       },
     );
 

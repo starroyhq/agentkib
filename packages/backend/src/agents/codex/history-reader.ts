@@ -25,6 +25,7 @@ async function withPlainRollout<T>(
 
 export function createCodexHistoryReader({
   codex,
+  nativeHistory,
   store,
   paging,
   imageScope,
@@ -73,6 +74,18 @@ export function createCodexHistoryReader({
         incomplete: listing.incomplete,
       };
     },
+    observeCatalog: nativeHistory
+      ? (generation, workspaces, sweep) => {
+          const { HOME, USERPROFILE, TMPDIR, TEMP, TMP } = codex.environment;
+          const environment = { CODEX_HOME: codex.home(), HOME, USERPROFILE, TMPDIR, TEMP, TMP };
+          return nativeHistory.observeCodexCatalog({
+            generation: JSON.stringify([generation, environment, workspaces]),
+            environment,
+            workspaces,
+            sweep,
+          });
+        }
+      : undefined,
     listCollection(collection, matches) {
       const listing = codex.list(null, { collection, matches });
       return {

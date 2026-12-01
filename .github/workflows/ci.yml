@@ -132,23 +132,7 @@ jobs:
             exit 1
           }
           trap check_startup_fixtures EXIT
-          if [[ "${{ matrix.shard }}" == "1" ]]; then
-            set -o pipefail
-            timeout --kill-after=15s 17m pnpm --filter @agentkib/desktop exec vitest run \
-              --project=desktop --shard=1/2 --reporter=verbose \
-              --reporter=../../.github/scripts/desktop-shard-progress.mjs \
-              2>&1 | tee "$RUNNER_TEMP/desktop-shard-1.log"
-          else
-            pnpm --filter @agentkib/desktop exec vitest run --project=desktop --shard=${{ matrix.shard }}/2
-          fi
-
-      - name: Preserve desktop shard progress
-        if: ${{ always() && matrix.shard == 1 }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-shard-1-progress
-          path: ${{ runner.temp }}/desktop-shard-1.log
-          retention-days: 3
+          pnpm --filter @agentkib/desktop exec vitest run --project=desktop --shard=${{ matrix.shard }}/2
 
   safety:
     name: Serial filesystem and MCP tests

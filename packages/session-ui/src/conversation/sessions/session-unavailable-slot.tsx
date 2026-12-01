@@ -12,7 +12,6 @@ import type { InteractionLocale } from "../../interaction-model";
 import {
   ClaudeSessionReconcile,
   isWriterUnconfirmed,
-  type ClaudePausedQueueStatus,
   writerRecoveryActions,
 } from "../../agents/claude-code/session-reconcile";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
@@ -82,13 +81,10 @@ export function latestSessionSchedule(
 export function showsPausedSessionQueue(schedule?: SessionSchedule, live?: Live) {
   return (
     schedule?.paused === true &&
+    !schedule.requiresReconcile &&
     schedule.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed" &&
-    !(
-      schedule.reason === "usage-limit" &&
-      !schedule.requiresReconcile &&
-      live?.usageLimit?.continueAt != null
-    )
+    !(schedule.reason === "usage-limit" && live?.usageLimit?.continueAt != null)
   );
 }
 
@@ -181,11 +177,6 @@ export function SessionUnavailableSlot({
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
-  const queuePaused =
-    showsPausedSessionQueue(schedule, selectedLive) &&
-    (hasPendingQueue !== false ||
-      schedule?.requiresReconcile ||
-      schedule?.reason === "scheduled-outcome-unknown");
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -195,13 +186,37 @@ export function SessionUnavailableSlot({
     actionUnavailableReason,
   });
 
-  const [resuming, setResuming] = useState(false);
+  const [resumingScope, setResumingScope] = useState<string>();
   const [resumeFailedRevision, setResumeFailedRevision] = useState<string>();
   const [refreshing, setRefreshing] = useState(false);
   const mounted = useRef(true);
   const pendingResume = useRef(false);
   const pendingRefresh = useRef(false);
-  const scheduleScope = `${sessionId}:${schedule?.revision ?? ""}:${schedule?.paused ?? ""}`;
+  const scheduleScope = JSON.stringify([
+    access.bootId,
+    access.device?.id,
+    sessionId,
+    schedule?.revision,
+    schedule?.paused,
+  ]);
+  const resuming = resumingScope === scheduleScope;
+  const queuePaused =
+    showsPausedSessionQueue(schedule, selectedLive) &&
+    access.status === "approved" &&
+    access.device?.advancedControl === true &&
+    hasPendingQueue !== false;
+  const canResume = !!(
+    queuePaused &&
+    runSessionAction &&
+    access.experimentalEnabled &&
+    online &&
+    controlReady &&
+    !busy &&
+    resumingScope === undefined &&
+    !writerBlocked &&
+    !blocksOutcome?.("queue-resume") &&
+    resumeFeature?.available === true
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -240,7 +255,7 @@ export function SessionUnavailableSlot({
     };
   }, [followApproved]);
 
-  const writerRecovery = (pausedQueue?: ClaudePausedQueueStatus) => (
+  const writerRecovery = () => (
     <ClaudeSessionReconcile
       key={JSON.stringify([sessionId, access.bootId, access.device?.id])}
       sessionId={sessionId}
@@ -253,29 +268,15 @@ export function SessionUnavailableSlot({
       revision={revision}
       fork={fork}
       refresh={refresh}
-      pausedQueue={pausedQueue}
     />
   );
 
-  if (queuePaused && schedule) {
-    const resumeUnblocked =
-      !writerBlocked && !schedule.requiresReconcile && resumeFeature?.available === true;
-    const resumeFailed = resumeUnblocked && resumeFailedRevision === scheduleScope;
-    const canResume = !!(
-      runSessionAction &&
-      access.status === "approved" &&
-      access.experimentalEnabled &&
-      online &&
-      controlReady &&
-      !busy &&
-      !resuming &&
-      !blocksOutcome?.("queue-resume") &&
-      resumeUnblocked
-    );
+  if (canResume || (queuePaused && resuming)) {
+    const resumeFailed = canResume && resumeFailedRevision === scheduleScope;
     const resumeQueue = async () => {
       if (!canResume || pendingResume.current || !runSessionAction) return;
       pendingResume.current = true;
-      setResuming(true);
+      setResumingScope(scheduleScope);
       setResumeFailedRevision(undefined);
       let ok = false;
       try {
@@ -285,7 +286,7 @@ export function SessionUnavailableSlot({
       } finally {
         pendingResume.current = false;
         if (mounted.current) {
-          setResuming(false);
+          setResumingScope(undefined);
           if (!ok) setResumeFailedRevision(scheduleScope);
         }
       }
@@ -298,7 +299,6 @@ export function SessionUnavailableSlot({
       busy: resuming,
       onClick: () => void resumeQueue(),
     };
-    if (writerRecoverable) return writerRecovery({ label: copy.queuePaused, resume });
     return (
       <SessionStatusSlot
         slot="B"

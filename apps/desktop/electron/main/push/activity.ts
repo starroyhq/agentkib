@@ -18,11 +18,28 @@ export type NotificationActivityObservation = {
   work: ReadonlyMap<string, "running" | "waiting">;
 };
 
-/** Worker turns do not start or extend the computer's Live Activity. */
-export function notificationActivitySessions<T extends NotificationActivitySession>(
+/**
+ * A running Worker is work for its Project Agent, so it keeps the Live Activity going and counts
+ * once per Worker. Its approvals and questions still reach the person through that Project Agent
+ * (U90), so they are not counted as waiting or picked as the priority; a Worker whose Project
+ * Agent is not listed counts as nothing.
+ */
+export function notificationActivityGroups<T extends NotificationActivitySession>(
+  groups: HomeSessionGroups<T>,
   sessions: readonly T[],
-): T[] {
-  return sessions.filter((session) => session?.orchestration?.role !== "worker");
+): HomeSessionGroups<T> {
+  const leads = new Set(
+    sessions.filter((session) => session?.orchestration?.role === "lead").map(({ id }) => id),
+  );
+  return {
+    ...groups,
+    running: groups.running.filter(({ session }) =>
+      session.orchestration?.role === "worker"
+        ? leads.has(session.orchestration.leadId ?? "")
+        : true,
+    ),
+    needsYou: groups.needsYou.filter(({ session }) => session.orchestration?.role !== "worker"),
+  };
 }
 
 const MAX_MISSING_WORK = 4096;
@@ -34,6 +51,8 @@ type ObservedWork = { idle: true } | { idle: false; turnId?: string; start?: Wor
 export class NotificationActivityWork {
   #observed = new Map<string, ObservedWork>();
   #sequence = 0;
+  /** The running segment of each Project Agent that has Workers, keyed by the lead's ID. */
+  #segments = new Map<string, WorkStart>();
 
   get sequence(): number {
     return this.#sequence;
@@ -72,6 +91,7 @@ export class NotificationActivityWork {
       )
         observed.set(session.id, { idle: true });
     }
+    this.#groupSegments(sessions, observed);
     // Retain last observations across holes, with a bound for deletions or removed sources.
     // An evicted ID has no work evidence and cannot establish a new turn.
     let missing = 0;
@@ -81,6 +101,45 @@ export class NotificationActivityWork {
       if (++missing === MAX_MISSING_WORK) break;
     }
     this.#observed = observed;
+  }
+
+  /**
+   * A Project Agent and its Workers are one stretch of work: while any of them is still active,
+   * a member starting a new turn does not start a new segment, so a dismissed Live Activity
+   * stays dismissed while Workers take turns. Only a turn after the whole group was idle does.
+   * Sessions with no Workers keep their own per-session turns.
+   */
+  #groupSegments(
+    sessions: readonly NotificationActivitySession[],
+    observed: Map<string, ObservedWork>,
+  ) {
+    const leads = new Set(
+      sessions.filter((session) => session?.orchestration?.role === "lead").map(({ id }) => id),
+    );
+    const members = new Map<string, string[]>();
+    for (const session of sessions) {
+      const orchestration = session?.orchestration;
+      if (orchestration?.role !== "worker" || !leads.has(orchestration.leadId ?? "")) continue;
+      const lead = orchestration.leadId!;
+      members.set(lead, [...(members.get(lead) ?? [lead]), session.id]);
+    }
+    const segments = new Map<string, WorkStart>();
+    for (const [lead, ids] of members) {
+      const active = ids.flatMap((id) => {
+        const work = observed.get(id);
+        return work?.idle === false ? [{ id, work }] : [];
+      });
+      if (!active.length) continue;
+      let segment = this.#segments.get(lead);
+      if (!segment)
+        for (const { work } of active)
+          if (work.start && (!segment || work.start.sequence < segment.sequence))
+            segment = work.start;
+      if (!segment) continue;
+      segments.set(lead, segment);
+      for (const { id, work } of active) observed.set(id, { ...work, start: segment });
+    }
+    this.#segments = segments;
   }
 
   startAfter(
@@ -153,7 +212,7 @@ export function projectNotificationActivity(
   now = Date.now(),
 ): NotificationActivityObservation {
   const workspaceIds = new Set(scope.workspaceIds);
-  const visible = notificationActivitySessions(sessions).filter(
+  const visible = sessions.filter(
     (row) =>
       row &&
       typeof row.id === "string" &&
@@ -161,11 +220,14 @@ export function projectNotificationActivity(
       workspaceIds.has(row.workspace_id) &&
       !row.sidechain,
   );
-  const groups = homeSessionGroups(visible, {
-    recent: 0,
-    pinnedFirst: false,
-    unconfirmed: scope.unconfirmed,
-  });
+  const groups = notificationActivityGroups(
+    homeSessionGroups(visible, {
+      recent: 0,
+      pinnedFirst: false,
+      unconfirmed: scope.unconfirmed,
+    }),
+    visible,
+  );
   const waiting = groups.needsYou.length;
   const running = groups.running.length;
   const priority = selectPriority(groups.needsYou);

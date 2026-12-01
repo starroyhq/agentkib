@@ -300,6 +300,58 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("batches read-state invalidations without recomputing the shared catalog", async () => {
+    vi.useFakeTimers();
+    const scope = { boot: "boot", registry: 1, attribution: 1 };
+    const result = { sessions: [{ id: "session", workspace_id: "workspace" }] };
+    const load = vi.fn().mockResolvedValue(result);
+    const read = new SessionCatalogRead(() => scope);
+    const { hub, notify } = createHub(async () =>
+      catalogSnapshot((await read.read(load)).sessions),
+    );
+    const first = await hub.subscribe("");
+    const second = await hub.subscribe("");
+    const readStates = new Map<string, string>();
+    const project = (rows: unknown[], readerScope: string) =>
+      rows.map((row) => ({ row, status: readStates.get(readerScope) ?? "unread" }));
+
+    readStates.set("local", "read");
+    for (let update = 0; update < 30; update++) hub.invalidateCatalog("read-state");
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    expect(notify.mock.calls.map(([event]) => event.subscriptionId)).toEqual([
+      first.subscriptionId,
+      second.subscriptionId,
+    ]);
+    expect(notify.mock.calls.map(([event]) => event.payload)).toEqual([
+      { domains: ["catalog"] },
+      { domains: ["catalog"] },
+    ]);
+    for (let request = 0; request < 10; request++) {
+      const readerScope = request % 2 === 0 ? "local" : "account:fixture";
+      await expect(
+        read.readProjection(
+          load,
+          { catalogDisplay: true, catalogProof: true, assignmentScopeCheck: false, readerScope },
+          project,
+        ),
+      ).resolves.toEqual({
+        result: {
+          sessions: [{ row: result.sessions[0], status: request % 2 === 0 ? "read" : "unread" }],
+        },
+        scope,
+      });
+    }
+    expect(load).toHaveBeenCalledTimes(1);
+
+    read.invalidate();
+    hub.invalidateCatalog(false);
+    hub.invalidateCatalog("read-state");
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledTimes(4);
+  });
+
   it("coalesces structural invalidations and retains a slow audit for external catalog changes", async () => {
     vi.useFakeTimers();
     const catalog = (sessions: unknown[]) => ({

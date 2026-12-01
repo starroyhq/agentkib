@@ -1,3 +1,4 @@
+import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -1453,7 +1454,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since <= LONG_COMMAND_FACTOR * threshold) continue;
+        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
+          continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1484,7 +1486,8 @@ export class OrchestrationService {
         : now;
     const progress: Progress = { turnId, signal, since };
     watch.progress = progress;
-    const duration = now - since;
+    // Time the computer slept is not time without progress.
+    const duration = now - since - localRuntimeSuspendedMs(since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;

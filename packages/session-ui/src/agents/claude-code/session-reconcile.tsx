@@ -72,6 +72,8 @@ export function isWriterUnconfirmed(
     selectedLive.sendEnabled !== false
   )
     return false;
+  // The host offers 结束进程 exactly when its own process is stuck; trust that directly.
+  if (selectedCaps?.features?.["end-process"]?.available === true) return true;
   const liveLease = selectedLive?.state?.lease;
   if (liveLease) {
     return liveLease.reason === "writer-unconfirmed";

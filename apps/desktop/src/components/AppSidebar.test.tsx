@@ -415,7 +415,7 @@ describe("AppSidebar v8 navigation", () => {
     const sessions = screen.getByRole("button", { name: tr("sessions.nav") });
     expect(sessions.getAttribute("aria-current")).toBe("page");
     expect(sessions.getAttribute("aria-keyshortcuts")).toBe(
-      currentAppPlatform() === "macos" ? "Meta+3" : "Control+3",
+      currentAppPlatform() === "macos" ? "Meta+2" : "Control+2",
     );
     expect(within(sidebar as HTMLElement).getByText("Example session")).toBeTruthy();
     expect(screen.getByRole("button", { name: tr("nav.catalog") })).toBeTruthy();

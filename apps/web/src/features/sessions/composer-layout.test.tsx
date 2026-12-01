@@ -261,8 +261,9 @@ describe("responsive composer behavior", () => {
       state.controlReady = false;
       state.message = "Keep this draft";
       render(<SessionComposer />);
-      expect(await screen.findByText(notice)).toBeVisible();
-      const send = screen.getByRole("button", { name: state.t.send });
+      // Nothing to do here: no floating reason, the controls are disabled (U16).
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(screen.queryByText(notice)).toBeNull();
       expect(send).toBeDisabled();
       fireEvent.click(send);
       expect(state.control).not.toHaveBeenCalled();
@@ -294,8 +295,8 @@ describe("responsive composer behavior", () => {
       state.message = "Keep this draft";
       render(<SessionComposer />);
 
-      expect(await screen.findByText(reason)).toBeVisible();
-      const send = screen.getByRole("button", { name: state.t.send });
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(screen.queryByText(reason)).toBeNull();
       expect(send).toBeDisabled();
       fireEvent.click(send);
       expect(state.control).not.toHaveBeenCalled();
@@ -574,13 +575,13 @@ describe("responsive composer behavior", () => {
     expect(screen.queryByText(composerLayoutCopy["zh-CN"].permission)).not.toBeInTheDocument();
     state = { ...state, online: false, canSend: false };
     view.rerender(<SessionComposer />);
-    expect(screen.getByRole("status")).not.toBeEmptyDOMElement();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(state.control).not.toHaveBeenCalled();
   });
   it.each([
     ["unverified-installation", dictionaries["zh-CN"].unverifiedInstallation],
     ["open-in-original-client", dictionaries["zh-CN"].openOriginalClient],
-  ])("shows actionable %s advice beside the disabled composer", async (reason, expected) => {
+  ])("keeps %s off the composer and leaves it disabled", async (reason, expected) => {
     state = {
       ...state,
       canSend: false,
@@ -589,7 +590,7 @@ describe("responsive composer behavior", () => {
     };
     render(<SessionComposer />);
     await screen.findByRole("button", { name: /Test Model/ });
-    expect(screen.getByRole("status")).toHaveTextContent(expected);
+    expect(screen.queryByText(expected)).toBeNull();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(state.control).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();

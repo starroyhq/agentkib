@@ -45,7 +45,7 @@ describe("session header status", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("keeps the result-verification badge visible even while reconnecting", () => {
+  it("keeps the result-verification dot visible even while reconnecting; Slot B has the word", () => {
     render(
       <SessionHeaderStatus
         locale={locale}
@@ -53,8 +53,9 @@ describe("session header status", () => {
         status={{ label: copy.uncertain, reason: "Do not send again", tone: "warning" }}
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent(copy.uncertainShort);
-    expect(screen.getByRole("status")).not.toHaveAttribute("title");
+    const status = screen.getByRole("status");
+    expect(status).not.toHaveTextContent(copy.uncertainShort);
+    expect(status).toHaveAttribute("aria-label", "Do not send again");
   });
 
   it("uses a delayed spinner for transient states and hides the normal ready label", () => {

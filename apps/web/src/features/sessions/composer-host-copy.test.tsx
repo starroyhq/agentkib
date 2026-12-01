@@ -253,8 +253,9 @@ describe("Web access attachment and permission copy", () => {
         "ja-JP":
           "現在のアクセスでは送信できません。AgentKib を実行しているコンピューターで、このアクセスの権限を確認してください。",
       }[locale];
-      expect(await screen.findByText(expected)).toBeVisible();
-      const input = screen.getByRole("textbox");
+      // No action here, so no floating reason: the send control is disabled instead (U16).
+      const input = await screen.findByRole("textbox");
+      expect(screen.queryByText(expected)).toBeNull();
       fireEvent.change(input, { target: { value: "Preserve this draft" } });
       const send = input.closest("form")!.querySelector('button[type="submit"]');
       expect(send).toBeDisabled();

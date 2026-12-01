@@ -363,7 +363,9 @@ export function SessionDirectory({
                       const title = displaySessionTitle(rowSession.title, tr);
                       const description = [
                         title,
-                        `${sessionAgentNames[rowSession.agent]} · ${sessionRecordLabel(rowSession, tr)}`,
+                        [sessionAgentNames[rowSession.agent], sessionRecordLabel(rowSession, tr)]
+                          .filter(Boolean)
+                          .join(" · "),
                         rowSession.worktree ? worktreeLabel(rowSession.worktree, tr) : owner.path,
                         rowSession.origin === "execution" ? tr("sessions.executionSession") : "",
                         sessionSourceLabel(rowSession, hub.sessions, tr, formatDateTime),

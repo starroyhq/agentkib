@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "@agentkib/ui/button";
 import { WorkspaceStoragePage } from "@/features/workspace/WorkspaceStoragePage";
 import { cn } from "cn";
-import { History, RefreshCw, TriangleAlert } from "lucide-react";
+import { History, TriangleAlert } from "lucide-react";
 import { AGENT_LABELS } from "@/core/agents";
 import { getWorkspaceStatus, type WorkspaceDisplayState } from "./workspace-status";
 import { FolderGit2 } from "lucide-react";
@@ -39,7 +39,6 @@ export function WorkspacesPage({
   onAddWorkspace,
   onViewChange,
   onOpen,
-  onRefreshDiscovery,
   onOpenDiscoveryDetails,
   onExclude,
   onReveal,
@@ -58,7 +57,6 @@ export function WorkspacesPage({
   onAddWorkspace: () => void;
   onViewChange: (view: WorkspaceView) => void;
   onOpen: (workspace: WorkspaceSummary) => Promise<void>;
-  onRefreshDiscovery: () => void;
   onOpenDiscoveryDetails: () => void;
   onExclude: (id: string) => Promise<void>;
   onReveal: (id: string) => Promise<void>;
@@ -99,7 +97,13 @@ export function WorkspacesPage({
     () => tree.slice((activePage - 1) * WORKSPACES_PER_PAGE, activePage * WORKSPACES_PER_PAGE),
     [activePage, tree],
   );
-  const discoveryStatus = discoveryStatusSummary(discovery, false, tr, relativeTime);
+  const discoveryStatus = discoveryStatusSummary(
+    discovery,
+    false,
+    tr,
+    relativeTime,
+    workspaces.length,
+  );
   const scanningEmpty = discoveryRefreshing && !workspaces.length && !discovery;
   const showDiscoveryBusy = useDelayedBusy(discoveryRefreshing);
 
@@ -157,21 +161,6 @@ export function WorkspacesPage({
         >
           {tr("workspace.discoverySettings")}
         </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="ml-auto text-muted-foreground"
-          aria-label={tr("workspace.refreshDiscovery")}
-          title={tr("workspace.refreshDiscovery")}
-          aria-busy={discoveryRefreshing}
-          disabled={discoveryRefreshing}
-          onClick={onRefreshDiscovery}
-        >
-          <RefreshCw
-            size={14}
-            className={showDiscoveryBusy ? "animate-spin motion-reduce:animate-none" : ""}
-          />
-        </Button>
       </div>
       {scanningEmpty ? (
         showDiscoveryBusy && (
@@ -207,6 +196,8 @@ export function discoveryStatusSummary(
   refreshing: boolean,
   translateFn: typeof i18nTr,
   relativeTime: (value: string | Date) => string,
+  /** Workspaces in the list, including ones added by hand. */
+  listed = 0,
 ) {
   if (!discovery) {
     return {
@@ -256,10 +247,13 @@ export function discoveryStatusSummary(
   return {
     label: sources.length
       ? translateFn("workspace.discoveryFoundFrom", {
-          count: discovery.discovered_count,
+          count: Math.max(discovery.discovered_count, listed),
           sources: sources.join(" · "),
         })
-      : translateFn("workspace.discoveryFound", { count: discovery.discovered_count }),
+      : // Never "0 found" above a list that has workspaces added by hand.
+        translateFn("workspace.discoveryFound", {
+          count: Math.max(discovery.discovered_count, listed),
+        }),
     reportedAt: reportedAt ? relativeTime(reportedAt) : undefined,
     tone: "neutral" as const,
   };

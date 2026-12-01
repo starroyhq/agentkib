@@ -356,21 +356,18 @@ function WorkspaceShell() {
             )}
           >
             <div className="hidden px-3 pt-4 md:block">
-              <IconAction
-                label={homeLabel}
-                render={
-                  <Button
-                    variant="ghost"
-                    aria-current={!reading ? "page" : undefined}
-                    className={cn(
-                      "relative h-11 w-full justify-start rounded-lg px-3",
-                      !reading && "bg-background text-foreground shadow-xs ring-1 ring-border",
-                    )}
-                    onClick={goHome}
-                  />
-                }
+              <Button
+                variant="ghost"
+                aria-label={homeLabel}
+                aria-current={!reading ? "page" : undefined}
+                className={cn(
+                  "relative h-11 w-full justify-start gap-2 rounded-lg px-3",
+                  !reading && "bg-background text-foreground shadow-xs ring-1 ring-border",
+                )}
+                onClick={goHome}
               >
-                <House className="size-4" />
+                <House className="size-4" aria-hidden="true" />
+                <span className="min-w-0 truncate">{home.home}</span>
                 {needsYou > 0 && (
                   <span
                     aria-hidden="true"
@@ -379,7 +376,7 @@ function WorkspaceShell() {
                     {needsYou}
                   </span>
                 )}
-              </IconAction>
+              </Button>
             </div>
             <SessionCatalog
               historySearch={<WebHistorySearchTrigger />}

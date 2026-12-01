@@ -49,6 +49,8 @@ import {
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
   assertClaudeHostControlInput,
+  assertClaudeScheduleDispatchPermit,
+  assertClaudeScheduleInput,
   claudeWorkerQueueBlocked,
 } from "./claude-host-control-input";
 import {
@@ -2674,17 +2676,7 @@ export class ClaudeManagedReadOwner {
   }
 
   async #schedule(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {
-    if (
-      !validClaudeDeviceId(value.deviceId) ||
-      typeof value.requestId !== "string" ||
-      !uuidPattern.test(value.requestId) ||
-      (value.operation === "schedule-recover"
-        ? typeof value.runtimeBootId !== "string" ||
-          !value.runtimeBootId ||
-          value.runtimeBootId.length > 128
-        : value.runtimeBootId !== this.bootId)
-    )
-      throw new Error("invalid-schedule-request");
+    assertClaudeScheduleInput(value, this.bootId);
     const record = this.#load(id);
     if (!record || record.released) throw new Error("session-unavailable");
     this.#validate(record);
@@ -2759,16 +2751,7 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("stale-Claude-revision");
     if (dispatch) {
-      if (
-        !permit ||
-        permit.sessionId !== id ||
-        permit.item.id !== value.itemId ||
-        permit.item.requestId !== value.requestId ||
-        permit.item.deviceId !== value.deviceId ||
-        permit.expiresAt < Date.now() ||
-        permit.revision !== value.expectedRevision
-      )
-        throw new Error("schedule-permit-unavailable");
+      assertClaudeScheduleDispatchPermit(permit, id, value);
       try {
         return await this.#control(
           {

@@ -9,7 +9,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
-import { ReadStateLedger, type ReadCheckpoint } from "./read-state-ledger";
+import type { ReadStateLedger, ReadCheckpoint } from "./read-state-ledger";
 import { jsonTimestamp } from "./session-history";
 import { hasText, messageText, trimWhitespace } from "./session-events";
 import { claudeTurnStart } from "./session-event-parser";
@@ -173,8 +173,27 @@ export function observeReadHistory(
   key: string,
   provider: "codex" | "claude-code",
   file: string,
-  expectedVersion?: string,
 ): { changed: boolean; complete: boolean } {
+  return commitReadHistory(ledger, key, readHistorySlice(ledger.checkpoint(key), provider, file));
+}
+
+export function commitReadHistory(
+  ledger: ReadStateLedger,
+  key: string,
+  slice: ReturnType<typeof readHistorySlice>,
+) {
+  if (!slice) return { changed: false, complete: false };
+  const { results, checkpoint, baselineComplete, complete } = slice;
+  return { changed: ledger.observe(key, results, checkpoint, baselineComplete), complete };
+}
+
+/** Parse a bounded slice without opening the read-state ledger. */
+export function readHistorySlice(
+  saved: ReturnType<ReadStateLedger["checkpoint"]>,
+  provider: "codex" | "claude-code",
+  file: string,
+  expectedVersion?: string,
+) {
   const metadata = lstatSync(file);
   if (!metadata.isFile() || metadata.isSymbolicLink())
     throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
@@ -188,8 +207,7 @@ export function observeReadHistory(
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     if (!stat.isFile() || stat.dev !== metadata.dev || stat.ino !== metadata.ino)
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    const saved = ledger.checkpoint(key),
-      identity = `${stat.dev}:${stat.ino}`;
+    const identity = `${stat.dev}:${stat.ino}`;
     const old = saved.checkpoint;
     const reusable = old?.file === file && old.identity === identity && old.offset <= stat.size;
     const checkpoint: ReadCheckpoint = reusable
@@ -215,7 +233,7 @@ export function observeReadHistory(
     if (end === 0 && size === SLICE_BYTES)
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     // A partial trailing write is retained for the next observation, never used as a baseline.
-    if (end === 0 && size !== 0) return { changed: false, complete: false };
+    if (end === 0 && size !== 0) return null;
     const start = checkpoint.offset;
     const results: Array<{ result: ConversationReadResult; baseline: boolean; position: number }> =
       [];
@@ -241,13 +259,12 @@ export function observeReadHistory(
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     checkpoint.offset += end;
     const complete = checkpoint.offset >= stat.size;
-    const changed = ledger.observe(
-      key,
+    return {
       results,
       checkpoint,
-      saved.complete || (checkpoint.offset >= checkpoint.baselineEnd && complete),
-    );
-    return { changed, complete };
+      complete,
+      baselineComplete: saved.complete || (checkpoint.offset >= checkpoint.baselineEnd && complete),
+    };
   } finally {
     closeSync(fd);
   }

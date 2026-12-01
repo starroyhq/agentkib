@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, lstatSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   ConversationReadResult,
@@ -9,7 +10,7 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
-import { observeReadHistory, readStateFileVersion } from "./read-state-history";
+import { commitReadHistory, observeReadHistory, readStateFileVersion } from "./read-state-history";
 import { conversationReadKey, ReadStateLedger } from "./read-state-ledger";
 import { canonicalize, pathIdentity } from "./paths";
 import { within } from "./files";
@@ -212,6 +213,7 @@ export class ConversationReadStates {
   }
 
   async #observe(
+    id: string,
     target: Target,
     scope: string,
     measure: MeasurePollWork = unmetered,
@@ -266,18 +268,36 @@ export class ConversationReadStates {
           scope === "observer" && work ? measure(() => transcriptStamp(file)) : undefined;
         if (scope === "observer" && work && !version)
           throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-        const observation =
-          work && version
-            ? await measure(() =>
-                work.read("read-state-transcript", [
-                  this.dataDir,
-                  target.key,
-                  transcriptProvider,
-                  file,
-                  version,
-                ]),
-              )
-            : measure(() => observeReadHistory(this.ledger, target.key, transcriptProvider, file));
+        const observation = await (async () => {
+          if (!work || !version)
+            return measure(() =>
+              observeReadHistory(this.ledger, target.key, transcriptProvider, file),
+            );
+          const saved = measure(() => this.ledger.checkpoint(target.key));
+          const workspace = measure(() => this.#observedWorkspace(id, target));
+          const sourceVersion =
+            file !== transcript ? measure(() => transcriptStamp(transcript)) : version;
+          const slice = await measure(() =>
+            work.read("read-state-transcript", [saved, transcriptProvider, file, version]),
+          );
+          if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+          const current = await this.#resolve(id, measure);
+          return measure(() => {
+            if (
+              this.#closed ||
+              current.key !== target.key ||
+              current.transcript !== transcript ||
+              current.workspace !== target.workspace ||
+              workspace !== this.#observedWorkspace(id, current) ||
+              transcriptStamp(file) !== version ||
+              (file !== transcript &&
+                (!sourceVersion || transcriptStamp(transcript) !== sourceVersion)) ||
+              !isDeepStrictEqual(this.ledger.checkpoint(target.key), saved)
+            )
+              throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+            return commitReadHistory(this.ledger, target.key, slice);
+          });
+        })();
         return measure(() => {
           if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
           if (observation.changed || (before.status === "unknown" && observation.complete))
@@ -402,7 +422,7 @@ export class ConversationReadStates {
           target.reader.native ? undefined : transcriptStamp(target.transcript),
         ] as const,
     );
-    const value = await this.#observe(target, scope, measure)
+    const value = await this.#observe(id, target, scope, measure)
       .then((state) => measure(() => this.#withResultProof(target, scope, state)))
       .catch((error: unknown) => {
         throw readStateFailure(error);
@@ -436,7 +456,7 @@ export class ConversationReadStates {
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     const target = await this.#resolve(id);
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    const current = await this.#observe(target, scope).catch((error: unknown) => {
+    const current = await this.#observe(id, target, scope).catch((error: unknown) => {
       throw readStateFailure(error);
     });
     if (current.freshness !== "current" || current.version === null)

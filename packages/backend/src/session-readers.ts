@@ -817,6 +817,7 @@ export class SessionReaders {
       workspace,
       agent === "antigravity" ? { matches } : undefined,
     );
+    verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
     if (!native)
       throw new Error(

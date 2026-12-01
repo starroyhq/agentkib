@@ -33,7 +33,7 @@ The Windows release workflow can build an x64 MSIX for Microsoft Store submissio
 ## What’s new in 0.37.4
 
 - Assign eligible Claude Code sessions as Workers after their terminals exit. AgentKib can take over on the first task, confirms the previous model when evidence is available, and keeps conversations visible when they return to the terminal.
-- Stopping a Project Agent pauses delegation. Worker reports wait and keep their order on resume. Eligible scheduled work can still continue after a quota reset if AgentKib restarted in the meantime.
+- Stopping the Project Agent’s current turn pauses new delegation. Tasks already queued in a Worker can still run. Worker reports wait and keep their order on resume. Eligible scheduled work can still continue after a quota reset if AgentKib restarted in the meantime.
 - The conversation page shows connection loss after about two seconds once connected, and clears the status on reconnect. Home shows a retry when the workspace list cannot load, and the sidebar shortcuts follow its order.
 - Opening notification settings checks the system’s current permission. The Web pairing page keeps the code and buttons in view at phone width. On iPhone, running Workers count toward their Project Agent’s Live Activity.
 - Large conversation lists scroll more smoothly. Background refreshes use less CPU with many conversations, skills or workspaces, and read-status updates do less repeated work.

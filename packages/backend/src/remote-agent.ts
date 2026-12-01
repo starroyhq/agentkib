@@ -1155,7 +1155,7 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
-        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
+        if (version) this.readStates?.touchCatalogObservation?.(projected.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,

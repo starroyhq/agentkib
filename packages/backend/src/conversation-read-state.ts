@@ -462,11 +462,12 @@ export class ConversationReadStates {
   }
 
   /** Renew a paired catalog's observation without projecting the directory again. */
-  touchCatalogObservation(rows?: readonly { id: string }[]): void {
+  touchCatalogObservation(rows?: readonly Record<string, unknown>[]): void {
     if (rows) {
       const candidates = new Set<string>();
-      for (const { id } of rows) {
-        if (this.#candidates.has(id)) candidates.add(id);
+      for (const { id, origin } of rows) {
+        if (typeof id === "string" && origin !== "auxiliary" && this.#candidates.has(id))
+          candidates.add(id);
         if (candidates.size === 20) break;
       }
       this.#catalogCandidates = candidates;
@@ -490,7 +491,10 @@ export class ConversationReadStates {
         return { row };
       const reader = readStateProvider(row.agent);
       if (!reader) return { row };
-      if (catalog.size < 20) catalog.add(row.id);
+      // Keep auxiliary rows in the catalog, but only explicit reads observe
+      // their transcripts. They must not consume the small directory window.
+      if (catalog.size < 20 && (!("origin" in row) || row.origin !== "auxiliary"))
+        catalog.add(row.id);
       let candidate = this.#candidates.get(row.id);
       if (!candidate) {
         if (this.#candidates.size >= 20_000) return { row };

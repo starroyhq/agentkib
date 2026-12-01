@@ -585,6 +585,59 @@ describe("conversation read-state coordination", () => {
     expect(get.mock.calls.map(([id]) => id)).toEqual(rows.slice(0, 20).map(({ id }) => id));
   });
 
+  it.each(["directory", "paired"] as const)(
+    "keeps auxiliary rows but skips them in %s catalog polling",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const f = fixture();
+      const owner = f.makeOwner();
+      const visible = { id: f.alias, agent: "codex", origin: "interactive" };
+      const hidden = Array.from({ length: 3_413 }, (_, n) => ({
+        id: `aux-${n}`,
+        agent: "claude-code",
+        origin: "auxiliary",
+      }));
+      const rows = [...hidden, visible];
+      const state: ConversationReadState = {
+        status: "unknown",
+        source: "agentkib",
+        freshness: "stale",
+        latestResult: null,
+        firstUnread: null,
+        version: null,
+      };
+      const projection = owner.project(rows, "local");
+      expect(projection.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
+
+      // On the paired path drop the old local window before the paired TTL is
+      // renewed. Thus the next tick can only use the remembered paired rows.
+      if (mode === "paired") {
+        owner.touchCatalogObservation(rows);
+        const skip = vi.spyOn(owner, "get").mockResolvedValue(state);
+        await vi.advanceTimersByTimeAsync(20_000);
+        for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+        skip.mockRestore();
+        owner.touchCatalogObservation();
+      }
+      const calls = vi.spyOn(owner, "get").mockResolvedValue(state);
+      await vi.advanceTimersByTimeAsync(5_000);
+      for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(calls.mock.calls).toEqual([[visible.id, "observer"]]);
+    },
+  );
+
+  it("continues to observe an explicitly opened auxiliary conversation", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const owner = f.makeOwner();
+    const auxiliary = { id: f.alias, agent: "codex", origin: "auxiliary" };
+    expect(await owner.get(f.alias, "local")).toMatchObject({ source: "codex-native" });
+    expect(owner.project([auxiliary], "local")[0]).toMatchObject(auxiliary);
+    f.request.mockClear();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.request.mock.calls.map(([method]) => method)).toContain("thread/list");
+  });
+
   it("does not broadcast 30 still-unknown read states across ten observations", async () => {
     const f = fixture();
     const ids = Array.from({ length: 30 }, () => randomUUID());

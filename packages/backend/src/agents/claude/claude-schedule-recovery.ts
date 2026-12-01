@@ -129,19 +129,29 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
 }
 
 export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  const { reason } = state;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
   // A retired unknown attempt leaves a resume guard even after its item stops being active.
+  const receiptNeedsAttention =
+    state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
+    state.work.some(({ status }) => status === "unknown");
+  // A stored pause without a reason has no automatic recovery path.
+  const rechecksAutomatically =
+    reason !== null &&
+    (scheduleRecheckReasons.includes(reason) ||
+      claudeScheduleQuitPaused(state) ||
+      reason === "usage-limit");
   const paused =
     !released &&
-    state.paused &&
-    state.reason !== "released" &&
-    (state.queueResumeRequired === true ||
-      state.reason === unconfirmedQueuePause ||
-      state.work.some(active));
+    reason !== "released" &&
+    (receiptNeedsAttention ||
+      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
   return {
     paused,
-    reason: paused ? state.reason : null,
+    reason: paused ? reason : null,
     revision: state.revision,
-    workerQueueRequiresResume: claudeWorkerQueueNeedsResume(state),
+    workerQueueRequiresResume: requiresResume,
   };
 }
 

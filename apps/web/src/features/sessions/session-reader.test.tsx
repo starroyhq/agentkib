@@ -97,67 +97,83 @@ it.each([
   { reason: "user-paused", reads: "empty", visible: false, resume: false },
   { reason: "user-paused", reads: "failed", visible: true, resume: true },
   { reason: "user-paused", reads: "denied", visible: false, resume: false },
-  { reason: "scheduled-outcome-unknown", reads: "skipped", visible: false, resume: false },
+  {
+    reason: "scheduled-outcome-unknown",
+    reads: "skipped",
+    reconcile: true,
+    visible: false,
+    resume: false,
+  },
+  { reason: "scheduled-input-unconfirmed", reads: "pending", visible: true, resume: true },
+  {
+    reason: "scheduled-input-unconfirmed",
+    reads: "skipped",
+    reconcile: true,
+    visible: false,
+    resume: false,
+  },
   { reason: "usage-limit", reads: "skipped", visible: false, resume: false },
-])("uses queue evidence for $reason ($reads)", async ({ reason, reads, visible, resume }) => {
-  const queue = vi.fn(async () => {
-    if (reads === "failed") throw new Error("queue unavailable");
-    return { sessionId: "first", data: reads === "pending" ? [{ status: "pending" }] : [] };
-  });
-  const reconcile = reason === "scheduled-outcome-unknown";
-  const schedule = { paused: true, revision: 3, reason, requiresReconcile: reconcile };
-  state = {
-    ...state,
-    online: true,
-    controlReady: true,
-    access: {
-      ...state.access!,
-      status: "approved",
-      experimentalEnabled: true,
-      bootId: "boot",
-      device: { id: "device", advancedControl: reads !== "denied" },
-    },
-    current: { ...state.current!, agent: "claude-code" },
-    live: {
-      sessionId: "first",
-      executionMode: "claude-managed",
-      status: "idle",
-      approvals: [],
-      revision: 3,
-      schedule,
-      usageLimit: {
-        agent: "claude-code",
-        message: "",
-        kind: "weekly",
-        scope: null,
-        autoContinues: 0,
-        resetsAt: 1000,
-        continueAt: 2000,
-        manual: null,
+])(
+  "uses queue evidence for $reason ($reads)",
+  async ({ reason, reads, reconcile, visible, resume }) => {
+    const queue = vi.fn(async () => {
+      if (reads === "failed") throw new Error("queue unavailable");
+      return { sessionId: "first", data: reads === "pending" ? [{ status: "pending" }] : [] };
+    });
+    const schedule = { paused: true, revision: 3, reason, requiresReconcile: reconcile };
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        bootId: "boot",
+        device: { id: "device", advancedControl: reads !== "denied" },
       },
-    },
-    capabilities: {
-      sessionId: "first",
-      features: { "queue-resume": { available: reads !== "denied" } },
-    },
-    client: { sessionQueue: queue },
-    runSessionAction: vi.fn(),
-  } as unknown as ReturnType<typeof useSession>;
-  await act(async () => {
-    render(<SessionReader />);
-  });
-  if (reads === "skipped" || reads === "denied") expect(queue).not.toHaveBeenCalled();
-  else expect(queue).toHaveBeenCalledWith("first", "claude-code", expect.any(AbortSignal));
-  const button = screen.queryByRole("button", { name: /^恢复$/ });
-  if (visible) {
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    if (resume) expect(button).toBeEnabled();
-    else expect(button).toBeDisabled();
-  } else {
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
-    expect(button).not.toBeInTheDocument();
-  }
-});
+      current: { ...state.current!, agent: "claude-code" },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        approvals: [],
+        revision: 3,
+        schedule,
+        usageLimit: {
+          agent: "claude-code",
+          message: "",
+          kind: "weekly",
+          scope: null,
+          autoContinues: 0,
+          resetsAt: 1000,
+          continueAt: 2000,
+          manual: null,
+        },
+      },
+      capabilities: {
+        sessionId: "first",
+        features: { "queue-resume": { available: reads !== "denied" } },
+      },
+      client: { sessionQueue: queue },
+      runSessionAction: vi.fn(),
+    } as unknown as ReturnType<typeof useSession>;
+    await act(async () => {
+      render(<SessionReader />);
+    });
+    if (reads === "skipped" || reads === "denied") expect(queue).not.toHaveBeenCalled();
+    else expect(queue).toHaveBeenCalledWith("first", "claude-code", expect.any(AbortSignal));
+    const button = screen.queryByRole("button", { name: /^恢复$/ });
+    if (visible) {
+      expect(screen.getByText("排队已暂停")).toBeVisible();
+      if (resume) expect(button).toBeEnabled();
+      else expect(button).toBeDisabled();
+    } else {
+      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(button).not.toBeInTheDocument();
+    }
+  },
+);
 
 describe("conversation reading position", () => {
   it("shows the source of an observed DSH turn and removes the spinner when observation ends", () => {

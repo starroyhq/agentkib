@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import {
   appendFileSync,
   mkdirSync,
@@ -585,6 +586,61 @@ describe("conversation read-state coordination", () => {
     expect(get.mock.calls.map(([id]) => id)).toEqual(rows.slice(0, 20).map(({ id }) => id));
   });
 
+  it.each([25, 60])(
+    "advances the cursor under unrelated load with %i ms of own work",
+    async (own) => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const f = fixture();
+      const owner = f.makeOwner();
+      let time = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => time);
+      vi.spyOn(performance, "eventLoopUtilization").mockReturnValue({
+        idle: 40,
+        active: 60,
+        utilization: 0.6,
+      });
+      const rows = Array.from({ length: 20 }, (_, id) => ({
+        id: String(id),
+        agent: "claude-code",
+      }));
+      const state: ConversationReadState = {
+        status: "unknown",
+        source: "agentkib",
+        freshness: "stale",
+        latestResult: null,
+        firstUnread: null,
+        version: null,
+      };
+      const perRound = own === 25 ? 2 : 1;
+      let done = Promise.withResolvers<void>();
+      let inRound = 0;
+      const get = vi.spyOn(owner, "get").mockImplementation(async () => {
+        time += own;
+        // An unrelated callback runs while the observer is awaiting I/O.
+        await new Promise<void>((resolve) =>
+          setImmediate(() => {
+            time += 60;
+            resolve();
+          }),
+        );
+        if (++inRound === perRound) done.resolve();
+        return state;
+      });
+      for (let round = 0; round < 10; round++) {
+        inRound = 0;
+        done = Promise.withResolvers<void>();
+        owner.project(rows, "local");
+        await vi.advanceTimersByTimeAsync(5_000);
+        await done.promise;
+        await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+        expect(get).toHaveBeenCalledTimes((round + 1) * perRound);
+      }
+      expect(get.mock.calls.map(([id]) => id)).toEqual(
+        rows.slice(0, 10 * perRound).map(({ id }) => id),
+      );
+    },
+  );
+
   it("does not broadcast unchanged polling cycles but still detects native manual unread", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture(),
@@ -636,7 +692,9 @@ describe("conversation read-state coordination", () => {
     });
     await vi.advanceTimersByTimeAsync(5_000);
     await ready.promise;
-    expect(getReadState.mock.calls).toEqual([[f.alias, "observer"]]);
+    expect(getReadState.mock.calls.map(([id, scope]) => [id, scope])).toEqual([
+      [f.alias, "observer"],
+    ]);
     expect(f.request.mock.calls.some(([method]) => method === "thread/list")).toBe(true);
     expect(f.changed).toHaveBeenCalled();
     expect(owner.project(rows, "local")[0]?.readState).toMatchObject({

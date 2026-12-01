@@ -30,8 +30,9 @@ export function applyUnboundWorkerPermission(
   terminal: ClaudePermissionMode,
 ): void {
   const saved = settings.permissionMode;
-  if (!isClaudePermissionMode(saved) || permissionRank[terminal] < permissionRank[saved])
-    settings.permissionMode = terminal;
+  const ceiling = isClaudePermissionMode(saved) ? saved : "default";
+  settings.permissionMode =
+    saved === undefined || permissionRank[terminal] < permissionRank[ceiling] ? terminal : ceiling;
 }
 
 export function readClaudeHandoverPermission(transcript: string, nativeId: string) {

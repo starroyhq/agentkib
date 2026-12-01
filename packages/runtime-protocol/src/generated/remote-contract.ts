@@ -159,6 +159,13 @@ export const REMOTE_CONVERSATION_EVENTS = {
   },
 } as const;
 
+export const REMOTE_CONVERSATION_INPUT_CORRELATION = {
+  eventField: "clientUserMessageId",
+  receiptField: "nativeMessageId",
+  optional: true,
+  receiptNull: "stop-waiting-for-native-row",
+} as const;
+
 export const REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT = {
   field: "block_identity",
   optional: true,

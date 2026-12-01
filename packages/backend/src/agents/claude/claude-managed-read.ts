@@ -173,6 +173,7 @@ import {
   REMOTE_ERROR_CODES,
   CLAUDE_CREATION_PERMISSION_MODES,
   claudeInputCommandRefusal,
+  claudeInputUsesSlashCommand,
   claudeModelOption,
   isClaudeCommandRefusal,
   type ClaudeCommandEntry,
@@ -1342,6 +1343,7 @@ export class ClaudeManagedReadOwner {
         sessionId: id,
         runtimeBootId: this.bootId,
         controlOutcome: "accepted",
+        ...(claudeInputUsesSlashCommand(content) ? { nativeMessageId: null } : {}),
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
         ...(nextLive ? { live: nextLive } : {}),
       };

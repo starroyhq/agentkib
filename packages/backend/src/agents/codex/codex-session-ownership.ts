@@ -14,6 +14,8 @@ export class CodexSessionOwnership {
   #assigned = new Set<string>();
   #outputs = new Set<string>();
   #roots?: { home: string; temporary: string[]; sandbox: string };
+  // One listing resolves each distinct cwd once; threads share a handful of directories.
+  #identities = new Map<string, string>();
   constructor(
     codexHome: string,
     readonly environment: NodeJS.ProcessEnv,
@@ -41,11 +43,16 @@ export class CodexSessionOwnership {
       // CLI installations and older desktops may not have membership metadata.
     }
   }
-  collection(id: string, cwd: string, projectId: unknown): SessionCollection | null {
+  collection(
+    id: string,
+    cwd: string,
+    projectId: unknown,
+    refreshIdentity = false,
+  ): SessionCollection | null {
     if ((typeof projectId === "string" && projectId.trim()) || this.#assigned.has(id)) return null;
     if (this.#projectless.has(id) || this.#outputs.has(id)) return "projectless";
     const roots = this.#unclassifiedRoots();
-    const identity = pathIdentity(cwd);
+    const identity = refreshIdentity ? pathIdentity(cwd) : this.identity(cwd);
     if (
       !path.isAbsolute(cwd) ||
       identity === roots.home ||
@@ -57,6 +64,15 @@ export class CodexSessionOwnership {
     const sandbox = roots.sandbox;
     if (identity === sandbox || identity.startsWith(sandbox + path.sep)) return "unclassified";
     return null;
+  }
+  /** The cwd's path identity, resolved once for the life of this listing. */
+  identity(cwd: string): string {
+    let identity = this.#identities.get(cwd);
+    if (identity === undefined) {
+      identity = pathIdentity(cwd);
+      this.#identities.set(cwd, identity);
+    }
+    return identity;
   }
   /** Resolved once per instance; a listing classifies thousands of threads against them. */
   #unclassifiedRoots() {

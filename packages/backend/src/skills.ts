@@ -220,12 +220,12 @@ export class Skills {
     this.state = new SkillStateStore(this.root);
     this.manager = new SkillManager(this.root, environment, listWorkspaces);
     this.sync = new SkillSyncService(this.root, this.manager, {
+      scheduleEntries: async () => (await this.#lock()).skills,
       list: async () => {
         const lock = await this.#lock();
-        const entries = await Promise.all(
-          Object.keys(lock.skills).map((id) => this.#syncLibrary(id)),
-        );
-        return entries.filter((entry) => entry !== null);
+        return (
+          await Promise.all(Object.keys(lock.skills).map((id) => this.#syncLibrary(id, lock)))
+        ).filter((entry) => entry !== null);
       },
       get: (id) => this.#syncLibrary(id),
       accept: (input) => this.#syncAccept(input),
@@ -414,9 +414,9 @@ export class Skills {
     }
   }
 
-  async #syncLibrary(id: string) {
+  async #syncLibrary(id: string, lock?: LockFile) {
     this.#validateId(id);
-    const record = (await this.#lock()).skills[id];
+    const record = (lock ?? (await this.#lock())).skills[id];
     if (!record) return null;
     const directory = path.join(this.root, "skills", id);
     const diagnostics: string[] = [];
@@ -585,11 +585,11 @@ export class Skills {
   }
 
   async #syncCheck(id: string) {
-    const library = await this.#syncLibrary(id);
-    if (!library?.source) return { available: false };
-    const source = library.source;
+    this.#validateId(id);
+    const source = (await this.#lock()).skills[id]?.source;
     // Tags and commits remain pinned to their accepted commit in automatic mode.
-    if (source.ref_type === "tag" || source.ref_type === "commit") return { available: false };
+    if (!source || source.ref_type === "tag" || source.ref_type === "commit")
+      return { available: false };
     const [owner, repository] = source.repository.split("/");
     const commit = await this.#commit(owner!, repository!, source.ref, source.ref_type);
     const resolved = await this.#resolve({

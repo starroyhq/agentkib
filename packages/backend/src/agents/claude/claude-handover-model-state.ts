@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { stableJson } from "../../sessions/control-admission";
 import type { ClaudeHostState, ClaudeSettings } from "./claude-host-state";
 
 export type NativeHandoverModelState = {
@@ -20,6 +21,23 @@ export function beginNativeHandoverModel(host: ClaudeHostState, turnId?: unknown
     generation: (host.nativeHandoverModel?.generation ?? 0) + 1,
     ...(typeof turnId === "string" && { baselineTurnId: turnId }),
   };
+}
+
+export function assertStagedSettingsRevision(
+  before: ClaudeHostState,
+  current: ClaudeHostState | null,
+  restoringNativeDefaults: boolean,
+): void {
+  if (current?.revision === before.revision) return;
+  if (!current || !restoringNativeDefaults) throw new Error("stale-Claude-revision");
+  // Report delivery can enqueue or merge pending reports while an idle runner retires.
+  // They do not modify native work or the selection being applied to the replacement.
+  const settingsScope = ({ revision: _revision, work, ...state }: ClaudeHostState) => ({
+    ...state,
+    work: work.filter((item) => item.kind !== "report" || item.status !== "pending"),
+  });
+  if (stableJson(settingsScope(before)) !== stableJson(settingsScope(current)))
+    throw new Error("stale-Claude-revision");
 }
 
 export function commitClaudeSettings(

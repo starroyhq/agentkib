@@ -3,12 +3,10 @@ import {
   ApiError,
   isClaudeCommandRefusal,
   isDshCommandRefusal,
-  isLiveSessionAgent,
   managedAgentOf,
   needsDurableReceipt,
   parseClaudeSlashCommand,
   REMOTE_CONTROL_OUTCOMES,
-  REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
   type Access,
   type Approval,
@@ -38,7 +36,6 @@ import type {
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
 import { correlateSendPreviews } from "./send-preview-correlation";
-import { retryBusyRead } from "./session-read-retry";
 
 export interface OutcomeDraftItems {
   resourceSelections: readonly symbol[];
@@ -340,39 +337,6 @@ export function useSendDraftRegistration() {
   return { sendDraftVersion, registerSendDraft };
 }
 
-function sendSettingsBinding(live: Live) {
-  return JSON.stringify([
-    live.model,
-    live.permission,
-    live.settings?.current,
-    live.settings?.selected,
-    live.settings?.writeScope,
-    live.settings?.applicationStatus,
-  ]);
-}
-
-function sameIdleSender(previous: Live, next?: Live): next is Live {
-  return (
-    !!next &&
-    next.sessionId === previous.sessionId &&
-    next.status === "idle" &&
-    next.sendEnabled === true &&
-    next.activity !== "compacting" &&
-    !next.ownershipReason &&
-    !next.ownerWait &&
-    next.settings?.applicationStatus !== "unknown" &&
-    next.turnId === previous.turnId &&
-    next.transcriptTurnId === previous.transcriptTurnId &&
-    next.runtimeBootId === previous.runtimeBootId &&
-    next.executionMode === previous.executionMode &&
-    next.connectionGeneration === previous.connectionGeneration &&
-    next.executionLocation === previous.executionLocation &&
-    next.execution?.owner === previous.execution?.owner &&
-    next.queueAppendScope === previous.queueAppendScope &&
-    sendSettingsBinding(next) === sendSettingsBinding(previous)
-  );
-}
-
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
   access?: Access;
@@ -403,7 +367,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   durablePending: RefObject<Pending[]>;
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
-  syncAccess: (stillCurrent: () => boolean) => Promise<Access | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
   interactionOutcome: (
     kind: InteractionOperation,
@@ -477,7 +440,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
   durablePending,
   receipt,
   verifyCapabilities,
-  syncAccess,
   blocksOutcome,
   interactionOutcome,
   recordInteractionOutcome,
@@ -627,7 +589,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     readinessEpoch.current++;
     const g = generation.current,
       id = selected;
-    let requestId = crypto.randomUUID();
+    const requestId = crypto.randomUUID();
     const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
@@ -639,9 +601,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
       sessions.find((session) => session.id === id)?.agent,
       live.executionMode,
     );
-    const deviceScope = durableScope.current;
-    const scope = durableReceipt ? deviceScope : undefined;
+    const scope = durableReceipt ? durableScope.current : undefined;
     const pending = {
+      requestId,
       sessionId: id,
       kind,
       ...(card
@@ -675,9 +637,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setDraftText("");
       setHistoryReferences([]);
     }
-    const sameDraftContext = () =>
-      sendDraftVersion.current === submittedDraftVersion ||
-      (context !== undefined && sendDraftVersion.current?.draft?.hasContext === false);
     const restoreDraft = () => {
       if (
         generation.current !== g ||
@@ -705,101 +664,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
         attachmentNames: context?.attachmentNames,
         attachmentFiles: context?.attachmentFiles,
       };
-    function showPendingSend() {
-      const projected = previewForRequest(true);
-      if (scope && projected && canRetainPreview) sendPreviews.put(scope, id, projected);
-      if (preview) setPendingSend({ sessionId: id, ...(projected ?? preview) });
-    }
-    showPendingSend();
-    const attachmentIds = [...(extra?.attachmentIds ?? [])];
-    const resourceIds = [...(extra?.resourceIds ?? [])];
-    const session = catalogSessions.current.find((item) => item.id === id);
-    const accessBinding = capabilityAccessBinding(access);
-    const sameReferences = () => {
-      const current = historyReferencesValue.current;
-      return (
-        historyReferences.length === current.length &&
-        historyReferences.every((item, index) => item === current[index])
-      );
-    };
-    const stillCurrent = () =>
-      generation.current === g &&
-      selection.current === id &&
-      durableScope.current === deviceScope &&
-      !excludedIds.current.has(id) &&
-      !blocksOutcome(id, kind) &&
-      streamReady.current &&
-      !refreshRequired.current &&
-      capabilityAccessBinding(accessRef.current) === accessBinding &&
-      accessRef.current?.historySearchScope === access.historySearchScope &&
-      accessRef.current?.messageTextLimitBytes === access.messageTextLimitBytes &&
-      messageValue.current === (detachInput ? "" : message) &&
-      (detachInput
-        ? !historyReferencesValue.current.length
-        : command !== undefined || prompt !== undefined || sameReferences()) &&
-      sameDraftContext() &&
-      sameIdleSender(live, liveValue.current);
-    const sameWorkspace = (rows: readonly ConversationSessionSummary[]) =>
-      !!session &&
-      rows.some(
-        (row) =>
-          row.id === id &&
-          row.agent === session.agent &&
-          row.workspace_id === session.workspace_id &&
-          row.availability === "readable",
-      );
-
-    const refreshSendRevision = async () => {
-      const agent = session?.agent;
-      if (
-        access.status !== "approved" ||
-        !access.device?.send ||
-        !live.runtimeBootId ||
-        !live.executionMode ||
-        !isLiveSessionAgent(agent) ||
-        !sameIdleSender(live, live)
-      )
-        return;
-      if (!stillCurrent() || !sameWorkspace(catalogSessions.current)) return;
-      const verified = await syncAccess(stillCurrent);
-      if (!verified || !stillCurrent()) return;
-      const [catalog, checked] = await Promise.all([
-        retryBusyRead(() => client.catalog()),
-        retryBusyRead(() => client.sessionCapabilities(id, agent)),
-      ]);
-      if (
-        !stillCurrent() ||
-        !sameWorkspace(catalog.sessions) ||
-        checked?.sessionId !== id ||
-        checked.executionMode !== live.executionMode ||
-        checked.status !== "idle" ||
-        (checked.execution && checked.execution.owner !== live.execution?.owner) ||
-        !checked.features.send?.available ||
-        (attachmentIds.length && !checked.features.attachments?.available) ||
-        (resourceIds.length && !checked.features.context?.available) ||
-        (extra?.requiresGoal && !canSubmitGoalDraft(checked))
-      )
-        return;
-      const next = await retryBusyRead(() => client.live(id));
-      const current = liveValue.current;
-      if (
-        stillCurrent() &&
-        sameWorkspace(catalogSessions.current) &&
-        sameIdleSender(live, next) &&
-        next.messageTextLimitBytes === live.messageTextLimitBytes &&
-        Number.isSafeInteger(next.revision) &&
-        next.revision !== live.revision &&
-        (current?.revision === live.revision || (current && current.revision <= next.revision))
-      )
-        return next.revision;
-    };
-    const finishPending = () => {
-      if (!scope) return;
-      forgetPending(scope, requestId);
-      if (durableScope.current === scope) durablePending.current = readPending(scope);
-    };
+    const sendingPreview = previewForRequest(true);
+    if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
+    if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
+        const accessBinding = capabilityAccessBinding(access);
         const checked = await verifyCapabilities();
         if (
           g !== generation.current ||
@@ -823,94 +693,70 @@ export function createSessionControl<Pending extends SessionControlPending>({
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         }
       }
-      const attempt = async (expectedRevision: number) => {
-        if (durableReceipt) {
-          try {
-            if (!scope) throw new Error("missing_device_scope");
-            activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-            rememberPending(scope, { ...pending, requestId });
-            if (kind === "send")
-              keepOutcomeDraft(
-                id,
-                requestId,
-                scope,
-                command === undefined ? message || text : undefined,
-                {
-                  attachmentIds,
-                  resourceSelections: extra?.resourceSelections ?? [],
-                  historyReferences,
-                },
-                identifiedPreview && { ...identifiedPreview, requestId },
-              );
-            durablePending.current = readPending(scope);
-          } catch {
-            throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
-          }
-        }
-        return client.request<{
-          status?: string;
-          reason?: string;
-          nativeMessageId?: string | null;
-        }>(kind, {
-          sessionId: id,
-          requestId,
-          bootId: access.bootId,
-          expectedRevision,
-          ...(kind === "send"
-            ? {
-                text,
-                ...(historyReferences.length
-                  ? { historyReferences: historyReferences.map((item) => item.reference) }
-                  : {}),
-                ...(attachmentIds.length ? { attachmentIds } : {}),
-                ...(resourceIds.length ? { resourceIds } : {}),
-              }
-            : kind === "stop"
-              ? { turnId: live.turnId }
-              : kind === "approve"
-                ? {
-                    turnId: approval!.turnId,
-                    approvalId: approval!.requestId,
-                    ...(extra?.nativeDecision !== undefined
-                      ? { nativeDecision: extra.nativeDecision }
-                      : { decision }),
-                  }
-                : answerRequestBody(
-                    question!,
-                    answers!,
-                    { sessionId: id, bootId: access.bootId, expectedRevision: live.revision },
-                    requestId,
-                    access.answerNotesVersion === 1 ? extra?.answerNotes : undefined,
-                  )),
-        });
-      };
-      const result = await attempt(live.revision).catch(async (error: unknown) => {
-        if (
-          kind !== "send" ||
-          !(error instanceof ApiError) ||
-          error.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched ||
-          error.unregisteredReason ||
-          (error.reason ?? error.code) !== REMOTE_ERROR_CODES.staleState
-        )
-          throw error;
-        const revision = await refreshSendRevision().catch(() => undefined);
-        if (revision === undefined || !stillCurrent() || !sameWorkspace(catalogSessions.current))
-          throw error;
+      if (durableReceipt) {
         try {
-          finishPending();
+          if (!scope) throw new Error("missing_device_scope");
+          activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
+          rememberPending(scope, pending);
+          if (kind === "send")
+            keepOutcomeDraft(
+              id,
+              requestId,
+              scope,
+              command === undefined ? message || text : undefined,
+              {
+                attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
+                resourceSelections: extra?.resourceSelections ?? [],
+                historyReferences,
+              },
+              identifiedPreview && { ...identifiedPreview, requestId },
+            );
+          durablePending.current = readPending(scope);
         } catch {
-          throw error;
+          throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
         }
-        activeReceipts.current.delete(requestId);
-        sendPreviews.drop(requestId, scope, id);
-        requestId = crypto.randomUUID();
-        showPendingSend();
-        return attempt(revision);
+      }
+      const result = await client.request<{
+        status?: string;
+        reason?: string;
+        nativeMessageId?: string | null;
+      }>(kind, {
+        sessionId: id,
+        requestId,
+        bootId: access.bootId,
+        expectedRevision: live.revision,
+        ...(kind === "send"
+          ? {
+              text,
+              ...(historyReferences.length
+                ? { historyReferences: historyReferences.map((item) => item.reference) }
+                : {}),
+              ...(extra?.attachmentIds?.length ? { attachmentIds: extra.attachmentIds } : {}),
+              ...(extra?.resourceIds?.length ? { resourceIds: extra.resourceIds } : {}),
+            }
+          : kind === "stop"
+            ? { turnId: live.turnId }
+            : kind === "approve"
+              ? {
+                  turnId: approval!.turnId,
+                  approvalId: approval!.requestId,
+                  ...(extra?.nativeDecision !== undefined
+                    ? { nativeDecision: extra.nativeDecision }
+                    : { decision }),
+                }
+              : answerRequestBody(
+                  question!,
+                  answers!,
+                  { sessionId: id, bootId: access.bootId, expectedRevision: live.revision },
+                  requestId,
+                  access.answerNotesVersion === 1 ? extra?.answerNotes : undefined,
+                )),
       });
       if (scope) {
         if (card && scope === durableScope.current && accessRef.current?.bootId === access.bootId)
-          recordInteractionOutcome({ ...pending, requestId }, "accepted");
-        finishPending();
+          recordInteractionOutcome(pending, "accepted");
+        forgetPending(scope, requestId);
+        if (durableScope.current === scope) durablePending.current = readPending(scope);
       }
       const acceptedPreview = previewForRequest(false);
       if (kind === "send" && result?.nativeMessageId === null) {
@@ -964,7 +810,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       if (scope && refused) {
         try {
-          finishPending();
+          forgetPending(scope, requestId);
+          if (durableScope.current === scope) durablePending.current = readPending(scope);
         } catch {
           /* Keep the durable fence if browser storage could not be updated. */
         }

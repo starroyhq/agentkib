@@ -47,7 +47,7 @@ beforeEach(() => {
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
 });
 function fixture(lan = false, initialLive: Partial<Live> = {}) {
-  const host = { bootId: "boot", deviceId: "local", send: true, attachments: true };
+  const host = { bootId: "boot", deviceId: "local" };
   const sessions: ConversationSessionSummary[] = ["first", "second"].map((id) => ({
     id,
     workspace_id: "workspace",
@@ -89,8 +89,7 @@ function fixture(lan = false, initialLive: Partial<Live> = {}) {
               device: {
                 id: host.deviceId,
                 name: "Desktop",
-                send: host.send,
-                attachments: host.attachments,
+                send: true,
                 approve: true,
                 manage: true,
               },
@@ -829,9 +828,9 @@ describe("active control receipt ownership", () => {
   });
 });
 
-describe("stale direct send", () => {
+describe("direct send draft", () => {
   async function openIdleSession() {
-    const { client, host, sessions } = fixture(false, {
+    const { client } = fixture(false, {
       executionMode: "claude-managed",
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
@@ -843,8 +842,6 @@ describe("stale direct send", () => {
       status: "idle",
       features: { send: { available: true }, attachments: { available: true } },
     }));
-    const nativeLive = client.live.bind(client);
-    const live = vi.spyOn(client, "live");
     const request = client.request.bind(client);
     const writes: { requestId: string; text: string; expectedRevision: number }[] = [];
     const send = vi.fn(async () => ({ accepted: true }));
@@ -867,7 +864,7 @@ describe("stale direct send", () => {
       view.result.current.control("send", undefined, undefined, undefined, undefined, {
         attachmentIds: ["staged-screenshot"],
       });
-    return { client, host, sessions, view, live, nativeLive, writes, send, perform };
+    return { view, writes, send, perform };
   }
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
@@ -1010,98 +1007,15 @@ describe("stale direct send", () => {
     expect(writes).toHaveLength(1);
   });
 
-  it("retries the same first message exactly once with the freshly read revision", async () => {
-    const { live, nativeLive, send, writes, perform, view } = await openIdleSession();
-    send.mockImplementationOnce(async () => {
-      live.mockImplementation(async (id) => ({ ...(await nativeLive(id)), revision: 2 }));
-      throw new ApiError(409, "stale_state", "not-dispatched");
-    });
-    await act(async () => expect(await perform()).toBe(true));
-    expect(writes).toHaveLength(2);
-    const [first, second] = writes;
-    expect(first).toMatchObject({
-      expectedRevision: 1,
-      text: "First message after takeover",
-      attachmentIds: ["staged-screenshot"],
-    });
-    expect(second).toEqual({ ...first, expectedRevision: 2, requestId: expect.any(String) });
-    expect(second.requestId).not.toEqual(first.requestId);
-    expect(view.result.current.notice).not.toBe("notDispatched");
-    expect(readPending(pendingScope("", "local"))).toEqual([]);
-  });
-
-  it.each(["unknown", undefined] as const)(
-    "does not repeat a send with outcome %s",
-    async (outcome) => {
-      const { send, perform, writes } = await openIdleSession();
-      send.mockRejectedValue(new ApiError(409, "stale_state", outcome));
-      await act(async () => perform());
-      expect(writes).toHaveLength(1);
-    },
-  );
-
-  it("shows not sent after the second explicit refusal", async () => {
-    const { live, nativeLive, send, perform, view, writes } = await openIdleSession();
-    live.mockImplementation(async (id) => ({ ...(await nativeLive(id)), revision: 2 }));
-    send.mockRejectedValue(new ApiError(409, "stale_state", "not-dispatched"));
+  it("restores an empty draft after a stale refusal and waits for an explicit retry", async () => {
+    const { send, perform, view, writes } = await openIdleSession();
+    send.mockRejectedValueOnce(new ApiError(409, "stale_state", "not-dispatched"));
     await act(async () => perform());
-    expect(writes).toHaveLength(2);
+    expect(writes).toHaveLength(1);
     expect(view.result.current.notice).toBe("notDispatched");
     expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
   });
-
-  it.each(["turn", "owner", "workspace", "settings", "permissions"] as const)(
-    "does not repeat a send after a change in %s",
-    async (change) => {
-      const { host, sessions, live, nativeLive, send, perform, writes } = await openIdleSession();
-      send.mockImplementationOnce(async () => {
-        if (change === "permissions") host.send = false;
-        if (change === "workspace") sessions[0].workspace_id = "other";
-        live.mockImplementation(async (id) => ({
-          ...(await nativeLive(id)),
-          revision: 2,
-          ...(change === "turn" && { turnId: "new-turn" }),
-          ...(change === "owner" && { executionLocation: "terminal" }),
-          ...(change === "settings" && { model: "another-model" }),
-        }));
-        throw new ApiError(409, "stale_state", "not-dispatched");
-      });
-      await act(async () => perform());
-      expect(writes).toHaveLength(1);
-    },
-  );
-
-  it.each(["text", "attachment", "session"] as const)(
-    "does not repeat a send when the draft's %s changes during readback",
-    async (change) => {
-      const { live, nativeLive, send, perform, writes, view } = await openIdleSession();
-      const next = { ...(await nativeLive("first")), revision: 2 };
-      const held = deferred<Live>();
-      const unregisterDraft = view.result.current.registerSendDraft();
-      send.mockImplementationOnce(async () => {
-        live.mockImplementation((id) => (id === "first" ? held.promise : nativeLive(id)));
-        throw new ApiError(409, "stale_state", "not-dispatched");
-      });
-      live.mockClear();
-      let sending: ReturnType<typeof perform>;
-      act(() => {
-        sending = perform();
-      });
-      await waitFor(() => expect(live).toHaveBeenCalledWith("first"));
-      if (change === "text") act(() => view.result.current.setMessage("New draft"));
-      if (change === "attachment") {
-        unregisterDraft();
-        view.result.current.registerSendDraft();
-      }
-      if (change === "session") await act(async () => view.result.current.choose("second"));
-      await act(async () => {
-        held.resolve(next);
-        await sending;
-      });
-      expect(writes).toHaveLength(1);
-      if (change === "text") expect(view.result.current.message).toBe("New draft");
-    },
-  );
 });
 
 describe("stale queue append", () => {
@@ -1119,8 +1033,6 @@ describe("stale queue append", () => {
       status: "running",
       features: { "queue-add": { available: true } },
     }));
-    const nativeLive = client.live.bind(client);
-    const live = vi.spyOn(client, "live");
     const write = vi.spyOn(client, "sessionAction");
     const view = renderHook(() => useSessionController({ client, embedded: true }));
     await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));

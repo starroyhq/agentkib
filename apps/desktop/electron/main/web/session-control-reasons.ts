@@ -56,12 +56,6 @@ export function validateSessionActionSnapshot(
     queueAppendScope &&
     Number.isSafeInteger(snapshot.revision) &&
     Number(body.expectedRevision) < snapshot.revision;
-  const earlierClaudeQueueRevision =
-    operation === "queue-add" &&
-    suppliedScope === undefined &&
-    executionMode === "claude-managed" &&
-    snapshot.executionMode === executionMode &&
-    Number(body.expectedRevision) < snapshot.revision;
   const managedClaudeSteer =
     operation === "steer" &&
     executionMode === "claude-managed" &&
@@ -78,7 +72,6 @@ export function validateSessionActionSnapshot(
     (operation !== "resume" &&
       snapshot.revision !== body.expectedRevision &&
       !earlierQueueRevision &&
-      !earlierClaudeQueueRevision &&
       !(sameTurn && Number(body.expectedRevision) < snapshot.revision)) ||
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&

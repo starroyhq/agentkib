@@ -120,6 +120,8 @@ import {
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import {
   adoptExitedClaudeTerminal,
+  ClaudeTerminalAdoptionState,
+  claudeTakeoverPending,
   automaticClaudeHandoverRefusal,
   installReturnedClaudeTerminal,
 } from "./claude-terminal-auto-adoption";
@@ -272,7 +274,6 @@ import {
 } from "../../managed-ledger";
 import type { ManagedAttributionChange } from "../../scope-versions";
 import { admitControlReceipt, bindControlReceipt } from "../../sessions/control-receipts";
-import { ClaudeTakeoverRevision, claudeTakeoverPending } from "./claude-takeover-revision";
 import { projectSessionExecution } from "../../sessions/execution";
 import {
   assertClaudeBridgeUnclaimed,
@@ -410,7 +411,7 @@ export class ClaudeManagedReadOwner {
   #idleSince = new Map<string, number>();
   #observed = new Set<string>();
   #starting = new Set<string>();
-  #takeoverRevision = new ClaudeTakeoverRevision();
+  #terminalAdoption = new ClaudeTerminalAdoptionState();
   #quitInterruptions = new Map<string, string>();
   #activeHostClaims = new Map<string, string>();
   #continuationNotices = new Map<string, string>();
@@ -564,7 +565,6 @@ export class ClaudeManagedReadOwner {
   }
 
   invalidateSchedulePermits(sessionId?: string, deviceId?: string): void {
-    this.#takeoverRevision.invalidate(sessionId, deviceId);
     if (sessionId)
       this.#sessionScheduleEpochs.set(
         sessionId,
@@ -1060,7 +1060,7 @@ export class ClaudeManagedReadOwner {
     if (
       operation === "stop" || operation === "steer"
         ? value.turnId !== live.turnId || !(value.expectedRevision <= Number(live.revision))
-        : staleRevision && (scheduled || quit || !this.#takeoverRevision.consume(live, value))
+        : staleRevision
     )
       throw new Error("stale-Claude-revision");
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
@@ -2136,8 +2136,7 @@ export class ClaudeManagedReadOwner {
       claudeReconcileBlockReason(record) === "claude-owner-check-unavailable";
     if (!recoveryFork && claudeHasPendingOwnership(this.dataDir, id))
       throw new Error("control-outcome-unconfirmed");
-    if (!this.#takeoverRevision.consume(live, value))
-      assertClaudeHostRevision(value, record.workspaceId, live);
+    assertClaudeHostRevision(value, record.workspaceId, live);
     if (
       ["goal-set", "goal-resume", "queue-resume", "usage-limit-continue"].includes(operation) &&
       live.ownershipReason
@@ -3184,21 +3183,20 @@ export class ClaudeManagedReadOwner {
     refused?: (reason: string, source?: ClaudeTerminalHandoverSource) => void,
   ): Promise<boolean> {
     const live = { operation: "live", sessionId: id };
-    return this.#takeoverRevision.track(id, () =>
-      adoptExitedClaudeTerminal({
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        canAdopt: () => !this.#shuttingDown && canAdopt(),
-        record: () => this.#load(id),
-        source: () => bridge.terminalHandoverSource(id),
-        returnRefusal: (record) => automaticClaudeHandoverRefusal(this.dataDir, record),
-        // Without a plugin, a terminal exit leaves no event to invalidate a cached owner.
-        live: () => this.#requestOperation(live, () => this.#live(id, true, 0, true)),
-        adopt: (value, bindingId) =>
-          this.adoptTerminal(value, bridge, reportOwner, { canAdopt, bindingId }),
-        refused,
-      }),
-    );
+    return adoptExitedClaudeTerminal({
+      sessionId: id,
+      runtimeBootId: this.bootId,
+      projection: this.#terminalAdoption,
+      canAdopt: () => !this.#shuttingDown && canAdopt(),
+      record: () => this.#load(id),
+      source: () => bridge.terminalHandoverSource(id),
+      returnRefusal: (record) => automaticClaudeHandoverRefusal(this.dataDir, record),
+      // Without a plugin, a terminal exit leaves no event to invalidate a cached owner.
+      live: () => this.#requestOperation(live, () => this.#live(id, true, 0, true)),
+      adopt: (value, bindingId) =>
+        this.adoptTerminal(value, bridge, reportOwner, { canAdopt, bindingId }),
+      refused,
+    });
   }
 
   adoptTerminal(
@@ -3249,7 +3247,6 @@ export class ClaudeManagedReadOwner {
       if (receipt.previous) return receipt.previous;
       if (runtimeBootId !== this.bootId) throw new Error("stale-runtime-boot");
       this.#privateDirectory(true);
-      const authority = this.#scheduleGeneration(id, deviceId);
       const owned = this.#ownerLocks.has(id);
       const release = owned ? null : this.#tryLock(id);
       if (!owned && !release) throw new Error("session-managed-by-another-runtime");
@@ -3287,7 +3284,6 @@ export class ClaudeManagedReadOwner {
           executionMode: remote ? "claude-follower" : "claude-managed",
           ...(publicInputHash ? { publicInputHash } : {}),
         };
-        let previous: Record<string, unknown> | undefined;
         let continueId: string | undefined;
         let autoModelAtAdmission: string | undefined;
         let localRevision = Number(expectedRevision);
@@ -3368,7 +3364,7 @@ export class ClaudeManagedReadOwner {
             Number(released?.snapshot.revision ?? 0) + this.#hostState.read(id).revision;
         } else {
           this.#ownershipCache.forget(id);
-          previous = await this.#live(id, true);
+          const previous = await this.#live(id, true);
           if (previous.revision !== expectedRevision) throw new Error("stale-Claude-revision");
           if (previous.sendEnabled !== true)
             throw new Error(String(previous.reason ?? "session-busy"));
@@ -3440,21 +3436,8 @@ export class ClaudeManagedReadOwner {
         const accepted = result("accepted");
         receipt.finish(accepted);
         this.#catalogChanged?.();
-        const revision =
-          Number(record.snapshot.revision) + (this.#hostState.peek(id)?.revision ?? 0);
         const live = await this.#live(id, true).catch(() => undefined);
         if (live) {
-          if (
-            previous &&
-            live.revision === revision &&
-            this.#scheduleGeneration(id, deviceId) === authority
-          )
-            this.#takeoverRevision.remember(
-              previous,
-              live,
-              deviceId,
-              settingsProof.settings.permissionMode,
-            );
           publishClaudeLive(this.#publishConversationEvent, id, () => live);
           try {
             this.#publishConversationEvent?.(id, "invalidate", { domains: ["capabilities"] });
@@ -5351,7 +5334,7 @@ export class ClaudeManagedReadOwner {
     const checking = this.#reconciliation.current(id, controls);
     if (checking && !this.#starting.has(id) && !this.#runners.get(id)?.hasWorker) return checking;
     const live = await this.#live(id, controls, 0, freshOwnership);
-    return this.#takeoverRevision.pending(id, live) ? claudeTakeoverPending(live) : live;
+    return this.#terminalAdoption.pending(id, live) ? claudeTakeoverPending(live) : live;
   }
 
   #runningForQuit(id: string, checkAutomatic = true) {

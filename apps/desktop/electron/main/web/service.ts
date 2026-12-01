@@ -7728,15 +7728,11 @@ export class WebAccessService {
               )
             : undefined;
         const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
-        const managedInput = operation === "send" && snapshot?.executionMode === "claude-managed";
         if (
           !snapshot?.runtimeBootId ||
           (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
           (!claudeReplay &&
-            !(
-              (managedStop || managedInput) &&
-              Number(body.expectedRevision) < Number(snapshot.revision)
-            ) &&
+            !(managedStop && Number(body.expectedRevision) < Number(snapshot.revision)) &&
             snapshot.revision !== body.expectedRevision)
         ) {
           if (managedStop && !claudeReplay) this.requests.delete(requestId);

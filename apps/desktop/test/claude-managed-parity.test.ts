@@ -636,7 +636,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
 
     it.each(["send", "queue-add"] as const)(
-      "publishes the automatic takeover and accepts its previous revision once for %s",
+      "publishes the automatic takeover before admitting %s at the new revision",
       async (operation) => {
         const updates: Record<string, unknown>[] = [];
         const f = handoverFixture("inherited-plan", "plan", undefined, (live) =>
@@ -671,18 +671,60 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           experimentalEnabled: true,
           text: "Continue from the terminal",
         };
-        await expect(f.owner.request(input)).resolves.toMatchObject({ accepted: true });
-        await expect(f.owner.request(input)).resolves.toMatchObject({ accepted: true });
+        await expect(f.owner.request(input)).rejects.toThrow("stale-Claude-revision");
+        const current = {
+          ...input,
+          requestId: randomUUID(),
+          expectedRevision: updates[0]!.revision,
+        };
+        await expect(f.owner.request(current)).resolves.toMatchObject({ accepted: true });
+        await expect(f.owner.request(current)).resolves.toMatchObject({ accepted: true });
         const frames = f.frames().filter(({ type }) => type === "user");
         expect(frames.map(({ uuid }) => uuid)).toEqual(
-          operation === "send" ? [input.requestId] : [],
+          operation === "send" ? [current.requestId] : [],
         );
-        const result = await f.owner
-          .request({ ...input, requestId: randomUUID() })
-          .catch((error: Error) => ({ error: error.message }));
-        expect(result).not.toMatchObject({ accepted: true });
       },
     );
+
+    it("keeps sending available on automatic takeover retries until the terminal reconnects", async () => {
+      const f = handoverFixture();
+      const run = () =>
+        f.owner.adoptExitedTerminal(
+          f.id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        );
+      const original = vi.spyOn(f.owner, "adoptTerminal");
+      async function refuseAfterReadingLive(firstAttempt: boolean) {
+        const entered = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        original.mockImplementationOnce(async () => {
+          entered.resolve();
+          await finish.promise;
+          throw new Error("session-managed-by-another-runtime");
+        });
+        const attempt = run();
+        try {
+          await entered.promise;
+          expect(await f.owner.live(f.id, true)).toMatchObject({
+            status: firstAttempt ? "starting" : "idle",
+            sendEnabled: !firstAttempt,
+          });
+        } finally {
+          finish.resolve();
+          expect(await attempt).toBe(false);
+        }
+        expect(await f.owner.live(f.id, true)).toMatchObject({ status: "idle", sendEnabled: true });
+      }
+      await refuseAfterReadingLive(true);
+      await refuseAfterReadingLive(false);
+      Object.assign(f.source, { lastLeaseId: randomUUID() });
+      await refuseAfterReadingLive(true);
+      Object.assign(f.source, { bindingId: randomUUID() });
+      await refuseAfterReadingLive(true);
+      expect(original).toHaveBeenCalledTimes(4);
+    });
 
     it("refuses the old takeover revision after another device starts a turn", async () => {
       const f = handoverFixture("inherited-plan");

@@ -386,18 +386,6 @@ describe("trusted Claude owner boundary", () => {
     };
     await expect(localClaudeRequest(deps, send)).rejects.toThrow("pipe_closed");
   });
-  it("preserves an earlier managed send revision for the provider to verify", async () => {
-    live = { ...live, executionMode: "claude-managed", revision: 26 };
-    await localClaudeRequest(deps, { ...send, expectedRevision: 0 });
-    expect(deps.managed).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        operation: "send",
-        expectedRevision: 0,
-        deviceId: "agentkib-local-owner",
-        runtimeBootId: "boot",
-      }),
-    );
-  });
   it("passes an existing request to the authoritative fingerprint check despite a newer revision", async () => {
     live = { ...live, revision: 3, sendEnabled: false };
     deps.receipt = vi.fn(async () => ({ found: true, sessionId: "session", requestId: "request" }));

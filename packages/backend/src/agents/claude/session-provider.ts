@@ -19,12 +19,13 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
+import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
-import { claudeTakeoverPending } from "./claude-takeover-revision";
+import { claudeTakeoverPending } from "./claude-terminal-auto-adoption";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
@@ -179,8 +180,8 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     if (!this.bridge.handles(sessionId) || this.executionSource(sessionId)) return;
     // The managed pending projection has ended. Re-read through the same route as the composer.
     const live = await this.live(sessionId, true);
-    if (live && typeof live === "object" && !this.executionSource(sessionId))
-      this.managed.publishLiveState(sessionId, live as Record<string, unknown>);
+    if (object(live) && !this.executionSource(sessionId))
+      this.managed.publishLiveState(sessionId, live);
   }
 
   async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {

@@ -17,14 +17,14 @@ import type {
 } from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
-  claudeScheduleView,
   validClaudeDeviceId,
   type ClaudeHostState,
   type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
 
-import { claudeScheduleNeedsUser } from "./claude-schedule-recovery";
+import { claudeEffortNeedsModel } from "./claude-runner-options";
+import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
 
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
@@ -45,12 +45,21 @@ export function projectClaudeManagedLiveSource(
   };
 }
 
-export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
+export function projectClaudeQueue(
+  state: ClaudeHostState,
+  released = false,
+): Record<string, unknown> {
   const unconfirmedItemIds = state.work
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
     .map((item) => item.id);
-  const schedule = claudeScheduleView(state);
-  const automationPaused = claudeScheduleNeedsUser(state);
+  const schedule = claudeScheduleView(state, released);
+  const automationPaused =
+    !released &&
+    state.reason !== "released" &&
+    claudeScheduleNeedsUser(state) &&
+    state.work.some(
+      ({ kind, status }) => status === "pending" && (kind === "report" || kind === "continue"),
+    );
   return {
     available: true,
     ...(unconfirmedItemIds.length ? { unconfirmedItemIds } : {}),
@@ -139,17 +148,16 @@ export function verifyClaudeCatalogSelection(
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
 
+function handoverEffortNeedsModel(host: ClaudeHostState) {
+  // Transcript and CLI observations omit selectors such as [1m], opusplan, and default.
+  // Even matching effective models cannot prove the selector for the next launch.
+  return claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model);
+}
+
 export function readClaudeHostSettingsInput(value: Record<string, unknown>, host: ClaudeHostState) {
-  const nativeModel = displayNativeHandoverModel(host);
-  if (value.effort !== undefined && nativeModel === null && value.model === undefined)
+  if (value.effort !== undefined && value.model === undefined && handoverEffortNeedsModel(host))
     throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
-  // An effort override must have a model on the next CLI invocation. Use the same
-  // proved main-thread model that was shown when the user picked the effort.
-  const base =
-    nativeModel && typeof value.effort === "string" && value.model === undefined
-      ? { ...host.settings, model: nativeModel }
-      : host.settings;
-  return readClaudeSettingsInput(value, base);
+  return readClaudeSettingsInput(value, host.settings);
 }
 
 export function projectClaudeWritableEffort(
@@ -157,12 +165,7 @@ export function projectClaudeWritableEffort(
   models: ClaudeRunnerOptionsSnapshot["models"],
   host: ClaudeHostState,
 ) {
-  const nativeModel = displayNativeHandoverModel(host);
-  if (
-    mutable &&
-    nativeModel !== undefined &&
-    (!nativeModel || !claudeModelOption(models, nativeModel)?.supportedEffortLevels?.length)
-  )
+  if (mutable && handoverEffortNeedsModel(host))
     return { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed };
   return { available: mutable && models.some((model) => model.supportedEffortLevels?.length) };
 }

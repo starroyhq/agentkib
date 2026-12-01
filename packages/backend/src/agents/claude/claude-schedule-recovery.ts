@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
@@ -126,6 +126,33 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
       reason === "usage-limit" &&
       ["never", "stale"].includes(usageLimitContinue(state.usageLimit, state.bootId)))
   );
+}
+
+export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  const { reason } = state;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
+  // A retired unknown attempt leaves a resume guard even after its item stops being active.
+  const receiptNeedsAttention =
+    state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
+    state.work.some(({ status }) => status === "unknown");
+  // A stored pause without a reason has no automatic recovery path.
+  const rechecksAutomatically =
+    reason !== null &&
+    (scheduleRecheckReasons.includes(reason) ||
+      claudeScheduleQuitPaused(state) ||
+      reason === "usage-limit");
+  const paused =
+    !released &&
+    reason !== "released" &&
+    (receiptNeedsAttention ||
+      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+  return {
+    paused,
+    reason: paused ? reason : null,
+    revision: state.revision,
+    workerQueueRequiresResume: requiresResume,
+  };
 }
 
 export function claudeScheduleBlocksWork(

@@ -8,7 +8,7 @@ import {
   readSync,
   type Stats,
 } from "node:fs";
-import { lstat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isCompressedRollout, resolveRollout } from "./codex-rollout-files";
@@ -141,6 +141,7 @@ const codex = new CodexSessions({});
  * threads that have a lock file are looked at, and a rollout is read only where it grew.
  */
 export class CodexExternalTurns {
+  #observing?: { home: string; pending: Promise<Map<string, ExternalTurn>> };
   #threads = new Map<string, Thread>();
   #missingUntil = new Map<string, number>();
   #scans = new Map<string, Scan>();
@@ -156,11 +157,30 @@ export class CodexExternalTurns {
 
   /** The running external turns, by thread ID as Codex records it. Never throws. */
   async observe(now = Date.now()): Promise<Map<string, ExternalTurn>> {
-    const running = new Map<string, ExternalTurn>();
     try {
       const home = this.home();
+      if (this.#observing) {
+        if (this.#observing.home === home) return new Map(await this.#observing.pending);
+        await this.#observing.pending;
+        return this.observe(now);
+      }
+      const flight = { home, pending: this.#observe(home, now) };
+      this.#observing = flight;
+      try {
+        return new Map(await flight.pending);
+      } finally {
+        if (this.#observing === flight) this.#observing = undefined;
+      }
+    } catch {
+      return new Map();
+    }
+  }
+
+  async #observe(home: string, now: number): Promise<Map<string, ExternalTurn>> {
+    const running = new Map<string, ExternalTurn>();
+    try {
       const locks = new Map<string, string>();
-      for (const name of lockFiles(home)) {
+      for (const name of await lockFiles(home)) {
         const id = name.slice(0, -".lock".length);
         if (THREAD_ID.test(id)) locks.set(id.toLowerCase(), name);
       }
@@ -724,9 +744,11 @@ function prune(cache: Map<string, unknown>, keep: Map<string, unknown>) {
   for (const key of cache.keys()) if (!keep.has(key)) cache.delete(key);
 }
 
-function lockFiles(home: string): string[] {
+async function lockFiles(home: string): Promise<string[]> {
   try {
-    return readdirSync(path.join(home, LOCK_DIRECTORY)).filter((name) => name.endsWith(".lock"));
+    return (await readdir(path.join(home, LOCK_DIRECTORY))).filter((name) =>
+      name.endsWith(".lock"),
+    );
   } catch {
     return [];
   }

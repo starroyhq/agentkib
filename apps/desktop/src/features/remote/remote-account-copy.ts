@@ -1,7 +1,7 @@
 export const remoteAccountCopy = {
   "zh-CN": {
     title: "账号",
-    intro: "账号仅用于远程访问的设备登记与管理。本地会话和 Codex 无需登录。",
+    intro: "账号仅用于远程访问的设备登记与管理，本地会话无需登录。",
     loading: "正在读取账号状态…",
     signedOut: "未登录",
     accountSignedOut: "账号已退出",
@@ -12,8 +12,7 @@ export const remoteAccountCopy = {
     signingIn: "请在浏览器中完成登录",
     manage: "管理账号",
     logout: "退出并暂停远程访问",
-    logoutHint:
-      "退出保留设备归属和手机授权，本地 Codex 任务继续运行。重新登录原账号后，可手动恢复远程访问。",
+    logoutHint: "退出后保留设备归属和手机授权，本地任务继续运行。",
     claim: "将这台电脑绑定到当前账号",
     unclaimed:
       "这台电脑尚未绑定账号。绑定会暂停远程访问，并保留连接地址和已有手机授权；成功后请手动恢复。",
@@ -35,12 +34,12 @@ export const remoteAccountCopy = {
     revokeFailed:
       "已在本机退出并暂停远程访问，但未能确认服务器上的登录会话已撤销。请在账号管理中检查并撤销该登录会话。",
     suspended: "账号当前不可用，请在账号管理中检查状态。",
-    claimPending: "设备绑定结果待核对，远程访问保持暂停。请重新登录原账号进行核对。",
+    claimPending: "设备绑定未确认，远程访问已暂停",
     profileFailed: "账号状态暂未刷新",
   },
   "zh-Hant": {
     title: "帳號",
-    intro: "帳號僅用於遠端存取的裝置登記與管理。本機對話和 Codex 無需登入。",
+    intro: "帳號僅用於遠端存取的裝置登記與管理，本機對話無需登入。",
     loading: "正在讀取帳號狀態…",
     signedOut: "未登入",
     accountSignedOut: "帳號已登出",
@@ -51,8 +50,7 @@ export const remoteAccountCopy = {
     signingIn: "請在瀏覽器中完成登入",
     manage: "管理帳號",
     logout: "登出並暫停遠端存取",
-    logoutHint:
-      "登出保留裝置歸屬和手機授權，本機 Codex 任務繼續執行。重新登入原帳號後，可手動恢復遠端存取。",
+    logoutHint: "登出後保留裝置歸屬和手機授權，本機任務繼續執行。",
     claim: "將這台電腦綁定至目前帳號",
     unclaimed:
       "這台電腦尚未綁定帳號。綁定會暫停遠端存取，並保留連線位址和既有手機授權；成功後請手動恢復。",
@@ -74,13 +72,13 @@ export const remoteAccountCopy = {
     revokeFailed:
       "已在本機登出並暫停遠端存取，但無法確認伺服器上的登入工作階段已撤銷。請在帳號管理中檢查並撤銷該登入工作階段。",
     suspended: "帳號目前無法使用，請在帳號管理中檢查狀態。",
-    claimPending: "裝置綁定結果待核對，遠端存取保持暫停。請重新登入原帳號核對。",
+    claimPending: "裝置綁定未確認，遠端存取已暫停",
     profileFailed: "帳號狀態尚未更新",
   },
   "en-US": {
     title: "Remote account",
     intro:
-      "Your account registers and manages computers for public remote access. Local conversations and Codex do not require sign-in.",
+      "Your account registers and manages computers for public remote access. Local conversations need no sign-in.",
     loading: "Loading account status…",
     signedOut: "Signed out",
     accountSignedOut: "Account signed out",
@@ -92,7 +90,7 @@ export const remoteAccountCopy = {
     manage: "Manage account",
     logout: "Sign out and pause public access",
     logoutHint:
-      "Signing out preserves computer ownership and browser grants. Local Codex tasks keep running. Sign in to the original account to enable public access again.",
+      "Signing out keeps computer ownership and browser grants. Local tasks keep running.",
     claim: "Link this computer to this account",
     unclaimed:
       "This computer is not linked to an account. Linking pauses public access and preserves its address and browser grants. Enable access again after linking.",
@@ -116,14 +114,13 @@ export const remoteAccountCopy = {
     revokeFailed:
       "Signed out locally and paused public access, but server session revocation could not be confirmed. Check and revoke this sign-in session in account management.",
     suspended: "This account is unavailable. Check its status in account management.",
-    claimPending:
-      "Computer linking needs verification. Public access remains paused. Sign in to the original account again to verify it.",
+    claimPending: "Computer link unconfirmed. Public access paused",
     profileFailed: "Account status unavailable",
   },
   "ja-JP": {
     title: "リモートアカウント",
     intro:
-      "アカウントは公衆ネットワーク経由のリモート接続の端末登録と管理にのみ使用します。ローカルの会話や Codex にログインは不要です。",
+      "アカウントは公衆ネットワーク経由のリモート接続の端末登録と管理にのみ使用します。ローカルの会話にログインは不要です。",
     loading: "アカウントの状態を読み込み中…",
     signedOut: "未ログイン",
     accountSignedOut: "アカウントからログアウトしました",
@@ -134,8 +131,7 @@ export const remoteAccountCopy = {
     signingIn: "ブラウザーでログインしてください",
     manage: "アカウントを管理",
     logout: "ログアウトして公衆接続を一時停止",
-    logoutHint:
-      "端末の所属とブラウザーの認証は保持され、ローカルの Codex タスクは続行します。元のアカウントにログインし、手動で接続を再開できます。",
+    logoutHint: "端末の所属とブラウザーの認証は保持され、ローカルのタスクは続行します。",
     claim: "このパソコンを現在のアカウントに登録",
     unclaimed:
       "このパソコンはアカウントに未登録です。登録時に公衆接続を一時停止し、接続先と既存のブラウザー認証は保持します。登録後は手動で再開してください。",
@@ -158,8 +154,7 @@ export const remoteAccountCopy = {
     revokeFailed:
       "ローカルでログアウトし公衆接続を停止しましたが、サーバーのログインセッションの失効は確認できませんでした。アカウント管理で確認して解除してください。",
     suspended: "現在このアカウントを利用できません。アカウント管理で状態を確認してください。",
-    claimPending:
-      "端末登録の結果を確認する必要があります。公衆接続は停止中です。元のアカウントに再ログインして確認してください。",
+    claimPending: "端末登録が未確認のため、公衆接続を停止中",
     profileFailed: "アカウント状態を取得できません",
   },
 };

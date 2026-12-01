@@ -1,7 +1,7 @@
 import { SessionPinnedMark } from "./conversation/catalog/session-row-menu";
 import { useId, type ReactNode } from "react";
 import { IconAction } from "./icon-action";
-import { interactionCardCopy, type InteractionLocale } from "./interaction-model";
+import type { InteractionLocale } from "./interaction-model";
 import { readStateCopy } from "./read-state";
 import { sessionContinuationCopy } from "./session-continuation";
 
@@ -35,6 +35,7 @@ const copy = {
     home: "首页",
     needsYou: "需要你处理",
     inProgress: "进行中",
+    running: "运行中",
     verifyResult: "结果未确认",
     delegationPaused: "委派已暂停",
     runningFor: "已运行 {duration}",
@@ -53,6 +54,7 @@ const copy = {
     home: "首頁",
     needsYou: "需要你處理",
     inProgress: "進行中",
+    running: "執行中",
     verifyResult: "結果未確認",
     delegationPaused: "委派已暫停",
     runningFor: "已執行 {duration}",
@@ -71,6 +73,7 @@ const copy = {
     home: "Home",
     needsYou: "Needs you",
     inProgress: "In progress",
+    running: "Running",
     verifyResult: "Outcome unconfirmed",
     delegationPaused: "Delegation paused",
     runningFor: "Running for {duration}",
@@ -89,6 +92,7 @@ const copy = {
     home: "ホーム",
     needsYou: "対応が必要",
     inProgress: "実行中",
+    running: "実行中",
     verifyResult: "結果未確認",
     delegationPaused: "委任を一時停止中",
     runningFor: "{duration} 実行中",
@@ -328,12 +332,12 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
 }: HomeSessionListProps<S>) {
   const t = homeSessionCopy(locale);
   const read = readStateCopy(locale);
-  const card = interactionCardCopy(locale);
   const continuation = sessionContinuationCopy(locale);
   const recentId = useId();
   const needLabels: Record<HomeListNeed, string> = {
-    approval: card.waitingApproval,
-    question: card.waitingAnswer,
+    // One word on every client (ruling 2); the card itself says approval or question.
+    approval: continuation.waiting,
+    question: continuation.waiting,
     verify: t.verifyResult,
     delegation: t.delegationPaused,
   };
@@ -349,7 +353,8 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
       ? continuation.terminalRunning
       : place === "external"
         ? continuation.runningIn(agent)
-        : continuation.running;
+        : // The same short word as the phone; the place is only named when it is not AgentKib.
+          t.running;
   const join = (parts: (string | undefined)[]) => parts.filter(Boolean).join(" · ");
   const wide = layout === "wide";
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;

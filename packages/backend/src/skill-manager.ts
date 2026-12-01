@@ -1932,8 +1932,6 @@ export class SkillManager {
       inventory,
       deployments,
       resolveLocation: async (params: SyncLocationParams) => {
-        if (params.deployment_id && params.observation_id)
-          throw new Error("Choose exactly one deployment or observation ID");
         // Strict reads stay lazy: corrupt ownership must block the location,
         // without losing the inventory's existing warnings and readable rows.
         receipts ??= this.#allReceipts({}, targets);
@@ -1973,20 +1971,19 @@ export class SkillManager {
     const syncTargets = (await this.#syncRecoveryTargets(targets)).filter(
       (row) => row.operation_id !== ignoreSyncOperationId,
     );
+    const project = async (record: Deployment) => ({
+      ...record,
+      origin: record.origin ?? ("legacy-unknown" as const),
+      lifecycle_status: record.status === "inactive" ? ("inactive" as const) : ("active" as const),
+      display_name: await this.#deploymentDisplayName(record),
+      diagnostics: [...record.diagnostics],
+      visible_to: [] as Agent[],
+      source_is_current_library:
+        typeof record.library_root === "string" && samePath(record.library_root, this.#root),
+    });
     const known = await Promise.all(
       deployments.map(async (record) => {
-        const displayName = await this.#deploymentDisplayName(record);
-        const output = {
-          ...record,
-          origin: record.origin ?? "legacy-unknown",
-          lifecycle_status:
-            record.status === "inactive" ? ("inactive" as const) : ("active" as const),
-          display_name: displayName,
-          diagnostics: [...record.diagnostics],
-          visible_to: [] as Agent[],
-        };
-        const currentLibrary =
-          typeof record.library_root === "string" && samePath(record.library_root, this.#root);
+        const output = await project(record);
         const pending = journals.find((item) =>
           sameEntryPath(item.journal.destination, record.target),
         );
@@ -2016,7 +2013,7 @@ export class SkillManager {
           }
           output.visible_to = [...new Set(output.visible_to)];
         }
-        return { ...output, source_is_current_library: currentLibrary };
+        return output;
       }),
     );
     for (const journal of [
@@ -2028,20 +2025,11 @@ export class SkillManager {
       })),
     ]) {
       if (known.some((item) => sameEntryPath(item.target, journal.destination))) continue;
-      const displayName = await this.#deploymentDisplayName(journal.next_receipt);
       known.push({
-        ...journal.next_receipt,
-        origin: journal.next_receipt.origin ?? "legacy-unknown",
-        lifecycle_status:
-          journal.next_receipt.status === "inactive" ? ("inactive" as const) : ("active" as const),
-        display_name: displayName,
+        ...(await project(journal.next_receipt)),
         status: "recovery-required",
         operation_id: journal.operation_id,
         diagnostics: ["Interrupted Skill operation requires recovery"],
-        visible_to: [],
-        source_is_current_library:
-          typeof journal.next_receipt.library_root === "string" &&
-          samePath(journal.next_receipt.library_root, this.#root),
       });
     }
     return known;
@@ -2053,8 +2041,6 @@ export class SkillManager {
     mode: "package" | "ownership" = "package",
     operationId?: string,
   ): Promise<SkillSyncLocation> {
-    if (params.deployment_id && params.observation_id)
-      throw new Error("Choose exactly one deployment or observation ID");
     const targets = await this.targets();
     const receipts = await this.#allReceipts({}, targets);
     return this.#syncLocation(params, mode, operationId, { targets, receipts });
@@ -2066,6 +2052,8 @@ export class SkillManager {
     operationId: string | undefined,
     read: SyncLocationRead,
   ): Promise<SkillSyncLocation> {
+    if (params.deployment_id && params.observation_id)
+      throw new Error("Choose exactly one deployment or observation ID");
     const { targets, receipts } = read;
     let receipt: Deployment | null = null;
     let destination: string;
@@ -2477,6 +2465,18 @@ export class SkillManager {
     return this.#libraryDisplayName(record.library_id, record.library_root ?? this.#root).catch(
       () => record.package_name,
     );
+  }
+
+  async scheduledSyncDeployments(ids: ReadonlySet<string>) {
+    const files = [
+      this.#receiptFile("personal", this.#root),
+      ...this.#workspaceList().map(({ path }) => this.#receiptFile("workspace", path)),
+    ];
+    const rows = new Map<string, Deployment>();
+    for (const file of new Set(files))
+      for (const row of await this.#readReceipts(file).catch(() => []))
+        if (ids.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
+    return [...rows.values()];
   }
 
   async readPreviewFile(params: Record<string, unknown>) {

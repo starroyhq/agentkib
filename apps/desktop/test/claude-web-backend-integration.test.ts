@@ -4036,7 +4036,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         }
         expect(await live(worker)).toMatchObject({
           status: "running",
-          schedule: { paused: true, workerQueueRequiresResume: userPaused },
+          schedule: { paused: false, workerQueueRequiresResume: userPaused },
         });
         const queuedTask = await call(
           "tools/call",
@@ -4056,7 +4056,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
         expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
-          paused: true,
+          paused: userPaused,
           data: [
             ...(userPaused
               ? []
@@ -4664,8 +4664,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             .map((row) => row.message.content),
         ).toEqual(["uncertain"]);
         expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
-          paused: false,
-          requiresResume: false,
+          paused: true,
+          requiresResume: true,
           data: [
             { id: uncertain.body.queuedSubmission.id, status: "unknown" },
             { id: waiting.body.queuedSubmission.id, status: "pending" },

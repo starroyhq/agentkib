@@ -938,35 +938,60 @@ done
           { mode: 0o600 },
         );
       const restarted = host(f, aliasLegacy ? record.nativeId : undefined);
-      if (releasedLegacy) {
-        const actionRequestId = randomUUID();
-        await expect(
-          restarted.request({
-            operation: "send",
-            sessionId,
-            requestId: actionRequestId,
-            deviceId: "browser-device",
+      async function expectBlockedSend(targetId: string, expectedRevision: number, error: string) {
+        const action = {
+          operation: "send",
+          sessionId: targetId,
+          requestId: randomUUID(),
+          deviceId: "browser-device",
+          runtimeBootId: restarted.bootId,
+          expectedRevision,
+          experimentalEnabled: true,
+          text: "synthetic blocked retry",
+        };
+        const ledger = openManagedLedger(f.root)!;
+        const row = ledger.prepare(
+          "SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?",
+        );
+        try {
+          const previous = row.get(requestId);
+          const refusal = {
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            error,
+            requestId: action.requestId,
+            sessionId: targetId,
             runtimeBootId: restarted.bootId,
-            // A new host boot advances its revision once on the first read.
-            expectedRevision: record.snapshot.revision + previousHostRevision + 1,
-            experimentalEnabled: true,
-            text: "synthetic blocked retry",
-          }),
-        ).rejects.toThrow("control-outcome-unconfirmed");
+          };
+          await expect(restarted.request(action)).resolves.toEqual(refusal);
+          await expect(restarted.request(action)).resolves.toEqual(refusal);
+          expect(row.get(requestId)).toEqual(previous);
+          const blocked = row.get(action.requestId);
+          expect(blocked).toMatchObject({ session_id: targetId, phase: "resolved" });
+          expect(JSON.parse(String(blocked?.result))).toEqual(refusal);
+          expect(JSON.parse(String(blocked?.evidence))).not.toHaveProperty("startupCleanup");
+          expect(ledger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get()).toEqual({
+            count: ++previousCommandCount,
+          });
+        } finally {
+          ledger.close();
+        }
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+      }
+      if (releasedLegacy) {
+        // A new host boot advances its revision once on the first read.
+        await expectBlockedSend(
+          sessionId,
+          record.snapshot.revision + previousHostRevision + 1,
+          "control-outcome-unconfirmed",
+        );
         expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
           createdAt: record.createdAt,
           nativeId: record.nativeId,
           released: true,
           snapshot: { status: "outcome-unknown", sendEnabled: false },
         });
-        const ledger = openManagedLedger(f.root)!;
-        try {
-          expect(ledger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get()).toEqual({
-            count: previousCommandCount,
-          });
-        } finally {
-          ledger.close();
-        }
       }
       if (aliasLegacy) {
         if (!kind.includes("-unseen-"))
@@ -978,47 +1003,16 @@ done
           const previousRecord = readFileSync(file, "utf8");
           const release = leases.acquirePortableFileLease(file.replace(/\.json$/, ".lock"));
           try {
-            await expect(
-              restarted.request({
-                operation: "send",
-                sessionId: record.nativeId,
-                requestId: randomUUID(),
-                deviceId: "browser-device",
-                runtimeBootId: restarted.bootId,
-                expectedRevision: 0,
-                experimentalEnabled: true,
-                text: "synthetic blocked alias retry",
-              }),
-            ).rejects.toThrow("session-managed-by-another-runtime");
+            await expectBlockedSend(record.nativeId, 0, "session-managed-by-another-runtime");
             expect(readFileSync(file, "utf8")).toBe(previousRecord);
             expect(existsSync(path.join(f.root, "claude-managed", `${record.nativeId}.json`))).toBe(
               false,
             );
-            const ledger = openManagedLedger(f.root)!;
-            try {
-              expect(
-                ledger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get(),
-              ).toEqual({ count: previousCommandCount });
-            } finally {
-              ledger.close();
-            }
           } finally {
             release();
           }
         }
-        const actionRequestId = randomUUID();
-        await expect(
-          restarted.request({
-            operation: "send",
-            sessionId: record.nativeId,
-            requestId: actionRequestId,
-            deviceId: "browser-device",
-            runtimeBootId: restarted.bootId,
-            expectedRevision: 0,
-            experimentalEnabled: true,
-            text: "synthetic blocked alias retry",
-          }),
-        ).rejects.toThrow("control-outcome-unconfirmed");
+        await expectBlockedSend(record.nativeId, 0, "control-outcome-unconfirmed");
         expect(existsSync(path.join(f.root, "claude-managed", `${record.nativeId}.json`))).toBe(
           false,
         );
@@ -1026,14 +1020,6 @@ done
           createdAt: record.createdAt,
           snapshot: { status: "outcome-unknown", sendEnabled: false },
         });
-        const ledger = openManagedLedger(f.root)!;
-        try {
-          expect(ledger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get()).toEqual({
-            count: previousCommandCount,
-          });
-        } finally {
-          ledger.close();
-        }
       }
       const laterTurnId = randomUUID();
       if (kind === "new-owner-completed") {

@@ -61,7 +61,12 @@ import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
 import { contextUsageCopyForSurface } from "../../context-usage-copy";
 import { settingsTurnLocked } from "../../session-settings-access";
-import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
+import {
+  CatalogSizeError,
+  checkLiveSession,
+  readHistoryAndLive,
+  retryBusyRead,
+} from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
@@ -97,6 +102,7 @@ import {
   changesCatalogMembership,
   observeSessionCatalog,
   readableCatalogEvidence,
+  useCatalogSnapshotRead,
   type ForkNavigation,
 } from "./session-catalog-observation";
 import {
@@ -118,7 +124,6 @@ import {
   rememberConversationCatalogPatch,
   mergeCatalogSessions,
   isStaleCatalogRead,
-  retryStaleCatalogRead,
   sessionProviderDeclaration,
   type ConversationCatalog,
   type ConversationCatalogPatch,
@@ -280,7 +285,6 @@ export function useSessionController<Words extends ControllerWords>(
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
     [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
-    [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
     [{ page, historyDetailTurnId }, publishPage] = useState<{
@@ -470,16 +474,14 @@ export function useSessionController<Words extends ControllerWords>(
   const showExecution = controlledShowExecution ?? ownShowExecution;
   const showExecutionValue = useRef(showExecution);
   const excludedIds = useRef<ReadonlySet<string>>(new Set());
-  // Manual refresh and catalog notifications share this order. An older
-  // response cannot undo a newer directory classification or dispatch guard.
-  const catalogReadOrder = useRef(0);
-  const catalogReadUpdates = useRef<
-    Map<string, ConversationCatalogPatch["updates"][number]> | undefined
-  >(undefined);
-  const beginCatalogRead = useCallback(() => {
-    catalogReadUpdates.current = new Map();
-    return ++catalogReadOrder.current;
-  }, []);
+  const {
+    catalogMeta,
+    setCatalogMeta,
+    catalogReadOrder,
+    catalogReadUpdates,
+    beginCatalogRead,
+    readCatalog,
+  } = useCatalogSnapshotRead(client, generation);
   const readableSessionIds = useRef(new Set<string>());
   useEffect(() => {
     const readable = sessions.filter((session) => session.availability === "readable");
@@ -898,7 +900,7 @@ export function useSessionController<Words extends ControllerWords>(
   }, [showExecution, acceptCatalog]);
   const fail = useCallback(
     (e: unknown, g = generation.current) => {
-      if (g !== generation.current) return;
+      if (g !== generation.current || e instanceof CatalogSizeError) return;
       readinessEpoch.current++;
       if (
         e instanceof ApiError &&
@@ -1265,8 +1267,7 @@ export function useSessionController<Words extends ControllerWords>(
         }
         if (g !== generation.current) return;
         catalogOrder = beginCatalogRead();
-        const catalog =
-          cached ?? (await retryStaleCatalogRead(() => retryBusyRead(() => client.catalog())));
+        const catalog = cached ?? (await readCatalog(catalogOrder, g));
         if (g !== generation.current) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
@@ -1470,6 +1471,7 @@ export function useSessionController<Words extends ControllerWords>(
       setLive,
       setPage,
       setOnline,
+      readCatalog,
       applyCatalogRead,
       beginCatalogRead,
       renewStream,
@@ -1595,9 +1597,7 @@ export function useSessionController<Words extends ControllerWords>(
               catalogOrder = beginCatalogRead();
               if (!desktop)
                 setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
-              const catalog = await retryStaleCatalogRead(() =>
-                retryBusyRead(() => client.catalog()),
-              );
+              const catalog = await readCatalog(catalogOrder, g);
               if (!active()) break;
               if (g !== generation.current) {
                 if (retryInvalidated(g)) continue;
@@ -1737,6 +1737,7 @@ export function useSessionController<Words extends ControllerWords>(
     syncAccess,
     reconcilePending,
     beginCatalogRead,
+    readCatalog,
     applyCatalogRead,
     acceptCatalog,
     fail,

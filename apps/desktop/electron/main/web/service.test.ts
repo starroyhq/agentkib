@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request, ServerResponse } from "node:http";
+import { gunzipSync } from "node:zlib";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
@@ -119,7 +120,10 @@ describe("WebAccessService loopback security boundary", () => {
           const chunks: Buffer[] = [];
           res.on("data", (chunk) => chunks.push(chunk));
           res.on("end", () => {
-            const body = Buffer.concat(chunks).toString();
+            const wire = Buffer.concat(chunks);
+            const body = (
+              res.headers["content-encoding"] === "gzip" ? gunzipSync(wire) : wire
+            ).toString();
             resolve({
               status: res.statusCode!,
               headers: res.headers,
@@ -1635,6 +1639,40 @@ describe("WebAccessService loopback security boundary", () => {
       sourceIssues: [{ ...allowed, reasons: [REMOTE_ERROR_CODES.devinSourceBusy] }],
     });
     expect(managedPartial.json()).not.toHaveProperty("incompleteSources");
+  });
+
+  it("compresses ordinary catalogs and enforces their larger UTF-8 budget", async () => {
+    await bootstrap();
+    await pairWithCode();
+    const base = { indexEnabled: true, workspaces: [{ id: "workspace", path: dir }] };
+    const state = (text: string) => ({
+      ...base,
+      sessions: [{ id: "s", workspace_id: "workspace", agent: "codex", title: text }],
+    });
+    const headers = { "Accept-Encoding": "gzip" };
+    runtime.mockResolvedValue(state("small"));
+    const small = await http(`${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.catalog}`, { headers });
+    expect(small.headers["content-encoding"]).toBe("gzip");
+    expect(small.json().sessions[0].title).toBe("small");
+
+    const large = "錄".repeat(2 * 1024 * 1024);
+    runtime.mockResolvedValue(state(large));
+    const catalog = await http(`${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.catalog}`, { headers });
+    expect(catalog.status).toBe(200);
+    expect(catalog.headers["content-encoding"]).toBe("gzip");
+    expect(catalog.json().sessions[0].title.length).toBe(large.length);
+    expect(
+      (
+        await http(`${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.catalog}`, {
+          headers: { "Accept-Encoding": "gzip;q=0" },
+        })
+      ).headers["content-encoding"],
+    ).toBeUndefined();
+
+    runtime.mockResolvedValue(state("錄".repeat(4 * 1024 * 1024)));
+    const oversize = await http(`${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.catalog}`, { headers });
+    expect(oversize.status).toBe(413);
+    expect(oversize.json()).toEqual({ error: "response_too_large" });
   });
   it("authorizes a same-origin code immediately, persists only hashes, and revokes access", async () => {
     await bootstrap();

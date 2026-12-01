@@ -2,11 +2,46 @@ import { createConversationStore, type SessionStreamEvent } from "@agentkib/conv
 import {
   applyConversationCatalogPatch,
   conversationCatalogPatch,
+  type ConversationCatalog,
   type ConversationCatalogPatch,
   type ConversationSessionSummary,
   type Live,
   type WebClient,
 } from "@agentkib/web-client";
+
+import { useCallback, useRef, useState, type RefObject } from "react";
+import { readCatalogSnapshot } from "../../session-read-retry";
+
+/** Manual refresh and notifications share an order so stale reads cannot publish a notice. */
+export function useCatalogSnapshotRead(client: WebClient, generation: RefObject<number>) {
+  const catalogReadOrder = useRef(0);
+  const catalogReadUpdates = useRef<
+    Map<string, ConversationCatalogPatch["updates"][number]> | undefined
+  >(undefined);
+  const beginCatalogRead = useCallback(() => {
+    catalogReadUpdates.current = new Map();
+    return ++catalogReadOrder.current;
+  }, []);
+  const [catalogMeta, setCatalogMeta] = useState<
+    Partial<ConversationCatalog> & { tooLarge?: true }
+  >({});
+  const readCatalog = useCallback(
+    (order: number, visit: number) =>
+      readCatalogSnapshot(client, () => {
+        if (visit === generation.current && order === catalogReadOrder.current)
+          setCatalogMeta((value) => ({ ...value, tooLarge: true }));
+      }),
+    [client, generation],
+  );
+  return {
+    catalogMeta,
+    setCatalogMeta,
+    catalogReadOrder,
+    catalogReadUpdates,
+    beginCatalogRead,
+    readCatalog,
+  };
+}
 
 export const CATALOG_BACKGROUND_READ_MS = 3_000;
 

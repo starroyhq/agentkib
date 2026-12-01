@@ -1,5 +1,6 @@
 import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
+  catalogCopy,
   homeSessionCopy,
   IconAction,
   newSessionCopy,
@@ -27,7 +28,8 @@ import { SessionRowMenu } from "@/features/conversation/features/catalog/session
 import { Button } from "@agentkib/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@agentkib/ui/dialog";
 import { useSession } from "@/features/conversation/web-session-context";
-import { SessionPanelsContext } from "@agentkib/session-ui";
+import { presentCatalogReadError, SessionPanelsContext } from "@agentkib/session-ui";
+import { ApiError, REMOTE_ERROR_CODES } from "@agentkib/web-client";
 import { sessionDisplayState } from "@/features/conversation/web-session-display";
 import { sessionCopyForSurface } from "@/features/conversation/session-copy";
 import { webLayoutCopy } from "@agentkib/session-ui";
@@ -343,6 +345,24 @@ function WorkspaceShell() {
             )}
           </div>
         )}
+        {session.catalogMeta?.tooLarge && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 border-b px-4 py-2 text-sm"
+          >
+            <span>
+              {
+                presentCatalogReadError(
+                  new ApiError(413, REMOTE_ERROR_CODES.responseTooLarge),
+                  locale,
+                ).phrase
+              }
+            </span>
+            <Button variant="outline" size="sm" onClick={() => void refresh(true)}>
+              {catalogCopy[locale].retry}
+            </Button>
+          </div>
+        )}
         {session.catalogNotice && (
           <p role="status" className="border-b px-4 py-3 text-sm text-muted-foreground">
             {session.c.excludedSession}
@@ -380,10 +400,14 @@ function WorkspaceShell() {
             </div>
             <SessionCatalog
               historySearch={<WebHistorySearchTrigger />}
-              onRetry={() => {
-                requestReadStateRefresh(session.client, selected);
-                void refresh(true);
-              }}
+              onRetry={
+                session.catalogMeta?.tooLarge
+                  ? undefined
+                  : () => {
+                      requestReadStateRefresh(session.client, selected);
+                      void refresh(true);
+                    }
+              }
               readContext={session.client}
               pendingSessions={pendingMarks}
               sessions={sessions}

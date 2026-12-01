@@ -38,8 +38,18 @@ export const HomeViewContext = createContext<{ showAll: () => void }>({ showAll:
  * last lists stay readable, and answering and starting sessions wait.
  */
 export function SessionHome() {
-  const { t, locale, sessions, workspaces, access, indexEnabled, catalogStatus, choose, error } =
-    useSession();
+  const {
+    t,
+    locale,
+    sessions,
+    workspaces,
+    access,
+    indexEnabled,
+    catalogStatus,
+    catalogMeta,
+    choose,
+    error,
+  } = useSession();
   const attention = useHomeAttention();
   const { showAll } = use(HomeViewContext);
   // The directory sits beside a wide home and says what the home would repeat.
@@ -83,9 +93,11 @@ export function SessionHome() {
           <Placeholder label={t.loading} />
         ) : catalogStatus === "error" && !sessions.length ? (
           // A failed read is not "all caught up"; the bar above has the retry.
-          <p className="rounded-xl border border-border bg-card px-6 py-9 text-center text-sm font-semibold">
-            {catalogCopy[locale].catalogNotUpdated}
-          </p>
+          catalogMeta?.tooLarge ? null : (
+            <p className="rounded-xl border border-border bg-card px-6 py-9 text-center text-sm font-semibold">
+              {catalogCopy[locale].catalogNotUpdated}
+            </p>
+          )
         ) : (
           <HomeSessionList
             locale={locale}

@@ -11,6 +11,11 @@ import {
   type ClaudeHostState,
   type ClaudeHostWork,
 } from "../agents/claude/claude-host-state";
+import {
+  active as isPendingWork,
+  activeWorkStatuses,
+} from "../agents/claude/claude-schedule-recovery";
+import { withManagedLedgerReader } from "../managed-ledger";
 
 export type SerialQueueTarget = {
   agent: "devin" | "antigravity";
@@ -93,8 +98,26 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     reason: z.string().max(256).optional(),
   }),
 ]);
-const isPendingWork = (item: ClaudeHostWork) =>
-  ["pending", "claimed", "dispatched", "unknown"].includes(item.status);
+function activeSerialQueueKeys(dataDir: string): string[] {
+  return (
+    withManagedLedgerReader(dataDir, (db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
+        return [];
+      return db
+        .prepare(`
+      SELECT session_id FROM claude_host_states
+      WHERE session_id >= ? AND session_id < ?
+        AND CASE WHEN json_valid(record) THEN EXISTS (
+          SELECT 1 FROM json_each(record, '$.work') AS item
+          WHERE CASE WHEN item.type = 'object'
+            THEN json_extract(item.value, '$.status') IN (${activeWorkStatuses.map(() => "?").join(",")})
+          END
+        ) END`)
+        .all(KEY_PREFIX, `${KEY_PREFIX}\uffff`, ...activeWorkStatuses)
+        .map(({ session_id }) => String(session_id));
+    }) ?? []
+  );
+}
 const ready = (live: State) =>
   live.status === "idle" &&
   live.sendEnabled === true &&
@@ -132,7 +155,10 @@ export class SerialSessionQueue {
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
   ) {
-    this.#store = new ClaudeHostStateStore(dataDir, bootId, { requireQueueConfirmation: true });
+    this.#store = new ClaudeHostStateStore(dataDir, bootId, {
+      requireQueueConfirmation: true,
+      scheduleChanged: (key) => this.changed?.(key.slice(KEY_PREFIX.length, key.lastIndexOf(":"))),
+    });
   }
 
   #scope(sessionId: string): QueueScope | undefined {
@@ -164,8 +190,8 @@ export class SerialSessionQueue {
     this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
   }
 
-  #scopes(): QueueScope[] {
-    return this.#store.keysWithPrefix(KEY_PREFIX).flatMap((key) => {
+  #scopes(keys = this.#store.keysWithPrefix(KEY_PREFIX)): QueueScope[] {
+    return keys.flatMap((key) => {
       const scope = this.#scope(key.slice(KEY_PREFIX.length, key.lastIndexOf(":")));
       return scope?.key === key ? [scope] : [];
     });
@@ -328,10 +354,8 @@ export class SerialSessionQueue {
       false,
       { sessionId: scope.sessionId, executionMode: executionModes[scope.agent] },
     );
-    if (mutated && result.accepted === true) {
-      if (request.operation === "queue-pause") this.#releasePermits(scope);
-      this.changed?.(scope.sessionId);
-    }
+    if (mutated && request.operation === "queue-pause" && result.accepted === true)
+      this.#releasePermits(scope);
     return result;
   }
 
@@ -361,19 +385,18 @@ export class SerialSessionQueue {
         scope.key,
         quitting ? "restart-confirmation-required" : "authorization-changed",
       );
-      this.changed?.(scope.sessionId);
     }
   }
 
-  async scheduleList() {
+  async scheduleList(onSkipped?: () => void) {
     for (const [id, permit] of this.#permits) {
       if (permit.expiresAt >= Date.now()) continue;
       this.#releasePermit(id, permit);
     }
     const sessions = [];
-    for (const scope of this.#scopes()) {
-      if (!this.#state(scope)?.work.some(isPendingWork)) continue;
+    for (const scope of this.#scopes(activeSerialQueueKeys(this.#store.dataDir))) {
       try {
+        if (!this.#state(scope)?.work.some(isPendingWork)) continue;
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
         const next = ready(live) ? this.#store.next(scope.key) : null;
@@ -385,6 +408,7 @@ export class SerialSessionQueue {
           runtimeBootId: this.bootId,
           revision: live.revision,
           paused: state?.paused ?? false,
+          pending: state?.work.some(isPendingWork) ?? false,
           next: next
             ? {
                 itemId: next.id,
@@ -398,6 +422,7 @@ export class SerialSessionQueue {
         });
       } catch {
         // A stale or unavailable provider cannot authorize dispatch.
+        onSkipped?.();
       }
     }
     return sessions;
@@ -415,7 +440,6 @@ export class SerialSessionQueue {
       ) {
         this.#releasePermits(scope);
         this.#store.pause(scope.key, request.reason ?? "authorization-ended");
-        this.changed?.(scope.sessionId);
       }
       return { accepted: true, completed: true };
     }
@@ -521,7 +545,6 @@ export class SerialSessionQueue {
         unknown: result.accepted !== true,
       });
     }
-    this.changed?.(scope.sessionId);
     return result;
   }
 }

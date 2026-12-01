@@ -79,7 +79,7 @@ function usageLine(label: string, used: number, resetsAt: number) {
  * and the model and permission mode set on it (as AgentKib names the mode); its interactive REPL
  * answers `/usage` with the panel in `usage-panel`, or says it has no data.
  */
-function fixture() {
+function fixture(userDelegationPaused?: (sessionId: string) => boolean) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, "workspace"),
@@ -309,6 +309,18 @@ process.on("SIGHUP", () => process.exit(0));
       () => 0n,
       environment,
       (sessionId, type, payload) => events.push({ sessionId, type, payload }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        checkDeferredCodexSend: () => "revoked",
+        deferredCodexSendResult: () => undefined,
+        userDelegationPaused,
+      },
     );
     cleanups.push(() => web.closeAsync());
     return web;
@@ -1013,50 +1025,64 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
   "a Devin turn that meets the usage limit",
   { timeout: 30_000 },
   () => {
-    it("says when the limit resets, from Devin's /usage, and continues on its own after it", async () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
-      vi.spyOn(Math, "random").mockReturnValue(0);
-      const f = fixture();
-      const resetsAt = minuteAfter(60 * 60_000);
-      f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
-      f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
-      expect(await f.send("Hello")).toMatchObject({ accepted: true });
-      const { completedTurnId } = await f.ended();
-      expect(completedTurnId).toEqual(expect.any(String));
-      // Read the first completed state for this turn even if /usage has already updated the live view.
-      const firstCompleted = f.events.find(
-        ({ sessionId, type, payload }) =>
-          sessionId === f.id && type === "state" && payload.completedTurnId === completedTurnId,
-      );
-      expect(firstCompleted?.payload.usageLimit).toMatchObject({ manual: "reset-unknown" });
-      await vi.waitFor(
-        async () =>
-          expect((await f.live()).usageLimit).toEqual({
-            agent: "devin",
-            resetsAt,
-            kind: null,
-            scope: null,
-            message: DAILY_QUOTA,
-            continueAt: resetsAt + 30_000,
-            manual: null,
-            autoContinues: 0,
-          }),
-        { timeout: 15_000 },
-      );
-      expect(f.log("usage.log")).toBe("start\n");
-      expect((await f.features())["usage-limit-cancel"]).toEqual({ available: true });
-      f.turn();
-      await vi.advanceTimersByTimeAsync(resetsAt + 30_000 - Date.now() + 1_000);
-      await vi.waitFor(() => expect(f.log("prompts.log")).toContain(AUTO_CONTINUE_TEXT.devin), {
-        timeout: 10_000,
-      });
-      // The continue went through: the limit is over, also for a later run of AgentKib.
-      await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull(), {
-        timeout: 10_000,
-      });
-      expect((await f.ended()).usageLimit ?? null).toBeNull();
-      expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
-    });
+    it.each([false, true])(
+      "continues after the limit and honors a delegation pause (%s)",
+      async (pauseDelegation) => {
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        let paused = pauseDelegation;
+        const f = fixture(() => paused);
+        const resetsAt = minuteAfter(60 * 60_000);
+        f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
+        f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
+        expect(await f.send("Hello")).toMatchObject({ accepted: true });
+        const { completedTurnId } = await f.ended();
+        expect(completedTurnId).toEqual(expect.any(String));
+        // Read the first completed state for this turn even if /usage has already updated the live view.
+        const firstCompleted = f.events.find(
+          ({ sessionId, type, payload }) =>
+            sessionId === f.id && type === "state" && payload.completedTurnId === completedTurnId,
+        );
+        expect(firstCompleted?.payload.usageLimit).toMatchObject({ manual: "reset-unknown" });
+        await vi.waitFor(
+          async () =>
+            expect((await f.live()).usageLimit).toEqual({
+              agent: "devin",
+              resetsAt,
+              kind: null,
+              scope: null,
+              message: DAILY_QUOTA,
+              continueAt: resetsAt + 30_000,
+              manual: null,
+              autoContinues: 0,
+            }),
+          { timeout: 15_000 },
+        );
+        expect(f.log("usage.log")).toBe("start\n");
+        expect((await f.features())["usage-limit-cancel"]).toEqual({ available: true });
+        f.turn();
+        await vi.advanceTimersByTimeAsync(resetsAt + 30_000 - Date.now() + 1_000);
+        if (pauseDelegation) {
+          expect(f.log("prompts.log")).not.toContain(AUTO_CONTINUE_TEXT.devin);
+          expect((await f.live()).usageLimit).toMatchObject({ continueAt: resetsAt + 30_000 });
+          paused = false;
+          f.web.resumeDueUsageLimit(f.id);
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await vi.waitFor(() => expect(f.log("prompts.log")).toContain(AUTO_CONTINUE_TEXT.devin), {
+          timeout: 10_000,
+        });
+        // The continue went through: the limit is over, also for a later run of AgentKib.
+        await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull(), {
+          timeout: 10_000,
+        });
+        expect((await f.ended()).usageLimit ?? null).toBeNull();
+        expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
+      },
+    );
 
     it("gives way to the person's message, and can be turned off and on again", async () => {
       const f = fixture();

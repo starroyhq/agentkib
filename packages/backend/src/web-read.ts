@@ -211,12 +211,13 @@ export class WebReadRequests {
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
     dshProvider = new DshSessionProvider(),
-    personControlled?: (sessionId: string, operation: string) => void,
+    personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
-    >,
+    > &
+      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
   ) {
     this.#codex = new CodexSessionProvider({
@@ -236,6 +237,7 @@ export class WebReadRequests {
       observeLane: (notify) => this.#observeLane(notify),
       isShuttingDown: () => this.#shuttingDown,
       isClosing: () => this.#closing !== undefined,
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       assertOpen: () => this.#assertOpen(),
       runOperation: (run) => this.#runOperation(run),
       admitControl: (request, execute) =>
@@ -295,6 +297,7 @@ export class WebReadRequests {
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown,
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, managedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -457,6 +460,11 @@ export class WebReadRequests {
     return this.#codex.usageLimited(sessionId);
   }
 
+  resumeDueUsageLimit(sessionId: string): void {
+    this.#codex.resumeDueUsageLimit(sessionId);
+    this.#devin.resumeDueUsageLimit(sessionId);
+  }
+
   refreshWorkerUsageLimit(sessionId: string, agent: unknown) {
     return this.sessionProviders.get(agent)?.refreshWorkerUsageLimit?.(sessionId);
   }
@@ -576,8 +584,8 @@ export class WebReadRequests {
     );
   }
 
-  serialScheduleList() {
-    return this.#runOperation(() => this.#serialQueue.scheduleList());
+  serialScheduleList(onSkipped?: () => void) {
+    return this.#runOperation(() => this.#serialQueue.scheduleList(onSkipped));
   }
 
   serialSchedule(request: Record<string, unknown>) {

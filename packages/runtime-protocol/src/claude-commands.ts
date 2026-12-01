@@ -251,6 +251,26 @@ export function claudeCommandRefusal(
   return claudeCommandDecision(text, access)?.refusal ?? null;
 }
 
+function claudeInputTexts(input: unknown): string[] {
+  return typeof input === "string"
+    ? [input]
+    : Array.isArray(input)
+      ? input.flatMap((block: unknown) =>
+          block !== null &&
+          typeof block === "object" &&
+          (block as { type?: unknown }).type === "text" &&
+          typeof (block as { text?: unknown }).text === "string"
+            ? [(block as { text: string }).text]
+            : [],
+        )
+      : [];
+}
+
+/** This input can be rewritten by the CLI and is not guaranteed a native user row. */
+export function claudeInputUsesSlashCommand(input: unknown): boolean {
+  return claudeInputTexts(input).some((text) => parseClaudeSlashCommand(text) !== null);
+}
+
 /**
  * The first refusal among the text of a message: a string, or content blocks, each text block
  * checked. Which block the CLI reads a command from is not verified.
@@ -259,20 +279,7 @@ export function claudeInputCommandRefusal(
   input: unknown,
   access: ClaudeCommandAccess,
 ): ClaudeCommandRefusal | null {
-  const texts =
-    typeof input === "string"
-      ? [input]
-      : Array.isArray(input)
-        ? input.flatMap((block: unknown) =>
-            block !== null &&
-            typeof block === "object" &&
-            (block as { type?: unknown }).type === "text" &&
-            typeof (block as { text?: unknown }).text === "string"
-              ? [(block as { text: string }).text]
-              : [],
-          )
-        : [];
-  for (const text of texts) {
+  for (const text of claudeInputTexts(input)) {
     const found = claudeCommandRefusal(text, access);
     if (found) return found;
   }

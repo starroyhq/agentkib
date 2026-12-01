@@ -535,6 +535,7 @@ export interface Live extends SessionStateLiveFields {
     | "background-ended"
     | "background-limit"
     | "lead-turn-limit"
+    | "lead-user-paused"
     | typeof REMOTE_ERROR_CODES.ownerOpenedElsewhere
     | null;
   /** Ephemeral retirement event identity; a newly opened client must not replay an old notice. */
@@ -665,6 +666,8 @@ export type ControlReceipt =
         sessionId?: string;
         reconciled?: boolean;
         recovery?: "orphaned-claude-command";
+        /** Verified replacement row, or null when the preview must stop waiting for one. */
+        nativeMessageId?: string | null;
         status?: string;
         reason?: string;
         error?: string;

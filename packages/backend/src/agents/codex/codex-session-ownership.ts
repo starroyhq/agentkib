@@ -43,14 +43,21 @@ export class CodexSessionOwnership {
       // CLI installations and older desktops may not have membership metadata.
     }
   }
+  membership(id: string): "assigned" | "projectless" | undefined {
+    if (this.#assigned.has(id)) return "assigned";
+    if (this.#projectless.has(id) || this.#outputs.has(id)) return "projectless";
+  }
+
   collection(
     id: string,
     cwd: string,
     projectId: unknown,
     refreshIdentity = false,
   ): SessionCollection | null {
-    if ((typeof projectId === "string" && projectId.trim()) || this.#assigned.has(id)) return null;
-    if (this.#projectless.has(id) || this.#outputs.has(id)) return "projectless";
+    const membership = this.membership(id);
+    if ((typeof projectId === "string" && projectId.trim()) || membership === "assigned")
+      return null;
+    if (membership === "projectless") return "projectless";
     const roots = this.#unclassifiedRoots();
     const identity = refreshIdentity ? pathIdentity(cwd) : this.identity(cwd);
     if (

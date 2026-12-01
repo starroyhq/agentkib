@@ -30,6 +30,7 @@ import {
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
 import {
+  compactHeldReports,
   reportRetryDelay,
   takeHeldReports,
   type ReportDelivery,
@@ -167,6 +168,8 @@ export type Lead = {
   revision: number;
   paused: boolean;
   reason: string | null;
+  /** A person's next message resumes the pause created by Stop. */
+  resumeOnMessage?: true;
   scope: LeadScope;
   autoTurns: number;
   lanes: Lane[];
@@ -263,11 +266,8 @@ export class LeadRegistry {
       } else {
         lead.records = lead.records.slice(-MAX_RECORDS);
         lead.pendingReports ??= [];
-        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports) {
-          lead.pendingReports = lead.pendingReports.slice(-MAX_PENDING_REPORTS);
-          if (lead.pendingReportParts)
-            lead.pendingReportParts = lead.pendingReportParts.slice(-MAX_PENDING_REPORTS);
-        }
+        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
+          compactHeldReports(lead, MAX_PENDING_REPORTS);
         if (lead.pendingQuitReports && lead.pendingQuitReports.length > MAX_PENDING_REPORTS)
           lead.pendingQuitReports = lead.pendingQuitReports.slice(-MAX_PENDING_REPORTS);
         const now = Date.now();
@@ -334,6 +334,7 @@ export class LeadRegistry {
       unsupportedLanes.push(lane);
     }
     this.#restarted(lead);
+    if (!lead.paused) delete lead.resumeOnMessage;
     migrateReportDelivery(lead);
     return { lead, unsupportedLanes };
   }
@@ -353,6 +354,25 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return this.pauseReason(sessionId) === "user-paused";
+  }
+
+  /** Null means an active lead, undefined means this session has no lead record. */
+  pauseReason(sessionId: string): string | null | undefined {
+    return withManagedLedgerReader(this.dataDir, (db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get()) return;
+      const row = db
+        .prepare(`
+        SELECT CASE WHEN json_extract(record, '$.paused')
+          THEN coalesce(json_extract(record, '$.reason'), 'paused') END AS reason
+        FROM orchestration_leads WHERE session_id=?
+      `)
+        .get(sessionId) as { reason: string | null } | undefined;
+      return row;
+    })?.reason;
   }
 
   /** Every lead, with any restart migration projected without writing it back. */

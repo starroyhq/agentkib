@@ -1,0 +1,47 @@
+{
+  "managedInsertion": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "kind": "user-message",
+    "content": "Check the exit status too.",
+    "attachment_count": 0,
+    "truncated": false,
+    "clientUserMessageId": "00000000-0000-4000-8000-000000000102"
+  },
+  "terminalReceipt": {
+    "found": true,
+    "requestId": "00000000-0000-4000-8000-000000000101",
+    "sessionId": "00000000-0000-4000-8000-000000000100",
+    "executionMode": "claude-follower",
+    "operation": "send",
+    "status": "accepted",
+    "completionObserved": false,
+    "ack": {
+      "accepted": true,
+      "nativeMessageId": "00000000-0000-4000-8000-000000000005"
+    }
+  },
+  "exitedWriterReceipt": {
+    "found": true,
+    "requestId": "00000000-0000-4000-8000-000000000103",
+    "sessionId": "00000000-0000-4000-8000-000000000100",
+    "executionMode": "claude-managed",
+    "operation": "send",
+    "status": "unknown",
+    "completionObserved": false,
+    "ack": {
+      "accepted": false,
+      "recovery": "orphaned-claude-command",
+      "nativeMessageId": null
+    }
+  },
+  "pendingReceipt": {
+    "found": true,
+    "requestId": "00000000-0000-4000-8000-000000000104",
+    "sessionId": "00000000-0000-4000-8000-000000000100",
+    "executionMode": "claude-managed",
+    "operation": "send",
+    "status": "unknown",
+    "completionObserved": false,
+    "ack": null
+  }
+}

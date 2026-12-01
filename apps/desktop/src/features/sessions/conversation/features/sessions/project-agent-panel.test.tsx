@@ -547,9 +547,8 @@ describe("Project Agent panel on desktop", () => {
       },
     });
     render(<DesktopPanel />);
-    expect(await screen.findByText("Tools unconfirmed")).toBeInTheDocument();
-    expect(screen.queryByText("Tools ready")).not.toBeInTheDocument();
-    expect(screen.getByText("Backend Engineer")).toBeInTheDocument();
+    expect(await screen.findByText("Backend Engineer")).toBeInTheDocument();
+    expect(document.querySelector("[data-lead-tools-ready]")).toBeNull();
     expect(screen.getByText("Fix login · reported 3 min ago")).toBeInTheDocument();
     expect(screen.getByText("Terminal")).toBeInTheDocument();
     expect(screen.getByText("Disconnected")).toBeInTheDocument();

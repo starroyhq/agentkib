@@ -438,6 +438,7 @@ export async function requestProjectAgent(
       ...(authorizedWorkspaceIds && { authorizedWorkspaceIds }),
       ...(worker && { worker }),
       ...(editingRole && { role: body.role }),
+      ...(operation === "pause" && body.resumeOnMessage === true && { resumeOnMessage: true }),
     })
     .catch((error: unknown) => {
       const { status, code, reason } = projectAgentResponseError(error, editingRole);

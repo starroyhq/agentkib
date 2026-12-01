@@ -29,6 +29,8 @@ export interface AntigravityLocalRecord {
   updated_at: string | null;
   message_count: number | null;
   availability: "readable" | "metadata-only";
+  /** The other surface whose summary proved this record's workspace (an App migration). */
+  evidenceSurface?: AntigravityLocalSurface;
 }
 const MAX_METADATA = 2 * 1024 * 1024;
 const MAX_TOTAL = 32 * 1024 * 1024;
@@ -445,12 +447,16 @@ export class AntigravityLocalStore {
     for (const [surface, root] of roots) {
       const own = summaries.get(surface);
       const candidates = new Map(own?.records.map((value) => [value.id, value]));
+      const borrowed = new Map<string, AntigravityLocalSurface>();
       // App migrations retain IDs; only recover the other surface's known identity when its
       // trajectory also exists here. Extra orphan trajectories are never assigned a workspace.
       for (const [other, { records }] of summaries)
         if (other !== surface)
           for (const record of records)
-            if (!candidates.has(record.id)) candidates.set(record.id, record);
+            if (!candidates.has(record.id)) {
+              candidates.set(record.id, record);
+              borrowed.set(record.id, other);
+            }
       let source: ReturnType<typeof openDatabase> = null;
       let readableEntry: ReturnType<DatabaseSync["prepare"]> | undefined;
       try {
@@ -494,6 +500,7 @@ export class AntigravityLocalStore {
               surface,
               workspace: directory,
               availability: readable ? "readable" : "metadata-only",
+              ...(borrowed.has(candidate.id) && { evidenceSurface: borrowed.get(candidate.id) }),
             });
           }
         }

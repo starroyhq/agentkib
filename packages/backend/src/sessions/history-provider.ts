@@ -1,3 +1,7 @@
+import type {
+  CatalogWorkspace,
+  CodexCatalogObservationResult,
+} from "../agents/codex/catalog-observation";
 import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-protocol";
 import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
@@ -41,7 +45,8 @@ export interface SessionListingIssue {
 }
 
 type Awaitable<T> = T | Promise<T>;
-type SessionIdentity = Pick<SessionStore, "get" | "id">;
+type SessionIdentity = Pick<SessionStore, "get" | "id"> &
+  Partial<Pick<SessionStore, "nativeRefHint">>;
 export type HistorySummary = NonNullable<ReturnType<SessionIdentity["get"]>>;
 
 export type HistorySource = {
@@ -88,12 +93,20 @@ type NativeSubagentRead = HistorySource & {
 export type SessionHistoryProvider = {
   list(workspace: string, matches?: (nativeRef: string) => boolean): Awaitable<NativeListing>;
   catalogListing?(paths?: readonly string[]): Awaitable<NativeCatalogListing>;
+  observeCatalog?(
+    generation: string,
+    workspaces: CatalogWorkspace[],
+    sweep: boolean,
+  ): Promise<CodexCatalogObservationResult>;
   listCollection?(
     collection: SessionCollection,
     matches?: (nativeRef: string) => boolean,
   ): NativeListing;
-  resolve?(id: string, workspace: string): HistorySource | undefined;
-  resolveCollection?(id: string, collection: SessionCollection): HistorySource | undefined;
+  resolve?(id: string, workspace: string): Awaitable<HistorySource | undefined>;
+  resolveCollection?(
+    id: string,
+    collection: SessionCollection,
+  ): Awaitable<HistorySource | undefined>;
   events(input: HistoryEventRead): Awaitable<ConversationEventPage>;
   image?(input: HistoryImageRead): Awaitable<{ mimeType: string; base64: string }>;
   document?(input: HistoryDocumentRead): Awaitable<SessionDocument>;
@@ -131,6 +144,7 @@ export type SessionHistoryContext = {
   paging: SessionPaging;
   imageScope(native: NativeSession, workspace: string): string;
   resolveSession(sessionId: string): Promise<HistorySource>;
+  codexRefHint?(id: string): Promise<string | undefined>;
   verifiedCodexControlDirectory(nativeRef: string): { id: string; cwd: string } | undefined;
   verifiedCodexSubagentParent(
     sessionId: string,

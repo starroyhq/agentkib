@@ -269,6 +269,7 @@ import { haltOwnTurns } from "./lead-turn-origin";
 
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
+import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 
 const directMethodSignal = new AbortController().signal;
 
@@ -3701,6 +3702,7 @@ export class TypeScriptBackend {
       this.#sessionStream?.publish(sessionId, type, payload, live, undefined, true);
       return;
     }
+    if (schedulesMayBeReady(type, payload, live)) this.notify(SCHEDULE_CHANGED, {});
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);

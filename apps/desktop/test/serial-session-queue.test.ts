@@ -1,5 +1,6 @@
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -93,6 +94,23 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled text for Devin and Antigravity", () => {
+  it("filters 100 settled queues before projecting any sessions", async () => {
+    const f = await fixture();
+    const store = new ClaudeHostStateStore(f.directory, "boot");
+    const target = { agent: "devin", workspaceId: "workspace", nativeId: "native" } as const;
+    const identity = createHash("sha256")
+      .update(JSON.stringify(Object.values(target)))
+      .digest("hex");
+    for (let index = 0; index < 100; index++)
+      store.update(`serial-session-queue:${index}:${identity}`, () => undefined);
+    const resolve = vi.fn(() => target);
+    const live = vi.fn(async () => ({}));
+    const queues = new SerialSessionQueue(f.directory, "boot", resolve, live, f.send);
+    expect(await queues.scheduleList()).toEqual([]);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(live).not.toHaveBeenCalled();
+  });
+
   it("maps a native start back to the original queue request after the send receipt", async () => {
     const f = await fixture();
     const requestId = randomUUID();

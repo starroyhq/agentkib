@@ -362,6 +362,7 @@ export function claudeScheduleListEntry(
     ownershipBlocked: Boolean(live.ownershipReason),
     scheduleRevision: host.revision,
     paused: host.paused && !next,
+    pending: host.work.some(active),
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
     continueAt:

@@ -2592,6 +2592,8 @@ export class ClaudeManagedReadOwner {
     }
     const currentLive = await this.#live(id, true);
     this.#publishConversationEvent?.(id, "state", currentLive, currentLive);
+    if (["queue-add", "queue-resume", "goal-resume", "usage-limit-continue"].includes(operation))
+      this.#publishConversationEvent?.(id, "invalidate", { domains: ["queue"] });
     if (operation === "rename") this.#catalogChanged?.();
     return result;
   }
@@ -2636,7 +2638,8 @@ export class ClaudeManagedReadOwner {
           !this.continuation.quitContinuationPending?.(record.id)
             ? this.#hostState.next(record.id)
             : null;
-        const live = await this.#live(record.id, true);
+        // Without a dispatch candidate the host does not consume its revision.
+        const live = next ? await this.#live(record.id, true) : before;
         const host = this.#hostState.read(record.id);
         sessions.push(claudeScheduleListEntry(record, live, host, next));
       } catch {
@@ -4722,7 +4725,9 @@ export class ClaudeManagedReadOwner {
   /** Returns whether it joined a report still waiting, so that no new turn is needed. */
   queueReport(id: string, deviceId: string, text: string, reportId?: string): boolean {
     if (!this.hasManagedSession(id)) throw new LeadReportNotDispatched("session-unavailable");
-    return this.#hostState.addReport(id, deviceId, text, reportId);
+    const merged = this.#hostState.addReport(id, deviceId, text, reportId);
+    this.#publishConversationEvent?.(id, "invalidate", { domains: ["queue"] });
+    return merged;
   }
 
   /** Reports waiting to start a turn of this session, or starting it now (read only). */

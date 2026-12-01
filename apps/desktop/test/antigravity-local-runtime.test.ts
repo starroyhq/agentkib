@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node
 import os from "node:os";
 import path from "node:path";
 import * as http from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import {
   AntigravityHistory,
@@ -153,38 +154,91 @@ describe("Antigravity native read-only history", () => {
     dispose.push(() => rmSync(home, { recursive: true, force: true }));
     expect(new AntigravityLocalRuntime({ HOME: home }).available("app")).toBe(false);
   });
-  it("sends no request to the App's local service when browsing by default (U150)", async () => {
+  /** An App history on disk for [workspace]; a body makes it readable, otherwise title only. */
+  function localApp(home: string, workspace: string, body?: string) {
+    const root = path.join(home, ".gemini/antigravity");
+    mkdirSync(path.join(root, "conversations"), { recursive: true });
+    writeFileSync(path.join(root, `conversations/${id}.pb`), Buffer.from([10, 255, 14]));
+    const db = new DatabaseSync(path.join(root, "conversation_summaries.db"));
+    try {
+      db.exec(`CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,workspace_uris TEXT,last_modified_time TEXT,raw_summary BLOB);
+ CREATE TABLE conversations_fts(conversation_id TEXT,chunk_index INTEGER,chunk_first_step INTEGER,chunk_last_step INTEGER,user_body TEXT,agent_body TEXT,user_step_byte_offsets BLOB,agent_step_byte_offsets BLOB);`);
+      db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,NULL)").run(
+        id,
+        "Local title",
+        JSON.stringify([pathToFileURL(workspace).href]),
+        "2026-11-10T00:00:00Z",
+      );
+      if (body)
+        db.prepare("INSERT INTO conversations_fts VALUES(?,0,0,1,?,?,?,?)").run(
+          id,
+          body,
+          "Local reply",
+          Buffer.from(JSON.stringify([[0, 0]])),
+          Buffer.from(JSON.stringify([[1, 0]])),
+        );
+    } finally {
+      db.close();
+    }
+  }
+  async function packedHistory(env: NodeJS.ProcessEnv, body?: string) {
     let requests = 0;
-    const f = await fixture((_req, res) => {
+    const f = await fixture((req, res) => {
       requests++;
-      res.end(JSON.stringify({ trajectorySummaries: {}, steps: [] }));
+      res.end(
+        JSON.stringify(
+          req.url?.endsWith("GetAllCascadeTrajectories") ? { trajectorySummaries: {} } : { steps },
+        ),
+      );
     });
     const workspace = path.join(f.home, "workspace");
     mkdirSync(workspace);
+    localApp(f.home, workspace, body);
     const history = new AntigravityHistory(
-      { HOME: f.home },
+      { HOME: f.home, ...env },
       { workerFilename: path.resolve("dist-electron/backend-antigravity-history.cjs") },
     );
-    try {
-      await history.list(workspace);
-      await history
-        .readDocument(
-          antigravityLocalRef("app", id),
-          {
-            workspace_id: "fixture",
-            agent: "antigravity",
-            title: "Fixture",
-            created_at: null,
-            updated_at: null,
-            git_branch: null,
-          },
-          workspace,
-        )
-        .catch(() => undefined);
-      expect(requests).toBe(0);
-    } finally {
-      await history.close();
-    }
+    dispose.push(() => history.close());
+    return { history, workspace, requests: () => requests };
+  }
+  const source = {
+    workspace_id: "fixture",
+    agent: "antigravity",
+    title: "Fixture",
+    created_at: null,
+    updated_at: null,
+    git_branch: null,
+  };
+
+  it("browses and reads local history through the packaged worker with no request to the App's local service (U150)", async () => {
+    const { history, workspace, requests } = await packedHistory({}, "Local question");
+    const ref = antigravityLocalRef("app", id);
+    expect((await history.list(workspace)).sessions).toMatchObject([
+      { native_ref: ref, title: "Local title", availability: "readable" },
+    ]);
+    const document = await history.readDocument(ref, source, workspace);
+    expect(JSON.stringify(document)).toContain("Local question");
+    expect(requests()).toBe(0);
+  });
+  it("reads a title-only local session as an empty page through the packaged worker without any request", async () => {
+    const { history, workspace, requests } = await packedHistory({});
+    const ref = antigravityLocalRef("app", id);
+    expect((await history.list(workspace)).sessions).toMatchObject([
+      { native_ref: ref, title: "Local title", availability: "metadata-only" },
+    ]);
+    await expect(history.readEvents(ref, null, 20, workspace)).resolves.toMatchObject({
+      events: [],
+      next_cursor: null,
+    });
+    expect(requests()).toBe(0);
+  });
+  it("still asks the App's local service through the packaged worker once the internal switch is on", async () => {
+    const { history, workspace, requests } = await packedHistory(
+      { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+      "Local question",
+    );
+    await history.list(workspace);
+    expect(requests()).toBeGreaterThan(0);
   });
   it.skipIf(!setGlobalProxyFromEnv)(
     "connects directly to the native daemon even when Node has an HTTP proxy",

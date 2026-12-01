@@ -183,7 +183,11 @@ export function MessageActions({
       className={`mt-1 flex h-6 w-fit max-w-full items-center gap-1.5 text-xs text-muted-foreground ${!isAssistant && !visibleReceipt && !recover ? revealUserActions : ""} ${align === "end" ? "ml-auto" : ""} ${!time && !hasText ? "absolute top-full right-0 mt-0" : ""}`}
     >
       {visibleReceipt && (
-        <span role="status" data-message-receipt-status className="whitespace-nowrap">
+        <span
+          role="status"
+          data-message-receipt-status
+          className={`whitespace-nowrap ${visibleReceipt === "sending" && align === "end" ? "order-last" : ""}`}
+        >
           {visibleReceipt === "sending" ? (
             <LoaderCircle className="size-3 animate-spin" aria-label={words.sending} />
           ) : (

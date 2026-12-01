@@ -313,8 +313,8 @@ export class TypeScriptBackend {
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged(reason: CatalogInvalidationReason, full = true) {
     recordCatalogInvalidation(reason, full ? "full" : "reconcile");
-    this.#catalogRead.invalidate();
-    this.#sessionStream?.invalidateCatalog(full);
+    if (reason !== "read-state") this.#catalogRead.invalidate();
+    this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
   #readStates?: ConversationReadStates;

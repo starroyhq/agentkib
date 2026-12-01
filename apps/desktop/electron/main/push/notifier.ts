@@ -18,7 +18,7 @@ import {
 import type { PushSendInput, PushSendResult } from "../web/relay/manager";
 import {
   NotificationActivityWork,
-  notificationActivitySessions,
+  notificationActivityGroups,
   type NotificationActivityObservation,
 } from "./activity";
 import { sealPushEnvelope } from "./envelope";
@@ -335,12 +335,8 @@ export class PushNotifier {
     this.#sessions = sessions;
     this.#sessionsById = new Map(sessions.map((session) => [session.id, session]));
     const groups = homeSessionGroups(sessions, { recent: 0 });
-    const activityGroups = {
-      ...groups,
-      running: groups.running.filter(({ session }) => session.orchestration?.role !== "worker"),
-      needsYou: groups.needsYou.filter(({ session }) => session.orchestration?.role !== "worker"),
-    };
-    this.#activityWork.observe(notificationActivitySessions(sessions), activityGroups, now);
+    const activityGroups = notificationActivityGroups(groups, sessions);
+    this.#activityWork.observe(sessions, activityGroups, now);
     const next = notificationStates(groups);
     if (this.#known) {
       for (const [id, state] of next) {

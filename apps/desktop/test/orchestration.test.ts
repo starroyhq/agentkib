@@ -4,6 +4,15 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
+const sleep = vi.hoisted(() => ({ suspendedMs: (_since: number) => 0 }));
+vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../../packages/backend/src/local-runtime-activity")
+  >()),
+  localRuntimeSuspendedMs: (since: number) => sleep.suspendedMs(since),
+}));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -1725,6 +1734,34 @@ describe("Project Agent supervision", () => {
     expect((await read()).noProgressForMs).toBe(0);
     vi.setSystemTime(now + 4_140_002);
     await resumed.catchUp();
+    expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
+  });
+
+  it("does not count computer sleep as time without progress", async () => {
+    const { delivered, lives, tick } = await supervised({ scope: { stallMinutes: 3 } });
+    const active = { status: "running", turnId: "asleep", workerProgress: "1", commands: [] };
+    lives.set(WORKER, active);
+    try {
+      await tick(0);
+      // Awake for 170 seconds, then asleep for two hours.
+      await tick(170_000);
+      sleep.suspendedMs = (since) => (since <= now + 170_000 ? 7_200_000 : 0);
+      await tick(170_000 + 7_200_000);
+      expect(delivered).toEqual([]);
+      // Awake again, the time before sleeping still counts: 170 s + 190 s passes the
+      // 2 × 3-minute delivery point, while 190 s alone would not.
+      await tick(170_000 + 7_200_000 + 190_001);
+      expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
+
+  it("still reports two hours awake without progress", async () => {
+    const { delivered, lives, tick } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "awake", workerProgress: "1", commands: [] });
+    await tick(0);
+    await tick(7_200_000);
     expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
   });
 

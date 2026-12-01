@@ -50,6 +50,17 @@ export type ConversationCompactionTrigger =
 
 export const PROJECT_AGENT_MAX_WORKERS = 10;
 export const SESSION_EVENT_NOTIFICATION = "sessions.event" as const;
+export const SCHEDULE_CHANGED = "schedule.changed";
+export function schedulesMayBeReady(
+  type: string,
+  payload: Record<string, unknown>,
+  live?: Record<string, unknown>,
+): boolean {
+  return (
+    (type === "state" && (live ?? payload).status === "idle") ||
+    (type === "invalidate" && Array.isArray(payload.domains) && payload.domains.includes("queue"))
+  );
+}
 export const RUNTIME_METHODS = {
   sessionsSubscribe: "sessions.subscribe",
   sessionsUnsubscribe: "sessions.unsubscribe",

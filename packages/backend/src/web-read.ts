@@ -576,8 +576,8 @@ export class WebReadRequests {
     );
   }
 
-  serialScheduleList() {
-    return this.#runOperation(() => this.#serialQueue.scheduleList());
+  serialScheduleList(onSkipped?: () => void) {
+    return this.#runOperation(() => this.#serialQueue.scheduleList(onSkipped));
   }
 
   serialSchedule(request: Record<string, unknown>) {

@@ -443,6 +443,7 @@ export class ClaudeManagedReadOwner {
   ) {
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
       quitContinuationPending: continuation.quitContinuationPending,
+      scheduleChanged: (id) => publishers?.publish(id, "invalidate", { domains: ["queue"] }),
     });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
@@ -2612,6 +2613,7 @@ export class ClaudeManagedReadOwner {
     const requested = id ? this.#load(id) : null;
     const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
+    let skipped = false;
     for (const candidate of candidates) {
       try {
         const record = requested ?? this.#load(candidate);
@@ -2619,7 +2621,10 @@ export class ClaudeManagedReadOwner {
         this.#validate(record);
         if (!this.#ownerLocks.has(record.id)) {
           const release = this.#tryLock(record.id);
-          if (!release) continue;
+          if (!release) {
+            skipped = true;
+            continue;
+          }
           this.#ownerLocks.set(record.id, release);
         }
         let before = await this.#live(record.id, true);
@@ -2643,14 +2648,15 @@ export class ClaudeManagedReadOwner {
           !this.continuation.quitContinuationPending?.(record.id)
             ? this.#hostState.next(record.id)
             : null;
-        const live = await this.#live(record.id, true);
+        // Without a dispatch candidate the host does not consume its revision.
+        const live = next ? await this.#live(record.id, true) : before;
         const host = this.#hostState.read(record.id);
         sessions.push(claudeScheduleListEntry(record, live, host, next));
       } catch {
-        /* Invalid or concurrently owned sessions are never scheduled. */
+        skipped = true;
       }
     }
-    return { sessions };
+    return { sessions, ...(skipped && { skipped }) };
   }
 
   /**

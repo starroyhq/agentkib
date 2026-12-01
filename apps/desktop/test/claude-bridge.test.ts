@@ -55,6 +55,7 @@ import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import {
   bindWorkerReportMessage,
@@ -2490,6 +2491,78 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     await expect(f.bridge.request(f.control())).rejects.toThrow("session-busy");
     await f.manage("bridge-disconnect");
     expect(await first).toMatchObject({ controlOutcome: "not-dispatched" });
+  });
+  it("fences a stopped Lead's bridge command before handing it to the plugin", async () => {
+    const f = await fixture();
+    const leadId = randomUUID();
+    const laneId = randomUUID();
+    const registry = new LeadRegistry(f.options.dataDir, f.options.bootId);
+    registry.create({
+      sessionId: leadId,
+      deviceId: "browser-a",
+      createdAt: new Date().toISOString(),
+      paused: false,
+      reason: null,
+      scope: { workspaceIds: [f.target.workspaceId], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+    });
+    registry.registerWorkers(
+      leadId,
+      () => [
+        {
+          id: laneId,
+          name: "worker-1",
+          sessionId: f.target.sessionId,
+          agent: "claude-code",
+          workspaceId: f.target.workspaceId,
+          policyId: null,
+          title: null,
+          createdAt: new Date().toISOString(),
+          reportedTurns: [],
+          lastReport: null,
+        },
+      ],
+      null,
+    );
+    const pause = (paused: boolean) =>
+      registry.update(leadId, (lead) => {
+        lead.paused = paused;
+        lead.reason = paused ? "user-paused" : null;
+      });
+    const input = f.control();
+    registry.rememberWorkerTask(leadId, laneId, input.requestId);
+    const delegated = claudeWorkerControlInput(input);
+    const pending = f.bridge.request(delegated);
+    await expect(f.bridge.request(f.control())).rejects.toThrow("session-busy");
+    pause(true);
+    expect((await f.poll()).body.commands).toEqual([]);
+    const refused = { controlOutcome: "not-dispatched", reason: "delegation-paused" };
+    expect(await pending).toMatchObject(refused);
+    expect(await f.bridge.request(delegated)).toMatchObject(refused);
+
+    const personal = f.bridge.request(f.control());
+    const [command] = (await f.poll()).body.commands;
+    await f.post("/v1/results", { commandId: command.commandId, status: "rejected", revision: 0 });
+    expect(await personal).toMatchObject({ controlOutcome: "not-dispatched" });
+
+    pause(false);
+    const next = f.control();
+    registry.rememberWorkerTask(leadId, laneId, next.requestId);
+    const offered = f.bridge.request(claudeWorkerControlInput(next));
+    const [sent] = (await f.poll()).body.commands;
+    pause(true);
+    const turnId = randomUUID();
+    await f.events({ type: "turn-start", turnId, revision: 1 });
+    expect(
+      (
+        await f.post("/v1/results", {
+          commandId: sent.commandId,
+          status: "accepted",
+          revision: 1,
+          turnId,
+        })
+      ).status,
+    ).toBe(200);
+    expect(await offered).toMatchObject({ controlOutcome: "accepted" });
   });
   it("keeps the original receipt unknown across restart and admits independent input when idle", async () => {
     const f = await fixture();

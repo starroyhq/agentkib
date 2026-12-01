@@ -53,7 +53,8 @@ import {
   assertClaudeHostControlInput,
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
-  claudeWorkerQueueBlocked,
+  claudeWorkerQueueRefusal,
+  claudeNativeDispatch,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
 import {
@@ -1228,10 +1229,10 @@ export class ClaudeManagedReadOwner {
     this.#save(record);
     let dispatched = false;
     let nativeAccepted = false;
-    const dispatchInput = () => {
+    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
       receipt.dispatch();
       dispatched = true;
-    };
+    });
     let runner = existingRunner;
     if (!runner) {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
@@ -2390,7 +2391,7 @@ export class ClaudeManagedReadOwner {
       id,
       value,
       record.workspaceId,
-      (host) => {
+      (host, database) => {
         switch (operation) {
           case "settings":
             if (stageSettings) assertStagedSettingsRevision(state, host, resumeNativeDefaults);
@@ -2418,13 +2419,8 @@ export class ClaudeManagedReadOwner {
               forkSourceSessionId: record.nativeId,
             };
           case "queue-add": {
-            if (claudeWorkerQueueBlocked(value, host))
-              return {
-                accepted: false,
-                completed: false,
-                controlOutcome: "not-dispatched",
-                reason: REMOTE_ERROR_CODES.workerQueuePaused,
-              };
+            const refusal = claudeWorkerQueueRefusal(value, host, database, id);
+            if (refusal) return refusal;
             if (
               host.work.filter((work) =>
                 ["pending", "claimed", "dispatched", "unknown"].includes(work.status),

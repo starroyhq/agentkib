@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -54,6 +55,100 @@ async function fixture() {
   const store = new ClaudeHostStateStore(directory, randomUUID());
   return { directory, sessionId, store };
 }
+
+it("holds only the stopped Lead's hosted queue items and checks again before dispatch", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const leadId = randomUUID();
+  const laneId = randomUUID();
+  const registry = new LeadRegistry(directory, store.bootId);
+  registry.create({
+    sessionId: leadId,
+    deviceId: "device-a",
+    createdAt: new Date().toISOString(),
+    paused: false,
+    reason: null,
+    scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+  });
+  registry.registerWorkers(
+    leadId,
+    () => [
+      {
+        id: laneId,
+        sessionId,
+        name: "worker-1",
+        agent: "claude-code",
+        workspaceId: "workspace",
+        policyId: null,
+        title: null,
+        createdAt: new Date().toISOString(),
+        reportedTurns: [],
+        lastReport: null,
+      },
+    ],
+    null,
+  );
+  const first = queued({ originRequestId: randomUUID() });
+  const second = queued({ originRequestId: randomUUID() });
+  const personal = queued({ originRequestId: randomUUID() });
+  const delegation = (paused: boolean) =>
+    registry.update(leadId, (lead) => {
+      lead.paused = paused;
+      lead.reason = paused ? "user-paused" : null;
+    });
+  const enqueue = (item: ClaudeHostWork) => {
+    const requestId = item.originRequestId!;
+    registry.rememberWorkerTask(leadId, laneId, requestId);
+    store.command(
+      sessionId,
+      { operation: "queue-add", requestId, deviceId: "device-a" },
+      "workspace",
+      (state) => {
+        state.work.push(item);
+        return { queuedSubmission: { id: item.id, requestId: item.requestId } };
+      },
+    );
+  };
+  enqueue(first);
+  enqueue(second);
+  store.update(sessionId, (state) => state.work.push(personal));
+  const edited = randomUUID();
+  store.command(
+    sessionId,
+    { operation: "queue-update", requestId: edited, deviceId: "device-a" },
+    "workspace",
+    (state) => {
+      state.work[1]!.originRequestId = edited;
+      state.work[1]!.input = "Edited Worker task";
+      return {};
+    },
+  );
+  expect(store.next(sessionId)?.id).toBe(first.id);
+  store.claim(sessionId, first.id, first.deviceId);
+  delegation(true);
+  expect(() => store.dispatched(sessionId, first.id)).toThrow("schedule-paused");
+  store.releaseClaim(sessionId, first.id);
+  expect(() => store.claim(sessionId, second.id, second.deviceId)).toThrow("schedule-paused");
+
+  // A reboot while paused keeps the durable task origins and the original order.
+  const reopened = new ClaudeHostStateStore(directory, "replacement-boot");
+  expect(reopened.next(sessionId)?.id).toBe(personal.id);
+  reopened.claim(sessionId, personal.id, personal.deviceId);
+  reopened.dispatched(sessionId, personal.id);
+  reopened.complete(sessionId, personal.requestId, { success: true, usage: null });
+  expect(reopened.next(sessionId)).toBeNull();
+  expect(reopened.read(sessionId).work.map(({ id, status }) => [id, status])).toEqual([
+    [first.id, "pending"],
+    [second.id, "pending"],
+    [personal.id, "succeeded"],
+  ]);
+  delegation(false);
+  expect(dispatch(reopened, sessionId).id).toBe(first.id);
+  reopened.complete(sessionId, first.requestId, { success: true, usage: null });
+  expect(dispatch(reopened, sessionId)).toMatchObject({
+    id: second.id,
+    input: "Edited Worker task",
+  });
+});
 
 it.each([false, true])(
   "keeps handback separate from a queue pause (queued=%s)",

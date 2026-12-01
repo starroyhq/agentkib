@@ -6,6 +6,7 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   needsDurableReceipt,
+  parseClaudeSlashCommand,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
@@ -566,6 +567,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
               .reverse(),
           }
         : undefined;
+    // Claude can rewrite a native slash command and assign a different UUID.
+    const canRetainPreview = prompt !== undefined || !parseClaudeSlashCommand(text);
     const detachInput = !!identifiedPreview;
     const submittedDraftVersion = sendDraftVersion.current;
     const setDraftText = (value: string) => {
@@ -609,7 +612,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       };
     function showPendingSend() {
       const projected = previewForRequest(true);
-      if (scope && projected) sendPreviews.put(scope, id, projected);
+      if (scope && projected && canRetainPreview) sendPreviews.put(scope, id, projected);
       if (preview) setPendingSend({ sessionId: id, ...(projected ?? preview) });
     }
     showPendingSend();
@@ -811,7 +814,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         finishPending();
       }
       const acceptedPreview = previewForRequest(false);
-      if (scope && acceptedPreview) sendPreviews.put(scope, id, acceptedPreview);
+      if (scope && acceptedPreview && canRetainPreview)
+        sendPreviews.put(scope, id, acceptedPreview);
       if (g !== generation.current) return;
       // An accepted queue entry owns no native turn yet. The current owner may run its own turns.
       receipt.current =
@@ -847,7 +851,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       if (refused) sendPreviews.drop(requestId);
       else {
         const uncertainPreview = previewForRequest(false);
-        if (scope && uncertainPreview) sendPreviews.put(scope, id, uncertainPreview);
+        if (scope && uncertainPreview && canRetainPreview)
+          sendPreviews.put(scope, id, uncertainPreview);
       }
       if (scope && refused) {
         try {

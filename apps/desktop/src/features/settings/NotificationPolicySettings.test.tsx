@@ -35,6 +35,7 @@ function fixture({
   relayPhase = "ready",
   withWebApi = true,
   failRead = false,
+  beforePhoneRead,
   failWrite = false,
   permissionAfterRequest = "authorized",
   platform,
@@ -50,6 +51,7 @@ function fixture({
   relayPhase?: "disabled" | "ready" | "offline";
   withWebApi?: boolean;
   failRead?: boolean;
+  beforePhoneRead?: Promise<void>;
   failWrite?: boolean;
   permissionAfterRequest?: DesktopNotificationPermission;
   platform?: NodeJS.Platform;
@@ -109,25 +111,28 @@ function fixture({
     calls.push("openSettings");
   });
 
-  const webRequest = vi.fn(async () => ({
-    running: phoneRunning,
-    config: {
-      enabled: phoneRunning,
-      port: 3000,
-      externalOrigin: "",
-      experimentalEnabled: false,
-    },
-    localUrl: "http://127.0.0.1:3000",
-    experimentalAvailable: false,
-    pending: [],
-    devices: Array.from({ length: phoneDevices }, (_, index) => ({
-      id: `phone-${index + 1}`,
-      name: `Phone ${index + 1}`,
-      createdAt: 1,
-      lastSeenAt: 1,
-    })),
-    relay: { phase: relayPhase },
-  }));
+  const webRequest = vi.fn(async () => {
+    if (beforePhoneRead) await beforePhoneRead;
+    return {
+      running: phoneRunning,
+      config: {
+        enabled: phoneRunning,
+        port: 3000,
+        externalOrigin: "",
+        experimentalEnabled: false,
+      },
+      localUrl: "http://127.0.0.1:3000",
+      experimentalAvailable: false,
+      pending: [],
+      devices: Array.from({ length: phoneDevices }, (_, index) => ({
+        id: `phone-${index + 1}`,
+        name: `Phone ${index + 1}`,
+        createdAt: 1,
+        lastSeenAt: 1,
+      })),
+      relay: { phase: relayPhase },
+    };
+  });
 
   vi.stubGlobal("agentkibDesktop", {
     ...window.agentkibDesktop,
@@ -365,6 +370,34 @@ describe("desktop notification settings", () => {
     },
   );
 
+  it.each(["visible", "hidden"] as const)(
+    "reads back a denial that arrived before the permission subscription (%s)",
+    async (visibility) => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue(visibility);
+      const phoneRead = deferred<void>();
+      const { status, replaceState, emitPermissionChanged } = fixture({
+        permission: "authorized",
+        desktopEnabled: true,
+        beforePhoneRead: phoneRead.promise,
+      });
+      await waitFor(() => expect(status).toHaveBeenCalledOnce());
+      expect((await status.mock.results[0]!.value).permission).toBe("authorized");
+
+      replaceState({ permission: "denied" });
+      fireEvent(window, new Event("focus"));
+      act(emitPermissionChanged);
+      expect(status).toHaveBeenCalledOnce();
+      await act(async () => phoneRead.resolve());
+
+      const desktopSwitch = await screen.findByRole("switch", {
+        name: "Allow desktop notifications",
+      });
+      await screen.findByRole("button", { name: "Open System Settings" });
+      expect(desktopSwitch.getAttribute("aria-checked")).toBe("false");
+      expect(status).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("keeps a newer foreground denial when an older permission event finishes last", async () => {
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const { waitForPermissionSubscription, emitPermissionChanged, replaceState, status } = fixture({
@@ -375,10 +408,13 @@ describe("desktop notification settings", () => {
     });
     await waitForPermissionSubscription();
     const before = await status.mock.results[0]!.value;
+    expect(status).toHaveBeenCalledTimes(2);
+    fireEvent(window, new Event("focus"));
+    expect(status).toHaveBeenCalledTimes(2);
     const older = deferred<DesktopNotificationSettings>();
     status.mockReturnValueOnce(older.promise);
     act(emitPermissionChanged);
-    expect(status).toHaveBeenCalledTimes(2);
+    expect(status).toHaveBeenCalledTimes(3);
     replaceState({ permission: "denied" });
     visibility.mockReturnValue("visible");
     fireEvent(window, new Event("focus"));

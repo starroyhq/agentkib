@@ -173,15 +173,21 @@ export class SessionStore {
       ? this.list(workspaceId)
       : this.status(workspaceId);
   }
-  list(id: string) {
+  list(id: string, ids?: readonly string[]) {
     const table = sessionTable(id);
-    return this.sql
-      .rows(
-        `SELECT ${columns} FROM ${table} WHERE workspace_id=? AND ${visibleClassification(table)}
-         ORDER BY COALESCE(updated_at,created_at) DESC,id DESC`,
-        id,
-      )
-      .map(sessionRow);
+    const rows = ids
+      ? this.sql.rows(
+          `SELECT session.* FROM json_each(?) ids CROSS JOIN ${table} session
+           ON session.id=ids.value WHERE session.workspace_id=? AND ${visibleClassification("session")}`,
+          JSON.stringify(ids),
+          id,
+        )
+      : this.sql.rows(
+          `SELECT ${columns} FROM ${table} WHERE workspace_id=? AND ${visibleClassification(table)}
+           ORDER BY COALESCE(updated_at,created_at) DESC,id DESC`,
+          id,
+        );
+    return rows.map(sessionRow);
   }
   registeredCatalogScope(id: string) {
     const row = this.sql.one(
@@ -208,6 +214,21 @@ export class SessionStore {
       workspace,
     );
     if (typeof row?.id === "string") return row.id;
+  }
+  catalogScopes(agent: Agent, ids: readonly string[]): string[] {
+    const wanted = JSON.stringify(ids);
+    return this.sql
+      .rows(
+        `SELECT workspace_id FROM conversation_sessions
+           WHERE id IN (SELECT value FROM json_each(?)) AND agent=?
+         UNION SELECT workspace_id FROM conversation_collection_sessions
+           WHERE id IN (SELECT value FROM json_each(?)) AND agent=?`,
+        wanted,
+        agent,
+        wanted,
+        agent,
+      )
+      .map(({ workspace_id }) => String(workspace_id));
   }
   catalogCollections(agent: Agent): SessionCollection[] {
     return this.sql
@@ -389,6 +410,7 @@ export class SessionStore {
     normalizedOwner?: SessionOwner,
     retainedMetadataIds: readonly string[] = [],
     nativeRefs?: readonly string[],
+    catalogNestedWorkspaces?: readonly string[],
   ): void {
     if (!supported.includes(agent))
       throw new Error("Conversation indexing is not supported for this Agent");
@@ -423,7 +445,9 @@ export class SessionStore {
         : { id: workspace, aliases: [] };
       // The deepest registered workspace owns a session. An enclosing workspace (such as the
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
-      const nested = JSON.stringify(collection ? [] : this.#nestedWorkspaces(workspace, owner));
+      const nested = JSON.stringify(
+        collection ? [] : (catalogNestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner)),
+      );
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
       const priorActivity = observers.length
         ? new Map(
@@ -583,7 +607,19 @@ export class SessionStore {
           agent,
         )?.count,
       );
-      if (nativeRefs)
+      if (nativeRefs && catalogNestedWorkspaces)
+        this.sql.run(
+          `INSERT INTO ${status}(workspace_id,agent,session_count,last_attempt_at,last_success_at,error_key,error_detail)
+           VALUES (?,?,?,?,?,NULL,NULL) ON CONFLICT(workspace_id,agent) DO UPDATE SET
+           session_count=excluded.session_count,last_attempt_at=excluded.last_attempt_at,
+           last_success_at=excluded.last_success_at,error_key=NULL,error_detail=NULL`,
+          workspace,
+          agent,
+          count,
+          indexed,
+          indexed,
+        );
+      else if (nativeRefs)
         this.sql.run(
           `UPDATE ${status} SET session_count=? WHERE workspace_id=? AND agent=?`,
           count,

@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import {
+  CODEX_CATALOG_SWEEP_INTERVAL_MS,
+  type CodexCatalogObservationResult,
+} from "./agents/codex/catalog-observation";
 import { z } from "zod";
 import {
   isCatalogSourceReason,
@@ -70,10 +75,16 @@ export class SessionIndex {
   #observations = new Map<SessionAgent, Set<string> | null>();
   #observing = false;
   #observationCooldown?: ReturnType<typeof setTimeout>;
+  #sweepTimer?: ReturnType<typeof setInterval>;
+  #sweepPending = new Set<SessionAgent>();
+  #observationGeneration = randomUUID();
+  #sweepAgents: ReadonlySet<SessionAgent>;
   constructor(
     readonly store: SessionStore,
     readonly readers: Pick<SessionReaders, "list"> &
-      Partial<Pick<SessionReaders, "catalogListing" | "env">>,
+      Partial<
+        Pick<SessionReaders, "catalogListing" | "env" | "catalogSweepAgents" | "observeCatalog">
+      >,
     readonly enabled: () => boolean,
     readonly refreshed: () => void = () => {},
     /** Native IDs (lowercase) of Claude sessions AgentKib runs through `--print` itself. */
@@ -82,12 +93,15 @@ export class SessionIndex {
     readonly sourceChanged: () => void = () => {},
     readonly metadataChanged: () => void = sourceChanged,
   ) {
+    this.#sweepAgents = new Set(readers.catalogSweepAgents?.());
     this.#syncCatalogWatch();
   }
   #syncCatalogWatch() {
     if (this.#closed || !this.enabled()) {
       this.#watch?.close();
       this.#watch = undefined;
+      clearInterval(this.#sweepTimer);
+      this.#sweepTimer = undefined;
       return;
     }
     const { env, catalogListing } = this.readers;
@@ -95,9 +109,21 @@ export class SessionIndex {
       this.#watch ??= new SessionCatalogWatch(catalogWatchSources(env), (changes) =>
         this.#observeCatalog(changes),
       );
+    if (env && this.#sweepAgents.size > 0 && !this.#sweepTimer) {
+      this.#sweepTimer = setInterval(() => {
+        const changes = [...this.#sweepAgents].map((agent) => {
+          this.#sweepPending.add(agent);
+          return { agent };
+        });
+        this.#observeCatalog(changes);
+      }, CODEX_CATALOG_SWEEP_INTERVAL_MS);
+      this.#sweepTimer.unref();
+    }
   }
   invalidate(): void {
     this.#epoch++;
+    this.#observationGeneration = randomUUID();
+    this.#sweepPending.clear();
     this.#observations.clear();
     clearTimeout(this.#observationCooldown);
     this.#observationCooldown = undefined;
@@ -291,6 +317,11 @@ export class SessionIndex {
     void refresh.promise.then(release, release);
     return refresh.promise;
   }
+  #observationWorkspaces() {
+    return this.store.sql
+      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
+      .map(({ id, canonical_path }) => ({ id: String(id), root: String(canonical_path) }));
+  }
   #observeCatalog(changes: readonly CatalogSourceChange[]) {
     if (this.#closed || !this.enabled()) return;
     for (const { agent, paths } of changes) {
@@ -311,10 +342,20 @@ export class SessionIndex {
       let rowsChanged = false;
       for (const [agent, paths] of pending) {
         if (this.#closed || this.#epoch !== epoch || !this.enabled()) return;
-        let listing: Awaited<ReturnType<NonNullable<SessionReaders["catalogListing"]>>>;
+        const workspaces = this.#sweepAgents.has(agent) ? this.#observationWorkspaces() : undefined;
+        const sweep = this.#sweepPending.delete(agent);
+        let listing: CodexCatalogObservationResult | undefined;
         try {
-          listing = await this.readers.catalogListing?.(agent, paths ? [...paths] : undefined);
+          listing = workspaces
+            ? await this.readers.observeCatalog?.(
+                agent,
+                this.#observationGeneration,
+                workspaces,
+                sweep,
+              )
+            : await this.readers.catalogListing?.(agent, paths ? [...paths] : undefined);
         } catch (error) {
+          if (workspaces) this.#observationGeneration = randomUUID();
           const reason =
             error instanceof BackendTaskError && isCatalogSourceReason(error.reason)
               ? error.reason
@@ -328,9 +369,26 @@ export class SessionIndex {
         }
         if (this.#closed || this.#epoch !== epoch || !this.enabled()) return;
         if (!listing) continue;
-        const applied = applyNativeCatalogListing(this.store, agent, listing, (sessions) =>
-          this.#managed(agent, sessions),
-        );
+        if (
+          workspaces &&
+          JSON.stringify(workspaces) !== JSON.stringify(this.#observationWorkspaces())
+        ) {
+          this.#observeCatalog([{ agent }]);
+          continue;
+        }
+        let applied;
+        try {
+          applied = applyNativeCatalogListing(
+            this.store,
+            agent,
+            listing,
+            (sessions) => this.#managed(agent, sessions),
+            listing.placement,
+          );
+        } catch (error) {
+          if (workspaces) this.#observationGeneration = randomUUID();
+          throw error;
+        }
         if (applied.changed) this.metadataChanged();
         rowsChanged ||= applied.rowsChanged;
       }
@@ -400,6 +458,7 @@ export class SessionIndex {
         statuses.get(agent)?.freshness === "fresh"
       )
         continue;
+      if (this.#sweepAgents.has(agent)) this.#observationGeneration = randomUUID();
       let listing: NativeListing;
       if (agent === "codex" && pendingClassification)
         // Directory invalidations read this cache again. A failed/partial

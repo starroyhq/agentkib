@@ -102,6 +102,7 @@ function fixture(
   sourceChanged = vi.fn(),
   metadataChanged = sourceChanged,
   catalogListing?: SessionReaders["catalogListing"],
+  observeCatalog?: SessionReaders["observeCatalog"],
 ) {
   const db = new DatabaseSync(":memory:");
   migrateSharedSchema(db);
@@ -116,7 +117,11 @@ function fixture(
   let enabled = true;
   const index = new SessionIndex(
     store,
-    { list, ...(catalogListing && { env: {}, catalogListing }) },
+    {
+      list,
+      ...(catalogListing && { env: {}, catalogListing }),
+      ...(observeCatalog && { catalogSweepAgents: () => ["codex"], observeCatalog }),
+    },
     () => enabled,
     undefined,
     undefined,
@@ -149,6 +154,38 @@ function deferred<T>() {
 describe("listener-driven directory refresh", () => {
   const empty: NativeCatalogListing = { sessions: [], incomplete: false };
   const change = (file: string) => nativeChange([{ agent: "codex", paths: [file] }]);
+
+  it("routes watcher hints and slow ticks through the observer without invalidating an unchanged catalog", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const metadata = vi.fn();
+    const fullListing = vi.fn<SessionReaders["catalogListing"]>().mockReturnValue(empty);
+    const observe = vi
+      .fn<SessionReaders["observeCatalog"]>()
+      .mockImplementation(async (_agent, _generation, roots) => ({
+        ...empty,
+        nativeRefs: [],
+        placement: { roots, directories: new Map() },
+      }));
+    const f = fixture(async () => empty, vi.fn(), metadata, fullListing, observe);
+    change("thread.jsonl");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      "codex",
+      expect.any(String),
+      expect.any(Array),
+      false,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(observe.mock.calls[1]?.[3]).toBe(true);
+    expect(fullListing).not.toHaveBeenCalled();
+    expect(metadata).not.toHaveBeenCalled();
+    f.index.close();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(observe).toHaveBeenCalledTimes(2);
+  });
 
   function slowObservation() {
     vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });

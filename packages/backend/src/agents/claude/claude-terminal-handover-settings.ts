@@ -1,4 +1,4 @@
-import { isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import { isClaudePermissionMode, type ClaudePermissionMode } from "@agentkib/runtime-protocol";
 import type {
   ClaudeContinuationOptions,
   StagedTerminalAdoption,
@@ -18,6 +18,21 @@ import {
 import { CONTROL_TRANSCRIPT_LIMIT, type ClaudeTranscriptProofs } from "./claude-transcript-proof";
 
 export type LiveHandover = { liveModel?: string };
+
+const permissionRank = { plan: 0, default: 1, acceptEdits: 2, auto: 3 } satisfies Record<
+  ClaudePermissionMode,
+  number
+>;
+
+/** The first delegated send may narrow the session's saved permission. */
+export function applyUnboundWorkerPermission(
+  settings: ClaudeSettings,
+  terminal: ClaudePermissionMode,
+): void {
+  const saved = settings.permissionMode;
+  if (!isClaudePermissionMode(saved) || permissionRank[terminal] < permissionRank[saved])
+    settings.permissionMode = terminal;
+}
 
 export function readClaudeHandoverPermission(transcript: string, nativeId: string) {
   const { permissionMode } = readClaudeTranscriptObservation(
@@ -148,7 +163,7 @@ export async function prepareClaudeTerminalSend(
       source: ClaudeTerminalHandoverSource,
       worker: boolean,
     ) => ReturnType<typeof proveClaudeHandoverSettings>;
-    installUnbound: (settings: ClaudeSettings) => void;
+    installUnbound: (permissionMode: ClaudePermissionMode) => void;
     prepareBound: (
       source: ClaudeTerminalHandoverSource,
       settings: ClaudeSettings,
@@ -162,7 +177,7 @@ export async function prepareClaudeTerminalSend(
       if (host.source()) throw new Error("claude-terminal-handover-unavailable");
       if (host.resume().version !== adoption.version)
         throw new Error("claude-session-fingerprint-changed");
-      return () => host.installUnbound({ permissionMode: adoption.permissionMode });
+      return () => host.installUnbound(adoption.permissionMode);
     };
   }
   const { bridge, bindingId } = adoption;

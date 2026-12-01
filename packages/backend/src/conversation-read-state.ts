@@ -10,6 +10,7 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
+import { observeReadHistory, readStateFileVersion } from "./read-state-history";
 import { conversationReadKey, ReadStateLedger } from "./read-state-ledger";
 import { canonicalize, pathIdentity } from "./paths";
 import { within } from "./files";
@@ -29,7 +30,7 @@ type Candidate = {
   reader: ReadStateProvider;
   target?: Target;
   stale: boolean;
-  observedFile?: string;
+  observedFile?: { path: string; version: string };
   observedWorkspace?: string;
 };
 
@@ -42,10 +43,7 @@ function transcriptStamp(file: string | null): string | undefined {
     const stat = lstatSync(file, { bigint: true });
     if (!stat.isFile()) return;
     accessSync(file, constants.R_OK);
-    return JSON.stringify([
-      file,
-      ...[stat.dev, stat.ino, stat.birthtimeNs, stat.size, stat.mtimeNs, stat.ctimeNs].map(String),
-    ]);
+    return readStateFileVersion(stat);
   } catch {
     return;
   }
@@ -226,7 +224,7 @@ export class ConversationReadStates {
       };
     }
     const before = this.ledger.get(target.key, scope);
-    const { ledgerOnly, readTranscript, observeTranscript } = target.reader;
+    const { ledgerOnly, readTranscript, transcriptProvider } = target.reader;
     try {
       this.ledger.retryObservations(target.key, !!ledgerOnly);
       if (ledgerOnly) {
@@ -234,21 +232,23 @@ export class ConversationReadStates {
         if (!isDeepStrictEqual(ledgerOnly(before), ledgerOnly(state))) this.changed();
         return ledgerOnly(state);
       }
-      if (target.transcript && observeTranscript) {
+      if (target.transcript && transcriptProvider) {
         const file = readTranscript ? await readTranscript(target.transcript) : target.transcript;
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
         const work = this.sessions.nativeHistory;
+        const version = scope === "observer" && work ? transcriptStamp(file) : undefined;
+        if (scope === "observer" && work && !version)
+          throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
         const observation =
-          scope === "observer" &&
-          work &&
-          (target.provider === "codex" || target.provider === "claude-code")
+          work && version
             ? await work.read("read-state-transcript", [
                 this.dataDir,
                 target.key,
-                target.provider,
+                transcriptProvider,
                 file,
+                version,
               ])
-            : observeTranscript(this.ledger, target.key, file);
+            : observeReadHistory(this.ledger, target.key, transcriptProvider, file);
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
         if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
           const persisted = this.ledger.nativeSnapshot(target.key);
@@ -388,7 +388,12 @@ export class ConversationReadStates {
     if (target.reader.native) this.#nativeSeeds.set(pathIdentity(target.home), { id, target });
     else
       candidate.observedFile =
-        !candidate.stale && before === transcriptStamp(target.transcript) ? before : undefined;
+        target.transcript &&
+        before &&
+        !candidate.stale &&
+        before === transcriptStamp(target.transcript)
+          ? { path: target.transcript, version: before }
+          : undefined;
     return value;
   }
 
@@ -581,7 +586,8 @@ export class ConversationReadStates {
           const unchanged = native
             ? native.observer.keepUnchangedPoll?.(native.target)
             : candidate.observedFile &&
-              transcriptStamp(target.transcript) === candidate.observedFile;
+              target.transcript === candidate.observedFile.path &&
+              transcriptStamp(target.transcript) === candidate.observedFile.version;
           if (unchanged) continue;
         }
         try {

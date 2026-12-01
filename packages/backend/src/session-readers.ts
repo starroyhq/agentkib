@@ -385,7 +385,9 @@ export class SessionReaders {
     return this.#antigravity.readHandoff(nativeRef);
   }
   verifiedClaudeControlTarget(nativeRef: string, workspace: string): string {
-    return this.#verifiedClaudeControlSource(nativeRef, workspace).transcript;
+    const source = this.#claude.targetedSource(nativeRef, null);
+    const share = source ? { current: { sessions: [source], incomplete: false } } : undefined;
+    return this.#verifiedClaudeControlSource(nativeRef, workspace, share).transcript;
   }
 
   /** A first managed turn can be visible before there is any transcript to verify. */
@@ -542,7 +544,10 @@ export class SessionReaders {
       throw new Error("session-not-controllable");
     const root = canonicalize(this.store.workspacePath(summary.workspace_id));
     const hint = this.store.nativeRefHint?.(id);
-    const target = hint && this.#claude.targetedSource(hint, root);
+    const target = this.#claude.targetedSource(
+      hint ?? ((nativeRef) => this.store.id("claude-code", nativeRef) === id),
+      root,
+    );
     const listing = target ? { sessions: [target], incomplete: false } : this.#claude.list(root);
     const source = listing.sessions.find(
       (candidate) => this.store.id("claude-code", candidate.session.native_ref) === id,

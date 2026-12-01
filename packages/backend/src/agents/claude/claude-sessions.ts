@@ -523,18 +523,24 @@ export class ClaudeSessions {
     return claudeConfigFiles(this.#config()).projects;
   }
   /** Find a single filename without reading other transcripts or display times. */
-  targetedSource(nativeRef: string, workspace: string | null): NativeSessionSource | undefined {
-    if (!/^[0-9a-f-]{36}$/i.test(nativeRef)) return;
-    const name = `${nativeRef.toLowerCase()}.jsonl`;
+  targetedSource(
+    id: string | ((nativeRef: string) => boolean),
+    workspace: string | null,
+  ): NativeSessionSource | undefined {
+    const matches = typeof id === "string" ? (nativeRef: string) => nativeRef === id : id;
     const errors: string[] = [];
-    const paths = scan(this.projects(), errors).filter(
-      (file) => path.basename(file).toLowerCase() === name,
-    );
+    const paths = scan(this.projects(), errors).filter((file) => {
+      if (path.extname(file).toLowerCase() !== ".jsonl") return false;
+      const name = path.basename(file).slice(0, -6);
+      if (!/^[0-9a-f-]{36}$/i.test(name)) return false;
+      return typeof id === "string" ? name.toLowerCase() === id.toLowerCase() : matches(name);
+    });
     if (errors.length || paths.length !== 1) return;
     try {
       const source = transcriptHeader(paths[0]!);
       if (
-        source?.session.native_ref === nativeRef &&
+        source &&
+        matches(source.session.native_ref) &&
         (workspace === null || within(source.cwd, workspace))
       )
         return source;

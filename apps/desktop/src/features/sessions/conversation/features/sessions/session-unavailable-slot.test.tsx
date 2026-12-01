@@ -197,8 +197,11 @@ describe("SessionUnavailableSlot (Slot B)", () => {
   });
 
   it("keeps a resume in progress visible and offers retry when it fails", async () => {
-    const recovery = Promise.withResolvers<boolean>();
-    const runSessionAction = vi.fn(() => recovery.promise);
+    let finishRecovery!: (resumed: boolean) => void;
+    const recovery = new Promise<boolean>((resolve) => {
+      finishRecovery = resolve;
+    });
+    const runSessionAction = vi.fn(() => recovery);
     const schedule = { paused: true, reason: "user-paused", revision: 3 };
     const props = {
       sessionId: "s-1",
@@ -217,7 +220,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     view.rerender(<SessionUnavailableSlot {...props} busy />);
     expect(screen.getByRole("button", { name: "恢复中" })).toBeDisabled();
 
-    await act(async () => recovery.resolve(false));
+    await act(async () => finishRecovery(false));
     view.rerender(<SessionUnavailableSlot {...props} busy={false} />);
     expect(screen.getByText("恢复失败")).toBeVisible();
     expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();

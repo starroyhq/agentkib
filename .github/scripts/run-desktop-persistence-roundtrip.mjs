@@ -915,6 +915,8 @@ async function drive(context, result) {
     assert.equal((await local(page, fixture.lead, "bridge-status")).autoConnect.enabled, false);
     stats.connected = true;
     if (stage === 0) {
+      // Newer stable hosts require the terminal to advertise its tools before assignment.
+      await bridge.reports();
       const picked = await local(page, fixture.lead, "lead-assign-workers", {
         workers: [fixture.worker],
       });
@@ -922,7 +924,6 @@ async function drive(context, result) {
         (worker) => worker.sessionId === fixture.worker,
       )?.name;
       assert(fixture.lane, "Old backend did not assign a Claude Worker");
-      await bridge.reports();
     } else {
       const owner = await local(page, fixture.lead, "lead-status");
       assert(

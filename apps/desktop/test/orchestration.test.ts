@@ -15,6 +15,7 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -3291,6 +3292,39 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
+    it("preserves the original terminal receipt fence when the Claude Worker is offline", async () => {
+      const live = {
+        executionMode: "claude-follower",
+        executionLocation: null,
+        reason: "claude-bridge-disconnected",
+        status: "unsupported",
+      };
+      const bridge = {
+        claimsExecution: () => true,
+        live: () => live,
+        leadToolsReady: () => null,
+        terminalHandoverSource: () => ({ reason: codes.controlOutcomeUnconfirmed }),
+      } as unknown as ClaudeBridge;
+      const roles = projectAgentRoleAdapters({
+        session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
+        bridge: () => bridge,
+        web: () => {
+          throw new Error("unexpected Web read");
+        },
+        antigravityEnabled: false,
+      });
+
+      expect(await roles(WORKER, "worker")).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "worker", live)).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "lead")).toMatchObject({
+        reason: codes.leadClaudeTerminalDisconnected,
+      });
+    });
+
     it("uses the provider send refusal for an idle Claude Worker candidate", async () => {
       const idleSendRefusal = vi.fn<() => Promise<string | null>>(async () => null);
       const roles = projectAgentRoleAdapters({

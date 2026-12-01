@@ -18,7 +18,7 @@ import { legacySessionFields, sessionQuerySchema } from "../../sessions/routing"
 import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
-import { claudeExecutionSource } from "./claude-execution";
+import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
 import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
@@ -205,7 +205,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   #terminalWorkerLive(sessionId: string) {
-    const live = this.bridge.live(sessionId, true);
+    const live = projectClaudeWorkerTerminalLive(
+      this.bridge,
+      sessionId,
+      this.bridge.live(sessionId, true),
+    );
     if (live.status !== "idle" || live.terminalSend === true) return live;
     return {
       ...live,
@@ -225,7 +229,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     usageLimit: () => UsageLimitView | null,
   ): Promise<Record<string, unknown>> {
     const source = this.executionSource(sessionId);
-    if (source === "terminal") return this.bridge.workerObservation(sessionId);
+    if (source === "terminal")
+      return projectClaudeWorkerTerminalLive(
+        this.bridge,
+        sessionId,
+        this.bridge.workerObservation(sessionId),
+      );
     if (source === "agentkib") {
       const state = this.managed.catalogContinuation(sessionId);
       if (state?.status === "running") {

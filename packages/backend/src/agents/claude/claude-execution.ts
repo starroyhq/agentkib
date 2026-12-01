@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeBridge } from "./claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
@@ -180,4 +181,16 @@ export function claudeExecutionSource(
 ): "terminal" | "agentkib" | null {
   if (bridge?.claimsExecution(id, catalog?.commands)) return "terminal";
   return (catalog?.owned ?? Boolean(managed?.managedWorkspace(id))) ? "agentkib" : null;
+}
+
+export function projectClaudeWorkerTerminalLive(
+  bridge: Pick<ClaudeBridge, "terminalHandoverSource">,
+  id: string,
+  live: Record<string, unknown>,
+): Record<string, unknown> {
+  const reason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  // A receipt can retain terminal ownership after the connection is gone.
+  if (live.executionLocation !== null || bridge.terminalHandoverSource(id)?.reason !== reason)
+    return live;
+  return { ...live, status: "outcome-unknown", reason };
 }

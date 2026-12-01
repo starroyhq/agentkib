@@ -11,7 +11,7 @@ import type { LaneHost } from "../orchestration-service";
 import { parameters } from "../rpc";
 import type { WebReadRequests } from "../web-read";
 import type { ClaudeBridge } from "./claude/claude-bridge";
-import { claudeExecutionSource } from "./claude/claude-execution";
+import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude/claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
@@ -82,7 +82,11 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         const managed = sources.claude;
         const executionSide = claudeExecutionSource(id, managed, bridge);
         if (bridge && executionSide === "terminal") {
-          const snapshot = live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const bridgeLive =
+            live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const snapshot = lead
+            ? bridgeLive
+            : projectClaudeWorkerTerminalLive(bridge, id, bridgeLive);
           const reason =
             snapshot.status === "outcome-unknown"
               ? codes.controlOutcomeUnconfirmed

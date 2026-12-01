@@ -14,6 +14,7 @@ import path from "node:path";
 import type { Commands } from "../../commands";
 import { resolveCommand } from "../../command-resolution";
 import { resolveClaudeConfig } from "./claude-config";
+import { measureClaudeSendWait } from "./claude-send-trace";
 
 export type ClaudeSessionOwnership =
   | { kind: "idle" }
@@ -251,8 +252,10 @@ export class ClaudeSessionOwnerProbe {
     ownedPid: number | null = null,
     share?: ClaudeOwnerObservationShare,
   ): Promise<ClaudeSessionOwnership> {
-    const observation = share ? (share.current ??= this.observe()) : this.observe();
-    return this.#evaluate(await observation, nativeId, ownedPid);
+    return measureClaudeSendWait("ownershipMs", async () => {
+      const observation = share ? (share.current ??= this.observe()) : this.observe();
+      return this.#evaluate(await observation, nativeId, ownedPid);
+    });
   }
 
   /** Positive native foreground identity, stricter than the owner-busy check. */

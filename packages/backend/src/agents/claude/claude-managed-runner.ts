@@ -57,6 +57,7 @@ import {
   unsuccessfulClaudeResult,
 } from "./claude-runner-result";
 import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
+import * as sendTrace from "./claude-send-trace";
 import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
 import {
   effortLevels,
@@ -2200,7 +2201,9 @@ export class ClaudeManagedRunnerProcess {
 
   async confirmsAutoPermission(): Promise<boolean> {
     if (this.#observedPermissionMode !== "auto") return false;
-    const { applied } = await this.#requestControl({ subtype: "get_settings" }, 4_000);
+    const { applied } = await sendTrace.measureClaudeSendWait("getSettingsMs", () =>
+      this.#requestControl({ subtype: "get_settings" }, 4_000),
+    );
     const confirmed = confirmedClaudeAppliedSettings(applied, this.#settings.model, this.#models);
     if (!confirmed || this.#observedPermissionMode !== "auto") return false;
     Object.assign(this.#effectiveSettings, confirmed);
@@ -2684,7 +2687,8 @@ export class ClaudeManagedRunnerProcess {
     this.#wroteUserMessage = false;
     let child: ReturnType<typeof spawnClaudeRunner>;
     try {
-      child = spawnClaudeRunner(
+      child = sendTrace.traceClaudeSpawn(
+        spawnClaudeRunner,
         executable,
         (mcpConfigFile) =>
           claudeManagedArgs(
@@ -3011,6 +3015,7 @@ export class ClaudeManagedRunnerProcess {
           void this.stop(turnId, revision).catch(() => undefined);
         }
         if (!wasInitialized && this.state.initialized) {
+          sendTrace.traceClaudeInitialized(child);
           const initialized = frame.response?.response;
           inbound(() => this.#discoverOptions(initialized));
           // Newer CLIs report the current mode before the first user frame can be written.
@@ -3439,9 +3444,7 @@ export class ClaudeManagedRunnerProcess {
         this.#pendingDispatch = undefined;
       }
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
-      await new Promise<void>((resolve, reject) => {
-        child.stdin!.write(data, (error) => (error ? reject(error) : resolve()));
-      });
+      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
       if (submitsUserMessage) this.#wroteUserMessage = true;
       if (firstTurn) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it

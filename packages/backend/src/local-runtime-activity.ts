@@ -285,6 +285,10 @@ export class LocalRuntimeActivity {
 
 let runtimeActivity: LocalRuntimeActivity | undefined;
 
+export function localRuntimeTraceActive(): boolean {
+  return runtimeActivity !== undefined;
+}
+
 export function recordLocalRuntimeTrace(event: LocalRuntimeTraceEvent) {
   runtimeActivity?.record(event);
 }

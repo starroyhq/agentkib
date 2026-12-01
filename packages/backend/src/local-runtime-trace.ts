@@ -219,6 +219,30 @@ const shellEnvironmentFailures = [
 ] as const;
 export type RuntimeShellEnvironmentFailure = (typeof shellEnvironmentFailures)[number];
 
+const claudeSendRetireReasons = [
+  "settings-changed",
+  "lead-tools-changed",
+  "goal-tools-changed",
+  "external-owner",
+] as const;
+export type ClaudeSendRetireReason = (typeof claudeSendRetireReasons)[number];
+export const claudeSendTimingStages = [
+  "ownershipMs",
+  "retireMs",
+  "transcriptMs",
+  "spawnMs",
+  "initializeMs",
+  "getSettingsMs",
+  "stdinMs",
+  "receiptMs",
+] as const;
+export type ClaudeSendTimingTrace = {
+  kind: "claude-send-timing";
+  durationMs: number;
+  spawned: boolean;
+  retireReason: ClaudeSendRetireReason | null;
+} & Record<(typeof claudeSendTimingStages)[number], number>;
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -246,6 +270,7 @@ export type LocalRuntimeTraceEvent =
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | ClaudeSendTimingTrace
   | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
@@ -434,6 +459,29 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       if (counter(samples) && samples > 0 && duration(p50Ms) && duration(p99Ms) && p99Ms >= p50Ms)
         return { kind: "event-loop-delay", samples, p50Ms, p99Ms };
       break;
+    }
+    case "claude-send-timing": {
+      const { durationMs, spawned } = value;
+      const retireReason = claudeSendRetireReasons.find((reason) => reason === value.retireReason);
+      if (
+        !duration(durationMs) ||
+        typeof spawned !== "boolean" ||
+        (value.retireReason !== null && !retireReason)
+      )
+        break;
+      const stages = {} as Record<(typeof claudeSendTimingStages)[number], number>;
+      for (const stage of claudeSendTimingStages) {
+        const elapsed = value[stage];
+        if (!duration(elapsed)) return;
+        stages[stage] = elapsed;
+      }
+      return {
+        kind: "claude-send-timing",
+        durationMs,
+        spawned,
+        retireReason: retireReason ?? null,
+        ...stages,
+      };
     }
     case "session-scope-shadow": {
       const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);

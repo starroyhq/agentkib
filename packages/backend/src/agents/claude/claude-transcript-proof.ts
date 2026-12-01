@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { canonicalize } from "../../paths";
 import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
+import { measureClaudeSendStage } from "./claude-send-trace";
 
 export const CONTROL_TRANSCRIPT_LIMIT = 128n * 1024n * 1024n;
 type ClaudeTranscriptProof = {
@@ -49,6 +50,10 @@ export class ClaudeTranscriptProofs {
     nativeId: string,
     workspace: string,
   ): { version: string; fingerprint: string | null; transcript: string } {
+    return measureClaudeSendStage("transcriptMs", () => this.#resume(nativeId, workspace));
+  }
+
+  #resume(nativeId: string, workspace: string) {
     const transcript = this.verifiedTarget(nativeId, workspace);
     const metadata = lstatSync(transcript, { bigint: true });
     if (!metadata.isFile() || metadata.isSymbolicLink())

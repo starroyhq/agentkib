@@ -49,6 +49,11 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -570,6 +575,42 @@ async function dispatch(owner: ClaudeManagedReadOwner, permit: Record<string, an
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "Claude remote owner parity (synthetic offline CLI)",
   () => {
+    it("traces cold and warm sends without logging session or input data", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const trace = startLocalRuntimeDiagnostics(f.root);
+      try {
+        for (const text of ["private cold input", "private warm input"]) {
+          await expect(control(f.owner, sessionId, "send", { text })).resolves.toMatchObject({
+            accepted: true,
+          });
+          await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+        }
+      } finally {
+        await trace.close();
+      }
+      const [traceFile] = localRuntimeTracePaths(f.root);
+      const contents = readFileSync(traceFile!, "utf8");
+      expect(contents).not.toContain(sessionId);
+      expect(contents).not.toContain("private");
+      expect(contents).not.toContain(f.workspace);
+      const timings = contents
+        .trim()
+        .split("\n")
+        .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+        .filter((row) => row?.kind === "claude-send-timing");
+      expect(timings.map((row) => row.spawned)).toEqual([true, false]);
+      for (const timing of timings) {
+        expect(timing.ownershipMs).toBeGreaterThan(0);
+        expect(timing.stdinMs).toBeGreaterThan(0);
+        expect(timing.receiptMs).toBeGreaterThan(0);
+        expect(timing.retireReason).toBeNull();
+      }
+      expect(timings[0]!.spawnMs).toBeGreaterThan(0);
+      expect(timings[0]!.initializeMs).toBeGreaterThan(0);
+      expect(timings[1]).toMatchObject({ spawnMs: 0, initializeMs: 0, getSettingsMs: 0 });
+    });
+
     function handoverFixture(
       mode = "inherited-plan",
       permissionMode = "plan",

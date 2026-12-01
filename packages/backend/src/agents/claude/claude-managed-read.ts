@@ -55,8 +55,14 @@ import {
   assertClaudeScheduleInput,
   claudeWorkerQueueRefusal,
   claudeNativeDispatch,
+  claudeNativeControlFields,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
+import {
+  measureClaudeSendStage,
+  traceClaudeRetirement,
+  traceClaudeSend,
+} from "./claude-send-trace";
 import {
   claudePendingReceiptSessions,
   hasUnconfirmedClaudeSnapshot,
@@ -961,26 +967,24 @@ export class ClaudeManagedReadOwner {
     id: string,
     quit?: QuitEvidence,
   ): Promise<Record<string, unknown>> {
-    const owned = this.#ownerLocks.has(id);
-    try {
-      return await this.#controlImpl(value, id, quit);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "";
-      const refusal = recordClaudeControlPreflightRefusal(
-        this.dataDir,
-        this.bootId,
-        id,
-        value,
-        reason,
-      );
-      if (refusal) return refusal;
-      throw error;
-    } finally {
-      if (!owned && !this.#runners.get(id)?.hasWorker) {
-        this.#ownerLocks.get(id)?.();
-        this.#ownerLocks.delete(id);
+    return traceClaudeSend(value.operation, async () => {
+      const owned = this.#ownerLocks.has(id);
+      try {
+        return await this.#controlImpl(value, id, quit);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "";
+        const refusal = measureClaudeSendStage("receiptMs", () =>
+          recordClaudeControlPreflightRefusal(this.dataDir, this.bootId, id, value, reason),
+        );
+        if (refusal) return refusal;
+        throw error;
+      } finally {
+        if (!owned && !this.#runners.get(id)?.hasWorker) {
+          this.#ownerLocks.get(id)?.();
+          this.#ownerLocks.delete(id);
+        }
       }
-    }
+    });
   }
 
   async #controlImpl(
@@ -991,36 +995,13 @@ export class ClaudeManagedReadOwner {
     const operation = value.operation as string;
     const scheduled = this.#permits.get(value.schedulePermitId);
     const report = scheduled?.item.kind === "report";
-    const allowed = new Set([
-      "operation",
-      "sessionId",
-      "requestId",
-      "deviceId",
-      "runtimeBootId",
-      "expectedRevision",
-      "experimentalEnabled",
-      "text",
-      "input",
-      "resourceRefs",
-      "historyReferences",
-      "historyInputHash",
-      "turnId",
-      "approvalId",
-      "questionId",
-      "answers",
-      "answerNotes",
-      "decision",
-      "schedulePermitId",
-      "sendAdmission",
-      "publicInputHash",
-    ]);
     const requestId = value.requestId;
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
       !validClaudeDeviceId(value.deviceId) ||
       typeof requestId !== "string" ||
       !uuidPattern.test(requestId) ||
-      Object.keys(value).some((key) => !allowed.has(key)) ||
+      Object.keys(value).some((key) => !claudeNativeControlFields.has(key)) ||
       value.runtimeBootId !== this.bootId ||
       !Number.isSafeInteger(value.expectedRevision) ||
       Number(value.expectedRevision) < 0 ||
@@ -1081,7 +1062,10 @@ export class ClaudeManagedReadOwner {
         String(live.ownershipReason),
       )
     ) {
-      if (existingRunner?.hasWorker) await this.#stopForExternalOwner(id, existingRunner);
+      if (existingRunner?.hasWorker)
+        await traceClaudeRetirement("external-owner", () =>
+          this.#stopForExternalOwner(id, existingRunner!),
+        );
       throw new Error(String(live.ownershipReason));
     }
 
@@ -1102,7 +1086,7 @@ export class ClaudeManagedReadOwner {
       this.#goalRunners.has(id) &&
       !this.#goalEndpoints.has(id)
     ) {
-      await this.#retireGoalRunner(id);
+      await this.#retireGoalRunner(id, "goal-tools-changed");
       existingRunner = undefined;
       record.snapshot = this.#load(id)!.snapshot;
       live = await this.#live(id, true);
@@ -1115,7 +1099,7 @@ export class ClaudeManagedReadOwner {
       this.#leadToolKeys.get(id) !== toolKey(leadTools)
     ) {
       // It became a lead, or stopped being one, since its worker started.
-      await this.#retireGoalRunner(id);
+      await this.#retireGoalRunner(id, "lead-tools-changed");
       existingRunner = undefined;
       record.snapshot = this.#load(id)!.snapshot;
       live = await this.#live(id, true);
@@ -1210,7 +1194,9 @@ export class ClaudeManagedReadOwner {
     const prepareAdoption = terminalAdoption
       ? (await this.#prepareTerminalSend(record, terminalAdoption, isClaudeWorkerControl(value)))()
       : undefined;
-    const claimed = receipt.claim(id, value.deviceId, evidence);
+    const claimed = measureClaudeSendStage("receiptMs", () =>
+      receipt.claim(id, value.deviceId, evidence),
+    );
     if (claimed) {
       if (newlyAcquiredOwnerLock) {
         const release = this.#ownerLocks.get(id);
@@ -1229,11 +1215,11 @@ export class ClaudeManagedReadOwner {
     const previousSnapshot = structuredClone(record.snapshot);
     const { sendAdmission: _sendAdmission, ...snapshotBeforeWrite } = live;
     record.snapshot = { ...snapshotBeforeWrite, status: "outcome-unknown" };
-    this.#save(record);
+    measureClaudeSendStage("receiptMs", () => this.#save(record));
     let dispatched = false;
     let nativeAccepted = false;
     const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
-      receipt.dispatch();
+      measureClaudeSendStage("receiptMs", receipt.dispatch);
       dispatched = true;
     });
     let runner = existingRunner;
@@ -1357,7 +1343,7 @@ export class ClaudeManagedReadOwner {
       const current = this.#load(id)!;
       current.snapshot = snapshot as unknown as Record<string, unknown>;
       if (operation === "send") current.fresh = false;
-      this.#save(current);
+      measureClaudeSendStage("receiptMs", () => this.#save(current));
       // Send state has a separate stream. A second ownership check must not delay its receipt.
       const nextLive =
         operation === "send" ? undefined : await this.#live(id, true).catch(() => undefined);
@@ -1369,7 +1355,7 @@ export class ClaudeManagedReadOwner {
         nextLive,
         content,
       );
-      receipt.finish(result);
+      measureClaudeSendStage("receiptMs", () => receipt.finish(result));
       if (operation === "send") {
         if (!current.released) this.#hostState.recoverReleasedPause(id);
         if (snapshot.status !== "idle")
@@ -1389,7 +1375,7 @@ export class ClaudeManagedReadOwner {
           quit && !dispatched && !runner.hasWorker
             ? previousSnapshot
             : (runner.snapshot() as unknown as Record<string, unknown>);
-        this.#save(current);
+        measureClaudeSendStage("receiptMs", () => this.#save(current));
       } else {
         record.snapshot = previousSnapshot;
       }
@@ -1413,7 +1399,7 @@ export class ClaudeManagedReadOwner {
             : reason,
         ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       };
-      if (!unknown) receipt.finish(result);
+      if (!unknown) measureClaudeSendStage("receiptMs", () => receipt.finish(result));
       publishClaudeLive(this.#publishConversationEvent, id, () =>
         this.#streamLive(id, runner.snapshot(), current),
       );
@@ -1881,9 +1867,13 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  async #retireGoalRunner(id: string): Promise<void> {
+  async #retireGoalRunner(
+    id: string,
+    reason?: "goal-tools-changed" | "lead-tools-changed",
+  ): Promise<void> {
     const runner = this.#runners.get(id);
-    if (runner) await runner.shutdown();
+    if (runner?.hasWorker && reason) await traceClaudeRetirement(reason, () => runner.shutdown());
+    else if (runner) await runner.shutdown();
     this.#runners.delete(id);
     this.#goalRunners.delete(id);
     this.#leadToolKeys.delete(id);
@@ -1916,7 +1906,10 @@ export class ClaudeManagedReadOwner {
     if (selection && !this.#runnerSelectionPending(runner, selection)) return false;
     if (
       runner.hasWorker &&
-      (this.#goalEndpoints.has(id) || !(await runner.retireIfInactive(!!revalidate, revalidate)))
+      (this.#goalEndpoints.has(id) ||
+        !(await traceClaudeRetirement("settings-changed", () =>
+          Promise.resolve(runner.retireIfInactive(!!revalidate, revalidate)),
+        )))
     )
       throw new Error("session-busy");
     await this.#retireGoalRunner(id);
@@ -6024,8 +6017,10 @@ export class ClaudeManagedReadOwner {
   }
 
   #inputReceiptMark(record: ClaudeRecord) {
-    return markClaudeManagedInput(record, () =>
-      this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+    return measureClaudeSendStage("transcriptMs", () =>
+      markClaudeManagedInput(record, () =>
+        this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+      ),
     );
   }
 

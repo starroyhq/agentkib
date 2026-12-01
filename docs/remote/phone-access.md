@@ -186,5 +186,5 @@ Plan／Goal 后续修正与分项验收见 [原生 Plan／Goal 接入验收](../
 - 协商到版本 `2` 时，可显示和更新 `workerResults`。默认为 `false`。开启后，Worker 的完成与失败遵守普通会话的通知策略。局部更新省略该字段时保留原值。旧客户端可继续按原有字段读写策略。
 - `GET /api/web/v1/push/activity` 返回 `{activity: {version, observedAt, running, waiting, priority?}}`，按设备的当前工作区授权计算。最优先的一项附会话 ID、Agent、类别和同类别计数，审批优先于提问。小组件重连时可读取快照，使用版本判断变化。
 - `GET /access` 的 `push.activityEnvelopeVersion: 2` 表示宿主支持新版活动详情。仅看到此值且扩展支持解密时，手机才在 `POST /push/subscribe` 报 `activityDetails: 1, activityEnvelopeVersion: 2`。省略新字段且仍订阅详情时，宿主继续发送 `{v: 1, activity}` 和可选的明文 `version`。没有订阅详情时只发计数、时间和等待类别。
-- v2 是加密体 JSON 的版本。外层加密版本字节仍为 1，算法、密钥和 AAD 保持原样。v2 的短键为 `c`（电脑名）、`p`（最高优等待项）、`r`（最多三条归并后的在跑行）、`rm`（省略的顶层在跑行数）。`p` 中 `id/a/k/t/s/m` 是会话 ID、Agent、类别、标题、时间和可选摘要；`r` 元素中 `id/a/t/s/w` 是会话 ID、Agent、标题、时段起点和在跑 Worker 数。加密体时间用 UNIX 秒。审批只在能完整显示命令时带摘要。结束态只带 `{v: 2, c}`。
+- v2 是加密体 JSON 的版本。外层加密版本字节仍为 1，算法、密钥和 AAD 保持原样。v2 的短键为 `c`（电脑名）、`p`（最高优等待项）、`r`（最多三条归并后的在跑行）、`rm`（省略的顶层在跑行数）。`p` 中 `id/a/k/t/s/m` 是会话 ID、Agent、类别、标题、时间和可选摘要；`r` 元素中 `id/a/t/s/w` 是会话 ID、Agent、标题、时段起点和在跑 Worker 数。加密体时间用 UNIX 秒。`p.s` 来自宿主已有的等待项更新时间；`r.s` 取该行可见的活跃会话中最早的宿主观察时点。审批只在能完整显示命令时带摘要。结束态只带 `{v: 2, c}`。
 - 等待数大于零时，`need` 为最高优等待类别。v2 的 `contentState` 最多 2,048 个 UTF-8 字节，优先从 `r` 末尾裁剪并增加 `rm`，再去掉 `p.m` 和 `p.t`；仍超过限制时只发明文字段。详情缺失、解密失败或版本不支持时，扩展仍能读取明文计数和时间。电脑名、标题、命令和题目只放加密体。

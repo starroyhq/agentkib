@@ -4,10 +4,11 @@ import {
   type LocalPushTraceEvent,
   type PushSkipReason,
 } from "@agentkib/backend/local-runtime-trace";
-import type {
-  NotificationActivitySnapshot,
-  PushApprovalAction,
-  SessionPendingInteraction,
+import {
+  NOTIFICATION_ACTIVITY_LIMITS,
+  type NotificationActivitySnapshot,
+  type PushApprovalAction,
+  type SessionPendingInteraction,
 } from "@agentkib/runtime-protocol";
 import {
   homeSessionGroups,
@@ -184,7 +185,6 @@ const STOP_TIMEOUT_MS = 3_000;
 const SNAPSHOT_FRESH_MS = 5 * MINUTE;
 const COMPUTER_NAME_LIMIT = 64;
 const ALERT_ENVELOPE_LIMIT = 3_000;
-const ACTIVITY_CONTENT_LIMIT = 2_048;
 
 function isResult(kind: PushAlertKind): kind is "completed" | "failed" {
   return kind === "completed" || kind === "failed";
@@ -1040,7 +1040,10 @@ export class PushNotifier {
         activity: snapshot,
       });
       const payload = { ...content, activityEnvelope };
-      if (Buffer.byteLength(JSON.stringify(payload)) <= ACTIVITY_CONTENT_LIMIT) return payload;
+      if (
+        Buffer.byteLength(JSON.stringify(payload)) <= NOTIFICATION_ACTIVITY_LIMITS.contentStateBytes
+      )
+        return payload;
     } catch {
       // The relay can still deliver the scoped counters alone.
     }

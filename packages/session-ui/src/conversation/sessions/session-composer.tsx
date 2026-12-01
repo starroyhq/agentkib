@@ -8,6 +8,7 @@ import { AlertTriangle } from "lucide-react";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -566,6 +567,17 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
+  const sendDraft = useMemo(
+    () => ({ uploads, resources, startupGoal }),
+    [uploads, resources, startupGoal],
+  );
+  const currentSendDraft = useRef<typeof sendDraft | undefined>(undefined);
+  useLayoutEffect(() => {
+    currentSendDraft.current = sendDraft;
+    return () => {
+      currentSendDraft.current = undefined;
+    };
+  }, [sendDraft]);
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -690,6 +702,8 @@ export function SessionComposer({
     setCommandNotice(undefined);
     lastSendAction.current = action;
     const requestGeneration = generation.current;
+    const stillCurrentDraft = () =>
+      generation.current === requestGeneration && currentSendDraft.current === sendDraft;
     const draftArgs: [] | [OutcomeDraftItems] =
       resourceIds.length || historyReferences.length
         ? [{ resourceSelections, historyReferences }]
@@ -702,12 +716,14 @@ export function SessionComposer({
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              stillCurrentDraft,
             })
           : mapped
             ? await runSessionAction(mapped.action, "fields" in mapped ? mapped.fields : undefined)
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  stillCurrentDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
                   ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
                 })

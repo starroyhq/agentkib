@@ -114,6 +114,7 @@ import {
   currentClaudeHandoverSource,
   proveClaudeHandoverSettings,
   prepareClaudeTerminalSend,
+  stageUnboundClaudeWorkerSend,
   readClaudeHandoverPermission,
   readClaudeHandoverSettings,
   type LiveHandover,
@@ -153,7 +154,11 @@ import type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import { validHistoryControl } from "../../history-control-schema";
 import { Commands } from "../../commands";
-import { unownedClaudeLive, type ClaudeIdleSendObservation } from "./claude-idle-send";
+import {
+  idleClaudeBindingRefusal,
+  unownedClaudeLive,
+  type ClaudeIdleSendObservation,
+} from "./claude-idle-send";
 import type { ClaudeControlMetadataShare, SessionReaders } from "../../session-readers";
 import type { BackendStore } from "../../store";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -3562,18 +3567,7 @@ export class ClaudeManagedReadOwner {
       // Keep the binding and its reports intact until this send passes admission.
       if (source && handover)
         return { record, terminalAdoption: { bridge: handover, bindingId: source.bindingId } };
-      if (worker && before)
-        return {
-          record,
-          terminalAdoption: {
-            version: before.version,
-            permissionMode: readClaudeHandoverPermission(
-              before.transcript,
-              target.nativeId,
-              "default",
-            ),
-          },
-        };
+      if (worker && before) return stageUnboundClaudeWorkerSend(record, before);
       this.#save(record, true);
       return { record };
     } catch (error) {
@@ -4594,7 +4588,7 @@ export class ClaudeManagedReadOwner {
     if (this.store.sessions.get(id)?.availability !== "readable" && !this.#load(id))
       return "session-unavailable";
     return (
-      this.continuation.terminalHandover?.source(id)?.reason ??
+      idleClaudeBindingRefusal(target, this.continuation.terminalHandover?.source(id)) ??
       automaticClaudeHandoverRefusal(this.dataDir, this.#load(id)) ??
       null
     );

@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -2167,7 +2168,12 @@ describe.skipIf(process.platform !== "darwin")(
         }
         const { sessionId: lead } = await create();
         const record = join(directory, "data", "claude-managed", `${worker.sessionId}.json`);
-        const before = existsSync(record) ? readFileSync(record, "utf8") : null;
+        const readRecord = () =>
+          existsSync(record)
+            ? { bytes: readFileSync(record, "utf8"), modified: statSync(record).mtimeMs }
+            : null;
+        const before = readRecord();
+        const terminalModified = statSync(source).mtimeMs;
         const nativeInputs = () =>
           cli
             .frames()
@@ -2195,7 +2201,8 @@ describe.skipIf(process.platform !== "darwin")(
         ).toMatchObject({
           lead: { workers: [{ name: "worker-1", sessionId: worker.sessionId }] },
         });
-        expect(existsSync(record) ? readFileSync(record, "utf8") : null).toBe(before);
+        expect(readRecord()).toEqual(before);
+        expect(statSync(source).mtimeMs).toBe(terminalModified);
         expect(nativeInputs()).toEqual(beforeInputs);
 
         expect(await sendMessage(lead, "Start the scoped Worker tools")).toMatchObject({

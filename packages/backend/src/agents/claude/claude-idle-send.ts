@@ -1,8 +1,9 @@
 import type { SessionReaders } from "../../session-readers";
+import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
 
 type ClaudeReadTarget = Pick<
   ReturnType<SessionReaders["verifiedClaudeReadSource"]>,
-  "nativeId" | "workspaceId" | "directoryMissing"
+  "nativeId" | "workspaceId" | "workspace" | "directoryMissing"
 >;
 
 export type ClaudeIdleSendObservation = {
@@ -11,6 +12,20 @@ export type ClaudeIdleSendObservation = {
   freshOwnership?: boolean;
   worker?: false;
 };
+
+export function idleClaudeBindingRefusal(
+  target: ClaudeReadTarget,
+  binding: ClaudeTerminalHandoverSource | undefined,
+) {
+  if (binding?.reason) return binding.reason;
+  if (
+    binding &&
+    (binding.target.nativeId !== target.nativeId ||
+      binding.target.workspaceId !== target.workspaceId ||
+      binding.target.workspace !== target.workspace)
+  )
+    return "claude-terminal-handover-workspace-unavailable";
+}
 
 export function unownedClaudeLive(
   id: string,

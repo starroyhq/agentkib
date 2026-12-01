@@ -82,6 +82,19 @@ export function currentClaudeHandoverSource(
   return current;
 }
 
+export function stageUnboundClaudeWorkerSend(
+  record: ClaudeRecord,
+  proof: ReturnType<ClaudeTranscriptProofs["resume"]>,
+) {
+  return {
+    record,
+    terminalAdoption: {
+      version: proof.version,
+      permissionMode: readClaudeHandoverPermission(proof.transcript, record.nativeId, "default"),
+    },
+  };
+}
+
 /** Prepare the ownership and permission writes, then commit only after send admission. */
 export async function prepareClaudeTerminalSend(
   record: Pick<ClaudeRecord, "id" | "nativeId" | "workspace">,

@@ -354,7 +354,7 @@ describe("SkillHubPage", () => {
     expect(await screen.findByText("local-reviewer")).toBeTruthy();
     expect(screen.getByText("Local · not managed by AgentKib")).toBeTruthy();
     expect(screen.getByRole("tab", { name: /Usage locations/ })).toBeTruthy();
-    expect(screen.getByText(/not enabled for any Agent automatically/)).toBeTruthy();
+    expect(screen.queryByText(/not enabled for any Agent automatically/)).toBeNull();
   });
 
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(

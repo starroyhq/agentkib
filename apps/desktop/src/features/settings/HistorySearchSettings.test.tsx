@@ -94,7 +94,7 @@ describe("content search settings with the real desktop client", () => {
       });
       render(<HistorySearchSettings />);
       await act(async () => {});
-      expect(screen.getByText("1 / 4 KiB")).toBeTruthy();
+      expect(screen.getByText("1 KB / 4 KB")).toBeTruthy();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5000);
       });
@@ -118,11 +118,11 @@ describe("content search settings with the real desktop client", () => {
       expect(screen.queryByText("Loading…")).toBeNull();
       await act(async () => mutation.resolve(undefined));
       expect(screen.queryByRole("button", { busy: true })).toBeNull();
-      expect(screen.getByText("0 / 4 KiB")).toBeTruthy();
+      expect(screen.getByText("0 KB / 4 KB")).toBeTruthy();
       await act(async () => {
         pending.resolve({ status: 200, body: status(true, 4096) });
       });
-      expect(screen.getByText("0 / 4 KiB")).toBeTruthy();
+      expect(screen.getByText("0 KB / 4 KB")).toBeTruthy();
       const toggle = screen.getByRole("button", {
         name:
           operationPath === "history/configure"
@@ -150,7 +150,7 @@ describe("content search settings with the real desktop client", () => {
       fireEvent.click(clear);
     });
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("0 / 4 KiB")).toBeTruthy();
+    expect(screen.getByText("0 KB / 4 KB")).toBeTruthy();
     const rebuild = screen.getByRole("button", { name: "Rebuild index" }) as HTMLButtonElement;
     expect(rebuild.disabled).toBe(false);
     await act(async () => {
@@ -173,6 +173,6 @@ describe("content search settings with the real desktop client", () => {
     await act(async () => {
       pending.resolve({ status: 200, body: status(true, 4096) });
     });
-    expect(screen.queryByText("4 / 4 KiB")).toBeNull();
+    expect(screen.queryByText("4 KB / 4 KB")).toBeNull();
   });
 });

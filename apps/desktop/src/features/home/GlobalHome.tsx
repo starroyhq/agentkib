@@ -114,7 +114,6 @@ export function GlobalHome({
             <FolderGit2 size={24} />
           </span>
           <h2 className="text-base font-semibold tracking-[-.02em]">{tr("home.emptyTitle")}</h2>
-          <p className="max-w-md text-sm leading-6 text-muted-foreground">{tr("home.emptyText")}</p>
           <WorkspaceAddActions busy={adding} onAddWorkspace={addWorkspace} onAddRoot={addRoot} />
         </Card>
       )}

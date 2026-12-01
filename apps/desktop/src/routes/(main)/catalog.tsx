@@ -822,9 +822,6 @@ export function McpHubPage({
     <div className="grid gap-5">
       <header className="grid gap-1">
         <h1 className="text-xl font-semibold">{tr("mcp.servicesTitle")}</h1>
-        <p role="note" className="text-sm text-muted-foreground">
-          {tr("mcp.hubExplanation")}
-        </p>
       </header>
       <McpManagementPanel
         key={scope}

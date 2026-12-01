@@ -1,0 +1,143 @@
+import {
+  appendFileSync,
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    openSync: vi.fn(actual.openSync),
+    lstatSync: vi.fn(actual.lstatSync),
+    realpathSync: Object.assign(vi.fn(actual.realpathSync), {
+      native: vi.fn(actual.realpathSync.native),
+    }),
+  };
+});
+
+const roots: string[] = [];
+const readers: CodexSessions[] = [];
+afterEach(() => {
+  for (const reader of readers.splice(0)) reader.close?.();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+beforeEach(() => vi.clearAllMocks());
+
+const id = (n: number) => `${n.toString(16).padStart(8, "0")}-bbbb-4ccc-8ddd-eeeeeeeeeeee`;
+
+/** A state database with [count] threads; ids from 1, each with its own rollout. */
+function fixture(count: number, options: { parent?: (n: number) => string | null } = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-codex-listing-"));
+  roots.push(root);
+  const home = path.join(root, "home"),
+    codexHome = path.join(home, ".codex"),
+    workspace = path.join(root, "workspace");
+  for (const directory of [codexHome, workspace]) mkdirSync(directory, { recursive: true });
+  const db = new DatabaseSync(path.join(codexHome, "state_1.sqlite"));
+  db.exec(
+    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, source TEXT, thread_source TEXT, parent_thread_id TEXT, forked_from_id TEXT)",
+  );
+  const transcripts: string[] = [];
+  for (let n = 1; n <= count; n++) {
+    const transcript = path.join(codexHome, `${id(n)}.jsonl`);
+    const parent = options.parent?.(n) ?? null;
+    // No source column value: the listing reads each header to classify it.
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: id(n), cwd: workspace, source: "cli" },
+      }) + "\n",
+    );
+    db.prepare(
+      "INSERT INTO threads (id, rollout_path, cwd, title, source, thread_source, parent_thread_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      id(n),
+      path.relative(codexHome, transcript),
+      workspace,
+      `Thread ${n}`,
+      parent ? JSON.stringify({ subagent: { thread_spawn: { parent_thread_id: parent } } }) : null,
+      parent ? "subagent" : null,
+      parent,
+    );
+    transcripts.push(transcript);
+  }
+  db.close();
+  const reader = new CodexSessions({ HOME: home, USERPROFILE: home, CODEX_HOME: codexHome });
+  readers.push(reader);
+  return { reader, transcripts, workspace };
+}
+
+const opened = (files: string[]) =>
+  vi.mocked(openSync).mock.calls.filter(([file]) => files.includes(String(file))).length;
+
+describe("Codex listing cache", () => {
+  it("opens no rollout on a second listing when nothing changed, and only the changed one after a write", () => {
+    const { reader, transcripts } = fixture(20);
+    const first = reader.list(null);
+    expect(first.sessions).toHaveLength(20);
+    expect(opened(transcripts)).toBeGreaterThan(0);
+
+    vi.mocked(openSync).mockClear();
+    const second = reader.list(null);
+    expect(opened(transcripts)).toBe(0);
+    expect(second).toEqual(first);
+
+    appendFileSync(transcripts[3]!, JSON.stringify({ type: "event_msg", payload: {} }) + "\n");
+    vi.mocked(openSync).mockClear();
+    reader.list(null);
+    expect(opened(transcripts)).toBe(opened([transcripts[3]!]));
+    expect(opened([transcripts[3]!])).toBeGreaterThan(0);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "follows readability after chmod",
+    () => {
+      const { reader, transcripts } = fixture(2);
+      const availability = () =>
+        reader.list(null).sessions.find((s) => s.transcript === transcripts[0])!.session
+          .availability;
+      expect(availability()).toBe("readable");
+      chmodSync(transcripts[0]!, 0o000);
+      try {
+        expect(availability()).toBe("metadata-only");
+      } finally {
+        chmodSync(transcripts[0]!, 0o644);
+      }
+      expect(availability()).toBe("readable");
+    },
+  );
+
+  it("filters children by parent before resolving any unrelated path", () => {
+    const parent = id(1);
+    // Thread 2 is the child; 3–40 are children of another thread.
+    const { reader, transcripts, workspace } = fixture(40, {
+      parent: (n) => (n === 2 ? parent : n > 2 ? id(999) : null),
+    });
+    vi.mocked(lstatSync).mockClear();
+    vi.mocked(realpathSync.native).mockClear();
+    const children = reader.list(workspace, { parents: new Set([parent]) });
+    expect(children.sessions.map(({ session }) => session.native_ref)).toEqual([id(2)]);
+    const unrelated = transcripts.slice(2);
+    expect(
+      vi.mocked(lstatSync).mock.calls.filter(([file]) => unrelated.includes(String(file))),
+    ).toHaveLength(0);
+    // The shared workspace cwd resolves once for the whole listing, not once per thread.
+    expect(
+      vi.mocked(realpathSync.native).mock.calls.filter(([file]) => String(file) === workspace)
+        .length,
+    ).toBeLessThanOrEqual(2);
+  });
+});

@@ -161,14 +161,60 @@ function regularOpen(value: string): number {
   }
   return fd;
 }
-function readable(value: string): boolean {
+/**
+ * Listing results for unchanged rollouts, keyed by path and checked against the file identity
+ * (`dev:ino:size:mtimeNs:ctimeNs`) from one lstat: a hit opens nothing. Writing, replacing or
+ * chmod-ing a rollout changes that identity. Only the listing's header() and readable() use it;
+ * the control and identity checks (verifiedControlIds, verifiedIndexedIdentities,
+ * verifiedControlDirectories, historicalSettings) keep reading the file every time.
+ */
+const LISTING_CACHE_LIMIT = 50_000;
+const listingHeaders = new Map<
+  string,
+  { identity: string; value: ReturnType<typeof readHeader> }
+>();
+const listingReadable = new Map<string, { identity: string; value: boolean }>();
+function listingIdentity(value: string): string | null {
   try {
-    const fd = regularOpen(value);
-    closeSync(fd);
-    return true;
+    const metadata = lstatSync(value, { bigint: true });
+    return metadata.isFile() ? rolloutIdentity(metadata) : null;
   } catch {
-    return false;
+    return null;
   }
+}
+function cachedListing<T>(
+  cache: Map<string, { identity: string; value: T }>,
+  value: string,
+  missing: T,
+  read: () => T,
+): T {
+  const identity = listingIdentity(value);
+  if (identity === null) {
+    cache.delete(value);
+    return missing;
+  }
+  const hit = cache.get(value);
+  // Most recently used last, so a large catalog keeps what each listing touches.
+  cache.delete(value);
+  if (hit?.identity === identity) {
+    cache.set(value, hit);
+    return hit.value;
+  }
+  const result = read();
+  if (cache.size >= LISTING_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+  cache.set(value, { identity, value: result });
+  return result;
+}
+function readable(value: string): boolean {
+  return cachedListing(listingReadable, value, false, () => {
+    try {
+      const fd = regularOpen(value);
+      closeSync(fd);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 function sessionMeta(line: Buffer): Record<string, unknown> | null {
   const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
@@ -247,6 +293,9 @@ function openedHeaderPayload(fd: number, value: string, limit: number) {
   return entry.newline < 0 || entry.newline >= limit ? null : entry.payload;
 }
 function header(value: string) {
+  return cachedListing(listingHeaders, value, null, () => readHeader(value));
+}
+function readHeader(value: string) {
   const p = headerPayload(value, 256 * 1024);
   if (!p) return null;
   const id = nonempty(p.id),
@@ -706,11 +755,25 @@ export class CodexSessions {
         // The cheap ID filter runs first; classification resolves paths on disk.
         const nativeRef = String(row.k0);
         if (selection.matches && !selection.matches(nativeRef)) continue;
+        const parsed = sourceValue(row.k8),
+          p = nonempty(row.k9),
+          f = nonempty(row.k10);
+        let m = metadata(parsed.source, row.k11, p, f, parsed.malformed),
+          agentPath = nonempty(row.k12) ?? m.agent_path,
+          nickname = nonempty(row.k13) ?? m.agent_nickname;
+        // Child discovery filters on database columns before any path is resolved on disk.
+        if (
+          selection.parents &&
+          (m.spawned_by_session_id
+            ? !selection.parents.has(m.spawned_by_session_id)
+            : m.origin !== "auxiliary")
+        )
+          continue;
         const cwd = String(row.k2);
         const collection = ownership.collection(nativeRef, cwd, row.k14);
         if (
           workspaceIdentity !== null &&
-          (collection !== null || !withinIdentity(pathIdentity(cwd), workspaceIdentity))
+          (collection !== null || !withinIdentity(ownership.identity(cwd), workspaceIdentity))
         )
           continue;
         if (selection.collection && collection !== selection.collection) continue;
@@ -719,20 +782,6 @@ export class CodexSessions {
         if (!path.isAbsolute(transcript)) transcript = path.join(home, transcript);
         // An idle thread's rollout may only exist compressed.
         transcript = resolveRollout(transcript);
-        const parsed = sourceValue(row.k8),
-          p = nonempty(row.k9),
-          f = nonempty(row.k10);
-        let m = metadata(parsed.source, row.k11, p, f, parsed.malformed),
-          agentPath = nonempty(row.k12) ?? m.agent_path,
-          nickname = nonempty(row.k13) ?? m.agent_nickname;
-        // Child discovery filters authoritative metadata before touching unrelated histories.
-        if (
-          selection.parents &&
-          (m.spawned_by_session_id
-            ? !selection.parents.has(m.spawned_by_session_id)
-            : m.origin !== "auxiliary")
-        )
-          continue;
         const needsOrigin = !nonempty(row.k8),
           needsImportIdentity = m.origin === "execution",
           needsSpawned = !p && !m.spawned_by_session_id,

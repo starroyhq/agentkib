@@ -4770,12 +4770,13 @@ export class ClaudeManagedReadOwner {
   /**
    * Native IDs this catalog lists. They run with `--print`, so Claude Code records them as
    * `sdk-cli`; the index keeps them as conversations instead of hiding them like other SDK runs.
+   * A returned terminal session may still have an SDK tail even though it is interactive.
    */
   managedNativeIds(): Set<string> {
     return new Set(
-      this.#listRecords().flatMap((record) =>
-        record.released && record.adopted ? [] : [record.nativeId.toLowerCase()],
-      ),
+      this.#listRecords()
+        .filter((record) => !record.released || !record.adopted || record.terminalHandover)
+        .map((record) => record.nativeId.toLowerCase()),
     );
   }
 

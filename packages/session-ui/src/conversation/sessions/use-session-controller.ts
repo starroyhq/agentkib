@@ -2615,7 +2615,6 @@ export function useSessionController<Words extends ControllerWords>(
     durablePending,
     receipt,
     verifyCapabilities,
-    syncAccess,
     blocksOutcome,
     interactionOutcome,
     recordInteractionOutcome,

@@ -46,6 +46,7 @@ import {
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
+  scopedPendingReportCount,
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
@@ -346,25 +347,6 @@ type WorkerWatch = {
   commands?: { turnId: string; started: Map<string, number> };
   longCommands?: Array<LaneReport & { key: string }>;
 };
-function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): number {
-  // Count only batches with proven sources. Older records may have no attribution.
-  const visibleParts = (parts?: readonly ReportPart[] | null) =>
-    !!parts?.length &&
-    parts.every(
-      ({ sourceLaneIds }) =>
-        !!sourceLaneIds?.length && sourceLaneIds.every((id) => laneIds.has(id)),
-    );
-  const held = lead.pendingReports.filter((_, index) =>
-    visibleParts(lead.pendingReportParts?.[index]),
-  ).length;
-  const queued = (lead.reportDeliveries ?? []).filter(({ quitLaneId, sourceLaneIds, parts }) => {
-    const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
-    if (!sources.every((id) => laneIds.has(id))) return false;
-    return parts?.length ? visibleParts(parts) : sources.length > 0;
-  }).length;
-  return held + queued;
-}
-
 export class OrchestrationService {
   readonly registry: LeadRegistry;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();

@@ -24,6 +24,7 @@ import { claudeReadStateProvider } from "../../../packages/backend/src/agents/cl
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { Sql } from "../../../packages/backend/src/sql";
 import { BackendStore } from "../../../packages/backend/src/store";
+import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -640,6 +641,168 @@ describe("conversation read-state coordination", () => {
     expect(get.mock.calls.map(([id]) => id)).toEqual(rows.slice(0, 20).map(({ id }) => id));
   });
 
+  it("picks the twenty latest sessions across workspaces and keeps the scoped window separate", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const owner = f.makeOwner();
+    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
+    const rows = Array.from({ length: 90 }, (_, index) => ({
+      id: `visible-${index}`,
+      workspace_id: `w-${Math.floor(index / 30)}`,
+      agent: "claude-code",
+      updated_at: new Date(index * 1000).toISOString(),
+      origin: index === 88 ? "auxiliary" : "interactive",
+    }));
+    const state: ConversationReadState = {
+      status: "unknown",
+      source: "agentkib",
+      freshness: "stale",
+      latestResult: null,
+      firstUnread: null,
+      version: null,
+    };
+    const get = vi.spyOn(owner, "get").mockResolvedValue(state);
+    owner.project(rows, "account:a");
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+    const latest = [...rows]
+      .reverse()
+      .filter(({ origin }) => origin !== "auxiliary")
+      .slice(0, 20);
+    expect(get.mock.calls.map(([id]) => id)).toEqual(latest.map(({ id }) => id));
+
+    get.mockClear();
+    const scoped = rows[0]!;
+    owner.project([scoped], "account:a", "scoped:w-0");
+    owner.touchCatalogObservation("paired", [rows[1]!]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(get.mock.calls.map(([id]) => id)).toEqual(
+      [scoped, rows[1]!, ...latest.slice(0, 18)].map(({ id }) => id),
+    );
+
+    get.mockClear();
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (let n = 0; n < 3; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(get.mock.calls.map(([id]) => id).sort()).toEqual([scoped.id, rows[1]!.id].sort());
+  });
+
+  it("observes an updated unopened Claude terminal on the next poll even outside every window", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const nativeId = randomUUID();
+    const dir = path.join(f.environment.CLAUDE_CONFIG_DIR, "projects", "fixture");
+    const file = path.join(dir, `${nativeId}.jsonl`);
+    mkdirSync(dir, { recursive: true });
+    const prompt = (uuid: string) =>
+      JSON.stringify({
+        type: "user",
+        uuid,
+        isSidechain: false,
+        entrypoint: "cli",
+        cwd: f.workspace,
+        sessionId: nativeId,
+        message: { role: "user", content: "Prompt" },
+      }) + "\n";
+    writeFileSync(file, prompt(randomUUID()));
+    const source = new ClaudeSessions(f.environment).list(f.workspace).sessions[0]!.session;
+    f.store.sessions.sync("workspace", "claude-code", [source]);
+    const owner = f.makeOwner();
+    const id = f.store.sessions.id("claude-code", nativeId);
+    await owner.get(id, "observer");
+    // Keep the slow path pointed at another real row on this tick.
+    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(f.alias);
+    const turn = randomUUID();
+    appendFileSync(
+      file,
+      prompt(turn) +
+        JSON.stringify({
+          type: "system",
+          subtype: "turn_duration",
+          sessionId: nativeId,
+          timestamp: "2026-11-28T10:00:10Z",
+          uuid: randomUUID(),
+        }) +
+        "\n",
+    );
+    const updated_at = "2026-11-28T10:00:10Z";
+    f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
+    const done = Promise.withResolvers<void>();
+    const read = owner.get.bind(owner);
+    const get = vi.spyOn(owner, "get").mockImplementation(async (...args) => {
+      const value = await read(...args);
+      if (args[0] === id) done.resolve();
+      return value;
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await done.promise;
+    const key = conversationReadKey("claude-code", f.environment.CLAUDE_CONFIG_DIR, nativeId);
+    expect(owner.ledger.get(key, "local")).toMatchObject({
+      status: "unread",
+      latestResult: { turnId: turn },
+    });
+    for (let n = 0; n < 2; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+    get.mockClear();
+    f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (let n = 0; n < 3; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(get.mock.calls.some(([observed]) => observed === id)).toBe(false);
+  });
+
+  it("visits every ordinary indexed row with a one-read budget while a catalog is active", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const owner = f.makeOwner();
+    const base: NativeSession = {
+      native_ref: "",
+      agent: "claude-code",
+      title: null,
+      created_at: null,
+      updated_at: null,
+      message_count: null,
+      git_branch: null,
+      archived: false,
+      availability: "readable",
+      origin: "interactive",
+      sidechain: false,
+    };
+    const rows: NativeSession[] = [
+      { ...base, native_ref: "outside-a" },
+      { ...base, native_ref: "outside-b" },
+      { ...base, native_ref: "auxiliary", origin: "auxiliary" },
+    ];
+    f.store.sessions.sync("workspace", "claude-code", rows);
+    let time = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => time);
+    let seen = Promise.withResolvers<void>();
+    const get = vi.spyOn(owner, "get").mockImplementation(async () => {
+      time += 60;
+      seen.resolve();
+      return {
+        status: "unknown",
+        source: "agentkib",
+        freshness: "stale",
+        latestResult: null,
+        firstUnread: null,
+        version: null,
+      };
+    });
+    for (let tick = 0; tick < 9; tick++) {
+      seen = Promise.withResolvers<void>();
+      owner.project([{ id: "visible", agent: "claude-code" }], "local");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await seen.promise;
+      await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+      expect(get).toHaveBeenCalledTimes(tick + 1);
+    }
+    const slow = get.mock.calls.map(([id]) => id).filter((id) => id !== "visible");
+    const expected = [
+      f.alias,
+      ...rows.slice(0, 2).map((row) => f.store.sessions.id(row.agent, row.native_ref)),
+    ].sort();
+    expect(slow).toEqual(expected);
+  });
+
   it.each(["directory", "paired"] as const)(
     "keeps auxiliary rows but skips them in %s catalog polling",
     async (mode) => {
@@ -667,17 +830,19 @@ describe("conversation read-state coordination", () => {
       // On the paired path drop the old local window before the paired TTL is
       // renewed. Thus the next tick can only use the remembered paired rows.
       if (mode === "paired") {
-        owner.touchCatalogObservation(rows);
+        owner.touchCatalogObservation("paired", rows);
         const skip = vi.spyOn(owner, "get").mockResolvedValue(state);
         await vi.advanceTimersByTimeAsync(20_000);
         for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
         skip.mockRestore();
-        owner.touchCatalogObservation();
+        owner.touchCatalogObservation("paired");
       }
       const calls = vi.spyOn(owner, "get").mockResolvedValue(state);
       await vi.advanceTimersByTimeAsync(5_000);
       for (let n = 0; n < 21; n++) await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(calls.mock.calls).toEqual([[visible.id, "observer"]]);
+      expect(calls.mock.calls.map(([id, scope]) => [id, scope])).toEqual([
+        [visible.id, "observer"],
+      ]);
     },
   );
 
@@ -753,6 +918,7 @@ describe("conversation read-state coordination", () => {
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       const f = fixture();
       const owner = f.makeOwner();
+      vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
       let time = 0;
       vi.spyOn(performance, "now").mockImplementation(() => time);
       vi.spyOn(performance, "eventLoopUtilization").mockReturnValue({
@@ -825,13 +991,14 @@ describe("conversation read-state coordination", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture();
     const owner = f.makeOwner();
+    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
     await owner.get(f.alias, "local");
     await owner.get("managed", "local");
     const rows = [
       { id: f.alias, agent: "codex", readState: undefined as ConversationReadState | undefined },
     ];
-    owner.project(rows, "local");
-    owner.touchCatalogObservation(rows);
+    owner.project(rows, "local", null);
+    owner.touchCatalogObservation("paired", rows);
     const getReadState = vi.spyOn(owner, "get");
 
     await vi.advanceTimersByTimeAsync(15_000);
@@ -843,7 +1010,7 @@ describe("conversation read-state coordination", () => {
     expect(getReadState).not.toHaveBeenCalled();
     expect(f.request).not.toHaveBeenCalled();
 
-    owner.touchCatalogObservation();
+    owner.touchCatalogObservation("paired");
     const ready = Promise.withResolvers<void>();
     const realGet = ConversationReadStates.prototype.get.bind(owner);
     getReadState.mockImplementation(async (...args) => {

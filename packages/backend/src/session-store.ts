@@ -121,6 +121,31 @@ export class SessionStore {
   #identitySalt?: string;
   // A reversible lookup hint, never a workspace or transcript authorization.
   readonly #nativeRefs = new Map<string, string>();
+  readonly #activityObservers = new Map<(ids: readonly string[]) => void, ReadonlySet<string>>();
+
+  observeIndexActivity(agents: ReadonlySet<string>, observe: (ids: readonly string[]) => void) {
+    this.#activityObservers.set(observe, agents);
+    return () => this.#activityObservers.delete(observe);
+  }
+
+  /** One keyset step through indexed, non-auxiliary conversations. */
+  nextReadObservation(after: string, agents: readonly string[]): string | undefined {
+    const list = JSON.stringify(agents);
+    const row = this.sql.one(
+      `SELECT id FROM conversation_sessions
+         WHERE id>? AND origin IS NOT 'auxiliary' AND agent IN (SELECT value FROM json_each(?))
+           AND ${visibleClassification("conversation_sessions")}
+       UNION ALL SELECT id FROM conversation_collection_sessions
+         WHERE id>? AND origin IS NOT 'auxiliary' AND agent IN (SELECT value FROM json_each(?))
+           AND ${visibleClassification("conversation_collection_sessions")}
+       ORDER BY id LIMIT 1`,
+      after,
+      list,
+      after,
+      list,
+    );
+    if (typeof row?.id === "string") return row.id;
+  }
 
   nativeRefHint(id: string): string | undefined {
     return this.#nativeRefs.get(id);
@@ -383,6 +408,8 @@ export class SessionStore {
     const indexed = storedTime(utcNow());
     const isCodex = agent === "codex";
     const probe = this.newlyIndexedChangesScope;
+    const observers = [...this.#activityObservers].filter(([, agents]) => agents.has(agent));
+    const activity: string[] = [];
     this.#writeAttribution(() => {
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
         ? (normalizedOwner ?? this.owner(workspace))
@@ -391,6 +418,16 @@ export class SessionStore {
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
       const nested = JSON.stringify(collection ? [] : this.#nestedWorkspaces(workspace, owner));
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
+      const priorActivity = observers.length
+        ? new Map(
+            this.sql
+              .rows(
+                `SELECT id,updated_at FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`,
+                preparedIds,
+              )
+              .map(({ id, updated_at }) => [id, updated_at]),
+          )
+        : undefined;
       // Use the same nested-workspace exclusion as the upsert. A Codex row
       // hidden during classification changes scope once the marker is cleared.
       let changed =
@@ -483,14 +520,15 @@ export class SessionStore {
           )
         )
           changed = true;
-        this.sql.run(
+        const updatedAt = storedTime(session.updated_at);
+        const written = this.sql.run(
           `INSERT INTO ${table}(${columns},cwd,git_origin_url,last_indexed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,agent=excluded.agent,title=excluded.title,created_at=excluded.created_at,updated_at=excluded.updated_at,message_count=excluded.message_count,git_branch=excluded.git_branch,archived=excluded.archived,sidechain=excluded.sidechain,availability=excluded.availability,origin=excluded.origin,spawned_by_session_id=excluded.spawned_by_session_id,forked_from_session_id=excluded.forked_from_session_id,cwd=excluded.cwd,git_origin_url=excluded.git_origin_url,last_indexed_at=excluded.last_indexed_at WHERE ${table}.workspace_id NOT IN (SELECT value FROM json_each(?))`,
           session.id,
           owner.id,
           agent,
           session.title,
           session.created_at === null ? null : storedTime(session.created_at),
-          session.updated_at === null ? null : storedTime(session.updated_at),
+          updatedAt,
           session.message_count === null ? null : BigInt(Math.max(0, session.message_count)),
           session.git_branch,
           Number(session.archived),
@@ -506,6 +544,14 @@ export class SessionStore {
           indexed,
           nested,
         );
+        if (
+          written &&
+          updatedAt &&
+          session.origin !== "auxiliary" &&
+          priorActivity?.has(session.id) &&
+          priorActivity.get(session.id) !== updatedAt
+        )
+          activity.push(session.id);
         // A row kept by a nested workspace was not rewritten, so its marker stays.
         if (isCodex)
           this.sql.run(
@@ -572,6 +618,7 @@ export class SessionStore {
       if (this.#nativeRefs.size > 20_000)
         this.#nativeRefs.delete(this.#nativeRefs.keys().next().value!);
     }
+    if (activity.length) for (const [observe] of observers) observe(activity);
   }
   #writeAttribution(operation: () => boolean | (() => boolean)): void {
     const changed = this.sql.transaction(operation);

@@ -600,7 +600,9 @@ export class TypeScriptBackend {
             const rows = await this.#sessionIndex!.read(workspaceId);
             currentTask()?.checkpoint();
             const projected = await this.#withIndexedPins(rows);
-            return readerScope ? readStates.project(projected, readerScope) : projected;
+            return readerScope
+              ? readStates.project(projected, readerScope, workspaceId)
+              : projected;
           },
           { key: workspaceSessionsReadKey, until: "start" },
         ),
@@ -2929,7 +2931,7 @@ export class TypeScriptBackend {
             claim,
             () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
             (params, selection) => this.#readCatalog(params, selection),
-            (rows, readerScope) => this.#readStates!.project(rows, readerScope),
+            (rows, readerScope, source) => this.#readStates!.project(rows, readerScope, source),
           ),
       },
       { ...host, scope: host.scope },

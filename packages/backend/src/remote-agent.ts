@@ -1115,7 +1115,7 @@ export class RemoteAgent {
             if (previous !== catalogVersion())
               throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
           });
-          this.readStates?.touchCatalogObservation?.();
+          this.readStates?.touchCatalogObservation?.(peerId);
           this.#touchDevice(peerId);
           return { notModified: true, catalogVersion: previous };
         }
@@ -1155,7 +1155,7 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
-        if (version) this.readStates?.touchCatalogObservation?.(projected.sessions);
+        this.readStates?.touchCatalogObservation?.(peerId, projected.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
@@ -1382,10 +1382,12 @@ export class RemoteAgent {
           ...(checkout && { checkout }),
         };
       }),
-      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
-        const worktree = facts?.sessions[index];
-        return worktree ? { ...row, worktree } : row;
-      }),
+      sessions: (this.readStates?.project(sessions, "local", null) ?? sessions).map(
+        (row, index) => {
+          const worktree = facts?.sessions[index];
+          return worktree ? { ...row, worktree } : row;
+        },
+      ),
     };
     return { catalog, input, facts, checkedAt, ownershipComplete };
   }

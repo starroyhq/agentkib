@@ -17,6 +17,7 @@ import {
   type SessionSettingValues,
   type WebClient,
 } from "@agentkib/web-client";
+import { sameModelSendState } from "./agents/session-turn-controls";
 import { verifySettingsWrite } from "./session-control-receipts";
 import { forgetPending, rememberPending } from "./conversation/sessions/pending-controls";
 
@@ -119,7 +120,11 @@ export function trackModelDraftReceipt(client: WebClient, requestId: string, mod
   receipts.set(requestId, mode.settled);
   if (receipts.size > 128) receipts.delete(receipts.keys().next().value!);
 }
-export function settleModelDraftReceipt(client: WebClient, requestId: string, result?: ModelSettlement) {
+export function settleModelDraftReceipt(
+  client: WebClient,
+  requestId: string,
+  result?: ModelSettlement,
+) {
   const receipts = modelReceipts.get(client);
   const deliver = receipts?.get(requestId);
   receipts?.delete(requestId);
@@ -253,11 +258,15 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
             if (!unconfirmed) return;
             const selected = current.current;
             const target = selected.draft === unconfirmed ? selected : visit;
-            if (target.draft !== unconfirmed || savedNotices.get(scope.client)?.get(scope.key)?.draft !== unconfirmed)
+            if (
+              target.draft !== unconfirmed ||
+              savedNotices.get(scope.client)?.get(scope.key)?.draft !== unconfirmed
+            )
               return;
-            target.draft = receipt.status === "accepted"
-              ? undefined
-              : { ...unconfirmed, failed: "refused", refusedFields: submitted };
+            target.draft =
+              receipt.status === "accepted"
+                ? undefined
+                : { ...unconfirmed, failed: "refused", refusedFields: submitted };
             publish(target, {
               draft: target.draft,
               refusedField: target.draft ? "settings" : undefined,
@@ -267,7 +276,11 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
         if (!result || (result instanceof ApiError && result.controlOutcome !== "not-dispatched")) {
           if (settlement?.status === "accepted") result = true;
           else if (settlement?.status === "not-dispatched")
-            result = new ApiError(409, settlement.reason ?? "session-state-unavailable", "not-dispatched");
+            result = new ApiError(
+              409,
+              settlement.reason ?? "session-state-unavailable",
+              "not-dispatched",
+            );
         }
         if (!visit.detached && current.current !== visit) return false;
         const pending = visit.draft;
@@ -380,20 +393,6 @@ export function settingsRevisionForSend(
     current.revision <= receipt.revision
   )
     return receipt.revision;
-}
-
-export function sameModelSendState(previous: Live, current: Live) {
-  return (
-    previous.sessionId === current.sessionId &&
-    previous.runtimeBootId === current.runtimeBootId &&
-    previous.executionMode === current.executionMode &&
-    previous.execution?.owner === current.execution?.owner &&
-    previous.connectionGeneration === current.connectionGeneration &&
-    previous.executionLocation === current.executionLocation &&
-    previous.ownershipReason === current.ownershipReason &&
-    previous.status === current.status &&
-    previous.turnId === current.turnId
-  );
 }
 
 type SettingsSource = {

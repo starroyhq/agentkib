@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CODES,
+  type Access,
   type Live,
   type SessionCapabilities,
   type SessionProviderDeclaration,
@@ -75,5 +76,59 @@ export function sessionStopCapabilityAllows(
     (live.sessionId === selected &&
       capabilities?.sessionId === selected &&
       capabilities.features.stop?.available === true)
+  );
+}
+
+export function sessionControlAvailability({
+  ready,
+  access,
+  live,
+  capabilities,
+  selected,
+  provider,
+  canWriteSend,
+  canWriteStop,
+}: {
+  ready: boolean;
+  access?: Access;
+  live?: Live;
+  capabilities?: SessionCapabilities;
+  selected: string;
+  provider?: SessionProviderDeclaration;
+  canWriteSend: boolean;
+  canWriteStop: boolean;
+}) {
+  const permitted =
+    ready && access?.protocolVersion === 2 && access.experimentalEnabled && access.device?.send;
+  return {
+    canSend: !!(
+      permitted &&
+      canWriteSend &&
+      live?.sendEnabled &&
+      live.sessionId === selected &&
+      sessionSendStatusAllows(provider, live, capabilities, selected) &&
+      live.activity !== "compacting"
+    ),
+    canStop: !!(
+      permitted &&
+      canWriteStop &&
+      live?.stopEnabled === true &&
+      sessionStopCapabilityAllows(live, capabilities, selected, provider) &&
+      live.turnId
+    ),
+  };
+}
+
+export function sameModelSendState(previous: Live, current: Live) {
+  return (
+    previous.sessionId === current.sessionId &&
+    previous.runtimeBootId === current.runtimeBootId &&
+    previous.executionMode === current.executionMode &&
+    previous.execution?.owner === current.execution?.owner &&
+    previous.connectionGeneration === current.connectionGeneration &&
+    previous.executionLocation === current.executionLocation &&
+    previous.ownershipReason === current.ownershipReason &&
+    previous.status === current.status &&
+    previous.turnId === current.turnId
   );
 }

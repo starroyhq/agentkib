@@ -142,10 +142,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import {
-  sessionSendStatusAllows,
-  sessionStopCapabilityAllows,
-} from "../../agents/session-turn-controls";
+import { sessionControlAvailability } from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -1082,9 +1079,16 @@ export function useSessionController<Words extends ControllerWords>(
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             if (settings)
-              settleModelDraftReceipt(client, entry.requestId, result.status === "unknown" ? undefined : {
-                status: result.status, reason: result.ack?.reason ?? result.ack?.error,
-              });
+              settleModelDraftReceipt(
+                client,
+                entry.requestId,
+                result.status === "unknown"
+                  ? undefined
+                  : {
+                      status: result.status,
+                      reason: result.ack?.reason ?? result.ack?.error,
+                    },
+              );
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -2800,31 +2804,16 @@ export function useSessionController<Words extends ControllerWords>(
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
-  const canSend =
-    controlReady &&
-    !blocksOutcome(selected, "send") &&
-    online &&
-    !busy &&
-    (!settingsWriteActive || modelWriting) &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    !!live?.sendEnabled &&
-    live.sessionId === selected &&
-    sessionSendStatusAllows(turnProvider, live, capabilities, selected) &&
-    live.activity !== "compacting";
-  const canStop =
-    controlReady &&
-    !blocksOutcome(selected, "stop") &&
-    online &&
-    !busy &&
-    !settingsWriteActive &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    live?.stopEnabled === true &&
-    sessionStopCapabilityAllows(live, capabilities, selected, turnProvider) &&
-    !!live.turnId;
+  const { canSend, canStop } = sessionControlAvailability({
+    ready: controlReady && online && !busy,
+    access,
+    live,
+    capabilities,
+    selected,
+    provider: turnProvider,
+    canWriteSend: (!settingsWriteActive || modelWriting) && !blocksOutcome(selected, "send"),
+    canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
+  });
   const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
   const addHistoryReference = historyReferenceDraft({
     mutating,
@@ -2833,6 +2822,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferencesValue,
     setHistoryReferences,
   });
+  const refusedSend = refusedSends.at(0);
   return {
     historySearchOpen,
     setHistorySearchOpen,
@@ -2899,12 +2889,11 @@ export function useSessionController<Words extends ControllerWords>(
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
-    pendingSend: pendingSend ?? (refusedSends[0] && { ...refusedSends[0], sessionId: selected }),
-    sendPreviewCorrelation: sendPreviews.projection.sendPreviewCorrelation,
-    pendingMessagePreviews: [
-      ...(sendPreviews.projection.pendingMessagePreviews ?? []),
-      ...refusedSends,
-    ],
+    pendingSend: pendingSend ?? (refusedSend && { ...refusedSend, sessionId: selected }),
+    ...sendPreviews.projection,
+    pendingMessagePreviews: refusedSends.length
+      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends]
+      : sendPreviews.projection.pendingMessagePreviews,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

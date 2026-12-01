@@ -26,7 +26,6 @@ import {
 } from "@agentkib/web-client";
 import { isValidMessage } from "@agentkib/conversation-state";
 import { sessionMessageLimit } from "@agentkib/web-client";
-import { sameModelSendState } from "./composer-model-draft";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -36,7 +35,7 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { sessionStopCapabilityAllows } from "./agents/session-turn-controls";
+import { sameModelSendState, sessionStopCapabilityAllows } from "./agents/session-turn-controls";
 import { correlateSendPreviews } from "./send-preview-correlation";
 
 export interface OutcomeDraftItems {
@@ -756,6 +755,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             accessBinding,
             {
               ...identifiedPreview,
+              requestId,
               attachmentNames: context?.attachmentNames,
               attachmentFiles: context?.attachmentFiles,
             },

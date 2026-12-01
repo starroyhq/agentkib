@@ -148,7 +148,7 @@ it.each([
   });
   if (reads === "skipped" || reads === "denied") expect(queue).not.toHaveBeenCalled();
   else expect(queue).toHaveBeenCalledWith("first", "claude-code", expect.any(AbortSignal));
-  const button = screen.queryByRole("button", { name: "恢复", exact: true });
+  const button = screen.queryByRole("button", { name: /^恢复$/ });
   if (visible) {
     expect(screen.getByText("排队已暂停")).toBeVisible();
     if (resume) expect(button).toBeEnabled();

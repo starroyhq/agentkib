@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, lstatSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   ConversationReadResult,
@@ -93,6 +94,7 @@ export class ConversationReadStates {
   #flights = new Map<string, Promise<Target>>();
   #sources = new Map<string, ConversationReadState["source"]>();
   #lastNative = new Map<string, ConversationReadState>();
+  #proofViews = new Map<string, { state: ConversationReadState; result: ConversationReadState }>();
   constructor(
     readonly store: BackendStore,
     readonly sessions: SessionReaders,
@@ -227,7 +229,11 @@ export class ConversationReadStates {
     const { ledgerOnly, readTranscript, observeTranscript } = target.reader;
     try {
       this.ledger.retryObservations(target.key, !!ledgerOnly);
-      if (ledgerOnly) return ledgerOnly(this.ledger.get(target.key, scope));
+      if (ledgerOnly) {
+        const state = this.ledger.get(target.key, scope);
+        if (!isDeepStrictEqual(ledgerOnly(before), ledgerOnly(state))) this.changed();
+        return ledgerOnly(state);
+      }
       if (target.transcript && observeTranscript) {
         const file = readTranscript ? await readTranscript(target.transcript) : target.transcript;
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
@@ -244,8 +250,6 @@ export class ConversationReadStates {
               ])
             : observeTranscript(this.ledger, target.key, file);
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-        if (observation.changed || (before.status === "unknown" && observation.complete))
-          this.changed();
         if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
           const persisted = this.ledger.nativeSnapshot(target.key);
           const verified = persisted?.state ?? native.observer.lastVerified(native.target, scope);
@@ -254,6 +258,7 @@ export class ConversationReadStates {
           this.#sources.set(sourceKey, "agentkib");
         }
         const state = this.ledger.get(target.key, scope);
+        if (!isDeepStrictEqual(before, state)) this.changed();
         if (!observation.complete) {
           const verified = native ? this.ledger.nativeSnapshot(target.key)?.state : null;
           return verified?.status === "unread" && state.status !== "unread"
@@ -354,7 +359,24 @@ export class ConversationReadStates {
     const workspace = this.#observedWorkspace(id, target);
     const before = target.reader.native ? undefined : transcriptStamp(target.transcript);
     const value = await this.#observe(target, scope)
-      .then((state) => this.#withResultProof(target, scope, state))
+      .then(async (state) => {
+        const result = await this.#withResultProof(target, scope, state);
+        if (scope !== "observer" && this.#requiresResultProof(target, state)) {
+          const key = JSON.stringify([target.key, scope]);
+          const prior = this.#proofViews.get(key);
+          if (
+            prior &&
+            isDeepStrictEqual(prior.state, state) &&
+            !isDeepStrictEqual(prior.result, result)
+          )
+            this.changed();
+          this.#proofViews.delete(key);
+          this.#proofViews.set(key, { state, result });
+          if (this.#proofViews.size > 256)
+            this.#proofViews.delete(this.#proofViews.keys().next().value!);
+        }
+        return result;
+      })
       .catch((error: unknown) => {
         throw readStateFailure(error);
       });
@@ -430,7 +452,7 @@ export class ConversationReadStates {
     } catch (error) {
       throw readStateFailure(error);
     }
-    this.changed();
+    if (!isDeepStrictEqual(current, result)) this.changed();
     return target.reader.ledgerOnly?.(result) ?? result;
   }
 
@@ -584,12 +606,14 @@ export class ConversationReadStates {
     options?: { turnStartedAt?: string | null },
   ): void {
     if (this.#closed) return;
-    this.ledger.record(
-      conversationReadKey(target.provider, target.home, target.nativeId),
-      result,
-      !!readStateProvider(target.provider)?.ledgerOnly,
-      options?.turnStartedAt,
-    );
-    this.changed();
+    if (
+      this.ledger.record(
+        conversationReadKey(target.provider, target.home, target.nativeId),
+        result,
+        !!readStateProvider(target.provider)?.ledgerOnly,
+        options?.turnStartedAt,
+      )
+    )
+      this.changed();
   }
 }

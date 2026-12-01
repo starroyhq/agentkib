@@ -287,6 +287,7 @@ export class ReadStateLedger {
   ): boolean {
     // A live completion precedes an initial history scan; keep it outside that baseline.
     const pendingKey = `${pathIdentity(this.dataDir)}\0${key}`;
+    const wasPending = pendingObservations.has(pendingKey);
     try {
       const prior = this.checkpoint(key);
       const changed = this.observe(
@@ -297,14 +298,14 @@ export class ReadStateLedger {
       );
       pendingObservations.get(pendingKey)?.delete(result.id);
       if (pendingObservations.get(pendingKey)?.size === 0) pendingObservations.delete(pendingKey);
-      return changed;
+      return changed || (wasPending && !pendingObservations.has(pendingKey));
     } catch {
       const pending = pendingObservations.get(pendingKey) ?? new Map<string, PendingObservation>();
       if (!pending.has(result.id))
         console.warn("Conversation read-state observation could not be persisted");
       pending.set(result.id, { result, turnStartedAt });
       pendingObservations.set(pendingKey, pending);
-      return false;
+      return !wasPending;
     }
   }
 

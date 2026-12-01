@@ -585,6 +585,33 @@ describe("conversation read-state coordination", () => {
     expect(get.mock.calls.map(([id]) => id)).toEqual(rows.slice(0, 20).map(({ id }) => id));
   });
 
+  it("does not broadcast 30 still-unknown read states across ten observations", async () => {
+    const f = fixture();
+    const ids = Array.from({ length: 30 }, () => randomUUID());
+    const file = path.join(f.root, "no-proven-result.jsonl");
+    writeFileSync(file, "");
+    const owner = f.makeOwner((id) => ({
+      provider: "claude-code",
+      nativeId: id,
+      home: f.home,
+      workspace: f.workspace,
+      transcript: file,
+    }));
+    const state: ConversationReadState = {
+      status: "unknown",
+      source: "agentkib",
+      freshness: "stale",
+      latestResult: null,
+      firstUnread: null,
+      version: null,
+    };
+    vi.spyOn(owner.ledger, "get").mockReturnValue(state);
+    for (let cycle = 0; cycle < 10; cycle++) {
+      for (const id of ids) expect(await owner.get(id, "observer")).toEqual(state);
+    }
+    expect(f.changed).not.toHaveBeenCalled();
+  });
+
   it("does not broadcast unchanged polling cycles but still detects native manual unread", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture(),

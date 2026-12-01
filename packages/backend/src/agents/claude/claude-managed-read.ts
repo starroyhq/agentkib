@@ -256,9 +256,10 @@ import {
 import { usageLimitArmable, usageLimitAutoContinue, usageLimitView } from "../../usage-limit";
 import {
   armClaudeScheduleUsageLimit,
+  canResumeClaudeScheduleQueue,
   claudeScheduleBlocksWork,
+  claudeScheduleHasUnsettledDispatch,
   claudeScheduleListEntry,
-  claudeScheduleNeedsUser,
   claudeScheduleQuotaReaders,
   claudeScheduleReady,
   claudeScheduleView,
@@ -2544,7 +2545,7 @@ export class ClaudeManagedReadOwner {
             return armClaudeScheduleUsageLimit(host, this.bootId);
           case "queue-resume":
           case "goal-resume": {
-            if (host.work.some((work) => work.status === "unknown" || work.status === "dispatched"))
+            if (claudeScheduleHasUnsettledDispatch(host))
               throw new Error("control-outcome-unconfirmed");
             resumeClaudeScheduleQueue(host, operation === "queue-resume");
             if (operation === "goal-resume") {
@@ -6176,7 +6177,7 @@ export class ClaudeManagedReadOwner {
         this.#runners.get(id)?.hasWorker === true,
       "queue-delete": writable,
       "queue-reorder": writable,
-      "queue-resume": idle && host !== null && (host.paused || claudeScheduleNeedsUser(host)),
+      "queue-resume": idle && host !== null && canResumeClaudeScheduleQueue(host),
       "queue-pause": writable && (host?.paused !== true || host.reason === "cancelled"),
       "usage-limit-cancel": writable && typeof host?.usageLimit?.continueAt === "number",
       "usage-limit-continue":

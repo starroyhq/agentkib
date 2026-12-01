@@ -178,6 +178,17 @@ export function claudeScheduleNeedsUser(state: ClaudeHostState): boolean {
   return (state.automaticWorkFailures?.count ?? 0) > automaticWorkDelays.length;
 }
 
+export function claudeScheduleHasUnsettledDispatch(state: ClaudeHostState): boolean {
+  return state.work.some(({ status }) => status === "dispatched" || status === "unknown");
+}
+
+export function canResumeClaudeScheduleQueue(state: ClaudeHostState): boolean {
+  return (
+    (state.paused || state.queueResumeRequired === true || claudeScheduleNeedsUser(state)) &&
+    !claudeScheduleHasUnsettledDispatch(state)
+  );
+}
+
 export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   const reason = state.reason;
   return (

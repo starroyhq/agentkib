@@ -373,6 +373,8 @@ export class SessionIndex {
           workspaces &&
           JSON.stringify(workspaces) !== JSON.stringify(this.#observationWorkspaces())
         ) {
+          // The worker has already advanced its baseline for this discarded result.
+          this.#observationGeneration = randomUUID();
           this.#observeCatalog([{ agent }]);
           continue;
         }

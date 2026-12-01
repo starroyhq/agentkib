@@ -410,7 +410,10 @@ export class SessionStore {
     normalizedOwner?: SessionOwner,
     retainedMetadataIds: readonly string[] = [],
     nativeRefs?: readonly string[],
-    catalogNestedWorkspaces?: readonly string[],
+    catalog?: {
+      nestedWorkspaces?: readonly string[];
+      previous: ReadonlyMap<string, { workspace_id: string; updated_at: string | null }>;
+    },
   ): void {
     if (!supported.includes(agent))
       throw new Error("Conversation indexing is not supported for this Agent");
@@ -445,20 +448,31 @@ export class SessionStore {
         : { id: workspace, aliases: [] };
       // The deepest registered workspace owns a session. An enclosing workspace (such as the
       // home folder) lists the same sessions, but must not take rows a nested one already holds.
-      const nested = JSON.stringify(
-        collection ? [] : (catalogNestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner)),
-      );
+      const nestedWorkspaces = collection
+        ? []
+        : (catalog?.nestedWorkspaces ?? this.#nestedWorkspaces(workspace, owner));
+      const nested = JSON.stringify(nestedWorkspaces);
       const preparedIds = JSON.stringify(prepared.map((session) => session.id));
-      const priorActivity = observers.length
-        ? new Map(
-            this.sql
-              .rows(
-                `SELECT id,updated_at FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`,
-                preparedIds,
-              )
-              .map(({ id, updated_at }) => [id, updated_at]),
-          )
-        : undefined;
+      // Only a verified delta can explicitly move its previous nested row to
+      // the enclosing workspace. Ordinary scans retain the nested-owner guard.
+      const reparented = new Map<string, string>();
+      if (catalog && nestedWorkspaces.length) {
+        for (const { id } of prepared) {
+          const previous = catalog.previous.get(id)?.workspace_id;
+          if (previous && nestedWorkspaces.includes(previous)) reparented.set(id, previous);
+        }
+      }
+      const priorActivity =
+        observers.length && !catalog
+          ? new Map(
+              this.sql
+                .rows(
+                  `SELECT id,updated_at FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`,
+                  preparedIds,
+                )
+                .map(({ id, updated_at }) => [id, updated_at]),
+            )
+          : undefined;
       // Use the same nested-workspace exclusion as the upsert. A Codex row
       // hidden during classification changes scope once the marker is cleared.
       let changed =
@@ -466,12 +480,15 @@ export class SessionStore {
         !!this.sql.one(
           `SELECT 1 FROM ${table} AS session
            WHERE id IN (SELECT value FROM json_each(?))
-             AND workspace_id NOT IN (SELECT value FROM json_each(?))
+             AND (workspace_id NOT IN (SELECT value FROM json_each(?))
+                  OR EXISTS (SELECT 1 FROM json_each(?) AS move
+                             WHERE move.key=session.id AND move.value=session.workspace_id))
              AND (workspace_id<>? OR agent<>? OR (agent='codex' AND EXISTS
                (SELECT 1 FROM schema_meta WHERE key='codex_session_classification_stale:' || session.id)))
            LIMIT 1`,
           preparedIds,
           nested,
+          JSON.stringify(Object.fromEntries(reparented)),
           owner.id,
           agent,
         );
@@ -552,6 +569,10 @@ export class SessionStore {
         )
           changed = true;
         const updatedAt = storedTime(session.updated_at);
+        const formerNestedWorkspace = reparented.get(session.id);
+        const excluded = formerNestedWorkspace
+          ? JSON.stringify(nestedWorkspaces.filter((id) => id !== formerNestedWorkspace))
+          : nested;
         const written = this.sql.run(
           `INSERT INTO ${table}(${columns},cwd,git_origin_url,last_indexed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,agent=excluded.agent,title=excluded.title,created_at=excluded.created_at,updated_at=excluded.updated_at,message_count=excluded.message_count,git_branch=excluded.git_branch,archived=excluded.archived,sidechain=excluded.sidechain,availability=excluded.availability,origin=excluded.origin,spawned_by_session_id=excluded.spawned_by_session_id,forked_from_session_id=excluded.forked_from_session_id,cwd=excluded.cwd,git_origin_url=excluded.git_origin_url,last_indexed_at=excluded.last_indexed_at WHERE ${table}.workspace_id NOT IN (SELECT value FROM json_each(?))`,
           session.id,
@@ -573,14 +594,18 @@ export class SessionStore {
             ? session.git_origin_url.trim()
             : null,
           indexed,
-          nested,
+          excluded,
         );
+        const previous = observers.length ? catalog?.previous.get(session.id) : undefined;
+        const priorUpdatedAt = previous
+          ? storedTime(previous.updated_at)
+          : priorActivity?.get(session.id);
         if (
           written &&
           updatedAt &&
           session.origin !== "auxiliary" &&
-          priorActivity?.has(session.id) &&
-          priorActivity.get(session.id) !== updatedAt
+          priorUpdatedAt !== undefined &&
+          priorUpdatedAt !== updatedAt
         )
           activity.push(session.id);
         // A row kept by a nested workspace was not rewritten, so its marker stays.
@@ -607,7 +632,7 @@ export class SessionStore {
           agent,
         )?.count,
       );
-      if (nativeRefs && catalogNestedWorkspaces)
+      if (nativeRefs && catalog?.nestedWorkspaces)
         this.sql.run(
           `INSERT INTO ${status}(workspace_id,agent,session_count,last_attempt_at,last_success_at,error_key,error_detail)
            VALUES (?,?,?,?,?,NULL,NULL) ON CONFLICT(workspace_id,agent) DO UPDATE SET

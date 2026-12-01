@@ -104,12 +104,23 @@ export function applyNativeCatalogListing(
       workspaceReasons.set(workspace, reasons);
     }
   }
+  const scopedRows = (workspace: string) =>
+    store
+      .list(workspace, observationRoots ? ids : undefined)
+      .filter((row) => row.agent === agent && (!selected || selected.has(row.id)));
+  // A move can delete or upsert a row before we visit its other workspace.
+  // Compare both scopes with the state from before the first write in the batch.
+  const before = observationRoots
+    ? new Map([...scopes.keys()].map((workspace) => [workspace, scopedRows(workspace)]))
+    : undefined;
+  const previous =
+    before &&
+    new Map([...before.values()].flatMap((rows) => rows.map((row) => [row.id, row] as const)));
+
   let changed = false;
   let rowsChanged = false;
   for (const [workspace, sessions] of scopes) {
-    const current = store
-      .list(workspace, observationRoots ? ids : undefined)
-      .filter((row) => row.agent === agent && (!selected || selected.has(row.id)));
+    const current = before?.get(workspace) ?? scopedRows(workspace);
     const status = store.status(workspace).find((value) => value.agent === agent);
     const map = new Map(current.map((row) => [row.id, row]));
     const rows = listing.retainUnobservedTitles
@@ -153,7 +164,16 @@ export function applyNativeCatalogListing(
           ...current.filter(({ id }) => !kept.has(id)).map(({ id }) => refsById.get(id)!),
         ];
       }
-      store.sync(workspace, agent, updates, complete, undefined, [], refs, nested);
+      store.sync(
+        workspace,
+        agent,
+        updates,
+        complete,
+        undefined,
+        [],
+        refs,
+        previous && { nestedWorkspaces: nested, previous },
+      );
       changed = true;
       rowsChanged ||= differs;
     }

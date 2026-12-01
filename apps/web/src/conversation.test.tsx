@@ -904,6 +904,65 @@ describe("stale direct send", () => {
     expect(writes).toHaveLength(1);
   });
 
+  it.each(["native-first", "receipt-first", "unknown"] as const)(
+    "separates the native projection from receipt completion (%s)",
+    async (order) => {
+      const { client, writes, perform, send, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const native = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+      send.mockReturnValueOnce(response.promise);
+      const reads = vi.spyOn(client, "events").mockReturnValue(native.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const user = {
+        id: writes[0]!.requestId,
+        kind: "user-message" as const,
+        content: writes[0]!.text,
+        turn_id: "ow",
+        attachment_count: 0,
+        truncated: false,
+      };
+      const history = {
+        warnings: [],
+        events: [
+          user,
+          {
+            ...user,
+            id: "response",
+            kind: "agent-message" as const,
+            content: "Reply",
+          },
+        ],
+      };
+      if (order === "native-first") {
+        await act(async () => {
+          native.resolve(history);
+          await view.result.current.refresh(true);
+        });
+        expect(view.result.current.page?.events).toContainEqual(user);
+      }
+      await act(async () => {
+        if (order === "unknown") response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+        else response.resolve({ accepted: true });
+      });
+      if (order !== "native-first") {
+        await waitFor(() => expect(reads).toHaveBeenCalled());
+        expect(view.result.current.pendingMessagePreviews).toEqual([
+          expect.objectContaining({ requestId: user.id, sending: false }),
+        ]);
+      }
+      await act(async () => {
+        native.resolve(history);
+        await sending;
+      });
+      expect(view.result.current.page?.events.filter(({ id }) => id === user.id)).toEqual([user]);
+      expect(writes).toHaveLength(1);
+    },
+  );
+
   it("keeps a refused message available without overwriting a newer draft", async () => {
     const { send, writes, perform, view } = await openIdleSession();
     const response = deferred<{ accepted: boolean }>();

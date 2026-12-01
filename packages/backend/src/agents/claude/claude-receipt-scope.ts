@@ -63,6 +63,18 @@ export function claudeAcceptedReceipt(
   };
 }
 
+export function claudeCommandRecorded(dataDir: string, requestId: string): boolean {
+  const database = openManagedLedger(dataDir);
+  if (!database) return false;
+  try {
+    return Boolean(
+      database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId),
+    );
+  } finally {
+    database.close();
+  }
+}
+
 /** Preserve the original request's receipt if a valid control is refused before dispatch. */
 export function recordClaudeControlPreflightRefusal(
   dataDir: string,

@@ -3544,6 +3544,8 @@ export class TypeScriptBackend {
             ? "legacy-device-invalidation"
             : parseDelegationAuthorizationSource(params.authorizationSource);
         if (!authorizationSource) throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+        // Recheck an in-flight Claude settings commit before awaiting other providers.
+        this.#claudeManaged?.invalidateSchedulePermits(sessionId, deviceId);
         this.#claudeBridge?.invalidate(deviceId, sessionId);
         this.#dshBridge?.invalidate(deviceId, sessionId);
         // Quitting changes no device's access. Keep the paired lead's authorization.

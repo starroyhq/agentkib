@@ -2643,7 +2643,7 @@ describe.skipIf(process.platform !== "darwin")(
               body: {
                 current: { modelId: resumedModel },
                 writable: {
-                  effort: { available: true },
+                  effort: { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed },
                 },
               },
             });
@@ -2657,18 +2657,18 @@ describe.skipIf(process.platform !== "darwin")(
             expect(host.read(sessionId).settings.model).toBeUndefined();
             expect(await call("worker_settings", target)).toMatchObject({
               settings: { model: { id: resumedModel }, reasoningEffort: null },
-              writable: { reasoningEffort: true, modelId: true },
+              writable: { reasoningEffort: false, modelId: true },
             });
             expect(
-              await call("worker_settings", { ...target, reasoningEffort: "low" }),
+              await call("worker_settings", { ...target, reasoningEffort: "max" }),
             ).toMatchObject({
               accepted: false,
-              reason: "unsupported-effort",
+              reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
             });
-            expect(await changeSettings({ effort: "low" })).toMatchObject({
+            expect(await changeSettings({ effort: "max" })).toMatchObject({
               accepted: false,
               controlOutcome: "not-dispatched",
-              error: "unsupported-effort",
+              error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
             });
             expect(
               cli.frames().some(({ request }) => request?.subtype === "apply_flag_settings"),

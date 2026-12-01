@@ -14,7 +14,7 @@ import {
   workerSettingsPatch,
 } from "../../../packages/backend/src/orchestration-worker-settings";
 
-it("uses the proved main-thread model when changing only its effort", () => {
+it("keeps terminal model evidence display-only when changing effort", () => {
   const host: ClaudeHostState = {
     version: 1,
     bootId: "boot",
@@ -23,7 +23,7 @@ it("uses the proved main-thread model when changing only its effort", () => {
     settings: {},
     nativeHandoverModel: {
       generation: 1,
-      evidence: { model: "claude-fable-5-2", turnId: "managed-turn" },
+      evidence: { model: "claude-opus-5-5", turnId: "managed-turn" },
     },
     paused: false,
     reason: null,
@@ -33,28 +33,29 @@ it("uses the proved main-thread model when changing only its effort", () => {
   };
   const catalog: Pick<ClaudeRunnerOptionsSnapshot, "models" | "settings"> = {
     models: [
-      { value: "haiku", displayName: "Haiku", supportedEffortLevels: ["high"] },
       {
-        value: "fable",
-        displayName: "Fable",
-        resolvedModel: "claude-fable-5-2",
+        value: "opus",
+        displayName: "Opus",
+        resolvedModel: "claude-opus-5-5",
         supportedEffortLevels: ["max"],
       },
     ],
-    settings: { model: "haiku", effort: "high", permissionMode: null },
+    settings: { model: "claude-opus-5-5[1m]", effort: "max", permissionMode: null },
   };
   const current = projectClaudeCurrentSettings(host, catalog.settings);
-  expect(current).toEqual({ model: "claude-fable-5-2", effort: null, permissionMode: null });
+  expect(current).toEqual({ model: "claude-opus-5-5", effort: null, permissionMode: null });
   const effort = projectClaudeWritableEffort(true, catalog.models, host);
-  expect(effort).toEqual({ available: true });
+  expect(effort).toEqual({ available: false, reason: "native-model-unconfirmed" });
   expect(projectClaudeWritableEffort(false, catalog.models, host)).toEqual({ available: false });
-  const chosen = { model: "fable", effort: "max" } as const;
+  const chosen = { model: "opus", effort: "max" } as const;
   const verify = (input: Record<string, unknown>) =>
     verifyClaudeCatalogSelection(readClaudeHostSettingsInput(input, host), catalog);
-  expect(verify({ effort: "max" })).toEqual(chosen);
+  expect(() => verify({ effort: "max" })).toThrow("native-model-unconfirmed");
+  expect(() =>
+    readClaudeHostSettingsInput({ effort: "max" }, { ...host, settings: { model: "opus" } }),
+  ).not.toThrow();
   expect(verify(chosen)).toEqual(chosen);
-  expect(() => verify({ effort: "high" })).toThrow("unsupported-effort");
-  expect(() => verify({ model: "haiku", effort: "max" })).toThrow("unsupported-effort");
+  expect(() => verify({ model: "opus", effort: "high" })).toThrow("unsupported-effort");
 
   const unproved = { ...host, nativeHandoverModel: { generation: 1 } };
   expect(projectClaudeWritableEffort(true, catalog.models, unproved)).toEqual({
@@ -77,18 +78,15 @@ it("uses the proved main-thread model when changing only its effort", () => {
     "idle",
   );
   expect(view.settings).toMatchObject({
-    model: { id: "claude-fable-5-2", label: "Fable" },
+    model: { id: "claude-opus-5-5", label: "Opus" },
     reasoningEffort: null,
     editable: true,
   });
-  expect(view.canEdit.effort).toBe(true);
-  expect(workerSettingsPatch(workerSettingsInput({ reasoningEffort: "max" }), view)).toEqual({
-    effort: "max",
-  });
-  expect(() => workerSettingsPatch(workerSettingsInput({ reasoningEffort: "high" }), view)).toThrow(
-    "unsupported-effort",
+  expect(view.canEdit.effort).toBe(false);
+  expect(() => workerSettingsPatch(workerSettingsInput({ reasoningEffort: "max" }), view)).toThrow(
+    "native-model-unconfirmed",
   );
   expect(
-    workerSettingsPatch(workerSettingsInput({ modelId: "fable", reasoningEffort: "max" }), view),
+    workerSettingsPatch(workerSettingsInput({ modelId: "opus", reasoningEffort: "max" }), view),
   ).toEqual(chosen);
 });

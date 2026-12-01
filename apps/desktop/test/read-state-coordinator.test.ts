@@ -687,67 +687,75 @@ describe("conversation read-state coordination", () => {
     expect(get.mock.calls.map(([id]) => id).sort()).toEqual([scoped.id, rows[1]!.id].sort());
   });
 
-  it("observes an updated unopened Claude terminal on the next poll even outside every window", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
-    const f = fixture();
-    const nativeId = randomUUID();
-    const dir = path.join(f.environment.CLAUDE_CONFIG_DIR, "projects", "fixture");
-    const file = path.join(dir, `${nativeId}.jsonl`);
-    mkdirSync(dir, { recursive: true });
-    const prompt = (uuid: string) =>
-      JSON.stringify({
-        type: "user",
-        uuid,
-        isSidechain: false,
-        entrypoint: "cli",
-        cwd: f.workspace,
-        sessionId: nativeId,
-        message: { role: "user", content: "Prompt" },
-      }) + "\n";
-    writeFileSync(file, prompt(randomUUID()));
-    const source = new ClaudeSessions(f.environment).list(f.workspace).sessions[0]!.session;
-    f.store.sessions.sync("workspace", "claude-code", [source]);
-    const owner = f.makeOwner();
-    const id = f.store.sessions.id("claude-code", nativeId);
-    await owner.get(id, "observer");
-    // Keep the slow path pointed at another real row on this tick.
-    vi.spyOn(f.store.sessions, "nextReadObservations").mockReturnValue([f.alias]);
-    const turn = randomUUID();
-    appendFileSync(
-      file,
-      prompt(turn) +
+  it.each(["index activity", "slow fallback"] as const)(
+    "%s publishes a new result from an unopened Claude terminal",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const f = fixture();
+      const nativeId = randomUUID();
+      const dir = path.join(f.environment.CLAUDE_CONFIG_DIR, "projects", "fixture");
+      const file = path.join(dir, `${nativeId}.jsonl`);
+      mkdirSync(dir, { recursive: true });
+      const prompt = (uuid: string) =>
         JSON.stringify({
-          type: "system",
-          subtype: "turn_duration",
+          type: "user",
+          uuid,
+          isSidechain: false,
+          entrypoint: "cli",
+          cwd: f.workspace,
           sessionId: nativeId,
-          timestamp: "2026-11-28T10:00:10Z",
-          uuid: randomUUID(),
-        }) +
-        "\n",
-    );
-    const updated_at = "2026-11-28T10:00:10Z";
-    f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
-    const done = Promise.withResolvers<void>();
-    const read = owner.get.bind(owner);
-    const get = vi.spyOn(owner, "get").mockImplementation(async (...args) => {
-      const value = await read(...args);
-      if (args[0] === id) done.resolve();
-      return value;
-    });
-    await vi.advanceTimersByTimeAsync(5_000);
-    await done.promise;
-    const key = conversationReadKey("claude-code", f.environment.CLAUDE_CONFIG_DIR, nativeId);
-    expect(owner.ledger.get(key, "local")).toMatchObject({
-      status: "unread",
-      latestResult: { turnId: turn },
-    });
-    for (let n = 0; n < 2; n++) await new Promise<void>((resolve) => setImmediate(resolve));
-    get.mockClear();
-    f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
-    await vi.advanceTimersByTimeAsync(5_000);
-    for (let n = 0; n < 3; n++) await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(get.mock.calls.some(([observed]) => observed === id)).toBe(false);
-  });
+          message: { role: "user", content: "Prompt" },
+        }) + "\n";
+      writeFileSync(file, prompt(randomUUID()));
+      const source = new ClaudeSessions(f.environment).list(f.workspace).sessions[0]!.session;
+      f.store.sessions.sync("workspace", "claude-code", [source]);
+      const owner = f.makeOwner();
+      const id = f.store.sessions.id("claude-code", nativeId);
+      await owner.get(id, "observer");
+      f.changed.mockClear();
+      const slow = vi.spyOn(f.store.sessions, "nextReadObservations");
+      slow.mockReturnValue([mode === "slow fallback" ? id : f.alias]);
+      const turn = randomUUID();
+      appendFileSync(
+        file,
+        prompt(turn) +
+          JSON.stringify({
+            type: "system",
+            subtype: "turn_duration",
+            sessionId: nativeId,
+            timestamp: "2026-11-28T10:00:10Z",
+            uuid: randomUUID(),
+          }) +
+          "\n",
+      );
+      const updated_at = "2026-11-28T10:00:10Z";
+      if (mode === "index activity")
+        f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
+      const done = Promise.withResolvers<void>();
+      const read = owner.get.bind(owner);
+      const get = vi.spyOn(owner, "get").mockImplementation(async (...args) => {
+        const value = await read(...args);
+        if (args[0] === id) done.resolve();
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await done.promise;
+      const key = conversationReadKey("claude-code", f.environment.CLAUDE_CONFIG_DIR, nativeId);
+      expect(owner.ledger.get(key, "local")).toMatchObject({
+        status: "unread",
+        latestResult: { turnId: turn },
+      });
+      for (let n = 0; n < 2; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+      if (mode === "slow fallback") expect(f.changed.mock.calls).toHaveLength(1);
+      get.mockClear();
+      if (mode === "index activity")
+        f.store.sessions.sync("workspace", "claude-code", [{ ...source, updated_at }]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      for (let n = 0; n < 3; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(get.mock.calls.some(([observed]) => observed === id)).toBe(false);
+      if (mode === "slow fallback") expect(f.changed.mock.calls).toHaveLength(1);
+    },
+  );
 
   it.each(["established", "new"] as const)(
     "paces slow observations of %s targets without skipping indexed sessions",
@@ -816,6 +824,53 @@ describe("conversation read-state coordination", () => {
       }
     },
   );
+
+  it("does not invalidate the catalog while observing 6105 new background rows", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const f = fixture();
+    f.store.sessions.sync("workspace", "codex", []);
+    const rows: NativeSession[] = Array.from({ length: 6_105 }, (_, index) => ({
+      native_ref: `background-${index}`,
+      agent: "claude-code",
+      title: null,
+      created_at: null,
+      updated_at: null,
+      message_count: null,
+      git_branch: null,
+      archived: false,
+      availability: "readable",
+      origin: "interactive",
+      sidechain: false,
+    }));
+    f.store.sessions.sync("workspace", "claude-code", rows);
+    const owner = f.makeOwner();
+    let seen = Promise.withResolvers<void>();
+    // Exercise the real candidate scan and poll loop, with unchanged native
+    // observations so this test doesn't need thousands of transcript files.
+    const get = vi.spyOn(owner, "get").mockImplementation(async () => {
+      seen.resolve();
+      return {
+        status: "unknown",
+        source: "agentkib",
+        freshness: "current",
+        latestResult: null,
+        firstUnread: null,
+        version: null,
+      };
+    });
+    for (let tick = 0; tick < rows.length; tick++) {
+      seen = Promise.withResolvers<void>();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await seen.promise;
+      await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+    }
+    expect(get).toHaveBeenCalledTimes(rows.length);
+    expect(new Set(get.mock.calls.map(([id]) => id))).toEqual(
+      new Set(rows.map((row) => f.store.sessions.id(row.agent, row.native_ref))),
+    );
+    expect(f.changed.mock.calls).toHaveLength(0);
+  });
 
   it("visits every ordinary indexed row with a one-read budget while a catalog is active", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });

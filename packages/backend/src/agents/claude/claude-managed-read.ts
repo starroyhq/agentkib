@@ -714,7 +714,7 @@ export class ClaudeManagedReadOwner {
       "queue-list",
       this.#sessionOperation(async ({ id }) => {
         await this.#live(id, false);
-        return projectClaudeQueue(this.#observedHostState(id));
+        return projectClaudeQueue(this.#observedHostState(id), this.#load(id)?.released !== false);
       }),
     ],
     ["schedule-list", this.#operation((_value, id) => this.#scheduleList(id))],
@@ -5201,7 +5201,7 @@ export class ClaudeManagedReadOwner {
     const host = this.#observedHostState(id);
     live.revision = Number(live.revision ?? 0) + host.revision;
     live.goal = host.goal;
-    live.schedule = claudeScheduleView(host);
+    live.schedule = claudeScheduleView(host, record.released);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     if (record.released) this.#lastPermission.delete(id);

@@ -3402,6 +3402,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(await sending).toMatchObject({ accepted: true });
         }
         await expect.poll(async () => (await owner.live(fork.sessionId, true)).status).toBe("idle");
+        expect(new ClaudeHostStateStore(f.root, owner.bootId).read(fork.sessionId)).toMatchObject({
+          paused: false,
+          reason: null,
+        });
         expect(
           f
             .frames()
@@ -5559,10 +5563,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect
         .poll(async () => (await f.owner.live(second.sessionId, true)).status)
         .toBe("idle");
-      expect(new ClaudeHostStateStore(f.root, owner.bootId).read(fork.sessionId)).toMatchObject({
-        paused: false,
-        reason: null,
-      });
       const third = await create(f.owner, { deviceId: "device-c" });
       await control(f.owner, third.sessionId, "queue-add", { deviceId: "device-c", text: "C" });
       const initializations = f
@@ -5575,6 +5575,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .toBe(initializations + 1);
       f.owner.invalidateSchedulePermits(undefined, "device-c");
       await rejected;
+      // The scheduler fences the pending item when its device loses permission.
+      await f.owner.request({
+        operation: "schedule-pause",
+        sessionId: third.sessionId,
+        deviceId: "device-c",
+        requestId: randomUUID(),
+        runtimeBootId: f.owner.bootId,
+        reason: "authorization-revoked",
+      });
+      await expect(f.owner.live(third.sessionId, true)).resolves.toMatchObject({
+        schedule: { paused: true, reason: "authorization-revoked" },
+      });
+      await expect(
+        f.owner.request({ operation: "queue-list", sessionId: third.sessionId }),
+      ).resolves.toMatchObject({
+        paused: true,
+        requiresResume: true,
+        data: [{ status: "pending", deviceId: "device-c" }],
+      });
+      await expect(f.owner.live(second.sessionId, true)).resolves.toMatchObject({
+        schedule: { paused: false, reason: null },
+      });
       expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
 

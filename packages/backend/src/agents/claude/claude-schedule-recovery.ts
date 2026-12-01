@@ -128,20 +128,20 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   );
 }
 
-export function claudeScheduleView(state: ClaudeHostState): SessionSchedule {
-  const workerQueueRequiresResume = claudeWorkerQueueNeedsResume(state);
+export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  // A retired unknown attempt leaves a resume guard even after its item stops being active.
   const paused =
+    !released &&
     state.paused &&
     state.reason !== "released" &&
-    state.work.some(active) &&
-    (workerQueueRequiresResume ||
-      claudeUpgradeQueuePaused(state) ||
-      !claudeSchedulePauseNeedsOwnership(state, true));
+    (state.queueResumeRequired === true ||
+      state.reason === unconfirmedQueuePause ||
+      state.work.some(active));
   return {
     paused,
     reason: paused ? state.reason : null,
     revision: state.revision,
-    workerQueueRequiresResume,
+    workerQueueRequiresResume: claudeWorkerQueueNeedsResume(state),
   };
 }
 

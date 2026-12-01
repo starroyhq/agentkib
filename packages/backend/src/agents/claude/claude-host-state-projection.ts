@@ -44,12 +44,17 @@ export function projectClaudeManagedLiveSource(
   };
 }
 
-export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
+export function projectClaudeQueue(
+  state: ClaudeHostState,
+  released = false,
+): Record<string, unknown> {
   const unconfirmedItemIds = state.work
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
     .map((item) => item.id);
-  const schedule = claudeScheduleView(state);
+  const schedule = claudeScheduleView(state, released);
   const automationPaused =
+    !released &&
+    state.reason !== "released" &&
     claudeScheduleNeedsUser(state) &&
     state.work.some(
       ({ kind, status }) => status === "pending" && (kind === "report" || kind === "continue"),

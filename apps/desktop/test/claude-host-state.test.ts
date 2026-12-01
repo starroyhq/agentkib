@@ -67,6 +67,23 @@ it.each([false, true])(
   },
 );
 
+it.each(["owner-opened-elsewhere", "authorization-revoked"])(
+  "reports a %s pause only while it holds pending work",
+  async (reason) => {
+    const { store, sessionId } = await fixture();
+    store.pause(sessionId, reason);
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+      paused: false,
+      reason: null,
+    });
+    const work = queued();
+    store.update(sessionId, (state) => state.work.push(work));
+    const stalled = store.read(sessionId);
+    expect(claudeScheduleView(stalled)).toMatchObject({ paused: true, reason });
+    expect(projectClaudeQueue(stalled)).toMatchObject({ paused: true, reason });
+  },
+);
+
 it("preserves a user queue pause across a terminal handback and adoption", async () => {
   const { store, sessionId } = await fixture();
   store.pause(sessionId, "user-paused");

@@ -257,14 +257,11 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     );
     cleanups.push(() => index.close());
     const rows = await index.refresh({ workspaceId: "workspace", force: true });
-    expect(
-      rows.filter((row) => row.agent === "claude-code").map((row) => [row.id, row.origin]),
-    ).toEqual(
-      expect.arrayContaining([
-        [f.id, "interactive"],
-        ...programs.map((id) => [f.store.sessions.id("claude-code", id), "execution"]),
-      ]),
-    );
+    const origins = new Map(rows.map(({ id, origin }) => [id, origin]));
+    expect(origins.get(f.id)).toBe("interactive");
+    for (const id of programs) {
+      expect(origins.get(f.store.sessions.id("claude-code", id))).toBe("execution");
+    }
   });
 
   it("reads only selected managed metadata while suppressing native aliases of hidden records", async () => {

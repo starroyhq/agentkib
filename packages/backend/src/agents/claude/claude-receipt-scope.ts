@@ -1,4 +1,8 @@
-import { CLAUDE_COMMAND_REFUSALS, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  CLAUDE_COMMAND_REFUSALS,
+  claudeInputUsesSlashCommand,
+  parseRemoteErrorCode,
+} from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import {
   controlReceiptFingerprint,
@@ -42,6 +46,27 @@ export function claudeHasPendingOwnership(
   transferring = false,
 ): boolean {
   return claudeOwnershipPending(readPendingManagedCommands(dataDir, sessionId), transferring);
+}
+
+export function claudeAcceptedReceipt(
+  sessionId: string,
+  requestId: string,
+  runtimeBootId: string,
+  publicInputHash?: string,
+  live?: Record<string, unknown>,
+  input?: unknown,
+) {
+  return {
+    accepted: true,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId,
+    controlOutcome: "accepted",
+    ...(claudeInputUsesSlashCommand(input) ? { nativeMessageId: null } : {}),
+    ...(publicInputHash ? { publicInputHash } : {}),
+    ...(live ? { live } : {}),
+  };
 }
 
 export function claudeCommandRecorded(dataDir: string, requestId: string): boolean {

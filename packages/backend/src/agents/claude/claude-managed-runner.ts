@@ -36,7 +36,6 @@ import {
   type ContextUsage,
 } from "../../context-usage";
 import {
-  claudeModelIdentity,
   claudeModelOption,
   isClaudePermissionMode,
   parseClaudeSlashCommand,
@@ -60,6 +59,7 @@ import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
 import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
 import {
   effortLevels,
+  confirmedClaudeAppliedSettings,
   normalizeObservedPermissionMode,
   projectCommands,
   shortString,
@@ -2200,14 +2200,10 @@ export class ClaudeManagedRunnerProcess {
   async confirmsAutoPermission(): Promise<boolean> {
     if (this.#observedPermissionMode !== "auto") return false;
     const { applied } = await this.#requestControl({ subtype: "get_settings" }, 4_000);
-    const actual = object(applied) ? applied.model : undefined;
-    if (!shortString(actual, 256) || this.#observedPermissionMode !== "auto") return false;
-    const expected = this.#settings.model;
-    return (
-      !expected ||
-      expected === actual ||
-      claudeModelIdentity(this.#models, expected) === actual.trim().toLowerCase()
-    );
+    const confirmed = confirmedClaudeAppliedSettings(applied, this.#settings.model, this.#models);
+    if (!confirmed || this.#observedPermissionMode !== "auto") return false;
+    Object.assign(this.#effectiveSettings, confirmed);
+    return true;
   }
 
   async steer(
@@ -2304,6 +2300,15 @@ export class ClaudeManagedRunnerProcess {
 
   canRestoreNativeDefaults(changed: () => void): boolean {
     return this.#canRetireInactive(true) && this.#durableJobs.observeEmpty(changed);
+  }
+
+  canStageIdleSettings(): boolean {
+    return (
+      this.#settingsAcknowledged &&
+      this.state.initialized &&
+      this.#canRetireInactive(true) &&
+      !this.state.durableJobs()
+    );
   }
 
   retireIfInactive(preservePendingWakes = false, revalidate?: () => void): Promise<boolean> | null {

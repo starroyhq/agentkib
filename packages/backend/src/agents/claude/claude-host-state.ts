@@ -3,7 +3,6 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type ClaudePermissionMode,
-  type SessionSchedule,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -40,7 +39,6 @@ import {
   claudeScheduleBlocksWork,
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
-  claudeWorkerQueueNeedsResume,
   clearClaudeSchedulePause,
   clearObservedClaudeSchedulePause,
   noteClaudeAutomaticWorkCompletion,
@@ -313,15 +311,6 @@ const fresh = (bootId: string): ClaudeHostState => ({
 });
 export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
   state.work.some((item) => item.status === "unknown");
-
-export function claudeScheduleView(state: ClaudeHostState): SessionSchedule {
-  return {
-    paused: state.paused,
-    reason: state.reason,
-    revision: state.revision,
-    workerQueueRequiresResume: claudeWorkerQueueNeedsResume(state),
-  };
-}
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
@@ -1058,14 +1047,16 @@ export class ClaudeHostStateStore {
 
   pause(sessionId: string, reason: string): void {
     this.update(sessionId, (state) => {
+      const pauseReason =
+        reason === "released" && state.reason === "user-paused" ? state.reason : reason;
       if (this.scheduling.requireQueueConfirmation) {
         state.paused = true;
-        state.reason = reason;
-      } else if (!setClaudeSchedulePause(state, reason)) return;
+        state.reason = pauseReason;
+      } else if (!setClaudeSchedulePause(state, pauseReason)) return;
       for (const item of state.work) if (item.status === "claimed") item.status = "pending";
       if (state.goal?.status === "active") {
         state.goal.status = "paused";
-        state.goal.reason = reason;
+        state.goal.reason = pauseReason;
       }
     });
   }
@@ -1101,6 +1092,14 @@ export class ClaudeHostStateStore {
       clearObservedClaudeSchedulePause(state);
       return true;
     });
+  }
+
+  recoverReleasedPause(sessionId: string): void {
+    try {
+      if (this.peek(sessionId)?.reason === "released") this.recoverObservedPause(sessionId);
+    } catch {
+      // The scheduler rechecks independently of the accepted send.
+    }
   }
 
   /** Prevent the scheduler from using the gap between interrupting the turn and closing the host. */

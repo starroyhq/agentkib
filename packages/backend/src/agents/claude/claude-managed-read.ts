@@ -1347,6 +1347,7 @@ export class ClaudeManagedReadOwner {
         this.bootId,
         value.publicInputHash,
         nextLive,
+        content,
       );
       receipt.finish(result);
       if (operation === "send") {

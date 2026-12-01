@@ -1,6 +1,6 @@
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import {
   Doctor,
@@ -110,6 +110,34 @@ describe("kept workspace diagnostics", () => {
     await other;
     expect(order.indexOf("other-0")).toBeLessThan(order.indexOf("c"));
     expect(order.filter((entry) => !entry.startsWith("other"))).toEqual(["a", "b", "c"]);
+  });
+
+  it("keeps a worker result only for the workspace still registered at the scanned path", async () => {
+    const { f } = setup();
+    const requested = Promise.withResolvers<void>();
+    const scanned = Promise.withResolvers<DoctorSummary>();
+    let workspace = f.project;
+    const scan = vi.fn(() => {
+      requested.resolve();
+      return scanned.promise;
+    });
+    const doctor = new Doctor(f.context, () => workspace, undefined, scan);
+    const result = doctor.refresh(["a"]);
+    await requested.promise;
+    expect(scan).toHaveBeenCalledWith("a", f.project);
+    workspace = f.root;
+    scanned.resolve({
+      workspace_id: "a",
+      error_count: 0,
+      warning_count: 1,
+      info_count: 0,
+      repairable_count: 0,
+      checked_at: new Date().toISOString(),
+    });
+    expect(await result).toEqual({ checked: 0, failed: 1 });
+    expect(doctor.summaries.get(["a"])).toEqual([]);
+    await doctor.refresh(["a"]);
+    expect(doctor.summaries.get(["a"])).toMatchObject([{ workspace_id: "a", warning_count: 1 }]);
   });
 });
 

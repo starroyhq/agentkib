@@ -831,6 +831,65 @@ describe("Project Agent worker settings", () => {
     expect(write).toHaveBeenCalledTimes(2);
   });
 
+  it("shows the idle Codex effort while running and never a catalog default", async () => {
+    const f = await fixture();
+    let selected: Record<string, unknown> = { model: "fixture-model-a", effort: "high" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      models: [
+        {
+          id: "fixture-model-a",
+          name: "Fixture A",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+        },
+      ],
+      settings: {
+        selected,
+        current: { model: "fixture-model-a", effort: null },
+        defaults: { model: "fixture-model-a", effort: "low" },
+        writable: { model: true, effort: true },
+      },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "high", editable: false } }],
+    });
+    selected = { model: "fixture-model-a", effort: null };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
+  it("shows the idle Claude effort while running and never the native default", async () => {
+    const f = await fixture("claude-code");
+    let selected: Record<string, unknown> = { model: "fable", effort: "max" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      selected,
+      current: { model: "claude-fable-5-2", effort: null },
+      defaults: { model: "fable", effort: "low", permissionMode: null },
+      models: [
+        { id: "fable", resolvedModel: "claude-fable-5-2", name: "Fable", efforts: ["low", "max"] },
+      ],
+      writable: { model: true, effort: true },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "max", editable: false } }],
+    });
+    selected = { model: "fable" };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
     const f = await fixture();
     expect(await f.call("worker_settings", { ...worker, serviceTierId: null })).toMatchObject({
@@ -2801,6 +2860,57 @@ describe("Worker interruptions during app quit", () => {
 });
 
 describe("lead registry", () => {
+  it.each([true, false])(
+    "retains 43 paused report batches across restart and resume (can merge: %s)",
+    async (canMerge) => {
+      const root = directory();
+      const { lanes } = host();
+      const before = service(lanes, root);
+      before.designate(OWNER);
+      await assignWorker(before);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      before.pause(LEAD);
+      const exactPrefix = "界".repeat(5_330);
+      const texts = Array.from({ length: 43 }, (_, index) =>
+        index === 0
+          ? "Legacy report"
+          : !canMerge
+            ? `Part ${index}: ${"界".repeat(3_000)}`
+            : index === 1
+              ? exactPrefix
+              : index === 2
+                ? "12345678"
+                : `Part ${index}`,
+      );
+      for (const [index, text] of texts.entries())
+        before.registry.update(LEAD, (lead) => {
+          lead.pendingReports.push(text);
+          (lead.pendingReportParts ??= []).push(
+            index === 0 ? null : [{ text, occurredAt: index, sourceLaneIds: [lane.id] }],
+          );
+        });
+      await before.close();
+
+      const deliver = vi.fn((_id, _device, _text: string) => true);
+      const after = service(lanes, root, "next-boot", deliver);
+      const stored = after.status(LEAD)!;
+      expect(stored.pendingReports.join("\n\n")).toBe(texts.join("\n\n"));
+      expect(stored.pendingReportParts?.[0]).toBeNull();
+      expect(
+        stored.pendingReportParts?.flatMap((parts) => parts?.map(({ text }) => text) ?? []),
+      ).toEqual(texts.slice(1));
+      expect(stored.pendingReports).toHaveLength(canMerge ? 32 : 43);
+      if (canMerge) expect(Buffer.byteLength(stored.pendingReports[1]!)).toBe(16_000);
+      await after.catchUp();
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(deliver.mock.calls.map(([, , text]) => text).join("\n\n")).toBe(texts.join("\n\n"));
+      expect(after.status(LEAD)?.reportDeliveries ?? []).toEqual([]);
+    },
+  );
+
   it("keeps active delegation across processes after a restart", () => {
     const root = directory();
     const first = new LeadRegistry(root, "boot-1");

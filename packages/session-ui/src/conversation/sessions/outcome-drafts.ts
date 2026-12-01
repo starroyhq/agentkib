@@ -13,20 +13,6 @@ export interface OutcomeDraftRecord extends OutcomeDraftPayload {
   preview?: PendingSendPreview;
 }
 
-function pendingInputPreviews(
-  entries: readonly PendingControl[],
-  scope: string | undefined,
-  drafts: ReadonlyMap<string, OutcomeDraftRecord>,
-): PendingSendPreview[] | undefined {
-  if (!scope) return;
-  // Storage retains submission order. Only the originating client's memory has preview data.
-  const previews = entries.flatMap(({ requestId }) => {
-    const draft = drafts.get(requestId);
-    return draft?.scope === scope && draft.preview ? [draft.preview] : [];
-  });
-  return previews.length ? previews : undefined;
-}
-
 export interface DetachedOutcomeDraft extends Pick<OutcomeDraftPayload, "attachmentIds"> {
   sessionId: string;
   requestId: string;
@@ -169,8 +155,6 @@ export function useOutcomeDrafts(
     detachedOutcomeDraft,
     drafts,
     latestInput,
-    previews: (entries: readonly PendingControl[], scope: string | undefined) =>
-      pendingInputPreviews(entries, scope, drafts.current),
     detach,
     keep,
     keepAction,

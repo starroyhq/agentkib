@@ -635,3 +635,11 @@ export {
 export { isCodexFollowerUnavailable } from "./agents/session-turn-controls";
 
 export { flushComposerModelDrafts } from "./composer-model-draft";
+export {
+  observeWindowedSessionRows,
+  resampleWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  useKeepWindowedSessionRow,
+  WindowedSessionRows,
+} from "./windowed-session-rows";

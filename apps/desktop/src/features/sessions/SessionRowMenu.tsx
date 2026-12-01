@@ -1,6 +1,10 @@
 import { useState, type ComponentProps } from "react";
 import { Users } from "lucide-react";
-import { SessionManagementRowMenu, type SessionManagementRowMenuProps } from "@agentkib/session-ui";
+import {
+  SessionManagementRowMenu,
+  useKeepWindowedSessionRow,
+  type SessionManagementRowMenuProps,
+} from "@agentkib/session-ui";
 import {
   sessionProviderDeclaration,
   type ConversationReadState,
@@ -121,6 +125,7 @@ export function SessionRowMenu({
   const dialogs = useAppDialogs();
   const [client] = useState(createDesktopConversationClient);
   const [assigningWorkers, setAssigningWorkers] = useState(false);
+  useKeepWindowedSessionRow(assigningWorkers);
   const assignment = workerAssignmentCopy[locale];
   const offersAssignment = sessionProviderDeclaration(session.agent)?.projectAgent?.lead === true;
   const assignmentUnavailable =

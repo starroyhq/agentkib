@@ -8,6 +8,7 @@ import { AlertTriangle } from "lucide-react";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,7 +53,11 @@ import {
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
+import type {
+  createSessionControl,
+  OutcomeDraftItems,
+  useSendDraftRegistration,
+} from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
@@ -97,6 +102,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
+    registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -342,6 +348,7 @@ export function SessionComposer({
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
+    restoreSubmitted,
     preview,
     setPreviewKey,
     unavailablePreview,
@@ -569,6 +576,29 @@ export function SessionComposer({
   const sendSnapshot = useRef({ uploads, resources, historyReferences, message });
   const snapshot = { uploads, resources, historyReferences, message };
   sendSnapshot.current = snapshot;
+  const { registerSendDraft } = session;
+  const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
+  useLayoutEffect(
+    () =>
+      registerSendDraft?.({
+        hasContext: !!(uploads.length || resources.length),
+        take: () => {
+          const visit = generation.current;
+          clearUploads();
+          setResources([]);
+          return {
+            attachmentNames: uploads.map(({ name }) => name),
+            attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
+            restore: () => {
+              if (visit !== generation.current) return;
+              restoreSubmitted();
+              setResources(resources);
+            },
+          };
+        },
+      }),
+    [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal],
+  );
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -697,6 +727,7 @@ export function SessionComposer({
       resourceIds.length || historyReferences.length
         ? [{ resourceSelections, historyReferences }]
         : [];
+    const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
     try {
       const settings =
@@ -715,7 +746,7 @@ export function SessionComposer({
         )
           return;
       }
-      setSubmitted(true);
+      setSubmitted(!detached);
       // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"
@@ -746,12 +777,14 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        clearUploads();
-        setHistoryReferences?.([]);
-        setComposerText("");
-        setMessage(keptDraft ?? "");
+        if (!detached) {
+          clearUploads();
+          setHistoryReferences?.([]);
+          setComposerText("");
+          setMessage(keptDraft ?? "");
+        }
         setSubmitted(false);
-      } else if (!result && requestGeneration === generation.current) {
+      } else if (!result && !detached && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = true;
       }
     } finally {
@@ -859,7 +892,9 @@ export function SessionComposer({
       label={runningReady ? runningLabel : t.send}
       title={runningReady ? runningTitle : undefined}
       loading={showSending}
-      disabled={(!directReady && !runningReady) || !valid || submitted || sendOutcomePending}
+      disabled={
+        (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
+      }
     />
   );
   const primaryAction = (
@@ -932,7 +967,8 @@ export function SessionComposer({
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
           readOnly: sendOutcomePending,
-          disabled: providerDisabled || (busy && !settingsOnlyBlocked) || submitted,
+          disabled:
+            providerDisabled || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
         onEditorKeyDown={(event, composing) => {

@@ -159,6 +159,8 @@ const STALE_AFTER_MS = 20 * MINUTE;
 const ACTIVITY_REGISTRATION_MS = 3 * MINUTE;
 /** iOS ends a Live Activity after eight hours; a new one replaces it a little earlier. */
 const ACTIVITY_LIFETIME_MS = 8 * HOUR - 10 * MINUTE;
+/** iOS ends a Live Activity by itself after this long. */
+const ACTIVITY_MAX_MS = 8 * HOUR;
 /** How long an ended activity stays on the Lock Screen. */
 const ENDED_VISIBLE_MS = 5 * MINUTE;
 /** Other target-specific refusals keep their existing cooldown. */
@@ -210,6 +212,15 @@ interface Activity {
 }
 type PushChannel = "alerts" | "activity";
 
+/** An end the relay did not take; the phone still shows the activity until one reaches it. */
+interface PendingEnd {
+  content: PushActivityContent;
+  dismissalDate: number;
+  /** When the activity started; iOS removes it by itself 8 hours later. */
+  startedAt: number;
+  retryAt: number;
+}
+
 interface TargetState {
   updatedAt: number;
   alertsOffUntil: number;
@@ -223,6 +234,7 @@ interface TargetState {
   };
   alertTimes: number[];
   activity?: Activity;
+  pendingEnd?: PendingEnd;
   scopedSince?: number;
   scopedIdleSince?: number;
   busy: boolean;
@@ -242,6 +254,9 @@ const retryable = (error: string) =>
   error === "relay_unavailable" ||
   error === "relay_unreachable" ||
   /^http_(5\d\d|403)$/.test(error);
+
+const temporary = (error: string) =>
+  retryable(error) || error === "push_throttled" || /^http_(429|5\d\d)$/.test(error);
 
 function sameSubscription(current: PushTarget | undefined, target: PushTarget): boolean {
   return (
@@ -428,6 +443,7 @@ export class PushNotifier {
     const now = this.#now();
     for (const [session, state] of this.#targets)
       if (state.activity) this.#end(session, state, now, true);
+      else if (state.pendingEnd && !state.busy) this.#sendEnd(session, state);
     await Promise.race([
       Promise.allSettled([...this.#inflight]),
       new Promise((resolve) => setTimeout(resolve, STOP_TIMEOUT_MS).unref?.()),
@@ -466,7 +482,7 @@ export class PushNotifier {
     const busy =
       !!this.#episode ||
       this.#pending.size > 0 ||
-      [...this.#targets.values()].some((state) => state.activity || state.busy);
+      [...this.#targets.values()].some((state) => state.activity || state.pendingEnd || state.busy);
     if (busy && !this.#timer) {
       this.#timer = setInterval(() => this.#evaluate(), this.#tickMs);
       this.#timer.unref?.();
@@ -830,6 +846,15 @@ export class PushNotifier {
       const state = this.#targets.get(target.session)!;
       // Checked again on the next tick, once the send in flight settled.
       if (state.busy) continue;
+      if (
+        state.pendingEnd &&
+        (!target.liveActivity || now - state.pendingEnd.startedAt >= ACTIVITY_MAX_MS)
+      )
+        state.pendingEnd = undefined;
+      if (state.pendingEnd && state.pendingEnd.retryAt <= now) {
+        this.#sendEnd(target.session, state);
+        continue;
+      }
       const enabled = this.#options.enabled?.() ?? true;
       if (state.activity && (!episode || !target.liveActivity || !enabled)) {
         this.#end(target.session, state, now, !!episode || !enabled);
@@ -923,6 +948,8 @@ export class PushNotifier {
     if (nextAllowedAt > now) return this.#skipStart("activity_cooldown", nextAllowedAt);
     const text = JSON.stringify(content);
     if (!state.activity) {
+      // The phone still shows the previous activity: end it before starting another.
+      if (state.pendingEnd) return this.#skipStart("activity_cooldown", state.pendingEnd.retryAt);
       if (state.activityOffUntil > now)
         return this.#skipStart("activity_cooldown", state.activityOffUntil);
       if (!(this.#options.activityStartAllowed?.(now) ?? true))
@@ -1085,25 +1112,46 @@ export class PushNotifier {
   #end(session: string, state: TargetState, now: number, dismiss: boolean): void {
     const activity = state.activity!;
     state.activity = undefined;
-    state.busy = true;
     const last = JSON.parse(activity.content) as PushActivityContent;
-    const content: PushActivityContent = {
-      running: 0,
-      waiting: 0,
-      startedAt: last.startedAt,
-      endedAt: seconds(now),
+    state.pendingEnd = {
+      content: { running: 0, waiting: 0, startedAt: last.startedAt, endedAt: seconds(now) },
+      dismissalDate: seconds(dismiss ? now : now + ENDED_VISIBLE_MS),
+      startedAt: activity.startedAt,
+      retryAt: now,
     };
+    this.#sendEnd(session, state);
+  }
+
+  /** Sends the pending end once; a temporary failure keeps it for the next allowed moment. */
+  #sendEnd(session: string, state: TargetState): void {
+    const pending = state.pendingEnd!;
+    state.busy = true;
+    const attempts = state.unavailableAttempts;
     this.#track(async () => {
+      let kept = false;
       try {
-        await this.#send({
-          session,
-          kind: "activity",
-          event: "end",
-          contentState: { ...content },
-          priority: 10,
-          dismissalDate: seconds(dismiss ? now : now + ENDED_VISIBLE_MS),
-        });
+        await this.#send(
+          {
+            session,
+            kind: "activity",
+            event: "end",
+            contentState: { ...pending.content },
+            priority: 10,
+            dismissalDate: pending.dismissalDate,
+          },
+          (refusal) => {
+            if (!temporary(refusal.error)) return;
+            kept = true;
+            this.#refused(state, attempts, refusal, "activity");
+            return (pending.retryAt = Math.max(this.#blockedUntil, state.blockedUntil));
+          },
+        );
+      } catch (error) {
+        kept = true;
+        pending.retryAt = this.#now() + RETRY_MS;
+        throw error;
       } finally {
+        if (!kept && state.pendingEnd === pending) state.pendingEnd = undefined;
         state.busy = false;
       }
     });

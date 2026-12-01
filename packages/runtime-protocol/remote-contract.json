@@ -1542,6 +1542,12 @@
       "quota-collection"
     ]
   },
+  "conversationInputCorrelation": {
+    "eventField": "clientUserMessageId",
+    "receiptField": "nativeMessageId",
+    "optional": true,
+    "receiptNull": "stop-waiting-for-native-row"
+  },
   "conversationEvents": {
     "userMessage": {
       "kind": "user-message"

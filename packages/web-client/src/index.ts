@@ -412,6 +412,7 @@ export interface Access extends SessionStateAccessFields {
     alerts?: boolean;
     liveActivity?: boolean;
     approvalActionsVersion?: typeof REMOTE_FEATURE_VERSIONS.approvalActionsVersion;
+    activityEnvelopeVersion?: typeof REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion;
   };
   /** Missing on legacy hosts: history and receipts remain readable. */
   protocolVersion?: number;

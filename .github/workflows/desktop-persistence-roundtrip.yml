@@ -12,6 +12,7 @@ on:
       - "docs/development/persistence-registry.md"
       - "apps/desktop/package.json"
       - "apps/desktop/electron-builder.yml"
+      - "apps/desktop/scripts/backend-worker-smoke-environment.cjs"
       - "apps/desktop/electron/main/account/service.ts"
       - "apps/desktop/electron/main/account/state.ts"
       - "apps/desktop/electron/main/index.ts"
@@ -34,6 +35,7 @@ on:
       - "packages/backend/src/agents/claude/claude-managed-*.ts"
       - "packages/backend/src/agents/claude/claude-report-delivery-ledger.ts"
       - "packages/backend/src/agents/claude/claude-schedule-recovery.ts"
+      - "packages/backend/src/agents/claude/claude-terminal-auto-adoption.ts"
       - "packages/backend/src/agents/claude/claude-terminal-return-evidence.ts"
       - "packages/backend/src/agents/claude/session-provider.ts"
       - "packages/backend/src/agents/codex/codex-quit-work.ts"
@@ -61,10 +63,16 @@ on:
       - "packages/backend/src/sessions/quit-work*.ts"
       - "packages/backend/src/skills.ts"
       - "packages/backend/src/store.ts"
+      - "packages/backend/src/store-migrations.ts"
       - "packages/backend/src/usage-limit.ts"
 
 permissions:
   contents: read
+
+# A newer push to the same pull request replaces the queued run on the scarce macOS runner.
+concurrency:
+  group: desktop-persistence-roundtrip-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   roundtrip:

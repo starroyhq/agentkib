@@ -386,7 +386,10 @@ export class SessionReaders {
   }
   verifiedClaudeControlTarget(nativeRef: string, workspace: string): string {
     const source = this.#claude.targetedSource(nativeRef, null);
-    const share = source ? { current: { sessions: [source], incomplete: false } } : undefined;
+    const share =
+      source && !source.session.sidechain
+        ? { current: { sessions: [source], incomplete: false } }
+        : undefined;
     return this.#verifiedClaudeControlSource(nativeRef, workspace, share).transcript;
   }
 
@@ -548,7 +551,12 @@ export class SessionReaders {
       hint ?? ((nativeRef) => this.store.id("claude-code", nativeRef) === id),
       root,
     );
-    const listing = target ? { sessions: [target], incomplete: false } : this.#claude.list(root);
+    // A sidechain in the transcript can contradict the index. Use the
+    // established verifier in that case to preserve the specific refusal.
+    const listing =
+      target && !target.session.sidechain
+        ? { sessions: [target], incomplete: false }
+        : this.#claude.list(root);
     const source = listing.sessions.find(
       (candidate) => this.store.id("claude-code", candidate.session.native_ref) === id,
     );

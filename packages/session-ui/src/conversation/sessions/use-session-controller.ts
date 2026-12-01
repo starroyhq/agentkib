@@ -832,7 +832,8 @@ export function useSessionController<Words extends ControllerWords>(
       for (const record of readableEvidence) sessionImages.restoreSessionImages(client, record.id);
       catalogRecords.current = usable ? records : undefined;
       const listed = (record: ConversationSessionSummary) =>
-        isSessionListed(record, { execution: showExecutionValue.current });
+        isSessionListed(record, { execution: showExecutionValue.current }) ||
+        (record.origin === "execution" && record.id === selection.current);
       const excluded = new Set(records.filter((record) => !listed(record)).map((s) => s.id));
       const visible = records.filter(listed);
       // Update the dispatch guard before publishing React state. A callback from
@@ -1891,14 +1892,17 @@ export function useSessionController<Words extends ControllerWords>(
   });
   const choose = useCallback(
     async (id: string, initialDraft?: string) => {
-      if (excludedIds.current.has(id)) {
+      if (selection.current === id) return;
+      const record = catalogSessions.current.find((session) => session.id === id);
+      if (
+        excludedIds.current.has(id) ||
+        (record?.origin === "execution" && !showExecutionValue.current)
+      ) {
         if (selection.current) leaveSession();
         setCatalogNotice(true);
         return;
       }
-      if (selection.current === id) return;
-      if (catalogSessions.current.find((session) => session.id === id)?.availability !== "readable")
-        return;
+      if (record?.availability !== "readable") return;
       parkSelectedSession(id);
       warmNavigation.current.resume = undefined;
       cancelForkNavigation();

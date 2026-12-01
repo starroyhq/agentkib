@@ -73,7 +73,7 @@ vi.mock("@/features/remote/remote-catalog-store", () => ({
   refreshRemoteCatalog: mocks.refresh,
 }));
 
-function Directory() {
+function Directory({ filtered = false }: { filtered?: boolean } = {}) {
   const hub = useSessionHub();
   return (
     <>
@@ -81,7 +81,7 @@ function Directory() {
       {hub.hiddenSessionNotice && <p>Hidden record notice</p>}
       <button onClick={() => void hub.refresh()}>Refresh</button>
       <output>{hub.selected?.id ?? "none"}</output>
-      {hub.sessions.map((session) => (
+      {(filtered ? hub.filtered : hub.sessions).map((session) => (
         <button
           key={session.id}
           data-runtime-reason={session.continuation?.reason ?? undefined}
@@ -125,6 +125,42 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("desktop authoritative session directory", () => {
+  it("keeps the detail and route while list filters hide its row", () => {
+    mocks.search = { sessionId: "unmanaged" };
+    mocks.controlled = [{ ...session("unmanaged"), origin: "execution" }];
+    useSessionViewStore.getState().setExecution(true);
+    render(
+      <SessionHubProvider>
+        <Directory filtered />
+      </SessionHubProvider>,
+    );
+    const assertHiddenRow = () => {
+      expect(screen.getByRole("status").textContent).toBe("unmanaged");
+      expect(screen.queryByRole("button", { name: "unmanaged" })).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+    };
+    const store = useSessionViewStore.getState();
+    act(() => store.setAgent("claude-code"));
+    assertHiddenRow();
+    act(() => {
+      store.setAgent("all");
+      store.setHost("another-host");
+    });
+    assertHiddenRow();
+    act(() => {
+      store.setHost("all");
+      store.setFilter("archived");
+    });
+    assertHiddenRow();
+    act(() => {
+      store.setFilter("current");
+      store.setExecution(false);
+    });
+    assertHiddenRow();
+    act(() => store.setExecution(true));
+    expect(screen.getByRole("button", { name: "unmanaged" })).toBeTruthy();
+  });
+
   it("keeps the selected reader when unread filtering is active and its result becomes read", () => {
     const unread: NonNullable<ConversationSessionSummary["readState"]> = {
       source: "codex-native",

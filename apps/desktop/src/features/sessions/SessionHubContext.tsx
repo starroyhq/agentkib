@@ -196,27 +196,43 @@ function useHub(active: boolean) {
     allSessions.find(
       (session) => !session.remote && session.indexedSessionIds?.includes(sessionId ?? ""),
     )?.id ?? sessionId;
-  const selected = enabled ? filtered.find((session) => session.id === canonicalId) : undefined;
-  const selectedWorkspace = selected
-    ? workspaces.find((workspace) => workspace.id === selected.workspace_id)
-    : undefined;
   const [selectionSource, setSelectionSource] = useState<{
     id: string;
     workspaceId: string;
     agent: string;
+    archived: boolean;
   }>();
+  const target = allSessions.find((session) => session.id === canonicalId);
+  const selectedSource = selectionSource?.id === canonicalId ? selectionSource : undefined;
+  const retainedExecution =
+    !!selectedSource &&
+    target?.origin === "execution" &&
+    (collections || !sessionCollection(target.workspace_id));
+  const archivedOutOfCurrent =
+    filter === "current" && target?.archived && selectedSource?.archived === false;
+  const selected =
+    enabled && target && (listed(target) || retainedExecution) && !archivedOutOfCurrent
+      ? target
+      : undefined;
+  const selectedWorkspace = selected
+    ? workspaces.find((workspace) => workspace.id === selected.workspace_id)
+    : undefined;
   if (
     selected &&
-    (selectionSource?.id !== selected.id ||
-      selectionSource.workspaceId !== selected.workspace_id ||
-      selectionSource.agent !== selected.agent)
+    (selectedSource?.workspaceId !== selected.workspace_id ||
+      selectedSource.agent !== selected.agent ||
+      selectedSource.archived !== selected.archived)
   ) {
     setSelectionSource({
       id: selected.id,
       workspaceId: selected.workspace_id,
       agent: selected.agent,
+      archived: selected.archived,
     });
   }
+  useLayoutEffect(() => {
+    if (selectionSource && selectionSource.id !== canonicalId) setSelectionSource(undefined);
+  }, [canonicalId, selectionSource]);
   const directoryUsable =
     !enabled ||
     !localEnabled ||
@@ -261,9 +277,8 @@ function useHub(active: boolean) {
   }, [enabled, selected, canonicalId, sessionId, select]);
   useEffect(() => {
     if (!sessionId || !enabled) return;
-    const target = allSessions.find((session) => session.id === canonicalId);
     if (!target) return;
-    if (listed(target)) {
+    if (listed(target) || retainedExecution) {
       setHiddenSessionNotice(false);
       return;
     }
@@ -274,15 +289,13 @@ function useHub(active: boolean) {
       replace: true,
       search: (current) => ({ ...current, sessionId: undefined }),
     });
-  }, [sessionId, canonicalId, allSessions, enabled, navigate, listed]);
+  }, [sessionId, target, enabled, navigate, listed, retainedExecution]);
   useEffect(() => {
-    const target = allSessions.find((session) => session.id === canonicalId);
-    if (target && !listed(target)) return;
+    if (target && !listed(target) && !retainedExecution) return;
     // A partial snapshot can prove absence only in sources that completed.
     // Remember the selected source, not its display/control data, so failure of
     // an unrelated provider does not block a confirmed deletion forever.
     const incomplete = controlledCatalog.incompleteSources ?? [];
-    const selectedSource = selectionSource?.id === canonicalId ? selectionSource : undefined;
     const selectionVerified =
       !controlled ||
       controlledCatalog.complete !== false ||
@@ -306,12 +319,11 @@ function useHub(active: boolean) {
       !workspaceQuery.isPending &&
       !workspaceQuery.error &&
       !selected &&
-      (sessions.some((session) => session.id === sessionId) ||
-        (!catalog.refreshing &&
-          (controlled ||
-            (selectedSource
-              ? !catalog.errors[selectedSource.workspaceId]
-              : Object.keys(catalog.errors).length === 0))))
+      !catalog.refreshing &&
+      (controlled ||
+        (selectedSource
+          ? !catalog.errors[selectedSource.workspaceId]
+          : Object.keys(catalog.errors).length === 0))
     ) {
       void navigate({
         to: "/sessions",
@@ -321,13 +333,13 @@ function useHub(active: boolean) {
     }
   }, [
     sessionId,
-    canonicalId,
-    allSessions,
+    target,
+    retainedExecution,
     catalog.ready,
     controlledCatalog.ready,
     controlledCatalog.complete,
     controlledCatalog.incompleteSources,
-    selectionSource,
+    selectedSource,
     controlled,
     catalogError,
     catalog.refreshing,

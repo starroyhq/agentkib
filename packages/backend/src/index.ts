@@ -1,7 +1,7 @@
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
-import { SessionSubagentSnapshots, type SubagentSnapshot } from "./session-subagent-snapshots";
+import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
 import { withSessionActivities } from "./session-activities";
 import {
   continueCursorNativeImport,
@@ -3681,10 +3681,7 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-  #currentActivitySubagents(
-    sessionId: string,
-    live: Record<string, unknown>,
-  ): SubagentSnapshot | undefined {
+  #currentActivitySubagents(sessionId: string, live: Record<string, unknown>) {
     if (this.#usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;

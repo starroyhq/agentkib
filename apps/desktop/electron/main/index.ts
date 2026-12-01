@@ -379,8 +379,8 @@ async function startApplication(): Promise<void> {
   });
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
-    sharedControl.claudeScheduler?.wake();
     observeVisibleWorker();
+    sharedControl.claudeScheduler?.wake();
     startupBenchmark.setRuntimePid(handshake.pid);
     startupBenchmark.mark("runtime-handshake");
     refreshCoordinator?.setRuntimeAvailable(true);

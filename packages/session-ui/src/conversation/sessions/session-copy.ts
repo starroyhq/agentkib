@@ -547,7 +547,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "codex-command-review":
       "/review 后面只能跟一个分支、标签或提交，例如 /review main；不带参数时审查未提交的改动。",
     "codex-command-terminal": "这条命令只在 Codex 的终端界面里起作用。",
-    permission_denied: "此浏览器尚未获得对应权限，请在这台电脑上的 AgentKib 授权。",
+    permission_denied: "仅可查看",
   },
   "zh-Hant": {
     "unsupported-model": "目前模型不在這台電腦已驗證的模型清單中",
@@ -698,7 +698,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "codex-command-review":
       "/review 後面只能接一個分支、標籤或提交，例如 /review main；不帶參數時審查尚未提交的變更。",
     "codex-command-terminal": "這個指令只在 Codex 的終端機介面中有作用。",
-    permission_denied: "此瀏覽器尚未取得對應權限，請在這台電腦上的 AgentKib 授權。",
+    permission_denied: "僅可查看",
   },
   "en-US": {
     "unsupported-model": "The current model is not in the model list verified on this computer",
@@ -873,8 +873,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "codex-command-review":
       "/review takes one branch, tag or commit, such as /review main, or nothing to review the uncommitted changes.",
     "codex-command-terminal": "This command works only in Codex's terminal interface.",
-    permission_denied:
-      "This browser needs the corresponding permission. Grant it in AgentKib on this computer.",
+    permission_denied: "View only",
   },
   "ja-JP": {
     "unsupported-model": "現在のモデルはこのコンピューターで検証済みのモデル一覧にありません",
@@ -1049,8 +1048,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "codex-command-review":
       "/review に指定できるのはブランチ、タグ、コミットのどれか 1 つです（例：/review main）。何も指定しなければ未コミットの変更をレビューします。",
     "codex-command-terminal": "このコマンドは Codex のターミナル画面でのみ機能します。",
-    permission_denied:
-      "このブラウザーには対応する権限が必要です。このコンピューター上の AgentKib で権限を付与してください。",
+    permission_denied: "閲覧のみ",
   },
 };
 // Reasons stored as `<code>: <detail>`. The first three stop the session; an authentication

@@ -15,7 +15,8 @@ export function PairingLayout({
 }) {
   return (
     <main className="grid min-h-0 flex-1 overflow-y-auto lg:grid-cols-[1fr_1fr]">
-      <aside className="flex flex-col justify-center gap-8 border-b bg-muted/30 px-7 py-10 md:px-16 lg:border-r lg:border-b-0 lg:px-[12%] [&>h2]:text-4xl [&>h2]:font-medium [&>h2]:tracking-tight [&>p]:max-w-md [&>p]:text-sm [&>p]:leading-7 [&>p]:text-muted-foreground">
+      {/* On a phone the intro would push the code field and button below the fold. */}
+      <aside className="hidden flex-col justify-center gap-8 border-b lg:flex bg-muted/30 px-7 py-10 md:px-16 lg:border-r lg:border-b-0 lg:px-[12%] [&>h2]:text-4xl [&>h2]:font-medium [&>h2]:tracking-tight [&>p]:max-w-md [&>p]:text-sm [&>p]:leading-7 [&>p]:text-muted-foreground">
         <span className="text-xs font-medium tracking-widest text-muted-foreground">
           AgentKib · {t.remote}
         </span>

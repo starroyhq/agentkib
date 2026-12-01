@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useCallback, useRef, type RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -178,6 +178,19 @@ interface LastControlReceipt {
   observedActive: boolean;
 }
 
+/** A new attachment or resource selection invalidates the submitted draft. */
+export function useSendDraftRegistration() {
+  const sendDraftVersion = useRef<symbol>(undefined);
+  const registerSendDraft = useCallback(() => {
+    const version = Symbol();
+    sendDraftVersion.current = version;
+    return () => {
+      if (sendDraftVersion.current === version) sendDraftVersion.current = undefined;
+    };
+  }, []);
+  return { sendDraftVersion, registerSendDraft };
+}
+
 function sendSettingsBinding(live: Live) {
   return JSON.stringify([
     live.model,
@@ -221,6 +234,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   capabilities?: SessionCapabilities;
   message: string;
   messageValue: RefObject<string>;
+  sendDraftVersion: RefObject<symbol | undefined>;
   sessions: ConversationSessionSummary[];
   page?: ConversationEventPage;
   accessRef: RefObject<Access | undefined>;
@@ -297,6 +311,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   capabilities,
   message,
   messageValue,
+  sendDraftVersion,
   sessions,
   page,
   accessRef,
@@ -348,7 +363,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
       resourceIds?: string[];
       resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
-      stillCurrentDraft?: () => boolean;
       nativeDecision?: unknown;
       answerNotes?: Record<string, string>;
       /**
@@ -516,6 +530,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const resourceIds = [...(extra?.resourceIds ?? [])];
     const session = catalogSessions.current.find((item) => item.id === id);
     const accessBinding = capabilityAccessBinding(access);
+    const submittedDraftVersion = sendDraftVersion.current;
     const sameReferences = () => {
       const current = historyReferencesValue.current;
       return (
@@ -536,7 +551,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       accessRef.current?.messageTextLimitBytes === access.messageTextLimitBytes &&
       messageValue.current === message &&
       (command !== undefined || prompt !== undefined || sameReferences()) &&
-      (extra?.stillCurrentDraft?.() ?? true) &&
+      sendDraftVersion.current === submittedDraftVersion &&
       sameIdleSender(live, liveValue.current);
     const sameWorkspace = (rows: readonly ConversationSessionSummary[]) =>
       !!session &&

@@ -1,6 +1,7 @@
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  useSendDraftRegistration,
   type OutcomeDraftItems,
   type PendingSend,
   isWaitingForOwnerAcknowledgement,
@@ -2584,6 +2585,7 @@ export function useSessionController<Words extends ControllerWords>(
       setBusy(false);
     }
   }
+  const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
   const control = createSessionControl({
     client,
     access,
@@ -2594,6 +2596,7 @@ export function useSessionController<Words extends ControllerWords>(
     capabilities,
     message,
     messageValue,
+    sendDraftVersion,
     sessions,
     page,
     accessRef,
@@ -2944,6 +2947,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyDetailTurnId,
     loadingEarlier,
     control,
+    registerSendDraft,
     current,
     currentWorkspace,
     currentTitle,

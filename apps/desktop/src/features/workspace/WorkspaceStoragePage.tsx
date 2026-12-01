@@ -285,7 +285,6 @@ export function WorkspaceStoragePage({
               setAgent(String(value) as typeof agent);
               setExpansion(undefined);
               setTrail([]);
-              setSelected(undefined);
             }}
           >
             <SelectTrigger aria-label={tr("workspace.allAgents")} className="h-9 min-w-[150px]">
@@ -312,10 +311,8 @@ export function WorkspaceStoragePage({
             value={[metric]}
             onValueChange={(values) => {
               const value = values[0];
-              if (value) {
-                setMetric(value as StorageMetric);
-                setSelected(undefined);
-              }
+              // List actions keep the inspected item on the right (U167).
+              if (value) setMetric(value as StorageMetric);
             }}
             aria-label={tr("storage.metricLabel")}
           >

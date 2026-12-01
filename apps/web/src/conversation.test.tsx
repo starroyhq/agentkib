@@ -1016,7 +1016,7 @@ describe("direct send draft", () => {
       expect(reattach).toHaveBeenCalledExactlyOnceWith(draft);
       expect(view.result.current.message).toBe("First message after takeover");
       expect(view.result.current.historyReferences).toEqual([reference]);
-      expect(view.result.current.pendingMessagePreviews).toHaveLength(0);
+      expect(view.result.current.pendingMessagePreviews).toBeUndefined();
       expect(writes).toHaveLength(1);
     },
   );

@@ -203,7 +203,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     // Its revision and operation flags must come from the new bridge lease.
     source = this.executionSource(sessionId);
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
-    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
+    // A person may see the takeover in progress while the Worker still has no writer.
+    if (
+      !source &&
+      (live.status === "idle" || live.status === "starting") &&
+      this.bridge.handles(sessionId)
+    )
       return {
         ...live,
         workerTerminalDisconnected: true,

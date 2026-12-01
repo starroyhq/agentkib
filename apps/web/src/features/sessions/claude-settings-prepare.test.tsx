@@ -457,12 +457,7 @@ it.each(["accepted", "not-dispatched"] as const)(
     expect(write).toHaveBeenCalledOnce();
     if (status === "not-dispatched") {
       expect(screen.getByRole("alert")).toBeVisible();
-      write.mockResolvedValueOnce({
-        accepted: true,
-        appliesTo: "next-turn",
-        revision: 2,
-        settings: { model: "final" },
-      });
+      write.mockResolvedValueOnce({ accepted: true });
       await act(async () => {
         expect(await controls.current?.flushModelDraft?.()).toBe(true);
       });

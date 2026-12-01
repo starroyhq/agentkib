@@ -269,6 +269,29 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     }
   });
 
+  it("keeps a known account's restored hold until that account is confirmed again", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const f = await fixture(true);
+    f.hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    f.readAccount.mockRejectedValueOnce(new Error("account evidence unavailable"));
+    const restarted = f.open("replacement");
+    try {
+      restarted.view("session");
+      await vi.advanceTimersByTimeAsync(due - Date.now());
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit.continueAt).toBe(due);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.controlSession).toHaveBeenCalledOnce();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit.continueAt).toBeNull();
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
   it.each([1, 2])("retires a restored hold if native history read %s keeps failing", async (at) => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const endedTurns = vi.fn(async () => {

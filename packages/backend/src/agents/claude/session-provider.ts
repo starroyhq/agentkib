@@ -1,3 +1,4 @@
+import { withPersonStop } from "../../sessions/person-stop";
 import {
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
@@ -73,7 +74,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     private readonly personControlled: (
       sessionId: string,
       operation: string,
-      beforeDispatch?: boolean,
+      nativeDispatched?: boolean,
     ) => void,
     private readonly leadDevice: (sessionId: string) => string | undefined = () => undefined,
   ) {
@@ -285,9 +286,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     }
     if (!personOperations.has(operation)) return request;
     return async (value) => {
-      if (operation === "stop" && typeof value.sessionId === "string")
-        this.personControlled(value.sessionId, operation, true);
-      const result = await request(value);
+      const result = await withPersonStop(
+        value,
+        () => request(value),
+        (id) => this.personControlled(id, "stop", true),
+      );
       if (
         typeof value.sessionId === "string" &&
         result &&

@@ -405,6 +405,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let csrf: string;
     let bootId: string;
     let deviceId: string;
+    let fetchWorkspaceScope: () => Promise<Array<{ id: string; name: string; path: string }>>;
     let environment: NodeJS.ProcessEnv;
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
@@ -493,9 +494,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
         }),
         receiptRequest: (params) => rpc("control.receipt", params),
-        workspaceRequest: async () => [
-          { id: "workspace", name: "Offline workspace", path: workspace },
-        ],
+        workspaceRequest: () => fetchWorkspaceScope(),
         verifiedClaudeManaged: true,
         enableClaudeScheduler: true,
         sharedControl: shared,
@@ -740,6 +739,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
       scopeNotifications = [];
+      fetchWorkspaceScope = async () => [
+        { id: "workspace", name: "Offline workspace", path: workspace },
+      ];
       await startBackend();
       await startService();
       cookie = csrf = bootId = "";
@@ -4073,6 +4075,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           "The first Worker turn",
           ...(userPaused ? ["Keep the Worker busy"] : []),
         ]);
+      },
+    );
+
+    it.each([
+      "read-only device",
+      "revocation in flight",
+      "another workspace",
+      "invalid stop",
+      "receipt replay",
+    ])(
+      "does not pause delegation after a stop denied or replayed by the host: %s",
+      async (scenario) => {
+        writeFileSync(modeFile, "hold");
+        const sessionId = await createReportLead();
+        expect((await send(sessionId)).status).toBe(200);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "running", stopEnabled: true });
+        const body = {
+          bootId,
+          sessionId,
+          expectedRevision: state.revision,
+          requestId: randomUUID(),
+          turnId: state.turnId,
+        };
+        const status = async () =>
+          (
+            await rpc("claude.managed", {
+              operation: "lead-status",
+              sessionId,
+              deviceId: "desktop-local",
+            })
+          ).lead;
+        if (scenario === "read-only device") {
+          await service.request({ operation: "set-access", id: deviceId, access: "read" });
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "revocation in flight") {
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const currentScope = fetchWorkspaceScope;
+          fetchWorkspaceScope = async () => {
+            fetchWorkspaceScope = currentScope;
+            entered.resolve();
+            await release.promise;
+            return currentScope();
+          };
+          const denied = http("/stop", body);
+          await entered.promise;
+          try {
+            await service.request({ operation: "revoke", id: deviceId });
+          } finally {
+            release.resolve();
+          }
+          expect((await denied).status).toBeGreaterThanOrEqual(400);
+        } else if (scenario === "another workspace") {
+          fetchWorkspaceScope = async () => [
+            { id: "another-workspace", name: "Another", path: workspace },
+          ];
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "invalid stop") {
+          // The HTTP body validation cannot stand in for the provider's native turn check.
+          expect((await http("/stop", { ...body, turnId: [] })).status).toBe(400);
+          expect(
+            await http("/stop", { ...body, requestId: randomUUID(), turnId: randomUUID() }),
+          ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        } else {
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+          expect(await status()).toMatchObject({ paused: true, reason: "user-paused" });
+          await rpc("claude.managed", {
+            operation: "lead-resume",
+            sessionId,
+            deviceId: "desktop-local",
+          });
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+        }
+        expect(await status()).toMatchObject({ paused: false, reason: null });
       },
     );
 

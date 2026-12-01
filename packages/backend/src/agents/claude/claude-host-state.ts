@@ -748,21 +748,23 @@ export class ClaudeHostStateStore {
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
       const pending = (kind: ClaudeHostWork["kind"]) =>
-        this.#automaticWorkPaused(sessionId, kind) || claudeScheduleBlocksWork(state, kind, now)
+        claudeScheduleBlocksWork(state, kind, now)
           ? undefined
           : state.work.find(
               (work) =>
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
       // The person's queue takes priority over reports, continues and goal steps.
-      let item = pending("queue") ?? pending("report") ?? pending("continue");
-      const goal = state.goal;
-      if (
-        !item &&
-        goal?.status === "active" &&
-        !this.#automaticWorkPaused(sessionId, "goal") &&
-        !claudeScheduleBlocksWork(state, "goal", now)
-      ) {
+      const queued = pending("queue");
+      if (queued) return structuredClone(queued);
+      let item = pending("report") ?? pending("continue");
+      const goal =
+        state.goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)
+          ? state.goal
+          : null;
+      if ((!item && !goal) || this.#automaticWorkPaused(sessionId, item?.kind ?? "goal"))
+        return null;
+      if (!item && goal) {
         if (goal.tokenBudget !== null && goal.usageIncomplete) {
           goal.status = "paused";
           goal.reason = "usage-unavailable";

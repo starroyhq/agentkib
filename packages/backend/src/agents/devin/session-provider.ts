@@ -1,3 +1,4 @@
+import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -305,7 +306,7 @@ type DevinSessionHost = {
   readSettingsSessionId(value: Record<string, unknown>): string;
   settingsState(value: Record<string, unknown>): Promise<unknown>;
   controlSession(value: Record<string, unknown>): Promise<unknown>;
-  personControlled?(sessionId: string, operation: string, beforeDispatch?: boolean): void;
+  personControlled?(sessionId: string, operation: string, nativeDispatched?: boolean): void;
   normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }): ContextUsage;
 };
 
@@ -529,9 +530,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       case "settings-state":
         return this.host.settingsState(request);
       default: {
-        if (request.operation === "stop")
-          this.host.personControlled?.(request.sessionId, request.operation, true);
-        const result = await this.host.controlSession(request);
+        const { controlSession, personControlled } = this.host;
+        const result = await withPersonStop(request, controlSession, personControlled);
         if (isObject(result) && result.accepted === true)
           this.host.personControlled?.(request.sessionId, request.operation);
         return result;

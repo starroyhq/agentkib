@@ -179,7 +179,7 @@ export interface WorkerObserver {
     replyText?: string | null,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
-  controlled(sessionId: string, operation: string, beforeDispatch?: boolean): void;
+  controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
   isWorker(sessionId: string): boolean;
 }
 
@@ -1576,18 +1576,19 @@ export class OrchestrationService {
   }
 
   /** The person sent to or stopped a lane themselves; called for requests the service did not make. */
-  laneControlled(sessionId: string, operation: string, beforeDispatch = false): void {
+  laneControlled(sessionId: string, operation: string, nativeDispatched = false): void {
     if (!["send", "steer", "queue-add", "stop"].includes(operation)) return;
     const lead = this.registry.get(sessionId);
     if (lead && this.#enabledLead(sessionId)) {
       if (operation === "stop") {
+        if (!nativeDispatched) return;
         if (lead.reason === "user-paused" || lead.reason === "authorization-changed") return;
         this.pause(sessionId, "user-paused", true);
         this.delegationChanged();
       } else this.userSpoke(sessionId);
       return;
     }
-    if (beforeDispatch) return;
+    if (nativeDispatched) return;
     const owner = this.registry.leadOfLane(sessionId);
     if (!owner) return;
     if (operation === "send" || operation === "stop") this.#clearStall(owner.lane.id, null);

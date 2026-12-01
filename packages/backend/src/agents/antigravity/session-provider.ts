@@ -1,3 +1,4 @@
+import { withPersonStop } from "../../sessions/person-stop";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -79,7 +80,7 @@ type AntigravitySessionHost = {
   querySession(value: SessionQuery): Promise<unknown>;
   settingsState(value: Record<string, unknown>): Promise<unknown>;
   controlSession(value: Record<string, unknown>): Promise<unknown>;
-  personControlled?(sessionId: string, operation: string, beforeDispatch?: boolean): void;
+  personControlled?(sessionId: string, operation: string, nativeDispatched?: boolean): void;
   normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }): ContextUsage;
   compactingRejection(
     request: { requestId: string; sessionId?: string },
@@ -547,9 +548,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       case "settings-state":
         return this.host.settingsState(request);
       default: {
-        if (request.operation === "stop")
-          this.host.personControlled?.(request.sessionId, request.operation, true);
-        const result = await this.host.controlSession(request);
+        const { controlSession, personControlled } = this.host;
+        const result = await withPersonStop(request, controlSession, personControlled);
         if (isObject(result) && result.accepted === true)
           this.host.personControlled?.(request.sessionId, request.operation);
         return result;

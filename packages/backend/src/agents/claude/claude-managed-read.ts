@@ -2640,11 +2640,7 @@ export class ClaudeManagedReadOwner {
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
         sessions.push(
-          claudeScheduleListEntry(
-            record,
-            live,
-            host,
-            next,
+          claudeScheduleListEntry(record, live, host, next, () =>
             this.continuation.userDelegationPaused?.(record.id),
           ),
         );

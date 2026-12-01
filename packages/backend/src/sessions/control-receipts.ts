@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { capturePersonStop } from "./person-stop";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -13,12 +14,16 @@ export function controlReceiptFingerprint(input: string): string {
 
 export function bindControlReceipt(dataDir: string, requestId: string, fingerprintInput: string) {
   const fingerprint = controlReceiptFingerprint(fingerprintInput);
+  const personStopped = capturePersonStop(requestId);
   return {
     fingerprint,
     claim(sessionId: string, deviceId: string | null, evidence: Record<string, unknown>) {
       return claimManagedCommand(dataDir, requestId, sessionId, fingerprint, deviceId, evidence);
     },
-    dispatch: () => dispatchManagedCommand(dataDir, requestId),
+    dispatch: () => {
+      dispatchManagedCommand(dataDir, requestId);
+      personStopped?.();
+    },
     finish: (result: Record<string, unknown>) => finishManagedCommand(dataDir, requestId, result),
   };
 }

@@ -2819,7 +2819,7 @@ describe("lead registry", () => {
       before.designate(OWNER);
       await assignWorker(before);
       const lane = before.registry.leadOfLane(WORKER)!.lane;
-      before.laneControlled(LEAD, "stop");
+      before.laneControlled(LEAD, "stop", true);
       await before.close();
 
       const deliver = vi.fn(() => false);
@@ -2851,7 +2851,7 @@ describe("lead registry", () => {
     orchestration.laneControlled(WORKER, "stop");
     expect(orchestration.status(LEAD)?.paused).toBe(false);
     orchestration.pause(LEAD);
-    orchestration.laneControlled(LEAD, "stop");
+    orchestration.laneControlled(LEAD, "stop", true);
     orchestration.laneControlled(LEAD, "send");
     expect(orchestration.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
     orchestration.resume(LEAD, DEVICE);

@@ -211,7 +211,7 @@ export class WebReadRequests {
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
     dshProvider = new DshSessionProvider(),
-    personControlled?: (sessionId: string, operation: string, beforeDispatch?: boolean) => void,
+    personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
       OrchestrationService,

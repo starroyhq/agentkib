@@ -353,8 +353,14 @@ export function claudeScheduleListEntry(
   live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
-  delegationPaused = false,
+  delegationPaused?: () => boolean | undefined,
 ) {
+  const continueAt =
+    host.paused &&
+    host.reason === "usage-limit" &&
+    usageLimitContinue(host.usageLimit, host.bootId) !== "never"
+      ? host.usageLimit!.continueAt
+      : null;
   return {
     sessionId: record.id,
     workspaceId: record.workspaceId,
@@ -365,13 +371,7 @@ export function claudeScheduleListEntry(
     paused: host.paused && !next,
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
-    continueAt:
-      !delegationPaused &&
-      host.paused &&
-      host.reason === "usage-limit" &&
-      usageLimitContinue(host.usageLimit, host.bootId) !== "never"
-        ? host.usageLimit!.continueAt
-        : null,
+    continueAt: continueAt !== null && !delegationPaused?.() ? continueAt : null,
     next: next
       ? {
           itemId: next.id,

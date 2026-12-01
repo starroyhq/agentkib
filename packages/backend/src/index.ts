@@ -1,3 +1,4 @@
+import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
@@ -888,9 +889,7 @@ export class TypeScriptBackend {
           },
         });
         this.#dshBridge = dshBridge;
-        const dshProvider = new DshSessionProvider(dshBridge, (id, operation) =>
-          this.#noteDshControl(id, operation),
-        );
+        const dshProvider = new DshSessionProvider(dshBridge, this.#workerObserver.controlled);
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
           store.sessions,
@@ -2581,33 +2580,23 @@ export class TypeScriptBackend {
   #codexControl(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
     const sessionId = params.sessionId;
     const operation = String(params.operation);
-    const noteControl = (beforeDispatch?: boolean) => {
-      if (typeof sessionId === "string")
-        this.#workerObserver.controlled(sessionId, operation, beforeDispatch);
+    const noteControl = () => {
+      if (typeof sessionId === "string") this.#workerObserver.controlled(sessionId, operation);
     };
-    if (typeof sessionId === "string") {
-      const agent = this.#store?.sessions.get(sessionId)?.agent;
-      if (agent === "devin" || agent === "antigravity") {
-        if (operation === "stop") noteControl(true);
-        return this.#withWebRead((owner) => owner.managedControl(params)).then((result) => {
-          if (
-            result &&
-            typeof result === "object" &&
-            "accepted" in result &&
-            result.accepted === true
-          )
-            noteControl();
-          return result;
-        });
-      }
-    }
-    if (!restrictCodexNativePolicy) {
+    const run = (restrict: boolean) =>
+      withPersonStop(
+        params,
+        () => this.#withWebRead((owner) => owner.managedControl(params, restrict)),
+        (id) => this.#workerObserver.controlled(id, "stop", true),
+      );
+    const agent =
+      typeof sessionId === "string" ? this.#store?.sessions.get(sessionId)?.agent : undefined;
+    if (!restrictCodexNativePolicy && agent !== "devin" && agent !== "antigravity") {
       noteControl();
-      return this.#withWebRead((owner) => owner.managedControl(params, restrictCodexNativePolicy));
+      return run(false);
     }
-    if (operation === "stop") noteControl(true);
-    // A restricted device reaches lane bookkeeping only once its new control is admitted.
-    return this.#withWebRead((owner) => owner.managedControl(params, true)).then((result) => {
+    // Worker bookkeeping still follows acceptance. A lead's stop waits for a fresh dispatch.
+    return run(restrictCodexNativePolicy).then((result) => {
       if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
         noteControl();
       return result;
@@ -3478,11 +3467,6 @@ export class TypeScriptBackend {
       );
     }
     return await operation(this.#webRead);
-  }
-
-  /** The person's control keeps the existing lead and worker bookkeeping. */
-  #noteDshControl(sessionId: string, operation: string) {
-    this.#workerObserver.controlled(sessionId, operation);
   }
 
   #requestClaudeManaged(params: Record<string, unknown>) {

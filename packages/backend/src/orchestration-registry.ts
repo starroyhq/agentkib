@@ -363,9 +363,11 @@ export class LeadRegistry {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
           return false;
         const row = db
-          .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
-          .get(sessionId) as { record: string } | undefined;
-        return row !== undefined && this.#readRecord(row.record).lead.reason === "user-paused";
+          .prepare(
+            "SELECT json_extract(record, '$.reason') AS reason FROM orchestration_leads WHERE session_id=?",
+          )
+          .get(sessionId);
+        return row?.reason === "user-paused";
       }) === true
     );
   }

@@ -2664,7 +2664,7 @@ export class ClaudeBridge {
               : canOfferTerminalReport(report.text, nativeReceipts),
           );
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
-        const lead = () => {
+        const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
           const tools = this.#leadTools(sessionId, connection);
           const toolsRegistrationId = connection.leadToolsRegistration?.offer(tools);
@@ -2682,7 +2682,7 @@ export class ClaudeBridge {
             );
           const now = Date.now();
           const offered =
-            connection.leadReportsPaused || paused === "user-paused" || handover
+            stopping || connection.leadReportsPaused || paused === "user-paused" || handover
               ? []
               : reportCandidates()
                   .filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now)
@@ -2751,7 +2751,7 @@ export class ClaudeBridge {
           const pending = connection.pending;
           if (pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
-            const offered = lead();
+            const offered = lead(pending.command.kind === "stop");
             pending.receipt.dispatch();
             pending.delivered = true;
             connection.workerStarts.remember(pending.command);

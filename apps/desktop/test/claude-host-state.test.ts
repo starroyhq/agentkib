@@ -33,6 +33,7 @@ import {
 } from "../../../packages/backend/src/worker-report-ledger";
 
 import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
+import { claudeScheduleListEntry } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -151,6 +152,54 @@ function pendingReport(stepId: string, outcome: "continue" | "complete" | "block
 }
 
 describe("Claude scheduling candidates", () => {
+  it("reads delegation pause only for eligible automatic work and a real quota deadline", async () => {
+    const { directory, sessionId, store } = await fixture();
+    const paused = vi.fn(() => true);
+    const lead = new ClaudeHostStateStore(directory, store.bootId, {
+      userDelegationPaused: paused,
+    });
+    const view = () =>
+      claudeScheduleListEntry(
+        { id: sessionId, workspaceId: "fixture" },
+        { revision: 1 },
+        lead.read(sessionId),
+        null,
+        paused,
+      );
+    expect(lead.next(sessionId)).toBeNull();
+    expect(view().continueAt).toBeNull();
+    expect(paused).not.toHaveBeenCalled();
+
+    const user = queued();
+    lead.update(sessionId, (state) =>
+      state.work.push(user, queued({ kind: "report" }), queued({ kind: "continue" })),
+    );
+    expect(lead.next(sessionId)?.id).toBe(user.id);
+    expect(paused).not.toHaveBeenCalled();
+    lead.update(sessionId, (state) => {
+      state.work = state.work.filter((item) => item.id !== user.id);
+    });
+    expect(lead.next(sessionId)).toBeNull();
+    expect(paused).toHaveBeenCalledExactlyOnceWith(sessionId);
+
+    lead.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      deviceId: user.deviceId,
+      usageLimit: {
+        resetsAt: Date.now() + 60_000,
+        kind: "five-hour",
+        scope: null,
+        message: "Quota",
+      },
+    });
+    paused.mockClear();
+    expect(lead.next(sessionId)).toBeNull();
+    expect(paused).not.toHaveBeenCalled();
+    expect(view().continueAt).toBeNull();
+    expect(paused).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps automatic reports and continuations pending, including a prepared dispatch", async () => {
     const { directory, sessionId, store } = await fixture();
     let paused = false;

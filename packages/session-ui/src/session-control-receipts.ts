@@ -164,6 +164,7 @@ export type SettingsFeedback = {
   sessionId: string;
   requestId?: string;
   target: ReturnType<typeof settingsNoticeGroup>;
+  modelDraftWrite?: boolean;
   status: "writing" | "uncertain" | "notDispatched";
   reason?: string;
 };

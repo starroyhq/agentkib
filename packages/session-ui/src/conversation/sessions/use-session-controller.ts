@@ -1,3 +1,4 @@
+import { committedSettingsReceipt, settingsRevisionForSend } from "../../composer-model-draft";
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
@@ -39,7 +40,6 @@ import {
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
 import {
   historyMessageText,
   historyReferenceKey,
@@ -59,13 +59,11 @@ import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
-import { contextUsageCopyForSurface } from "../../context-usage-copy";
 import { settingsTurnLocked } from "../../session-settings-access";
 import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
-import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
-import { unavailableReasonText } from "../live-status";
+import { sessionLiveText, type unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
@@ -352,6 +350,7 @@ export function useSessionController<Words extends ControllerWords>(
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
+  const committedModel = useRef<{ live: Live; revision: number; generation: number }>(undefined);
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
@@ -2251,6 +2250,7 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
+    modelDraftWrite = false,
   ) {
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
@@ -2310,6 +2310,7 @@ export function useSessionController<Words extends ControllerWords>(
           sessionId: id,
           scope,
           requestId,
+          modelDraftWrite,
           target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
         }
       : undefined;
@@ -2399,7 +2400,8 @@ export function useSessionController<Words extends ControllerWords>(
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
-      const expectedRevision = live.revision ?? 0;
+      const expectedRevision =
+        (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
       const readBack = () =>
         readSettingsControls.current?.(
@@ -2454,6 +2456,13 @@ export function useSessionController<Words extends ControllerWords>(
             "notDispatched",
             sessionControlRefusalReason(sessionAgent, ...outcome.reasons),
           );
+        if (modelDraftWrite && outcome.status === "not-dispatched") throw outcome.error;
+        if (
+          modelDraftWrite &&
+          outcome.status === "accepted" &&
+          committedSettingsReceipt(committedModel, outcome.result, expectedRevision, live, g)
+        )
+          return outcome.result;
         await readBack();
         if (!stillCurrent()) return;
         if (!desktop) setCapabilitiesEpoch((value) => value + 1);
@@ -2476,6 +2485,7 @@ export function useSessionController<Words extends ControllerWords>(
             refusal.code,
           );
         reportSettings(refusal ? "notDispatched" : "uncertain", reason ?? refusal?.code);
+        if (modelDraftWrite && refusal) throw refusal;
         await readBack();
         if (!refusal) await reconcileAfterEarlyChange();
         return;
@@ -2584,7 +2594,10 @@ export function useSessionController<Words extends ControllerWords>(
       setBusy(false);
     }
   }
+  const modelRevision = () =>
+    settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const control = createSessionControl({
+    modelRevision,
     client,
     access,
     live,
@@ -2769,12 +2782,13 @@ export function useSessionController<Words extends ControllerWords>(
   const settingsWriteActive = desktop
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
+  const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
   const canSend =
     controlReady &&
     !blocksOutcome(selected, "send") &&
     online &&
     !busy &&
-    !settingsWriteActive &&
+    (!settingsWriteActive || modelWriting) &&
     access?.protocolVersion === 2 &&
     !!access?.experimentalEnabled &&
     !!access.device?.send &&
@@ -2794,28 +2808,7 @@ export function useSessionController<Words extends ControllerWords>(
     live?.stopEnabled === true &&
     sessionStopCapabilityAllows(live, capabilities, selected, turnProvider) &&
     !!live.turnId;
-  const terminalReasonText =
-    live?.executionMode === "claude-follower"
-      ? claudeConnectionReason(locale, live.reason, surface)
-      : undefined;
-  const liveText = dshStatus
-    ? dshStatus.label
-    : live?.reason === "control-outcome-unconfirmed"
-      ? t.controlUnconfirmed
-      : (terminalReasonText ??
-        (live?.activity === "compacting"
-          ? contextUsageCopyForSurface(locale, surface).compacting
-          : live?.status === "idle" && (desktop || live.reason !== "handoff-required")
-            ? t.idle
-            : live?.questions?.length
-              ? interactionCopy[locale].title
-              : live?.status === "running"
-                ? t.running
-                : live?.status === "awaiting-approval" || live?.status === "waiting-approval"
-                  ? t.approval
-                  : live?.reason
-                    ? unavailableReasonText(live.reason, t)
-                    : t.unknown));
+  const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
   function addHistoryReference(reference: ResolvedHistoryReference, targetId: string) {
     if (
       mutating.current ||
@@ -2864,6 +2857,7 @@ export function useSessionController<Words extends ControllerWords>(
     settingsNotice: selectedSettingsNotice,
     settingsOnlyBlocked: !!(
       settingsWriteActive &&
+      !modelWriting &&
       online &&
       streamReady.current &&
       !refreshRequired.current
@@ -2876,6 +2870,8 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
+    writeModelSettings: (fields: Partial<SessionActionBody>) =>
+      runSessionAction("settings", fields, undefined, true),
     canRetryNotDispatchedAction,
     retryNotDispatchedAction: () =>
       retryAction.runCurrent(selection.current, generation.current, runSessionAction),

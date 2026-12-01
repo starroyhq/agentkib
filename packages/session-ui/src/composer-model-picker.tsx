@@ -1,3 +1,4 @@
+import { isComposerModelDraft, nearestComposerEffort } from "./composer-model-draft";
 import { hasManagedPreparedSettings } from "./agents/session-model-settings";
 import {
   Fragment,
@@ -200,6 +201,8 @@ export function ComposerModelPicker({
   disabled,
   triggerDisabled = false,
   saving,
+  coalescedChanges = false,
+  showDraftSelection = false,
   loading = false,
   readError,
   provider = settings?.provider,
@@ -231,6 +234,8 @@ export function ComposerModelPicker({
   disabled: boolean;
   triggerDisabled?: boolean;
   saving: boolean;
+  coalescedChanges?: boolean;
+  showDraftSelection?: boolean;
   loading?: boolean;
   readError?: string;
   provider?: SessionProviderCapabilities;
@@ -390,6 +395,7 @@ export function ComposerModelPicker({
   const effortText = (value: string) => effortLabels[value] ?? value;
   const savedNextTurn =
     !activePreview &&
+    !showDraftSelection &&
     !terminalModel &&
     settings?.available &&
     hasManagedPreparedSettings(settings) &&
@@ -478,6 +484,11 @@ export function ComposerModelPicker({
 
   async function change(value: ComposerModelChange) {
     if (!writable || flight.current) return;
+    if (coalescedChanges && isComposerModelDraft(value)) {
+      setDraftEffort(undefined);
+      void onChange(value);
+      return;
+    }
     flight.current = true;
     const changesVariantFamily = nativeVariants && value.model !== undefined;
     const next: ModelPreview = {
@@ -727,11 +738,36 @@ export function ComposerModelPicker({
                                 setPage("effort");
                               if (model?.id === item.id && !effortNeedsModel) return;
                               if (nativeVariants) {
-                                void change({ model: item.id });
+                                const supported = modelEffortsForTier(
+                                  item,
+                                  selection?.serviceTierId,
+                                );
+                                const nextEffort =
+                                  coalescedChanges &&
+                                  selection?.effort &&
+                                  settings.writable.effort?.available &&
+                                  supported.length
+                                    ? nearestComposerEffort(
+                                        selection.effort,
+                                        supported,
+                                        item.defaultEffort,
+                                      )
+                                    : undefined;
+                                void change({
+                                  model: item.id,
+                                  ...(nextEffort && { effort: nextEffort }),
+                                });
                                 return;
                               }
                               const nextEffort =
-                                item.defaultEffort ?? (clearEffort ? undefined : item.efforts?.[0]);
+                                coalescedChanges && selection?.effort
+                                  ? nearestComposerEffort(
+                                      selection.effort,
+                                      item.efforts,
+                                      item.defaultEffort,
+                                    )
+                                  : (item.defaultEffort ??
+                                    (clearEffort ? undefined : item.efforts?.[0]));
                               void change({
                                 model: item.id,
                                 // A default effort stays the default of the model chosen.

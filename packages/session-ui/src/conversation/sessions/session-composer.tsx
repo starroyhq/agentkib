@@ -566,6 +566,9 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
+  const sendSnapshot = useRef({ uploads, resources, historyReferences, message });
+  const snapshot = { uploads, resources, historyReferences, message };
+  sendSnapshot.current = snapshot;
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
@@ -695,8 +698,24 @@ export function SessionComposer({
         ? [{ resourceSelections, historyReferences }]
         : [];
     submitPending.current = true;
-    setSubmitted(true);
     try {
+      const settings =
+        action === "send" && (!mapped || mapped.action === "send")
+          ? controls.current?.flushModelDraft?.()
+          : undefined;
+      if (settings) {
+        if (!(await settings) || requestGeneration !== generation.current) return;
+        const latest = sendSnapshot.current;
+        if (
+          latest.message !== snapshot.message ||
+          latest.uploads !== snapshot.uploads ||
+          latest.resources !== snapshot.resources ||
+          latest.historyReferences.length !== snapshot.historyReferences.length ||
+          latest.historyReferences.some((item, index) => item !== snapshot.historyReferences[index])
+        )
+          return;
+      }
+      setSubmitted(true);
       // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"

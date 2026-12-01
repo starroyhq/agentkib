@@ -29,13 +29,23 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import {
+  draftModelSelection,
+  isComposerModelDraft,
+  useSessionComposerModelDraft,
+} from "../../composer-model-draft";
+import { composerModelCopy } from "../../composer-model-copy";
 import { ComposerGoalFields, composerGoalCopy } from "../../composer-add-menu";
-import { mergePreparedCatalog, prepareComposerSettings } from "../../composer-settings-preparation";
+import {
+  applyPreparedComposerCatalog,
+  prepareComposerSettings,
+} from "../../composer-settings-preparation";
 import {
   runComposerSettingsMutation,
   type ComposerMutationFields,
 } from "../../composer-settings-mutation";
 import {
+  composerModelEvidence,
   composerSettingsSelection,
   projectComposerSettingsControls,
   composerSettingsWriteLocked,
@@ -75,6 +85,7 @@ export type ComposerControlsHandle = {
   open(panel: "permissions" | "usage" | "models" | "effort" | "goal"): boolean;
   /** Turns plan mode on, as `/plan` does in Codex's composer; false when this session cannot. */
   plan(): boolean;
+  flushModelDraft?(): Promise<boolean> | undefined;
 };
 /** Whether plan mode is on, and whether the composer can turn it on. */
 export type ComposerPlanState = { on: boolean; available: boolean };
@@ -104,6 +115,7 @@ type ComposerControlsSession = {
     fields?: Partial<SessionActionBody>,
     draftItems?: OutcomeDraftItems,
   ) => Promise<unknown>;
+  writeModelSettings?: (fields: Partial<SessionActionBody>) => Promise<unknown>;
   capabilities?: SessionCapabilities;
   usageEpoch: string;
   settingsObservation?: number;
@@ -300,7 +312,8 @@ export function SessionComposerControls({
   const settingsExecutionScope = JSON.stringify([
     live?.executionMode,
     live?.connectionGeneration,
-    nativeModels && [live?.execution?.owner, nativeModels.unobserved(live?.settings)],
+    live?.execution?.owner,
+    nativeModels?.unobserved(live?.settings),
   ]);
   const { follower, writeScope, rememberRead, followerAuthority } = useComposerFollowerSettings(
     client,
@@ -373,9 +386,11 @@ export function SessionComposerControls({
   const [goalReloading, setGoalReloading] = useState(false);
   const mutationFlight = useRef<symbol | undefined>(undefined);
   const changingSettings = useRef(false);
+  const modelWriteInFlight = useRef(false);
   const [preparingSettings, setPreparingSettings] = useState(false);
   const settingsPreparation = useRef<symbol | undefined>(undefined);
   const settingsReadVersion = useRef(0);
+  const modelReceiptRevision = useRef<number | undefined>(undefined);
   const preparationAuthority = {
     selected,
     client,
@@ -452,6 +467,11 @@ export function SessionComposerControls({
   const applySettings = useCallback(
     (value: SessionSettings, fromLive = false) => {
       if (value.sessionId !== selected) return;
+      if (
+        modelReceiptRevision.current !== undefined &&
+        value.revision < modelReceiptRevision.current
+      )
+        return;
       if (!fromLive) rememberRead(value);
       settingsExecution.current = settingsExecutionScope;
       setSettingsSource((previous) => {
@@ -682,6 +702,7 @@ export function SessionComposerControls({
   const resetScope = desktop ? historyScope : access?.device?.advancedControl;
   useEffect(() => {
     loadGeneration.current++;
+    modelReceiptRevision.current = undefined;
     goalDraftRevision.current = undefined;
     attemptedStartupGoal.current = undefined;
     setGoalDirty(false);
@@ -767,6 +788,10 @@ export function SessionComposerControls({
         ? domains.includes("goal") ||
           (domains.includes("ownership") && !domains.includes("settings"))
         : !changingSettings.current || domains.includes("goal");
+      if (domains.includes("settings") && modelWriteInFlight.current) {
+        if (domains.includes("goal")) void load(true, "goal");
+        return;
+      }
       void load(true, includeGoal ? undefined : "settings");
     });
   }, [client, desktop, full, load, online, selected]);
@@ -782,6 +807,8 @@ export function SessionComposerControls({
     desktopGoalDialog: desktop ? goalDialog?.kind : undefined,
     desktopApplyingStartupGoal: desktop && applyingStartupGoal,
     changingSettings,
+    acknowledgedRevision: modelReceiptRevision,
+    modelWriteInFlight,
   });
 
   useEffect(() => {
@@ -885,7 +912,13 @@ export function SessionComposerControls({
     !settingsReadable ||
     (follower && feature("settings")?.available === true && !writeScope) ||
     (desktop ? settingsSource?.execution : settingsExecution.current) !== settingsExecutionScope ||
-    (live?.revision !== undefined && settings?.revision !== live.revision);
+    (live?.revision !== undefined &&
+      settings?.revision !== live.revision &&
+      !modelWriteInFlight.current &&
+      !(
+        settings?.revision === modelReceiptRevision.current &&
+        (settings?.revision ?? -1) > live.revision
+      ));
   const goalReadStale = live?.revision !== undefined && goal?.revision !== live.revision;
   const goalSnapshot = goalReadable && goal?.sessionId === selected ? goal : undefined;
   const activeGoal = goalSnapshot?.available ? goalSnapshot.goal : undefined;
@@ -916,23 +949,16 @@ export function SessionComposerControls({
           setPreparingSettings(true);
           setSettingsError("");
         },
-        onPrepared: (value, currentRead) => {
-          settingsExecution.current = settingsExecutionScope;
-          if (currentRead) applySettings(value);
-          else
-            setSettingsSource((previous) => ({
-              scope: historyScope,
-              client,
-              execution: settingsExecutionScope,
-              value:
-                previous &&
-                (desktop
-                  ? previous.scope === historyScope && previous.client === client
-                  : previous.value.sessionId === selected)
-                  ? mergePreparedCatalog(previous.value, value)
-                  : value,
-            }));
-        },
+        onPrepared: (value, currentRead) =>
+          applyPreparedComposerCatalog(
+            value,
+            currentRead,
+            { scope: historyScope, client, execution: settingsExecutionScope },
+            desktop,
+            settingsExecution,
+            applySettings,
+            setSettingsSource,
+          ),
         onError: (error) => setSettingsError(unavailable(error)),
         onSettle: () => setPreparingSettings(false),
       })
@@ -941,7 +967,28 @@ export function SessionComposerControls({
     const ready = !!settings?.available && !settingsReadStale && !settingsError;
     if (desktop || !ready) void load(ready, "settings");
   };
-  const displayedSettings = scopedSettings
+  const modelDraft = useSessionComposerModelDraft({
+    client,
+    historyScope,
+    settingsExecutionScope,
+    runtimeBootId: live?.runtimeBootId,
+    observed: scopedSettings,
+    ready:
+      online &&
+      full &&
+      !turnActive &&
+      !!settings?.available &&
+      controlReady &&
+      feature("settings")?.available === true,
+    write: session.writeModelSettings ?? ((fields) => runSessionAction("settings", fields)),
+    writeScope: follower ? writeScope : undefined,
+    readSettings: () => load(false, "settings"),
+    modelWriteInFlight,
+    modelReceiptRevision,
+    settingsReadVersion,
+    setSettingsSource,
+  });
+  const confirmedDisplaySettings = scopedSettings
     ? desktop && settingsUnknown
       ? scopedSettings.current
       : composerSettingsSelection(scopedSettings, preparesSettings, {
@@ -949,6 +996,7 @@ export function SessionComposerControls({
           staged: pendingSettings,
         })
     : undefined;
+  const displayedSettings = draftModelSelection(confirmedDisplaySettings, modelDraft.fields);
   const contextLimit =
     settings?.sessionId === selected &&
     (provider?.contextUsage !== "last-request" ||
@@ -967,87 +1015,30 @@ export function SessionComposerControls({
         live.settings.revision >= (settings?.revision ?? 0)))
       ? live.settings
       : undefined;
-  const liveSelection =
-    liveSettings && composerSettingsSelection(liveSettings, !desktop && preparesSettings);
-  const liveReport =
-    liveSelection?.modelId || liveSelection?.effort ? liveSelection : liveSettings?.current;
-  const pendingModelChange =
-    pendingSettings?.model !== undefined ||
-    pendingSettings?.effort !== undefined ||
-    pendingSettings?.serviceTierId !== undefined ||
-    pendingSettings?.restoreDefaults === true;
-  const permissionsOnlyPending =
-    !pendingModelChange &&
-    (pendingSettings?.mode !== undefined ||
-      pendingSettings?.policyId !== undefined ||
-      pendingSettings?.permissionMode !== undefined ||
-      (settingsOnlyBlocked === true && settingsNotice?.target === "permissions"));
-  const modelApplicationPending =
-    scopedSettings?.applicationStatus === "pending" &&
-    !permissionsOnlyPending &&
-    (!nativeAppSettings || !canDisplayCodexModelFallback(scopedSettings));
-  const webReportedSettings =
-    (nativeAppSettings || !scopedSettings) &&
-    !modelApplicationPending &&
-    (liveReport?.modelId || liveReport?.effort)
-      ? liveReport
-      : displayedSettings?.modelId || displayedSettings?.effort || !nativeAppSettings
-        ? displayedSettings
-        : scopedSettings?.current;
-  const reportedSettings = desktop
-    ? !settingsUnknown && settings?.applicationStatus !== "pending" && !pendingModelSettings
-      ? liveReport
-      : undefined
-    : webReportedSettings;
-  const claudeReadFallbackAllowed =
-    preparesSettings &&
-    !settingsUnknown &&
-    notice !== "uncertain" &&
-    live?.status !== "outcome-unknown" &&
-    live?.reason !== "control-outcome-unconfirmed" &&
-    capabilities?.reason !== "control-outcome-unconfirmed";
-  const claudeHistoricalModel = claudeReadFallbackAllowed
-    ? scopedSettings?.historicalSettings
-    : undefined;
-  const webFallbackSettings =
-    nativeAppSettings &&
-    access?.device?.advancedControl === true &&
-    !modelApplicationPending &&
-    !pendingModelChange &&
-    (!live || live.sessionId === selected)
-      ? scopedSettings
-      : undefined;
-  const fallbackDefaults = claudeReadFallbackAllowed
-    ? scopedSettings?.defaults
-    : desktop
-      ? nativeAppSettings && canShowModelFallback
-        ? history?.defaults
-        : undefined
-      : webFallbackSettings?.defaults;
-  const webHistorical = webFallbackSettings?.historicalSettings;
-  // An observed older model is display-only and cannot prefill current settings.
-  const observedModel: SessionSettingValues | undefined = desktop
-    ? [
-        reportedSettings,
-        displayedSettings,
-        settings?.current,
-        claudeHistoricalModel,
-        observedModelFallback,
-      ].find((value) => value?.modelId)
-    : reportedSettings?.modelId || (!preparesSettings && reportedSettings?.effort)
-      ? reportedSettings
-      : claudeHistoricalModel?.modelId
-        ? claudeHistoricalModel
-        : webHistorical?.modelId
-          ? webHistorical
-          : undefined;
-  const historicalModel = desktop
-    ? claudeHistoricalModel?.modelId
-      ? claudeHistoricalModel
-      : observedModelFallback
-    : reportedSettings?.modelId
-      ? undefined
-      : observedModel;
+  const { modelReport, permissionsOnlyPending, observedModel, historicalModel, defaults } =
+    composerModelEvidence({
+      desktop,
+      nativeAppSettings,
+      preparesSettings: !!preparesSettings,
+      displayedSettings,
+      scopedSettings,
+      liveSettings,
+      pendingSettings,
+      pendingModelSettings,
+      settingsOnlyBlocked,
+      settingsNotice,
+      settingsUnknown: !!settingsUnknown,
+      notice,
+      live,
+      capabilities,
+      access,
+      selected,
+      settings,
+      history,
+      olderObservedModel: observedModelFallback,
+      hasObservedDefaults: canShowModelFallback,
+      hasObservedModel: canDisplayCodexModelFallback(scopedSettings),
+    });
   const {
     displayFallback: displayModelFallback,
     retainedEffortOptions,
@@ -1065,7 +1056,7 @@ export function SessionComposerControls({
     catalog: scopedSettings ?? liveSettings,
     observed: observedModel,
     historical: historicalModel,
-    defaults: fallbackDefaults,
+    defaults,
     holdCache: desktop
       ? settingsUnknown ||
         (nativeAppSettings &&
@@ -1073,7 +1064,7 @@ export function SessionComposerControls({
           !pendingModelSettings &&
           !displayedSettings?.modelId)
       : nativeAppSettings &&
-        !reportedSettings?.modelId &&
+        !modelReport?.modelId &&
         (permissionsOnlyPending || (settingsOnlyBlocked === true && settingsReceiptUncertain)),
     uncertain: desktop && settingsUnknown,
   });
@@ -1284,16 +1275,19 @@ export function SessionComposerControls({
     !settingsUnknown && !settingsNotice && mutationError?.kind === "settings"
       ? mutationError.reason
       : undefined;
-  const writeStatus = composerSettingsStatus(
-    settingsUnknown
-      ? { status: "uncertain" }
-      : (settingsNotice ??
-          (localSettingsError
-            ? { status: "notDispatched", reason: localSettingsError }
-            : undefined)),
-    reason,
-    t?.notDispatched ?? copy.settingUnavailable,
-  );
+  const modelCopy = composerModelCopy[locale];
+  const writeStatus = modelDraft.refusedField
+    ? modelCopy.writeRefused[modelDraft.refusedField]
+    : composerSettingsStatus(
+        settingsUnknown
+          ? { status: "uncertain" }
+          : (settingsNotice ??
+              (localSettingsError
+                ? { status: "notDispatched", reason: localSettingsError }
+                : undefined)),
+        reason,
+        t?.notDispatched ?? copy.settingUnavailable,
+      );
   useEffect(() => {
     // A submitted draft has at most one automatic dispatch. The existing action
     // controller owns its receipt, including after a reconnect.
@@ -1334,6 +1328,7 @@ export function SessionComposerControls({
     });
   });
   useImperativeHandle(controlsRef, () => ({
+    flushModelDraft: modelDraft.flushPending,
     open: (panel) => {
       if (!full || disabled) return false;
       if (panel === "models" || panel === "effort") return openModel(panel);
@@ -1521,7 +1516,8 @@ export function SessionComposerControls({
                 provider,
                 modelNameFallback: nativeModels?.displayName,
                 selection: settingsUnavailable ? undefined : displayedSettings,
-                reportedSettings: settingsUnavailable ? undefined : reportedSettings,
+                reportedSettings:
+                  settingsUnavailable || modelDraft.fields ? undefined : modelReport,
                 displayFallback: settingsUnavailable ? undefined : displayModelFallback,
                 retainedEffortOptions,
                 disabled: settingsWriteLocked || turnActive,
@@ -1530,7 +1526,9 @@ export function SessionComposerControls({
                 settingsAuthority: followerAuthority,
                 terminalModel: terminalModel,
                 terminalPickerVisible: desktop,
-                saving: saving,
+                saving,
+                coalescedChanges: true,
+                showDraftSelection: !!modelDraft.fields,
                 loading:
                   preparingSettings || (online && settingsReadable && !settings && !settingsError),
                 readError: settingsError,
@@ -1539,7 +1537,10 @@ export function SessionComposerControls({
                   stale: settingsReadStale,
                   settingsError,
                   prepare: prepareSettings,
-                  refresh: preparesSettings ? () => void load(true, "settings") : undefined,
+                  refresh:
+                    preparesSettings && !modelDraft.fields
+                      ? () => void load(true, "settings")
+                      : undefined,
                   terminal: {
                     modelSettings: nativeModels,
                     offered: desktop && canOpenTerminalModel,
@@ -1557,16 +1558,19 @@ export function SessionComposerControls({
                   : undefined,
                 modelDefault:
                   canShowDefaultModel &&
+                  !(preparesSettings && live?.executionLocation === "agentkib") &&
                   provider?.models.modelDefault &&
                   (desktop ? !preparesSettings : !reservesModelSlot || settingsReadable),
                 clearEffort: desktop
                   ? provider?.models.clearEffort === true &&
                     (!preparesSettings || canPrepareSettings)
                   : (provider?.models.clearEffort ?? preparesSettings),
-                onChange: (fields) =>
-                  !desktop && settingsWriteLocked
-                    ? Promise.resolve(false)
-                    : mutate("settings", fields),
+                onChange: (fields) => {
+                  if (settingsWriteLocked) return Promise.resolve(false);
+                  if (!isComposerModelDraft(fields)) return mutate("settings", fields);
+                  modelDraft.stage(fields);
+                  return Promise.resolve(true);
+                },
               }
             : undefined
         }
@@ -1585,14 +1589,15 @@ export function SessionComposerControls({
               size="sm"
               disabled={!online || busy || saving}
               onClick={() => {
-                if ((settingsNotice?.target ?? settingsNotice?.group) === "model")
+                if (modelDraft.canRetry) void modelDraft.flush(true);
+                else if ((settingsNotice?.target ?? settingsNotice?.group) === "model")
                   openModel("effort", true);
                 else if (permissionRegistered && !permissionTriggerLocked)
                   changePermissionOpen(true);
                 else void (session.refresh ? session.refresh(true) : load(false, "settings"));
               }}
             >
-              {copy.settings}
+              {modelDraft.canRetry ? modelCopy.retryWrite : copy.settings}
             </Button>
           )}
         </div>

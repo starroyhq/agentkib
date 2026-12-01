@@ -4,6 +4,7 @@ import type {
   SessionSettingValues,
   Live,
   ManagedAgent,
+  Access,
   SessionActionBody,
   SessionCapabilities,
 } from "@agentkib/web-client";
@@ -49,12 +50,20 @@ export function composerSettingsSelection(
         confirmsComposerSettings(settings, staged, { prepared, variants: false, follower: false })))
   ) {
     // Editable values describe the saved override even while the current worker uses its old one.
-    return {
-      modelId:
-        settings.defaults.modelId ??
-        (Object.keys(settings.selected).length ? settings.current.modelId : undefined),
-      ...settings.selected,
-    };
+    const hasOverride = Object.keys(settings.selected).length > 0;
+    const modelId =
+      settings.selected.modelId ??
+      (hasOverride
+        ? settings.current.modelId
+        : settings.defaults.modelId === "default"
+          ? undefined
+          : settings.defaults.modelId);
+    const effort =
+      settings.selected.effort ??
+      (hasOverride && !settings.selected.modelId && staged?.effort !== null
+        ? settings.current.effort
+        : undefined);
+    return { ...settings.selected, ...(modelId && { modelId }), ...(effort && { effort }) };
   }
   return {
     ...settings.current,
@@ -340,4 +349,135 @@ export function projectComposerSettingsControls({
     togglePlan: () => setPlan(toggledMode),
     exitPlan: () => (canClearSavedMode ? clearPlan() : setPlan("default")),
   };
+}
+
+export function composerModelEvidence({
+  desktop,
+  nativeAppSettings,
+  preparesSettings,
+  displayedSettings,
+  scopedSettings,
+  liveSettings,
+  pendingSettings,
+  pendingModelSettings,
+  settingsOnlyBlocked,
+  settingsNotice,
+  settingsUnknown,
+  notice,
+  live,
+  capabilities,
+  access,
+  selected,
+  settings,
+  history,
+  olderObservedModel,
+  hasObservedDefaults,
+  hasObservedModel,
+}: {
+  desktop: boolean;
+  nativeAppSettings: boolean;
+  preparesSettings: boolean;
+  displayedSettings?: SessionSettingValues;
+  scopedSettings?: SessionSettings;
+  liveSettings?: SessionSettings;
+  pendingSettings?: PendingComposerSettings;
+  pendingModelSettings: boolean;
+  settingsOnlyBlocked?: boolean;
+  settingsNotice?: { target?: string };
+  settingsUnknown: boolean;
+  notice?: string;
+  live?: Live;
+  capabilities?: SessionCapabilities;
+  access?: Access;
+  selected: string;
+  settings?: SessionSettings;
+  history?: { defaults?: SessionSettingValues };
+  olderObservedModel?: SessionSettingValues;
+  hasObservedDefaults: boolean;
+  hasObservedModel: boolean;
+}) {
+  const liveSelection =
+    liveSettings && composerSettingsSelection(liveSettings, !desktop && preparesSettings);
+  const liveReport =
+    liveSelection?.modelId || liveSelection?.effort ? liveSelection : liveSettings?.current;
+  const pendingModelChange =
+    pendingSettings?.model !== undefined ||
+    pendingSettings?.effort !== undefined ||
+    pendingSettings?.serviceTierId !== undefined ||
+    pendingSettings?.restoreDefaults === true;
+  const permissionsOnlyPending =
+    !pendingModelChange &&
+    (pendingSettings?.mode !== undefined ||
+      pendingSettings?.policyId !== undefined ||
+      pendingSettings?.permissionMode !== undefined ||
+      (settingsOnlyBlocked === true && settingsNotice?.target === "permissions"));
+  const modelApplicationPending =
+    scopedSettings?.applicationStatus === "pending" &&
+    !permissionsOnlyPending &&
+    (!nativeAppSettings || !hasObservedModel);
+  const webReportedSettings =
+    (nativeAppSettings || !scopedSettings) &&
+    !modelApplicationPending &&
+    (liveReport?.modelId || liveReport?.effort)
+      ? liveReport
+      : displayedSettings?.modelId || displayedSettings?.effort || !nativeAppSettings
+        ? displayedSettings
+        : scopedSettings?.current;
+  const modelReport = desktop
+    ? !settingsUnknown && settings?.applicationStatus !== "pending" && !pendingModelSettings
+      ? liveReport
+      : undefined
+    : webReportedSettings;
+  const canReadHistoricalModel =
+    preparesSettings &&
+    !settingsUnknown &&
+    notice !== "uncertain" &&
+    live?.status !== "outcome-unknown" &&
+    live?.reason !== "control-outcome-unconfirmed" &&
+    capabilities?.reason !== "control-outcome-unconfirmed";
+  const claudeHistoricalModel = canReadHistoricalModel
+    ? scopedSettings?.historicalSettings
+    : undefined;
+  const webObservedCatalog =
+    nativeAppSettings &&
+    access?.device?.advancedControl === true &&
+    !modelApplicationPending &&
+    !pendingModelChange &&
+    (!live || live.sessionId === selected)
+      ? scopedSettings
+      : undefined;
+  const defaults = canReadHistoricalModel
+    ? live?.executionLocation === "agentkib"
+      ? undefined
+      : scopedSettings?.defaults
+    : desktop
+      ? nativeAppSettings && hasObservedDefaults
+        ? history?.defaults
+        : undefined
+      : webObservedCatalog?.defaults;
+  const webHistorical = webObservedCatalog?.historicalSettings;
+  // An observed older model is display-only and cannot prefill current settings.
+  const observedModel: SessionSettingValues | undefined = desktop
+    ? [
+        modelReport,
+        displayedSettings,
+        settings?.current,
+        claudeHistoricalModel,
+        olderObservedModel,
+      ].find((value) => value?.modelId)
+    : modelReport?.modelId || (!preparesSettings && modelReport?.effort)
+      ? modelReport
+      : claudeHistoricalModel?.modelId
+        ? claudeHistoricalModel
+        : webHistorical?.modelId
+          ? webHistorical
+          : undefined;
+  const historicalModel = desktop
+    ? claudeHistoricalModel?.modelId
+      ? claudeHistoricalModel
+      : olderObservedModel
+    : modelReport?.modelId
+      ? undefined
+      : observedModel;
+  return { modelReport, permissionsOnlyPending, observedModel, historicalModel, defaults };
 }

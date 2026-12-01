@@ -176,6 +176,7 @@ interface LastControlReceipt {
 
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
+  modelRevision?: () => number | undefined;
   access?: Access;
   live?: Live;
   online: boolean;
@@ -250,6 +251,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
 
 export function createSessionControl<Pending extends SessionControlPending>({
   client,
+  modelRevision = () => undefined,
   access,
   live,
   online,
@@ -517,7 +519,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         sessionId: id,
         requestId,
         bootId: access.bootId,
-        expectedRevision: live.revision,
+        expectedRevision: (kind === "send" ? modelRevision() : undefined) ?? live.revision,
         ...(kind === "send"
           ? {
               text,

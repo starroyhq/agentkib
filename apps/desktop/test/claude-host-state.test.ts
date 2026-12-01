@@ -1017,6 +1017,81 @@ describe("Claude host orchestration persistence", () => {
     }
   });
 
+  it.each([false, true] as const)(
+    "reads legacy empty stops without changing serial queues (serial: %s)",
+    async (serial) => {
+      const { store, directory, sessionId } = await fixture();
+      const legacy = {
+        ...store.read(sessionId),
+        paused: true,
+        reason: "cancelled",
+        userScheduleStopped: true,
+      };
+      const db = openManagedLedger(directory, true)!;
+      try {
+        db.prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?").run(
+          JSON.stringify(legacy),
+          sessionId,
+        );
+      } finally {
+        db.close();
+      }
+      const reopened = new ClaudeHostStateStore(directory, store.bootId, {
+        requireQueueConfirmation: serial,
+      });
+      for (const state of [reopened.peek(sessionId), reopened.read(sessionId)]) {
+        expect(state).toMatchObject({ paused: serial, reason: serial ? "cancelled" : null });
+        if (serial) expect(state?.userScheduleStopped).toBe(true);
+        else expect(state).not.toHaveProperty("userScheduleStopped");
+      }
+      if (!serial) {
+        const next = queued({ input: "Queued after upgrade" });
+        reopened.update(sessionId, (state) => state.work.push(next));
+        expect(dispatch(reopened, sessionId)).toEqual(next);
+      }
+    },
+  );
+
+  it.each([false, true] as const)(
+    "clears the stop when deleting the last queued item (unconfirmed receipt: %s)",
+    async (unconfirmed) => {
+      const { store, sessionId } = await fixture();
+      const item = queued();
+      store.update(sessionId, (state) => state.work.push(item));
+      store.stopUserSchedule(sessionId);
+      expect(store.peek(sessionId)).toMatchObject({ paused: true, userScheduleStopped: true });
+      store.update(sessionId, (state) => {
+        state.work = [];
+        if (unconfirmed) state.queueResumeRequired = true;
+      });
+      const state = store.peek(sessionId);
+      expect(state).not.toHaveProperty("userScheduleStopped");
+      expect(state?.paused).toBe(unconfirmed);
+      expect(state?.reason).not.toBe("cancelled");
+      const next = queued({ input: "Queued after removing the old input" });
+      store.update(sessionId, (state) => state.work.push(next));
+      if (unconfirmed) {
+        expect(store.next(sessionId)).toBeNull();
+        store.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+      }
+      expect(dispatch(store, sessionId)).toEqual(next);
+    },
+  );
+
+  it("pauses a goal without leaving the empty queue stopped", async () => {
+    const { store, sessionId } = await fixture();
+    store.update(sessionId, (state) => {
+      state.goal = goal();
+    });
+    store.stopUserSchedule(sessionId);
+    expect(store.peek(sessionId)).toMatchObject({
+      paused: false,
+      reason: null,
+      goal: { status: "paused", reason: "cancelled" },
+    });
+    expect(store.peek(sessionId)).not.toHaveProperty("userScheduleStopped");
+  });
+
   it("does not leave a stop marker when only an automatic report remains", async () => {
     const { store, sessionId } = await fixture();
     const report = queued({ kind: "report", input: "A Worker finished" });

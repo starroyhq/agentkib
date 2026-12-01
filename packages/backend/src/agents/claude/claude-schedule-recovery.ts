@@ -55,7 +55,27 @@ export function claudeUserScheduleStopped(state: ClaudeHostState): boolean {
   );
 }
 
-export function normalizeClaudeScheduleStop(state: ClaudeHostState): void {
+function hasPendingUserQueue(state: ClaudeHostState): boolean {
+  return state.work.some(
+    ({ kind, status }) => kind === "queue" && (status === "pending" || status === "claimed"),
+  );
+}
+
+export function normalizeClaudeScheduleStop(
+  state: ClaudeHostState,
+  requireQueueConfirmation = false,
+): void {
+  if (
+    !requireQueueConfirmation &&
+    (state.userScheduleStopped !== undefined || state.reason === "cancelled") &&
+    !hasPendingUserQueue(state)
+  ) {
+    delete state.userScheduleStopped;
+    if (state.reason === "cancelled") {
+      state.reason = state.queueResumeRequired ? unconfirmedQueuePause : null;
+      state.paused = state.reason !== null;
+    }
+  }
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
     delete state.userScheduleStopped;
@@ -221,15 +241,10 @@ export function clearClaudeSchedulePause(state: ClaudeHostState): void {
 }
 
 export function stopClaudeUserSchedule(state: ClaudeHostState): void {
-  if (
-    state.goal?.status !== "active" &&
-    !state.work.some(
-      ({ kind, status }) => kind === "queue" && (status === "pending" || status === "claimed"),
-    )
-  )
-    return;
-  state.userScheduleStopped = true;
-  if (!state.paused || state.reason === "cancelled") clearClaudeSchedulePause(state);
+  if (hasPendingUserQueue(state)) {
+    state.userScheduleStopped = true;
+    if (!state.paused || state.reason === "cancelled") clearClaudeSchedulePause(state);
+  }
   for (const work of state.work)
     if (work.status === "claimed" && (work.kind === "queue" || work.kind === "goal"))
       work.status = "pending";

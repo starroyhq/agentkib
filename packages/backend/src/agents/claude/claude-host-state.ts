@@ -540,7 +540,7 @@ export class ClaudeHostStateStore {
       const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
       if (retireLegacyArchive(state)) state.revision++;
       if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
-      normalizeClaudeScheduleStop(state);
+      normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
       if (!this.scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
       recoverClaudeScheduleBoot(
         state,
@@ -551,7 +551,7 @@ export class ClaudeHostStateStore {
       state.settledRequests ??= [];
       recoverGoalUsage(state);
       result = fn(state, database);
-      normalizeClaudeScheduleStop(state);
+      normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
       if (!writeState || writeState(result)) {
         const record = JSON.stringify(state);
         if (record !== row?.record)
@@ -612,7 +612,7 @@ export class ClaudeHostStateStore {
       const state = peekClaudeHostState(database, sessionId);
       if (state) {
         retireLegacyArchive(state);
-        normalizeClaudeScheduleStop(state);
+        normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
       }
       return state;
     });

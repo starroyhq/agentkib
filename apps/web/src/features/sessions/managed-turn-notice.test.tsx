@@ -1,6 +1,8 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
 import type { Live } from "@agentkib/web-client";
+import { SessionPlatformProvider, sessionTurnStatusLabel } from "@agentkib/session-ui";
+import { webSessionPlatform } from "@/features/conversation/session-platform";
 import { ManagedTurnNotice, retryText } from "../conversation/web-session-display";
 import { sessionReason } from "../conversation/session-copy";
 import type { Locale } from "../conversation/i18n";
@@ -62,49 +64,37 @@ describe("managed turn notice", () => {
     expect(retryText(locale, codexRejected, "Codex")).not.toContain("Claude");
   });
 
-  it("shows a retry while the turn runs", () => {
-    render(<ManagedTurnNotice locale="en-US" live={live({ apiRetry: rejected })} />);
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Claude Code's request failed and is being retried (attempt 3 of 10, HTTP 401).",
-    );
+  it("shows no banner while a managed turn retries; the title reads 重试中", () => {
+    for (const patch of [
+      { apiRetry: rejected },
+      { executionMode: "codex-managed" as const, apiRetry: codexRejected },
+    ]) {
+      const view = render(<ManagedTurnNotice locale="zh-CN" live={live(patch)} />);
+      expect(screen.queryByRole("status")).toBeNull();
+      view.unmount();
+      expect(sessionTurnStatusLabel("zh-CN", live(patch))).toBe("重试中");
+    }
+    expect(sessionTurnStatusLabel("en-US", live({ apiRetry: codexBusy }))).toBe("Retrying");
+    expect(
+      sessionTurnStatusLabel("zh-CN", live({ status: "idle", apiRetry: rejected })),
+    ).toBeNull();
   });
 
-  it("shows a Codex retry with what Codex said failed", () => {
-    const view = render(
-      <ManagedTurnNotice
-        locale="zh-CN"
-        live={live({ executionMode: "codex-managed", apiRetry: codexRejected })}
-      />,
-    );
-    const notice = screen.getByRole("status");
-    expect(notice).toHaveTextContent(
-      "Codex 的请求失败了，正在重试（第 1/2 次，HTTP 401）。认证被拒绝：检查 Codex 的登录或 API key，可以先停止本轮。",
-    );
-    expect(notice).toHaveTextContent(codexRejected.detail);
-    view.rerender(
-      <ManagedTurnNotice
-        locale="en-US"
-        live={live({ executionMode: "codex-managed", apiRetry: codexBusy })}
-      />,
-    );
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Codex's request failed and is being retried (attempt 2 of 2).",
-    );
-    expect(screen.getByRole("status")).not.toHaveTextContent("Authentication");
-  });
-
-  it("shows the authentication failure of an idle session with the CLI's own text", () => {
+  it("shows a rejected login as Slot B 未登录 without the CLI's long text", () => {
     const reason = "claude-auth-failed: Not logged in · Please run /login; key source: none";
     render(
-      <ManagedTurnNotice
-        locale="zh-CN"
-        surface="web"
-        live={live({ status: "idle", sendEnabled: true, reason, apiRetry: null })}
-      />,
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <ManagedTurnNotice
+          locale="zh-CN"
+          surface="web"
+          live={live({ status: "idle", sendEnabled: true, reason, apiRetry: null })}
+        />
+      </SessionPlatformProvider>,
     );
-    const notice = screen.getByRole("status");
-    expect(notice).toHaveTextContent(sessionReason("zh-CN", reason, "web").text);
-    expect(notice).toHaveTextContent("Not logged in · Please run /login; key source: none");
+    expect(screen.getByText("未登录")).toBeVisible();
+    expect(screen.queryByText(/Please run \/login/)).toBeNull();
+    expect(screen.queryByText(sessionReason("zh-CN", reason, "web").text)).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("stays out of the way otherwise", () => {

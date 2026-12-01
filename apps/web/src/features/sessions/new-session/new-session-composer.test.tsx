@@ -1319,7 +1319,8 @@ describe("Web NewSessionComposer", () => {
     await user.click(screen.getByRole("button", { name: "Agent: Codex" }));
     await user.click(await screen.findByRole("menuitem", { name: /Claude Code/ }));
     fireEvent.change(message(), { target: { value: "Add rate limiting" } });
-    expect(await screen.findByText(/Choose another Agent\./)).toBeVisible();
+    expect(await screen.findByText("Unavailable")).toBeVisible();
+    expect(screen.queryByText(/Choose another Agent/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open Settings" })).not.toBeInTheDocument();
     expect(send()).toBeDisabled();
   });

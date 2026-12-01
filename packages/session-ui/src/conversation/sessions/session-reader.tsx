@@ -8,10 +8,11 @@ import {
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
-import { useRef, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
 import { SessionActivities } from "../../session-activities";
+import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
 import {
@@ -20,7 +21,13 @@ import {
   SessionDetailReadOnlyFooter,
   noticeHandledExternally,
 } from "../../session-detail-composer";
-import { SessionDetailHeader } from "../../session-detail-header";
+import { useDelayedBusy } from "../../delayed-busy";
+import {
+  DelegationPausedSlot,
+  isDelegationPaused,
+  SessionDetailHeader,
+} from "../../session-detail-header";
+import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
@@ -206,7 +213,35 @@ export function SessionReader({
       ? selectedLive?.turnStartError
       : null;
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
+  // Kept per session: another session never shows this one's failure or busy resume.
+  const [delegationStates, setDelegationStates] = useState<
+    Readonly<Record<string, { busy: boolean; failure?: string }>>
+  >({});
+  // A lost connection to the computer, after this page had it: Slot A says so until it returns.
+  const wasOnline = useRef(false);
+  if (online) wasOnline.current = true;
+  const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   if (!access || !selected) return null;
+  // The same operation as the Project Agent panel's resume; the host checks the device.
+  const mayResumeDelegation =
+    kind === "desktop" || (access.device?.accessMode === "full" && access.device?.manage === true);
+  const delegationState = delegationStates[selected] ?? { busy: false };
+  const resumeDelegation = () => {
+    const target = selected;
+    if (delegationStates[target]?.busy) return;
+    const update = (next: { busy: boolean; failure?: string }) =>
+      setDelegationStates((states) => ({ ...states, [target]: next }));
+    update({ busy: true });
+    void client.manageProjectAgent({ sessionId: target, operation: "resume" }).then(
+      () => {
+        update({ busy: false });
+        return session.refresh(true, true);
+      },
+      (error: unknown) =>
+        update({ busy: false, failure: extractProjectAgentFailure(error, locale).phrase }),
+    );
+  };
+  const delegationPaused = isDelegationPaused(current);
   const composerSurface = sessionComposerSurface(current, access);
   const writeLockLabel = claudeComposerWriteLock(
     selected,
@@ -333,6 +368,28 @@ export function SessionReader({
             client={client}
           />
         }
+        statusBar={
+          // One Slot A at a time: a lost connection outranks a paused delegation.
+          connectionLost ? (
+            <SessionStatusSlot
+              slot="A"
+              tone="amber"
+              busy
+              busyImmediate
+              className="mx-auto w-full max-w-3xl"
+              label={webLayoutCopy[locale].connectionLost}
+            />
+          ) : delegationPaused ? (
+            <DelegationPausedSlot
+              locale={locale}
+              delegation={{
+                onResume: mayResumeDelegation ? resumeDelegation : undefined,
+                busy: delegationState.busy,
+                failure: delegationState.failure,
+              }}
+            />
+          ) : undefined
+        }
         beforeTranscript={
           <SessionDetailHeader
             locale={locale}
@@ -341,6 +398,7 @@ export function SessionReader({
             sourceTitle={session.sourceTitle}
             banner={inlineBanner}
             executionMode={selectedLive?.executionMode}
+            delegationInStatusBar
           />
         }
         composer={

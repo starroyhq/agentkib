@@ -19,11 +19,13 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource } from "./claude-execution";
+import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
+import { claudeTakeoverPending } from "./claude-terminal-auto-adoption";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
@@ -134,6 +136,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   #adoptOpenedWorker({ sessionId, workspaceId, stillAssigned }: OpenedWorker) {
     const pending = this.#openedWorkerAdoptions.get(sessionId);
     if (pending) return pending;
+    let refused = false;
     const adoption = this.managed
       .adoptExitedTerminal(
         sessionId,
@@ -145,6 +148,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           this.bridge.workspaceOf(sessionId) === workspaceId &&
           stillAssigned(),
         (reason, observed) => {
+          refused = true;
           const opened = this.#openedWorker;
           // A refusal while a live lease owns the session becomes stale when it disconnects.
           if (
@@ -162,9 +166,22 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           }
         },
       )
+      .then(async (adopted) => {
+        if (refused && !adopted)
+          await this.#publishSendAfterRefusedTakeover(sessionId).catch(() => undefined);
+        return adopted;
+      })
       .finally(() => this.#openedWorkerAdoptions.delete(sessionId));
     this.#openedWorkerAdoptions.set(sessionId, adoption);
     return adoption;
+  }
+
+  async #publishSendAfterRefusedTakeover(sessionId: string) {
+    if (!this.bridge.handles(sessionId) || this.executionSource(sessionId)) return;
+    // The managed pending projection has ended. Re-read through the same route as the composer.
+    const live = await this.live(sessionId, true);
+    if (object(live) && !this.executionSource(sessionId))
+      this.managed.publishLiveState(sessionId, live);
   }
 
   async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {
@@ -186,7 +203,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     // Its revision and operation flags must come from the new bridge lease.
     source = this.executionSource(sessionId);
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
-    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
+    // A person may see the takeover in progress while the Worker still has no writer.
+    if (
+      !source &&
+      (live.status === "idle" || live.status === "starting") &&
+      this.bridge.handles(sessionId)
+    )
       return {
         ...live,
         workerTerminalDisconnected: true,
@@ -366,8 +388,17 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           // A rejected automatic takeover does not disable the explicit action.
           const automaticReason =
             source === null ? this.#openedWorkerRefusal(sessionId, handover) : undefined;
+          const opened = this.#openedWorker;
+          const awaitingAutomaticTakeover =
+            source === null &&
+            flag.available &&
+            opened?.sessionId === sessionId &&
+            opened.workspaceId === handover.target.workspaceId &&
+            opened.stillAssigned() &&
+            this.#openedWorkerAdoptions.has(sessionId) &&
+            !automaticReason;
           return {
-            ...live,
+            ...(awaitingAutomaticTakeover ? claudeTakeoverPending(live) : live),
             terminalHandover: { ...flag, ...(automaticReason && { automaticReason }) },
           };
         }

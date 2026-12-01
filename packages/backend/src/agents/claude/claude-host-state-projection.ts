@@ -1,3 +1,4 @@
+import { supportsClaudeVersion } from "./claude-version";
 import {
   CLAUDE_CREATION_PERMISSION_MODES,
   claudeModelIdentity,
@@ -25,6 +26,33 @@ import {
 
 import { claudeEffortNeedsModel } from "./claude-runner-options";
 import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
+
+/** The current or last observed permission, with the CLI default only as a hint. */
+export function projectClaudePermissionView(
+  id: string,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  lastPermission: Map<string, ClaudeObservedPermissionMode>,
+  version: string | null,
+  host: ClaudeHostState,
+): { mode: ClaudeObservedPermissionMode | null; previous?: true; possiblyAuto?: true } | undefined {
+  try {
+    const mode = runner?.hasWorker ? runner.observedPermissionMode : null;
+    if (mode != null) {
+      lastPermission.set(id, mode);
+      return { mode };
+    }
+    const previous = lastPermission.get(id) ?? host.lastConfirmedOptions?.permissionMode;
+    if (previous != null) return { mode: previous, previous: true };
+    // Organization policy can change the CLI's default. This hint never reports a known mode.
+    return {
+      mode: null,
+      ...(host.settings.permissionMode === undefined &&
+        supportsClaudeVersion(version ?? "", "2.1.285") && { possiblyAuto: true as const }),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,

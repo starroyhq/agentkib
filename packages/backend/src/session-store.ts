@@ -118,6 +118,14 @@ export function sessionWorkspaceRoot(
   return cwd;
 }
 export class SessionStore {
+  #identitySalt?: string;
+  // A reversible lookup hint, never a workspace or transcript authorization.
+  readonly #nativeRefs = new Map<string, string>();
+
+  nativeRefHint(id: string): string | undefined {
+    return this.#nativeRefs.get(id);
+  }
+
   constructor(
     readonly sql: Sql,
     readonly workspacePath: (id: string) => string,
@@ -302,6 +310,7 @@ export class SessionStore {
     return sessionIdentity(this.identitySalt(), agent, nativeRef);
   }
   identitySalt(): string {
+    if (this.#identitySalt !== undefined) return this.#identitySalt;
     let salt = this.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")?.value;
     if (!salt) {
       this.sql.run(
@@ -310,7 +319,10 @@ export class SessionStore {
       );
       salt = this.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")!.value;
     }
-    return String(salt);
+    const value = String(salt);
+    // A salt written by an enclosing transaction may still be rolled back.
+    if (!this.sql.database.isTransaction) this.#identitySalt = value;
+    return value;
   }
   owner(workspace: string): SessionOwner {
     const root = sessionWorkspaceRoot(this.workspacePath(workspace));
@@ -554,6 +566,12 @@ export class SessionStore {
       }
       return changed || checkCommitted;
     });
+    for (const { id, native_ref } of prepared) {
+      this.#nativeRefs.delete(id);
+      this.#nativeRefs.set(id, native_ref);
+      if (this.#nativeRefs.size > 20_000)
+        this.#nativeRefs.delete(this.#nativeRefs.keys().next().value!);
+    }
   }
   #writeAttribution(operation: () => boolean | (() => boolean)): void {
     const changed = this.sql.transaction(operation);

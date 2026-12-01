@@ -1,5 +1,6 @@
 import {
   CLAUDE_CREATION_PERMISSION_MODES,
+  claudeModelIdentity,
   REMOTE_CAPABILITIES,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_ERROR_CODES,
@@ -9,7 +10,6 @@ import {
 import { stableJson } from "../../sessions/control-admission";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
 import type { ClaudeRecord } from "./claude-managed-record";
-import { claudeEffortNeedsModel } from "./claude-runner-options";
 import type {
   ClaudeManagedRunnerProcess,
   ClaudeObservedPermissionMode,
@@ -139,13 +139,17 @@ export function verifyClaudeCatalogSelection(
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
 
-export function assertClaudeEffortSelection(value: Record<string, unknown>, host: ClaudeHostState) {
-  if (
-    value.effort !== undefined &&
-    claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model) &&
-    value.model === undefined
-  )
+export function readClaudeHostSettingsInput(value: Record<string, unknown>, host: ClaudeHostState) {
+  const nativeModel = displayNativeHandoverModel(host);
+  if (value.effort !== undefined && nativeModel === null && value.model === undefined)
     throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
+  // An effort override must have a model on the next CLI invocation. Use the same
+  // proved main-thread model that was shown when the user picked the effort.
+  const base =
+    nativeModel && typeof value.effort === "string" && value.model === undefined
+      ? { ...host.settings, model: nativeModel }
+      : host.settings;
+  return readClaudeSettingsInput(value, base);
 }
 
 export function projectClaudeWritableEffort(
@@ -153,9 +157,11 @@ export function projectClaudeWritableEffort(
   models: ClaudeRunnerOptionsSnapshot["models"],
   host: ClaudeHostState,
 ) {
+  const nativeModel = displayNativeHandoverModel(host);
   if (
     mutable &&
-    claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model)
+    nativeModel !== undefined &&
+    (!nativeModel || !claudeModelOption(models, nativeModel)?.supportedEffortLevels?.length)
   )
     return { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed };
   return { available: mutable && models.some((model) => model.supportedEffortLevels?.length) };
@@ -190,7 +196,13 @@ export function projectClaudeCurrentSettings(
 ): ClaudeRunnerOptionsSnapshot["settings"] {
   const current = observed ?? { model: null, effort: null, permissionMode: null };
   const nativeModel = displayNativeHandoverModel(host);
-  return nativeModel === undefined ? current : { ...current, model: nativeModel, effort: null };
+  if (nativeModel === undefined) return current;
+  const catalog = host.lastConfirmedOptions?.options.models ?? [];
+  const sameModel =
+    nativeModel &&
+    current.model &&
+    claudeModelIdentity(catalog, nativeModel) === claudeModelIdentity(catalog, current.model);
+  return { ...current, model: nativeModel, effort: sameModel ? current.effort : null };
 }
 
 export function rememberClaudeConfirmedOptions(

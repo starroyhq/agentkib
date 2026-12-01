@@ -34,7 +34,6 @@ import {
   verifyPreviousManagedWriterExited,
 } from "./claude-lease-recovery";
 import {
-  assertClaudeEffortSelection,
   captureClaudeSettings,
   prepareClaudeSettingsRevision,
   projectClaudeManagedLiveSource,
@@ -42,6 +41,7 @@ import {
   projectClaudeQueue,
   projectClaudeSettingsMenu,
   projectManagedClaudeSettings,
+  readClaudeHostSettingsInput,
   readClaudeSettingsInput,
   rememberClaudeConfirmedOptions,
   verifyClaudeCatalogSelection,
@@ -2155,11 +2155,21 @@ export class ClaudeManagedReadOwner {
     const idle = live.status === "idle" && live.activity !== "compacting";
     const settingsRunner = this.#runners.get(id);
     const resumeNativeDefaults = value.resetDefaults === true && Boolean(state.nativeHandoverModel);
+    const stageNativeSelection =
+      operation === "settings" &&
+      state.nativeHandoverModel &&
+      value.resetDefaults !== true &&
+      value.permissionMode === undefined &&
+      (value.model !== undefined || typeof value.effort === "string") &&
+      !this.#goalEndpoints.has(id) &&
+      settingsRunner?.canStageIdleSettings();
     const stageSettings =
       operation === "settings" &&
       settingsRunner &&
       (idle
-        ? resumeNativeDefaults || this.#runnerSelectionPending(settingsRunner, state.settings)
+        ? resumeNativeDefaults ||
+          stageNativeSelection ||
+          this.#runnerSelectionPending(settingsRunner, state.settings)
         : !resumeNativeDefaults && this.#canStageRunningSettings(id, live));
     if ((operation === "settings" || operation === "rename") && live.ownershipReason)
       throw new Error(String(live.ownershipReason));
@@ -2230,8 +2240,7 @@ export class ClaudeManagedReadOwner {
       );
     }
     if (operation === "settings") {
-      assertClaudeEffortSelection(value, state);
-      nextSettings = readClaudeSettingsInput(value, state.settings);
+      nextSettings = readClaudeHostSettingsInput(value, state);
       if (
         value.permissionMode !== undefined ||
         value.model !== undefined ||
@@ -2242,7 +2251,10 @@ export class ClaudeManagedReadOwner {
       const catalog = runner.optionsSnapshot;
       nextSettings = verifyClaudeCatalogSelection(nextSettings, catalog);
       const model = nextSettings.model ?? catalog.settings.model;
-      const requested = value.model === undefined ? value : { ...value, model: nextSettings.model };
+      const requested =
+        value.model !== undefined || (nextSettings.model && !state.settings.model)
+          ? { ...value, model: nextSettings.model }
+          : value;
       if (
         nextSettings.permissionMode === "auto" &&
         (value.permissionMode === "auto" || value.model !== undefined) &&
@@ -2360,7 +2372,9 @@ export class ClaudeManagedReadOwner {
             commitClaudeSettings(host, nextSettings!, live.turnId, value.resetDefaults);
             return {
               settings: host.settings,
-              ...(stageSettings ? { appliesTo: "next-turn" } : {}),
+              ...(stageSettings
+                ? { appliesTo: "next-turn", revision: Number(live.revision) + 1 }
+                : {}),
             };
           case "rename": {
             if (localRename) host.localTitle = renamedTitle!;
@@ -2590,7 +2604,12 @@ export class ClaudeManagedReadOwner {
       await this.#goalEndpoints.get(id)?.close();
       this.#goalEndpoints.delete(id);
     }
-    const currentLive = await this.#live(id, true);
+    const currentLive =
+      stageNativeSelection &&
+      settingsRunner &&
+      settingsRunner.snapshot().revision + state.revision === live.revision
+        ? projectStagedClaudeSettings(live, state, nextSettings!, Number(live.revision) + 1, false)
+        : await this.#live(id, true);
     this.#publishConversationEvent?.(id, "state", currentLive, currentLive);
     if (operation === "rename") this.#catalogChanged?.();
     return result;
@@ -6795,8 +6814,7 @@ export class ClaudeManagedReadOwner {
     const expectedRevision = value.expectedRevision as number;
     const { source } = await this.#inactiveSettingsSource(id, expectedRevision);
     const state = this.#hostState.read(id);
-    assertClaudeEffortSelection(value, state);
-    let next = readClaudeSettingsInput(value, state.settings);
+    let next = readClaudeHostSettingsInput(value, state);
     if (
       value.permissionMode !== undefined ||
       value.model !== undefined ||
@@ -6838,7 +6856,7 @@ export class ClaudeManagedReadOwner {
       // compares only the host baseline captured before the asynchronous catalog read.
       if (host.revision !== state.revision) throw new Error("stale-Claude-revision");
       commitClaudeSettings(host, next, live.turnId, value.resetDefaults);
-      return { settings: next, appliesTo: "next-turn" };
+      return { settings: next, appliesTo: "next-turn", revision: expectedRevision + 1 };
     });
     // A retired runner retains its original launch overrides. Discard that inactive
     // configuration so the next send constructs a runner from the saved host settings.

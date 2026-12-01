@@ -1,3 +1,7 @@
+import type {
+  CatalogWorkspace,
+  CodexCatalogObservationResult,
+} from "../agents/codex/catalog-observation";
 import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-protocol";
 import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
@@ -89,6 +93,11 @@ type NativeSubagentRead = HistorySource & {
 export type SessionHistoryProvider = {
   list(workspace: string, matches?: (nativeRef: string) => boolean): Awaitable<NativeListing>;
   catalogListing?(paths?: readonly string[]): Awaitable<NativeCatalogListing>;
+  observeCatalog?(
+    generation: string,
+    workspaces: CatalogWorkspace[],
+    sweep: boolean,
+  ): Promise<CodexCatalogObservationResult>;
   listCollection?(
     collection: SessionCollection,
     matches?: (nativeRef: string) => boolean,

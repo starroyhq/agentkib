@@ -2,6 +2,7 @@ import {
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
+  type ConversationEventPage,
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
@@ -57,6 +58,7 @@ import type {
   createSessionControl,
   OutcomeDraftItems,
   useSendDraftRegistration,
+  useRefusedSends,
 } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
@@ -92,6 +94,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
+    page?: ConversationEventPage;
     historyReferences?: ResolvedHistoryReference[];
     setHistoryReferences?: (references: ResolvedHistoryReference[]) => void;
     t: Readonly<Record<string, string>>;
@@ -103,6 +106,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
+    keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
@@ -456,6 +460,7 @@ export function SessionComposer({
   useEffect(() => {
     if (!restrictedPlan) setAddMenuScope(undefined);
     setSubmitted(false);
+    setWaitingForSettings(false);
     firstMessage.current = undefined;
     submitPending.current = false;
     pendingAcceptedCleanup.current = false;
@@ -579,10 +584,8 @@ export function SessionComposer({
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
-  const takeSendDraft = () => {
+  const snapshotSendDraft = () => {
     const visit = generation.current;
-    removeUploadsByIds(attachmentIds);
-    session.resourceDraft?.settleResources(resourceSelections);
     return {
       attachmentNames: uploads.map(({ name }) => name),
       attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
@@ -593,6 +596,12 @@ export function SessionComposer({
         return true;
       },
     };
+  };
+  const takeSendDraft = () => {
+    const context = snapshotSendDraft();
+    removeUploadsByIds(attachmentIds);
+    session.resourceDraft?.settleResources(resourceSelections);
+    return context;
   };
   useLayoutEffect(
     () =>
@@ -751,8 +760,21 @@ export function SessionComposer({
       let settingsRefused = false;
       if (settings) {
         setWaitingForSettings(true);
+        const context = snapshotSendDraft();
         settingsRefused = !(await settings);
-        if (requestGeneration !== generation.current) return;
+        if (requestGeneration !== generation.current) {
+          session.keepRefusedSend?.(
+            selected,
+            {
+              requestId: crypto.randomUUID(),
+              text: message,
+              afterEventId: session.page?.events.at(-1)?.id,
+            },
+            historyReferences,
+            context,
+          );
+          return;
+        }
         setWaitingForSettings(false);
       }
       const preserveText = draftEdits.current !== editAtClick || latestMessage.current !== message;

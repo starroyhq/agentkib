@@ -286,7 +286,7 @@ it.each(["selection", "unmount", "in-flight", "shutdown"] as const)(
   },
 );
 
-it.each(["unknown", "legacy", "revisioned", "retry", "retry refused"] as const)(
+it.each(["unknown", "legacy", "revisioned", "retry", "retry refused", "switched"] as const)(
   "sends the original click-time draft after model settings (%s)",
   async (scenario) => {
     state.controlReady = true;
@@ -327,6 +327,8 @@ it.each(["unknown", "legacy", "revisioned", "retry", "retry refused"] as const)(
     const write = vi.fn().mockReturnValueOnce(response.promise).mockReturnValueOnce(retry.promise);
     state.writeModelSettings = write;
     vi.mocked(state.control).mockResolvedValue(true);
+    const keep = vi.fn();
+    Object.assign(state, { keepRefusedSend: keep });
     const view = render(<SessionComposer />);
     await openModelList();
     fireEvent.click(screen.getByRole("button", { name: "Final model" }));
@@ -337,6 +339,27 @@ it.each(["unknown", "legacy", "revisioned", "retry", "retry refused"] as const)(
     expect(send).toHaveAttribute("aria-busy", "true");
     expect(state.control).not.toHaveBeenCalled();
 
+    if (scenario === "switched") {
+      state.selected = "next";
+      state.message = "Other conversation";
+      view.rerender(<SessionComposer />);
+      await act(async () =>
+        response.resolve({
+          accepted: true,
+          appliesTo: "next-turn",
+          revision: 2,
+          settings: { model: "final" },
+        }),
+      );
+      expect(state.control).not.toHaveBeenCalled();
+      expect(keep).toHaveBeenCalledWith(
+        "session",
+        expect.objectContaining({ text: "Draft when Send was pressed" }),
+        [],
+        expect.any(Object),
+      );
+      return;
+    }
     const editor = screen.getByRole("textbox", { name: "Message" });
     expect(editor).toBeEnabled();
     fireEvent.change(editor, { target: { value: "New draft while waiting" } });

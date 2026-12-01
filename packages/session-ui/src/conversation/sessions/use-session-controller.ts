@@ -507,11 +507,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const {
-    keep: keepRefusedSend,
-    reset: resetRefusedSends,
-    previews: refusedSends,
-  } = useRefusedSends(client, selected, access);
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -615,6 +610,22 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
     usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
+  const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
+  const {
+    keep: keepRefusedSend,
+    reset: resetRefusedSends,
+    previews: refusedSends,
+  } = useRefusedSends(client, selected, pendingScopeKey, {
+    selection,
+    excludedIds,
+    durableScope,
+    messageValue,
+    historyReferencesValue,
+    sendDraftVersion,
+    setMessage,
+    setHistoryReferences,
+    setNotice,
+  });
   const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
     readInteractionOutcome(durablePending.current, selected, kind, item);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
@@ -2607,7 +2618,6 @@ export function useSessionController<Words extends ControllerWords>(
   }
   const modelRevision = () =>
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
-  const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
   const control = createSessionControl({
     committedModel,
     client,
@@ -2945,6 +2955,7 @@ export function useSessionController<Words extends ControllerWords>(
     loadingEarlier,
     control,
     registerSendDraft,
+    keepRefusedSend,
     current,
     currentWorkspace,
     currentTitle,

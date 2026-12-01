@@ -830,7 +830,7 @@ describe("active control receipt ownership", () => {
 
 describe("direct send draft", () => {
   async function openIdleSession() {
-    const { client } = fixture(false, {
+    const { client, host } = fixture(false, {
       executionMode: "claude-managed",
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
@@ -871,7 +871,7 @@ describe("direct send draft", () => {
       view.result.current.control("send", undefined, undefined, undefined, undefined, {
         attachmentIds: ["staged-screenshot"],
       });
-    return { client, view, writes, send, perform };
+    return { client, host, view, writes, send, perform };
   }
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
@@ -1164,6 +1164,128 @@ describe("direct send draft", () => {
       await pending;
     });
   });
+
+  it("sends once to the original session after leaving during the live read", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const original = view.result.current.live!;
+    const response = deferred<Live>();
+    vi.spyOn(client, "live").mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof view.result.current.control>;
+    act(() => {
+      sending = view.result.current.control("send");
+    });
+    await act(async () => view.result.current.choose("second"));
+    expect(writes).toHaveLength(0);
+    await act(async () => {
+      response.resolve({ ...original, revision: original.revision + 1 });
+      await sending;
+    });
+    expect(view.result.current.selected).toBe("second");
+    expect(writes).toEqual([
+      expect.objectContaining({
+        sessionId: "first",
+        text: "First message after takeover",
+        expectedRevision: original.revision + 1,
+      }),
+    ]);
+  });
+
+  it("uses the click-time revision when the live transport ignores its deadline", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const revision = view.result.current.live!.revision;
+    vi.spyOn(client, "live").mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let sending: ReturnType<typeof view.result.current.control>;
+      act(() => {
+        sending = view.result.current.control("send");
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(3999));
+      expect(writes).toHaveLength(0);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(writes).toEqual([expect.objectContaining({ expectedRevision: revision })]);
+      await act(async () => sending);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["host restart", "boot-2", "local", true],
+    ["host restart and reconciliation", "boot-2", "local", true],
+    ["device replacement", "boot", "other-device", false],
+  ] as const)(
+    "keeps the pre-dispatch draft only for its device after %s",
+    async (scenario, boot, device, retained) => {
+      const { client, host, view, send, writes, perform } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const reconciled = scenario === "host restart and reconciliation";
+      const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+        requestId,
+        found: false,
+      }));
+      if (reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+          await sending;
+        });
+        const { requestId } = writes[0];
+        receipts.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+      }
+      host.bootId = boot;
+      host.deviceId = device;
+      await act(async () => view.result.current.refresh());
+      expect(view.result.current.access?.bootId).toBe(boot);
+      expect(view.result.current.access?.device?.id).toBe(device);
+      if (!reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+          await sending;
+        });
+      }
+      await act(async () => view.result.current.choose("first"));
+      if (reconciled)
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+      if (retained) {
+        const original = view.result.current.pendingSend?.text || view.result.current.message;
+        expect(original).toBe("First message after takeover");
+      } else {
+        expect(view.result.current.pendingSend).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      }
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it.each([" later", ""] as const)(
+    "removes the already sent prefix when typing during settings (%j)",
+    async (suffix) => {
+      const { view, writes } = await openIdleSession();
+      const text = "First message after takeover";
+      act(() => view.result.current.setMessage(text + suffix));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: { message: text, references: [], preserveText: true },
+        }),
+      );
+      expect(writes).toEqual([expect.objectContaining({ text })]);
+      expect(view.result.current.message).toBe(suffix.trimStart());
+    },
+  );
 
   it("restores an empty draft after a stale refusal and waits for an explicit retry", async () => {
     const { send, perform, view, writes } = await openIdleSession();

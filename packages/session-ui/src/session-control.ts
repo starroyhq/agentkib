@@ -369,18 +369,70 @@ export function useSendDraftRegistration() {
   return { sendDraftVersion, registerSendDraft };
 }
 
-export function useRefusedSends(client: WebClient, selected: string, access?: Access) {
+export function useRefusedSends(
+  client: WebClient,
+  selected: string,
+  scope: string | undefined,
+  {
+    selection,
+    excludedIds,
+    durableScope,
+    messageValue,
+    historyReferencesValue,
+    sendDraftVersion,
+    setMessage,
+    setHistoryReferences,
+    setNotice,
+  }: Pick<
+    SessionControlContext<SessionControlPending>,
+    | "selection"
+    | "excludedIds"
+    | "durableScope"
+    | "messageValue"
+    | "historyReferencesValue"
+    | "sendDraftVersion"
+    | "setMessage"
+    | "setHistoryReferences"
+    | "setNotice"
+  >,
+) {
   const [entries, setEntries] = useState<
-    { client: WebClient; sessionId: string; binding: string; preview: PendingSendPreview }[]
+    { client: WebClient; sessionId: string; scope: string; preview: PendingSendPreview }[]
   >([]);
   const remove = (requestId: string) =>
     setEntries((current) => current.filter(({ preview }) => preview.requestId !== requestId));
   const keep = (
     sessionId: string,
-    binding: string,
     preview: PendingSendPreview,
-    restore: (focus: boolean) => boolean,
+    references: ResolvedHistoryReference[],
+    context?: SendDraftContext,
   ) => {
+    if (!scope || (durableScope.current && durableScope.current !== scope)) return;
+    const restore = (focus: boolean) => {
+      if (
+        selection.current !== sessionId ||
+        excludedIds.current.has(sessionId) ||
+        durableScope.current !== scope
+      )
+        return false;
+      const composer = sendDraftVersion.current?.draft;
+      if (
+        messageValue.current ||
+        historyReferencesValue.current.length ||
+        composer?.hasContext ||
+        (context && !composer)
+      ) {
+        if (focus) composer?.focus();
+        return false;
+      }
+      if (context) composer?.restore(context);
+      setHistoryReferences(references);
+      messageValue.current = preview.text;
+      setMessage(preview.text);
+      if (focus) composer?.focus();
+      setNotice("notDispatched", undefined, "send");
+      return true;
+    };
     if (restore(false)) return;
     setEntries((current) =>
       current.some((entry) => entry.preview.requestId === preview.requestId)
@@ -390,9 +442,11 @@ export function useRefusedSends(client: WebClient, selected: string, access?: Ac
             {
               client,
               sessionId,
-              binding,
+              scope,
               preview: {
                 ...preview,
+                attachmentNames: context?.attachmentNames,
+                attachmentFiles: context?.attachmentFiles,
                 recover: () => {
                   if (restore(true)) remove(preview.requestId);
                 },
@@ -402,9 +456,8 @@ export function useRefusedSends(client: WebClient, selected: string, access?: Ac
     );
   };
   const reset = useCallback(() => setEntries([]), []);
-  const binding = capabilityAccessBinding(access);
   const previews = entries.flatMap((entry) =>
-    entry.client === client && entry.sessionId === selected && entry.binding === binding
+    entry.client === client && entry.sessionId === selected && entry.scope === scope
       ? [entry.preview]
       : [],
   );
@@ -485,6 +538,32 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     },
   ) => void;
   readPending: (scope: string) => Pending[];
+}
+
+async function readLiveBeforeSend(client: WebClient, id: string) {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(undefined);
+      abort.abort();
+    }, 4000);
+  });
+  try {
+    return await Promise.race([
+      retryBusyRead(() => client.live(id, abort.signal), abort.signal),
+      deadline,
+    ]);
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 401 || error.status === 403 || error.code === "access_changed")
+    )
+      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createSessionControl<Pending extends SessionControlPending>({
@@ -725,8 +804,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setMessage(value);
     };
     const removeSubmittedText = () => {
-      if (!extra?.draft || (!extra.draft.preserveText && messageValue.current === submittedMessage))
-        setDraftText("");
+      const current = messageValue.current;
+      if (!extra?.draft || current === submittedMessage) setDraftText("");
+      else if (extra.draft.preserveText && submittedMessage && current.startsWith(submittedMessage))
+        setDraftText(current.slice(submittedMessage.length).trimStart());
       setHistoryReferences(
         extra?.draft
           ? historyReferencesValue.current.filter(
@@ -739,46 +820,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const context = detachInput ? takeContext?.() : undefined;
     if (detachInput) removeSubmittedText();
     const accessBinding = capabilityAccessBinding(access);
-    const restoreDraft = (focus: boolean) => {
-      if (
-        selection.current !== id ||
-        excludedIds.current.has(id) ||
-        capabilityAccessBinding(accessRef.current) !== accessBinding
-      )
-        return false;
-      const composer = sendDraftVersion.current?.draft;
-      if (
-        messageValue.current ||
-        historyReferencesValue.current.length ||
-        composer?.hasContext ||
-        (context && !composer)
-      ) {
-        if (focus) composer?.focus();
-        return false;
-      }
-      if (context) composer?.restore(context);
-      setHistoryReferences(historyReferences);
-      setDraftText(submittedMessage || text);
-      if (focus) composer?.focus();
-      setNotice("notDispatched", undefined, "send");
-      return true;
-    };
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
     const handleRefusal = refusedPreview
-      ? () => {
-          if (capabilityAccessBinding(accessRef.current) !== accessBinding) return;
+      ? () =>
           keepRefusedSend(
             id,
-            accessBinding,
-            {
-              ...refusedPreview,
-              requestId,
-              attachmentNames: context?.attachmentNames,
-              attachmentFiles: context?.attachmentFiles,
-            },
-            restoreDraft,
-          );
-        }
+            { ...refusedPreview, text: submittedMessage || text, requestId },
+            historyReferences,
+            context,
+          )
       : undefined;
     if (settingsRefused) {
       handleRefusal?.();
@@ -825,33 +875,26 @@ export function createSessionControl<Pending extends SessionControlPending>({
         const admissionRefused = () =>
           new ApiError(409, "session-state-unavailable", "not-dispatched");
         // A transcript may show the completed reply before its host control frame arrives.
-        // Read Claude's authoritative state before its revision-gated dispatch.
         const requiresRead = live.executionMode === "claude-managed";
-        const before = liveValue.current;
-        const signal = AbortSignal.timeout(4000);
-        const host = requiresRead
-          ? await retryBusyRead(() => client.live(id, signal), signal).catch(() => {
-              throw admissionRefused();
-            })
-          : before;
-        const streamed = liveValue.current;
+        const host = requiresRead ? await readLiveBeforeSend(client, id) : liveValue.current;
+        const sameVisit = g === generation.current && selection.current === id;
+        const streamed = sameVisit ? liveValue.current : undefined;
         if (
-          !host ||
-          !streamed ||
-          !sameModelSendState(live, host) ||
-          !sameModelSendState(live, streamed) ||
-          g !== generation.current ||
-          selection.current !== id ||
+          (host && !sameModelSendState(live, host)) ||
+          (streamed && !sameModelSendState(live, streamed)) ||
           excludedIds.current.has(id) ||
           capabilityAccessBinding(accessRef.current) !== accessBinding ||
           accessRef.current?.historySearchScope !== access.historySearchScope
         )
           throw admissionRefused();
-        const latest = streamed.revision > host.revision ? streamed : host;
+        const latest = streamed && host && streamed.revision > host.revision ? streamed : host;
+        const observed = latest ?? streamed;
         const { canSend } = sessionControlAvailability({
-          ready: controlReadyRef.current && streamReady.current && !refreshRequired.current,
+          ready: sameVisit
+            ? controlReadyRef.current && streamReady.current && !refreshRequired.current
+            : controlReady,
           access: accessRef.current,
-          live: latest,
+          live: observed ?? live,
           capabilities,
           selected: id,
           provider: sessionProviderDeclaration(
@@ -862,12 +905,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
         });
         if (
           !canSend ||
-          latest.revision < live.revision ||
-          !matchingSendSettings(live, latest, committedModel.current, g, !!extra?.draft)
+          (observed &&
+            (observed.revision < live.revision ||
+              !matchingSendSettings(live, observed, committedModel.current, g, !!extra?.draft)))
         )
           throw admissionRefused();
-        expectedRevision =
-          settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
+        if (latest)
+          expectedRevision =
+            settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
       }
       if (durableReceipt) {
         try {

@@ -26,7 +26,7 @@
 
 Windows and Linux ARM64 packages are previews. Stable macOS releases are signed and notarized. The direct-download Windows installer is currently unsigned and may trigger SmartScreen. [Installation guide](docs/INSTALL.md#english)
 
-- **Codex** supports new and eligible existing sessions on macOS and Windows. Following live threads in the Codex app requires macOS and a compatible connection. [Codex guide](docs/agents/codex-managed.md)
+- **Codex** supports new and eligible existing sessions; Linux has not been accepted yet. Following live threads in the Codex app requires macOS and a compatible connection. [Codex guide](docs/agents/codex-managed.md)
 - **Claude Code** supports managed sessions on macOS and Linux. On Windows, browse local history. On macOS, AgentKib installs the bridge plugin by default for compatible Claude Code terminals. [Managed sessions](docs/agents/claude-code-managed.md) · [Terminal setup](docs/agents/claude-code-terminal.md)
 - **DeepSeek Harness** supports continuing sessions on macOS in beta. [DeepSeek Harness guide](docs/agents/deepseek-harness.md)
 - **Devin** supports starting and continuing sessions through a compatible, authenticated CLI on macOS. Windows and Linux continuation is pending validation. The Project Agent and Worker roles are pending validation with a live account. [Devin guide](docs/agents/devin.md)

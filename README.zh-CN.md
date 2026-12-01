@@ -26,7 +26,7 @@
 
 Windows 和 Linux 的 ARM64 安装包为预览版。macOS 正式包已签名并通过公证。Windows 直装包目前未签名，可能出现 SmartScreen 提示。[安装指南](docs/INSTALL.md#简体中文)
 
-- **Codex** 在 macOS 和 Windows 支持新建及符合条件的续接。跟随 Codex App 里正在运行的线程需要 macOS 和兼容的连接。[Codex 指南](docs/agents/codex-managed.md)
+- **Codex** 支持新建及符合条件的续接，Linux 未经验收。跟随 Codex App 里正在运行的线程需要 macOS 和兼容的连接。[Codex 指南](docs/agents/codex-managed.md)
 - **Claude Code** 在 macOS 和 Linux 支持符合条件的托管会话。在 Windows 上可查看本机历史。在 macOS 上检测到兼容的 Claude Code 后，默认安装桥接插件以连接终端。[托管会话](docs/agents/claude-code-managed.md) · [终端连接](docs/agents/claude-code-terminal.md)
 - **DeepSeek Harness** 在 macOS 上提供 Beta 续接支持。[DeepSeek Harness 指南](docs/agents/deepseek-harness.md)
 - **Devin** 在 macOS 可通过已登录的兼容 CLI 新建和继续会话。Windows 和 Linux 续接待验收。项目 Agent 和 Worker 两种角色待真实账号验收。[Devin 指南](docs/agents/devin.md)

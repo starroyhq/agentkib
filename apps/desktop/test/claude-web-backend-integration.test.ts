@@ -4030,7 +4030,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             turnId: state.turnId,
           });
           expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
-          expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+          expect(await live(worker)).toMatchObject({
+            status: "idle",
+            lastOutcome: "cancelled",
+            schedule: { paused: false },
+          });
+          const readWhileIdle = await call(
+            "tools/call",
+            { name: "worker_read", arguments: { worker: "worker-1" } },
+            10,
+          );
+          expect(JSON.parse((await readWhileIdle.json()).result.content[0].text)).toMatchObject({
+            queue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
+          });
+          const refusedWhileIdle = await call(
+            "tools/call",
+            { name: "worker_send", arguments: { worker: "worker-1", text: "Refuse while idle" } },
+            11,
+          );
+          expect(JSON.parse((await refusedWhileIdle.json()).result.content[0].text)).toMatchObject({
+            accepted: false,
+            reason: "worker-queue-paused",
+            controlOutcome: "not-dispatched",
+          });
 
           const followup = await send(worker, "Keep the Worker busy");
           expect(followup.status, JSON.stringify(followup.body)).toBe(200);
@@ -4085,11 +4107,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           3,
         );
         const summary = JSON.parse((await read.json()).result.content[0].text);
-        expect(summary.queue).toEqual({ paused: true, reason: pause, requiresResume: userPaused });
+        const queue = {
+          paused: true,
+          reason: pause,
+          requiresResume: userPaused,
+          canQueue: !userPaused,
+        };
+        expect(summary.queue).toEqual(queue);
+        const listed = await call("tools/call", { name: "worker_list", arguments: {} }, 4);
+        expect(JSON.parse((await listed.json()).result.content[0].text)).toMatchObject({
+          workers: [{ worker: "worker-1", queue }],
+        });
         const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
         expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
-          paused: userPaused,
+          paused: true,
           data: [
             ...(userPaused
               ? []

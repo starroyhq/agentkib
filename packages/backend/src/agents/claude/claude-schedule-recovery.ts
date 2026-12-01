@@ -120,12 +120,33 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
     claudeUserScheduleStopped(state) ||
     (state.paused && (reason === "user-paused" || reason?.startsWith("authorization-") === true)) ||
     state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown") ||
     claudeScheduleNeedsUser(state) ||
     (state.paused &&
       reason === "usage-limit" &&
       ["never", "stale"].includes(usageLimitContinue(state.usageLimit, state.bootId)))
   );
+}
+
+/** Worker admission comes from the host queue even when there is no pause to display. */
+export function claudeWorkerQueueAdmission(state: ClaudeHostState | null) {
+  if (!state || state.reason === "released") return;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
+  if (!state.paused && !requiresResume) return;
+  const awaitingReceipt = isSchedulePaused(state) && state.work.some(unsettledWork);
+  const reason =
+    claudeUserScheduleStopped(state) || state.reason === "user-paused"
+      ? "user"
+      : state.reason === "usage-limit"
+        ? "usage-limit"
+        : "system";
+  return {
+    paused: true,
+    reason,
+    requiresResume,
+    canQueue: !requiresResume && !awaitingReceipt,
+  } as const;
 }
 
 export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {

@@ -2452,8 +2452,10 @@ export class OrchestrationService {
     }
     if (!live) return workerControlUnavailable(stateReason);
     let limit = workerLimit(live);
-    const queue = workerHostQueue(live);
-    if (limit && !(mode === "queue" && queue?.reason === "usage-limit" && !queue.requiresResume)) {
+    let queue = workerHostQueue(live);
+    const quotaBlocksTask = () =>
+      mode !== "queue" || !queue || (queue.canQueue && queue.reason !== "usage-limit");
+    if (limit && quotaBlocksTask()) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const refreshed = await this.lanes
@@ -2465,8 +2467,10 @@ export class OrchestrationService {
       if (!live) return workerControlUnavailable(stateReason);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
+      queue = workerHostQueue(live);
       if (
         limit &&
+        quotaBlocksTask() &&
         (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
       )
         return refuse("worker-usage-limited", {
@@ -2517,14 +2521,15 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    const operation = workerMessageOperation(live, mode, running, canWait);
-    if (operation === "send" && live.sendEnabled !== true && !canWait)
-      return refuse(workerReason(live) ?? "worker-busy");
-    const current = this.#currentAssignment(lead, lane, true);
-    if (operation === "queue-add" && workerHostQueue(live)?.requiresResume) {
+    if (mode === "queue" && queue?.canQueue === false) {
+      this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
     }
+    const operation = workerMessageOperation(live, mode, running, canWait, queue);
+    if (operation === "send" && live.sendEnabled !== true && !canWait)
+      return refuse(workerReason(live) ?? "worker-busy");
+    const current = this.#currentAssignment(lead, lane, true);
     const role = current.lanes.find(({ id }) => id === lane.id)?.role;
     const task = workerTaskWithRole(body, role);
     if (task.length > MAX_TEXT)

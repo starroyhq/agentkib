@@ -18,6 +18,7 @@ import {
 import {
   claudeScheduleNeedsUser,
   claudeScheduleView,
+  claudeWorkerQueueAdmission,
   resumeClaudeScheduleQueue,
 } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
@@ -32,6 +33,10 @@ import {
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 
+import {
+  claudeWorkerControlInput,
+  claudeWorkerQueueBlocked,
+} from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 
 const directories: string[] = [];
@@ -83,6 +88,23 @@ it.each(["owner-opened-elsewhere", "authorization-revoked"])(
     expect(projectClaudeQueue(stalled)).toMatchObject({ paused: true, reason });
   },
 );
+
+it("holds Worker admission while the original scheduled dispatch is unsettled", async () => {
+  const { sessionId, store } = await fixture();
+  store.update(sessionId, (state) => state.work.push(queued({ status: "dispatched" })));
+  store.pause(sessionId, "scheduled-outcome-unknown");
+  const state = store.read(sessionId);
+  expect(claudeWorkerQueueAdmission(state)).toEqual({
+    paused: true,
+    reason: "system",
+    requiresResume: false,
+    canQueue: false,
+  });
+  expect(
+    claudeWorkerQueueBlocked(claudeWorkerControlInput({ operation: "queue-add" }), state),
+  ).toBe(true);
+  expect(claudeWorkerQueueBlocked({ operation: "queue-add" }, state)).toBe(false);
+});
 
 it("preserves a user queue pause across a terminal handback and adoption", async () => {
   const { store, sessionId } = await fixture();

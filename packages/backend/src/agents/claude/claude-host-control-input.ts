@@ -1,7 +1,7 @@
 import { validHistoryControl } from "../../history-control-schema";
 import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import { uuidPattern } from "./claude-quit-evidence";
-import { claudeWorkerQueueNeedsResume } from "./claude-schedule-recovery";
+import { claudeWorkerQueueAdmission } from "./claude-schedule-recovery";
 
 export function assertClaudeHostControlInput(value: Record<string, unknown>, bootId: string) {
   const operation = value.operation as string;
@@ -56,5 +56,7 @@ export function claudeWorkerControlInput(value: Record<string, unknown>) {
 }
 
 export function claudeWorkerQueueBlocked(value: Record<string, unknown>, host: ClaudeHostState) {
-  return Reflect.get(value, workerQueue) === true && claudeWorkerQueueNeedsResume(host);
+  return (
+    Reflect.get(value, workerQueue) === true && claudeWorkerQueueAdmission(host)?.canQueue === false
+  );
 }

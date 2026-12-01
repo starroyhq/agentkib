@@ -3984,14 +3984,14 @@ describe("orchestration service", () => {
           mode,
         }),
       );
-    const paused = { paused: true, reason: "cancelled", workerQueueRequiresResume: true };
+    const workerQueue = { paused: true, reason: "user", requiresResume: true, canQueue: false };
     const idle = {
       status: "idle",
       executionMode: "claude-managed",
       revision: 3,
       runtimeBootId: "boot",
       sendEnabled: true,
-      schedule: paused,
+      schedule: { paused: false, reason: null },
     };
     lives.set(session, idle);
     const sent = await send("Current task");
@@ -4004,6 +4004,7 @@ describe("orchestration service", () => {
       revision: 4,
       sendEnabled: false,
       queueEnabled: true,
+      workerQueue,
     };
     lives.set(session, running);
 
@@ -4029,6 +4030,19 @@ describe("orchestration service", () => {
     });
     expect(controls()).toEqual(before);
     expect(await snapshot("worker_read")).toMatchObject({ title: "Current task" });
+    lives.set(session, {
+      ...running,
+      workerQueue: { paused: true, reason: "system", requiresResume: false, canQueue: false },
+    });
+    expect(await send("Wait for previous receipt")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { reason: "system", requiresResume: false, canQueue: false },
+    });
     expect(await send("Join this turn", "steer")).toMatchObject({
       accepted: true,
       operation: "steer",
@@ -4036,7 +4050,7 @@ describe("orchestration service", () => {
     lives.set(session, {
       ...running,
       revision: 5,
-      schedule: { paused: false, workerQueueRequiresResume: false },
+      workerQueue: undefined,
     });
     expect((await snapshot("worker_list")).workers[0]).not.toHaveProperty("queue");
     expect(await send("Queue after resume")).toMatchObject({

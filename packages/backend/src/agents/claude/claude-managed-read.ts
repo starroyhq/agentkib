@@ -243,6 +243,7 @@ import {
   claudeScheduleListEntry,
   claudeScheduleNeedsUser,
   claudeScheduleView,
+  claudeWorkerQueueAdmission,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
   type ClaudeSchedulePermit,
@@ -4365,6 +4366,10 @@ export class ClaudeManagedReadOwner {
   }
 
   /** Read only the resident worker that provided the caller's live turn. */
+  workerQueueAdmission(id: string) {
+    return claudeWorkerQueueAdmission(this.#hostState.peek(id));
+  }
+
   workerObservation(id: string, turnId: unknown) {
     const runner = this.#runners.get(id);
     return runner?.hasWorker && runner.state.turnId === turnId

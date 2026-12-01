@@ -58,7 +58,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 
 **Worker 职责**由用户或项目 Agent 设置，包括简短标签和职责说明。AgentKib 记录修改者和时间。每次派发、排队或加入当前轮次都会带上派发时的职责，汇报带上记录汇报时的标签。职责与当前任务标题分开，派工、停止和审批继续沿用既有权限。
 
-宿主暂停 Worker 队列时，`worker_list` 和 `worker_read` 返回 `queue.paused: true`。暂停原因 `queue.reason` 分为 `user`、`system`、`usage-limit`，`queue.requiresResume` 表示是否需要用户恢复。能自动恢复的暂停（包括已经安排继续的额度暂停）仍可入队，恢复后按顺序执行。对需要用户恢复的队列入队时，`worker_send` 返回 `worker-queue-paused` 和 `not-dispatched`。直接派工和加入当前轮次沿用各自的准入规则。
+宿主暂停 Worker 队列时，`worker_list` 和 `worker_read` 返回 `queue.paused: true`。暂停原因 `queue.reason` 分为 `user`、`system`、`usage-limit`，`queue.requiresResume` 表示是否需要用户恢复，`queue.canQueue` 表示现在能否接受派工。已安排继续的额度暂停可以接收第一条任务，恢复后按顺序执行。需要用户恢复或仍在核对上一条派发时，排队派工返回 `worker-queue-paused` 和 `not-dispatched`。加入当前轮次沿用各自的准入规则。
 
 排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 

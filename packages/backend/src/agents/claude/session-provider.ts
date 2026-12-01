@@ -196,7 +196,9 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           REMOTE_ERROR_CODES.workerTerminalDisconnected,
         sendEnabled: false,
       };
-    return live;
+    return source === "agentkib"
+      ? { ...live, workerQueue: this.managed.workerQueueAdmission(sessionId) }
+      : live;
   }
 
   #openedWorkerRefusal(sessionId: string, source?: ClaudeTerminalHandoverSource) {

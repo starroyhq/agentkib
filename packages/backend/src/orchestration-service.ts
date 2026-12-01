@@ -2454,7 +2454,7 @@ export class OrchestrationService {
     let limit = workerLimit(live);
     let queue = workerHostQueue(live);
     const quotaBlocksTask = () =>
-      mode !== "queue" || !queue || (queue.canQueue && queue.reason !== "usage-limit");
+      mode !== "queue" || !(queue?.canQueue && queue.reason === "usage-limit");
     if (limit && quotaBlocksTask()) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
@@ -2521,7 +2521,7 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    if (mode === "queue" && queue?.canQueue === false) {
+    if (running && mode === "queue" && queue?.canQueue === false) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);

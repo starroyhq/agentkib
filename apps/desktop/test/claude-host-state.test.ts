@@ -1017,6 +1017,20 @@ describe("Claude host orchestration persistence", () => {
     }
   });
 
+  it("does not leave a stop marker when only an automatic report remains", async () => {
+    const { store, sessionId } = await fixture();
+    const report = queued({ kind: "report", input: "A Worker finished" });
+    const followup = queued({ input: "Queued after the stop" });
+    store.update(sessionId, (state) => state.work.push(report));
+    store.stopUserSchedule(sessionId);
+    expect(store.read(sessionId).userScheduleStopped).toBeFalsy();
+
+    store.update(sessionId, (state) => state.work.push(followup));
+    expect(dispatch(store, sessionId)).toEqual(followup);
+    store.complete(sessionId, followup.requestId, { success: true, usage: null });
+    expect(dispatch(store, sessionId)).toEqual(report);
+  });
+
   it("stops the user's queue and goal while continuing to deliver Worker reports", async () => {
     const { directory, store, sessionId } = await fixture();
     const own = queued({ input: "Queued text to keep", originRequestId: randomUUID() });

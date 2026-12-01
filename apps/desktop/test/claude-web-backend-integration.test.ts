@@ -4121,7 +4121,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["user", "system", "usage-limit"] as const)(
+    it.each(["user", "worker-stop", "system", "usage-limit", "expired-usage-limit"] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
         const lead = await create();
@@ -4168,17 +4168,32 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await (await call("notifications/initialized")).text();
 
         const userPaused = pause === "user";
-        if (userPaused) writeFileSync(modeFile, "hold");
+        const workerStopped = pause === "worker-stop";
+        const expired = pause === "expired-usage-limit";
+        if (userPaused || workerStopped) writeFileSync(modeFile, "hold");
         const dispatchFirst = async () => {
           const first = await send(worker, "The first Worker turn");
           expect(first.status, JSON.stringify(first.body)).toBe(200);
         };
-        if (userPaused) await dispatchFirst();
+        if (userPaused || workerStopped) await dispatchFirst();
         else await awaitTurnResult(worker, dispatchFirst);
         const state = await live(worker);
         const host = new ClaudeHostStateStore(data, state.runtimeBootId);
-        const continueAt = Date.now() + 60_000;
+        const resetsAt = Date.now() + (expired ? -1 : 60_000);
+        const workerSend = async (text: string, id: number) => {
+          const response = await call(
+            "tools/call",
+            { name: "worker_send", arguments: { worker: "worker-1", text } },
+            id,
+          );
+          expect(response.ok).toBe(true);
+          return JSON.parse((await response.json()).result.content[0].text);
+        };
         if (userPaused) {
+          const queuedBeforeStop = await action(worker, "queue-add", {
+            text: "Keep the old queue",
+          });
+          expect(queuedBeforeStop.status).toBe(200);
           const stopped = await http("/stop", {
             bootId,
             sessionId: worker,
@@ -4190,7 +4205,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(await live(worker)).toMatchObject({
             status: "idle",
             lastOutcome: "cancelled",
-            schedule: { paused: false },
+            schedule: { paused: true },
           });
           const readWhileIdle = await call(
             "tools/call",
@@ -4200,20 +4215,22 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(JSON.parse((await readWhileIdle.json()).result.content[0].text)).toMatchObject({
             queue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
           });
-          const refusedWhileIdle = await call(
+          expect(await workerSend("Keep the Worker busy", 11)).toMatchObject({
+            accepted: true,
+            operation: "send",
+            controlOutcome: "accepted",
+          });
+          expect(await live(worker)).toMatchObject({ status: "running" });
+        } else if (workerStopped) {
+          const stopped = await call(
             "tools/call",
-            { name: "worker_send", arguments: { worker: "worker-1", text: "Refuse while idle" } },
+            { name: "worker_stop", arguments: { worker: "worker-1" } },
             11,
           );
-          expect(JSON.parse((await refusedWhileIdle.json()).result.content[0].text)).toMatchObject({
-            accepted: false,
-            reason: "worker-queue-paused",
-            controlOutcome: "not-dispatched",
+          expect(JSON.parse((await stopped.json()).result.content[0].text)).toMatchObject({
+            accepted: true,
           });
-
-          const followup = await send(worker, "Keep the Worker busy");
-          expect(followup.status, JSON.stringify(followup.body)).toBe(200);
-          expect(await live(worker)).toMatchObject({ status: "running" });
+          expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
         } else if (pause === "system") {
           host.pause(worker, "turn-failed");
         } else {
@@ -4222,21 +4239,38 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             snapshot.reason = "usage-limit";
             snapshot.usageLimit = {
               agent: "claude-code",
-              resetsAt: continueAt,
-              continueAt,
+              resetsAt,
+              continueAt: expired ? null : resetsAt,
               kind: "five-hour",
               scope: null,
               message: "Synthetic quota hold",
-              manual: null,
+              manual: expired ? "off" : null,
               autoContinues: 0,
               deviceId: "agentkib-local-owner",
               bootId: state.runtimeBootId,
             };
           });
         }
+        if (workerStopped || expired) {
+          writeFileSync(modeFile, "ordinary");
+          const task = "Dispatch once while the Worker is idle";
+          await awaitTurnResult(worker, async () => {
+            expect(await workerSend(task, 12)).toMatchObject({
+              accepted: true,
+              controlOutcome: "accepted",
+              operation: "send",
+            });
+          });
+          expect(
+            frames().filter(
+              (row) => row.type === "user" && String(row.message.content).includes(task),
+            ),
+          ).toHaveLength(1);
+          return;
+        }
         expect(await live(worker)).toMatchObject({
           status: userPaused ? "running" : "idle",
-          schedule: { paused: false, workerQueueRequiresResume: userPaused },
+          schedule: { paused: userPaused, workerQueueRequiresResume: userPaused },
         });
         const queuedTask = await call(
           "tools/call",
@@ -4283,7 +4317,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           requiresResume: userPaused,
           data: [
             ...(userPaused
-              ? []
+              ? [{ text: "Keep the old queue", status: "pending" }]
               : [{ text: expect.stringContaining("Worker follow-up"), status: "pending" }]),
             { text: "Keep this queued draft", status: "pending" },
           ],
@@ -4291,7 +4325,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const originalInputs = [
           "Start the Project Agent",
           "The first Worker turn",
-          ...(userPaused ? ["Keep the Worker busy"] : []),
+          ...(userPaused ? [expect.stringContaining("Keep the Worker busy")] : []),
         ];
         const taskInputs = () =>
           nativeUserInputs().filter(
@@ -4303,7 +4337,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         if (pause === "usage-limit") {
           await shared.claudeScheduler!.tick();
           expect(taskInputs()).toEqual(originalInputs);
-          const clock = vi.spyOn(Date, "now").mockReturnValue(continueAt);
+          const clock = vi.spyOn(Date, "now").mockReturnValue(resetsAt);
           try {
             await shared.claudeScheduler!.tick();
           } finally {

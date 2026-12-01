@@ -1063,6 +1063,13 @@ export class ClaudeHostStateStore {
 
   stopUserSchedule(sessionId: string): void {
     this.update(sessionId, (state) => {
+      if (
+        state.goal?.status !== "active" &&
+        !state.work.some(
+          ({ kind, status }) => kind === "queue" && (status === "pending" || status === "claimed"),
+        )
+      )
+        return;
       state.userScheduleStopped = true;
       if (!state.paused || state.reason === "cancelled") clearClaudeSchedulePause(state);
       for (const work of state.work)

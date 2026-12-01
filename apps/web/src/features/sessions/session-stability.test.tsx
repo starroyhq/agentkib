@@ -4,15 +4,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Access,
   Approval,
+  ControlReceipt,
   ConversationCatalog,
   ConversationEventPage,
   Live,
   SessionSettings,
   UserQuestionRequest,
 } from "@agentkib/web-client";
-import { pendingScope, readPending, rememberPending, catalogCopy } from "@agentkib/session-ui";
+import {
+  catalogCopy,
+  pendingScope,
+  readPending,
+  rememberPending,
+  subscribePending,
+} from "@agentkib/session-ui";
 import { WebApplication, makeRouter } from "@/router";
 import { TestSseConnection } from "@/sse-test-fixture";
+import userEvent from "@testing-library/user-event";
 
 let foregroundTime = 0;
 function refocusWindow() {
@@ -42,7 +50,7 @@ class SessionConnection extends TestSseConnection {
       });
   }
 
-  sessionEvent(type: "snapshot" | "invalidate", value: unknown) {
+  sessionEvent(type: "snapshot" | "state" | "invalidate", value: unknown) {
     const sessionId =
       type === "snapshot"
         ? (value as Live).sessionId
@@ -61,7 +69,7 @@ class SessionConnection extends TestSseConnection {
   }
 
   override emit(type: string, value: unknown) {
-    if (type === "snapshot" || type === "invalidate") {
+    if (type === "snapshot" || type === "state" || type === "invalidate") {
       super.emit("session-event", this.sessionEvent(type, value));
     } else super.emit(type, value);
   }
@@ -466,6 +474,100 @@ it("refreshes HTTP access on focus without replacing the current session stream"
 });
 
 describe("control outcome recovery", () => {
+  it.each(["accepted", "not-dispatched"] as const)(
+    "applies a late %s to its detail card when the mounted home settles it first",
+    async (status) => {
+      const server = createServer({
+        ...idleLive,
+        status: "awaiting-approval",
+        turnId: approval.turnId,
+        sendEnabled: false,
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        runtimeBootId: "runtime",
+        approvals: [approval],
+        questions: [question],
+      });
+      const scope = pendingScope("", "browser");
+      const keep = (kind: "approve" | "answer", item: Approval | UserQuestionRequest) => {
+        const requestId = crypto.randomUUID();
+        rememberPending(scope, {
+          requestId,
+          sessionId: "session",
+          kind,
+          runtimeBootId: "runtime",
+          interaction: { requestId: item.requestId, turnId: item.turnId },
+        });
+        return requestId;
+      };
+      const approvalId = keep("approve", approval);
+      const questionId = keep("answer", question);
+      await openSession();
+      const approvalCard = () => within(screen.getByRole("region", { name: "等待审批" }));
+      const questionCard = () => within(screen.getByRole("region", { name: "有问题待回答" }));
+      expect(await approvalCard().findByText("结果未确认")).toBeVisible();
+      fireEvent.click(approvalCard().getByRole("button", { name: "下一项" }));
+      expect(await questionCard().findByText("结果未确认")).toBeVisible();
+      fireEvent.click(questionCard().getByRole("button", { name: "上一项" }));
+
+      const terminal: ControlReceipt = {
+        found: true,
+        requestId: approvalId,
+        sessionId: "session",
+        operation: "approve",
+        runtimeBootId: "runtime",
+        turnId: approval.turnId,
+        status,
+        completionObserved: false,
+      };
+      const original = server.fetcher.getMockImplementation()!;
+      let holdDetail = true;
+      let finishDetail!: (response: Response) => void;
+      const detailReply = new Promise<Response>((resolve) => (finishDetail = resolve));
+      let detailReading!: () => void;
+      const detailRead = new Promise<void>((resolve) => (detailReading = resolve));
+      server.fetcher.mockImplementation((input, init) => {
+        if (!String(input).endsWith(`/requests/${approvalId}`)) return original(input, init);
+        if (!holdDetail) return Promise.resolve(json(terminal));
+        holdDetail = false;
+        detailReading();
+        return detailReply;
+      });
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      await act(async () => {
+        // Focus starts detail readback. Home only reads in response to receipt invalidation.
+        refocusWindow();
+        await detailRead;
+      });
+      let removed!: () => void;
+      const homeSettled = new Promise<void>((resolve) => (removed = resolve));
+      const unsubscribe = subscribePending(() => {
+        if (!readPending(scope).some((entry) => entry.requestId === approvalId)) removed();
+      });
+      try {
+        await act(async () => {
+          invalidateReceipts();
+          await homeSettled;
+        });
+        expect(approvalCard().queryByText("结果未确认")).not.toBeInTheDocument();
+        if (status === "accepted") {
+          expect(approvalCard().getByText("已处理")).toBeVisible();
+          expect(approvalCard().queryByRole("button", { name: "允许" })).not.toBeInTheDocument();
+        } else {
+          expect(approvalCard().getByRole("button", { name: "允许" })).toBeEnabled();
+        }
+      } finally {
+        unsubscribe();
+        await act(async () => finishDetail(json(terminal)));
+      }
+
+      fireEvent.click(approvalCard().getByRole("button", { name: "下一项" }));
+      expect(questionCard().getByText("结果未确认")).toBeVisible();
+      expect(readPending(scope).map((entry) => entry.requestId)).toEqual([questionId]);
+      expect(server.fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+    },
+  );
+
   it("reads the original unknown send while allowing a fresh submission", async () => {
     const server = createServer();
     const sends: Array<{ requestId: string; text: string }> = [];
@@ -978,6 +1080,86 @@ it("keeps capability reads stable during streaming and refreshes the catalog on 
   expect(screen.queryByRole("button", { name: "刷新" })).not.toBeInTheDocument();
   refocusWindow();
   await waitFor(() => expect(catalogReads()).toBeGreaterThan(readsBeforeFocus));
+});
+
+it("uses an accepted DSH state frame to recover settings and dispatches a granted running preset once", async () => {
+  const server = createServer({
+    ...idleLive,
+    status: "running",
+    executionMode: "dsh-follower",
+    turnId: "dsh-turn",
+  });
+  server.state.catalog = {
+    ...catalog,
+    sessions: [{ ...catalog.sessions[0], agent: "deepseek-harness" }],
+  };
+  server.state.access = {
+    ...approvedAccess,
+    device: { ...approvedAccess.device!, accessMode: "full", advancedControl: true },
+  };
+  server.state.capabilities = {
+    sessionId: "session",
+    executionMode: "dsh-follower",
+    status: "running",
+    features: { settings: { available: true }, "settings-state": { available: true } },
+  };
+  const settingsReads = () =>
+    server.fetcher.mock.calls.filter(([path]) => String(path).includes("/managed/settings?"));
+  await openSession();
+  expect(settingsReads()).toHaveLength(1);
+
+  const busy = { available: false, reason: "session-busy" };
+  server.state.settings = {
+    sessionId: "session",
+    available: true,
+    revision: 1,
+    current: { modelId: "dsh-model", policyId: "workspace-write" },
+    defaults: {},
+    writable: {
+      model: busy,
+      effort: busy,
+      mode: busy,
+      serviceTier: busy,
+      restoreDefaults: busy,
+      policy: { available: true },
+    },
+    options: {
+      models: [{ id: "dsh-model", name: "DSH Model", efforts: [], serviceTierIds: [] }],
+      policies: [
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "read-only", name: "Read Only" },
+      ],
+      serviceTiers: [],
+    },
+  };
+  const stream = SessionConnection.instances.find(
+    (candidate) => !candidate.closed && candidate.path.includes("sessionId=session"),
+  )!;
+  await act(async () => stream.emit("state", { revision: 1 }));
+  expect(settingsReads()).toHaveLength(2);
+  await act(async () => stream.emit("state", { revision: 1 }));
+  expect(settingsReads()).toHaveLength(2);
+
+  server.state.live = { ...server.state.live, revision: 2 };
+  server.state.settings = { ...server.state.settings, revision: 2 };
+  await act(async () => stream.emit("state", { revision: 2 }));
+  expect(settingsReads()).toHaveLength(3);
+  expect(screen.getByRole("button", { name: /DSH Model/ })).toBeDisabled();
+
+  const mutate = vi.fn(async (_path: string, init?: RequestInit) => {
+    const { requestId } = JSON.parse(String(init?.body)) as { requestId: string };
+    return json({ accepted: true, requestId, sessionId: "session" });
+  });
+  server.state.mutation = mutate;
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /执行策略:/ }));
+  await user.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "仅可查看" }));
+  expect(mutate).toHaveBeenCalledOnce();
+  expect(JSON.parse(String(mutate.mock.calls[0]?.[1]?.body))).toMatchObject({
+    operation: "settings",
+    expectedRevision: 2,
+    policyId: "read-only",
+  });
 });
 
 describe("Codex composer with the real session controller", () => {

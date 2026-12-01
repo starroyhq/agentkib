@@ -110,10 +110,15 @@ export function McpServiceEditor({
     setError("");
     try {
       const parsed = JSON.parse(draft.json) as ManagedMcpServer;
-      if (entry && parsed.id !== entry.config.id) throw new Error(tr("mcp.manage.idLocked"));
+      if (entry && parsed.id !== entry.config.id) {
+        setError(tr("mcp.manage.idLocked"));
+        return;
+      }
       if (!entry) parsed.enabled = false;
-      if (Object.keys(parsed.env ?? {}).length || Object.keys(parsed.headers ?? {}).length)
-        throw new Error(tr("mcp.manage.useSecretFields"));
+      if (Object.keys(parsed.env ?? {}).length || Object.keys(parsed.headers ?? {}).length) {
+        setError(tr("mcp.manage.useSecretFields"));
+        return;
+      }
       pending.current = true;
       setBusy(true);
       await api.saveMcpConfiguration({

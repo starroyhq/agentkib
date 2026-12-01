@@ -336,8 +336,8 @@ const copy = {
     startModelUnavailable: "暂时无法核对 DeepSeek Harness 的模型目录，请稍后再试。",
     startModelUpgrade: "请更新 DeepSeek Harness 中的 AgentKib 插件，以便在创建会话时选择模型。",
     claudeStartupModelsUnavailable: "暂时无法核对 Claude Code 的模型目录，请稍后再试。",
-    agentUnavailable: "{reason}可以换一个 Agent，或去设置里查看。",
-    agentUnavailableHere: "{reason}可以换一个 Agent。",
+    agentUnavailable: "暂不可用",
+    agentUnavailableHere: "暂不可用",
     permissions: newSessionPermissionCopy("zh-CN"),
   },
   "zh-Hant": {
@@ -374,8 +374,8 @@ const copy = {
     startModelUnavailable: "暫時無法核對 DeepSeek Harness 的模型清單，請稍後再試。",
     startModelUpgrade: "請更新 DeepSeek Harness 中的 AgentKib 外掛，以便在建立對話時選擇模型。",
     claudeStartupModelsUnavailable: "暫時無法核對 Claude Code 的模型清單，請稍後再試。",
-    agentUnavailable: "{reason}可以換一個 Agent，或到設定裡查看。",
-    agentUnavailableHere: "{reason}可以換一個 Agent。",
+    agentUnavailable: "暫不可用",
+    agentUnavailableHere: "暫不可用",
     permissions: newSessionPermissionCopy("zh-Hant"),
   },
   "en-US": {
@@ -417,8 +417,8 @@ const copy = {
       "Update the AgentKib plugin in DeepSeek Harness to select a model before starting a session.",
     claudeStartupModelsUnavailable:
       "Could not check the Claude Code model catalog. Try again shortly.",
-    agentUnavailable: "{reason} Choose another Agent, or check Settings.",
-    agentUnavailableHere: "{reason} Choose another Agent.",
+    agentUnavailable: "Unavailable",
+    agentUnavailableHere: "Unavailable",
     permissions: newSessionPermissionCopy("en-US"),
   },
   "ja-JP": {
@@ -460,8 +460,8 @@ const copy = {
       "会話の作成前にモデルを選択するには、DeepSeek Harness の AgentKib プラグインを更新してください。",
     claudeStartupModelsUnavailable:
       "Claude Code のモデル一覧を確認できませんでした。しばらくしてからもう一度お試しください。",
-    agentUnavailable: "{reason}別の Agent を選ぶか、設定を確認してください。",
-    agentUnavailableHere: "{reason}別の Agent を選んでください。",
+    agentUnavailable: "利用できません",
+    agentUnavailableHere: "利用できません",
     permissions: newSessionPermissionCopy("ja-JP"),
   },
 } satisfies Record<InteractionLocale, unknown>;

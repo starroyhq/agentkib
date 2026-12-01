@@ -4,7 +4,11 @@ import type { ControlReceipt, WebClient } from "@agentkib/web-client";
 import { render } from "../conversation/web-reader-test-utils";
 import { REMOTE_CONTROL_OUTCOMES } from "../../../../../packages/runtime-protocol/src";
 import { SessionOutcomeAction } from "../../../../../packages/session-ui/src/conversation/sessions/session-outcome-action";
-import { readPendingControlReceipt } from "../../../../../packages/session-ui/src/session-control-receipts";
+import {
+  readPendingControlReceipt,
+  reconcileControlReceipt,
+} from "../../../../../packages/session-ui/src/session-control-receipts";
+import { pendingScope, readPending, rememberPending, subscribePending } from "@agentkib/session-ui";
 
 afterEach(cleanup);
 
@@ -52,6 +56,56 @@ it.each([
     expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
     expect(continueOutcome).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["unrecognized phase", { status: "queued" }, "unconfirmed"],
+  ["another turn", { status: "not-dispatched", turnId: "different-turn" }, "unconfirmed"],
+  ["another runtime", { status: "accepted", runtimeBootId: "other-boot" }, "unconfirmed"],
+  ["matched refusal", { status: "not-dispatched" }, undefined],
+  ["matched acceptance", { status: "accepted" }, "accepted"],
+] as const)(
+  "uses only exact settlement proof for an interaction with %s",
+  async (_case, patch, outcome) => {
+    const entry = {
+      ...pending,
+      kind: "approve",
+      interaction: { requestId: 17, turnId: "turn" },
+      runtimeBootId: "boot",
+    } as const;
+    const scope = pendingScope("", "receipt-proof");
+    const response = { ...accepted, operation: entry.kind, turnId: "turn", ...patch };
+    const receipt = vi.fn(async () => response);
+    const request = vi.fn();
+    const client = { receipt, request } as unknown as WebClient;
+    const record = vi.fn();
+    const changed = vi.fn();
+    rememberPending(scope, entry);
+    const unsubscribe = subscribePending(changed);
+    try {
+      await expect(
+        reconcileControlReceipt(client, scope, entry, () => true, record),
+      ).resolves.toEqual(outcome === "unconfirmed" ? undefined : response);
+      if (outcome === "unconfirmed") {
+        expect(record).toHaveBeenCalledExactlyOnceWith(entry, outcome);
+        expect(changed).not.toHaveBeenCalled();
+        expect(readPending(scope)).toMatchObject([entry]);
+      } else {
+        expect(record).not.toHaveBeenCalled();
+        expect(changed).toHaveBeenCalledExactlyOnceWith({
+          scope,
+          entry: expect.objectContaining(entry),
+          outcome,
+        });
+        expect(readPending(scope)).toEqual([]);
+      }
+      expect(receipt).toHaveBeenCalledExactlyOnceWith(entry.requestId);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      sessionStorage.removeItem(scope);
+    }
   },
 );
 

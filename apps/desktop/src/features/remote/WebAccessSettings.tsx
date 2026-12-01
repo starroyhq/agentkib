@@ -248,11 +248,12 @@ export function WebAccessSettings({
     : status?.relay?.failure?.code === "integrity"
       ? { message: r.failureCodes.integrity, action: "settings" as const }
       : undefined;
-  const repairSavedConfig = status?.error === "invalid_saved_configuration";
+  const savedConfigUnreadable = failureReason === "invalid_saved_configuration";
   const [localSaveFailed, setLocalSaveFailed] = useState(false);
   const [operationBusy, setBusy] = useState(false);
   const sharedAdmin = useWebAdminState(target);
   const busy = operationBusy || advancedBusy || sharedAdmin.busy;
+  const settingsWriteBlocked = busy || savedConfigUnreadable;
   const [activeOperation, setActiveOperation] = useState<WebAdminRequest["operation"]>();
   const savingSettings = activeOperation === "configure";
   const [codeCopied, setCodeCopied] = useState(false);
@@ -465,6 +466,7 @@ export function WebAccessSettings({
   const showAccountRelogin =
     !lan &&
     connect === undefined &&
+    !savedConfigUnreadable &&
     needsRemoteAccountRelogin(accountStatus) &&
     normalizeBrokerUrl(status?.config.relay?.brokerUrl ?? relayBroker) === OFFICIAL_BROKER_URL;
   const staleAccountFailure =
@@ -474,7 +476,7 @@ export function WebAccessSettings({
   const relayReady = status?.running && status.relay?.phase === "ready";
   const relayActive = Boolean(status?.config.relay?.enabled);
   const connectionDisabled =
-    busy ||
+    settingsWriteBlocked ||
     !config ||
     !relayBroker.trim() ||
     (officialBroker && !signedIn) ||
@@ -497,7 +499,7 @@ export function WebAccessSettings({
     normalizeBrokerUrl(savedRelay?.brokerUrl ?? "") === OFFICIAL_BROKER_URL &&
     !signedIn;
   const resumeDisabled =
-    busy ||
+    settingsWriteBlocked ||
     !savedRelay?.brokerUrl.trim() ||
     legacyBrokerUrls.includes(normalizeBrokerUrl(savedRelay.brokerUrl)) ||
     status?.relay?.reason === "revoked";
@@ -509,15 +511,14 @@ export function WebAccessSettings({
       ...(savedRelay.frpcPath ? { frpcPath: savedRelay.frpcPath } : {}),
     });
   };
-  /** Saves the local Web service and the shared network settings; true when nothing failed. */
   async function saveSettings() {
-    if (busy || locked.current || getWebAdminState(target).busy || useRemoteStore.getState().busy)
-      return false;
-    if (!unsaved && !advancedDirty && !repairSavedConfig) {
+    if (settingsWriteBlocked || locked.current) return false;
+    if (getWebAdminState(target).busy || useRemoteStore.getState().busy) return false;
+    if (!unsaved && !advancedDirty) {
       setOperationError(undefined);
       return true;
     }
-    if (configToSave && (unsaved || repairSavedConfig)) {
+    if (configToSave && unsaved) {
       saveOutcome.current = undefined;
       await run({ operation: "configure", ...configToSave });
       return saveOutcome.current === "saved";
@@ -797,9 +798,7 @@ export function WebAccessSettings({
         <div className="flex flex-wrap justify-end gap-2 border-b px-5 py-3">
           {lan && (
             <Button
-              disabled={
-                busy || settingsInvalid || (!unsaved && !advancedDirty && !repairSavedConfig)
-              }
+              disabled={settingsWriteBlocked || settingsInvalid || (!unsaved && !advancedDirty)}
               onClick={() => void saveSettings()}
             >
               <span className="size-3.5">
@@ -1021,6 +1020,7 @@ export function WebAccessSettings({
     let label: string;
     let invoke: () => void;
     let disabled = busy;
+    if (action === "none") return null;
     switch (action) {
       case "account":
         label = labels.account;
@@ -2087,10 +2087,10 @@ export function WebAccessSettings({
             <Button
               variant={connectionDirty ? "default" : "outline"}
               disabled={
-                busy ||
+                settingsWriteBlocked ||
                 settingsInvalid ||
                 (connectionDirty && connectionDisabled) ||
-                (!unsaved && !advancedDirty && !connectionDirty && !repairSavedConfig)
+                (!unsaved && !advancedDirty && !connectionDirty)
               }
               onClick={() => void saveAdvancedDialog()}
             >

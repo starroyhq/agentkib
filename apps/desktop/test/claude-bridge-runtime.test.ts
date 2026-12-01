@@ -1528,6 +1528,23 @@ describe.skipIf(process.platform !== "darwin")(
       return cli;
     }
 
+    async function awaitBridgeEvent<T>(event: Promise<T>, expected: string): Promise<T> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          event,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Claude fixture did not observe ${expected}`)),
+              9_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function readRestorableRevision(beforeObserve?: (available: boolean) => Promise<void>) {
       const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
         sessionId,
@@ -1552,7 +1569,7 @@ describe.skipIf(process.platform !== "darwin")(
         const available = response.body.writable.restoreDefaults.available;
         await beforeObserve?.(available);
         if (!available) {
-          await updated.promise;
+          await awaitBridgeEvent(updated.promise, "settings invalidation for restore availability");
           response = await read();
         }
         expect(response).toMatchObject({
@@ -2155,6 +2172,7 @@ describe.skipIf(process.platform !== "darwin")(
           "@modelcontextprotocol/sdk/client/streamableHttp.js",
         );
         const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+        let modelView: SessionSubscription | undefined;
         try {
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
@@ -2391,6 +2409,8 @@ describe.skipIf(process.platform !== "darwin")(
             RUNTIME_METHODS.sessionsSubscribe,
             { sessionId },
           );
+          // These settings checks keep the conversation open, including between turns.
+          if (nativeModelResume) modelView = finishSubscription;
           onSessionEvent = (event) => {
             if (
               event.subscriptionId === finishSubscription.subscriptionId &&
@@ -2415,11 +2435,20 @@ describe.skipIf(process.platform !== "darwin")(
             );
           expect(launch?.args).toEqual(expect.arrayContaining(["--permission-mode", "plan"]));
           // Queue admission acknowledges a pipe write, which can finish before the CLI reads it.
-          const completion = await turnFinished.promise;
+          const completion = await awaitBridgeEvent(
+            turnFinished.promise,
+            "the first managed turn completing",
+          );
           onSessionEvent = undefined;
-          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-            subscriptionId: finishSubscription.subscriptionId,
-          });
+          const closeDetail = async () => {
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: finishSubscription.subscriptionId,
+            });
+            modelView = undefined;
+          };
+          // Keep the same detail view open through model proof and restore. Closing it
+          // between reads lets maintenance retire the idle CLI under test.
+          if (!modelView) await closeDetail();
           const userFrames = cli.frames().filter(({ type }) => type === "user");
           expect(userFrames.map(({ message }) => message.content)).toEqual([
             "Start the scoped Worker tools",
@@ -2512,14 +2541,10 @@ describe.skipIf(process.platform !== "darwin")(
             };
             const completeWorkerTurn = async (text: string) => {
               const before = (await live()).turnId;
-              const subscription = await rpc<SessionSubscription>(
-                RUNTIME_METHODS.sessionsSubscribe,
-                { sessionId },
-              );
               const settled = Promise.withResolvers<SessionStreamEvent>();
               onSessionEvent = (event) => {
                 if (
-                  event.subscriptionId === subscription.subscriptionId &&
+                  event.subscriptionId === finishSubscription.subscriptionId &&
                   event.type === "state" &&
                   event.payload.lastOutcome === "succeeded" &&
                   event.payload.turnId !== before
@@ -2528,7 +2553,10 @@ describe.skipIf(process.platform !== "darwin")(
               };
               try {
                 expect(await send(text)).toMatchObject({ accepted: true });
-                const { payload } = await settled.promise;
+                const { payload } = await awaitBridgeEvent(
+                  settled.promise,
+                  `managed completion of "${text}"`,
+                );
                 const inputs = cli
                   .frames()
                   .filter((frame) => frame.type === "user" && frame.message.content === text);
@@ -2537,9 +2565,6 @@ describe.skipIf(process.platform !== "darwin")(
                 return inputs[0];
               } finally {
                 onSessionEvent = undefined;
-                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-                  subscriptionId: subscription.subscriptionId,
-                });
               }
             };
 
@@ -2547,14 +2572,10 @@ describe.skipIf(process.platform !== "darwin")(
               input: { uuid: string; message: unknown },
               model: string,
             ) => {
-              const subscription = await rpc<SessionSubscription>(
-                RUNTIME_METHODS.sessionsSubscribe,
-                { sessionId },
-              );
               const changed = Promise.withResolvers<void>();
               onSessionEvent = (event) => {
                 if (
-                  event.subscriptionId === subscription.subscriptionId &&
+                  event.subscriptionId === finishSubscription.subscriptionId &&
                   event.type === "invalidate" &&
                   Array.isArray(event.payload.domains) &&
                   event.payload.domains.includes("settings")
@@ -2564,13 +2585,13 @@ describe.skipIf(process.platform !== "darwin")(
               try {
                 appendProof(input, model);
                 await readSettings();
-                await changed.promise;
+                await awaitBridgeEvent(
+                  changed.promise,
+                  "settings invalidation after transcript model proof",
+                );
                 return await readSettings();
               } finally {
                 onSessionEvent = undefined;
-                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-                  subscriptionId: subscription.subscriptionId,
-                });
               }
             };
 
@@ -2580,24 +2601,35 @@ describe.skipIf(process.platform !== "darwin")(
             sourceBytes += title;
             const headerReading = Promise.withResolvers<number>();
             const releaseHeader = Promise.withResolvers<void>();
-            const open = nativeLogs.openSessionLog;
-            const held = vi.spyOn(nativeLogs, "openSessionLog").mockImplementation(async (file) => {
-              const log = await open(file);
-              if (file !== source) return log;
-              return {
-                ...log,
-                readCurrent: async (buffer, offset, length, position) => {
-                  if (position === 0) {
-                    headerReading.resolve(length);
-                    await releaseHeader.promise;
-                  }
-                  return log.readCurrent(buffer, offset, length, position);
-                },
-              };
-            });
+            const verify = terminalTurnEvidence.verifyClaudeManagedCompletionModel;
+            const held = vi
+              .spyOn(terminalTurnEvidence, "verifyClaudeManagedCompletionModel")
+              .mockImplementation((file, native, turn, checkBudget, verifyIdentity) => {
+                if (file !== source || !verifyIdentity)
+                  return verify(file, native, turn, checkBudget, verifyIdentity);
+                // Hold only the ownership proof's header, even if the detail view also reads history.
+                return verify(file, native, turn, checkBudget, (log, version, budget) =>
+                  verifyIdentity(
+                    {
+                      ...log,
+                      readCurrent: async (buffer, offset, length, position) => {
+                        if (position === 0) {
+                          headerReading.resolve(length);
+                          await releaseHeader.promise;
+                        }
+                        return log.readCurrent(buffer, offset, length, position);
+                      },
+                    },
+                    version,
+                    budget,
+                  ),
+                );
+              });
             const reading = claude("settings-state", { sessionId });
             try {
-              expect(await headerReading.promise).toBe(64 * 1024);
+              expect(
+                await awaitBridgeEvent(headerReading.promise, "the handover identity header read"),
+              ).toBe(64 * 1024);
               // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
             } finally {
@@ -2735,6 +2767,7 @@ describe.skipIf(process.platform !== "darwin")(
               expect(runner.state.turnId).not.toBe(explicitInput.uuid);
               expect(runner.optionsSnapshot.settings).toEqual(observed);
               expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(3);
+              await closeDetail();
               return;
             }
             const shutdownEntered = Promise.withResolvers<void>();
@@ -2792,6 +2825,7 @@ describe.skipIf(process.platform !== "darwin")(
               body: { current: { modelId: finalNativeModel } },
             });
             expect(host.read(sessionId).settings.model).toBeUndefined();
+            await closeDetail();
           } else {
             expect(launch?.args).toEqual(expect.arrayContaining(["--model", selectedModel]));
             if (unprovedModel)
@@ -2971,6 +3005,10 @@ describe.skipIf(process.platform !== "darwin")(
           });
           expect(await commands()).toEqual([]);
         } finally {
+          if (modelView)
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: modelView.subscriptionId,
+            });
           await client.close();
         }
       },

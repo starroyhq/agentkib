@@ -27,7 +27,6 @@ import {
   SessionComposerToolbar,
   DEFAULT_NEW_SESSION_AGENT,
   fillCopy,
-  IconAction,
   NEW_SESSION_AGENTS,
   NewSessionAddDraftChips,
   newSessionCopy,
@@ -422,12 +421,10 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             {addError}
           </p>
         )}
-        <IconAction
-          label={copy.addWorkspaceButton}
-          render={<Button variant="outline" size="icon-lg" onClick={() => void addWorkspace()} />}
-        >
+        <Button variant="outline" onClick={() => void addWorkspace()}>
           <FolderPlus size={15} aria-hidden />
-        </IconAction>
+          {copy.addWorkspaceButton}
+        </Button>
       </section>
     );
 
@@ -903,21 +900,17 @@ function WorkspacePicker({
                 </div>
               ))}
             </div>
-            <IconAction
-              label={copy.addWorkspace}
-              render={
-                <Button
-                  variant="ghost"
-                  className="h-9 w-full justify-start rounded-none border-t border-border px-2 text-muted-foreground"
-                  onClick={() => {
-                    setOpen(false);
-                    onAdd();
-                  }}
-                />
-              }
+            <Button
+              variant="ghost"
+              className="h-9 w-full justify-start rounded-none border-t border-border px-2 text-muted-foreground"
+              onClick={() => {
+                setOpen(false);
+                onAdd();
+              }}
             >
               <FolderPlus className="size-3.5" aria-hidden />
-            </IconAction>
+              {copy.addWorkspace}
+            </Button>
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

@@ -1,6 +1,7 @@
 import type { Live, SessionProviderDeclaration } from "@agentkib/web-client";
 import { sessionApprovalRuntime } from "./agents/session-approvals";
 import { interactionRiskCopy } from "./interaction-risk-copy";
+import { interactionOutcomeKey } from "./interaction-outcomes";
 import type { InteractionDockItem, InteractionNotice } from "./interaction-card";
 import type { SessionSurface } from "./session-surface-copy";
 import {
@@ -9,6 +10,7 @@ import {
   interactionCardCopy,
   observedQuestionRequest,
   type InteractionApproval,
+  type InteractionCardCopy,
   type InteractionLocale,
   type InteractionQuestionRequest,
 } from "./interaction-model";
@@ -53,7 +55,15 @@ export interface InteractionItemsContext {
 
 /** Stable key of one request in the session's queue of approvals and questions. */
 export function interactionKey(request: InteractionApproval | InteractionQuestionRequest) {
-  return `${"questions" in request ? "question" : "approval"}:${request.turnId}:${String(request.requestId)}`;
+  return interactionOutcomeKey("questions" in request ? "answer" : "approve", request);
+}
+
+export function collapsedInteractionText(item: InteractionDockItem, t: InteractionCardCopy) {
+  if (item.kind === "approval") return `${t.waitingApproval} · ${item.model.summary}`;
+  const first = Array.isArray(item.request.questions) ? item.request.questions[0] : undefined;
+  return first && typeof first.question === "string"
+    ? `${t.waitingAnswer} · ${first.question}`
+    : t.waitingAnswer;
 }
 
 /**

@@ -44,6 +44,8 @@ import {
   usageLimitArmable,
   usageLimitAutoContinue,
   usageLimitContinue,
+  UsageLimitResumeSpacing,
+  usageLimitTimerDelay,
   usageLimitView,
   type UsageLimit,
   type UsageLimitHit,
@@ -257,8 +259,6 @@ function devinSettingsChoice(
 
 /** A usage limit's notice kept longer than this is not shown after a restart. */
 const KEPT_LIMIT_MS = 7 * 24 * 60 * 60_000;
-/** Longer waits are taken a day at a time: a timer cannot wait much more than 24 days. */
-const LIMIT_TIMER_MS = 24 * 60 * 60_000;
 /** A read of Devin's `/usage`; `known` once it ended, whether it named any window. */
 type DevinUsageRead = { at: number; read: Promise<DevinUsageWindow[] | null>; known?: boolean };
 
@@ -292,7 +292,7 @@ type DevinSessionHost = {
     historyTurnId: string | undefined,
     replyText: string | null,
   ): void;
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
@@ -369,6 +369,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   /** The last read of Devin's `/usage`, shared by sessions that meet a limit together. */
   #usageRead?: DevinUsageRead;
   #usageAbort = new AbortController();
+  #resumeSpacing = new UsageLimitResumeSpacing();
   #models: { at: number; catalog: DevinModelCatalog } | undefined;
 
   constructor(private readonly host: DevinSessionHost) {}
@@ -389,7 +390,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
 
   invalidateUsageLimitDevice(deviceId: string): void {
     for (const [sessionId, held] of this.#limits)
-      if (held.limit.deviceId === deviceId && held.limit.continueAt !== null)
+      if (held.limit.deviceId === deviceId && (held.limit.continueAt !== null || held.continuing))
         this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
   }
 
@@ -748,7 +749,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           ? undefined
           : setTimeout(
               () => void this.#fireContinue(sessionId).catch(() => undefined),
-              Math.min(LIMIT_TIMER_MS, Math.max(0, limit.continueAt - Date.now())),
+              usageLimitTimerDelay(limit.continueAt),
             );
       timer?.unref?.();
       this.#limits.set(sessionId, { limit, timer, continuing });
@@ -796,11 +797,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   async #fireContinue(sessionId: string): Promise<void> {
     const held = this.#limits.get(sessionId);
     if (!held || this.host.isShuttingDown()) return;
-    const due = usageLimitContinue(held.limit, this.host.runtimeBootId);
-    if (due === "never") return;
-    if (due === "wait") return this.#armUsageLimit(sessionId, held.limit);
-    if (due === "stale")
-      return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "stale" });
+    const next = this.#resumeSpacing.plan(held.limit, this.host);
+    if (next === "never") return;
+    if (next !== "due") return this.#armUsageLimit(sessionId, next);
     const requestId = randomUUID();
     this.#armUsageLimit(
       sessionId,
@@ -809,6 +808,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       false,
     );
     const live = await this.live(sessionId).catch(() => null);
+    if (this.#limits.get(sessionId)?.continuing !== requestId) return;
+    if (!usageLimitAutoContinue(this.host.dataDir))
+      return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle" || live.sendEnabled !== true)
       // Something else runs: look again shortly.
       return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });

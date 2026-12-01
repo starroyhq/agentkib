@@ -24,6 +24,7 @@ import {
   frameOrigin,
   isClaudeToolItemId,
   MAX_UNKNOWN_REQUESTS_PER_TURN,
+  PERMISSION_KEYS,
   REFUSED_QUESTION_TEXT,
   type ClaudeTerminationCode,
   type FrameOrigin,
@@ -77,6 +78,7 @@ import {
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
+  todoWriteSteps,
   validateClaudeContent,
   type FinalizedClaudeTextBlock,
   type JsonObject,
@@ -101,33 +103,8 @@ const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
 const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
-const PERMISSION_KEYS: ReadonlySet<string> = new Set([
-  "subtype",
-  "tool_name",
-  "input",
-  "tool_use_id",
-  "permission_suggestions",
-  "blocked_path",
-  "decision_reason",
-  "agent_id",
-  "title",
-  "display_name",
-  "description",
-  "decision_reason_type",
-  "matched_ask_rule",
-  "classifier_approvable",
-  "suppress_always_allow_rule",
-  "default_to_no",
-  "requires_user_interaction",
-]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function* todoWriteSteps(todos: unknown[]) {
-  for (const todo of todos) {
-    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
-    yield { text: record?.content, status: record?.status };
-  }
-}
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /**
  * Modes the CLI can report in the initialize response and system frames. Only
@@ -190,7 +167,7 @@ export type ClaudeRunnerOptions = {
     result: ClaudeRunnerTerminalResult,
     observation: { durationMs: number | null; itemId?: string; replyText?: string },
   ) => void;
-  onTaskStarted?: (requestId: string) => void;
+  onTaskStarted?: (requestId: string, turnId?: string) => void;
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
@@ -1509,6 +1486,13 @@ export class ClaudeRunnerState {
     return ["running", "waiting-approval", "waiting-input"].includes(this.status);
   }
 
+  startedTaskTurn(requestId: string): string | undefined {
+    if (!this.#turnActive()) return;
+    if (this.#steering.started.has(requestId)) return this.turnId;
+    if (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
+      return this.turnId;
+  }
+
   /**
    * The CLI's report on a user message it was sent: queued, then started, then completed (seen
    * from 2.1.263 on). Until the message AgentKib sent has started, what the CLI does is not
@@ -2592,10 +2576,22 @@ export class ClaudeManagedRunnerProcess {
     if (this.#steeringIds.size > 0) throw new Error("worker-restart-native-input-pending");
     this.state.assertCanStop(this.state.turnId, revision);
     dispatch();
+    await this.#stopActiveProcess(false);
+  }
+
+  /** Explicit app shutdown also stops turns that cannot be continued automatically. */
+  stopForQuit(turnId: string, revision: number, prepare: () => void): Promise<void> | undefined {
+    if (!this.#child || this.isRetiring || this.#terminating) return;
+    this.state.assertCanStop(turnId, revision);
+    prepare();
+    return this.#stopActiveProcess(true);
+  }
+
+  async #stopActiveProcess(preserveSteering: boolean): Promise<void> {
     this.#retiring = true;
     try {
       await this.#terminate();
-      this.state.processStopped();
+      this.state.processStopped(preserveSteering);
       this.#notify();
     } finally {
       this.#retiring = false;
@@ -2985,7 +2981,10 @@ export class ClaudeManagedRunnerProcess {
           frame.state === "started" &&
           typeof frame.command_uuid === "string"
         )
-          this.options.onTaskStarted?.(frame.command_uuid);
+          this.options.onTaskStarted?.(
+            frame.command_uuid,
+            this.state.startedTaskTurn(frame.command_uuid),
+          );
         if (
           this.state.turnOrigin === "self" &&
           this.state.status !== "idle" &&

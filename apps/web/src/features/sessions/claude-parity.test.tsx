@@ -1178,7 +1178,7 @@ describe("Claude Remote parity", () => {
     expect(host.state.mutations[0]).not.toHaveProperty("permissionMode");
   });
 
-  it("surfaces an actual unknown native result without retrying the model change", async () => {
+  it("keeps an unknown native setting result quiet without retrying the model change", async () => {
     const host = createHost();
     host.state.settings.options.models[1]!.efforts = ["medium", "high"];
     await openSession();
@@ -1187,9 +1187,8 @@ describe("Claude Remote parity", () => {
     host.state.settings = { ...host.state.settings, applicationStatus: "unknown" };
     await reportNativeSettings(host.state);
     const picker = within(await screen.findByRole("dialog"));
-    const message = composerLayoutCopy["zh-CN"].settingsUnknown;
-    expect(await screen.findByText(message)).toBeVisible();
-    expect(picker.queryByText(message)).not.toBeInTheDocument();
+    expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+    expect(picker.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(host.state.mutations).toHaveLength(1);
   });
 

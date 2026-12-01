@@ -25,9 +25,5 @@ export function sessionConnectionBanner(
 
 /** The reader presents session recovery and background-process notices above the composer. */
 export function sessionBannerAtComposer(banner: Banner): boolean {
-  return (
-    banner?.reconcileOutcome === true ||
-    banner?.notice === "background-limit" ||
-    banner?.notice === "lead-turn-limit"
-  );
+  return banner?.notice === "background-limit" || banner?.notice === "lead-turn-limit";
 }

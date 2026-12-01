@@ -84,11 +84,11 @@ describe("useAppShortcuts", () => {
         expect(event.defaultPrevented).toBe(true);
       }
       expect(actions.onNavigate).toHaveBeenNthCalledWith(1, "home");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(2, "workspaces");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(3, "sessions");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(2, "sessions");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(3, "workspaces");
       expect(actions.onNavigate).toHaveBeenNthCalledWith(4, "catalog");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(5, "quota");
-      expect(actions.onNavigate).toHaveBeenNthCalledWith(6, "insights");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(5, "insights");
+      expect(actions.onNavigate).toHaveBeenNthCalledWith(6, "quota");
       expect(actions.onNavigate).toHaveBeenCalledTimes(6);
       expect(actions.onOpenSettings).not.toHaveBeenCalled();
     },

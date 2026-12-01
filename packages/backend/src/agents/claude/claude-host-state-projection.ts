@@ -17,11 +17,14 @@ import type {
 } from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
+  claudeScheduleView,
   validClaudeDeviceId,
   type ClaudeHostState,
   type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
+
+import { claudeScheduleNeedsUser } from "./claude-schedule-recovery";
 
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
@@ -46,13 +49,14 @@ export function projectClaudeQueue(state: ClaudeHostState): Record<string, unkno
   const unconfirmedItemIds = state.work
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
     .map((item) => item.id);
+  const schedule = claudeScheduleView(state);
+  const automationPaused = claudeScheduleNeedsUser(state);
   return {
     available: true,
     ...(unconfirmedItemIds.length ? { unconfirmedItemIds } : {}),
-    revision: state.revision,
-    paused: state.paused,
-    requiresResume: state.paused,
-    reason: state.reason,
+    ...schedule,
+    reason: schedule.reason ?? (automationPaused ? "turn-failed" : null),
+    requiresResume: schedule.paused || automationPaused,
     data: state.work
       .filter(
         (item) =>

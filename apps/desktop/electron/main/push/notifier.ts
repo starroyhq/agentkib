@@ -161,8 +161,9 @@ const ACTIVITY_REGISTRATION_MS = 3 * MINUTE;
 const ACTIVITY_LIFETIME_MS = 8 * HOUR - 10 * MINUTE;
 /** How long an ended activity stays on the Lock Screen. */
 const ENDED_VISIBLE_MS = 5 * MINUTE;
-/** A refusal for one phone (no token, no Live Activities) is tried again after this long. */
+/** Other target-specific refusals keep their existing cooldown. */
 const TARGET_OFF_MS = HOUR;
+const TARGET_UNAVAILABLE_BACKOFF_MS = [MINUTE, 5 * MINUTE, 15 * MINUTE, HOUR] as const;
 /** No answer, or push is off on the relay: wait this long before sending again. */
 const RETRY_MS = MINUTE;
 /** On quit, ending the Live Activities may take this long. */
@@ -207,10 +208,13 @@ interface Activity {
   /** Work observed when the start or most recent confirmed update was sent. */
   workBoundary: number;
 }
+type PushChannel = "alerts" | "activity";
+
 interface TargetState {
   updatedAt: number;
   alertsOffUntil: number;
   activityOffUntil: number;
+  unavailableAttempts: Record<PushChannel, number>;
   blockedUntil: number;
   /** A lost update token suppresses another start until new scoped work begins. */
   activitySuppressed?: {
@@ -403,8 +407,20 @@ export class PushNotifier {
   }
 
   /** Sends what is due now; the phones' subscriptions or this computer's presence may have changed. */
-  refresh(): void {
-    if (!this.#stopped) this.#evaluate();
+  refresh(resubscribed?: PushTarget): void {
+    if (this.#stopped) return;
+    if (resubscribed && this.#currentTarget(resubscribed)) {
+      const state = this.#targets.get(resubscribed.session);
+      if (state?.updatedAt === resubscribed.updatedAt) this.#resetTargetCooldown(state);
+    }
+    this.#evaluate();
+  }
+
+  #resetTargetCooldown(state: TargetState): void {
+    state.alertsOffUntil = 0;
+    state.activityOffUntil = 0;
+    // Replacing the counters also invalidates refusals still in flight for this subscription.
+    state.unavailableAttempts = { alerts: 0, activity: 0 };
   }
 
   /** Ends the Live Activities on quit, waiting a little for the relay to take them. */
@@ -439,15 +455,15 @@ export class PushNotifier {
     for (const target of targets.values()) {
       const state = this.#targets.get(target.session);
       if (!state) this.#targets.set(target.session, this.#targetState(target));
-      else if (state.updatedAt !== target.updatedAt)
+      else if (state.updatedAt !== target.updatedAt) {
+        this.#resetTargetCooldown(state);
         Object.assign(state, {
           updatedAt: target.updatedAt,
-          alertsOffUntil: 0,
-          activityOffUntil: 0,
           activitySuppressed: undefined,
           scopedSince: undefined,
           scopedIdleSince: undefined,
         });
+      }
     }
     this.#flushAlerts(now, targets, recoveringBySession);
     this.#updateActivities(now, targets);
@@ -469,6 +485,7 @@ export class PushNotifier {
       updatedAt: target.updatedAt,
       alertsOffUntil: 0,
       activityOffUntil: 0,
+      unavailableAttempts: { alerts: 0, activity: 0 },
       blockedUntil: 0,
       alertTimes: [],
       busy: false,
@@ -771,7 +788,8 @@ export class PushNotifier {
             const envelope = sealAlert(target, deviceId, message, terminalKind !== undefined);
             if (!envelope) return;
             state.alertTimes.push(time);
-            await this.#send(
+            const attempts = state.unavailableAttempts;
+            const receipt = await this.#send(
               {
                 session: target.session,
                 kind: "alert",
@@ -779,8 +797,11 @@ export class PushNotifier {
                 collapseId: collapseId(alert.session.id),
               },
               (result) =>
-                this.#currentTarget(target) ? this.#refused(state, result, "alerts") : undefined,
+                this.#currentTarget(target)
+                  ? this.#refused(state, attempts, result, "alerts")
+                  : undefined,
             );
+            if (receipt.delivered) attempts.alerts = 0;
           }),
         );
       } finally {
@@ -914,10 +935,11 @@ export class PushNotifier {
     } else if (now - state.activity.startedAt >= ACTIVITY_LIFETIME_MS)
       this.#end(target.session, state, now, true);
     else if (
+      !(state.unavailableAttempts.activity && state.activityOffUntil > now) &&
       now - state.activity.sentAt >=
-      (!state.activity.confirmed || text !== state.activity.content
-        ? UPDATE_INTERVAL_MS
-        : HEARTBEAT_MS)
+        (!state.activity.confirmed || text !== state.activity.content
+          ? UPDATE_INTERVAL_MS
+          : HEARTBEAT_MS)
     )
       this.#update(target, state, content, now, snapshot);
   }
@@ -951,6 +973,7 @@ export class PushNotifier {
   ): void {
     state.busy = true;
     const workBoundary = this.#activityWork.sequence;
+    const attempts = state.unavailableAttempts;
     this.#track(async () => {
       try {
         const result = await this.#send(
@@ -963,9 +986,10 @@ export class PushNotifier {
             priority: 10,
             staleDate: seconds(now + STALE_AFTER_MS),
           },
-          (refusal) => this.#refused(state, refusal, "activity"),
+          (refusal) => this.#refused(state, attempts, refusal, "activity"),
         );
         if (result.delivered) {
+          attempts.activity = 0;
           state.activitySuppressed = undefined;
           state.activity = {
             confirmed: false,
@@ -1000,6 +1024,7 @@ export class PushNotifier {
     const activity = state.activity!;
     state.busy = true;
     const workBoundary = this.#activityWork.sequence;
+    const attempts = state.unavailableAttempts;
     const text = JSON.stringify(content);
     this.#track(async () => {
       try {
@@ -1032,8 +1057,9 @@ export class PushNotifier {
               };
               return;
             }
-            this.#refused(state, refusal, "activity");
+            const retryAt = this.#refused(state, attempts, refusal, "activity");
             return Math.max(
+              refusal.error === "push_target_unavailable" ? (retryAt ?? 0) : 0,
               this.#blockedUntil,
               state.blockedUntil,
               now +
@@ -1044,13 +1070,15 @@ export class PushNotifier {
           },
         );
         activity.sentAt = now;
-        if (result.delivered)
+        if (result.delivered) {
+          attempts.activity = 0;
           Object.assign(activity, {
             confirmed: true,
             content: text,
             waiting: content.waiting,
             workBoundary,
           });
+        }
       } finally {
         state.busy = false;
       }
@@ -1087,17 +1115,23 @@ export class PushNotifier {
 
   #refused(
     state: TargetState,
+    attempts: Record<PushChannel, number>,
     result: Extract<PushSendResult, { delivered: false }>,
-    kind: "alerts" | "activity",
-  ): number {
+    kind: PushChannel,
+  ): number | undefined {
     const now = this.#now();
     if (result.error === "push_throttled" || result.error === "http_429")
       return (state.blockedUntil = now + Math.max(result.retryAfterSeconds ?? 0, 600) * 1000);
     if (retryable(result.error)) return (this.#blockedUntil = now + RETRY_MS);
-    // No token for this kind, or a refusal that repeats: a relay without push, a rejected payload.
+    if (attempts !== state.unavailableAttempts) return;
+    let delay = TARGET_OFF_MS;
+    if (result.error === "push_target_unavailable") {
+      delay = TARGET_UNAVAILABLE_BACKOFF_MS[attempts[kind]];
+      attempts[kind] = Math.min(attempts[kind] + 1, TARGET_UNAVAILABLE_BACKOFF_MS.length - 1);
+    }
     return kind === "alerts"
-      ? (state.alertsOffUntil = now + TARGET_OFF_MS)
-      : (state.activityOffUntil = now + TARGET_OFF_MS);
+      ? (state.alertsOffUntil = now + delay)
+      : (state.activityOffUntil = now + delay);
   }
 
   #track(work: () => Promise<void>): void {

@@ -132,14 +132,6 @@ function WorkspacesRoute() {
     }
   };
 
-  const refreshDiscovery = async () => {
-    try {
-      await api.requestRefresh("discovery", true);
-    } catch (error) {
-      setMessage(localizeMessage(error));
-    }
-  };
-
   const revealWorkspace = async (id: string) => {
     try {
       await api.openWorkspaceStoragePath(id, "");
@@ -229,7 +221,6 @@ function WorkspacesRoute() {
         onAddWorkspace={() => void addWorkspace()}
         onViewChange={setView}
         onOpen={openWorkspace}
-        onRefreshDiscovery={() => void refreshDiscovery()}
         onOpenDiscoveryDetails={() =>
           void navigate({
             to: "/settings",

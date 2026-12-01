@@ -64,9 +64,10 @@ import { ArtifactService, ArtifactError } from "./artifacts";
 import { AttachmentStore, AttachmentError, type AttachmentFormat } from "./attachments";
 import { LivePreviewError, LivePreviewService } from "./live-preview";
 import {
-  isStoredCredential,
+  lanWebAccessBinding,
+  PUSH_REF,
   SESSION_ID,
-  writeWebAccessSnapshot,
+  WebAccessSnapshot,
   type AccountBinding,
   type Credential,
   type PushSubscription,
@@ -393,22 +394,6 @@ export type WebAdminRequest = { target?: "lan" } & (
     }
   | { operation: "reject" | "revoke"; id: string }
 );
-const PUSH_REF = /^[A-Za-z0-9_-]{8,64}$/;
-const validPushSubscription = (value: unknown): value is PushSubscription => {
-  const push = value as PushSubscription;
-  return (
-    !!push &&
-    !!pushPublicKey(push.publicKey) &&
-    typeof push.ref === "string" &&
-    PUSH_REF.test(push.ref) &&
-    typeof push.alerts === "boolean" &&
-    typeof push.liveActivity === "boolean" &&
-    (push.approvalActions === undefined || push.approvalActions === 1) &&
-    (push.activityDetails === undefined || push.activityDetails === 1) &&
-    Number.isSafeInteger(push.updatedAt) &&
-    push.updatedAt > 0
-  );
-};
 export type AccountSessions = { accountId: string; sessions: { id: string; kind: string }[] };
 /** How often bound pairings are checked against the account's live logins. */
 const ACCOUNT_CHECK_MS = 5 * 60_000;
@@ -663,6 +648,7 @@ export class WebAccessService {
   private readonly rateDiagnostics = new RemoteRateDiagnostics();
   private adminQueue: Promise<unknown> = Promise.resolve();
   private persistence: Promise<void> = Promise.resolve();
+  private readonly accessSnapshot = new WebAccessSnapshot();
   private revocationPending = false;
   private expiringDeviceIds = new Set<string>();
   private serviceGrantEpoch = 0;
@@ -837,9 +823,6 @@ export class WebAccessService {
   private set admission(value: boolean) {
     if (this.options.sharedControl) this.options.sharedControl.admission = value;
     else this.controlAdmission = value;
-  }
-  private get binding() {
-    return `${HOSTED_ORIGIN}|http://${this.config.lanAddress}:${this.config.port}`;
   }
   private get addresses() {
     return (this.options.addresses ?? lanAddresses)();
@@ -1165,37 +1148,15 @@ export class WebAccessService {
   async initialize() {
     await mkdir(this.options.dataDir, { recursive: true, mode: 0o700 });
     try {
-      const saved = JSON.parse(
-        await readFile(join(this.options.dataDir, "web-access.json"), "utf8"),
-      );
+      const state = await this.accessSnapshot.load(this.options.dataDir, this.options);
+      if (state) await this.changeAuthorization(state);
+      if (this.error === REMOTE_ERROR_CODES.invalidSavedConfiguration) this.error = undefined;
+    } catch {
       await this.changeAuthorization({
-        config: validateWebConfig(
-          saved.config,
-          this.options.mode,
-          this.options.acceptanceSessionId,
-        ),
-        initialized: saved.remotePairingInitialized === true,
+        config: { ...this.config, enabled: false },
+        credentials: [],
       });
-      if (!Array.isArray(saved.credentials)) throw new Error("invalid credentials");
-      const credentials = (saved.credentials as Credential[]).filter((c) =>
-        isStoredCredential(c, this.options.mode === "lan" ? this.binding : undefined),
-      );
-      // An unreadable subscription only stops notifications; the phone subscribes again.
-      await this.changeAuthorization({
-        credentials: credentials.map((credential) =>
-          credential.push !== undefined && !validPushSubscription(credential.push)
-            ? { ...credential, push: undefined }
-            : credential,
-        ),
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        await this.changeAuthorization({
-          config: { ...this.config, enabled: false },
-          credentials: [],
-        });
-        this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
-      }
+      this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
     }
     this.checkCredentialExpiry();
     if (this.config.enabled) await this.start();
@@ -1638,7 +1599,7 @@ export class WebAccessService {
   }
 
   /** A subscription or its transport availability changed. */
-  onPushChanged(listener: () => void): () => void {
+  onPushChanged(listener: (resubscribed?: PushTarget) => void): () => void {
     this.pushEvents.on("changed", listener);
     return () => this.pushEvents.off("changed", listener);
   }
@@ -1656,7 +1617,7 @@ export class WebAccessService {
   /**
    * A phone asks for notifications: alerts encrypted to its key, and a Live Activity while
    * sessions work. They go through the relay to the phone's account login only, and end with
-   * the pairing. Subscribing again with the same choices changes nothing.
+   * the pairing. An identical subscription allows this phone to try again without changing its epoch.
    */
   private async subscribePush(hash: string, body: Record<string, unknown>) {
     const fields = [
@@ -1704,7 +1665,7 @@ export class WebAccessService {
         earlier.approvalActions === push.approvalActions &&
         earlier.activityDetails === push.activityDetails
       )
-        return false;
+        return { ...earlier, session: credential.account!.sessionId };
       // An unsubscribe followed by a same-clock resubscribe must not restore old action tokens.
       this.pushSubscriptionAt = Math.max(
         this.pushSubscriptionAt + 1,
@@ -1716,10 +1677,9 @@ export class WebAccessService {
         row === credential ? { ...row, push: nextPush } : row,
       );
       await this.changeAuthorization({ credentials: next, persist: "before" });
-      return true;
     });
     this.adminQueue = work.catch(() => undefined);
-    if (await work) this.pushEvents.emit("changed");
+    this.pushEvents.emit("changed", await work);
     return { subscribed: true };
   }
 
@@ -2041,7 +2001,8 @@ export class WebAccessService {
         try {
           await this.save(next, initialized, credentials);
         } catch (error) {
-          this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
+          if (this.error !== REMOTE_ERROR_CODES.invalidSavedConfiguration)
+            this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
           if (input.operation === "relay-start") throw error;
           // A disabled service is not polled continuously; return its failure
           // stage to the one-click caller without publishing the uncommitted config.
@@ -2065,30 +2026,30 @@ export class WebAccessService {
         if (this.server?.listening) this.startRelay(input.inviteCode, input.reenroll);
         break;
       }
-      case "relay-stop":
-        await this.save({
-          ...this.config,
-          ...(this.config.relay ? { relay: { ...this.config.relay, enabled: false } } : {}),
-        });
+      case "relay-stop": {
         this.relayEpoch += 1;
-        await this.relay?.stop();
-        const saved = this.changeAuthorization({
+        const address = this.previewServer?.address();
+        if (address && typeof address !== "string") {
+          this.previewOrigin = `http://127.0.0.1:${address.port}`;
+          this.artifacts?.setOrigins(`http://127.0.0.1:${this.config.port}`, this.previewOrigin);
+        }
+        // Fence relay access now, but retain the durable stop intent on a healthy snapshot.
+        await this.changeAuthorization({
           config: {
             ...this.config,
             externalOrigin: "",
             ...(this.config.relay ? { relay: { ...this.config.relay, enabled: false } } : {}),
           },
           persist: "after",
-        });
-        if (this.previewServer) {
-          const address = this.previewServer.address();
-          if (address && typeof address !== "string") {
-            this.previewOrigin = `http://127.0.0.1:${address.port}`;
-            this.artifacts?.setOrigins(`http://127.0.0.1:${this.config.port}`, this.previewOrigin);
-          }
-        }
-        await saved;
+        }).then(
+          () => this.relay?.stop(),
+          async (error: unknown) => {
+            await this.relay?.stop().catch(() => undefined);
+            throw error;
+          },
+        );
         break;
+      }
       case "status":
         await this.checkLanAddress();
         break;
@@ -2098,6 +2059,13 @@ export class WebAccessService {
           this.options.mode,
           this.options.acceptanceSessionId,
         );
+        if (config.enabled)
+          await this.persistence
+            .then(() => this.accessSnapshot.requireCurrent(this.options.dataDir))
+            .catch((error) => {
+              this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+              throw error;
+            });
         const wasListening = this.server?.listening === true;
         const previousWorkspaces = new Set(this.config.allowedWorkspaceIds);
         const workspaceIds = config.allowedWorkspaceIds ?? [];
@@ -2106,13 +2074,11 @@ export class WebAccessService {
           previousWorkspaces.size !== workspaceIds.length ||
           workspaceIds.some((id) => !previousWorkspaces.has(id));
         await this.shutdown(this.options.mode === "lan" ? "lan-pairing-reset" : undefined);
-        const resetPairing = this.options.mode === "lan";
-        if (resetPairing) this.browsers.clear();
+        if (this.options.mode === "lan") this.browsers.clear();
         this.code = undefined;
         for (const browser of this.browsers.values()) browser.pending = undefined;
         await this.changeAuthorization({
           config,
-          credentials: resetPairing ? [] : undefined,
           persist: "after",
         });
         this.error = undefined;
@@ -2154,7 +2120,7 @@ export class WebAccessService {
         if (this.credentials.length >= 128) throw new Error(REMOTE_ERROR_CODES.deviceLimit);
         const credential: Credential = {
           hash,
-          ...(this.options.mode === "lan" ? { binding: this.binding } : {}),
+          ...(this.options.mode === "lan" ? { binding: lanWebAccessBinding(this.config) } : {}),
           ...(this.accountLoginRequired() ? { account: { ...browser.account! } } : {}),
           expiresAt: Date.now() + MAX_AGE,
           device: {
@@ -2678,8 +2644,15 @@ export class WebAccessService {
   ) {
     const contents = JSON.stringify({ config, credentials, remotePairingInitialized });
     const result = this.persistence
-      .then(() => writeWebAccessSnapshot(this.options.dataDir, contents, revoking))
+      .then(() => this.accessSnapshot.save(this.options.dataDir, contents, revoking))
       .catch((cause) => {
+        if (
+          cause instanceof Error &&
+          cause.message === REMOTE_ERROR_CODES.invalidSavedConfiguration
+        ) {
+          this.error = REMOTE_ERROR_CODES.invalidSavedConfiguration;
+          throw cause;
+        }
         throw new Error(REMOTE_ERROR_CODES.webStateSaveFailed, { cause });
       });
     this.persistence = result.catch(() => undefined);
@@ -2828,6 +2801,7 @@ export class WebAccessService {
     this.addressTimer = undefined;
     const reset = invalidation === "lan-pairing-reset";
     await this.changeAuthorization({
+      credentials: reset ? [] : undefined,
       restart: reset ? "access-ended" : "unavailable",
       source: invalidation,
       devices: invalidation ? this.credentials : [],
@@ -3004,7 +2978,8 @@ export class WebAccessService {
           if (!this.code || this.code.expiresAt <= Date.now()) this.code = newPairingCode();
         });
         this.adminQueue = update.catch(() => {
-          this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
+          if (this.error !== REMOTE_ERROR_CODES.invalidSavedConfiguration)
+            this.error = REMOTE_ERROR_CODES.webStateSaveFailed;
         });
       },
     });

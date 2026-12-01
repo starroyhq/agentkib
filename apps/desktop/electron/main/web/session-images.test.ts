@@ -334,7 +334,7 @@ describe("session image read boundary", () => {
     } as typeof originalListen);
     service = new WebAccessService({
       mode: "lan",
-      dataDir: directory,
+      dataDir: join(directory, "lan"),
       staticDir: directory,
       runtimeRequest: runtime,
       sharedControl: control,

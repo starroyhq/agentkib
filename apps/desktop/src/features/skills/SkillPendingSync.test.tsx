@@ -407,7 +407,8 @@ describe("pending synchronization navigation", () => {
     );
     mount();
     const region = await openPending();
-    expect(await screen.findByText(/Deployment inventory unavailable/)).toBeVisible();
+    expect(await screen.findByText("Could not read Skills")).toBeVisible();
+    expect(screen.queryByText(/Deployment inventory unavailable/)).toBeNull();
     expect(region).toHaveTextContent(tr("skills.sync.pendingUnavailable"));
     expect(
       within(region).queryByRole("button", { name: tr("skills.sync.operation.pull") }),
@@ -421,7 +422,7 @@ describe("pending synchronization navigation", () => {
         within(region).getByRole("button", { name: tr("skills.sync.operation.pull") }),
       ).toBeEnabled(),
     );
-    expect(screen.queryByText(/Deployment inventory unavailable/)).toBeNull();
+    expect(screen.queryByText("Could not read Skills")).toBeNull();
     expect(region).not.toHaveTextContent(tr("skills.sync.pendingUnavailable"));
     expect(api.prepareSkillSync).not.toHaveBeenCalled();
     expect(api.applySkillSync).not.toHaveBeenCalled();

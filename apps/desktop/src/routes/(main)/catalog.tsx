@@ -561,7 +561,7 @@ export function McpHubPage({
   focusNetworkSettings?: boolean;
   onNetworkSettingsFocused?: () => void;
 }) {
-  const { localizeMessage, tr } = useI18n();
+  const { localizeMessage, localizeError, tr } = useI18n();
   const workspaces = suppliedWorkspaces.filter((workspace) => !workspace.remote);
   const navigation = useOptionalAppNavigationContext();
   const networkSettings = useRef<HTMLDivElement>(null);
@@ -594,6 +594,7 @@ export function McpHubPage({
   const [registryRequest, setRegistryRequest] = useState<string>();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState(MCP_ALL_SCOPES);
+  const [globalAliases, setGlobalAliases] = useState<string[]>([]);
   const [registryTarget, setRegistryTarget] = useState<string>();
   const [drafts] = useState(() => new Map<string, McpEditorState>());
   const [activeAction, setActiveAction] = useState<string>();
@@ -610,12 +611,20 @@ export function McpHubPage({
   }, []);
   const allScopes = scope === MCP_ALL_SCOPES;
   const project = allScopes ? undefined : scope || undefined;
+  const projectScopes = workspaces.filter((workspace) => !globalAliases.includes(workspace.path));
+  const availableRegistryTarget =
+    registryTarget === "__global_scope__" ||
+    projectScopes.some((workspace) => workspace.path === registryTarget)
+      ? registryTarget
+      : undefined;
   const registryProject = allScopes
-    ? registryTarget === "__global_scope__"
+    ? availableRegistryTarget === "__global_scope__"
       ? undefined
-      : registryTarget
+      : availableRegistryTarget
     : project;
-  const registryDestinationChosen = !allScopes || registryTarget !== undefined;
+  const registryDestinationChosen = allScopes
+    ? availableRegistryTarget !== undefined
+    : !project || !globalAliases.includes(project);
   const installationsQuery = useQuery({
     ...queryDefaults,
     queryKey: ["mcp", "installations"],
@@ -655,7 +664,7 @@ export function McpHubPage({
         : item.project === (project ?? null)),
   );
   const queryError = installationsQuery.error ?? runtimesQuery.error ?? runtimeQuery.error;
-  const error = actionError || (queryError ? localizeMessage(queryError) : "");
+  const error = actionError || (queryError ? localizeError(queryError, "errors.generic") : "");
   const runtimeChanged = useRef(onRuntimeChanged);
   useEffect(() => {
     runtimeChanged.current = onRuntimeChanged;
@@ -690,6 +699,13 @@ export function McpHubPage({
     setRegistryTarget(undefined);
     setScope(nextScope);
   };
+  const updateGlobalAliases = useCallback((paths: string[]) => {
+    setGlobalAliases((current) =>
+      paths.length === current.length && paths.every((path) => current.includes(path))
+        ? current
+        : paths,
+    );
+  }, []);
   const runAction = async (
     name: string,
     action: (isCurrent: () => boolean) => Promise<void>,
@@ -792,7 +808,10 @@ export function McpHubPage({
         await queryClient.cancelQueries({ queryKey: ["mcp", "runtime"], exact: true });
         if (!alive.current) return;
         queryClient.setQueryData(["mcp", "runtime"], nextRuntime);
-        if (nextRuntime.mcp_network.port !== port) throw new Error(tr("mcp.portUnconfirmed"));
+        if (nextRuntime.mcp_network.port !== port) {
+          setError(tr("mcp.portUnconfirmed"));
+          return;
+        }
         confirmedPort = nextRuntime.mcp_network.port;
       },
       "global",
@@ -803,14 +822,12 @@ export function McpHubPage({
     <div className="grid gap-5">
       <header className="grid gap-1">
         <h1 className="text-xl font-semibold">{tr("mcp.servicesTitle")}</h1>
-        <p role="note" className="text-sm text-muted-foreground">
-          {tr("mcp.hubExplanation")}
-        </p>
       </header>
       <McpManagementPanel
         key={scope}
         scope={scope}
         onScopeChange={changeScope}
+        onGlobalAliasesChange={updateGlobalAliases}
         onOpenIntegrations={
           navigation
             ? () => navigation.app.openSettings("integrations", "integrations-mcp")
@@ -853,7 +870,7 @@ export function McpHubPage({
       >
         {allScopes && (
           <McpChoice
-            value={registryTarget ?? "__choose_scope__"}
+            value={availableRegistryTarget ?? "__choose_scope__"}
             aria-label={tr("mcp.manage.targetScope")}
             onValueChange={(value) => {
               scopeEpoch.current += 1;
@@ -865,7 +882,7 @@ export function McpHubPage({
               {tr("mcp.manage.chooseScope")}
             </SelectItem>
             <SelectItem value="__global_scope__">{tr("mcp.globalScope")}</SelectItem>
-            {workspaces.map((workspace) => (
+            {projectScopes.map((workspace) => (
               <SelectItem key={workspace.id} value={workspace.path}>
                 {workspace.name}
               </SelectItem>
@@ -986,7 +1003,7 @@ export function McpHubPage({
               ))}
               {registryQuery.isError && (
                 <p role="alert" className="py-6 text-sm text-destructive-text">
-                  {tr("mcp.registrySearchFailed")} {localizeMessage(registryQuery.error)}
+                  {tr("mcp.registrySearchFailed")}
                 </p>
               )}
               {!registry.length &&

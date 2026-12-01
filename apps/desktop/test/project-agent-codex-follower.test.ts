@@ -1286,6 +1286,13 @@ it("actively discovers an idle desktop owner after a read miss and forwards the 
       expect.stringMatching(/turn ended: completed[\s\S]*Desktop worker finished/),
     ]);
   });
+  const laneId = f.orchestration.status(leadId)!.lanes[0]!.id;
+  expect(f.orchestration.registry.workerTurnTaskSources(leadId, laneId, turnId)).toMatchObject([
+    { requestId: result.requestId },
+  ]);
+  expect(f.orchestration.status(leadId)?.pendingReports[2]).toContain(
+    `Task requests: \`${result.requestId}\``,
+  );
 });
 
 it("opens an ownerless desktop thread only for the admitted Worker send", async () => {

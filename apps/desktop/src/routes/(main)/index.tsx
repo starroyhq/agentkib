@@ -3,6 +3,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useI18n } from "@/core/useI18n";
+import { Button } from "@agentkib/ui/button";
 import { GlobalHome } from "@/features/home/GlobalHome";
 import { InterruptedQuitWork } from "@/features/home/InterruptedQuitWork";
 import { HomeSkeleton } from "@/features/home/HomeSkeleton";
@@ -146,6 +147,19 @@ function HomeRoute() {
   };
   const { addRoot: addScanRoot } = scanSettingsActions(queryClient);
   if (workspacesQuery.isPending) return <HomeSkeleton />;
+  // A failed read is not an empty computer: say so once and offer the retry.
+  if (workspacesQuery.isError && !workspacesQuery.data)
+    return (
+      <div
+        role="alert"
+        className="grid min-h-[200px] place-content-center justify-items-center gap-3 rounded-xl border border-dashed border-border/80 bg-card p-8 text-center"
+      >
+        <p className="text-sm font-medium">{localizeMessage(workspacesQuery.error)}</p>
+        <Button variant="outline" onClick={() => void workspacesQuery.refetch()}>
+          {tr("common.retry")}
+        </Button>
+      </div>
+    );
   return (
     <GlobalHome
       workspaces={workspaces}

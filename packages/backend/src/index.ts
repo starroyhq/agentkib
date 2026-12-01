@@ -101,7 +101,12 @@ import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
-import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import {
+  ClaudeHostStateStore,
+  readManagedClaudeReportReplay,
+} from "./agents/claude/claude-host-state";
+import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
+import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -214,7 +219,11 @@ import {
 import { mergeClaudeCatalogRows, readClaudeCatalog } from "./agents/claude/claude-catalog";
 import { projectDshCatalogRow } from "./agents/dsh/dsh-catalog";
 import { observeDevinWorkerUsage } from "./agents/devin/devin-usage";
-import { LeadReportNotDispatched, MessageLeadReports } from "./message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  MessageLeadReports,
+  leadReportReceiptReader,
+} from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
 import { BackendStore } from "./store";
@@ -928,6 +937,7 @@ export class TypeScriptBackend {
           {
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
+            quitContinuationPending: (id) => this.#quitWork?.continuationPending(id) ?? true,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
               return (
@@ -976,17 +986,15 @@ export class TypeScriptBackend {
             devin(sessionId) ||
             antigravity(sessionId),
           async (sessionId, deviceId, text, ...admission) => {
-            const checkAdmission = () => {
-              const [canSend] = admission;
-              if (canSend && !canSend())
-                throw new LeadReportNotDispatched("report-authorization-changed");
-            };
+            const [canSend, reportId] = admission;
             if (
               claudeExecution(sessionId) !== "agentkib" &&
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true
             ) {
-              checkAdmission();
-              return this.#claudeBridge.queueReport(sessionId, text, admission[1]);
+              if (canSend && !canSend())
+                throw new LeadReportNotDispatched("report-authorization-changed");
+              const prior = readManagedClaudeReportReplay(dataDir, sessionId, reportId);
+              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
             }
             // A quit report can arrive before the session catalog initializes the providers.
             if (
@@ -1004,8 +1012,10 @@ export class TypeScriptBackend {
               return this.#dshLeadReports.send(sessionId, deviceId, text, ...admission);
             if (!leadOwner.hasManagedSession(sessionId))
               throw new LeadReportNotDispatched("session-unavailable");
-            checkAdmission();
-            return leadOwner.queueReport(sessionId, deviceId, text, admission[1]);
+            if (canSend && !canSend())
+              throw new LeadReportNotDispatched("report-authorization-changed");
+            const prior = this.#claudeBridge?.reportReceipt(sessionId, reportId);
+            return prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId);
           },
           (sessionId) =>
             leadOwner.queuedReports(sessionId) +
@@ -1136,6 +1146,7 @@ export class TypeScriptBackend {
               const lead = this.#orchestration?.status(sessionId);
               return lead?.paused ? (lead.reason ?? "paused") : null;
             },
+            ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
             drainReturnedReports: (sessionId, save) =>
               claudeOwner.drainReturnedReports(sessionId, save),
             reportPauseChanged: (sessionId, paused) => {
@@ -1262,6 +1273,7 @@ export class TypeScriptBackend {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
           sessions: () => this.#quitWorkSessions(),
+          manualCandidates: () => claudeOwner.manualQuitCandidates(),
           resumeByDefault: () => readPreferences(dataDir).resume_after_quit !== false,
           candidate: ({ sessionId, agent }, note) =>
             withQuitProvider(agent, (provider) => provider.quitCandidate(sessionId, note)),
@@ -1431,7 +1443,7 @@ export class TypeScriptBackend {
           this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
         );
-        this.#remoteAgent = new RemoteAgent(
+        this.#remoteAgent = RemoteAgent.open(
           dataDir,
           store,
           this.#sessions,
@@ -1444,7 +1456,7 @@ export class TypeScriptBackend {
         this.#historySearch.refresh();
         return Promise.all([
           this.#mcpHub.start(),
-          this.#remoteAgent.start(),
+          this.#remoteAgent?.start(),
           this.#historySearch.enabled() ? undefined : this.#historySearch.clear(),
         ]);
       });
@@ -1537,7 +1549,14 @@ export class TypeScriptBackend {
     if (method === RUNTIME_METHODS.agentToolsStatus)
       return this.#agentTools!.snapshot(params.force === true);
     if (method === RUNTIME_METHODS.agentToolExecute) return this.#agentTools!.execute(params);
-    if (method === RUNTIME_METHODS.remoteRequest) return this.#remoteAgent!.request(params);
+    if (method === RUNTIME_METHODS.remoteRequest) {
+      if (this.#remoteAgent) return this.#remoteAgent.request(params);
+      throw new RpcFault(
+        REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        "AgentKib command failed",
+        { detail: REMOTE_ERROR_CODES.invalidSavedConfiguration, stage: "not-dispatched" },
+      );
+    }
     if (method === RUNTIME_METHODS.saveRemoteGateway) {
       const request = parameters(z.object({ input: z.unknown() }), params);
       return this.#remoteGateways!.save(request.input);
@@ -2521,10 +2540,7 @@ export class TypeScriptBackend {
   /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
@@ -2542,10 +2558,7 @@ export class TypeScriptBackend {
   /** Reports for DeepSeek Harness Project Agents, sent through the DSH bridge's own controls. */
   #dshLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
-    receipt: (requestId, deviceId) => {
-      if (!this.#dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
-      return readControlReceipt(this.#dataDir, { requestId, deviceId });
-    },
+    receipt: leadReportReceiptReader(() => this.#dataDir),
     live: async (sessionId) => {
       if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
       return this.#dshBridge.live(sessionId, true);
@@ -2723,8 +2736,12 @@ export class TypeScriptBackend {
       },
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
-        const limit = claudeLimit(sessionId);
-        return limit !== null && limit.continueAt === null && limit.manual !== null;
+        const state = claudeHostState.peek(sessionId);
+        const limit = usageLimitView(state?.usageLimit, claudeBootId);
+        return (
+          (limit !== null && limit.continueAt === null && limit.manual !== null) ||
+          (state !== null && claudeScheduleNeedsUser(state))
+        );
       },
       control: (value, intent, interaction) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
@@ -2749,7 +2766,7 @@ export class TypeScriptBackend {
             const bridge = dsh(sessionId);
             if (bridge) return bridge.request(value);
             if (session(sessionId)?.agent === "claude-code")
-              return this.#claudeSessionProvider!.native(value);
+              return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
             return this.#withWebRead((owner) => owner.managedControl(value));
           },
           interaction,

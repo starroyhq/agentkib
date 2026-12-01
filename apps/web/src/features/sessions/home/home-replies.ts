@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   replyToInteraction,
-  settledReceipt,
   type InteractionReply,
   type InteractionReplyResult,
 } from "@agentkib/web-client";
@@ -10,6 +9,7 @@ import {
   forgetPending,
   pendingScope,
   readPending,
+  reconcileControlReceipt,
   rememberPending,
   subscribePending,
   type PendingControl,
@@ -46,6 +46,9 @@ export function useHomeReplies(
     access?.status === "approved" && access.device?.id
       ? pendingScope(origin, access.device.id)
       : undefined;
+  const receiptBinding = JSON.stringify([scope, access?.bootId]);
+  const latestBinding = useRef(receiptBinding);
+  latestBinding.current = receiptBinding;
   const [kept, setKept] = useState<PendingControl[]>([]);
   useEffect(() => {
     if (!scope) return;
@@ -72,6 +75,7 @@ export function useHomeReplies(
   useEffect(() => {
     if (!scope) return;
     let cancelled = false;
+    const current = () => !cancelled && latestBinding.current === receiptBinding;
     // A kept approval or answer settles once the host's receipt says whether it ran.
     const settle = async () => {
       let entries: PendingControl[];
@@ -86,10 +90,12 @@ export function useHomeReplies(
         return;
       }
       for (const entry of entries) {
+        if (!current()) return;
         try {
-          const outcome = settledReceipt(await client.receipt(entry.requestId), entry);
-          if (cancelled) return;
-          if (outcome) forgetPending(scope, entry.requestId);
+          const outcome = await reconcileControlReceipt(client, scope, entry, current);
+          if (!current()) return;
+          if (outcome && !entry.interaction && outcome.status !== "unknown")
+            forgetPending(scope, entry.requestId);
         } catch {
           // The identity stays until a receipt settles it.
         }
@@ -104,7 +110,7 @@ export function useHomeReplies(
       cancelled = true;
       stop();
     };
-  }, [scope, client]);
+  }, [scope, client, receiptBinding]);
 
   useEffect(() => {
     if (!answeredAt.size) return;
@@ -134,7 +140,7 @@ export function useHomeReplies(
           scope
             ? {
                 remember: (entry) => rememberPending(scope, entry),
-                forget: (requestId) => forgetPending(scope, requestId),
+                forget: (requestId, status) => forgetPending(scope, requestId, status),
               }
             : undefined,
         );

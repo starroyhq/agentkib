@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   createWarmSessionStreamPool,
   useSessionHistoryRead,
@@ -87,6 +87,7 @@ function setup(
   const view = renderHook(() => {
     const [selected, setSelected] = useState(initialSessionId);
     const [live, setLive] = useState<Live>();
+    const updateLive = useCallback((next: Live | undefined) => setLive(next), []);
     const [page, setPage] = useState<ConversationEventPage>();
     const [online, setOnline] = useState(false);
     const [ready, setControlReady] = useState(false);
@@ -146,7 +147,7 @@ function setup(
       refreshWake,
       clear,
       accessRef,
-      setLive,
+      setLive: updateLive,
       setUsageEpoch,
       setOnline,
       setError,
@@ -163,6 +164,7 @@ function setup(
     });
     return {
       live,
+      setLive,
       usageEpoch,
       page,
       setPage,
@@ -348,6 +350,92 @@ describe("conversation block wire replay", () => {
 });
 
 describe("native conversation event delivery", () => {
+  it.each(["desktop", "web"] as const)(
+    "keeps the running projection when a %s detail receives receipts and reconciliation only",
+    (surface) => {
+      const view = setup(undefined, undefined, surface);
+      const idle = {
+        ...initial,
+        executionMode: "claude-managed" as const,
+        runtimeBootId: "runtime",
+        turnId: undefined,
+        status: "idle",
+        sendEnabled: true,
+        stopEnabled: false,
+      };
+      view.emit(0, "snapshot", { live: idle });
+      // The scoped detail read can see another client's turn before the stream catches up.
+      const running = {
+        ...idle,
+        revision: 11,
+        status: "running",
+        turnId: "remote-turn",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      act(() => view.result.current.setLive(running));
+      view.emit(1, "invalidate", { domains: ["receipts"] });
+      expect(view.result.current.live).toMatchObject(running);
+      view.emit(2, "state", { reconciliation: { phase: "unconfirmed" } });
+      expect(view.result.current.live).toMatchObject({
+        ...running,
+        reconciliation: { phase: "unconfirmed" },
+      });
+      view.emit(3, "state", { reconciliation: null });
+      expect(view.result.current.live).toMatchObject({ ...running, reconciliation: null });
+      expect(view.client.live).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["desktop", "web"] as const)(
+    "follows a turn started elsewhere after %s switches from terminal to managed",
+    async (surface) => {
+      const view = setup(undefined, undefined, surface);
+      const terminal = {
+        ...initial,
+        executionMode: "claude-follower" as const,
+        status: "idle",
+        turnId: undefined,
+        stopEnabled: false,
+      };
+      view.emit(0, "snapshot", { live: terminal });
+      let finish!: (live: Live) => void;
+      vi.mocked(view.client.live).mockImplementationOnce(
+        () => new Promise((resolve) => (finish = resolve)),
+      );
+      const stream = view.handlers[0];
+      act(() => stream.event("control-changed", JSON.stringify({ sessionId: "s" })));
+      const sendOnManaged = (seq: number, type: string, payload: unknown) =>
+        act(() =>
+          stream.event(
+            "session-event",
+            JSON.stringify({
+              ...envelope(seq, type, payload),
+              epoch: "managed",
+              subscriptionId: "replacement",
+            }),
+          ),
+        );
+      const managed = { ...terminal, revision: 0, executionMode: "claude-managed" };
+      sendOnManaged(0, "snapshot", { live: managed });
+      sendOnManaged(1, "state", {
+        revision: 1,
+        status: "running",
+        turnId: "externally-started",
+        sendEnabled: false,
+        stopEnabled: true,
+      });
+      view.emit(1, "state", { ...terminal, reconciliation: null });
+      await act(async () => finish(terminal));
+      expect(view.result.current.live).toMatchObject({
+        executionMode: "claude-managed",
+        status: "running",
+        turnId: "externally-started",
+        stopEnabled: true,
+      });
+      expect(view.result.current.ready).toBe(true);
+    },
+  );
   it("clears the old body before adopting a new runtime's explicit source and reads it once", async () => {
     const view = setup();
     const original = "A".repeat(22);

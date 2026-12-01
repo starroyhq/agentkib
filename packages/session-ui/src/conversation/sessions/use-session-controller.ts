@@ -2464,7 +2464,11 @@ export function useSessionController<Words extends ControllerWords>(
           modelDraftWrite && outcome.status === "accepted"
             ? { live, revision: expectedRevision, generation: g, fields }
             : undefined;
-        if (written && committedSettingsReceipt(committedModel, outcome.result, written))
+        if (
+          written &&
+          outcome.status === "accepted" &&
+          committedSettingsReceipt(committedModel, outcome.result, written)
+        )
           return outcome.result;
         await readBack();
         if (!stillCurrent()) return;

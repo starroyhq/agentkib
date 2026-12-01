@@ -1357,9 +1357,12 @@ describe("Claude Remote parity", () => {
   it.each(["same", "legacy", "owner", "turn", "settings", "cannot-send"] as const)(
     "uses the newest compatible live after waiting for settings (%s)",
     async (change) => {
-      const held = Promise.withResolvers<"accepted">();
+      let resolveSettings!: (value: "accepted") => void;
+      const held = new Promise<"accepted">((resolve) => {
+        resolveSettings = resolve;
+      });
       const host = createHost({
-        holdSettings: held.promise,
+        holdSettings: held,
         legacySettingsReceipt: change === "legacy",
       });
       await openSession();
@@ -1388,10 +1391,13 @@ describe("Claude Remote parity", () => {
       };
       if (change === "same") {
         await act(async () =>
-          ClaudeConnection.instances.findLast((item) => !item.closed)?.snapshot(host.state.live),
+          [...ClaudeConnection.instances]
+            .reverse()
+            .find((item) => !item.closed)
+            ?.snapshot(host.state.live),
         );
       }
-      await act(async () => held.resolve("accepted"));
+      await act(async () => resolveSettings("accepted"));
 
       if (change === "same" || change === "legacy") {
         await waitFor(() => expect(host.state.mutations).toHaveLength(2));

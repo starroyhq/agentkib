@@ -1,3 +1,4 @@
+import { flushComposerModelDrafts } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { agentName } from "@agentkib/agent-identity";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -287,6 +288,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
           }))
         )
           return;
+        await flushComposerModelDrafts();
         if (ticket) await api.quitApp({ ticket, resume });
         else await api.quitApp();
         quitting = true;

@@ -12,7 +12,11 @@ import {
   type SessionSettings,
 } from "@agentkib/web-client";
 import { composerGoalCopy, composerModelCopy, newSessionCopy } from "@agentkib/session-ui";
-import { SessionComposerControls, type ComposerControlsHandle } from "@agentkib/session-ui";
+import {
+  flushComposerModelDrafts,
+  SessionComposerControls,
+  type ComposerControlsHandle,
+} from "@agentkib/session-ui";
 import { useSession } from "../conversation/web-session-context";
 import { SessionComposer } from "@/features/conversation/web-session-composer";
 import { sessionAgentCopy } from "@agentkib/session-ui";
@@ -203,6 +207,119 @@ it("keeps newer model selections visible while an older change is acknowledged",
     expect(await settled).toBe(true);
   });
   expect(dialog.getByRole("button", { name: "Select model: Third model" })).toBeEnabled();
+});
+
+it.each(["selection", "unmount", "in-flight", "shutdown"] as const)(
+  "saves the original session's last choice on %s",
+  async (leave) => {
+    state.controlReady = true;
+    state.access = {
+      ...state.access!,
+      status: "approved",
+      device: { ...state.access!.device!, advancedControl: true },
+    };
+    state.current = { ...state.current!, availability: "readable" };
+    state.live = { ...state.live!, executionMode: "claude-managed", executionLocation: "agentkib" };
+    const values = settings();
+    values.options.models.push(
+      { id: "second", name: "Second model", efforts: ["low"], serviceTierIds: [] },
+      { id: "third", name: "Third model", efforts: ["low"], serviceTierIds: [] },
+    );
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+    vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+    type Result = Awaited<ReturnType<typeof state.runSessionAction>>;
+    const older = deferred<Result>();
+    const original = vi.fn().mockResolvedValue({ accepted: true });
+    const next = vi.fn();
+    const controlsRef = createRef<ComposerControlsHandle>();
+    const view = render(
+      <SessionComposerControls
+        session={{ ...state, runSessionAction: original }}
+        {...props}
+        controlsRef={controlsRef}
+      />,
+    );
+    await openModelList();
+    if (leave === "in-flight") original.mockReturnValueOnce(older.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Second model" }));
+    if (leave === "in-flight") {
+      void controlsRef.current!.flushModelDraft!();
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.click(dialog.getByRole("button", { name: "Select model: Second model" }));
+      fireEvent.click(dialog.getByRole("button", { name: "Third model" }));
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (leave === "shutdown") await flushComposerModelDrafts();
+      else if (leave === "unmount") view.unmount();
+      else
+        view.rerender(
+          <SessionComposerControls
+            session={{
+              ...state,
+              selected: "different",
+              runSessionAction: next,
+            }}
+            {...props}
+            controlsRef={controlsRef}
+          />,
+        );
+    });
+    expect(next).not.toHaveBeenCalled();
+    if (leave === "in-flight") {
+      expect(original).toHaveBeenCalledTimes(1);
+      await act(async () =>
+        older.resolve({
+          accepted: true,
+          appliesTo: "next-turn",
+          revision: 2,
+          settings: { model: "second" },
+        } as Result),
+      );
+      expect(original.mock.calls).toEqual([
+        ["settings", { model: "second" }],
+        ["settings", { model: "third" }],
+      ]);
+    } else {
+      expect(original.mock.calls).toEqual([["settings", { model: "second" }]]);
+    }
+  },
+);
+
+it("keeps a refused closing write with its own session", async () => {
+  state.controlReady = true;
+  state.access = {
+    ...state.access!,
+    status: "approved",
+    device: { ...state.access!.device!, advancedControl: true },
+  };
+  state.current = { ...state.current!, availability: "readable" };
+  state.live = { ...state.live!, executionMode: "claude-managed", executionLocation: "agentkib" };
+  const values = settings();
+  values.options.models.push({
+    id: "refused",
+    name: "Refused model",
+    efforts: ["low"],
+    serviceTierIds: [],
+  });
+  vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+  vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+  const write = vi.fn(async () => {
+    throw new ApiError(409, "unsupported-model", "not-dispatched");
+  });
+  const original = { ...state, runSessionAction: write };
+  const view = render(<SessionComposerControls session={original} {...props} />);
+  await openModelList();
+  fireEvent.click(screen.getByRole("button", { name: "Refused model" }));
+  await act(async () =>
+    view.rerender(
+      <SessionComposerControls session={{ ...state, selected: "different" }} {...props} />,
+    ),
+  );
+  expect(screen.queryByText("Model unavailable")).not.toBeInTheDocument();
+  expect(write).toHaveBeenCalledOnce();
+  view.rerender(<SessionComposerControls session={original} {...props} />);
+  expect(await screen.findByText("Model unavailable")).toBeVisible();
 });
 
 describe("Claude settings preparation", () => {

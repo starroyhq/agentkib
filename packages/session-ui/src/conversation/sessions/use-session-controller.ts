@@ -1,4 +1,10 @@
-import { committedSettingsReceipt, settingsRevisionForSend } from "../../composer-model-draft";
+import {
+  committedSettingsReceipt,
+  settingsRevisionForSend,
+  verifySettingsReadback,
+  writeDetachedModelDraft,
+  type DraftWrite,
+} from "../../composer-model-draft";
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
@@ -23,6 +29,9 @@ import {
   completedForkReceipt,
   canRecoverByFork as canFork,
   dispatchSessionAction,
+  describeSettingsWrite,
+  closeSettingsWriteFeedback,
+  settleSettingsWriteAfterLeaving,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -118,6 +127,7 @@ import {
   isStaleCatalogRead,
   retryStaleCatalogRead,
   sessionProviderDeclaration,
+  managedAgentOf,
   type ConversationCatalog,
   type ConversationCatalogPatch,
   type Access,
@@ -2306,27 +2316,14 @@ export function useSessionController<Words extends ControllerWords>(
       if (durableScope.current === scope) durablePending.current = readPending(scope);
     };
     const settingsContext = settingsAction
-      ? {
-          sessionId: id,
-          scope,
-          requestId,
-          modelDraftWrite,
-          target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
-        }
+      ? describeSettingsWrite(action, fields, scope, id, requestId, modelDraftWrite)
       : undefined;
     const reportSettings = (status: SettingsNotice["status"], reason?: string) => {
       if (settingsContext) setSettingsFeedback({ ...settingsContext, status, reason });
     };
     const closeSettingsWrite = () => {
       if (desktop) setSavingSettingsFor(undefined);
-      setSettingsFeedback((previous) =>
-        previous?.scope === scope &&
-        previous.sessionId === id &&
-        previous.requestId === requestId &&
-        previous.status === "writing"
-          ? undefined
-          : previous,
-      );
+      setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
     if (settingsContext) {
       // A desktop window can revisit this session before its settings readback settles.
@@ -2392,6 +2389,7 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
       else setBusy(false);
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
@@ -2403,19 +2401,9 @@ export function useSessionController<Words extends ControllerWords>(
       const expectedRevision =
         (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
+      const matches = verifySettingsReadback(desktop, runtimeBootId, expectedRevision, liveValue);
       const readBack = () =>
-        readSettingsControls.current?.(
-          id,
-          (state) =>
-            stillCurrent() &&
-            (runtimeBootId === undefined || state.runtimeBootId === runtimeBootId) &&
-            (state.status === "outcome-unknown" ||
-              (typeof state.revision === "number" &&
-                state.revision >=
-                  (desktop
-                    ? (liveValue.current?.revision ?? 0)
-                    : Math.max(expectedRevision, liveValue.current?.revision ?? 0)))),
-        );
+        readSettingsControls.current?.(id, (state) => stillCurrent() && matches(state));
       const reconcileAfterEarlyChange = async () => {
         if (!settingsInFlight.current?.controlChanged || !stillCurrent()) return;
         activeReceipts.current.delete(requestId);
@@ -2450,7 +2438,7 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
         finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) return settleSettingsWriteAfterLeaving(outcome, modelDraftWrite);
         if (outcome.status === "not-dispatched")
           reportSettings(
             "notDispatched",
@@ -2477,7 +2465,10 @@ export function useSessionController<Words extends ControllerWords>(
             ? error
             : undefined;
         if (refusal) finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) {
+          if (modelDraftWrite && refusal) throw refusal;
+          return;
+        }
         const reason =
           refusal &&
           sessionControlRefusalReason(
@@ -2870,8 +2861,22 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
-    writeModelSettings: (fields: Partial<SessionActionBody>) =>
-      runSessionAction("settings", fields, undefined, true),
+    writeModelSettings: (fields: Partial<SessionActionBody>, mode?: DraftWrite) =>
+      !mode?.detached
+        ? runSessionAction("settings", fields, undefined, true)
+        : writeDetachedModelDraft({
+            client,
+            scope: pendingScopeKey,
+            access,
+            live,
+            agent: managedAgentOf(selectedAgent),
+            fields,
+            ...mode,
+            desktop,
+            stillAuthorized: () =>
+              pendingScopeKey === durableScope.current &&
+              capabilityAccessBinding(access) === capabilityAccessBinding(accessRef.current),
+          }),
     canRetryNotDispatchedAction,
     retryNotDispatchedAction: () =>
       retryAction.runCurrent(selection.current, generation.current, runSessionAction),

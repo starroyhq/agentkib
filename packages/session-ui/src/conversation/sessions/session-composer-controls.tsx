@@ -115,7 +115,7 @@ type ComposerControlsSession = {
     fields?: Partial<SessionActionBody>,
     draftItems?: OutcomeDraftItems,
   ) => Promise<unknown>;
-  writeModelSettings?: (fields: Partial<SessionActionBody>) => Promise<unknown>;
+  writeModelSettings?: Parameters<typeof useSessionComposerModelDraft>[0]["write"];
   capabilities?: SessionCapabilities;
   usageEpoch: string;
   settingsObservation?: number;
@@ -969,6 +969,7 @@ export function SessionComposerControls({
   };
   const modelDraft = useSessionComposerModelDraft({
     client,
+    sessionId: selected,
     historyScope,
     settingsExecutionScope,
     runtimeBootId: live?.runtimeBootId,

@@ -633,3 +633,5 @@ export {
   SessionUnavailableSlot,
 } from "./conversation/sessions/session-unavailable-slot";
 export { isCodexFollowerUnavailable } from "./agents/session-turn-controls";
+
+export { flushComposerModelDrafts } from "./composer-model-draft";

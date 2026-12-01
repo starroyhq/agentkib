@@ -233,10 +233,6 @@ function NotificationSettingsEditor({
         .catch(() => undefined);
     };
     const stopPermission = bridge.onPermissionChanged?.(refreshPermission);
-    // Authorization may finish between the initial status read and this subscription.
-    if (initialSettings.permission === "not-determined" || initialSettings.permission === "unknown")
-      refreshPermission();
-
     const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
@@ -258,12 +254,14 @@ function NotificationSettingsEditor({
           reading = false;
         });
     });
+    // Permission can change between the initial snapshot and either subscription.
+    refreshPermission();
     return () => {
       active = false;
       stopForeground();
       stopPermission?.();
     };
-  }, [bridge, confirmSettings, initialSettings.permission]);
+  }, [bridge, confirmSettings]);
 
   const enqueue = (task: () => Promise<void>) => {
     policyVersion.current += 1;

@@ -39,9 +39,13 @@ export function createClaudeHistoryReader({
         : catalogClaudeTranscripts(projects, paths);
     },
     resolve(id, workspace) {
-      const source = claude
-        .list(workspace)
-        .sessions.find((candidate) => store.id("claude-code", candidate.session.native_ref) === id);
+      const matches = (source: { session: { native_ref: string } }) =>
+        store.id("claude-code", source.session.native_ref) === id;
+      const hint = store.nativeRefHint?.(id);
+      const target = hint && claude.targetedSource(hint, workspace);
+      const source =
+        (target && matches(target) ? target : undefined) ??
+        claude.list(workspace).sessions.find(matches);
       return source
         ? { native: withSessionDirectory(source), workspace, transcript: source.transcript }
         : undefined;

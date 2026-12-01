@@ -522,6 +522,27 @@ export class ClaudeSessions {
   projects() {
     return claudeConfigFiles(this.#config()).projects;
   }
+  /** Find a single filename without reading other transcripts or display times. */
+  targetedSource(nativeRef: string, workspace: string | null): NativeSessionSource | undefined {
+    if (!/^[0-9a-f-]{36}$/i.test(nativeRef)) return;
+    const name = `${nativeRef.toLowerCase()}.jsonl`;
+    const errors: string[] = [];
+    const paths = scan(this.projects(), errors).filter(
+      (file) => path.basename(file).toLowerCase() === name,
+    );
+    if (errors.length || paths.length !== 1) return;
+    try {
+      const source = transcriptHeader(paths[0]!);
+      if (
+        source?.session.native_ref === nativeRef &&
+        (workspace === null || within(source.cwd, workspace))
+      )
+        return source;
+    } catch {
+      // An incomplete or surprising match uses the existing complete listing.
+    }
+  }
+
   list(workspace: string | null, pendingNativeId?: string) {
     // Many sessions share a cwd. Retain probe checks only within this scan so
     // adding or removing the marker is visible on the next request.

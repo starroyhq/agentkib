@@ -118,6 +118,13 @@ export function sessionWorkspaceRoot(
   return cwd;
 }
 export class SessionStore {
+  // A reversible lookup hint, never a workspace or transcript authorization.
+  readonly #nativeRefs = new Map<string, string>();
+
+  nativeRefHint(id: string): string | undefined {
+    return this.#nativeRefs.get(id);
+  }
+
   constructor(
     readonly sql: Sql,
     readonly workspacePath: (id: string) => string,
@@ -554,6 +561,12 @@ export class SessionStore {
       }
       return changed || checkCommitted;
     });
+    for (const { id, native_ref } of prepared) {
+      this.#nativeRefs.delete(id);
+      this.#nativeRefs.set(id, native_ref);
+      if (this.#nativeRefs.size > 20_000)
+        this.#nativeRefs.delete(this.#nativeRefs.keys().next().value!);
+    }
   }
   #writeAttribution(operation: () => boolean | (() => boolean)): void {
     const changed = this.sql.transaction(operation);

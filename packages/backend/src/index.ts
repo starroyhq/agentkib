@@ -1080,7 +1080,7 @@ export class TypeScriptBackend {
           { ...process.env, ...this.environment },
           (id) => claudeOwner.readStateTarget(id),
           () => this.#catalogChanged("read-state"),
-          () => this.#sessionStream?.hasSubscribers("") ?? false,
+          (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
           (target) => this.#webRead?.codexActiveTurn(target) ?? null,
         );
         const readTerminalObservation = (target: ClaudeBridgeTarget, searchEarlier: boolean) => {

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { accessSync, constants, lstatSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type {
   ConversationReadResult,
@@ -25,11 +27,28 @@ type Target = ReadStateTarget & { key: string; reader: ReadStateProvider };
 type Candidate = {
   reader: ReadStateProvider;
   target?: Target;
-  touched: number;
   stale: boolean;
+  observedFile?: string;
+  observedWorkspace?: string;
 };
 
 const observationWindowMs = 12_000;
+const maxPollActiveMs = 50;
+
+function transcriptStamp(file: string | null): string | undefined {
+  if (!file) return;
+  try {
+    const stat = lstatSync(file, { bigint: true });
+    if (!stat.isFile()) return;
+    accessSync(file, constants.R_OK);
+    return JSON.stringify([
+      file,
+      ...[stat.dev, stat.ino, stat.birthtimeNs, stat.size, stat.mtimeNs, stat.ctimeNs].map(String),
+    ]);
+  } catch {
+    return;
+  }
+}
 
 function readStateProvider(agent: unknown): ReadStateProvider | undefined {
   return typeof agent === "string" ? getSessionProviderReader(agent)?.readState : undefined;
@@ -61,6 +80,10 @@ export class ConversationReadStates {
   readonly #managedReaders: NonNullable<ReadStateProvider["managed"]>[] = [];
   #candidates = new Map<string, Candidate>();
   #catalogCandidates = new Set<string>();
+  #catalogWindow = new Set<string>();
+  #catalogWindowAt = -Infinity;
+  #interested = new Map<string, number>();
+  #nativeSeeds = new Map<string, { id: string; target: Target }>();
   #catalogObservedAt = -Infinity;
   #timer: ReturnType<typeof setInterval>;
   #cursor = 0;
@@ -77,7 +100,7 @@ export class ConversationReadStates {
     readonly environment: NodeJS.ProcessEnv,
     readonly claudeManagedTarget: (id: string) => ReadStateTarget | null,
     readonly changed: () => void,
-    readonly observed: () => boolean,
+    readonly observed: (sessionId: string) => boolean,
     activeTurn?: ReadStateActiveTurn,
   ) {
     this.ledger = new ReadStateLedger(dataDir);
@@ -148,7 +171,6 @@ export class ConversationReadStates {
       };
       const candidate = this.#candidates.get(id) ?? {
         reader,
-        touched: Date.now(),
         stale: true,
       };
       candidate.target = result;
@@ -209,7 +231,19 @@ export class ConversationReadStates {
       if (target.transcript && observeTranscript) {
         const file = readTranscript ? await readTranscript(target.transcript) : target.transcript;
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-        const observation = observeTranscript(this.ledger, target.key, file);
+        const work = this.sessions.nativeHistory;
+        const observation =
+          scope === "observer" &&
+          work &&
+          (target.provider === "codex" || target.provider === "claude-code")
+            ? await work.read("read-state-transcript", [
+                this.dataDir,
+                target.key,
+                target.provider,
+                file,
+              ])
+            : observeTranscript(this.ledger, target.key, file);
+        if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
         if (observation.changed || (before.status === "unknown" && observation.complete))
           this.changed();
         if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
@@ -297,6 +331,18 @@ export class ConversationReadStates {
     };
   }
 
+  #observedWorkspace(id: string, target: Target): string | undefined {
+    const row = this.store.sessions.get(id);
+    if (!row || row.agent !== target.provider) return;
+    try {
+      const root = canonicalize(this.store.workspacePath(row.workspace_id));
+      const cwd = canonicalize(target.workspace);
+      if (within(cwd, root)) return JSON.stringify([row.workspace_id, root, cwd]);
+    } catch {
+      // The next observer read must resolve the source again.
+    }
+  }
+
   async get(id: string, scope: string): Promise<ConversationReadState> {
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     for (const managed of this.#managedReaders) {
@@ -305,13 +351,22 @@ export class ConversationReadStates {
     }
     const target = await this.#resolve(id);
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+    const workspace = this.#observedWorkspace(id, target);
+    const before = target.reader.native ? undefined : transcriptStamp(target.transcript);
     const value = await this.#observe(target, scope)
       .then((state) => this.#withResultProof(target, scope, state))
       .catch((error: unknown) => {
         throw readStateFailure(error);
       });
+    if (scope !== "observer") this.#interested.set(id, Date.now());
     const candidate = this.#candidates.get(id)!;
     candidate.stale = value.freshness !== "current";
+    candidate.observedWorkspace =
+      workspace === this.#observedWorkspace(id, target) ? workspace : undefined;
+    if (target.reader.native) this.#nativeSeeds.set(pathIdentity(target.home), { id, target });
+    else
+      candidate.observedFile =
+        !candidate.stale && before === transcriptStamp(target.transcript) ? before : undefined;
     return value;
   }
 
@@ -385,6 +440,7 @@ export class ConversationReadStates {
       const candidates = new Set<string>();
       for (const { id } of rows) {
         if (this.#candidates.has(id)) candidates.add(id);
+        if (candidates.size === 20) break;
       }
       this.#catalogCandidates = candidates;
     }
@@ -393,9 +449,9 @@ export class ConversationReadStates {
 
   /** Does not await N native processes on a catalog request; the observer visits bounded pages. */
   project<T>(rows: T[], scope: string): T[] {
-    const now = Date.now();
     const fallbackKeys = new Map<string, boolean>();
     const executables = new Map<ReadStateProvider, string | null>();
+    const catalog = new Set<string>();
     const projections = rows.map((row) => {
       if (
         !row ||
@@ -407,13 +463,13 @@ export class ConversationReadStates {
         return { row };
       const reader = readStateProvider(row.agent);
       if (!reader) return { row };
+      if (catalog.size < 20) catalog.add(row.id);
       let candidate = this.#candidates.get(row.id);
       if (!candidate) {
         if (this.#candidates.size >= 20_000) return { row };
-        candidate = { reader, touched: now, stale: true };
+        candidate = { reader, stale: true };
         this.#candidates.set(row.id, candidate);
       }
-      candidate.touched = now;
       const { target, stale } = candidate;
       const nativeSource = candidate.reader.native?.source;
       if (!target) return { row, state: unknown(nativeSource ?? "agentkib") };
@@ -431,6 +487,8 @@ export class ConversationReadStates {
       fallbackKeys.set(target.key, !!nativeSource);
       return { row, fallbackKey: target.key, stale, ledgerOnly: target.reader.ledgerOnly };
     });
+    this.#catalogWindow = catalog;
+    this.#catalogWindowAt = Date.now();
     const fallbackStates = this.ledger.catalogStates(fallbackKeys, scope);
     return projections.map(({ row, state, fallbackKey, stale, ledgerOnly }) => {
       let readState = state;
@@ -448,38 +506,62 @@ export class ConversationReadStates {
     if (this.#polling || this.#closed) return;
     this.#polling = true;
     try {
+      const active = performance.eventLoopUtilization();
       const now = Date.now();
-      const locallyObserved = this.observed();
-      const catalogCandidates =
-        now - this.#catalogObservedAt < observationWindowMs ? this.#catalogCandidates : undefined;
+      const paired = now - this.#catalogObservedAt < observationWindowMs;
       const ids: string[] = [];
-      const homes = new Map<
-        string,
-        { observer: NativeReadStateObserver; target: NativeReadStateTarget }
-      >();
-      for (const [id, candidate] of this.#candidates) {
-        if (
-          !locallyObserved &&
-          now - candidate.touched >= observationWindowMs &&
-          !catalogCandidates?.has(id)
-        )
+      for (const [id, touched] of this.#interested) {
+        if (now - touched >= observationWindowMs && !this.observed(id)) {
+          this.#interested.delete(id);
           continue;
+        }
         ids.push(id);
-        const native = candidate.target && this.#nativeTarget(candidate.target);
-        if (native) homes.set(pathIdentity(native.target.home), native);
       }
-      const count = Math.min(20, ids.length);
+      const onScreen = new Set(ids);
+      if (this.observed("") || now - this.#catalogWindowAt < observationWindowMs)
+        for (const id of this.#catalogWindow) onScreen.add(id);
+      if (paired) for (const id of this.#catalogCandidates) onScreen.add(id);
+      // A catalog may refresh native receipts in one batch. Its rows do not
+      // schedule individual history reads as though their details were open.
+      const seeds = this.observed("") ? new Map(this.#nativeSeeds) : new Map();
+      for (const id of onScreen) {
+        const target = this.#candidates.get(id)?.target;
+        if (target?.reader.native) seeds.set(pathIdentity(target.home), { id, target });
+      }
+      const homes = [...seeds.values()];
+      if (homes.length) {
+        const { target } = homes[this.#homeCursor++ % homes.length]!;
+        const native = this.#nativeTarget(target);
+        if (native) await native.observer.pollPage(native.target);
+      }
+      const candidates = [...onScreen];
+      const count = Math.min(20, candidates.length);
       const deadline = now + 4_500;
-      const pages = [...homes.values()];
-      if (pages.length) {
-        const { observer, target } = pages[this.#homeCursor++ % pages.length]!;
-        await observer.pollPage(target);
-      }
       let freshnessChanged = false;
       for (let n = 0; n < count && !this.#closed && Date.now() < deadline; n++) {
-        const id = ids[this.#cursor++ % ids.length]!;
-        const candidate = this.#candidates.get(id)!;
+        // An async resolver may complete synchronously. Give the IPC and heartbeat
+        // an event-loop turn, then stop starting reads after this round's budget.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.#closed || performance.eventLoopUtilization(active).active >= maxPollActiveMs)
+          break;
+        const id = candidates[this.#cursor++ % candidates.length]!;
+        const candidate = this.#candidates.get(id);
+        if (!candidate) continue;
+        const target = candidate.target;
         const wasStale = candidate.stale;
+        if (
+          target &&
+          !wasStale &&
+          candidate.observedWorkspace &&
+          candidate.observedWorkspace === this.#observedWorkspace(id, target)
+        ) {
+          const native = this.#nativeTarget(target);
+          const unchanged = native
+            ? native.observer.keepUnchangedPoll?.(native.target)
+            : candidate.observedFile &&
+              transcriptStamp(target.transcript) === candidate.observedFile;
+          if (unchanged) continue;
+        }
         try {
           const value = await this.get(id, "observer");
           candidate.stale = value.freshness !== "current";

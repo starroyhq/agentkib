@@ -23,7 +23,7 @@ import { withinIdentity } from "../../files";
 import { pathIdentity } from "../../paths";
 import { compareUtf8 } from "../../workspaces";
 import { timestamp } from "../../timestamps";
-import type { NativeSession } from "../../session-store";
+import { sessionIdentity, type NativeSession } from "../../session-store";
 import { isReparseOrSymlink } from "../../native-files";
 
 export type { CodexHistoricalSettings } from "./codex-historical-fields";
@@ -316,6 +316,22 @@ export class CodexSessions {
     const databases = current.length ? current : this.databases(path.join(home, "sqlite"));
     this.#state.keep(databases);
     return databases;
+  }
+
+  /** Cold restart helper, run by the native-read worker. No transcript or ownership evidence. */
+  indexedRefHints(salt: string): Map<string, string> {
+    const result = new Map<string, string>();
+    for (const file of this.#stateDatabases(this.home())) {
+      this.#state.read(file, 50, ({ sql }) => {
+        if (!sql.rows("PRAGMA table_info(threads)").some(({ name }) => name === "id")) return;
+        for (const { id } of sql.rows("SELECT id FROM threads LIMIT 20000")) {
+          if (typeof id === "string") result.set(sessionIdentity(salt, "codex", id), id);
+          if (result.size >= 20_000) break;
+        }
+      });
+      if (result.size >= 20_000) break;
+    }
+    return result;
   }
 
   knownIndexedRef(id: string): string | undefined {

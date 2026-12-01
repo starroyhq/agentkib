@@ -4,6 +4,7 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -17,8 +18,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
+import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { claudeReadStateProvider } from "../../../packages/backend/src/agents/claude/read-state-provider";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { Sql } from "../../../packages/backend/src/sql";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
@@ -28,6 +31,11 @@ import { conversationReadKey } from "../../../packages/backend/src/read-state-le
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import { WebAccessService } from "../electron/main/web/service";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, openSync: vi.fn(fs.openSync) };
+});
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -70,7 +78,12 @@ function fixture(native = true) {
   nativeDb
     .prepare("INSERT INTO threads VALUES(?,?,?,?,?,?)")
     .run(nativeId, file, workspace, "Fixture", "cli", 0);
-  const environment = { HOME: root, CODEX_HOME: home, PATH: bin };
+  const environment = {
+    HOME: root,
+    CODEX_HOME: home,
+    CLAUDE_CONFIG_DIR: path.join(root, "claude"),
+    PATH: bin,
+  };
   const store = new BackendStore(path.join(root, "backend.db"));
   cleanups.push(() => store.close());
   store.sql.run(
@@ -111,7 +124,7 @@ function fixture(native = true) {
   const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (method === "thread/read")
       return {
-        thread: { id: nativeId, cwd: workspace },
+        thread: { id: nativeId, cwd: workspace, path: file },
         readState: supported ? { revision, firstUnread } : null,
       };
     if (method === "thread/turns/list") return { data: [{ id: "old", status: "completed" }] };
@@ -125,7 +138,7 @@ function fixture(native = true) {
     }
     if (method === "thread/list")
       return {
-        data: [{ id: nativeId }],
+        data: [{ id: nativeId, cwd: workspace, path: file }],
         readStates: { [nativeId]: { revision, firstUnread } },
         nextCursor: null,
       };
@@ -165,6 +178,9 @@ function fixture(native = true) {
     makeOwner,
     request,
     sessions,
+    store,
+    nativeDb,
+    environment,
     changed,
     manualUnread: () => {
       revision = "manually-unread";
@@ -438,6 +454,137 @@ it.each(bridgeChanges)(
 );
 
 describe("conversation read-state coordination", () => {
+  it("locates twenty indexed Codex conversations with primary-key queries in a 6000-thread store", async () => {
+    const f = fixture();
+    const rows = new CodexSessions({ HOME: f.root, CODEX_HOME: f.home })
+      .list(f.workspace)
+      .sessions.map(({ session }) => session);
+    const ids = [f.nativeId];
+    const insert = f.nativeDb.prepare("INSERT INTO threads VALUES(?,?,?,?,?,?)");
+    f.nativeDb.exec("BEGIN");
+    for (let index = 1; index < 6000; index++) {
+      const nativeRef = randomUUID();
+      const file = path.join(f.home, "sessions", `${nativeRef}.jsonl`);
+      insert.run(nativeRef, file, f.workspace, "Fixture", "cli", 0);
+      if (index >= 20) continue;
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: nativeRef, cwd: f.workspace, source: "cli" },
+        }) + "\n",
+      );
+      ids.push(nativeRef);
+      rows.push({ ...rows[0]!, native_ref: nativeRef });
+    }
+    f.nativeDb.exec("COMMIT");
+    f.store.sessions.sync("workspace", "codex", rows);
+    const selected = ids.map((id) => f.store.sessions.id("codex", id));
+    const sql = vi.spyOn(Sql.prototype, "rows");
+    const hash = vi.spyOn(f.store.sessions, "id");
+    for (const id of selected) await f.sessions.resolve(id);
+    const queries = sql.mock.calls.filter(([query]) => /FROM threads(?: |$)/.test(query));
+    expect(queries).toHaveLength(20);
+    expect(queries.map(([query, id]) => [query.endsWith("WHERE id=?"), id])).toEqual(
+      ids.map((id) => [true, id]),
+    );
+    expect(hash.mock.calls.length).toBeLessThanOrEqual(40);
+  });
+
+  it("uses one Claude filename without opening unrelated transcripts and falls back for duplicates", async () => {
+    const f = fixture();
+    const claude = new ClaudeSessions(f.environment);
+    const nativeId = randomUUID();
+    const otherId = randomUUID();
+    const make = (directory: string, id: string) => {
+      const folder = path.join(claude.projects(), directory);
+      const file = path.join(folder, `${id}.jsonl`);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: "user",
+          cwd: f.workspace,
+          sessionId: id,
+          isSidechain: false,
+          message: { role: "user", content: "Prompt" },
+        }) + "\n",
+      );
+      return file;
+    };
+    const file = make("a", nativeId);
+    const other = make("a", otherId);
+    f.store.sessions.sync(
+      "workspace",
+      "claude-code",
+      claude.list(f.workspace).sessions.map(({ session }) => session),
+    );
+    const id = f.store.sessions.id("claude-code", nativeId);
+    const list = vi.spyOn(ClaudeSessions.prototype, "list");
+    vi.mocked(openSync).mockClear();
+    expect((await f.sessions.resolve(id)).transcript).toBe(file);
+    expect(list).not.toHaveBeenCalled();
+    expect(vi.mocked(openSync).mock.calls.some(([filename]) => filename === other)).toBe(false);
+
+    make("b", nativeId);
+    const expected = claude
+      .list(f.workspace)
+      .sessions.find(({ session }) => session.native_ref === nativeId);
+    list.mockClear();
+    expect((await f.sessions.resolve(id)).transcript).toBe(expected?.transcript);
+    expect(list).toHaveBeenCalledExactlyOnceWith(f.workspace);
+  });
+
+  it("does not open an unchanged Codex transcript again when the native receipt agrees", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const f = fixture();
+    const owner = f.makeOwner();
+    await owner.get(f.alias, "local");
+    f.changed.mockClear();
+    vi.mocked(openSync).mockClear();
+    const requests = f.request.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vi.mocked(openSync).mock.calls.some(([file]) => file === f.file)).toBe(false);
+    expect(f.request.mock.calls.slice(requests).map(([method]) => method)).toEqual(["thread/list"]);
+    expect(f.changed).not.toHaveBeenCalled();
+  });
+
+  it("observes just twenty catalog rows and gives the heartbeat a turn between sessions", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+    });
+    const f = fixture();
+    const owner = f.makeOwner();
+    let heartbeat = false;
+    const last = Promise.withResolvers<void>();
+    const rows = Array.from({ length: 3775 }, (_, id) => ({
+      id: String(id),
+      agent: "claude-code",
+    }));
+    const state: ConversationReadState = {
+      status: "unknown",
+      source: "agentkib",
+      freshness: "stale",
+      latestResult: null,
+      firstUnread: null,
+      version: null,
+    };
+    owner.project(rows, "local");
+    const get = vi.spyOn(owner, "get").mockImplementation(async (id) => {
+      if (id === "0") {
+        setTimeout(() => {
+          heartbeat = true;
+        }, 100);
+        setImmediate(() => vi.advanceTimersByTime(100));
+      } else expect(heartbeat).toBe(true);
+      if (id === "19") last.resolve();
+      return state;
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await last.promise;
+    expect(get.mock.calls.map(([id]) => id)).toEqual(rows.slice(0, 20).map(({ id }) => id));
+  });
+
   it("does not broadcast unchanged polling cycles but still detects native manual unread", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture(),
@@ -480,7 +627,15 @@ describe("conversation read-state coordination", () => {
     expect(f.request).not.toHaveBeenCalled();
 
     owner.touchCatalogObservation();
+    const ready = Promise.withResolvers<void>();
+    const realGet = ConversationReadStates.prototype.get.bind(owner);
+    getReadState.mockImplementation(async (...args) => {
+      const value = await realGet(...args);
+      ready.resolve();
+      return value;
+    });
     await vi.advanceTimersByTimeAsync(5_000);
+    await ready.promise;
     expect(getReadState.mock.calls).toEqual([[f.alias, "observer"]]);
     expect(f.request.mock.calls.some(([method]) => method === "thread/list")).toBe(true);
     expect(f.changed).toHaveBeenCalled();

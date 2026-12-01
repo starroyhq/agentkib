@@ -24,12 +24,17 @@ import {
 import { SessionReaders } from "./session-readers";
 import { sessionIdentity, type NativeSession, type SessionStore } from "./session-store";
 import type { DocumentOptions, SessionDocument } from "./session-model";
+import { CodexSessions } from "./agents/codex/codex-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
+import { observeReadHistory } from "./read-state-history";
+import { ReadStateLedger } from "./read-state-ledger";
 import { readCatalogCheckoutFacts } from "./git-checkouts";
 import { executeMcpCatalogRead } from "./mcp-read-worker-task";
 import { listNativeImportsAt } from "./session-native-imports";
+
+type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
 
 type Profile = CursorBridgeContext["profile"];
 type Source = {
@@ -79,6 +84,11 @@ type Tasks = DevinTasks & {
   "catalog-checkouts": [
     Parameters<typeof readCatalogCheckoutFacts>[0],
     ReturnType<typeof readCatalogCheckoutFacts>,
+  ];
+  "codex-indexed-ref-hints": [[home: string, salt: string], Map<string, string>];
+  "read-state-transcript": [
+    [dataDir: string, ...args: Tail<Parameters<typeof observeReadHistory>>],
+    ReturnType<typeof observeReadHistory>,
   ];
   "claude-catalog-transcripts": [
     Parameters<typeof catalogClaudeTranscripts>,
@@ -207,6 +217,16 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
     case "catalog-checkouts":
       value = readCatalogCheckoutFacts(input as Tasks["catalog-checkouts"][0]);
       break;
+    case "codex-indexed-ref-hints": {
+      const [home, salt] = input as Tasks["codex-indexed-ref-hints"][0];
+      value = new CodexSessions({ CODEX_HOME: home }).indexedRefHints(salt);
+      break;
+    }
+    case "read-state-transcript": {
+      const [dataDir, ...args] = input as Tasks["read-state-transcript"][0];
+      value = observeReadHistory(new ReadStateLedger(dataDir), ...args);
+      break;
+    }
     case "claude-catalog-transcripts":
       value = catalogClaudeTranscripts(...(input as Tasks["claude-catalog-transcripts"][0]));
       break;

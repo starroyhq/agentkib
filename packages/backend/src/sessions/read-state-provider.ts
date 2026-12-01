@@ -43,6 +43,7 @@ export interface NativeReadStateObserver {
   ): Promise<ConversationReadState>;
   revision(target: NativeReadStateTarget): string | null;
   pollPage(target: NativeReadStateTarget): Promise<void>;
+  keepUnchangedPoll?(target: NativeReadStateTarget): boolean;
   close(): Promise<void>;
 }
 

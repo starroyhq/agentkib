@@ -1,10 +1,10 @@
 # 项目 Agent
 
-Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。Antigravity 当前仅提供只读会话。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
+项目 Agent 当前公开支持 macOS 主机。符合条件的 Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，也可以由用户指派为 Worker。Devin 的两种角色仍待用真实账号完成验收。Antigravity 提供只读会话。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
 
 2026-11-15 用真实登录做了端到端验收（Claude Code 2.1.323 的 Haiku 5.5、Codex 0.167.0 的 gpt-6-luna 分别作项目 Agent，Worker 都是 gpt-6-luna），记录见 [`qa/project-agent-acceptance-2026-11-15.md`](../../qa/project-agent-acceptance-2026-11-15.md)。
 
-用户继续在 AgentKib 的桌面、Web 或手机上（终端里的项目 Agent 也可以直接在终端里）和项目 Agent 对话。Worker 的审批和提问照常进入“等待你”，默认由用户处理；用户可以允许项目 Agent 替自己决定其中一部分（见“代批和代答”）。
+用户可在桌面、配对 Web 或手机上，按当前执行能力和设备授权与项目 Agent 对话。终端里的项目 Agent 也可直接在终端里继续。Worker 的审批和提问默认由用户处理，可对支持的请求开启代批和代答。Claude Code 原终端中的审批和提问仍在原终端处理。[远程访问与终端操作](../remote/phone-access.md)
 
 终端 Claude Code 项目 Agent 退出后，如果仍有 Worker 在运行或有汇报待送，且委派没有暂停，AgentKib 在核实没有其他程序占用同一会话、待核对的操作和汇报均已确认后自动接管。会话、委派和待送汇报一并保留，接管可在会话活动中查看。
 

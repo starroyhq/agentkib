@@ -5343,6 +5343,10 @@ export class ClaudeManagedReadOwner {
     }
   }
 
+  publishLiveState(id: string, live: Record<string, unknown>): void {
+    publishClaudeLive(this.#publishConversationEvent, id, () => live);
+  }
+
   async live(id: string, controls = false, freshOwnership = false) {
     const checking = this.#reconciliation.current(id, controls);
     if (checking && !this.#starting.has(id) && !this.#runners.get(id)?.hasWorker) return checking;

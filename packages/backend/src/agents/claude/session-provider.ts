@@ -24,6 +24,7 @@ import {
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
+import { claudeTakeoverPending } from "./claude-takeover-revision";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
@@ -134,6 +135,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   #adoptOpenedWorker({ sessionId, workspaceId, stillAssigned }: OpenedWorker) {
     const pending = this.#openedWorkerAdoptions.get(sessionId);
     if (pending) return pending;
+    let refused = false;
     const adoption = this.managed
       .adoptExitedTerminal(
         sessionId,
@@ -145,6 +147,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           this.bridge.workspaceOf(sessionId) === workspaceId &&
           stillAssigned(),
         (reason, observed) => {
+          refused = true;
           const opened = this.#openedWorker;
           // A refusal while a live lease owns the session becomes stale when it disconnects.
           if (
@@ -162,9 +165,22 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           }
         },
       )
+      .then(async (adopted) => {
+        if (refused && !adopted)
+          await this.#publishSendAfterRefusedTakeover(sessionId).catch(() => undefined);
+        return adopted;
+      })
       .finally(() => this.#openedWorkerAdoptions.delete(sessionId));
     this.#openedWorkerAdoptions.set(sessionId, adoption);
     return adoption;
+  }
+
+  async #publishSendAfterRefusedTakeover(sessionId: string) {
+    if (!this.bridge.handles(sessionId) || this.executionSource(sessionId)) return;
+    // The managed pending projection has ended. Re-read through the same route as the composer.
+    const live = await this.live(sessionId, true);
+    if (live && typeof live === "object" && !this.executionSource(sessionId))
+      this.managed.publishLiveState(sessionId, live as Record<string, unknown>);
   }
 
   async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {
@@ -366,9 +382,16 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           // A rejected automatic takeover does not disable the explicit action.
           const automaticReason =
             source === null ? this.#openedWorkerRefusal(sessionId, handover) : undefined;
+          const opened = this.#openedWorker;
+          const awaitingAutomaticTakeover =
+            source === null &&
+            flag.available &&
+            opened?.sessionId === sessionId &&
+            opened.workspaceId === handover.target.workspaceId &&
+            opened.stillAssigned() &&
+            !automaticReason;
           return {
-            ...live,
-            ...(source === null && flag.available && { sendEnabled: false }),
+            ...(awaitingAutomaticTakeover ? claudeTakeoverPending(live) : live),
             terminalHandover: { ...flag, ...(automaticReason && { automaticReason }) },
           };
         }

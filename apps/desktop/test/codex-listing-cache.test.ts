@@ -6,11 +6,14 @@ import {
   mkdtempSync,
   openSync,
   realpathSync,
+  renameSync,
+  symlinkSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
@@ -38,20 +41,25 @@ beforeEach(() => vi.clearAllMocks());
 const id = (n: number) => `${n.toString(16).padStart(8, "0")}-bbbb-4ccc-8ddd-eeeeeeeeeeee`;
 
 /** A state database with [count] threads; ids from 1, each with its own rollout. */
-function fixture(count: number, options: { parent?: (n: number) => string | null } = {}) {
+function fixture(
+  count: number,
+  options: { parent?: (n: number) => string | null; rolloutSubdirectory?: boolean } = {},
+) {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-codex-listing-"));
   roots.push(root);
   const home = path.join(root, "home"),
     codexHome = path.join(home, ".codex"),
     workspace = path.join(root, "workspace");
-  for (const directory of [codexHome, workspace]) mkdirSync(directory, { recursive: true });
+  const rolloutDir = options.rolloutSubdirectory ? path.join(codexHome, "rollouts") : codexHome;
+  for (const directory of [codexHome, workspace, rolloutDir])
+    mkdirSync(directory, { recursive: true });
   const db = new DatabaseSync(path.join(codexHome, "state_1.sqlite"));
   db.exec(
     "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, source TEXT, thread_source TEXT, parent_thread_id TEXT, forked_from_id TEXT)",
   );
   const transcripts: string[] = [];
   for (let n = 1; n <= count; n++) {
-    const transcript = path.join(codexHome, `${id(n)}.jsonl`);
+    const transcript = path.join(rolloutDir, `${id(n)}.jsonl`);
     const parent = options.parent?.(n) ?? null;
     // No source column value: the listing reads each header to classify it.
     writeFileSync(
@@ -119,6 +127,51 @@ describe("Codex listing cache", () => {
       expect(availability()).toBe("readable");
     },
   );
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "does not reuse a successful or failed listing across parent permissions",
+    () => {
+      const { reader, transcripts } = fixture(1, { rolloutSubdirectory: true });
+      const file = transcripts[0]!;
+      const parent = path.dirname(file);
+      const availability = () => reader.list(null).sessions[0]!.session.availability;
+      expect(availability()).toBe("readable");
+      chmodSync(parent, 0o600);
+      try {
+        expect(availability()).toBe("metadata-only");
+      } finally {
+        chmodSync(parent, 0o700);
+      }
+      expect(availability()).toBe("readable");
+    },
+  );
+
+  it("tracks rollout replacement, compression and a changed symlink target", () => {
+    const { reader, transcripts, workspace } = fixture(1);
+    const file = transcripts[0]!;
+    const origin = () => reader.list(null).sessions[0]!.session.origin;
+    const header = (source: string) =>
+      JSON.stringify({ type: "session_meta", payload: { id: id(1), cwd: workspace, source } }) +
+      "\n";
+    expect(origin()).toBe("interactive");
+    const replacement = file + ".new";
+    writeFileSync(replacement, header("exec"));
+    renameSync(replacement, file);
+    expect(origin()).toBe("execution");
+
+    const compressed = file + ".zst";
+    writeFileSync(compressed, zstdCompressSync(Buffer.from(header("cli"))));
+    rmSync(file);
+    expect(origin()).toBe("interactive");
+    writeFileSync(file, header("exec"));
+    expect(origin()).toBe("execution");
+
+    renameSync(file, replacement);
+    symlinkSync(replacement, file);
+    expect(reader.list(null).sessions[0]!.session.availability).toBe("metadata-only");
+    writeFileSync(replacement, header("cli"));
+    expect(reader.list(null).sessions[0]!.session.availability).toBe("metadata-only");
+  });
 
   it("filters children by parent before resolving any unrelated path", () => {
     const parent = id(1);

@@ -1,4 +1,5 @@
 import {
+  accessSync,
   closeSync,
   constants,
   fstatSync,
@@ -163,8 +164,9 @@ function regularOpen(value: string): number {
 }
 /**
  * Listing results for unchanged rollouts, keyed by path and checked against the file identity
- * (`dev:ino:size:mtimeNs:ctimeNs`) from one lstat: a hit opens nothing. Writing, replacing or
- * chmod-ing a rollout changes that identity. Only the listing's header() and readable() use it;
+ * (`dev:ino:birthtimeNs:size:mtimeNs:ctimeNs`): a hit opens nothing. An access check also
+ * detects permission changes on parent directories that do not change the file identity. Only
+ * the listing's header() and readable() use it;
  * the control and identity checks (verifiedControlIds, verifiedIndexedIdentities,
  * verifiedControlDirectories, historicalSettings) keep reading the file every time.
  */
@@ -197,10 +199,17 @@ function cachedListing<T>(
   // Most recently used last, so a large catalog keeps what each listing touches.
   cache.delete(value);
   if (hit?.identity === identity) {
+    try {
+      accessSync(value, constants.R_OK);
+    } catch {
+      return missing;
+    }
     cache.set(value, hit);
     return hit.value;
   }
   const result = read();
+  // A failed open may recover without a change to the file (e.g. parent permissions).
+  if (result === missing || listingIdentity(value) !== identity) return result;
   if (cache.size >= LISTING_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
   cache.set(value, { identity, value: result });
   return result;
@@ -261,7 +270,7 @@ function headerPayload(value: string, limit: number): Record<string, unknown> | 
 }
 
 function rolloutIdentity(metadata: BigIntStats) {
-  return `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+  return `${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
 }
 
 function openedHeaderPayload(fd: number, value: string, limit: number) {
@@ -703,6 +712,8 @@ export class CodexSessions {
         ? [...normalizedIds(selection.nativeRefs)]
         : undefined;
     if (ids?.length === 0) return { sessions: [], incomplete: false };
+    const targeted =
+      selection.nativeRef !== undefined || ids !== undefined || !!selection.matchesScope;
     const acrossScopes = ids !== undefined && workspace === null && !!selection.matchesScope;
     const ownership = new CodexSessionOwnership(home, this.environment);
     const workspaceIdentity = workspace === null ? null : pathIdentity(workspace);
@@ -770,10 +781,14 @@ export class CodexSessions {
         )
           continue;
         const cwd = String(row.k2);
-        const collection = ownership.collection(nativeRef, cwd, row.k14);
+        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted);
         if (
           workspaceIdentity !== null &&
-          (collection !== null || !withinIdentity(ownership.identity(cwd), workspaceIdentity))
+          (collection !== null ||
+            !withinIdentity(
+              targeted ? pathIdentity(cwd) : ownership.identity(cwd),
+              workspaceIdentity,
+            ))
         )
           continue;
         if (selection.collection && collection !== selection.collection) continue;

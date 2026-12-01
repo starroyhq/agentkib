@@ -600,9 +600,7 @@ export class TypeScriptBackend {
             const rows = await this.#sessionIndex!.read(workspaceId);
             currentTask()?.checkpoint();
             const projected = await this.#withIndexedPins(rows);
-            return readerScope
-              ? readStates.project(projected, readerScope, workspaceId)
-              : projected;
+            return readStates.project(projected, readerScope, workspaceId);
           },
           { key: workspaceSessionsReadKey, until: "start" },
         ),

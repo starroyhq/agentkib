@@ -582,7 +582,12 @@ export class ConversationReadStates {
   }
 
   /** Does not await N native processes on a catalog request; the observer visits bounded pages. */
-  project<T>(rows: T[], scope: string, observationSource: string | null = "catalog"): T[] {
+  project<T>(
+    rows: T[],
+    scope: string | undefined,
+    observationSource: string | null = "catalog",
+  ): T[] {
+    if (!scope) return rows;
     const fallbackKeys = new Map<string, boolean>();
     const executables = new Map<ReadStateProvider, string | null>();
     const catalog: Record<string, unknown>[] = [];

@@ -186,7 +186,9 @@ describe("desktop notification settings", () => {
 
     const switches = screen.getAllByRole("switch").map((element) => {
       const labelledBy = element.getAttribute("aria-labelledby");
-      return labelledBy ? document.getElementById(labelledBy)?.textContent : null;
+      return labelledBy
+        ? document.getElementById(labelledBy)?.textContent
+        : element.getAttribute("aria-label");
     });
     expect(switches).toEqual([
       "Allow desktop notifications",

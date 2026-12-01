@@ -18,7 +18,7 @@ const en = {
   unreachable: "Nothing is answering on port {port} on this computer.",
   reserved: "This port belongs to AgentKib itself.",
   blocked: "Browsers do not open web pages on this port.",
-  denied: "Web preview needs full control for this browser.",
+  denied: "Web preview needs full control.",
   failed: "Unable to open the preview. Try again.",
 };
 type Copy = typeof en;
@@ -40,7 +40,7 @@ const zh: Copy = {
   unreachable: "这台电脑上的端口 {port} 没有响应。",
   reserved: "这个端口是 AgentKib 自己在用的。",
   blocked: "浏览器不会在这个端口上打开网页。",
-  denied: "网页预览需要这个浏览器有完整控制权限。",
+  denied: "网页预览需要完整控制权限。",
   failed: "无法打开预览，请重试。",
 };
 const tw: Copy = {
@@ -61,7 +61,7 @@ const tw: Copy = {
   unreachable: "這台電腦上的連接埠 {port} 沒有回應。",
   reserved: "這個連接埠是 AgentKib 自己在用的。",
   blocked: "瀏覽器不會在這個連接埠上開啟網頁。",
-  denied: "網頁預覽需要這個瀏覽器有完整控制權限。",
+  denied: "網頁預覽需要完整控制權限。",
   failed: "無法開啟預覽，請重試。",
 };
 const ja: Copy = {
@@ -82,7 +82,7 @@ const ja: Copy = {
   unreachable: "このコンピューターのポート {port} が応答しません。",
   reserved: "このポートは AgentKib 自身が使っています。",
   blocked: "このポートではブラウザーが Web ページを開きません。",
-  denied: "Web プレビューには、このブラウザーのフルコントロール権限が必要です。",
+  denied: "Web プレビューにはフルコントロール権限が必要です。",
   failed: "プレビューを開けません。再試行してください。",
 };
 export function livePreviewCopy(locale: string, surface: SessionSurface = "desktop"): Copy {

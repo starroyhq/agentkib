@@ -270,10 +270,28 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         const live = await this.managed.live(sessionId, false);
         return { ...live, ...this.managed.workerObservation(sessionId, live.turnId) };
       }
-      if (!this.managed.automaticReconciliationNeeded(sessionId))
-        return { status: "idle", ...state, usageLimit: usageLimit() };
+      if (!this.managed.automaticReconciliationNeeded(sessionId)) {
+        const check = this.managed.recheckWorkerInstallation();
+        if (!check) return { status: "idle", ...state, usageLimit: usageLimit() };
+        await check;
+        if (this.executionSource(sessionId) === "agentkib") {
+          const latest = this.managed.catalogContinuation(sessionId);
+          if (latest?.status !== "running")
+            return {
+              status: "idle",
+              ...latest,
+              usageLimit: usageLimit(),
+              ...(latest?.reason === "claude-cli-unavailable" && {
+                cliUnavailableSample: this.managed.workerCliUnavailableSample() ?? null,
+              }),
+            };
+        }
+      }
     }
-    return (await this.native({ operation: "live", sessionId })) as Record<string, unknown>;
+    const live = (await this.native({ operation: "live", sessionId })) as Record<string, unknown>;
+    return live.reason === "claude-cli-unavailable"
+      ? { ...live, cliUnavailableSample: this.managed.workerCliUnavailableSample() ?? null }
+      : live;
   }
 
   #legacyRoute(operation: string, run: NativeRequest): NativeRequest {

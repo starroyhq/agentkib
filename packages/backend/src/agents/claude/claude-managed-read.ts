@@ -188,9 +188,8 @@ import {
 } from "./claude-send-admission";
 import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
-  readClaudeInstallation,
+  ClaudeInstallationObserver,
   supportsClaudeVersion,
-  type ClaudeInstallation,
 } from "./claude-version";
 import {
   REMOTE_ERROR_CODES,
@@ -383,7 +382,7 @@ type ClaudeManagedOperationScope = {
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
-  #version?: { at: number; value: string | null; installation: ClaudeInstallation };
+  #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
   #runners = new Map<string, ClaudeManagedRunnerProcess>();
   // A worker's acknowledged selection can lag the durable selection while a turn runs.
@@ -4923,12 +4922,17 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  async #installationVersion(): Promise<string | null> {
-    if (this.#version && Date.now() - this.#version.at < 30_000) return this.#version.value;
-    const installation = await readClaudeInstallation(this.commands, this.environment);
-    const value = installation.reason === null ? installation.version : null;
-    this.#version = { at: Date.now(), value, installation };
-    return value;
+  #installationVersion(): Promise<string | null> {
+    return this.#installation.read(this.commands, this.environment);
+  }
+  get #version() {
+    return this.#installation.current;
+  }
+  workerCliUnavailableSample() {
+    return this.#installation.unavailableSample;
+  }
+  recheckWorkerInstallation() {
+    return this.#installation.recheck(this.commands, this.environment);
   }
 
   /** The Claude Code CLI managed sessions run, or why there is none. */

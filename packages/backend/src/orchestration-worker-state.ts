@@ -1,3 +1,4 @@
+import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import type { UsageLimitView } from "./usage-limit";
 
 export const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -190,6 +191,50 @@ export const ACCESS_REASONS = new Set([
   "dsh-session-controller-unavailable",
   "dsh-version-unsupported",
 ]);
+
+const OFFLINE_GRACE_MS = 60_000;
+
+export type WorkerOutage = {
+  since: number;
+  reason: string;
+  userOnly: boolean;
+  reported: boolean;
+  firstCliProbe?: number;
+};
+
+function awakeElapsed(start: number, end: number): number {
+  const suspended = localRuntimeSuspendedMs(start) - localRuntimeSuspendedMs(end);
+  return end - start - suspended;
+}
+
+export function observeWorkerOutage(
+  live: Record<string, unknown> | null,
+  previous: WorkerOutage | undefined,
+  now: number,
+  terminal: boolean,
+): WorkerOutage | null {
+  const offline = offlineState(live);
+  if (!offline) return null;
+  const since = previous?.since ?? now;
+  let firstCliProbe: number | undefined;
+  let confirmed = awakeElapsed(since, now) > OFFLINE_GRACE_MS;
+  if (offline.reason === "claude-cli-unavailable") {
+    const sample = live?.cliUnavailableSample;
+    if (typeof sample === "number" && Number.isFinite(sample) && sample <= now) {
+      firstCliProbe = previous?.firstCliProbe ?? sample;
+      confirmed = awakeElapsed(firstCliProbe, sample) > OFFLINE_GRACE_MS;
+    } else {
+      confirmed = false;
+    }
+  }
+  return {
+    since,
+    ...offline,
+    userOnly: offline.userOnly || terminal || previous?.userOnly === true,
+    reported: previous?.reported === true || confirmed,
+    firstCliProbe,
+  };
+}
 
 export function offlineState(
   live: Record<string, unknown> | null,

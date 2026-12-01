@@ -11,6 +11,7 @@ export interface CommandOutput {
   truncated: boolean;
   exitCode: number | null;
 }
+export class CommandTimeoutError extends Error {}
 /** Drain both pipes without retaining unbounded output, and supervise the whole process group. */
 export class Commands {
   #running = new Set<ChildProcess>();
@@ -133,7 +134,7 @@ export class Commands {
           return;
         }
         if (expired) {
-          reject(new Error(`${program} command timed out`));
+          reject(new CommandTimeoutError(`${program} command timed out`));
           return;
         }
         const error = [...Buffer.concat(errors).toString("utf8").trim()].slice(0, 500).join("");

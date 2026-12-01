@@ -147,6 +147,8 @@ import {
   reasonCode,
   ACCESS_REASONS,
   offlineState,
+  observeWorkerOutage,
+  type WorkerOutage as Offline,
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
@@ -296,7 +298,6 @@ const CATCH_UP_MS = 20_000;
 const CATCH_UP_GRACE_MS = 15_000;
 /** A fresh end keeps its normal report through the first scheduled catch-up that can see it. */
 const FRESH_END_MS = CATCH_UP_GRACE_MS + CATCH_UP_MS;
-const OFFLINE_GRACE_MS = 60_000;
 /** The default 10-minute silence threshold gives commands one hour before a note. */
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
@@ -330,7 +331,6 @@ const text = (value: unknown) => ({ text: JSON.stringify(value) });
 const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
   JSON.stringify([[...(scope.approvals ?? [])].sort(), scope.answers === true]);
 
-type Offline = { since: number; reason: string; userOnly: boolean; reported: boolean };
 type Progress = { turnId: string; signal: string; since: number; notice?: LaneReport };
 type WorkerObservation = {
   lane: Lane;
@@ -1355,18 +1355,12 @@ export class OrchestrationService {
         });
     };
 
-    const offline = offlineState(live);
     const lastOffline = before ? before.offline : this.#recordedOutage(lane);
+    const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
-      const since = lastOffline?.since ?? now;
-      const reported = lastOffline?.reported === true || now - since > OFFLINE_GRACE_MS;
-      watch.offline = {
-        since,
-        ...offline,
-        userOnly: offline.userOnly || watch.terminal || lastOffline?.userOnly === true,
-        reported,
-      };
-      if (reported && !lastOffline?.reported)
+      const { since } = offline;
+      watch.offline = offline;
+      if (offline.reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
           `offline for ${elapsed(now - since)} (${offline.reason}).${

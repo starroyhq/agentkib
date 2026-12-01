@@ -1484,6 +1484,50 @@ describe("Project Agent supervision", () => {
     expect(orchestration.roles().get(WORKER)).not.toHaveProperty("requiresUser");
   });
 
+  it("requires two definitive Claude installation failures separated by awake time", async () => {
+    const { delivered, lives, tick } = await supervised({ agent: "claude-code" });
+    const unavailable = (offset: number | null) => {
+      lives.set(WORKER, {
+        status: "unsupported",
+        executionMode: "claude-managed",
+        reason: "claude-cli-unavailable",
+        cliUnavailableSample: offset === null ? null : now + offset,
+      });
+    };
+    unavailable(null);
+    await tick(0);
+    await tick(70_000);
+    expect(delivered).toEqual([]);
+    unavailable(80_000);
+    await tick(80_000);
+    await tick(155_000);
+    expect(delivered).toEqual([]);
+    const sleepStarted = now + 150_000;
+    const sleepEnded = now + 220_000;
+    sleep.suspendedMs = (since) => Math.max(0, sleepEnded - Math.max(since, sleepStarted));
+    cleanups.push(() => {
+      sleep.suspendedMs = () => 0;
+    });
+    // Restart the confirmation period after a transient result.
+    unavailable(null);
+    await tick(230_000);
+    unavailable(235_000);
+    await tick(235_000);
+    const laterSleepStarted = now + 250_000;
+    const laterSleepEnded = now + 320_000;
+    sleep.suspendedMs = (since) =>
+      Math.max(0, laterSleepEnded - Math.max(since, laterSleepStarted));
+    unavailable(325_000);
+    await tick(325_000);
+    await tick(340_000);
+    expect(delivered).toEqual([]);
+    unavailable(375_001);
+    await tick(375_001);
+    await tick(396_000);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain("(claude-cli-unavailable). Requires user action");
+  });
+
   it("reports unavailable live reads and leaves an event gap on a connected terminal alone", async () => {
     let disconnected = true;
     const { delivered, tick } = await supervised({

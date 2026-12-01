@@ -4625,6 +4625,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       };
       const beforeDispatch = () => {
         assertDispatchable();
+        if (method === "thread/queue/add")
+          this.#usageLimits.assertQueueAdmission(request.sessionId, dispatchRunner.session);
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
@@ -5820,6 +5822,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
     const captureRunner = (session: CodexAppServerSession) => {
       if (startingRunner) return;
+      this.#usageLimits.trackRunnerAccount(session);
       // A Project Agent's turns without the person count toward its limit, and one that leads
       // only later is followed from now on.
       const ownTurns = new CodexLeadTurns(this.host.dataDir, record.id, () => state.nativeId);

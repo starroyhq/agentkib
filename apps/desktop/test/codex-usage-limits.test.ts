@@ -191,6 +191,9 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     const { limits, hit, live, publishLimit } = await fixture();
     const resolveQuota = hit("first");
     expect(limits.isLimited("session")).toBe(true);
+    expect(() => limits.assertQueueAdmission("session", { request: vi.fn() })).toThrow(
+      "worker-usage-limited",
+    );
     expect(live()).toMatchObject({ usageLimit: null });
     await expect(limits.refreshWorker("session")).resolves.toBe(false);
     expect(publishLimit).not.toHaveBeenCalled();

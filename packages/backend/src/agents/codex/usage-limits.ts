@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { z } from "zod";
 import {
   claimManagedCommand,
@@ -91,6 +92,7 @@ export class CodexUsageLimits {
   #refreshing?: { result: Promise<boolean>; workers: Set<string> };
   #resumeSpacing = new UsageLimitResumeSpacing();
   #restored = false;
+  #runnerCredentials = new WeakMap<Pick<CodexAppServerSession, "request">, string>();
   #checkRestoredAccount = false;
 
   constructor(private readonly dependencies: CodexUsageLimitDependencies) {}
@@ -195,6 +197,18 @@ export class CodexUsageLimits {
     this.#restore();
     const held = this.#limits.get(sessionId);
     return !!held && !held.continuing;
+  }
+
+  trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
+    const version = this.#credentials();
+    if (version !== undefined) this.#runnerCredentials.set(session, version);
+  }
+
+  assertQueueAdmission(sessionId: string, session: Pick<CodexAppServerSession, "request">): void {
+    if (this.isLimited(sessionId)) throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
+    const startedWith = this.#runnerCredentials.get(session);
+    if (startedWith !== undefined && startedWith !== this.#credentials())
+      throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
   }
 
   #credentials(): string | undefined {

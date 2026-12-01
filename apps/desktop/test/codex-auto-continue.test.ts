@@ -7435,6 +7435,26 @@ describe("Codex Desktop follow", () => {
 });
 
 describe("a managed Codex turn that meets the usage limit", () => {
+  it("rejects new native queue entries after the runner's login changes and leaves old entries alone", async () => {
+    const f = fixture();
+    const auth = path.join(f.home, "auth.json");
+    writeFileSync(auth, "synthetic original login");
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const enqueue = async () => f.sendWithState(await f.live(), { operation: "queue-add" });
+    expect(await enqueue()).toMatchObject({ accepted: true });
+    writeFileSync(auth, "synthetic replacement login");
+    expect(await enqueue()).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      error: "account_unavailable",
+    });
+    expect(
+      f.methods.filter(
+        (method) => method.startsWith("thread/queue/") && method !== "thread/queue/list",
+      ),
+    ).toEqual(["thread/queue/add"]);
+  });
+
   // Codex 0.167.0's own shapes: the final `error` and the failed turn carry
   // `codexErrorInfo: "usageLimitExceeded"` and no reset time; `account/rateLimits/read` has the
   // account's windows, `resetsAt` in seconds.

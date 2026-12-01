@@ -836,6 +836,13 @@ describe("direct send draft", () => {
       executionLocation: "agentkib",
       model: "haiku",
     });
+    const readAccess = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => {
+      const access = await readAccess(...args);
+      return access.device
+        ? { ...access, device: { ...access.device, attachments: true } }
+        : access;
+    });
     vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
       sessionId,
       executionMode: "claude-managed",

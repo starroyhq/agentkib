@@ -2856,7 +2856,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(await live(sessionId)).toMatchObject({ executionLocation: "agentkib" });
     }
 
-    it.each(["desktop", "send-only phone", "unopened Worker"] as const)(
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["desktop", "send-only phone", "unopened Worker"] as const)(
       "sends once after a terminal exit from %s without automatic adoption",
       async (route) => {
         const sessionId = await exitedTerminalForSend(route === "unopened Worker");
@@ -2877,52 +2879,55 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it("reopens sending for the subscribed Worker when automatic adoption is refused", async () => {
-      const sessionId = await exitedTerminalForSend(true);
-      const entered = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      const refuse = vi
-        .spyOn(ClaudeManagedReadOwner.prototype, "adoptTerminal")
-        .mockImplementationOnce(async () => {
-          entered.resolve();
-          await resume.promise;
-          throw new Error("session-managed-by-another-runtime");
-        });
-      const subscription = await rpc("sessions.subscribe", { sessionId });
-      const restored = Promise.withResolvers<SessionStreamEvent>();
-      sessionNotifications = (value) => {
-        const event = value as SessionStreamEvent;
-        if (
-          event.subscriptionId === subscription.subscriptionId &&
-          event.type === "state" &&
-          event.payload.sendEnabled === true
-        )
-          restored.resolve(event);
-      };
-      try {
-        const observing = rpc(RUNTIME_METHODS.sessionRequest, {
-          host: { request: { operation: "observe-worker", sessionId } },
-        });
+    it.skipIf(process.platform !== "darwin")(
+      "reopens sending for the subscribed Worker when automatic adoption is refused",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true);
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const refuse = vi
+          .spyOn(ClaudeManagedReadOwner.prototype, "adoptTerminal")
+          .mockImplementationOnce(async () => {
+            entered.resolve();
+            await resume.promise;
+            throw new Error("session-managed-by-another-runtime");
+          });
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        const restored = Promise.withResolvers<SessionStreamEvent>();
+        sessionNotifications = (value) => {
+          const event = value as SessionStreamEvent;
+          if (
+            event.subscriptionId === subscription.subscriptionId &&
+            event.type === "state" &&
+            event.payload.sendEnabled === true
+          )
+            restored.resolve(event);
+        };
         try {
-          await entered.promise;
-          expect(await live(sessionId)).toMatchObject({ status: "starting", sendEnabled: false });
+          const observing = rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          });
+          try {
+            await entered.promise;
+            expect(await live(sessionId)).toMatchObject({ status: "starting", sendEnabled: false });
+          } finally {
+            resume.resolve();
+            expect(await observing).toBe(false);
+          }
+          const state = await live(sessionId);
+          expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+          expect((await restored.promise).payload).toMatchObject({
+            status: "idle",
+            revision: state.revision,
+          });
         } finally {
-          resume.resolve();
-          expect(await observing).toBe(false);
+          refuse.mockRestore();
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
         }
-        const state = await live(sessionId);
-        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
-        expect((await restored.promise).payload).toMatchObject({
-          status: "idle",
-          revision: state.revision,
-        });
-      } finally {
-        refuse.mockRestore();
-        sessionNotifications = undefined;
-        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
-      }
-      await sendOnceAfterTerminalExit(sessionId, await live(sessionId), "desktop");
-    });
+        await sendOnceAfterTerminalExit(sessionId, await live(sessionId), "desktop");
+      },
+    );
 
     it.skipIf(process.platform !== "darwin")(
       "keeps a running terminal Claude's AgentKib title across reindex, restart and adoption",

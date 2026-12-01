@@ -80,11 +80,17 @@ export async function* completeClaudeTail(
         block.length - filled,
         start + filled,
       );
-      if (!bytesRead) return;
+      if (!bytesRead) {
+        if (checkBudget) throw new Error("Incomplete Claude model evidence read");
+        return;
+      }
       filled += bytesRead;
     }
     // An unfinished newer prompt could otherwise make an older completion look current.
-    if (end === size && block.at(-1) !== 10) return;
+    if (end === size && block.at(-1) !== 10) {
+      if (checkBudget) throw new Error("Incomplete Claude model evidence row");
+      return;
+    }
     let boundary = block.length;
     while (boundary > 0) {
       checkBudget?.();
@@ -262,22 +268,29 @@ async function latestTurn(
 export async function readVerifiedClaudeTail<T>(
   transcript: string,
   read: (log: SessionLogSnapshot, version: BigIntStats) => Promise<T | undefined>,
+  checkBudget?: () => void,
 ): Promise<T | undefined> {
   try {
     const log = await openSessionLog(transcript);
     try {
+      checkBudget?.();
       const before = await log.stat({ bigint: true });
+      checkBudget?.();
       if (before.size > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
       const result = await read(log, before);
+      checkBudget?.();
       if (result === undefined) return undefined;
       const after = await log.stat({ bigint: true });
+      checkBudget?.();
       const current = await lstat(transcript, { bigint: true });
+      checkBudget?.();
       if (
         !sameClaudeTranscript(before, after) ||
         !sameClaudeTranscript(before, current) ||
         (await isReparseOrSymlinkAsync(transcript, current))
       )
         return undefined;
+      checkBudget?.();
       return result;
     } finally {
       await log.close();
@@ -404,42 +417,50 @@ type ClaudeModelRead<T> = (
   checkBudget: () => void,
 ) => Promise<T | undefined>;
 
-async function readClaudeModelBeforeDeadline<T>(transcript: string, readProof: ClaudeModelRead<T>) {
+export async function withClaudeModelReadDeadline<T>(
+  read: (checkBudget: () => void) => Promise<T>,
+): Promise<T | undefined> {
   const deadline = performance.now() + CLAUDE_MODEL_LOOKBACK_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
   const checkBudget = () => {
-    if (performance.now() >= deadline) throw new Error("Claude model evidence read deadline");
+    if (expired || performance.now() >= deadline)
+      throw new Error("Claude model evidence read deadline");
   };
-  // Equal-size rewrites can share timestamps. Read fresh evidence before inheriting settings.
-  const read = readVerifiedClaudeTail(transcript, (log, version) =>
-    readProof(log, version, checkBudget),
-  );
   try {
     return await Promise.race([
-      read.then((proof) => (performance.now() < deadline ? proof : undefined)),
       new Promise<undefined>((resolve) => {
-        timer = setTimeout(resolve, CLAUDE_MODEL_LOOKBACK_MS, undefined);
+        timer = setTimeout(() => {
+          expired = true;
+          resolve(undefined);
+        }, CLAUDE_MODEL_LOOKBACK_MS);
       }),
+      read(checkBudget).then((proof) => (performance.now() < deadline ? proof : undefined)),
     ]);
   } finally {
+    expired = true;
     clearTimeout(timer);
   }
 }
 
 /** The actual model of the last complete main-thread response in a stable native transcript. */
 export function readClaudeTerminalMainModel(transcript: string, nativeId: string) {
-  return readClaudeModelBeforeDeadline(transcript, (log, version, checkBudget) => {
-    const size = Number(version.size);
-    return latestMainModel(
-      completeClaudeTail(log, size, {
-        maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
-        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
-        checkBudget,
-      }),
-      nativeId,
-      size <= MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
-    );
-  });
+  return withClaudeModelReadDeadline((checkBudget) =>
+    readVerifiedClaudeTail(
+      transcript,
+      (log, version) =>
+        latestMainModel(
+          completeClaudeTail(log, Number(version.size), {
+            maxBytes: MAX_CLAUDE_MODEL_LOOKBACK_BYTES,
+            maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+            checkBudget,
+          }),
+          nativeId,
+          version.size <= BigInt(MAX_CLAUDE_MODEL_LOOKBACK_BYTES),
+        ),
+      checkBudget,
+    ),
+  );
 }
 
 /** A final native SDK reply tied to the latest main-thread prompt and this file generation. */
@@ -452,25 +473,42 @@ export function readClaudeManagedCompletion(transcript: string, nativeId: string
   });
 }
 
-/** The actual model of the successful native SDK answer linked to this exact input. */
-export function readClaudeManagedCompletionModel(
+/** A stable read can rule out a model; unavailable or changed bytes return undefined. */
+export function verifyClaudeManagedCompletionModel(
   transcript: string,
   nativeId: string,
   turnId: string,
+  checkBudget: () => void,
   verifyIdentity?: ClaudeModelRead<boolean>,
 ) {
-  return readClaudeModelBeforeDeadline(transcript, async (log, version, checkBudget) => {
-    if (verifyIdentity && !(await verifyIdentity(log, version, checkBudget))) return;
-    const turn = await latestTurn(
-      completeClaudeTail(log, Number(version.size), {
-        maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
-        checkBudget,
-      }),
-      nativeId,
-      { managed: true, readModel: true },
-    );
-    if (turn?.model && turn.promptId === turnId) return { model: turn.model, version };
-  });
+  return readVerifiedClaudeTail(
+    transcript,
+    async (log, version) => {
+      if (verifyIdentity && !(await verifyIdentity(log, version, checkBudget))) return;
+      const turn = await latestTurn(
+        completeClaudeTail(log, Number(version.size), {
+          maxLineBytes: MAX_CLAUDE_MODEL_RECORD_BYTES,
+          checkBudget,
+        }),
+        nativeId,
+        { managed: true, readModel: true },
+      );
+      return { version, model: turn?.promptId === turnId ? turn.model : undefined };
+    },
+    checkBudget,
+  );
+}
+
+/** The actual model of the successful native SDK answer linked to this exact input. */
+export async function readClaudeManagedCompletionModel(
+  transcript: string,
+  nativeId: string,
+  turnId: string,
+) {
+  const proof = await withClaudeModelReadDeadline((checkBudget) =>
+    verifyClaudeManagedCompletionModel(transcript, nativeId, turnId, checkBudget),
+  );
+  if (proof?.model) return { model: proof.model, version: proof.version };
 }
 
 /** A native final error tied to the latest managed user input. */

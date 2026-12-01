@@ -8,13 +8,25 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexExternalTurns } from "../../../packages/backend/src/agents/codex/codex-external-turns";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, readdir: vi.fn(fs.readdir) };
+});
+vi.mock("../../../packages/backend/src/session-log-reader", async (original) => {
+  const logs = await original<typeof import("../../../packages/backend/src/session-log-reader")>();
+  return { ...logs, openSessionLog: vi.fn(logs.openSessionLog) };
+});
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -45,6 +57,73 @@ function codexHome() {
   }
   return { home, rollout };
 }
+
+it("shares lock enumeration and opens only the changed active rollout among 6000 threads", async () => {
+  const { home, rollout } = codexHome();
+  const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  try {
+    db.exec("BEGIN");
+    const insert = db.prepare("INSERT INTO threads VALUES(?,?)");
+    for (let index = 1; index < 6000; index++) {
+      const id = `${index.toString(16).padStart(8, "0")}-bbbb-4ccc-8ddd-eeeeeeeeeeee`;
+      insert.run(id, path.join(home, "sessions", `${id}.jsonl`));
+    }
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  const locks = path.join(home, "thread-writer-locks");
+  mkdirSync(locks);
+  vi.mocked(readdir).mockClear();
+  vi.mocked(openSessionLog).mockClear();
+  const turns = new CodexExternalTurns(() => home);
+  const shared = await Promise.all(Array.from({ length: 10 }, () => turns.observe()));
+  expect(vi.mocked(readdir).mock.calls.filter(([directory]) => directory === locks)).toHaveLength(
+    1,
+  );
+  expect(shared.every((value) => value.size === 0)).toBe(true);
+  expect(vi.mocked(openSessionLog)).not.toHaveBeenCalled();
+
+  cleanups.unshift(acquirePortableFileLease(path.join(locks, `${THREAD}.lock`)));
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  appendFileSync(rollout, row(at, "task_started", "active"));
+  const [first, second] = await Promise.all([turns.observe(now), turns.observe(now)]);
+  expect(first.get(THREAD)).toMatchObject({ status: "running", turnId: "active" });
+  second.clear();
+  expect(first.size).toBe(1);
+  expect(vi.mocked(openSessionLog).mock.calls.map(([file]) => file)).toEqual([rollout]);
+
+  // Expiry probes the writer again. An identical rollout needs no second open.
+  await expect(turns.observe(now + 5000)).resolves.toEqual(first);
+  expect(vi.mocked(openSessionLog)).toHaveBeenCalledTimes(1);
+
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.setSystemTime(now + 5000);
+  const changed = Promise.withResolvers<number>();
+  const hub = new SessionStreamHub(
+    "boot",
+    async (sessionId) => ({
+      live: { sessionId, status: (await turns.turnOf(sessionId)) ? "running" : "idle" },
+      items: [],
+      completeItems: true,
+    }),
+    (event) => {
+      if (event.payload.live?.status === "idle") changed.resolve(Date.now());
+    },
+  );
+  try {
+    const subscription = await hub.subscribe(THREAD);
+    expect(subscription.events[0]?.payload.live?.status).toBe("running");
+    appendFileSync(rollout, row(new Date().toISOString(), "task_complete", "active"));
+    vi.advanceTimersByTime(250);
+    await expect(changed.promise).resolves.toBe(now + 5250);
+    expect(vi.mocked(openSessionLog).mock.calls.map(([file]) => file)).toEqual([rollout, rollout]);
+  } finally {
+    hub.close();
+    vi.useRealTimers();
+  }
+});
 
 describe("a Codex thread's ended turns, from its rollout", () => {
   it("lists the turns it ended, whoever ran them, reading only what it gained", async () => {

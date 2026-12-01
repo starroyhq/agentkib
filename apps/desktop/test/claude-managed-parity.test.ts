@@ -634,6 +634,81 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { ...f, id, source, terminal, bridge, take, registerForeground, remoteRequest };
     }
 
+    it.each(["send", "queue-add"] as const)(
+      "publishes the automatic takeover and accepts its previous revision once for %s",
+      async (operation) => {
+        const updates: Record<string, unknown>[] = [];
+        const f = handoverFixture("inherited-plan", "plan", undefined, (live) =>
+          updates.push(live),
+        );
+        const before = await f.owner.live(f.id, true);
+        expect(before.revision).toBe(0);
+        expect(
+          await f.owner.adoptExitedTerminal(
+            f.id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).toBe(true);
+        expect(updates).toEqual([
+          expect.objectContaining({
+            sessionId: f.id,
+            revision: expect.any(Number),
+            execution: { owner: "agentkib", observed: false, confidence: "inferred" },
+            sendEnabled: true,
+          }),
+        ]);
+        expect(Number(updates[0]?.revision)).toBeGreaterThan(0);
+        const input = {
+          operation,
+          sessionId: f.id,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: 0,
+          experimentalEnabled: true,
+          text: "Continue from the terminal",
+        };
+        await expect(f.owner.request(input)).resolves.toMatchObject({ accepted: true });
+        await expect(f.owner.request(input)).resolves.toMatchObject({ accepted: true });
+        const frames = f.frames().filter(({ type }) => type === "user");
+        expect(frames.map(({ uuid }) => uuid)).toEqual(
+          operation === "send" ? [input.requestId] : [],
+        );
+        const result = await f.owner
+          .request({ ...input, requestId: randomUUID() })
+          .catch((error: Error) => ({ error: error.message }));
+        expect(result).not.toMatchObject({ accepted: true });
+      },
+    );
+
+    it("refuses the old takeover revision after another device starts a turn", async () => {
+      const f = handoverFixture("inherited-plan");
+      expect(
+        await f.owner.adoptExitedTerminal(
+          f.id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        ),
+      ).toBe(true);
+      const first = await control(f.owner, f.id, "send", { text: "The paired person's input" });
+      expect(first.accepted).toBe(true);
+      const stale = await control(f.owner, f.id, "send", {
+        deviceId: "agentkib-local-owner",
+        expectedRevision: 0,
+        text: "A stale preview",
+      }).catch((error: Error) => ({ error: error.message }));
+      expect(stale).not.toMatchObject({ accepted: true });
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([first.requestId]);
+    });
+
     it("rechecks delegation immediately before committing automatic terminal adoption", async () => {
       const f = handoverFixture();
       let eligible = true;

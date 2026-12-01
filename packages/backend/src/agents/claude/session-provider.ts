@@ -368,6 +368,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
             source === null ? this.#openedWorkerRefusal(sessionId, handover) : undefined;
           return {
             ...live,
+            ...(source === null && flag.available && { sendEnabled: false }),
             terminalHandover: { ...flag, ...(automaticReason && { automaticReason }) },
           };
         }

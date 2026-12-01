@@ -355,11 +355,12 @@ async function localClaudeRequestInner(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
   const replay = receipt.found === true && receipt.sessionId === sessionId;
-  const olderManagedStop =
-    operation === "stop" &&
+  // The provider alone can verify a newly completed takeover against the original revision.
+  const olderManagedControl =
+    (operation === "send" || operation === "stop") &&
     live.executionMode === "claude-managed" &&
     Number(input.expectedRevision) < Number(live.revision);
-  if (!replay && !olderManagedStop && live.revision !== input.expectedRevision) {
+  if (!replay && !olderManagedControl && live.revision !== input.expectedRevision) {
     deps.expiredApproval?.(live, input);
     throw new Error("stale_state");
   }

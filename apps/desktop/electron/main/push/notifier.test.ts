@@ -1315,6 +1315,85 @@ describe("push Live Activity", () => {
     expect(test.take()).toEqual([]);
   });
 
+  async function endedActivity(answer: PushSendResult) {
+    const test = harness();
+    test.notifier.update([session("a", "running")]);
+    test.advance(61_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([expect.objectContaining({ event: "start" })]);
+    test.notifier.update([session("a")]);
+    test.advance(31_000);
+    test.context.answers.push(answer);
+    test.notifier.refresh();
+    await settle();
+    const [end] = test.take();
+    expect(end).toMatchObject({ event: "end" });
+    return { test, end };
+  }
+
+  it("sends an end the relay could not take exactly once more after it recovers", async () => {
+    const { test, end } = await endedActivity({ delivered: false, error: "relay_unreachable" });
+    test.advance(30_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([]);
+    test.advance(30_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([end]);
+    test.advance(MINUTE);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([]);
+  });
+
+  it("ends the previous activity before starting one for new work", async () => {
+    const { test, end } = await endedActivity({ delivered: false, error: "http_503" });
+    test.notifier.update([session("b", "running")]);
+    await settle();
+    test.advance(61_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([end]);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([expect.objectContaining({ event: "start" })]);
+  });
+
+  it.each(["activity_unknown", "push_target_gone"])(
+    "does not retry an end once the token is gone (%s)",
+    async (error) => {
+      const { test } = await endedActivity({ delivered: false, error });
+      test.notifier.update([session("b", "running")]);
+      await settle();
+      test.advance(61_000);
+      test.notifier.refresh();
+      await settle();
+      expect(test.take()).toEqual([expect.objectContaining({ event: "start" })]);
+    },
+  );
+
+  it("drops a pending end once iOS removed the activity by itself", async () => {
+    const { test } = await endedActivity({ delivered: false, error: "relay_unreachable" });
+    test.context.answers.push(
+      ...Array(8 * 60).fill({ delivered: false, error: "relay_unreachable" }),
+    );
+    for (let elapsed = 0; elapsed < 8 * 60; elapsed++) {
+      test.advance(MINUTE);
+      test.notifier.refresh();
+      await settle();
+    }
+    test.context.answers.length = 0;
+    const retries = test.take();
+    expect(retries.length).toBeGreaterThan(400);
+    expect(retries.every((input) => input.kind === "activity" && input.event === "end")).toBe(true);
+    test.advance(MINUTE);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([]);
+  });
+
   it("leaves short work alone", async () => {
     const test = harness();
     test.notifier.update([session("a", "running")]);

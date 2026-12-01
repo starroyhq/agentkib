@@ -633,3 +633,12 @@ export {
   SessionUnavailableSlot,
 } from "./conversation/sessions/session-unavailable-slot";
 export { isCodexFollowerUnavailable } from "./agents/session-turn-controls";
+
+export {
+  observeWindowedSessionRows,
+  resampleWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  useKeepWindowedSessionRow,
+  WindowedSessionRows,
+} from "./windowed-session-rows";

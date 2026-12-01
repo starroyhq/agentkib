@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeHostStateStore,
-  claudeScheduleView,
   scheduleRequiresReconcile,
   type ClaudeHostGoal,
   type ClaudeHostState,
@@ -18,6 +18,7 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-handover-model-state";
 import {
   claudeScheduleNeedsUser,
+  claudeScheduleView,
   resumeClaudeScheduleQueue,
 } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
@@ -47,6 +48,58 @@ async function fixture() {
   const store = new ClaudeHostStateStore(directory, randomUUID());
   return { directory, sessionId, store };
 }
+
+it.each([false, true])(
+  "keeps handback separate from a queue pause (queued=%s)",
+  async (pending) => {
+    const { store, sessionId } = await fixture();
+    if (pending) store.update(sessionId, (state) => state.work.push(queued()));
+    store.pause(sessionId, "released");
+    expect(store.read(sessionId)).toMatchObject({ paused: true, reason: "released" });
+    expect(store.next(sessionId)).toBeNull();
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+      paused: false,
+      reason: null,
+    });
+    expect(projectClaudeQueue(store.read(sessionId))).toMatchObject({ requiresResume: false });
+    store.importTerminalHandover(sessionId, {}, [], undefined);
+    expect(store.read(sessionId)).toMatchObject({ paused: false, reason: null });
+    expect(!!store.next(sessionId)).toBe(pending);
+  },
+);
+
+it.each([
+  ["owner-opened-elsewhere", false],
+  ["turn-failed", false],
+  ["authorization-revoked", true],
+] as const)("shows a queued %s pause only if the user must act", async (reason, paused) => {
+  const { store, sessionId } = await fixture();
+  store.pause(sessionId, reason);
+  expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+    paused: false,
+    reason: null,
+  });
+  store.update(sessionId, (state) => state.work.push(queued()));
+  const stalled = store.read(sessionId);
+  expect(stalled).toMatchObject({ paused: true, reason });
+  const displayed = { paused, reason: paused ? reason : null };
+  expect(claudeScheduleView(stalled)).toMatchObject(displayed);
+  expect(projectClaudeQueue(stalled)).toMatchObject({ ...displayed, requiresResume: paused });
+});
+
+it("preserves a user queue pause across a terminal handback and adoption", async () => {
+  const { store, sessionId } = await fixture();
+  store.pause(sessionId, "user-paused");
+  expect(claudeScheduleView(store.read(sessionId))).toMatchObject({ paused: false });
+  store.update(sessionId, (state) => state.work.push(queued()));
+  store.pause(sessionId, "released");
+  store.importTerminalHandover(sessionId, {}, [], undefined);
+  expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+    paused: true,
+    reason: "user-paused",
+  });
+  expect(store.next(sessionId)).toBeNull();
+});
 
 it("only accepts native model evidence from a new turn in the current setting generation", async () => {
   const { directory, sessionId, store } = await fixture();
@@ -215,6 +268,99 @@ describe("Claude scheduling candidates", () => {
 });
 
 describe("terminal Project Agent report import", () => {
+  it.each(["manual", "automatic without a subscriber", "released queue"] as const)(
+    "dispatches work within one second of a %s handover commit",
+    async (handover) => {
+      const { directory, sessionId } = await fixture();
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+      const sent: string[] = [];
+      const scheduler = new ClaudeHostScheduler(async (input) => {
+        const { operation, requestId } = input as Record<string, string>;
+        if (operation === "schedule-list") {
+          const work = store.scheduleCandidateIds().includes(sessionId)
+            ? store.next(sessionId)
+            : null;
+          return {
+            sessions: work
+              ? [
+                  {
+                    sessionId,
+                    workspaceId: "workspace",
+                    runtimeBootId: "boot",
+                    revision: 7,
+                    paused: false,
+                    next: { ...work, itemId: work.id },
+                  },
+                ]
+              : [],
+          };
+        }
+        if (operation === "schedule-prepare")
+          return { accepted: true, permitId: "permit", runtimeBootId: "boot", expectedRevision: 8 };
+        if (operation === "schedule-dispatch") {
+          sent.push(requestId);
+          store.update(sessionId, (state) => {
+            state.work = state.work.filter((work) => work.requestId !== requestId);
+          });
+        }
+        return { accepted: true };
+      });
+      const store = new ClaudeHostStateStore(directory, "boot", {
+        scheduleChanged: () => scheduler.wake(),
+      });
+      const unregister = scheduler.register({
+        owns: (id) => id === "phone",
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => {},
+      });
+      const continuation = { id: randomUUID(), deviceId: "phone", text: "Continue" };
+      const report = { id: randomUUID(), text: "Worker finished" };
+      try {
+        if (handover === "released queue") {
+          store.pause(sessionId, "released");
+          store.addReport(sessionId, "phone", report.text, report.id);
+        }
+        await vi.advanceTimersByTimeAsync(1_250);
+        expect(sent).toEqual([]);
+        store.importTerminalHandover(
+          sessionId,
+          {},
+          handover === "released queue" ? [] : [report],
+          "phone",
+          handover === "manual" ? continuation : undefined,
+        );
+        const ordered = store.peek(sessionId)!.work.map(({ requestId }) => requestId);
+        expect(ordered).toHaveLength(handover === "manual" ? 2 : 1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent).toEqual(ordered);
+      } finally {
+        unregister();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("only signals a schedule change after commit and ignores unrelated changes", async () => {
+    const { directory, sessionId } = await fixture();
+    const changed = vi.fn((id: string) => store.peek(id)?.work.length);
+    const store = new ClaudeHostStateStore(directory, randomUUID(), { scheduleChanged: changed });
+    store.update(sessionId, (state) => {
+      state.title = "Unrelated title";
+    });
+    expect(() =>
+      store.update(sessionId, (state) => {
+        state.work.push(queued());
+        throw new Error("rollback");
+      }),
+    ).toThrow("rollback");
+    expect(changed).not.toHaveBeenCalled();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    expect(changed).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(changed.mock.results[0]?.value).toBe(1);
+  });
+
   it("binds each imported report to the managed user message that receives its text", async () => {
     const { directory, sessionId, store } = await fixture();
     const recorded = ["first", "second", "third"].map((text) => ({
@@ -1316,8 +1462,13 @@ describe("Claude scheduler pause recovery", () => {
       queueResumeRequired: true,
     });
 
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({ paused: true });
     expect(store.recoverObservedPause(sessionId)).toBe(true);
     expect(store.next(sessionId)).toBeNull();
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+      paused: true,
+      reason: "scheduled-input-unconfirmed",
+    });
     expect(store.read(sessionId)).toMatchObject({
       paused: true,
       reason: "scheduled-input-unconfirmed",

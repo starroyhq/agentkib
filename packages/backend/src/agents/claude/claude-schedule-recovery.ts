@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
@@ -126,6 +126,33 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
       reason === "usage-limit" &&
       ["never", "stale"].includes(usageLimitContinue(state.usageLimit, state.bootId)))
   );
+}
+
+export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  const { reason } = state;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
+  // A retired unknown attempt leaves a resume guard even after its item stops being active.
+  const receiptNeedsAttention =
+    state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
+    state.work.some(({ status }) => status === "unknown");
+  // A stored pause without a reason has no automatic recovery path.
+  const rechecksAutomatically =
+    reason !== null &&
+    (scheduleRecheckReasons.includes(reason) ||
+      claudeScheduleQuitPaused(state) ||
+      reason === "usage-limit");
+  const paused =
+    !released &&
+    reason !== "released" &&
+    (receiptNeedsAttention ||
+      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+  return {
+    paused,
+    reason: paused ? reason : null,
+    revision: state.revision,
+    workerQueueRequiresResume: requiresResume,
+  };
 }
 
 export function claudeScheduleBlocksWork(
@@ -362,6 +389,7 @@ export function claudeScheduleListEntry(
     ownershipBlocked: Boolean(live.ownershipReason),
     scheduleRevision: host.revision,
     paused: host.paused && !next,
+    pending: host.work.some(active),
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
     continueAt:
@@ -437,6 +465,54 @@ export const activeWorkStatuses: readonly ClaudeHostWork["status"][] = [
   "unknown",
 ];
 export const active = (item: ClaudeHostWork) => activeWorkStatuses.includes(item.status);
+
+/** Capture candidate selection without copying message text, receipts or historical work. */
+export function claudeScheduleSignature(state: ClaudeHostState) {
+  const signature = [
+    state.paused,
+    state.reason,
+    state.queueResumeRequired,
+    state.userScheduleStopped,
+    state.goal?.id,
+    state.goal?.generation,
+    state.goal?.status,
+    state.goal?.reason,
+    state.usageLimit?.continueAt,
+    state.usageLimit?.manual,
+    state.usageLimit?.bootId,
+    state.automaticWorkFailures?.retryAt,
+  ];
+  for (const item of state.work)
+    if (active(item))
+      signature.push(
+        item.id,
+        item.status,
+        item.requestId,
+        item.originRequestId,
+        item.requiresUpgradeResume,
+      );
+  return signature;
+}
+
+export function changedClaudeSchedule(
+  before: ReturnType<typeof claudeScheduleSignature>,
+  state: ClaudeHostState,
+): boolean {
+  const after = claudeScheduleSignature(state);
+  return before.length !== after.length || before.some((value, index) => value !== after[index]);
+}
+
+/** Migrate the pause left by a release that could archive Claude sessions. */
+export function retireLegacyArchive(state: ClaudeHostState & { archived?: unknown }): boolean {
+  const archived = state.archived === true || state.reason === "resume-confirmation-required";
+  delete state.archived;
+  if (!archived) return false;
+  state.paused = true;
+  state.reason = "user-paused";
+  if (state.goal?.reason === "archived" || state.goal?.reason === "resume-confirmation-required")
+    state.goal.reason = "user-paused";
+  return true;
+}
 
 // Compatibility: Migrate pauses written by older schedulers.
 const schedulePauseReasons = new Set([

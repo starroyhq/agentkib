@@ -138,6 +138,46 @@ it("waits for an already opened Claude Worker before checking where to send", as
   expect(native).toHaveBeenCalledTimes(2);
 });
 
+it("keeps an eligible Worker dispatchable while the composer shows automatic adoption", async () => {
+  const adoption = Promise.withResolvers<boolean>();
+  const idleSendRefusal = vi.fn<() => Promise<string | null>>().mockResolvedValue(null);
+  const provider = new ClaudeSessionProvider(
+    {
+      sessionOperations: new Map(),
+      adoptExitedTerminal: () => adoption.promise,
+      idleSendRefusal,
+    } as unknown as ClaudeManagedReadOwner,
+    { sessionOperations: new Map() } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  vi.spyOn(provider, "executionSource").mockReturnValue(null);
+  const starting = { status: "starting", sendEnabled: false, executionMode: "claude-managed" };
+  const native = vi.spyOn(provider, "native").mockResolvedValue(starting);
+  const pending = provider.adoptOpenedWorker("worker", "workspace", () => true);
+  try {
+    expect(await provider.live("worker", true)).toEqual(starting);
+    expect(await provider.workerLive("worker")).toEqual({
+      ...starting,
+      status: "idle",
+      sendEnabled: true,
+    });
+    idleSendRefusal.mockResolvedValueOnce(REMOTE_ERROR_CODES.claudeOwnerBusy);
+    expect(await provider.workerLive("worker")).toMatchObject({
+      reason: REMOTE_ERROR_CODES.claudeOwnerBusy,
+      sendEnabled: false,
+    });
+    native.mockResolvedValue({ ...starting, executionLocation: "agentkib" });
+    expect(await provider.workerLive("worker")).toMatchObject({
+      status: "starting",
+      sendEnabled: false,
+    });
+  } finally {
+    adoption.resolve(false);
+    await pending;
+  }
+});
+
 it("rechecks a late terminal exit on send only while the Worker view remains open", async () => {
   const adopt = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
   const provider = new ClaudeSessionProvider(

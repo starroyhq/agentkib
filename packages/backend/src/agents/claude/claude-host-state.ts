@@ -3,7 +3,6 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type ClaudePermissionMode,
-  type SessionSchedule,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -36,11 +35,12 @@ import {
   active,
   activeWorkStatuses,
   canRecoverClaudeSchedulePause,
+  changedClaudeSchedule,
   checkClaudeQueueUpgrade,
   claudeScheduleBlocksWork,
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
-  claudeWorkerQueueNeedsResume,
+  claudeScheduleSignature,
   clearClaudeSchedulePause,
   clearObservedClaudeSchedulePause,
   noteClaudeAutomaticWorkCompletion,
@@ -48,6 +48,7 @@ import {
   normalizeSchedulePause,
   recoverClaudeScheduleBoot,
   resetScheduleWork,
+  retireLegacyArchive,
   retireScheduleWork,
   scheduleRecheckReasons,
   settlePreparedScheduleReceipt,
@@ -314,15 +315,6 @@ const fresh = (bootId: string): ClaudeHostState => ({
 export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
   state.work.some((item) => item.status === "unknown");
 
-export function claudeScheduleView(state: ClaudeHostState): SessionSchedule {
-  return {
-    paused: state.paused,
-    reason: state.reason,
-    revision: state.revision,
-    workerQueueRequiresResume: claudeWorkerQueueNeedsResume(state),
-  };
-}
-
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
 function enqueueLeadReport(
@@ -380,22 +372,6 @@ function enqueueLeadReport(
     text,
   );
   return false;
-}
-
-/**
- * AgentKib no longer archives Claude sessions: only Claude Desktop can, in its own list. A
- * session an earlier release archived comes back as its unarchive did, paused until resumed.
- * Returns whether the state changed in a way readers must see.
- */
-function retireLegacyArchive(state: ClaudeHostState & { archived?: unknown }): boolean {
-  const archived = state.archived === true || state.reason === "resume-confirmation-required";
-  delete state.archived;
-  if (!archived) return false;
-  state.paused = true;
-  state.reason = "user-paused";
-  if (state.goal?.reason === "archived" || state.goal?.reason === "resume-confirmation-required")
-    state.goal.reason = "user-paused";
-  return true;
 }
 
 function recoverGoalUsage(state: ClaudeHostState): void {
@@ -478,6 +454,7 @@ export class ClaudeHostStateStore {
     private readonly scheduling: {
       requireQueueConfirmation?: true;
       quitContinuationPending?: (sessionId: string) => boolean;
+      scheduleChanged?: (sessionId: string) => void;
     } = {},
   ) {}
 
@@ -542,6 +519,8 @@ export class ClaudeHostStateStore {
     writeState?: (result: T) => boolean,
   ): T {
     const database = openManagedLedger(this.dataDir, true)!;
+    let scheduleChanged = false;
+    let result: T;
     try {
       database.exec(
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
@@ -557,6 +536,7 @@ export class ClaudeHostStateStore {
         !Number.isSafeInteger(state.revision)
       )
         throw new Error("invalid-Claude-host-state");
+      const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
       if (retireLegacyArchive(state)) state.revision++;
       if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
       normalizeClaudeScheduleStop(state);
@@ -569,7 +549,7 @@ export class ClaudeHostStateStore {
       );
       state.settledRequests ??= [];
       recoverGoalUsage(state);
-      const result = fn(state, database);
+      result = fn(state, database);
       normalizeClaudeScheduleStop(state);
       if (!writeState || writeState(result)) {
         const record = JSON.stringify(state);
@@ -579,9 +559,10 @@ export class ClaudeHostStateStore {
               "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
             )
             .run(sessionId, record);
+        scheduleChanged =
+          !!before && record !== row?.record && changedClaudeSchedule(before, state);
       }
       database.exec("COMMIT");
-      return result;
     } catch (error) {
       try {
         database.exec("ROLLBACK");
@@ -592,6 +573,14 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
+    if (scheduleChanged) {
+      try {
+        this.scheduling.scheduleChanged!(sessionId);
+      } catch {
+        // The commit has succeeded. The scheduler also scans without notifications.
+      }
+    }
+    return result;
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -1058,14 +1047,16 @@ export class ClaudeHostStateStore {
 
   pause(sessionId: string, reason: string): void {
     this.update(sessionId, (state) => {
+      const pauseReason =
+        reason === "released" && state.reason === "user-paused" ? state.reason : reason;
       if (this.scheduling.requireQueueConfirmation) {
         state.paused = true;
-        state.reason = reason;
-      } else if (!setClaudeSchedulePause(state, reason)) return;
+        state.reason = pauseReason;
+      } else if (!setClaudeSchedulePause(state, pauseReason)) return;
       for (const item of state.work) if (item.status === "claimed") item.status = "pending";
       if (state.goal?.status === "active") {
         state.goal.status = "paused";
-        state.goal.reason = reason;
+        state.goal.reason = pauseReason;
       }
     });
   }
@@ -1101,6 +1092,14 @@ export class ClaudeHostStateStore {
       clearObservedClaudeSchedulePause(state);
       return true;
     });
+  }
+
+  recoverReleasedPause(sessionId: string): void {
+    try {
+      if (this.peek(sessionId)?.reason === "released") this.recoverObservedPause(sessionId);
+    } catch {
+      // The scheduler rechecks independently of the accepted send.
+    }
   }
 
   /** Prevent the scheduler from using the gap between interrupting the turn and closing the host. */

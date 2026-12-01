@@ -832,6 +832,65 @@ describe("Project Agent worker settings", () => {
     expect(write).toHaveBeenCalledTimes(2);
   });
 
+  it("shows the idle Codex effort while running and never a catalog default", async () => {
+    const f = await fixture();
+    let selected: Record<string, unknown> = { model: "fixture-model-a", effort: "high" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      models: [
+        {
+          id: "fixture-model-a",
+          name: "Fixture A",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+        },
+      ],
+      settings: {
+        selected,
+        current: { model: "fixture-model-a", effort: null },
+        defaults: { model: "fixture-model-a", effort: "low" },
+        writable: { model: true, effort: true },
+      },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "high", editable: false } }],
+    });
+    selected = { model: "fixture-model-a", effort: null };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
+  it("shows the idle Claude effort while running and never the native default", async () => {
+    const f = await fixture("claude-code");
+    let selected: Record<string, unknown> = { model: "fable", effort: "max" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      selected,
+      current: { model: "claude-fable-5-2", effort: null },
+      defaults: { model: "fable", effort: "low", permissionMode: null },
+      models: [
+        { id: "fable", resolvedModel: "claude-fable-5-2", name: "Fable", efforts: ["low", "max"] },
+      ],
+      writable: { model: true, effort: true },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "max", editable: false } }],
+    });
+    selected = { model: "fable" };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
     const f = await fixture();
     expect(await f.call("worker_settings", { ...worker, serviceTierId: null })).toMatchObject({

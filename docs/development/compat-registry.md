@@ -35,6 +35,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
+| `apps/desktop/test/claude-web-backend-integration.test.ts` | `approveLegacyBrowser` | 使用发送但无会话管理权限的配对夹具，验证终端退出后可随首发接管。 | 支持逐项授权的旧配对凭据 | 移除逐项授权配对后，改用当时的受限权限夹具。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyBytes` | 验证宿主尊重会话声明的旧字节预算。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
@@ -101,6 +102,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-steering-receipts.ts` | `A legacy fork cutoff` | 旧快照仅有主轮 UUID 时，保留由原生父链和已接受插话证明的分叉锚点。 | 从 0.36.5 及以前升级的桌面数据，保留至 0.38.0（含） | 0.38.0 之后，确认受支持的旧数据已包含等价的分叉证据，或升级起点已不产生这种快照。 |
 | `packages/backend/src/agents/claude/claude-schedule-recovery.ts` | `Compatibility: An older host cleared the pause without knowing the new stop flags.` | 首次读取旧版系统暂停队列时，已有且满 24 小时或时间不可信的用户输入暂缓。沿用版本 1 的暂停状态，0.37.2 忽略新增标记。旧版用户恢复后，新版清除残留的暂停标记。 | 可升级自或降级至 0.37.2 的桌面 | 按 U45 保留至 0.38.0（含），确认受支持的升级起点已完成旧队列迁移且不再降级到会忽略暂停标记的版本后移除。 |
 | `packages/backend/src/agents/claude/claude-host-state.ts` | `legacy` | `terminalReportReplay` 识别旧交接中工作项 ID 和请求 ID 相同的已导入汇报。托管内核对设备，跨路由核对会话和后台生成的汇报 ID，防止再次入队。 | 桌面至 0.38.0（含） | 0.38.0 之后，用受支持的升级起点核对 `terminalReportImports` 已能识别仍可能重放的汇报，重试不会重复入队。 |
+| `packages/backend/src/agents/claude/claude-schedule-recovery.ts` | `retireLegacyArchive` | 将旧版归档状态迁移为暂停，保留队列和目标。 | 桌面至 0.38.0（含） | 核对受支持的升级起点均已迁移后移除。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Recover task sources from titles recorded by older hosts.` | 旧版派工只保存待用的标题。收到原生轮次开始时，用原请求 ID 回填任务来源，保留原有标题更新。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点都已写入任务来源，且旧版待用标题已结清后移除回填。 |
 | `packages/backend/src/orchestration-turn-sources.ts` | `Compatibility: Older ledgers may lack the worker task table until the first write.` | 旧库在首次写入前可能缺任务来源表。只读查询返回无新增来源，原有待用标题仍可读。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点或数据库初始化均已创建新表，验证冷读和升级后移除。 |
 | `packages/backend/src/orchestration-report-keys.ts` | `Import legacy report keys` | 将近期轮次键和编排记录里可核实的汇报键导入持久去重表，防止升级后把已汇报的轮次当成新轮次。 | 支持从 0.37.0 及以前版本升级的桌面数据，保留至 0.38.0（含） | 0.38.0 以后，核对所有受支持的升级起点及留存的项目都已导入去重键，再删除旧记录的导入和读时识别。 |
@@ -129,6 +131,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/ui/src/button.tsx` | `legacyClasses` | 从桌面基础按钮迁入共用组件包时保留既有 className 语义标记映射（`ghost`/`reject`/`icon-button` 等）。 | 仍通过 className 传递旧按钮标记的桌面页面 | 核对所有桌面调用方全部改用显式 `variant` 与 `size` prop 后，连同 `button.test.tsx` 中的旧标记用例一并移除。 |
 | `packages/ui/src/button.tsx` | `legacyVariant` | 同上，按既有优先级将旧按钮 className 标记映射到按钮 `variant`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `variant` prop 后移除。 |
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |
+| `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit input correlation.` | 历史 `clientUserMessageId` 和回执 `nativeMessageId` 均可选。旧客户端忽略；字段缺失时没有跨 UUID 的证据，旧插件也可省略原生消息 ID。显式空值结束预览等待并保留原回执的派发结果。 | 0.37.3 及较早宿主，未声明 `input-message-ids` 的桥接插件，及读取既有事件与回执形状的受支持客户端 | 所有受支持的宿主和桥接插件都能表达原生消息对应关系，并且混合版本验收通过后，才可删除旧端对字段缺失的处理。 |
+
 
 ## 已停发的错误码
 

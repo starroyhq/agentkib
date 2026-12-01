@@ -24,6 +24,8 @@
 
 - Reduce background refresh work with many conversations, skills or workspaces. Read-status updates avoid repeated reads and publish actual changes. Large lists in the sidebar, workspace and search scroll more smoothly.
 
+- Browse Antigravity App and IDE conversations using local files only. A conversation with no readable body can still show its title.
+
 See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) before switching Codex accounts or downgrading with pending Worker reports.
 
 ### Claude Code 和项目 Agent
@@ -47,6 +49,8 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) before switching Cod
 ### 性能
 
 - 大量会话、技能和工作区的后台刷新更轻。已读更新减少重复读取，只发布实际变化。侧栏、工作区和搜索结果在会话多时滚动更顺。
+
+- Antigravity App 和 IDE 的会话浏览只读本地文件。没有可读正文时仍可显示标题。
 
 切换 Codex 账号或带着待发 Worker 汇报降级前，请查看[升级指南](docs/UPGRADING.md#更新至-0374)。
 

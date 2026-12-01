@@ -3567,7 +3567,7 @@ export class ClaudeManagedReadOwner {
       // Keep the binding and its reports intact until this send passes admission.
       if (source && handover)
         return { record, terminalAdoption: { bridge: handover, bindingId: source.bindingId } };
-      if (worker && before) return stageUnboundClaudeWorkerSend(record, before);
+      if (worker && before) return await stageUnboundClaudeWorkerSend(record, before);
       this.#save(record, true);
       return { record };
     } catch (error) {

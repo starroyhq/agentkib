@@ -7,24 +7,64 @@ import type { ClaudeSettings } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { readClaudeTranscriptObservation } from "./claude-context-usage";
-import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
-import type { ClaudeTranscriptProofs } from "./claude-transcript-proof";
+import { object } from "./claude-managed-io";
+import { normalizeObservedPermissionMode } from "./claude-runner-options";
+import {
+  completeClaudeTail,
+  readClaudeTerminalMainModel,
+  readVerifiedClaudeTail,
+  withClaudeModelReadDeadline,
+} from "./claude-terminal-turn-evidence";
+import { CONTROL_TRANSCRIPT_LIMIT, type ClaudeTranscriptProofs } from "./claude-transcript-proof";
 
 export type LiveHandover = { liveModel?: string };
 
-export function readClaudeHandoverPermission(
-  transcript: string,
-  nativeId: string,
-  defaultWhenUnknown?: "default",
-) {
+export function readClaudeHandoverPermission(transcript: string, nativeId: string) {
   const { permissionMode } = readClaudeTranscriptObservation(
     transcript,
     nativeId,
     "terminal-usage",
   );
   if (isClaudePermissionMode(permissionMode)) return permissionMode;
-  if (defaultWhenUnknown) return defaultWhenUnknown;
   throw new Error("claude-terminal-handover-permission-unconfirmed");
+}
+
+async function readClaudeWorkerHandoverPermission(transcript: string, nativeId: string) {
+  const permissionMode = await withClaudeModelReadDeadline((checkBudget) =>
+    readVerifiedClaudeTail(
+      transcript,
+      async (log, version) => {
+        const rows = completeClaudeTail(log, Number(version.size), {
+          maxBytes: Number(CONTROL_TRANSCRIPT_LIMIT),
+          maxLineBytes: 512 * 1024,
+          checkBudget,
+        });
+        for await (const bytes of rows) {
+          const line = bytes.toString("utf8").trim();
+          if (!line) continue;
+          const row: unknown = JSON.parse(line);
+          if (!object(row)) return undefined;
+          if (
+            row.type !== "permission-mode" ||
+            (row.sessionId ?? row.session_id) !== nativeId ||
+            (row.sessionId !== undefined && row.sessionId !== nativeId) ||
+            (row.session_id !== undefined && row.session_id !== nativeId) ||
+            row.isSidechain === true ||
+            row.parent_tool_use_id != null
+          )
+            continue;
+          const mode = normalizeObservedPermissionMode(row.permissionMode);
+          return isClaudePermissionMode(mode) ? mode : ("default" as const);
+        }
+        // Only reaching byte zero proves that the transcript lacks a permission row.
+        return version.size <= CONTROL_TRANSCRIPT_LIMIT ? ("default" as const) : undefined;
+      },
+      checkBudget,
+    ),
+  );
+  if (permissionMode === undefined)
+    throw new Error("claude-terminal-handover-permission-unconfirmed");
+  return permissionMode;
 }
 
 export async function readClaudeHandoverSettings(
@@ -35,7 +75,7 @@ export async function readClaudeHandoverSettings(
 ) {
   // A resolved transcript model does not prove the terminal's original selector.
   if (worker)
-    return { permissionMode: readClaudeHandoverPermission(transcript, nativeId, "default") };
+    return { permissionMode: await readClaudeWorkerHandoverPermission(transcript, nativeId) };
   const model = active?.liveModel ?? (await readClaudeTerminalMainModel(transcript, nativeId));
   // A remote terminal exit immediately starts a continuation. A stopped terminal can
   // be adopted without starting Claude or relying on an unconfirmed model.
@@ -82,7 +122,7 @@ export function currentClaudeHandoverSource(
   return current;
 }
 
-export function stageUnboundClaudeWorkerSend(
+export async function stageUnboundClaudeWorkerSend(
   record: ClaudeRecord,
   proof: ReturnType<ClaudeTranscriptProofs["resume"]>,
 ) {
@@ -90,7 +130,7 @@ export function stageUnboundClaudeWorkerSend(
     record,
     terminalAdoption: {
       version: proof.version,
-      permissionMode: readClaudeHandoverPermission(proof.transcript, record.nativeId, "default"),
+      permissionMode: await readClaudeWorkerHandoverPermission(proof.transcript, record.nativeId),
     },
   };
 }

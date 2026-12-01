@@ -42,6 +42,7 @@ import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
+import { readClaudeHandoverSettings } from "../../../packages/backend/src/agents/claude/claude-terminal-handover-settings";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
@@ -159,6 +160,19 @@ it("rechecks a late terminal exit on send only while the Worker view remains ope
   provider.closeOpenedWorker();
   await provider.workerLive("fixture-worker", "send");
   expect(adopt).toHaveBeenCalledTimes(2);
+});
+
+it("does not replace unverified Worker permissions with defaults", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ak-worker-permission-read-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = join(root, "fixture.jsonl");
+  const sessionId = randomUUID();
+  const permission = JSON.stringify({ sessionId, type: "permission-mode", permissionMode: "plan" });
+  // An incomplete tail cannot prove the earlier mode is still in effect.
+  writeFileSync(transcript, permission + "\n" + '{"type":"permission-mode"');
+  await expect(readClaudeHandoverSettings(transcript, sessionId, undefined, true)).rejects.toThrow(
+    REMOTE_ERROR_CODES.claudeTerminalHandoverPermissionUnconfirmed,
+  );
 });
 
 describe.skipIf(process.platform !== "darwin")(
@@ -2095,14 +2109,15 @@ describe.skipIf(process.platform !== "darwin")(
 
     it.each([
       { sourceKind: "bound terminal", recordedMode: "plan", launchMode: "plan" },
+      { sourceKind: "bound terminal", recordedMode: "plan", launchMode: "plan", longTail: true },
       { sourceKind: "bound terminal", recordedMode: null, launchMode: "default" },
       { sourceKind: "unbound terminal", recordedMode: "acceptEdits", launchMode: "acceptEdits" },
       { sourceKind: "unbound terminal", recordedMode: null, launchMode: "default" },
       { sourceKind: "fresh managed", recordedMode: null, launchMode: null },
       { sourceKind: "idle managed", recordedMode: null, launchMode: null },
     ] as const)(
-      "assigns and sends the first Worker task without opening $sourceKind (permission: $recordedMode)",
-      async ({ sourceKind, recordedMode, launchMode }) => {
+      "assigns and sends the first Worker task without opening $sourceKind (permission: $recordedMode, long tail: $longTail)",
+      async ({ sourceKind, recordedMode, launchMode, ...options }) => {
         const cli = installScriptedCli("ak-claude-idle-worker-assignment-");
         cli.setPlan({ lifecycle: true });
         if (sourceKind === "bound terminal") {
@@ -2110,6 +2125,15 @@ describe.skipIf(process.platform !== "darwin")(
           await disconnectTerminalForAdoption(recordedMode);
         } else if (sourceKind === "unbound terminal") {
           appendEndedTerminalHistory(recordedMode);
+        }
+        if ("longTail" in options) {
+          const metadata = JSON.stringify({
+            type: "api-request-blob",
+            sessionId: nativeId,
+            padding: "x".repeat(63 * 1024),
+          });
+          sourceBytes += (metadata + "\n").repeat(80);
+          writeFileSync(source, sourceBytes);
         }
         const manage = <T>(operation: string, fields: Record<string, unknown>) =>
           rpc<T>("claude.managed", { operation, deviceId: "agentkib-local-owner", ...fields });

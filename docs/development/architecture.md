@@ -107,14 +107,19 @@ SQLite 记录共享库和托管账本的 `BEGIN IMMEDIATE` 获取写锁耗时，
 
 从仓库根目录执行 `node scripts/check-architecture.mjs`。CI 在同一质量任务的 Lint 步骤后运行架构检查。
 
-| 检查             | 规则                                                                                                                                                                |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Agent 名称判断   | 在 TS/TSX 的比较和 `switch` 分支中，统计 Agent 名称字面量。既有文件不得超过各自基线，新文件默认不得新增，可按下文转入既有额度；Provider 声明和 `agents/` 目录豁免。 |
-| 产品代码文件行数 | 统计 `apps/` 和 `packages/` 下的产品源文件实际行数。新文件最多 1500 行，已有超限文件只减不增，测试和测试夹具不计。                                                  |
-| 兼容代码登记     | 自动检查 `apps/` 和 `packages/` 中新增含 `legacy`、`compat`、`fallback` 的 TS 和 JS 标识符及注释。登记使用相同文件路径和源码标识符或注释片段。                      |
+| 检查             | 规则                                                                                                                                                                                                                                                                                          |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Agent 名称判断   | 在 TS/TSX 的比较和 `switch` 分支中，统计 Agent 名称字面量。既有文件不得超过各自基线，新文件默认不得新增，可按下文转入既有额度；Provider 声明和 `agents/` 目录豁免。                                                                                                                           |
+| 产品代码文件行数 | 统计 `apps/` 和 `packages/` 下的产品源文件实际行数。新文件最多 1500 行，已有超限文件只减不增，测试和测试夹具不计。                                                                                                                                                                            |
+| 兼容代码登记     | 自动检查 `apps/` 和 `packages/` 中新增含 `legacy`、`compat`、`fallback` 的 TS 和 JS 标识符及注释。登记使用相同文件路径和源码标识符或注释片段。                                                                                                                                                |
+| 包依赖方向       | `runtime-protocol`、`ui` 不依赖其他产品包；`web-client`、`conversation-state`、`session-catalog`、`agent-identity` 只依赖 `runtime-protocol`；`session-ui` 不依赖 `backend` 和 `apps/*`；`backend` 不依赖 `session-ui`、`ui`、`web-client` 和 `apps/*`。既有反向引用按“文件 -> 包”记基线。    |
+| 桌面界面与主进程 | `apps/desktop/src` 与 `apps/desktop/electron` 之间的运行时引用按文件记基线，纯类型引用不计。                                                                                                                                                                                                  |
+| 后台循环引用     | `packages/backend/src` 产品文件之间的静态运行时引用不得形成新的循环；既有循环按文件组记基线，动态 `import()` 和纯类型引用不计。                                                                                                                                                               |
+| Agent 实现耦合   | `agents/<甲>` 引 `agents/<乙>`，以及公共代码运行时引用某家 Agent 的实现，按“文件 -> Agent”记基线。公共代码包括 `apps/*` 经 `@agentkib/backend` 子路径的引用。按引入的运行时名字计数，在已有引用里多引一个名字也算新增；纯类型引用不计。`index.ts`、`sessions/providers.ts` 两个装配文件不限。 |
+| 后台顶层文件数   | `packages/backend/src` 顶层的产品源文件数不得超过基线，新文件放进目录。                                                                                                                                                                                                                       |
 
 远程契约的生成物 `packages/runtime-protocol/src/generated/remote-contract.ts` 和 `packages/runtime-protocol/generated/remote_protocol.g.dart` 不纳入 Agent 名称判断与产品代码行数检查。生成的 TypeScript 仍参与兼容代码登记检查。
 
-删除存量判断、缩短超限文件或清理兼容代码后，用 `node scripts/check-architecture.mjs --tighten` 更新基线。此命令只能减少既有记录。CI 还对照变更前的基线，防止手工提高限额。
+删除存量判断、缩短超限文件、清理兼容代码或去掉上述依赖后，用 `node scripts/check-architecture.mjs --tighten` 更新基线。此命令只能减少既有记录。CI 还对照变更前的基线，防止手工提高限额。
 
 拆分文件时，可在基线里把 Agent 名称判断和兼容标记分别转入本 PR 新建的文件。来源文件实际删减的计数和收回的额度都须覆盖各自类别的转入量。把兼容登记中的标记改到新路径，再运行 `node scripts/check-architecture.mjs --tighten --base <基准提交>` 校验转移并收紧剩余额度。

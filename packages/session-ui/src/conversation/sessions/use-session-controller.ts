@@ -2851,6 +2851,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
     setHistoryReferences(next);
   }
+  const refusedSend = refusedSends.at(0);
   return {
     historySearchOpen,
     setHistorySearchOpen,
@@ -2900,12 +2901,11 @@ export function useSessionController<Words extends ControllerWords>(
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
-    pendingSend: pendingSend ?? (refusedSends[0] && { ...refusedSends[0], sessionId: selected }),
-    sendPreviewCorrelation: sendPreviews.projection.sendPreviewCorrelation,
-    pendingMessagePreviews: [
-      ...(sendPreviews.projection.pendingMessagePreviews ?? []),
-      ...refusedSends,
-    ],
+    pendingSend: pendingSend ?? (refusedSend && { ...refusedSend, sessionId: selected }),
+    ...sendPreviews.projection,
+    pendingMessagePreviews: refusedSends.length
+      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends]
+      : sendPreviews.projection.pendingMessagePreviews,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

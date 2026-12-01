@@ -736,6 +736,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             accessBinding,
             {
               ...identifiedPreview,
+              requestId,
               attachmentNames: context?.attachmentNames,
               attachmentFiles: context?.attachmentFiles,
             },

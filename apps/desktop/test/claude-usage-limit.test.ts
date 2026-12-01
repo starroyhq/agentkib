@@ -1,6 +1,10 @@
 // @vitest-environment node
+import {
+  claudeUsageLimitAccount,
+  type ClaudeUsageLimitAccountCache,
+} from "../../../packages/backend/src/agents/claude/claude-usage-limit-account";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -602,3 +606,34 @@ describe("the person's choice about continuing after a reset", () => {
     expect(armUsageLimit(armed, { bootId: "boot-1", now })).toBeNull();
   });
 });
+
+it.each([300 * 1024, 5 * 1024 * 1024])(
+  "reads and caches an account in a %i byte Claude configuration",
+  async (size) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agentkib-claude-account-"));
+    try {
+      const file = path.join(home, ".claude.json");
+      const replacement = path.join(home, ".replacement");
+      const config = (accountUuid: string) =>
+        JSON.stringify({
+          projects: "x".repeat(size),
+          oauthAccount: { accountUuid, organizationUuid: "fixture-org" },
+        });
+      const cache: ClaudeUsageLimitAccountCache = {};
+      const salt = vi.fn(() => "fixture-salt");
+      const account = () => claudeUsageLimitAccount({ HOME: home }, salt, cache);
+      await writeFile(file, config("first"));
+      const key = account();
+      expect(key).toMatch(/^[a-f0-9]{64}$/);
+      expect(account()).toBe(key);
+      expect(salt).toHaveBeenCalledTimes(1);
+      expect(Object.keys(cache.entry!)).toEqual(["identity", "accountKey"]);
+      await writeFile(replacement, config("other"));
+      await rename(replacement, file);
+      expect(account()).not.toBe(key);
+      expect(salt).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);

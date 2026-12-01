@@ -4546,6 +4546,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       await runner.bridge.flush();
       const dispatchRunner = runner;
+      const changedAccount =
+        method === "thread/queue/add"
+          ? await this.#usageLimits.prepareQueueAdmission(request.sessionId, runner.session)
+          : undefined;
       // Read the live state synchronously at the write boundary; an awaited snapshot can
       // become stale before its caller resumes. Rejected writes must remain undispatched.
       const assertDispatchable = () => {
@@ -4626,7 +4630,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const beforeDispatch = () => {
         assertDispatchable();
         if (method === "thread/queue/add")
-          this.#usageLimits.assertQueueAdmission(request.sessionId, dispatchRunner.session);
+          this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
@@ -5822,7 +5826,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
     const captureRunner = (session: CodexAppServerSession) => {
       if (startingRunner) return;
-      this.#usageLimits.trackRunnerAccount(session);
       // A Project Agent's turns without the person count toward its limit, and one that leads
       // only later is followed from now on.
       const ownTurns = new CodexLeadTurns(this.host.dataDir, record.id, () => state.nativeId);
@@ -5977,6 +5980,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         captureRunner,
       );
       captureRunner(session);
+      this.#usageLimits.trackRunnerAccount(session);
       // The version check above may have tried a CLI whose `--version` it could not read;
       // the release the server reports settles it before the first turn.
       const served = codexServerVersion(session.userAgent);

@@ -92,7 +92,13 @@ export class CodexUsageLimits {
   #refreshing?: { result: Promise<boolean>; workers: Set<string> };
   #resumeSpacing = new UsageLimitResumeSpacing();
   #restored = false;
-  #runnerCredentials = new WeakMap<Pick<CodexAppServerSession, "request">, string>();
+  #runnerCredentials = new WeakMap<
+    Pick<CodexAppServerSession, "request">,
+    {
+      version: string;
+      account: Promise<string | null>;
+    }
+  >();
   #checkRestoredAccount = false;
 
   constructor(private readonly dependencies: CodexUsageLimitDependencies) {}
@@ -183,7 +189,7 @@ export class CodexUsageLimits {
     turn: Record<string, unknown>,
   ): void {
     if (limited && limited.turnId === turn.id) {
-      void this.#hold(sessionId, session, limited.message);
+      void this.#hold(sessionId, session, limited.message).catch(() => undefined);
       return;
     }
     if (turn.status === "completed" && !turn.error && this.#limits.has(sessionId)) {
@@ -201,13 +207,33 @@ export class CodexUsageLimits {
 
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
     const version = this.#credentials();
-    if (version !== undefined) this.#runnerCredentials.set(session, version);
+    if (version === undefined || !this.dependencies.accountSalt) return;
+    const account = this.#accountKey(
+      session.request(CODEX_ACCOUNT_SESSIONS_METHOD, {}, undefined, 1_000),
+    )
+      .then((key) => (this.#credentials() === version ? key : null))
+      .catch(() => null);
+    this.#runnerCredentials.set(session, { version, account });
   }
 
-  assertQueueAdmission(sessionId: string, session: Pick<CodexAppServerSession, "request">): void {
+  async prepareQueueAdmission(
+    sessionId: string,
+    session: Pick<CodexAppServerSession, "request">,
+  ): Promise<string | undefined> {
+    const runner = this.#runnerCredentials.get(session);
+    const version = this.#credentials();
+    if (!runner || version === undefined || version === runner.version) return;
+    const previous = await runner.account;
+    if (!previous || version !== this.#credentials()) return;
+    const current = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
+    if (!current || version !== this.#credentials()) return;
+    if (current !== previous) return version;
+    runner.version = version;
+  }
+
+  assertQueueAdmission(sessionId: string, changedAccountVersion?: string): void {
     if (this.isLimited(sessionId)) throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
-    const startedWith = this.#runnerCredentials.get(session);
-    if (startedWith !== undefined && startedWith !== this.#credentials())
+    if (changedAccountVersion !== undefined && changedAccountVersion === this.#credentials())
       throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
   }
 
@@ -425,7 +451,7 @@ export class CodexUsageLimits {
         limit.continueAt === null
           ? undefined
           : setTimeout(
-              () => void this.#fireContinue(sessionId).catch(() => undefined),
+              () => this.#fireContinueWithRetry(sessionId),
               usageLimitTimerDelay(limit.continueAt),
             );
       timer?.unref?.();
@@ -441,6 +467,19 @@ export class CodexUsageLimits {
         sessionId,
         usageLimitView(limit, this.dependencies.runtimeBootId),
       );
+  }
+
+  #fireContinueWithRetry(sessionId: string): void {
+    const held = this.#limits.get(sessionId);
+    void this.#fireContinue(sessionId).catch(() => {
+      const current = this.#limits.get(sessionId);
+      if (this.dependencies.isShuttingDown() || !current) return;
+      // If the ledger did not consume the deadline, retry the write before any native input.
+      if (held === current && current.limit.continueAt !== null) {
+        current.timer = setTimeout(() => this.#fireContinueWithRetry(sessionId), 60_000);
+        current.timer.unref?.();
+      }
+    });
   }
 
   /**
@@ -471,6 +510,14 @@ export class CodexUsageLimits {
       if (version !== this.#credentials())
         return this.#arm(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
     }
+    const live = await this.dependencies.readLive(sessionId).catch(() => null);
+    if (this.#limits.get(sessionId) !== held) return;
+    if (!usageLimitAutoContinue(this.dependencies.dataDir))
+      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
+    if (!live || live.status !== "idle") {
+      // Something else runs: look again shortly.
+      return this.#arm(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
+    }
     const requestId = randomUUID();
     this.#arm(
       sessionId,
@@ -482,14 +529,6 @@ export class CodexUsageLimits {
       },
       { continuing: requestId, publish: false },
     );
-    const live = await this.dependencies.readLive(sessionId).catch(() => null);
-    if (this.#limits.get(sessionId)?.continuing !== requestId) return;
-    if (!usageLimitAutoContinue(this.dependencies.dataDir))
-      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
-    if (!live || live.status !== "idle") {
-      // Something else runs: look again shortly.
-      return this.#arm(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
-    }
     const goal = isObject(live.goal) && live.goal.status === "usageLimited";
     const sender = this.#senders.get(sessionId);
     const result = (await this.dependencies
@@ -511,7 +550,7 @@ export class CodexUsageLimits {
     const current = this.#limits.get(sessionId);
     if (result?.accepted !== true && current?.continuing === requestId)
       // Refused: the person continues.
-      this.#arm(sessionId, { ...current.limit, manual: "stale" });
+      this.#arm(sessionId, { ...current.limit, manual: "stale" }, { persist: false });
   }
 
   /** The person's choice about the continue: off this time (`usage-limit-cancel`), or on. */

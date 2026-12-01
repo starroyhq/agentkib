@@ -11,6 +11,7 @@ import {
   CodexUsageLimits,
 } from "../../../packages/backend/src/agents/codex/usage-limits";
 import { readManagedUsageLimit } from "../../../packages/backend/src/managed-ledger";
+import * as ledger from "../../../packages/backend/src/managed-ledger";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -191,9 +192,7 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     const { limits, hit, live, publishLimit } = await fixture();
     const resolveQuota = hit("first");
     expect(limits.isLimited("session")).toBe(true);
-    expect(() => limits.assertQueueAdmission("session", { request: vi.fn() })).toThrow(
-      "worker-usage-limited",
-    );
+    expect(() => limits.assertQueueAdmission("session")).toThrow("worker-usage-limited");
     expect(live()).toMatchObject({ usageLimit: null });
     await expect(limits.refreshWorker("session")).resolves.toBe(false);
     expect(publishLimit).not.toHaveBeenCalled();
@@ -205,6 +204,26 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
       expect.objectContaining({ kind: "weekly", resetsAt: resetSeconds * 1_000 }),
     );
     expect(live()).toMatchObject({ usageLimit: { resetsAt: resetSeconds * 1_000 } });
+  });
+
+  it("keeps a due hold and retries after a ledger write fails without dispatching", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { limits, hit, controlSession } = await fixture();
+    hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const original = limits.view("session")!;
+    const save = vi.spyOn(ledger, "saveManagedUsageLimit").mockImplementationOnce(() => {
+      throw new Error("database is busy");
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(original.continueAt! - Date.now());
+      expect(controlSession).not.toHaveBeenCalled();
+      expect(limits.view("session")).toEqual(original);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(controlSession).toHaveBeenCalledTimes(1);
+    } finally {
+      save.mockRestore();
+    }
   });
 
   it("does not put the hold back after the person's send takes over", async () => {

@@ -71,6 +71,7 @@ const SCHEDULE_RETRY_INITIAL_MS = 5_000;
 const SCHEDULE_RETRY_MAX_MS = 120_000;
 const ACTIVE_SCAN_MS = 1_000;
 const IDLE_SCAN_MS = 30_000;
+const MIN_SCAN_INTERVAL_MS = 250;
 
 function scheduleRetryKey(session: ClaudeScheduledSession): string {
   // Recovery can rotate requestId and claim/release changes the live revision.
@@ -107,6 +108,7 @@ export class ClaudeHostScheduler {
   private flight?: Promise<void>;
   private sharedRuntimePrimary?: boolean;
   private wakeRequested = false;
+  private lastScanStarted = -Infinity;
   private hasPendingWork = false;
   private nextQuotaAt = Infinity;
 
@@ -145,17 +147,26 @@ export class ClaudeHostScheduler {
   }
 
   wake(): void {
-    if (!this.authorities.size) return;
-    if (this.flight) this.wakeRequested = true;
-    else void this.tick();
+    if (!this.authorities.size || this.wakeRequested) return;
+    if (this.flight) {
+      this.wakeRequested = true;
+      return;
+    }
+    if (performance.now() < this.lastScanStarted + MIN_SCAN_INTERVAL_MS) {
+      this.wakeRequested = true;
+      this.arm(0);
+    } else void this.tick();
   }
 
   private arm(delay: number): void {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      void this.tick();
-    }, delay);
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        void this.tick();
+      },
+      Math.max(delay, Math.ceil(this.lastScanStarted + MIN_SCAN_INTERVAL_MS - performance.now())),
+    );
     this.timer.unref();
   }
 
@@ -226,6 +237,8 @@ export class ClaudeHostScheduler {
     if (this.flight) return this.flight;
     clearTimeout(this.timer);
     this.timer = undefined;
+    this.wakeRequested = false;
+    this.lastScanStarted = performance.now();
     const started = Date.now();
     this.flight = this.run()
       .catch(() => {
@@ -236,7 +249,7 @@ export class ClaudeHostScheduler {
         if (!this.authorities.size) return;
         if (this.wakeRequested) {
           this.wakeRequested = false;
-          void this.tick();
+          this.wake();
           return;
         }
         const interval =

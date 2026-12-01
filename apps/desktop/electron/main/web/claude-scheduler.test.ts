@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 function useScheduleClock() {
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
 }
 
 function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
@@ -88,27 +88,44 @@ describe("idle host scheduling", () => {
     expect(f.scans()).toBe(20);
   });
 
+  it("starts on the first idle event and coalesces 100 idle events across one second", async () => {
+    const f = idle();
+    const starts: number[] = [];
+    f.invoke.mockImplementation(async () => {
+      starts.push(performance.now());
+      return { sessions: [] };
+    });
+    for (let index = 0; index < 100; index++) {
+      if (schedulesMayBeReady("state", { status: "idle" })) f.scheduler.wake();
+      if (index === 0) expect(starts).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(starts).toEqual([0, 250, 500, 750, 1_000]);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.scans()).toBe(5);
+  });
+
   it.each([
     ["enqueue", "invalidate", { domains: ["queue"] }],
     ["ready", "state", { status: "idle" }],
     ["resume", "invalidate", { domains: ["queue", "receipts"] }],
   ] as const)("wakes for the runtime %s event", async (_name, type, payload) => {
     const f = idle();
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1_250);
     if (schedulesMayBeReady(type, payload)) f.scheduler.wake();
     expect(f.scans()).toBe(2);
   });
 
   it("wakes immediately after waking the computer", async () => {
     const f = idle();
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_250);
     f.scheduler.wake();
     expect(f.scans()).toBe(2);
   });
 
   it("wakes immediately on a device authorization change", async () => {
     const f = idle();
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_250);
     f.scheduler.authorizationChanged("phone");
     expect(f.scans()).toBe(2);
   });
@@ -124,6 +141,9 @@ describe("idle host scheduling", () => {
     expect(f.scans()).toBe(1);
     resolve({ sessions: [] });
     await first;
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.scans()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(f.scans()).toBe(2);
   });
 

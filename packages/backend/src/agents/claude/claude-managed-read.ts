@@ -244,6 +244,8 @@ import {
   claudeScheduleBlocksWork,
   claudeScheduleListEntry,
   claudeScheduleNeedsUser,
+  claudeScheduleQuotaReaders,
+  expireClaudeSchedulePermits,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
   type ClaudeSchedulePermit,
@@ -2611,20 +2613,11 @@ export class ClaudeManagedReadOwner {
   }
 
   async #scheduleList(id?: string): Promise<Record<string, unknown>> {
-    for (const [permitId, permit] of this.#permits) {
-      if (permit.expiresAt >= Date.now()) continue;
-      this.#permits.delete(permitId);
-      this.#hostState.releaseClaim(permit.sessionId, permit.item.id);
-    }
+    expireClaudeSchedulePermits(this.#permits, this.#hostState);
     const requested = id ? this.#load(id) : null;
     const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
-    let accountKey: string | null | undefined, autoContinue: boolean | undefined;
-    const quota = {
-      accountKey: () =>
-        accountKey === undefined ? (accountKey = this.#usageLimitAccount()) : accountKey,
-      autoContinue: () => (autoContinue ??= usageLimitAutoContinue(this.dataDir)),
-    };
+    const quota = claudeScheduleQuotaReaders(this.dataDir, this.#usageLimitAccount);
     let skipped = false;
     for (const candidate of candidates) {
       try {

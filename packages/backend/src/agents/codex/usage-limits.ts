@@ -70,6 +70,7 @@ type CodexUsageHold = {
   probe?: { since: number; delay: number };
   timer?: ReturnType<typeof setTimeout>;
   continuing?: string;
+  restoredCredentialVersion?: string;
   pendingRead?: { cancelled: boolean };
 };
 
@@ -97,6 +98,7 @@ export class CodexUsageLimits {
   #senders = new Map<string, { deviceId: string; restrictNativePolicy: boolean }>();
   #credentialVersion?: string;
   #refreshing?: { result: Promise<boolean>; workers: Set<string> };
+  #accountProbe?: { version: string; result: Promise<string | null> };
   #resumeSpacing = new UsageLimitResumeSpacing();
   #restored = false;
   #runnerCredentials = new WeakMap<
@@ -161,8 +163,9 @@ export class CodexUsageLimits {
     );
   }
 
-  async #usedSinceSave(sessionId: string, savedAt: number): Promise<boolean> {
-    const turns = await this.dependencies.endedTurns?.(sessionId);
+  async #usedSinceSave(sessionId: string, savedAt: number): Promise<boolean | undefined> {
+    const turns = await this.dependencies.endedTurns?.(sessionId).catch(() => null);
+    if (turns === null) return undefined;
     // Use the new turn's start, so a delayed native terminal frame from the limited turn
     // cannot erase its own hold.
     return (
@@ -290,6 +293,20 @@ export class CodexUsageLimits {
       throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
   }
 
+  isAutomaticContinue(sessionId: string, requestId: string): boolean {
+    return this.#limits.get(sessionId)?.continuing === requestId;
+  }
+
+  assertAutomaticContinueDispatch(sessionId: string, requestId: string): void {
+    const hold = this.#limits.get(sessionId);
+    if (
+      hold?.continuing === requestId &&
+      hold.restoredCredentialVersion !== undefined &&
+      hold.restoredCredentialVersion !== this.#credentials()
+    )
+      throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+  }
+
   #credentials(): string | undefined {
     try {
       const home = this.dependencies.home();
@@ -352,7 +369,7 @@ export class CodexUsageLimits {
     const version = this.#credentials();
     const held = new Map([...this.#limits].filter(([, entry]) => !entry.pendingRead));
     const read = await this.dependencies.readAccountLimit(sessionId).catch(() => null);
-    const accountKey = await this.#accountKey(this.dependencies.readAccount?.(sessionId));
+    const accountKey = await this.#readAccountKey(sessionId, version);
     if (!isObject(read) || version !== this.#credentials() || this.dependencies.isShuttingDown())
       return false;
     // Codex validates this field against the active account. A missing field or a
@@ -371,6 +388,11 @@ export class CodexUsageLimits {
       const current = () => this.#limits.get(id) === entry && !entry.continuing;
       if (!current()) return;
       const changed = usageLimitAccountChanged(entry.limit.accountKey, accountKey);
+      if (changed && entry.limit.bootId !== this.dependencies.runtimeBootId) {
+        this.#arm(id, null);
+        recovered.push(id);
+        return;
+      }
       if (checkRestored && !changed && !workers.has(id)) return;
       const hit = codexUsageLimitHit(read, entry.limit.message);
       if (read.ordinaryUsageAllowed === true) {
@@ -422,6 +444,19 @@ export class CodexUsageLimits {
       previous: limit,
       autoContinue: usageLimitAutoContinue(this.dependencies.dataDir),
     });
+  }
+
+  #readAccountKey(sessionId: string, version: string | undefined): Promise<string | null> {
+    if (version === undefined || !this.dependencies.readAccount) return Promise.resolve(null);
+    if (this.#accountProbe?.version === version) return this.#accountProbe.result;
+    const probe = {
+      version,
+      result: this.#accountKey(this.dependencies.readAccount(sessionId)).finally(() => {
+        if (this.#accountProbe === probe) this.#accountProbe = undefined;
+      }),
+    };
+    this.#accountProbe = probe;
+    return probe.result;
   }
 
   async #accountKey(read?: Promise<unknown>): Promise<string | null> {
@@ -487,6 +522,7 @@ export class CodexUsageLimits {
     limit: UsageLimit | null,
     options: {
       continuing?: string;
+      restoredCredentialVersion?: string;
       publish?: boolean;
       persist?: boolean;
       pendingRead?: { cancelled: boolean };
@@ -522,6 +558,7 @@ export class CodexUsageLimits {
         savedAt,
         probe: options.probe,
         continuing: options.continuing,
+        restoredCredentialVersion: options.restoredCredentialVersion,
         pendingRead: options.pendingRead,
       });
     }
@@ -599,6 +636,7 @@ export class CodexUsageLimits {
       const used = await this.#usedSinceSave(sessionId, held.savedAt);
       if (this.#limits.get(sessionId) !== held || this.dependencies.isShuttingDown()) return;
       if (used) return this.#arm(sessionId, null);
+      if (used === undefined) return this.#retryRestoredHold(sessionId, held);
       if (Date.now() - held.limit.continueAt! > THIRTY_MINUTES_MS) {
         const live = await this.dependencies.readLive(sessionId).catch(() => null);
         if (this.#limits.get(sessionId) !== held || this.dependencies.isShuttingDown()) return;
@@ -609,6 +647,17 @@ export class CodexUsageLimits {
             { ...held.limit, continueAt: null, manual: "stale" },
             { savedAt: held.savedAt },
           );
+      }
+      if (held.limit.accountKey) {
+        const account = await this.#readAccountKey(sessionId, version);
+        if (this.#limits.get(sessionId) !== held || this.dependencies.isShuttingDown()) return;
+        if (!account || version !== this.#credentials())
+          return this.#retryRestoredHold(sessionId, held);
+        if (usageLimitAccountChanged(held.limit.accountKey, account)) {
+          this.#arm(sessionId, null);
+          this.dependencies.limitEnded(sessionId);
+          return;
+        }
       }
       const read = await this.dependencies.readAccountLimit(sessionId).catch(() => null);
       if (this.#limits.get(sessionId) !== held || this.dependencies.isShuttingDown()) return;
@@ -634,6 +683,7 @@ export class CodexUsageLimits {
       const used = await this.#usedSinceSave(sessionId, held.savedAt);
       if (this.#limits.get(sessionId) !== held || this.dependencies.isShuttingDown()) return;
       if (used || this.#targetGone(sessionId)) return this.#arm(sessionId, null);
+      if (used === undefined) return this.#retryRestoredHold(sessionId, held);
       if (version !== this.#credentials()) return this.#retryRestoredHold(sessionId, held);
     }
     if (!usageLimitAutoContinue(this.dependencies.dataDir))
@@ -652,7 +702,11 @@ export class CodexUsageLimits {
         continueAt: null,
         autoContinues: held.limit.autoContinues + 1,
       },
-      { continuing: requestId, publish: false },
+      {
+        continuing: requestId,
+        publish: false,
+        restoredCredentialVersion: restored && held.limit.accountKey ? version : undefined,
+      },
     );
     const goal = isObject(live.goal) && live.goal.status === "usageLimited";
     const sender = this.#senders.get(sessionId);
@@ -673,9 +727,23 @@ export class CodexUsageLimits {
       )
       .catch(() => null)) as Record<string, unknown> | null;
     const current = this.#limits.get(sessionId);
-    if (result?.accepted !== true && current?.continuing === requestId)
-      // Refused: the person continues.
-      this.#arm(sessionId, { ...current.limit, manual: "stale" }, { persist: false });
+    if (result?.accepted === true || current?.continuing !== requestId) return;
+    if (
+      current.restoredCredentialVersion !== undefined &&
+      result?.controlOutcome === "not-dispatched" &&
+      (result.reason ?? result.error) === REMOTE_ERROR_CODES.accountUnavailable
+    ) {
+      // Put the original reservation back on disk before making any new attempt.
+      this.#arm(sessionId, held.limit, {
+        savedAt: held.savedAt,
+        probe: held.probe,
+        publish: false,
+      });
+      this.#retryRestoredHold(sessionId, this.#limits.get(sessionId)!);
+      return;
+    }
+    // Without proof that our dispatch guard refused the attempt, leave the hold retired.
+    this.#arm(sessionId, { ...current.limit, manual: "stale" }, { persist: false });
   }
 
   /** The person's choice about the continue: off this time (`usage-limit-cancel`), or on. */

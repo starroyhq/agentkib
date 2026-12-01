@@ -3,7 +3,12 @@ import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
-import { armUsageLimit, usageLimitContinue, type UsageLimit } from "../../usage-limit";
+import {
+  armUsageLimit,
+  usageLimitAutoContinue,
+  usageLimitContinue,
+  type UsageLimit,
+} from "../../usage-limit";
 import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
@@ -30,6 +35,17 @@ export type ClaudeSchedulePermit = {
   revision: number;
   turnId: unknown;
 };
+
+export function expireClaudeSchedulePermits(
+  permits: Map<string, ClaudeSchedulePermit>,
+  host: Pick<ClaudeHostStateStore, "releaseClaim">,
+): void {
+  for (const [id, permit] of permits) {
+    if (permit.expiresAt >= Date.now()) continue;
+    permits.delete(id);
+    host.releaseClaim(permit.sessionId, permit.item.id);
+  }
+}
 
 export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
@@ -360,6 +376,15 @@ export function mayResumeClaudeOnAccountChange(
     usageLimitAccountChanged(limit.accountKey, accountKey?.()) &&
     autoContinue?.() === true
   );
+}
+
+export function claudeScheduleQuotaReaders(dataDir: string, readAccount: () => string | null) {
+  let accountKey: string | null | undefined;
+  let autoContinue: boolean | undefined;
+  return {
+    accountKey: () => (accountKey === undefined ? (accountKey = readAccount()) : accountKey),
+    autoContinue: () => (autoContinue ??= usageLimitAutoContinue(dataDir)),
+  };
 }
 
 export function claudeScheduleListEntry(

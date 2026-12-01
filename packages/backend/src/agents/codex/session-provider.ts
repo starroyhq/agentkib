@@ -3912,11 +3912,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         fingerprint,
       );
     if (record?.archived) throw new Error("session-archived");
-    if (
-      record &&
-      (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
-    )
-      throw new Error("stale-or-disabled-control");
     const waiting = this.#ownerWait.read(request.sessionId);
     if (
       waiting &&
@@ -4078,6 +4073,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const rejectInactive = (reason: string) => reject(reason, inactive.workspace_id);
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
       const wait = () =>
+        !this.#usageLimits.isAutomaticContinue(request.sessionId, request.requestId) &&
         !ownerWaitDispatch &&
         request.operation === "send" &&
         (workerOwner || !desktopOwnerHandoff) &&
@@ -4628,6 +4624,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       };
       const beforeDispatch = () => {
         assertDispatchable();
+        this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         if (method === "thread/queue/add")
           this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();
@@ -5295,6 +5292,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           params,
           request.expectedRevision,
           () => {
+            this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
             dispatchManagedCommand(this.host.dataDir, request.requestId);
             dispatched = true;
           },

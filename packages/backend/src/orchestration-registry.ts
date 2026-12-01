@@ -30,6 +30,7 @@ import {
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
 import {
+  compactHeldReports,
   reportRetryDelay,
   takeHeldReports,
   type ReportDelivery,
@@ -263,11 +264,8 @@ export class LeadRegistry {
       } else {
         lead.records = lead.records.slice(-MAX_RECORDS);
         lead.pendingReports ??= [];
-        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports) {
-          lead.pendingReports = lead.pendingReports.slice(-MAX_PENDING_REPORTS);
-          if (lead.pendingReportParts)
-            lead.pendingReportParts = lead.pendingReportParts.slice(-MAX_PENDING_REPORTS);
-        }
+        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
+          compactHeldReports(lead, MAX_PENDING_REPORTS);
         if (lead.pendingQuitReports && lead.pendingQuitReports.length > MAX_PENDING_REPORTS)
           lead.pendingQuitReports = lead.pendingQuitReports.slice(-MAX_PENDING_REPORTS);
         const now = Date.now();

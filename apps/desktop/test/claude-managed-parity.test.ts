@@ -320,6 +320,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const attributionChanged = vi.fn();
   const capabilitiesInvalidated = vi.fn();
+  const queueInvalidated = vi.fn();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -335,6 +336,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       {
         publish: (id, type, payload, live) => {
           if (publish && type === "state") publish(structuredClone(live));
+          if (
+            type === "invalidate" &&
+            Array.isArray(payload.domains) &&
+            payload.domains.includes("queue")
+          )
+            queueInvalidated(id);
           if (
             type === "invalidate" &&
             Array.isArray(payload.domains) &&
@@ -368,6 +375,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     workspace,
     attributionChanged,
     capabilitiesInvalidated,
+    queueInvalidated,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -638,6 +646,123 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { ...f, id, source, terminal, bridge, take, registerForeground, remoteRequest };
     }
 
+    it.each(["send", "queue-add"] as const)(
+      "publishes the automatic takeover before admitting %s at the new revision",
+      async (operation) => {
+        const updates: Record<string, unknown>[] = [];
+        const f = handoverFixture("inherited-plan", "plan", undefined, (live) =>
+          updates.push(live),
+        );
+        const before = await f.owner.live(f.id, true);
+        expect(before.revision).toBe(0);
+        expect(
+          await f.owner.adoptExitedTerminal(
+            f.id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).toBe(true);
+        expect(updates).toEqual([
+          expect.objectContaining({
+            sessionId: f.id,
+            revision: expect.any(Number),
+            execution: { owner: "agentkib", observed: false, confidence: "inferred" },
+            sendEnabled: true,
+          }),
+        ]);
+        expect(Number(updates[0]?.revision)).toBeGreaterThan(0);
+        const input = {
+          operation,
+          sessionId: f.id,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: 0,
+          experimentalEnabled: true,
+          text: "Continue from the terminal",
+        };
+        await expect(f.owner.request(input)).rejects.toThrow("stale-Claude-revision");
+        const current = {
+          ...input,
+          requestId: randomUUID(),
+          expectedRevision: updates[0]!.revision,
+        };
+        await expect(f.owner.request(current)).resolves.toMatchObject({ accepted: true });
+        await expect(f.owner.request(current)).resolves.toMatchObject({ accepted: true });
+        const frames = f.frames().filter(({ type }) => type === "user");
+        expect(frames.map(({ uuid }) => uuid)).toEqual(
+          operation === "send" ? [current.requestId] : [],
+        );
+      },
+    );
+
+    it("keeps sending available on automatic takeover retries until the terminal reconnects", async () => {
+      const f = handoverFixture();
+      const run = () =>
+        f.owner.adoptExitedTerminal(
+          f.id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        );
+      const original = vi.spyOn(f.owner, "adoptTerminal");
+      async function refuseAfterReadingLive(firstAttempt: boolean) {
+        const entered = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        original.mockImplementationOnce(async () => {
+          entered.resolve();
+          await finish.promise;
+          throw new Error("session-managed-by-another-runtime");
+        });
+        const attempt = run();
+        try {
+          await entered.promise;
+          expect(await f.owner.live(f.id, true)).toMatchObject({
+            status: firstAttempt ? "starting" : "idle",
+            sendEnabled: !firstAttempt,
+          });
+        } finally {
+          finish.resolve();
+          expect(await attempt).toBe(false);
+        }
+        expect(await f.owner.live(f.id, true)).toMatchObject({ status: "idle", sendEnabled: true });
+      }
+      await refuseAfterReadingLive(true);
+      await refuseAfterReadingLive(false);
+      Object.assign(f.source, { lastLeaseId: randomUUID() });
+      await refuseAfterReadingLive(true);
+      Object.assign(f.source, { bindingId: randomUUID() });
+      await refuseAfterReadingLive(true);
+      expect(original).toHaveBeenCalledTimes(4);
+    });
+
+    it("refuses the old takeover revision after another device starts a turn", async () => {
+      const f = handoverFixture("inherited-plan");
+      expect(
+        await f.owner.adoptExitedTerminal(
+          f.id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        ),
+      ).toBe(true);
+      const first = await control(f.owner, f.id, "send", { text: "The paired person's input" });
+      expect(first.accepted).toBe(true);
+      const stale = await control(f.owner, f.id, "send", {
+        deviceId: "agentkib-local-owner",
+        expectedRevision: 0,
+        text: "A stale preview",
+      }).catch((error: Error) => ({ error: error.message }));
+      expect(stale).not.toMatchObject({ accepted: true });
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([first.requestId]);
+    });
+
     it("rechecks delegation immediately before committing automatic terminal adoption", async () => {
       const f = handoverFixture();
       let eligible = true;
@@ -660,10 +785,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.owner.queuedReports(f.id)).toBe(0);
       expect(f.bridge.finishTerminalHandover).not.toHaveBeenCalled();
       expect(f.attributionChanged).not.toHaveBeenCalled();
+      expect(f.queueInvalidated).not.toHaveBeenCalled();
 
       eligible = true;
       await expect(take()).resolves.toBe(true);
       expect(f.owner.queuedReports(f.id)).toBe(1);
+      expect(f.queueInvalidated).toHaveBeenCalledExactlyOnceWith(f.id);
       expect(f.bridge.finishTerminalHandover).toHaveBeenCalledOnce();
       expect(f.attributionChanged).toHaveBeenCalledOnce();
     });
@@ -1100,6 +1227,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const request = f.remoteRequest();
       await expect(f.take(request)).resolves.toMatchObject({ accepted: true });
+      expect(f.queueInvalidated).toHaveBeenCalledExactlyOnceWith(f.id);
       expect(beforeExit).toMatchObject([
         {
           args: expect.arrayContaining([
@@ -4682,6 +4810,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(id).work).toHaveLength(1);
     });
 
+    it("asks for a rescan when a scheduled candidate read fails", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      await start(f.owner, sessionId);
+      await control(f.owner, sessionId, "queue-add", { text: "Keep until the read recovers" });
+      const failed = vi.spyOn(ClaudeHostStateStore.prototype, "read").mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      try {
+        expect(await f.owner.request({ operation: "schedule-list" })).toEqual({
+          sessions: [],
+          skipped: true,
+        });
+        expect(failed).toHaveBeenCalled();
+      } finally {
+        failed.mockRestore();
+      }
+      expect(await f.owner.request({ operation: "schedule-list" })).toMatchObject({
+        sessions: [{ sessionId, pending: true }],
+      });
+    });
+
     it("does not let another owner read-trigger recovery or claim scheduled work", async () => {
       const f = fixture();
       const sends = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
@@ -4694,14 +4844,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const original = new ClaudeHostStateStore(f.root, f.owner.bootId).read(id);
       const second = f.makeOwner();
       expect(second.catalog()).toHaveLength(1);
-      expect(
-        (
-          (await second.request({ operation: "schedule-list", sessionId: id })) as Record<
-            string,
-            any
-          >
-        ).sessions,
-      ).toEqual([]);
+      expect(await second.request({ operation: "schedule-list", sessionId: id })).toEqual({
+        sessions: [],
+        skipped: true,
+      });
       await expect(second.request({ operation: "queue-list", sessionId: id })).rejects.toThrow(
         "session-managed-by-another-runtime",
       );

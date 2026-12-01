@@ -138,15 +138,19 @@ export function projectWorkerSettings(
   const fields = record(state.writable ?? settings.writable);
   const effortNeedsModel =
     record(fields.effort).reason === REMOTE_ERROR_CODES.nativeModelUnconfirmed;
+  const selectedMatches = !modelOf(selected) || sameModel(modelOf(selected), modelId);
+  // A running turn may omit its effort. Show the value chosen while idle, never a catalog default.
   const reasoningEffort = effortNeedsModel
     ? null
-    : (string(effective.effort) ??
-      (currentMatches && !(pending && effective.effort === null)
-        ? string(current.effort)
-        : undefined) ??
-      matchingModel?.defaultEffort ??
-      (defaultsMatch ? string(defaults.effort) : undefined) ??
-      null);
+    : running
+      ? (string(current.effort) ?? (selectedMatches ? string(selected.effort) : undefined) ?? null)
+      : (string(effective.effort) ??
+        (currentMatches && !(pending && effective.effort === null)
+          ? string(current.effort)
+          : undefined) ??
+        matchingModel?.defaultEffort ??
+        (defaultsMatch ? string(defaults.effort) : undefined) ??
+        null);
   const clearingTier =
     !running &&
     effective !== current &&

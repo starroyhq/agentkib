@@ -13,7 +13,7 @@
 </p>
 
 - **Pick up the conversations you already have.** AgentKib finds local sessions from the Codex app, Claude Code terminals, and DeepSeek Harness. When a session can be continued, send your next message in the same conversation. [Session discovery](docs/sessions/discovery.md)
-- **Let a Project Agent coordinate the work.** On a macOS host, assign existing conversations as Workers, for example a Claude Code lead with Codex Workers. The Project Agent can give them tasks and receive their reports. If an eligible Claude Code lead’s terminal closes with work or reports pending, AgentKib can take over. [Project Agent guide](docs/agents/project-agent.md)
+- **Let a Project Agent coordinate the work.** On a macOS host, assign existing conversations as Workers, for example a Claude Code lead with Codex Workers. The Project Agent can give them tasks and receive their reports. [Project Agent guide](docs/agents/project-agent.md)
 - **Keep work moving away from your computer.** Pair a phone or browser to check progress. With full control, send messages and handle requests in supported sessions. Handle approvals and questions from an occupied Claude Code terminal in that terminal. On a compatible iPhone, you can handle eligible approvals from the lock screen. Official remote access connects to your running computer without router port forwarding. [Phone access](docs/remote/phone-access.md)
 
 ## Supported platforms and agents
@@ -26,8 +26,8 @@
 
 Windows and Linux ARM64 packages are previews. Stable macOS releases are signed and notarized. The direct-download Windows installer is currently unsigned and may trigger SmartScreen. [Installation guide](docs/INSTALL.md#english)
 
-- **Codex** supports new and eligible existing sessions on macOS, Windows, and Linux. Following live threads in the Codex app requires macOS and a compatible connection. [Codex guide](docs/agents/codex-managed.md)
-- **Claude Code** supports managed sessions on macOS and Linux. On Windows, browse local history or continue in the native Claude Code terminal. On macOS, AgentKib installs the bridge plugin by default for compatible Claude Code terminals. [Managed sessions](docs/agents/claude-code-managed.md) · [Terminal setup](docs/agents/claude-code-terminal.md)
+- **Codex** supports new and eligible existing sessions; Linux has not been accepted yet. Following live threads in the Codex app requires macOS and a compatible connection. [Codex guide](docs/agents/codex-managed.md)
+- **Claude Code** supports managed sessions on macOS and Linux. On Windows, browse local history. On macOS, AgentKib installs the bridge plugin by default for compatible Claude Code terminals. [Managed sessions](docs/agents/claude-code-managed.md) · [Terminal setup](docs/agents/claude-code-terminal.md)
 - **DeepSeek Harness** supports continuing sessions on macOS in beta. [DeepSeek Harness guide](docs/agents/deepseek-harness.md)
 - **Devin** supports starting and continuing sessions through a compatible, authenticated CLI on macOS. Windows and Linux continuation is pending validation. The Project Agent and Worker roles are pending validation with a live account. [Devin guide](docs/agents/devin.md)
 - **Antigravity** provides read-only access to available local app and IDE history, which you can import into supported agents. [Antigravity guide](docs/agents/antigravity.md)

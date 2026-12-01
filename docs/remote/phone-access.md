@@ -166,7 +166,7 @@ Plan／Goal 后续修正与分项验收见 [原生 Plan／Goal 接入验收](../
 
 电脑的账号登录失效时，尚未发送的提醒会在原有时限内等待。同一账号重新登录并恢复官方中继后，电脑会重新核对原订阅、会话权限和通知策略，再发送仍有效的提醒。
 
-提醒在电脑上加密，中继和 Apple 只转发密文；手机的通知扩展解密后显示，解不开时显示通用文字。每条提醒用新的 X25519 临时密钥与手机公钥协商，经 HKDF-SHA256（salt 为临时公钥接手机公钥，info 为 `agentkib-push-v1`）派生 AES-256-GCM 密钥，电脑的中继设备 ID 作为附加数据，中继无法把一台电脑的提醒冒充成另一台的。密文格式为 base64url：版本 `1`（1 字节）、临时公钥（32）、nonce（12）、密文、tag（16）；明文是 `{v: 1, ref, kind, sessionId, agent, title?, computer?, summary?, readOnly?, at}`，`kind` 为 `approval`、`question`、`verify`、`completed` 或 `failed`，`at` 为毫秒时间戳。实时活动的基础明文内容为 `{running, waiting, need?, startedAt, endedAt?}`（时间为秒）。手机公钥经已配对的 HTTPS 连接交给电脑，不经过账号服务。 终端 Claude 的审批和提问通知带 `readOnly: true`，有核实内容时在加密载荷附带 `summary`，点按后打开原会话。
+提醒在电脑上加密，中继和 Apple 只转发密文；手机的通知扩展解密后显示，解不开时显示通用文字。每条提醒用新的 X25519 临时密钥与手机公钥协商，经 HKDF-SHA256（salt 为临时公钥接手机公钥，info 为 `agentkib-push-v1`）派生 AES-256-GCM 密钥，电脑的中继设备 ID 作为附加数据参与密文完整性校验。密文格式为 base64url：版本 `1`（1 字节）、临时公钥（32）、nonce（12）、密文、tag（16）；明文是 `{v: 1, ref, kind, sessionId, agent, title?, computer?, summary?, readOnly?, at}`，`kind` 为 `approval`、`question`、`verify`、`completed` 或 `failed`，`at` 为毫秒时间戳。实时活动的基础明文内容为 `{running, waiting, need?, startedAt, endedAt?}`（时间为秒）。手机公钥经已配对的 HTTPS 连接交给电脑，不经过账号服务。 终端 Claude 的审批和提问通知带 `readOnly: true`，有核实内容时在加密载荷附带 `summary`，点按后打开原会话。
 
 `POST push/subscribe` 的正文为 `{publicKey, ref, alerts, liveActivity}`：`publicKey` 是 32 字节 X25519 公钥的 base64url，`ref` 是手机给这台电脑起的标识（8–64 位字母、数字、`_` 或 `-`），原样放进每条提醒，手机用它打开对应的电脑。选择不变时重复订阅不产生变化，App 每次启动都可以订阅。`POST push/unsubscribe` 取消。`GET access` 只对可以接收通知的配对返回 `push: {version: 1, subscribed, alerts?, liveActivity?}`；局域网连接、未绑定账号或自建中继没有这个字段，订阅返回 `409 push_unavailable`。订阅随配对保存，配对撤销、退出登录或账号登录结束时一起失效，同一登录配对了多次时以最近的订阅为准。
 
@@ -191,7 +191,7 @@ Plan／Goal 后续修正与分项验收见 [原生 Plan／Goal 接入验收](../
 
 主机在 `GET /api/web/v1/access` 中返回可选的 `pushPolicyVersion: 1` 和 `pushActivityVersion: 1`。支持 Worker 结果设置的客户端用 `GET /api/web/v1/access?pushPolicyVersion=2` 协商，支持的主机返回 `pushPolicyVersion: 2`，只支持原有策略的主机仍返回 `1`。不支持通知策略的主机省略该字段。桌面入口为「设置 → 会话 → 通知」。[假数据界面截图](../assets/r29-notification-settings.png)
 
-- `GET /api/web/v1/push/policy` 返回 `{policy}`。完全访问且有设置授权的设备可通过同路径 `POST` 局部更新 `enabled`、`categories`（审批、提问、完成、失败）、`onlyAway` 或 `quietHours`。桌面和手机使用同一台电脑保存的策略。勿扰以主机本地 `HH:mm` 表示，支持跨午夜，设为 `null` 关闭。勿扰期间暂缓普通提醒和会发出可见提醒的实时活动启动，已启动活动可静默更新。
+- `GET /api/web/v1/push/policy` 返回 `{policy}`。完全访问且有设置授权的设备可通过同路径 `POST` 局部更新 `enabled`、`categories`（审批、提问、完成、失败）、`onlyAway` 或 `quietHours`。桌面和手机使用同一台电脑保存的策略。安静时段以主机本地 `HH:mm` 表示，支持跨午夜，设为 `null` 关闭。安静时段内暂缓普通提醒和会发出可见提醒的实时活动启动，已启动活动可静默更新。
 - 协商到版本 `2` 时，可显示和更新 `workerResults`。默认为 `false`。开启后，Worker 的完成与失败遵守普通会话的通知策略。局部更新省略该字段时保留原值。旧客户端可继续按原有字段读写策略。
 - `GET /api/web/v1/push/activity` 返回 `{activity: {version, observedAt, running, waiting, priority?}}`，按设备的当前工作区授权计算。最优先的一项附会话 ID、Agent、类别和同类别计数，审批优先于提问。小组件重连时可读取快照，使用版本判断变化。
 - 手机可在订阅中加 `activityDetails: 1`，接收可选的 `version` 和 `activityEnvelope`。后者使用同一加密方案封装 `{v: 1, activity}`，可包含优先项及其会话标题。旧客户端仍可解码提醒和实时活动的基础字段。

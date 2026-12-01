@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
@@ -46,6 +46,45 @@ const expressionWrappers = new Set([
   "TSSatisfiesExpression",
   "TSTypeAssertion",
 ]);
+
+/** Workspace packages by the name other packages import them with. */
+const packageNames = new Map([
+  ["@agentkib/agent-identity", "packages/agent-identity"],
+  ["@agentkib/backend", "packages/backend"],
+  ["@agentkib/claude-bridge-plugin", "packages/claude-bridge-plugin"],
+  ["@agentkib/conversation-state", "packages/conversation-state"],
+  ["agentkib-dsh-bridge", "packages/dsh-bridge-plugin"],
+  ["@agentkib/runtime-protocol", "packages/runtime-protocol"],
+  ["@agentkib/session-catalog", "packages/session-catalog"],
+  ["@agentkib/session-ui", "packages/session-ui"],
+  ["@agentkib/ui", "packages/ui"],
+  ["@agentkib/web-client", "packages/web-client"],
+  ["@agentkib/desktop", "apps/desktop"],
+  ["@agentkib/web", "apps/web"],
+]);
+const leafPackages = new Set(["packages/runtime-protocol", "packages/ui"]);
+const contractPackages = new Set([
+  "packages/web-client",
+  "packages/conversation-state",
+  "packages/session-catalog",
+  "packages/agent-identity",
+]);
+const backendSource = "packages/backend/src/";
+const backendAgents = /^packages\/backend\/src\/agents\/([^/]+)\//;
+/** Files whose job is to wire every Agent's implementation into the runtime. */
+const agentAssembly = new Set([
+  "packages/backend/src/index.ts",
+  "packages/backend/src/sessions/providers.ts",
+]);
+const dependencySections = [
+  "packageDirection",
+  "desktopRuntime",
+  "backendCycles",
+  "agentCoupling",
+  "backendTopLevel",
+];
+const tightenHint =
+  "After removing it, run node scripts/check-architecture.mjs --tighten; the baseline only shrinks.";
 
 function agentLiteral(node) {
   while (expressionWrappers.has(node?.type)) node = node.expression;
@@ -92,7 +131,8 @@ export function scanSource(file, source) {
   const size = productFile(file) ? physicalLines(source) : 0;
   const agentJudgments = [];
   const markers = new Map();
-  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers };
+  const imports = [];
+  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers, imports };
 
   const { program, comments, errors } = parseSync(file, source, { sourceType: "unambiguous" });
   if (errors.length) {
@@ -105,7 +145,44 @@ export function scanSource(file, source) {
     !file.split("/").includes("agents");
   const countMarkers = workspaceSource.test(file);
   const identifierPositions = new Set();
+  const typeOnly = (kind, specifiers = []) =>
+    kind === "type" ||
+    (specifiers.length > 0 &&
+      specifiers.every((specifier) => (specifier.importKind ?? specifier.exportKind) === "type"));
   walk(program, (node) => {
+    if (node.type === "ImportDeclaration")
+      imports.push({
+        specifier: node.source.value,
+        start: node.start,
+        type: typeOnly(node.importKind, node.specifiers),
+        dynamic: false,
+      });
+    else if (
+      (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
+      node.source
+    )
+      imports.push({
+        specifier: node.source.value,
+        start: node.start,
+        type: typeOnly(node.exportKind, node.specifiers),
+        dynamic: false,
+      });
+    else if (
+      (node.type === "ImportExpression" &&
+        node.source?.type === "Literal" &&
+        typeof node.source.value === "string") ||
+      (node.type === "CallExpression" &&
+        node.callee?.type === "Identifier" &&
+        node.callee.name === "require" &&
+        node.arguments[0]?.type === "Literal" &&
+        typeof node.arguments[0].value === "string")
+    )
+      imports.push({
+        specifier: node.type === "ImportExpression" ? node.source.value : node.arguments[0].value,
+        start: node.start,
+        type: false,
+        dynamic: node.type === "ImportExpression",
+      });
     if (
       countAgentJudgments &&
       ((node.type === "BinaryExpression" &&
@@ -140,8 +217,137 @@ export function scanSource(file, source) {
       position += line.length + 1;
     }
   }
-  return { size, agentJudgments, markers };
+  return { size, agentJudgments, markers, imports };
 }
+
+function packageOf(file) {
+  return /^((?:apps|packages)\/[^/]+)\//.exec(file)?.[1];
+}
+
+/** The workspace file or package path an import points at; outside packages stay undefined. */
+function importTarget(file, specifier, known) {
+  if (specifier.startsWith(".")) {
+    const base = posix.normalize(posix.join(posix.dirname(file), specifier));
+    const stem = base.replace(/\.[cm]?js$/, "");
+    for (const candidate of [
+      base,
+      ...[".ts", ".tsx", ".mts", ".cts", ".js", ".mjs"].map((extension) => stem + extension),
+      ...["ts", "tsx", "js"].map((extension) => `${base}/index.${extension}`),
+    ])
+      if (known.has(candidate)) return candidate;
+    return base;
+  }
+  for (const [name, directory] of packageNames)
+    if (specifier === name || specifier.startsWith(name + "/")) return `${directory}/`;
+}
+
+function packageViolation(from, to) {
+  if (from === to || !to) return false;
+  if (leafPackages.has(from)) return true;
+  if (contractPackages.has(from)) return to !== "packages/runtime-protocol";
+  if (from === "packages/session-ui") return to === "packages/backend" || to.startsWith("apps/");
+  if (from === "packages/backend")
+    return (
+      ["packages/session-ui", "packages/ui", "packages/web-client"].includes(to) ||
+      to.startsWith("apps/")
+    );
+  return false;
+}
+
+function desktopSide(file) {
+  return file.startsWith("apps/desktop/src/")
+    ? "src"
+    : file.startsWith("apps/desktop/electron/")
+      ? "electron"
+      : undefined;
+}
+
+/** Strongly connected groups of backend files that import each other at runtime. */
+function runtimeCycles(edges) {
+  const index = new Map(),
+    low = new Map(),
+    stack = [],
+    onStack = new Set(),
+    groups = [];
+  let next = 0;
+  const visit = (file) => {
+    index.set(file, next);
+    low.set(file, next++);
+    stack.push(file);
+    onStack.add(file);
+    for (const target of edges.get(file) ?? []) {
+      if (!index.has(target)) {
+        visit(target);
+        low.set(file, Math.min(low.get(file), low.get(target)));
+      } else if (onStack.has(target)) low.set(file, Math.min(low.get(file), index.get(target)));
+    }
+    if (low.get(file) !== index.get(file)) return;
+    const group = [];
+    let member;
+    do {
+      member = stack.pop();
+      onStack.delete(member);
+      group.push(member);
+    } while (member !== file);
+    if (group.length > 1) groups.push(group.sort());
+  };
+  for (const file of [...edges.keys()].sort()) if (!index.has(file)) visit(file);
+  return groups.sort((first, second) => (first[0] < second[0] ? -1 : 1));
+}
+
+/**
+ * Dependency direction facts. Each map holds the import positions per "file -> target" (or per
+ * file), so a baseline can allow exactly the existing ones.
+ */
+export function dependencyFacts(files) {
+  const known = new Set(files.keys());
+  const packageDirection = new Map(),
+    desktopRuntime = new Map(),
+    agentCoupling = new Map(),
+    edges = new Map();
+  let backendTopLevel = 0;
+  const add = (map, key, position) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(position);
+  };
+  for (const [file, { imports = [] }] of files) {
+    if (!productFile(file) || !jsFamilyFile.test(file)) continue;
+    if (file.startsWith(backendSource) && !file.slice(backendSource.length).includes("/"))
+      backendTopLevel++;
+    const from = packageOf(file);
+    const side = desktopSide(file);
+    const ownAgent = backendAgents.exec(file)?.[1];
+    for (const { specifier, start, type, dynamic } of imports) {
+      const target = importTarget(file, specifier, known);
+      if (!target) continue;
+      const to = packageOf(target);
+      if (packageViolation(from, to)) add(packageDirection, `${file} -> ${to}`, start);
+      if (type) continue;
+      const targetSide = desktopSide(target);
+      if (side && targetSide && side !== targetSide) add(desktopRuntime, file, start);
+      const agent = backendAgents.exec(target)?.[1];
+      if (
+        agent &&
+        file.startsWith(backendSource) &&
+        agent !== ownAgent &&
+        (ownAgent || !agentAssembly.has(file))
+      )
+        add(agentCoupling, `${file} -> agents/${agent}`, start);
+      if (!dynamic && file.startsWith(backendSource) && known.has(target) && productFile(target))
+        edges.set(file, [...(edges.get(file) ?? []), target]);
+    }
+  }
+  return {
+    packageDirection,
+    desktopRuntime,
+    backendCycles: runtimeCycles(edges),
+    agentCoupling,
+    backendTopLevel,
+  };
+}
+
+const counted = (map) =>
+  sortedEntries([...map].map(([key, positions]) => [key, positions.length]));
 
 export function registryEntries(markdown) {
   // Other tables can track cross-repository decisions without registering local code.
@@ -181,12 +387,20 @@ export function captureBaseline(files) {
     if (markers.size)
       compatibility.set(file, sortedEntries([...markers].map(([key, hits]) => [key, hits.length])));
   }
+  const facts = dependencyFacts(files);
   return {
     agent: sortedEntries(agent),
     large: sortedEntries(large),
     compatibility: sortedEntries(compatibility),
+    packageDirection: counted(facts.packageDirection),
+    desktopRuntime: counted(facts.desktopRuntime),
+    backendCycles: facts.backendCycles,
+    agentCoupling: counted(facts.agentCoupling),
+    backendTopLevel: facts.backendTopLevel,
   };
 }
+
+const covers = (group, files) => files.every((file) => group.includes(file));
 
 export function tightenedBaseline(baseline, actual) {
   function tightenCounts(previous, current) {
@@ -196,6 +410,18 @@ export function tightenedBaseline(baseline, actual) {
       ),
     );
   }
+  const dependencies = {
+    packageDirection: tightenCounts(baseline.packageDirection ?? {}, actual.packageDirection ?? {}),
+    desktopRuntime: tightenCounts(baseline.desktopRuntime ?? {}, actual.desktopRuntime ?? {}),
+    // A remaining group stays; a group that split keeps only its remaining smaller groups.
+    backendCycles: (baseline.backendCycles ?? []).flatMap((group) =>
+      (actual.backendCycles ?? []).some((current) => covers(current, group))
+        ? [group]
+        : (actual.backendCycles ?? []).filter((current) => covers(group, current)),
+    ),
+    agentCoupling: tightenCounts(baseline.agentCoupling ?? {}, actual.agentCoupling ?? {}),
+    backendTopLevel: Math.min(baseline.backendTopLevel ?? 0, actual.backendTopLevel ?? 0),
+  };
   return {
     agent: tightenCounts(baseline.agent, actual.agent),
     large: tightenCounts(baseline.large, actual.large),
@@ -204,6 +430,9 @@ export function tightenedBaseline(baseline, actual) {
         const remaining = tightenCounts(markers, actual.compatibility[file] ?? {});
         return Object.keys(remaining).length ? [[file, remaining]] : [];
       }),
+    ),
+    ...Object.fromEntries(
+      dependencySections.filter((key) => key in baseline).map((key) => [key, dependencies[key]]),
     ),
   };
 }
@@ -269,6 +498,42 @@ export function duplicateUiPrimitiveViolations(filePaths) {
 
 export function violations(files, baseline, registry) {
   const errors = duplicateUiPrimitiveViolations(files.keys());
+  const facts = dependencyFacts(files);
+  const line = (key, positions, limit) => {
+    const file = key.split(" -> ")[0];
+    return `${file}:${resolvedLine(files.get(file).source, positions[limit])}`;
+  };
+  for (const [key, positions] of facts.packageDirection) {
+    const limit = baseline.packageDirection?.[key] ?? 0;
+    if (positions.length > limit)
+      errors.push(
+        `${line(key, positions, limit)}: ${key.split(" -> ")[0].split("/").slice(0, 2).join("/")} must not depend on ${key.split(" -> ")[1]}. Move what both need into packages/runtime-protocol (contracts) or the lower package. ${tightenHint}`,
+      );
+  }
+  for (const [key, positions] of facts.desktopRuntime) {
+    const limit = baseline.desktopRuntime?.[key] ?? 0;
+    if (positions.length > limit)
+      errors.push(
+        `${line(key, positions, limit)}: runtime import across apps/desktop/src and apps/desktop/electron (${positions.length} > ${limit}). Share a type-only import, or move the code into a package both use. ${tightenHint}`,
+      );
+  }
+  for (const group of facts.backendCycles)
+    if (!(baseline.backendCycles ?? []).some((allowed) => covers(allowed, group)))
+      errors.push(
+        `packages/backend/src: new runtime import cycle: ${group.join(" <-> ")}. Break it with an import type, a callback, or a shared lower module. ${tightenHint}`,
+      );
+  for (const [key, positions] of facts.agentCoupling) {
+    const limit = baseline.agentCoupling?.[key] ?? 0;
+    if (positions.length > limit)
+      errors.push(
+        `${line(key, positions, limit)}: ${key} reaches into another Agent's implementation. Go through the Provider, or move the shared part out of agents/. ${tightenHint}`,
+      );
+  }
+  const topLevelLimit = baseline.backendTopLevel ?? 0;
+  if (facts.backendTopLevel > topLevelLimit)
+    errors.push(
+      `packages/backend/src: ${facts.backendTopLevel} top-level files exceed the ${topLevelLimit}-file budget. Put new files in a directory. ${tightenHint}`,
+    );
   for (const [file, { source, size, agentJudgments, markers }] of files) {
     const agentLimit = baseline.agent[file] ?? 0;
     if (agentJudgments.length > agentLimit)
@@ -338,7 +603,8 @@ export function revisionBaseline(root, ref) {
       return [[entry.slice(0, separator).split(" ").at(-1), entry.slice(separator + 1)]];
     });
   const existing = tree.find(([, file]) => file === baselinePath);
-  if (existing) return JSON.parse(git(root, ["cat-file", "blob", existing[0]]));
+  const recorded = existing && JSON.parse(git(root, ["cat-file", "blob", existing[0]]));
+  if (recorded && dependencySections.every((key) => key in recorded)) return recorded;
 
   // At adoption compare against the actual base tree, so the bootstrap cannot
   // bless product changes introduced by the same PR.
@@ -358,12 +624,18 @@ export function revisionBaseline(root, ref) {
     files.set(file, contents.toString("utf8", head + 1, head + 1 + size));
     offset = head + size + 2;
   }
-  return captureBaseline(scanFiles(files));
+  // A base adopted before the dependency sections existed is measured for those sections.
+  return { ...captureBaseline(scanFiles(files)), ...recorded };
 }
 
 export function validateBaseline(baseline) {
-  if (!baseline || Object.keys(baseline).length !== 3)
-    throw new Error("Architecture baseline must have exactly three sections");
+  const sections = ["agent", "large", "compatibility", ...dependencySections];
+  if (
+    !baseline ||
+    !["agent", "large", "compatibility"].every((key) => key in baseline) ||
+    !Object.keys(baseline).every((key) => sections.includes(key))
+  )
+    throw new Error("Architecture baseline has unknown or missing sections");
   function counts(value, min) {
     return (
       value &&
@@ -378,7 +650,22 @@ export function validateBaseline(baseline) {
     !baseline.compatibility ||
     typeof baseline.compatibility !== "object" ||
     Array.isArray(baseline.compatibility) ||
-    !Object.values(baseline.compatibility).every((value) => counts(value, 1))
+    !Object.values(baseline.compatibility).every((value) => counts(value, 1)) ||
+    !["packageDirection", "desktopRuntime", "agentCoupling"].every(
+      (key) => !(key in baseline) || counts(baseline[key], 1),
+    ) ||
+    ("backendCycles" in baseline &&
+      !(
+        Array.isArray(baseline.backendCycles) &&
+        baseline.backendCycles.every(
+          (group) =>
+            Array.isArray(group) &&
+            group.length > 1 &&
+            group.every((file) => typeof file === "string"),
+        )
+      )) ||
+    ("backendTopLevel" in baseline &&
+      !(Number.isSafeInteger(baseline.backendTopLevel) && baseline.backendTopLevel >= 0))
   )
     throw new Error("Invalid architecture baseline counts");
 }
@@ -389,6 +676,11 @@ function summarize(baseline) {
     `Agent comparisons: ${sum(baseline.agent)} in ${Object.keys(baseline.agent).length} files`,
     `large product files: ${Object.keys(baseline.large).length}`,
     `compatibility markers: ${Object.values(baseline.compatibility).reduce((total, markers) => total + sum(markers), 0)} in ${Object.keys(baseline.compatibility).length} files`,
+    `reverse package imports: ${sum(baseline.packageDirection ?? {})}`,
+    `desktop src/electron runtime imports: ${sum(baseline.desktopRuntime ?? {})}`,
+    `backend cycles: ${(baseline.backendCycles ?? []).length}`,
+    `Agent coupling: ${sum(baseline.agentCoupling ?? {})} in ${Object.keys(baseline.agentCoupling ?? {}).length} files`,
+    `backend top-level files: ${baseline.backendTopLevel ?? 0}`,
   ].join("; ");
 }
 

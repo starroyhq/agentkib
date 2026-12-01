@@ -524,7 +524,7 @@ export class SessionStreamHub {
     return { subscriptionId, events: [event], cursor: event.cursor };
   }
 
-  invalidateCatalog(full = true): void {
+  invalidateCatalog(full: boolean | "read-state" = true): void {
     this.#sources.get("")?.catalog?.invalidate(undefined, full);
   }
 

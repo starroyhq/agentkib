@@ -10,7 +10,7 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
-import { observeReadHistory, readStateFileVersion } from "./read-state-history";
+import { commitReadHistory, observeReadHistory, readStateFileVersion } from "./read-state-history";
 import { conversationReadKey, ReadStateLedger } from "./read-state-ledger";
 import { canonicalize, pathIdentity } from "./paths";
 import { within } from "./files";
@@ -36,6 +36,27 @@ type Candidate = {
 
 const observationWindowMs = 12_000;
 const maxPollActiveMs = 50;
+
+type MeasurePollWork = <T>(work: () => T) => T;
+const unmetered: MeasurePollWork = (work) => work();
+
+/** Count only synchronous work invoked by this pass. Nested measurements count once. */
+class ReadStatePollBudget {
+  used = 0;
+  #measuring = false;
+
+  measure: MeasurePollWork = (work) => {
+    if (this.#measuring) return work();
+    const start = performance.now();
+    this.#measuring = true;
+    try {
+      return work();
+    } finally {
+      this.used += performance.now() - start;
+      this.#measuring = false;
+    }
+  };
+}
 
 function transcriptStamp(file: string | null): string | undefined {
   if (!file) return;
@@ -127,27 +148,29 @@ export class ConversationReadStates {
     return observer && executable ? { observer, target: { ...target, executable } } : null;
   }
 
-  async #resolveIndexed(id: string): Promise<ReadStateTarget> {
-    const reader = readStateProvider(this.store.sessions.get(id)?.agent);
+  async #resolveIndexed(id: string, measure: MeasurePollWork): Promise<ReadStateTarget> {
+    const reader = measure(() => readStateProvider(this.store.sessions.get(id)?.agent));
     if (!reader) throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
-    const source = await this.sessions.resolve(id);
-    if (!source.workspace) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    const nativeReader = readStateProvider(source.native.agent);
-    const workspace = nativeReader?.indexedWorkspace
-      ? nativeReader.indexedWorkspace(this, source)
-      : source.workspace;
-    if (!workspace || !within(canonicalize(workspace), canonicalize(source.workspace)))
-      throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    return {
-      provider: reader.agent,
-      home: reader.home(this),
-      nativeId: source.native.native_ref,
-      workspace,
-      transcript: "transcript" in source ? (source.transcript ?? null) : null,
-    };
+    const source = await measure(() => this.sessions.resolve(id));
+    return measure(() => {
+      if (!source.workspace) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+      const nativeReader = readStateProvider(source.native.agent);
+      const workspace = nativeReader?.indexedWorkspace
+        ? nativeReader.indexedWorkspace(this, source)
+        : source.workspace;
+      if (!workspace || !within(canonicalize(workspace), canonicalize(source.workspace)))
+        throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+      return {
+        provider: reader.agent,
+        home: reader.home(this),
+        nativeId: source.native.native_ref,
+        workspace,
+        transcript: "transcript" in source ? (source.transcript ?? null) : null,
+      };
+    });
   }
 
-  async #resolve(id: string): Promise<Target> {
+  async #resolve(id: string, measure: MeasurePollWork = unmetered): Promise<Target> {
     const flight = this.#flights.get(id);
     if (flight) return flight;
     const known = this.#candidates.get(id)?.target;
@@ -156,26 +179,29 @@ export class ConversationReadStates {
     const work = (async (): Promise<Target> => {
       let target: ReadStateTarget | null = null;
       for (const managed of this.#managedReaders) {
-        const resolved = managed.resolve(this, id);
+        const resolved = measure(() => managed.resolve(this, id));
         if (!resolved) continue;
         target = resolved instanceof Promise ? await resolved : resolved;
         break;
       }
-      target ??= await this.#resolveIndexed(id);
-      const reader = readStateProvider(target.provider);
-      if (!reader) throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
-      const result = {
-        ...target,
-        reader,
-        key: conversationReadKey(target.provider, target.home, target.nativeId),
-      };
-      const candidate = this.#candidates.get(id) ?? {
-        reader,
-        stale: true,
-      };
-      candidate.target = result;
-      this.#candidates.set(id, candidate);
-      return result;
+      const resolved = target ?? (await this.#resolveIndexed(id, measure));
+      return measure(() => {
+        const target = resolved;
+        const reader = readStateProvider(target.provider);
+        if (!reader) throw new Error(REMOTE_ERROR_CODES.readStateUnsupportedDetail);
+        const result = {
+          ...target,
+          reader,
+          key: conversationReadKey(target.provider, target.home, target.nativeId),
+        };
+        const candidate = this.#candidates.get(id) ?? {
+          reader,
+          stale: true,
+        };
+        candidate.target = result;
+        this.#candidates.set(id, candidate);
+        return result;
+      });
     })().catch((error: unknown) => {
       throw readStateFailure(error);
     });
@@ -187,31 +213,37 @@ export class ConversationReadStates {
     }
   }
 
-  async #observe(target: Target, scope: string): Promise<ConversationReadState> {
-    const native = this.#nativeTarget(target);
+  async #observe(
+    id: string,
+    target: Target,
+    scope: string,
+    measure: MeasurePollWork = unmetered,
+  ): Promise<ConversationReadState> {
+    const native = measure(() => this.#nativeTarget(target));
     const nativeSource = target.reader.native?.source;
     const sourceKey = JSON.stringify([target.key, scope]);
     if (native && nativeSource) {
-      const value = await native.observer.refresh(native.target, scope);
+      const value = await measure(() => native.observer.refresh(native.target, scope));
       if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-      if (value) {
-        if (value.status === "unknown") {
-          const persisted = this.ledger.nativeSnapshot(target.key)?.state;
-          if (persisted?.status === "unread")
-            return { ...persisted, source: nativeSource, freshness: "stale", version: null };
-        }
-        this.#sources.set(sourceKey, nativeSource);
-        this.#lastNative.set(sourceKey, value);
-        const revision = native.observer.revision(native.target);
-        if (revision && value.freshness === "current") {
-          try {
-            this.ledger.saveNative(target.key, value, revision);
-          } catch {
-            return { ...value, freshness: "stale" };
+      if (value)
+        return measure(() => {
+          if (value.status === "unknown") {
+            const persisted = this.ledger.nativeSnapshot(target.key)?.state;
+            if (persisted?.status === "unread")
+              return { ...persisted, source: nativeSource, freshness: "stale", version: null };
           }
-        }
-        return value;
-      }
+          this.#sources.set(sourceKey, nativeSource);
+          this.#lastNative.set(sourceKey, value);
+          const revision = native.observer.revision(native.target);
+          if (revision && value.freshness === "current") {
+            try {
+              this.ledger.saveNative(target.key, value, revision);
+            } catch {
+              return { ...value, freshness: "stale" };
+            }
+          }
+          return value;
+        });
     } else if (nativeSource) {
       // Missing executable is temporary; never silently switch an authoritative source.
       const previous =
@@ -223,49 +255,77 @@ export class ConversationReadStates {
         version: null,
       };
     }
-    const before = this.ledger.get(target.key, scope);
+    const before = measure(() => this.ledger.get(target.key, scope));
     const { ledgerOnly, readTranscript, transcriptProvider } = target.reader;
     try {
-      this.ledger.retryObservations(target.key, !!ledgerOnly);
-      if (ledgerOnly) {
-        const state = this.ledger.get(target.key, scope);
-        if (!isDeepStrictEqual(ledgerOnly(before), ledgerOnly(state))) this.changed();
-        return ledgerOnly(state);
-      }
+      measure(() => this.ledger.retryObservations(target.key, !!ledgerOnly));
+      if (ledgerOnly)
+        return measure(() => {
+          const state = ledgerOnly(this.ledger.get(target.key, scope));
+          if (!isDeepStrictEqual(ledgerOnly(before), state)) this.changed();
+          return state;
+        });
       if (target.transcript && transcriptProvider) {
-        const file = readTranscript ? await readTranscript(target.transcript) : target.transcript;
+        const transcript = target.transcript;
+        const file = readTranscript ? await measure(() => readTranscript(transcript)) : transcript;
         if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
         const work = this.sessions.nativeHistory;
-        const version = scope === "observer" && work ? transcriptStamp(file) : undefined;
+        const version =
+          scope === "observer" && work ? measure(() => transcriptStamp(file)) : undefined;
         if (scope === "observer" && work && !version)
           throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-        const observation =
-          work && version
-            ? await work.read("read-state-transcript", [
-                this.dataDir,
-                target.key,
-                transcriptProvider,
-                file,
-                version,
-              ])
-            : observeReadHistory(this.ledger, target.key, transcriptProvider, file);
-        if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-        if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
-          const persisted = this.ledger.nativeSnapshot(target.key);
-          const verified = persisted?.state ?? native.observer.lastVerified(native.target, scope);
-          if (verified && !this.ledger.handoff(target.key, scope, verified, persisted?.fingerprint))
-            return { ...this.ledger.get(target.key, scope), freshness: "stale", version: null };
-          this.#sources.set(sourceKey, "agentkib");
-        }
-        const state = this.ledger.get(target.key, scope);
-        if (!isDeepStrictEqual(before, state)) this.changed();
-        if (!observation.complete) {
-          const verified = native ? this.ledger.nativeSnapshot(target.key)?.state : null;
-          return verified?.status === "unread" && state.status !== "unread"
-            ? { ...verified, source: "agentkib", freshness: "stale", version: null }
-            : { ...state, freshness: "stale" };
-        }
-        return state;
+        const observation = await (async () => {
+          if (!work || !version)
+            return measure(() =>
+              observeReadHistory(this.ledger, target.key, transcriptProvider, file),
+            );
+          const saved = measure(() => this.ledger.checkpoint(target.key));
+          const workspace = measure(() => this.#observedWorkspace(id, target));
+          const sourceVersion =
+            file !== transcript ? measure(() => transcriptStamp(transcript)) : version;
+          const slice = await measure(() =>
+            work.read("read-state-transcript", [saved, transcriptProvider, file, version]),
+          );
+          if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+          const current = await this.#resolve(id, measure);
+          return measure(() => {
+            if (
+              this.#closed ||
+              current.key !== target.key ||
+              current.transcript !== transcript ||
+              current.workspace !== target.workspace ||
+              workspace !== this.#observedWorkspace(id, current) ||
+              transcriptStamp(file) !== version ||
+              (file !== transcript &&
+                (!sourceVersion || transcriptStamp(transcript) !== sourceVersion)) ||
+              !isDeepStrictEqual(this.ledger.checkpoint(target.key), saved)
+            )
+              throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+            return commitReadHistory(this.ledger, target.key, slice);
+          });
+        })();
+        return measure(() => {
+          if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+          if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
+            const persisted = this.ledger.nativeSnapshot(target.key);
+            const verified = persisted?.state ?? native.observer.lastVerified(native.target, scope);
+            if (
+              verified &&
+              !this.ledger.handoff(target.key, scope, verified, persisted?.fingerprint)
+            )
+              return { ...this.ledger.get(target.key, scope), freshness: "stale", version: null };
+            this.#sources.set(sourceKey, "agentkib");
+          }
+          const state = this.ledger.get(target.key, scope);
+          if (!isDeepStrictEqual(before, state)) this.changed();
+          if (!observation.complete) {
+            const verified = native ? this.ledger.nativeSnapshot(target.key)?.state : null;
+            return verified?.status === "unread" && state.status !== "unread"
+              ? { ...verified, source: "agentkib", freshness: "stale", version: null }
+              : { ...state, freshness: "stale" };
+          }
+          return state;
+        });
       }
       return { ...before, freshness: "stale" };
     } catch {
@@ -348,19 +408,28 @@ export class ConversationReadStates {
     }
   }
 
-  async get(id: string, scope: string): Promise<ConversationReadState> {
+  async get(
+    id: string,
+    scope: string,
+    measure: MeasurePollWork = unmetered,
+  ): Promise<ConversationReadState> {
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     for (const managed of this.#managedReaders) {
       const state = managed.beforeGet?.(this, id);
       if (state) return state;
     }
-    const target = await this.#resolve(id);
+    const target = await this.#resolve(id, measure);
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    const workspace = this.#observedWorkspace(id, target);
-    const before = target.reader.native ? undefined : transcriptStamp(target.transcript);
-    const value = await this.#observe(target, scope)
+    const [workspace, before] = measure(
+      () =>
+        [
+          this.#observedWorkspace(id, target),
+          target.reader.native ? undefined : transcriptStamp(target.transcript),
+        ] as const,
+    );
+    const value = await this.#observe(id, target, scope, measure)
       .then(async (state) => {
-        const result = await this.#withResultProof(target, scope, state);
+        const result = await measure(() => this.#withResultProof(target, scope, state));
         if (scope !== "observer" && this.#requiresResultProof(target, state)) {
           const key = JSON.stringify([target.key, scope]);
           const prior = this.#proofViews.get(key);
@@ -380,21 +449,23 @@ export class ConversationReadStates {
       .catch((error: unknown) => {
         throw readStateFailure(error);
       });
-    if (scope !== "observer") this.#interested.set(id, Date.now());
-    const candidate = this.#candidates.get(id)!;
-    candidate.stale = value.freshness !== "current";
-    candidate.observedWorkspace =
-      workspace === this.#observedWorkspace(id, target) ? workspace : undefined;
-    if (target.reader.native) this.#nativeSeeds.set(pathIdentity(target.home), { id, target });
-    else
-      candidate.observedFile =
-        target.transcript &&
-        before &&
-        !candidate.stale &&
-        before === transcriptStamp(target.transcript)
-          ? { path: target.transcript, version: before }
-          : undefined;
-    return value;
+    return measure(() => {
+      if (scope !== "observer") this.#interested.set(id, Date.now());
+      const candidate = this.#candidates.get(id)!;
+      candidate.stale = value.freshness !== "current";
+      candidate.observedWorkspace =
+        workspace === this.#observedWorkspace(id, target) ? workspace : undefined;
+      if (target.reader.native) this.#nativeSeeds.set(pathIdentity(target.home), { id, target });
+      else
+        candidate.observedFile =
+          target.transcript &&
+          before &&
+          !candidate.stale &&
+          before === transcriptStamp(target.transcript)
+            ? { path: target.transcript, version: before }
+            : undefined;
+      return value;
+    });
   }
 
   async update(
@@ -407,7 +478,7 @@ export class ConversationReadStates {
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     const target = await this.#resolve(id);
     if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-    const current = await this.#observe(target, scope).catch((error: unknown) => {
+    const current = await this.#observe(id, target, scope).catch((error: unknown) => {
       throw readStateFailure(error);
     });
     if (current.freshness !== "current" || current.version === null)
@@ -533,7 +604,7 @@ export class ConversationReadStates {
     if (this.#polling || this.#closed) return;
     this.#polling = true;
     try {
-      const active = performance.eventLoopUtilization();
+      const budget = new ReadStatePollBudget();
       const now = Date.now();
       const paired = now - this.#catalogObservedAt < observationWindowMs;
       const ids: string[] = [];
@@ -565,33 +636,35 @@ export class ConversationReadStates {
       const count = Math.min(20, candidates.length);
       const deadline = now + 4_500;
       let freshnessChanged = false;
-      for (let n = 0; n < count && !this.#closed && Date.now() < deadline; n++) {
+      for (let n = 0; n < count && !this.#closed; n++) {
         // An async resolver may complete synchronously. Give the IPC and heartbeat
         // an event-loop turn, then stop starting reads after this round's budget.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        if (this.#closed || performance.eventLoopUtilization(active).active >= maxPollActiveMs)
+        if (this.#closed || (n > 0 && (budget.used >= maxPollActiveMs || Date.now() >= deadline)))
           break;
         const id = candidates[this.#cursor++ % candidates.length]!;
         const candidate = this.#candidates.get(id);
         if (!candidate) continue;
         const target = candidate.target;
         const wasStale = candidate.stale;
-        if (
-          target &&
-          !wasStale &&
-          candidate.observedWorkspace &&
-          candidate.observedWorkspace === this.#observedWorkspace(id, target)
-        ) {
+        const unchanged = budget.measure(() => {
+          if (
+            !target ||
+            wasStale ||
+            !candidate.observedWorkspace ||
+            candidate.observedWorkspace !== this.#observedWorkspace(id, target)
+          )
+            return false;
           const native = this.#nativeTarget(target);
-          const unchanged = native
+          return native
             ? native.observer.keepUnchangedPoll?.(native.target)
             : candidate.observedFile &&
-              target.transcript === candidate.observedFile.path &&
-              transcriptStamp(target.transcript) === candidate.observedFile.version;
-          if (unchanged) continue;
-        }
+                target.transcript === candidate.observedFile.path &&
+                transcriptStamp(target.transcript) === candidate.observedFile.version;
+        });
+        if (unchanged) continue;
         try {
-          const value = await this.get(id, "observer");
+          const value = await budget.measure(() => this.get(id, "observer", budget.measure));
           candidate.stale = value.freshness !== "current";
         } catch {
           candidate.stale = true;

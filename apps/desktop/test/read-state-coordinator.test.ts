@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import {
   appendFileSync,
   mkdirSync,
@@ -28,6 +29,8 @@ import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-
 import { Commands } from "../../../packages/backend/src/commands";
 import { saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { conversationReadKey } from "../../../packages/backend/src/read-state-ledger";
+import { readHistorySlice } from "../../../packages/backend/src/read-state-history";
+import type { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import { WebAccessService } from "../electron/main/web/service";
@@ -50,7 +53,7 @@ const terminal = (id: string) =>
   ]
     .map((row) => JSON.stringify(row))
     .join("\n") + "\n";
-function fixture(native = true) {
+function fixture(native = true, work?: NativeHistoryWork) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-read-coordinator-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home"),
@@ -113,9 +116,14 @@ function fixture(native = true) {
   });
   const commands = new Commands();
   cleanups.push(() => commands.close());
-  const sessions = new SessionReaders(store.sessions, commands, environment, {
-    profiles: () => [],
-  } as unknown as CursorBridge);
+  const sessions = new SessionReaders(
+    store.sessions,
+    commands,
+    environment,
+    { profiles: () => [] } as unknown as CursorBridge,
+    undefined,
+    work,
+  );
   cleanups.push(() => sessions.close());
   let supported = native,
     revision = "one",
@@ -191,6 +199,53 @@ function fixture(native = true) {
     },
   };
 }
+
+it.each(["unchanged", "file changed", "ownership changed"] as const)(
+  "commits a parsed observer slice only after verifying the current source (%s)",
+  async (change) => {
+    const parsed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = vi.fn(
+      async (...[, input]: ["read-state-transcript", Parameters<typeof readHistorySlice>]) => {
+        const slice = readHistorySlice(...input);
+        parsed.resolve();
+        await release.promise;
+        return slice;
+      },
+    );
+    const f = fixture(false, { read } as unknown as NativeHistoryWork);
+    const file = path.join(f.root, "terminal.jsonl");
+    const nativeId = randomUUID();
+    writeFileSync(file, JSON.stringify({ type: "user", uuid: randomUUID() }) + "\n");
+    let workspace = f.workspace;
+    const owner = f.makeOwner(() => ({
+      provider: "claude-code",
+      home: f.environment.CLAUDE_CONFIG_DIR,
+      nativeId,
+      workspace,
+      transcript: file,
+    }));
+    const key = conversationReadKey("claude-code", f.environment.CLAUDE_CONFIG_DIR, nativeId);
+    const reading = owner.get("managed-claude", "observer");
+    try {
+      await parsed.promise;
+      expect(owner.ledger.checkpoint(key)).toEqual({ checkpoint: null, complete: false });
+      if (change === "file changed") appendFileSync(file, "{}\n");
+      if (change === "ownership changed") workspace = f.root;
+    } finally {
+      release.resolve();
+    }
+    const result = await reading;
+    expect(read).toHaveBeenCalledTimes(1);
+    if (change === "unchanged") {
+      expect(result.freshness).toBe("current");
+      expect(owner.ledger.checkpoint(key)).toMatchObject({ complete: true, checkpoint: { file } });
+    } else {
+      expect(result.freshness).toBe("stale");
+      expect(owner.ledger.checkpoint(key)).toEqual({ checkpoint: null, complete: false });
+    }
+  },
+);
 
 const bridgeChanges = [
   "unchanged",
@@ -639,6 +694,61 @@ describe("conversation read-state coordination", () => {
     });
   });
 
+  it.each([25, 60])(
+    "advances the cursor under unrelated load with %i ms of own work",
+    async (own) => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      const f = fixture();
+      const owner = f.makeOwner();
+      let time = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => time);
+      vi.spyOn(performance, "eventLoopUtilization").mockReturnValue({
+        idle: 40,
+        active: 60,
+        utilization: 0.6,
+      });
+      const rows = Array.from({ length: 20 }, (_, id) => ({
+        id: String(id),
+        agent: "claude-code",
+      }));
+      const state: ConversationReadState = {
+        status: "unknown",
+        source: "agentkib",
+        freshness: "stale",
+        latestResult: null,
+        firstUnread: null,
+        version: null,
+      };
+      const perRound = own === 25 ? 2 : 1;
+      let done = Promise.withResolvers<void>();
+      let inRound = 0;
+      const get = vi.spyOn(owner, "get").mockImplementation(async () => {
+        time += own;
+        // An unrelated callback runs while the observer is awaiting I/O.
+        await new Promise<void>((resolve) =>
+          setImmediate(() => {
+            time += 60;
+            resolve();
+          }),
+        );
+        if (++inRound === perRound) done.resolve();
+        return state;
+      });
+      for (let round = 0; round < 10; round++) {
+        inRound = 0;
+        done = Promise.withResolvers<void>();
+        owner.project(rows, "local");
+        await vi.advanceTimersByTimeAsync(5_000);
+        await done.promise;
+        await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+        expect(get).toHaveBeenCalledTimes((round + 1) * perRound);
+      }
+      expect(get.mock.calls.map(([id]) => id)).toEqual(
+        rows.slice(0, 10 * perRound).map(({ id }) => id),
+      );
+    },
+  );
+
   it("does not broadcast unchanged polling cycles but still detects native manual unread", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture(),
@@ -690,7 +800,9 @@ describe("conversation read-state coordination", () => {
     });
     await vi.advanceTimersByTimeAsync(5_000);
     await ready.promise;
-    expect(getReadState.mock.calls).toEqual([[f.alias, "observer"]]);
+    expect(getReadState.mock.calls.map(([id, scope]) => [id, scope])).toEqual([
+      [f.alias, "observer"],
+    ]);
     expect(f.request.mock.calls.some(([method]) => method === "thread/list")).toBe(true);
     expect(f.changed).toHaveBeenCalled();
     expect(owner.project(rows, "local")[0]?.readState).toMatchObject({

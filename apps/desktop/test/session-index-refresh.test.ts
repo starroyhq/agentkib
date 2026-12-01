@@ -50,6 +50,40 @@ afterEach(() => {
   for (const close of cleanup.splice(0).reverse()) close();
   vi.useRealTimers();
 });
+it("reads the identity salt once per store and discards a rolled-back salt", () => {
+  const first = new DatabaseSync(":memory:");
+  const second = new DatabaseSync(":memory:");
+  cleanup.push(
+    () => first.close(),
+    () => second.close(),
+  );
+  migrateSharedSchema(first);
+  migrateSharedSchema(second);
+  const sql = new Sql(first);
+  const other = new Sql(second);
+  const saltQueries = (db: Sql) =>
+    db.one("SELECT value FROM schema_meta WHERE key='conversation_salt'");
+  const store = new SessionStore(sql, () => "/fixture");
+  const reads = vi.spyOn(sql, "one");
+  let rolledBack: string | undefined;
+  expect(() =>
+    sql.transaction(() => {
+      rolledBack = store.identitySalt();
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(saltQueries(sql)).toBeUndefined();
+  reads.mockClear();
+
+  const salt = store.identitySalt();
+  expect(salt).not.toBe(rolledBack);
+  for (let i = 0; i < 6_000; i++) store.id("codex", `thread-${i}`);
+  expect(reads).toHaveBeenCalledTimes(2); // Initial read and the committed insert.
+  expect(new SessionStore(sql, () => "/fixture").identitySalt()).toBe(salt);
+  const rebuilt = new SessionStore(other, () => "/fixture");
+  expect(rebuilt.identitySalt()).not.toBe(salt);
+});
+
 const native = (agent: SessionAgent, ref: string): NativeSession => ({
   native_ref: ref,
   agent,

@@ -3491,6 +3491,18 @@ describe.skipIf(process.platform === "win32")(
     const leadPoll = (f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) =>
       f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true, ...extra });
 
+    function observePollTimer(waitMs: number) {
+      const entered = Promise.withResolvers<void>();
+      const setTimer = globalThis.setTimeout;
+      const timer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, delay, ...args) => {
+          if (delay === waitMs) entered.resolve();
+          return setTimer(callback, delay, ...args);
+        });
+      return { entered: entered.promise, restore: () => timer.mockRestore() };
+    }
+
     it("holds one terminal poll across ten paused seconds and wakes it on resume", async () => {
       const l = terminalLead();
       let paused: string | null = "user-paused";
@@ -3499,14 +3511,7 @@ describe.skipIf(process.platform === "win32")(
       const id = f.target.sessionId;
       expect(f.bridge.queueReport(id, "Waiting report")).toBe(false);
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-      const entered = Promise.withResolvers<void>();
-      const setTimer = globalThis.setTimeout;
-      const timer = vi
-        .spyOn(globalThis, "setTimeout")
-        .mockImplementation((callback, delay, ...args) => {
-          if (delay === 20_000) entered.resolve();
-          return setTimer(callback, delay, ...args);
-        });
+      const timer = observePollTimer(20_000);
       try {
         let finished = false;
         const poll = leadPoll(f, { waitMs: 20_000, reportAckIds: [] }).then((result) => {
@@ -3514,7 +3519,7 @@ describe.skipIf(process.platform === "win32")(
           return result;
         });
         expect(
-          await Promise.race([entered.promise.then(() => "waiting"), poll.then(() => "returned")]),
+          await Promise.race([timer.entered.then(() => "waiting"), poll.then(() => "returned")]),
         ).toBe("waiting");
         await vi.advanceTimersByTimeAsync(10_000);
         expect(finished).toBe(false);
@@ -3524,7 +3529,7 @@ describe.skipIf(process.platform === "win32")(
           { id: expect.any(String), text: "Waiting report" },
         ]);
       } finally {
-        timer.mockRestore();
+        timer.restore();
         vi.useRealTimers();
       }
     });
@@ -3614,12 +3619,19 @@ describe.skipIf(process.platform === "win32")(
       ).toEqual([]);
       expect(f.bridge.queuedReports(f.target.sessionId)).toBe(0);
       // A poll waiting for commands wakes for a new report.
-      const waiting = leadPoll(f, { waitMs: 10_000 });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const started = Date.now();
-      f.bridge.queueReport(f.target.sessionId, "report three");
-      expect((await waiting).body.lead.reports).toMatchObject([{ text: "report three" }]);
-      expect(Date.now() - started).toBeLessThan(5_000);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const timer = observePollTimer(10_000);
+      try {
+        const waiting = leadPoll(f, { waitMs: 10_000 });
+        expect(
+          await Promise.race([timer.entered.then(() => "waiting"), waiting.then(() => "returned")]),
+        ).toBe("waiting");
+        f.bridge.queueReport(f.target.sessionId, "report three");
+        expect((await waiting).body.lead.reports).toMatchObject([{ text: "report three" }]);
+      } finally {
+        timer.restore();
+        vi.useRealTimers();
+      }
       const call = await f.post("/v1/lead-call", { name: "worker_list", input: { limit: 1 } });
       expect(call).toMatchObject({ status: 200, body: { text: '{"workers":[]}', isError: false } });
       expect(l.calls).toEqual([

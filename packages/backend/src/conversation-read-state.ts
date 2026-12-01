@@ -751,7 +751,8 @@ export class ConversationReadStates {
         }
         const observed = this.#candidates.get(id);
         if (observed) observed.stale = stale;
-        freshnessChanged ||= wasStale !== stale;
+        // Background discovery alone does not change a result or a reader cursor.
+        if (!slow) freshnessChanged ||= wasStale !== stale;
       }
       // Native receipts and fallback results emit their own semantic invalidations.
       // An unchanged five-second revalidation must not restart the catalog refresh loop.

@@ -1,6 +1,10 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { CLAUDE_BRIDGE_PLUGIN_VERSION } from "@agentkib/runtime-protocol";
+import {
+  CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
+  CLAUDE_BRIDGE_MANAGED_ENV,
+  CLAUDE_BRIDGE_PLUGIN_VERSION,
+} from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
 import {
   discoverAgentKib,
@@ -28,6 +32,7 @@ async function fixture(
   options: {
     discovery?: boolean;
     storedCredential?: boolean;
+    missingCredential?: boolean;
     skipSessionStart?: boolean;
     storedLegacyBinding?: boolean;
     autoReplies?: Array<{ status: number; body: Value }>;
@@ -83,7 +88,13 @@ async function fixture(
       DISCOVERY,
       JSON.stringify({ protocol: 1, socketPath: "/private/bridge.sock", autoKey: AUTO_KEY }),
     );
-  if (options.storedCredential) stored.set(`credentialPath:${nativeId}`, connection.credentialPath);
+  if (options.storedCredential)
+    stored.set(
+      `credentialPath:${nativeId}`,
+      options.missingCredential
+        ? `${connection.credentialPath}.missing`
+        : connection.credentialPath,
+    );
   const api: Value = {
     session: {
       id: async () => nativeId,
@@ -178,6 +189,7 @@ async function fixture(
     status,
     completeTurn,
     pings,
+    timers,
     run,
     setReachable(value: boolean) {
       reachable = value;
@@ -195,6 +207,109 @@ async function fixture(
 }
 
 describe("Claude bridge plugin automatic pairing", () => {
+  it("does not start, discover, or claim in an AgentKib-managed Claude child", async () => {
+    const commands = vi.fn();
+    const readCredential = vi.fn();
+    const f = await fixture({
+      storedCredential: true,
+      configure: (api) => {
+        api.env.get = async (name: string) =>
+          name === CLAUDE_BRIDGE_MANAGED_ENV ? "1" : "/Users/demo";
+        api.command.register = commands;
+        api.store.get = readCredential;
+      },
+    });
+    await f.run("ui.render", { component: "AbovePrompt", props: { isWorking: false } });
+    await f.run("turn.start", { turnId: randomUUID(), text: "managed turn" });
+    await f.completeTurn();
+    expect(f.timers).toHaveLength(0);
+    expect(f.calls).toHaveLength(0);
+    expect(f.pings).toHaveLength(0);
+    expect(commands).not.toHaveBeenCalled();
+    expect(readCredential).not.toHaveBeenCalled();
+  });
+
+  it("automatically replaces a missing saved credential using a legacy host reply", async () => {
+    const f = await fixture({ storedCredential: true, missingCredential: true });
+    expect(f.calls.some((call) => call.url.endsWith("/reconnect"))).toBe(false);
+    expect(f.autoPairs().map(({ body }) => body)).toMatchObject([
+      {
+        protocol: 1,
+        pluginVersion: CLAUDE_BRIDGE_PLUGIN_VERSION,
+        nativeId: f.nativeId,
+        clientFeatures: expect.arrayContaining([CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE]),
+      },
+    ]);
+    expect(f.stored.get(`credentialPath:${f.nativeId}`)).toBe(f.connection.credentialPath);
+    const event = f.calls.find(({ url }) => url.endsWith("/events"))?.body.events[0];
+    expect(event?.event.snapshot.messages).toEqual([{ role: "user", text: "native history" }]);
+    expect(await f.status()).toContain("is connected");
+  });
+
+  it("still honors a host's disconnect when the saved credential is gone", async () => {
+    const f = await fixture({
+      storedCredential: true,
+      missingCredential: true,
+      autoReplies: [{ status: 409, body: { error: "bridge-auto-declined" } }],
+    });
+    await f.completeTurn();
+    await f.tick(16);
+    expect(f.autoPairs()).toHaveLength(1);
+    expect(f.stored.get(`credentialPath:${f.nativeId}`)).toBe(
+      `${f.connection.credentialPath}.missing`,
+    );
+    expect(await f.status()).toContain("was disconnected or cleared");
+  });
+
+  it("keeps the missing credential diagnosis until a host can be discovered", async () => {
+    const f = await fixture({ storedCredential: true, missingCredential: true, discovery: false });
+    expect(await f.status()).toContain(
+      "saved AgentKib connection for this session could not be read",
+    );
+    f.publishDiscovery();
+    await f.completeTurn();
+    expect(f.autoPairs()).toHaveLength(1);
+    expect(await f.status()).toContain("is connected");
+  });
+
+  it("reconnects instead when the credential reappears during discovery", async () => {
+    const f = await fixture({
+      skipSessionStart: true,
+      storedCredential: true,
+      missingCredential: true,
+    });
+    const messages = f.api.session.messages;
+    f.api.session.messages = () => {
+      f.files.set(
+        `${f.connection.credentialPath}.missing`,
+        f.files.get(f.connection.credentialPath)!,
+      );
+      return messages();
+    };
+    await f.run("session.start", { cwd: f.cwd, isInteractive: true, surface: "terminal" });
+    await f.completeTurn();
+    await f.tick(16);
+    expect(f.autoPairs()).toHaveLength(0);
+    expect(f.calls.filter(({ url }) => url.endsWith("/reconnect"))).toHaveLength(1);
+    expect(await f.status()).toContain("is connected");
+  });
+
+  it("keeps an existing unreadable credential on the reconnect path", async () => {
+    const f = await fixture({
+      storedCredential: true,
+      configure: (api) => {
+        const read = api.fs.read;
+        api.fs.read = (file: string) =>
+          file.endsWith("/credential.json") ? Promise.reject(new Error("denied")) : read(file);
+      },
+    });
+    await f.completeTurn();
+    expect(f.autoPairs()).toHaveLength(0);
+    expect(await f.status()).toContain(
+      "saved AgentKib connection for this session could not be read",
+    );
+  });
+
   it("reconnects a reloaded terminal using its saved credential without session.start", async () => {
     const f = await fixture({ storedCredential: true, skipSessionStart: true });
     expect(f.calls).toHaveLength(0);

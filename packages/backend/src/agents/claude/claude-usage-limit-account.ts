@@ -8,6 +8,14 @@ export type ClaudeUsageLimitAccountCache = {
   entry?: { identity: string; accountKey: string | null };
 };
 
+export function createClaudeUsageLimitAccountReader(
+  environment: () => NodeJS.ProcessEnv,
+  salt: () => string,
+): () => string | null {
+  const cache: ClaudeUsageLimitAccountCache = {};
+  return () => claudeUsageLimitAccount(environment(), salt, cache);
+}
+
 function fileIdentity(filename: string, stat: import("node:fs").BigIntStats): string {
   return [filename, stat.dev, stat.ino, stat.mtimeNs, stat.size].join("\0");
 }

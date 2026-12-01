@@ -4853,6 +4853,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         runtimeBootId: this.host.runtimeBootId,
       };
       finishManagedCommand(this.host.dataDir, request.requestId, result);
+      if (method === "thread/queue/add") this.#usageLimits.probeQueuedRunnerAccount(runner.session);
       return result;
     } catch (error) {
       if (quitResume && error instanceof CodexQuitQueueManual) {

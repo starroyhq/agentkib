@@ -7465,6 +7465,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       });
       writeFileSync(auth, "synthetic original login");
       expect(await f.send()).toMatchObject({ accepted: true });
+      expect(f.methods).not.toContain("accountSession/list");
       const enqueue = async () => f.sendWithState(await f.live(), { operation: "queue-add" });
       expect(await enqueue()).toMatchObject({ accepted: true });
       replacement = true;

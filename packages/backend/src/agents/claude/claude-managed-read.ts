@@ -246,10 +246,7 @@ import {
   resumeClaudeScheduleQueue,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
-import {
-  claudeUsageLimitAccount,
-  type ClaudeUsageLimitAccountCache,
-} from "./claude-usage-limit-account";
+import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { projectClaudeManagedActivities, publicBackgroundTasks } from "./claude-managed-activities";
@@ -2671,14 +2668,10 @@ export class ClaudeManagedReadOwner {
     return { accepted: outcome === "continued", outcome };
   }
 
-  readonly #usageLimitAccountCache: ClaudeUsageLimitAccountCache = {};
-  #usageLimitAccount(): string | null {
-    return claudeUsageLimitAccount(
-      this.environment,
-      () => this.store.sessions.identitySalt(),
-      this.#usageLimitAccountCache,
-    );
-  }
+  readonly #usageLimitAccount = createClaudeUsageLimitAccountReader(
+    () => this.environment,
+    () => this.store.sessions.identitySalt(),
+  );
 
   async #schedule(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {
     if (

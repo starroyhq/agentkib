@@ -96,7 +96,7 @@ export class CodexUsageLimits {
     Pick<CodexAppServerSession, "request">,
     {
       version: string;
-      account: Promise<string | null>;
+      account?: Promise<string | null>;
     }
   >();
   #checkRestoredAccount = false;
@@ -208,12 +208,19 @@ export class CodexUsageLimits {
   trackRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
     const version = this.#credentials();
     if (version === undefined || !this.dependencies.accountSalt) return;
-    const account = this.#accountKey(
+    this.#runnerCredentials.set(session, { version });
+  }
+
+  probeQueuedRunnerAccount(session: Pick<CodexAppServerSession, "request">): void {
+    const runner = this.#runnerCredentials.get(session);
+    // Learn the original login only after an accepted enqueue, never on the first-send path.
+    if (!runner || runner.account || this.#credentials() !== runner.version) return;
+    const version = runner.version;
+    runner.account = this.#accountKey(
       session.request(CODEX_ACCOUNT_SESSIONS_METHOD, {}, undefined, 1_000),
     )
       .then((key) => (this.#credentials() === version ? key : null))
       .catch(() => null);
-    this.#runnerCredentials.set(session, { version, account });
   }
 
   async prepareQueueAdmission(

@@ -41,11 +41,17 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0374"></a>
+
 ### Updating to 0.37.4
 
-**Empty the Codex queue before switching Codex accounts.** After a switch, the native queue can take and fail each pending item. Each failure produces its own report for a Project Agent, and AgentKib does not replay those items. Check that a new message succeeds on the new account before queueing more work.
+- **Empty the Codex queue before switching Codex accounts.** Let pending items finish or remove them first. Codex owns the native queue. On an account switch, it can take and fail pending items one at a time. If the session is a Worker, each failure can generate a separate report. AgentKib leaves those items to Codex and never replays them. When AgentKib can verify an account change or knows quota is exhausted, it refuses new additions to that native queue. After switching, send one message and confirm it succeeds before queueing more work.
+- **Stopping a Project Agent pauses delegation.** Running Worker turns can finish. Tasks already queued in a Worker stay queued and can still run, including after that Worker’s quota resets. To keep one from starting, open that Worker and remove the task or pause its queue. AgentKib keeps reports it has yet to deliver, including quit and update reports. Use **Resume** or send a new message to the Project Agent to clear a pause caused by stopping. A manual pause from the Project Agent panel still needs to be resumed there. A report already in the agent’s native queue can still arrive.
+- **Assigning an idle Claude Code session.** When AgentKib verifies that the terminal has exited and it can send to the original session, you can assign it as a Worker. Assignment records the relationship and the first task can take over. For a session without a terminal bridge binding, the first delegated send uses the stricter of the last verified terminal permission mode and any mode saved in AgentKib. When AgentKib can verify that the transcript has no supported terminal permission mode, it compares against the normal approval mode. If the handover cannot be verified, it declines the task. Any model and reasoning effort already selected in AgentKib are preserved.
 
-Restored Codex quota holds are cleared if the session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude quota hold saved before account binding keeps the earlier version’s manual recovery behavior across an app restart.
+Eligible managed Claude Code and Codex sessions retain their scheduled quota continuation after restart. Codex checks the current account before it continues. Restored holds are cleared if the Codex session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude Code quota hold saved before account binding keeps the earlier version’s manual recovery behavior across a restart.
+
+Before going back to 0.37.2 or 0.37.3, resume delegation and let pending Worker reports finish delivering. An older version can trim earlier batches when it writes the delegation record. If you go back to 0.37.3, it reads the ledger with its older rules and ignores Codex quota holds. A stop-induced delegation pause that is still saved may need a manual **Resume** there.
 
 ### macOS signing and historical packages
 
@@ -109,11 +115,17 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
 
+<a id="更新至-0374"></a>
+
 ### 更新至 0.37.4
 
-**切换 Codex 账号前，队列里不要留待发。** 换号后，Codex 原生队列可能逐条取出待发项并失败。项目 Agent 会收到逐条失败汇报，AgentKib 不会重派这些条目。换号后先发一条消息确认可用，再排后续任务。
+- **切换 Codex 账号前，队列里不要留待发。** 先等原来的任务发完，或从队列移除。待发项仍由 Codex 的原生队列管理。换号后，这个队列可能逐条取出待发项并失败。会话是 Worker 时，项目 Agent 可能收到逐条失败汇报。AgentKib 不重派这些条目。能核实账号已更换或确认额度用完时，AgentKib 会拒绝往这个原生队列添加新待发。换号后先发一条消息确认可用，再排后续任务。
+- **停止项目 Agent 会暂停委派。** Worker 已经开始的轮次可以继续。已经排进 Worker 队列的任务仍可能启动，包括 Worker 的额度重置后。要阻止任务启动，请打开对应的 Worker，删除该任务或暂停它的队列。AgentKib 保留尚未送出的汇报，包括退出和更新汇报。因停止而暂停时，点击「恢复」或继续给项目 Agent 发消息即可恢复委派。在项目 Agent 面板主动暂停的，仍需从面板恢复。已进入 Agent 原生队列的汇报仍可能送达。
+- **直接指派空闲的 Claude Code 会话。** AgentKib 核实终端已退出且原会话可发送后，可以直接指派。指派只登记关系，第一次派工时可接管。没有终端桥接绑定时，首次派工采用转录里最后核实的权限和 AgentKib 已保存权限中较严格的一档。能确认没有受支持的终端模式时，以默认审批模式比较。接管证据无法核实时会拒绝派工。AgentKib 保留已经选好的模型和推理强度。
 
-Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，升级后会清除旧的保持。旧版留下且没有账号绑定的 Claude 额度保持，重启后仍按旧版规则手动恢复。
+符合条件的托管 Claude Code 和 Codex 会话重启后保留额度续跑排期。Codex 续跑前会核对当前账号。Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，旧保持会清除。旧版留下且没有账号绑定的 Claude Code 额度保持，重启后仍按旧版规则手动恢复。
+
+回退到 0.37.2 或 0.37.3 前，请先恢复委派并送完待发的 Worker 汇报。旧版写入委派记录时可能截掉较早的批次。0.37.3 按旧规则读取账本，会忽略 Codex 的额度保持。由停止产生且仍保留的委派暂停，在旧版可能需要手动「恢复」。
 
 ### macOS 签名与历史包
 

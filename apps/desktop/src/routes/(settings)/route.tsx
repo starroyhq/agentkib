@@ -96,6 +96,12 @@ function SettingsLayout() {
       style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
       className={cn(
         "group app-shell app-shell-settings app-shell-headerless !grid !h-full !w-full !min-h-0 !overflow-hidden",
+        // Below 1024px the docked settings sidebar keeps its icon bar on one row instead of
+        // wrapping it into scattered icons, and its list scrolls so the current section stays
+        // reachable. Kept here because styles.css is at its line budget.
+        "max-[1023px]:[&_.app-sidebar-dual_.app-activity-bar]:!flex-nowrap max-[1023px]:[&_.app-sidebar-dual_.app-activity-bar]:!overflow-x-auto",
+        "max-[1023px]:[&_.app-sidebar-dual_.activity-bar-navigation]:!flex-initial max-[1023px]:[&_.app-sidebar-dual_.activity-bar-navigation]:!flex-nowrap max-[1023px]:[&_.app-sidebar-dual_.activity-bar-navigation]:!order-none",
+        "max-[1023px]:[&_.settings-sidebar-content]:!min-h-0 max-[1023px]:[&_.settings-sidebar-content]:!overflow-y-auto",
         sidebarWidth.dragging && "app-shell-sidebar-resizing",
       )}
     >

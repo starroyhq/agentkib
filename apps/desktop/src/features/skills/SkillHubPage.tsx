@@ -567,9 +567,7 @@ export function SkillHubPage({
             </TabsTrigger>
           </TabsList>
         </Tabs>
-        <p className="min-w-0 flex-1 text-xs text-muted-foreground">
-          {tr("skills.libraryLocation")}
-        </p>
+        <span className="flex-1" />
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
             <MoreHorizontal size={14} />
@@ -888,14 +886,9 @@ export function SkillHubPage({
               <div className="grid justify-items-center gap-3">
                 <Library className="text-muted-foreground" size={24} />
                 <h2 className="font-semibold">{tr("skills.libraryEmpty")}</h2>
-                {usageTotalKnown && (
+                {usageTotalKnown && importableCount > 0 && (
                   <p className="text-sm text-muted-foreground">
-                    {tr(
-                      importableCount > 0 ? "skills.libraryEmptyHint" : "skills.libraryEmptyNone",
-                      {
-                        count: importableCount,
-                      },
-                    )}
+                    {tr("skills.libraryEmptyHint", { count: importableCount })}
                   </p>
                 )}
                 <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1085,7 +1078,6 @@ export function SkillHubPage({
                 <GitHubIcon size={17} />
                 {tr("skills.addFromGithub")}
               </div>
-              <p className="text-sm text-muted-foreground">{tr("skills.githubDescription")}</p>
             </CardHeader>
             <CardContent className="flex flex-col gap-2 p-4 pt-2 sm:flex-row">
               <Input
@@ -1116,11 +1108,11 @@ export function SkillHubPage({
                 </h2>
                 {catalog?.stale && <Badge variant="outline">{tr("skills.cached")}</Badge>}
               </div>
-              <p className="text-sm text-muted-foreground">
-                {catalog?.stale
-                  ? tr("skills.cachedAt", { time: formatDateTime(catalog.cached_at) })
-                  : tr("skills.discoverDescription")}
-              </p>
+              {catalog?.stale && (
+                <p className="text-sm text-muted-foreground">
+                  {tr("skills.cachedAt", { time: formatDateTime(catalog.cached_at) })}
+                </p>
+              )}
             </div>
             <div className="flex gap-2">
               <label className="flex h-9 items-center gap-2 rounded-lg border bg-card px-3 text-muted-foreground">
@@ -1151,7 +1143,7 @@ export function SkillHubPage({
           {(catalogQuery.isPending || busy === "catalog") && !catalog ? (
             <LoadingSkeleton label={tr("skills.loadingCatalog")} rows={6} />
           ) : !availableEntries.length ? (
-            <EmptyState title={tr("skills.noResults")} description={tr("skills.noResultsHint")} />
+            <EmptyState title={tr("skills.noResults")} />
           ) : (
             <div className="grid gap-3 lg:grid-cols-2">
               {availableEntries.map((candidate) => {

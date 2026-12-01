@@ -1,4 +1,7 @@
-/** Single source of truth for primary desktop navigation routes and their keyboard shortcuts. */
+/**
+ * Single source of truth for primary desktop navigation routes and their keyboard shortcuts.
+ * `⌘1`–`⌘6` follow the sidebar from top to bottom, with Quota at its foot last.
+ */
 export type GlobalNavigationRouteId =
   | "home"
   | "sessions"
@@ -35,14 +38,14 @@ export const globalNavigationRoutes: readonly GlobalNavigationRoute[] = [
     id: "sessions",
     label: "sessions.nav",
     shortcutId: "navigate-sessions",
-    shortcutKey: "3",
+    shortcutKey: "2",
     nativeMac: true,
   },
   {
     id: "workspaces",
     label: "nav.workspaces",
     shortcutId: "navigate-workspaces",
-    shortcutKey: "2",
+    shortcutKey: "3",
     nativeMac: true,
   },
   {
@@ -56,14 +59,14 @@ export const globalNavigationRoutes: readonly GlobalNavigationRoute[] = [
     id: "quota",
     label: "nav.quota",
     shortcutId: "navigate-quota",
-    shortcutKey: "5",
+    shortcutKey: "6",
     nativeMac: true,
   },
   {
     id: "insights",
     label: "nav.insights",
     shortcutId: "navigate-insights",
-    shortcutKey: "6",
+    shortcutKey: "5",
     nativeMac: true,
   },
 ];

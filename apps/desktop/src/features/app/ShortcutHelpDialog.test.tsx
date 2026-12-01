@@ -46,13 +46,14 @@ describe("ShortcutHelpDialog", () => {
       await act(() => changeLocale(locale));
       try {
         const entries = createGlobalNavigation(0);
+        // The sidebar from top to bottom, with Quota at its foot last.
         const pagesInShortcutOrder = [
           "home",
-          "workspaces",
           "sessions",
+          "workspaces",
           "catalog",
-          "quota",
           "insights",
+          "quota",
         ];
         const expectedPages = pagesInShortcutOrder.map((page, index) => [
           tr(entries.find((entry) => entry.id === page)!.label),

@@ -28,13 +28,14 @@ export function usageLimitTime(locale: InteractionLocale, at: number, now = Date
 }
 
 const TURN_STATUS = {
-  "zh-CN": { waiting: "等待额度", exhausted: "额度已用完" },
-  "zh-Hant": { waiting: "等待額度", exhausted: "額度已用完" },
-  "ja-JP": { waiting: "利用枠の回復待ち", exhausted: "利用枠切れ" },
-  "en-US": { waiting: "Waiting for quota", exhausted: "Quota exhausted" },
-} satisfies Record<InteractionLocale, { waiting: string; exhausted: string }>;
+  "zh-CN": { waiting: "等待额度", exhausted: "额度已用完", retrying: "重试中" },
+  "zh-Hant": { waiting: "等待額度", exhausted: "額度已用完", retrying: "重試中" },
+  "ja-JP": { waiting: "利用枠の回復待ち", exhausted: "利用枠切れ", retrying: "再試行中" },
+  "en-US": { waiting: "Waiting for quota", exhausted: "Quota exhausted", retrying: "Retrying" },
+} satisfies Record<InteractionLocale, { waiting: string; exhausted: string; retrying: string }>;
 
-export type SessionTurnStatus = Pick<Live, "status" | "usageLimit">;
+export type SessionTurnStatus = Pick<Live, "status" | "usageLimit"> &
+  Partial<Pick<Live, "apiRetry" | "executionMode">>;
 
 export function sessionTurnStatusLabel(
   locale: InteractionLocale,
@@ -42,6 +43,14 @@ export function sessionTurnStatusLabel(
   now = Date.now(),
 ): string | null {
   const copy = TURN_STATUS[locale];
+  // A managed turn the CLI is retrying: the detail stays in the conversation.
+  if (
+    live &&
+    live.status !== "idle" &&
+    live.apiRetry &&
+    (live.executionMode === "claude-managed" || live.executionMode === "codex-managed")
+  )
+    return copy.retrying;
   if (live?.status !== "idle" || !live.usageLimit) return null;
   const { continueAt, resetsAt, manual } = live.usageLimit;
   if (typeof continueAt === "number" && Number.isFinite(continueAt))

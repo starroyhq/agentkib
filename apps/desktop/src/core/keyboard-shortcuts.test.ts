@@ -63,11 +63,11 @@ describe("keyboard shortcuts", () => {
     const definitions = shortcutsForGroup("navigation").slice(0, 6);
     expect(definitions.map((definition) => definition.id)).toEqual([
       "navigate-home",
-      "navigate-workspaces",
       "navigate-sessions",
+      "navigate-workspaces",
       "navigate-catalog",
-      "navigate-quota",
       "navigate-insights",
+      "navigate-quota",
     ]);
     for (const definition of definitions) {
       expect(entries.find((entry) => entry.shortcut === definition.id)?.label).toBe(
@@ -76,8 +76,8 @@ describe("keyboard shortcuts", () => {
     }
     expect(definitions.map((definition) => definition.key)).toEqual(["1", "2", "3", "4", "5", "6"]);
     expect(entries.find((entry) => entry.id === "catalog")?.badge).toBe(3);
-    expect(formatShortcut(getShortcutDefinition("navigate-sessions"), "macos")).toBe("⌘3");
-    expect(ariaShortcut(getShortcutDefinition("navigate-sessions"), "linux")).toBe("Control+3");
+    expect(formatShortcut(getShortcutDefinition("navigate-sessions"), "macos")).toBe("⌘2");
+    expect(ariaShortcut(getShortcutDefinition("navigate-sessions"), "linux")).toBe("Control+2");
   });
 
   it("matches shifted shortcuts without accepting the unshifted key", () => {

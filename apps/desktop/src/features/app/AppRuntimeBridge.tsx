@@ -85,7 +85,8 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
     let initialSyncPending = true;
     const desktop = desktopApi();
     const reportRuntimeError = (error: unknown) => {
-      if (disposed) return;
+      // The failed-Runtime notice is the one place that says so.
+      if (disposed || previousRuntimeState.current === "failed") return;
       const message = localizeMessage(error);
       runtimeErrorMessage.current = message;
       setMessage(message);
@@ -125,6 +126,7 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       const previous = previousRuntimeState.current;
       previousRuntimeState.current = status.state;
       setRuntimeStatus(status);
+      if (status.state === "failed") clearRuntimeError();
       if (status.state === "ready" && previous && previous !== "ready" && !initialSyncPending) {
         void synchronizeRuntime()
           .then(() => queryClient.invalidateQueries())
@@ -307,12 +309,8 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
     >
       <AlertTriangle className="shrink-0 text-destructive-icon" size={18} aria-hidden="true" />
       <div className="min-w-0 flex-1">
+        {/* The Runtime's own error text stays in the diagnostics log. */}
         <p className="font-medium">{tr("runtime.startFailed")}</p>
-        {runtimeStatus.error && (
-          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={runtimeStatus.error}>
-            {runtimeStatus.error}
-          </p>
-        )}
       </div>
       <Button
         disabled={retrying}

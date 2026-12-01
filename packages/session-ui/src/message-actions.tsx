@@ -160,7 +160,7 @@ export function MessageActions({
     };
   }, [timestamp, locale]);
   const hasText = !!text?.trim();
-  const showReceipt = useDelayedBusy(!!receiptPhase);
+  const showReceipt = useDelayedBusy(!!receiptPhase && receiptPhase !== "sending");
   const visibleReceipt = showReceipt || receiptPhase === "sending" ? receiptPhase : undefined;
   if (!time && !hasText && !visibleReceipt && !recover) return null;
 

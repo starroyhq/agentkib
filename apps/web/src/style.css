@@ -229,6 +229,13 @@
   }
   .aui-markdown .aui-table-scroll {
     @apply my-4 max-w-full overflow-x-auto rounded-xl border border-border/80 bg-card;
+    /* A shade at the right edge while more lies beyond it: the cover travels with the content
+       and hides the fixed shade once scrolled to the end. */
+    background:
+      linear-gradient(to left, var(--card) 40%, transparent) right / 2.5rem 100% no-repeat local,
+      linear-gradient(to left, color-mix(in srgb, var(--foreground) 14%, transparent), transparent)
+        right / 1rem 100% no-repeat scroll,
+      var(--card);
   }
   .aui-markdown table {
     @apply my-0 w-full border-collapse text-xs leading-5;

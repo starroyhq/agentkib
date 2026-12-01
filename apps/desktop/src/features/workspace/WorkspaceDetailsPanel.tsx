@@ -3,7 +3,7 @@ import { Badge } from "@agentkib/ui/badge";
 import { Button } from "@agentkib/ui/button";
 import type { WorkspaceSummary } from "@/core/types";
 import { ChevronRight, FolderGit2, Trash2 } from "lucide-react";
-import { AGENT_LABELS as agentLabels } from "@/core/agents";
+import { workspaceSourceLabel } from "./workspace-source-label";
 
 export function WorkspaceDetailsPanel({
   workspace,
@@ -21,11 +21,7 @@ export function WorkspaceDetailsPanel({
   onExclude: (id: string) => Promise<void>;
 }) {
   const { tr, formatRelativeTime } = useI18n();
-  const agents =
-    workspace.sources
-      .flatMap((source) => (source.agent ? [agentLabels[source.agent]] : []))
-      .filter((value, index, values) => values.indexOf(value) === index)
-      .join(" · ") || tr("workspace.source.manual");
+  const agents = workspaceSourceLabel(workspace, tr);
 
   return (
     <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">

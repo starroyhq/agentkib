@@ -51,6 +51,8 @@ type ObservedWork = { idle: true } | { idle: false; turnId?: string; start?: Wor
 export class NotificationActivityWork {
   #observed = new Map<string, ObservedWork>();
   #sequence = 0;
+  /** The running segment of each Project Agent that has Workers, keyed by the lead's ID. */
+  #segments = new Map<string, WorkStart>();
 
   get sequence(): number {
     return this.#sequence;
@@ -89,6 +91,7 @@ export class NotificationActivityWork {
       )
         observed.set(session.id, { idle: true });
     }
+    this.#groupSegments(sessions, observed);
     // Retain last observations across holes, with a bound for deletions or removed sources.
     // An evicted ID has no work evidence and cannot establish a new turn.
     let missing = 0;
@@ -98,6 +101,45 @@ export class NotificationActivityWork {
       if (++missing === MAX_MISSING_WORK) break;
     }
     this.#observed = observed;
+  }
+
+  /**
+   * A Project Agent and its Workers are one stretch of work: while any of them is still active,
+   * a member starting a new turn does not start a new segment, so a dismissed Live Activity
+   * stays dismissed while Workers take turns. Only a turn after the whole group was idle does.
+   * Sessions with no Workers keep their own per-session turns.
+   */
+  #groupSegments(
+    sessions: readonly NotificationActivitySession[],
+    observed: Map<string, ObservedWork>,
+  ) {
+    const leads = new Set(
+      sessions.filter((session) => session?.orchestration?.role === "lead").map(({ id }) => id),
+    );
+    const members = new Map<string, string[]>();
+    for (const session of sessions) {
+      const orchestration = session?.orchestration;
+      if (orchestration?.role !== "worker" || !leads.has(orchestration.leadId ?? "")) continue;
+      const lead = orchestration.leadId!;
+      members.set(lead, [...(members.get(lead) ?? [lead]), session.id]);
+    }
+    const segments = new Map<string, WorkStart>();
+    for (const [lead, ids] of members) {
+      const active = ids.flatMap((id) => {
+        const work = observed.get(id);
+        return work?.idle === false ? [{ id, work }] : [];
+      });
+      if (!active.length) continue;
+      let segment = this.#segments.get(lead);
+      if (!segment)
+        for (const { work } of active)
+          if (work.start && (!segment || work.start.sequence < segment.sequence))
+            segment = work.start;
+      if (!segment) continue;
+      segments.set(lead, segment);
+      for (const { id, work } of active) observed.set(id, { ...work, start: segment });
+    }
+    this.#segments = segments;
   }
 
   startAfter(

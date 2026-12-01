@@ -94,6 +94,17 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled text for Devin and Antigravity", () => {
+  it("signals an active candidate that could not be read", async () => {
+    const f = await fixture();
+    await f.control()("queue-add", { text: "Keep waiting" });
+    f.live({ workspaceId: "temporarily-unavailable" });
+    const skipped = vi.fn();
+    expect(await f.queue.scheduleList(skipped)).toEqual([]);
+    expect(skipped).toHaveBeenCalledOnce();
+    f.live({ workspaceId: "workspace" });
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: { kind: "queue" } }]);
+  });
+
   it("filters 100 settled queues before projecting any sessions", async () => {
     const f = await fixture();
     const store = new ClaudeHostStateStore(f.directory, "boot");
@@ -335,6 +346,7 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     const restarted = f.open("replacement-boot");
     const after = restarted.list(f.sessionId);
     const restartedRevision = store.peek(stateKey!)!.revision;
+    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
     expect(after.data).toMatchObject([
       { id: first!.id, status: "pending", text: "First" },
       { id: second!.id, status: "pending", text: "Second" },
@@ -360,7 +372,7 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     }
     expect(restarted.list(f.sessionId)).toEqual(after);
     expect(store.peek(stateKey!)?.revision).toBe(restartedRevision);
-    expect(f.changed).toHaveBeenCalledTimes(changes);
+    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
 
     for (const { operation, fields } of refusals)
       expect(await replay(operation, fields)).toMatchObject({ accepted: true });

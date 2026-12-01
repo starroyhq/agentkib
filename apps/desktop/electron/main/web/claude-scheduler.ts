@@ -118,7 +118,9 @@ export class ClaudeHostScheduler {
   ) {}
 
   setSharedRuntimePrimary(primary: boolean): void {
+    const promoted = primary && this.sharedRuntimePrimary === false;
     this.sharedRuntimePrimary = primary;
+    if (promoted) this.wake();
   }
 
   register(authority: ClaudeScheduleAuthority) {
@@ -242,7 +244,8 @@ export class ClaudeHostScheduler {
     const started = Date.now();
     this.flight = this.run()
       .catch(() => {
-        // Runtime disconnection retains durable work; the replacement backend starts paused.
+        // A failed scan cannot establish that the queue is empty.
+        this.hasPendingWork = true;
       })
       .finally(() => {
         this.flight = undefined;
@@ -346,9 +349,11 @@ export class ClaudeHostScheduler {
       ...(this.serialOnly ? { serialOnly: true } : {}),
     })) as {
       sessions?: ClaudeScheduledSession[];
+      skipped?: boolean;
+      serialQueueUnavailable?: boolean;
     };
-    if (!Array.isArray(result?.sessions)) return;
-    this.hasPendingWork = false;
+    if (!Array.isArray(result?.sessions)) throw new Error("schedule-list-unavailable");
+    this.hasPendingWork = result.skipped === true || result.serialQueueUnavailable === true;
     this.nextQuotaAt = Infinity;
     const reported = new Set(result.sessions.map(({ sessionId }) => sessionId));
     for (const id of this.retries.keys()) if (!reported.has(id)) this.retries.delete(id);

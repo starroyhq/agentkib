@@ -215,6 +215,25 @@ describe("Claude scheduling candidates", () => {
 });
 
 describe("terminal Project Agent report import", () => {
+  it("only signals a schedule change after commit and ignores unrelated changes", async () => {
+    const { directory, sessionId } = await fixture();
+    const changed = vi.fn((id: string) => store.peek(id)?.work.length);
+    const store = new ClaudeHostStateStore(directory, randomUUID(), { scheduleChanged: changed });
+    store.update(sessionId, (state) => {
+      state.title = "Unrelated title";
+    });
+    expect(() =>
+      store.update(sessionId, (state) => {
+        state.work.push(queued());
+        throw new Error("rollback");
+      }),
+    ).toThrow("rollback");
+    expect(changed).not.toHaveBeenCalled();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    expect(changed).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(changed.mock.results[0]?.value).toBe(1);
+  });
+
   it("binds each imported report to the managed user message that receives its text", async () => {
     const { directory, sessionId, store } = await fixture();
     const recorded = ["first", "second", "third"].map((text) => ({

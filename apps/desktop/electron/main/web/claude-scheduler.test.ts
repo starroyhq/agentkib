@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { schedulesMayBeReady } from "@agentkib/runtime-protocol";
+import { ClaudeHostStateStore } from "../../../../../packages/backend/src/agents/claude/claude-host-state";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -168,6 +170,87 @@ describe("idle host scheduling", () => {
     expect(f.scans()).toBe(2);
     await vi.advanceTimersByTimeAsync(3_000);
     expect(f.scans()).toBe(5);
+  });
+
+  it.each(["manual", "automatic without a subscriber", "released queue"] as const)(
+    "dispatches work within one second of a %s handover commit",
+    async (handover) => {
+      const root = await mkdtemp(join(tmpdir(), "ak-schedule-handover-"));
+      const f = idle();
+      const id = randomUUID();
+      const store = new ClaudeHostStateStore(root, "boot", {
+        scheduleChanged: () => f.scheduler.wake(),
+      });
+      const sent: string[] = [];
+      const original = f.invoke.getMockImplementation()!;
+      f.invoke.mockImplementation(async (input) => {
+        const { operation, requestId } = input as Record<string, string>;
+        if (operation === "schedule-list") {
+          if (!store.scheduleCandidateIds().includes(id)) return { sessions: [] };
+          const work = store.next(id);
+          return {
+            sessions: work ? [{ ...f.session, next: { ...work, itemId: work.id } }] : [],
+          };
+        }
+        if (operation === "schedule-dispatch") {
+          sent.push(requestId);
+          store.update(id, (state) => {
+            state.work = state.work.filter((work) => work.requestId !== requestId);
+          });
+        }
+        return original(input);
+      });
+      const continuation = { id: randomUUID(), deviceId: "phone", text: "Continue" };
+      const report = { id: randomUUID(), text: "Worker finished" };
+      try {
+        if (handover === "released queue") {
+          store.pause(id, "released");
+          store.addReport(id, "phone", report.text, report.id);
+        }
+        await vi.advanceTimersByTimeAsync(1_250);
+        expect(sent).toEqual([]);
+        store.importTerminalHandover(
+          id,
+          {},
+          handover === "released queue" ? [] : [report],
+          "phone",
+          handover === "manual" ? continuation : undefined,
+        );
+        const ordered = store.peek(id)!.work.map(({ requestId }) => requestId);
+        expect(ordered).toHaveLength(handover === "manual" ? 2 : 1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent).toEqual(ordered);
+      } finally {
+        f.unregister();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["skipped", "serialQueueUnavailable", "rejected"] as const)(
+    "retries an incomplete schedule list in one second (%s)",
+    async (failure) => {
+      const f = idle();
+      await vi.advanceTimersByTimeAsync(1_250);
+      if (failure === "rejected") f.invoke.mockRejectedValueOnce(new Error("database is locked"));
+      else f.invoke.mockResolvedValueOnce({ sessions: [], [failure]: true });
+      f.scheduler.wake();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.scans()).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.scans()).toBe(3);
+    },
+  );
+
+  it("immediately checks due quota work when elected primary", async () => {
+    const f = idle();
+    f.scheduler.setSharedRuntimePrimary(false);
+    Object.assign(f.session, { paused: true, continueAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(1_250);
+    expect(f.operations()).toEqual(["schedule-list"]);
+    f.scheduler.setSharedRuntimePrimary(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.operations()).toEqual(["schedule-list", "schedule-list", "schedule-continue"]);
   });
 
   it("keeps one-second scans while an item is already dispatchable", async () => {

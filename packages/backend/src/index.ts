@@ -3509,11 +3509,12 @@ export class TypeScriptBackend {
     try {
       const operation = String(params.operation);
       if (operation === "schedule-list") {
+        let skipped = false;
         const serial = this.#withWebRead(async (owner) => [
-          ...(await owner.serialScheduleList()),
+          ...(await owner.serialScheduleList(() => (skipped = true))),
           ...(owner.codexSessionProvider() as CodexSessionProvider).ownerWaitScheduleList(),
         ]);
-        if (params.serialOnly === true) return { sessions: await serial };
+        if (params.serialOnly === true) return { sessions: await serial, skipped };
         const [claude, queued] = await Promise.all([
           this.#claudeManaged!.request(params) as Promise<{ sessions?: unknown[] }>,
           serial.catch(() => null),
@@ -3521,7 +3522,7 @@ export class TypeScriptBackend {
         return {
           ...claude,
           sessions: [...(claude.sessions ?? []), ...(queued ?? [])],
-          ...(queued === null ? { serialQueueUnavailable: true } : {}),
+          ...(queued === null ? { serialQueueUnavailable: true } : skipped ? { skipped } : {}),
         };
       }
       if (operation.startsWith("schedule-") && typeof params.sessionId === "string") {

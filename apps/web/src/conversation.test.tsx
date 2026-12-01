@@ -864,7 +864,7 @@ describe("direct send draft", () => {
       view.result.current.control("send", undefined, undefined, undefined, undefined, {
         attachmentIds: ["staged-screenshot"],
       });
-    return { view, writes, send, perform };
+    return { client, view, writes, send, perform };
   }
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {

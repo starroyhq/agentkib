@@ -29,6 +29,7 @@ export function createOutcomeDraftRecord(
     attachmentIds: payload?.attachmentIds ?? [],
     resourceSelections: payload?.resourceSelections ?? [],
     historyReferences: payload?.historyReferences ?? [],
+    ...(payload?.onRefused && { onRefused: payload.onRefused }),
   };
 }
 

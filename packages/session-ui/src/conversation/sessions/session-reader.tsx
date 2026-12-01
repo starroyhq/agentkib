@@ -53,6 +53,7 @@ import { isSessionInputControl } from "./pending-controls";
 import {
   isSessionCodexFollowUnavailable,
   latestSessionSchedule,
+  showsPausedSessionQueue,
   SessionUnavailableSlot,
 } from "./session-unavailable-slot";
 
@@ -228,10 +229,8 @@ export function SessionReader({
     online &&
     access?.device?.advancedControl &&
     queueAgent &&
-    queueSchedule?.paused &&
-    queueSchedule.reason !== "released" &&
-    selectedLive?.state?.lease.reason !== "takeover-unconfirmed" &&
-    selectedLive?.usageLimit?.continueAt == null
+    queueSchedule &&
+    showsPausedSessionQueue(queueSchedule, selectedLive)
       ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
       : undefined;
   const [queueEvidence, setQueueEvidence] = useState<{ probe: string; present: boolean }>();
@@ -240,12 +239,10 @@ export function SessionReader({
     const abort = new AbortController();
     void client?.sessionQueue?.(selected, queueAgent, abort.signal).then(
       (queue) => {
-        if (!abort.signal.aborted)
+        if (!abort.signal.aborted && (!queue.sessionId || queue.sessionId === selected))
           setQueueEvidence({
             probe: queueProbe,
-            present:
-              (!queue.sessionId || queue.sessionId === selected) &&
-              queue.data.some((item) => item.status !== "dispatched"),
+            present: queue.data.some((item) => item.status !== "dispatched"),
           });
       },
       () => undefined,
@@ -464,7 +461,9 @@ export function SessionReader({
                 client={client}
                 online={online}
                 controlReady={session.controlReady}
-                hasPendingQueue={queueEvidence?.probe === queueProbe && queueEvidence?.present}
+                hasPendingQueue={
+                  queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined
+                }
                 busy={busy}
                 locale={locale}
                 notice={notice}

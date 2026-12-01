@@ -144,25 +144,9 @@ function LeadStatusBadges({
   copy: ProjectAgentCopy;
   eligibility?: ProjectAgentLeadEligibility;
 }) {
-  if (!eligibility) return null;
-  const toolsState =
-    eligibility.toolsReady === true
-      ? {
-          attr: "ready",
-          label: copy.toolsReady,
-          tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-        }
-      : eligibility.toolsReady === false
-        ? {
-            attr: "not-ready",
-            label: copy.toolsNotReady,
-            tone: "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-          }
-        : {
-            attr: "unknown",
-            label: copy.toolsUnknown,
-            tone: "border-border/70 bg-muted/60 text-muted-foreground",
-          };
+  // Ready or unconfirmed tools need nothing from the person (U68, U137): only a gap shows.
+  const toolsNotReady = eligibility?.toolsReady === false;
+  if (!eligibility || (eligibility.availability.available && !toolsNotReady)) return null;
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1.5">
       {!eligibility.availability.available && (
@@ -173,12 +157,14 @@ function LeadStatusBadges({
           {projectAgentReasonPhrase(locale, eligibility.availability.reason)}
         </span>
       )}
-      <span
-        data-lead-tools-ready={toolsState.attr}
-        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${toolsState.tone}`}
-      >
-        {toolsState.label}
-      </span>
+      {toolsNotReady && (
+        <span
+          data-lead-tools-ready="not-ready"
+          className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
+        >
+          {copy.toolsNotReady}
+        </span>
+      )}
     </div>
   );
 }

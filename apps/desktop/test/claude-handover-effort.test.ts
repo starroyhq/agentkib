@@ -1,10 +1,10 @@
 import { expect, it } from "vitest";
 import type { ClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
-  assertClaudeEffortSelection,
   projectClaudeCurrentSettings,
   projectClaudeModelOptions,
   projectClaudeWritableEffort,
+  readClaudeHostSettingsInput,
   verifyClaudeCatalogSelection,
 } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 import type { ClaudeRunnerOptionsSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
@@ -14,7 +14,7 @@ import {
   workerSettingsPatch,
 } from "../../../packages/backend/src/orchestration-worker-settings";
 
-it("shows the proved model but requires an explicit choice to change its effort", () => {
+it("uses the proved main-thread model when changing only its effort", () => {
   const host: ClaudeHostState = {
     version: 1,
     bootId: "boot",
@@ -46,16 +46,23 @@ it("shows the proved model but requires an explicit choice to change its effort"
   const current = projectClaudeCurrentSettings(host, catalog.settings);
   expect(current).toEqual({ model: "claude-fable-5-2", effort: null, permissionMode: null });
   const effort = projectClaudeWritableEffort(true, catalog.models, host);
-  expect(effort).toEqual({ available: false, reason: "native-model-unconfirmed" });
+  expect(effort).toEqual({ available: true });
   expect(projectClaudeWritableEffort(false, catalog.models, host)).toEqual({ available: false });
-  expect(() => assertClaudeEffortSelection({ effort: "high" }, host)).toThrow(
-    "native-model-unconfirmed",
-  );
   const chosen = { model: "fable", effort: "max" } as const;
-  expect(() => assertClaudeEffortSelection(chosen, host)).not.toThrow();
-  expect(verifyClaudeCatalogSelection(chosen, catalog)).toEqual(chosen);
-  expect(() => verifyClaudeCatalogSelection({ model: "haiku", effort: "max" }, catalog)).toThrow(
-    "unsupported-effort",
+  const verify = (input: Record<string, unknown>) =>
+    verifyClaudeCatalogSelection(readClaudeHostSettingsInput(input, host), catalog);
+  expect(verify({ effort: "max" })).toEqual(chosen);
+  expect(verify(chosen)).toEqual(chosen);
+  expect(() => verify({ effort: "high" })).toThrow("unsupported-effort");
+  expect(() => verify({ model: "haiku", effort: "max" })).toThrow("unsupported-effort");
+
+  const unproved = { ...host, nativeHandoverModel: { generation: 1 } };
+  expect(projectClaudeWritableEffort(true, catalog.models, unproved)).toEqual({
+    available: false,
+    reason: "native-model-unconfirmed",
+  });
+  expect(() => readClaudeHostSettingsInput({ effort: "max" }, unproved)).toThrow(
+    "native-model-unconfirmed",
   );
 
   const view = projectWorkerSettings(
@@ -74,12 +81,13 @@ it("shows the proved model but requires an explicit choice to change its effort"
     reasoningEffort: null,
     editable: true,
   });
-  expect(view.canEdit.effort).toBe(false);
-  for (const reasoningEffort of ["high", "max", null]) {
-    expect(() => workerSettingsPatch(workerSettingsInput({ reasoningEffort }), view)).toThrow(
-      "native-model-unconfirmed",
-    );
-  }
+  expect(view.canEdit.effort).toBe(true);
+  expect(workerSettingsPatch(workerSettingsInput({ reasoningEffort: "max" }), view)).toEqual({
+    effort: "max",
+  });
+  expect(() => workerSettingsPatch(workerSettingsInput({ reasoningEffort: "high" }), view)).toThrow(
+    "unsupported-effort",
+  );
   expect(
     workerSettingsPatch(workerSettingsInput({ modelId: "fable", reasoningEffort: "max" }), view),
   ).toEqual(chosen);

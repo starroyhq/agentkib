@@ -96,7 +96,7 @@ const baseCaps = (overrides: Partial<SessionCapabilities> = {}): SessionCapabili
 });
 
 describe("SessionUnavailableSlot (Slot B)", () => {
-  it("keeps a paused queue visible when unresolved input prevents resuming it", async () => {
+  it("keeps unresolved input and unavailable resume out of the composer slot", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const refresh = vi.fn(async () => undefined);
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
@@ -132,8 +132,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
 
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    expect(screen.getByRole("button", { name: "恢复" })).toBeDisabled();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
@@ -161,16 +161,13 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    const resume = screen.getByRole("button", { name: "恢复" });
-    expect(resume).toBeDisabled();
-    expect(resume).not.toHaveAttribute("title");
-    fireEvent.click(resume);
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
   });
 
-  it("shows only paused queue recovery while the turn outcome is unknown", () => {
+  it("shows no queue action while automatic reconciliation is required", () => {
     const schedule = {
       paused: true,
       reason: "scheduled-outcome-unknown",
@@ -193,10 +190,38 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
 
-    expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(0);
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+  });
+
+  it("keeps a resume in progress visible and offers retry when it fails", async () => {
+    const recovery = Promise.withResolvers<boolean>();
+    const runSessionAction = vi.fn(() => recovery.promise);
+    const schedule = { paused: true, reason: "user-paused", revision: 3 };
+    const props = {
+      sessionId: "s-1",
+      access: baseAccess,
+      live: baseLive({ schedule }),
+      capabilities: baseCaps({ schedule }),
+      client: {} as unknown as WebClient,
+      online: true,
+      controlReady: true,
+      locale: "zh-CN" as const,
+      refresh: vi.fn(async () => undefined),
+      runSessionAction,
+    };
+    const view = render(<SessionUnavailableSlot {...props} busy={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    view.rerender(<SessionUnavailableSlot {...props} busy />);
+    expect(screen.getByRole("button", { name: "恢复中" })).toBeDisabled();
+
+    await act(async () => recovery.resolve(false));
+    view.rerender(<SessionUnavailableSlot {...props} busy={false} />);
+    expect(screen.getByText("恢复失败")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+    expect(runSessionAction).toHaveBeenCalledOnce();
   });
 
   it("picks the fresher schedule revision across live and capabilities", () => {
@@ -235,7 +260,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     fireEvent.click(resume);
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
 
-    // U16: unavailable queue-resume stays visible and disabled without hover title.
+    // U140: a disabled resume action does not take up space above the composer.
     view.rerender(
       <SessionUnavailableSlot
         hasPendingQueue
@@ -255,9 +280,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    const disabledResume = screen.getByRole("button", { name: "恢复" });
-    expect(disabledResume).toBeDisabled();
-    expect(disabledResume).not.toHaveAttribute("title");
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
 
     // A quota continuation does not clear a user pause.
     view.rerender(
@@ -795,23 +819,19 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      if (reason === "usage-limit" && scheduled && !requiresReconcile) {
+      if (requiresReconcile || (reason === "usage-limit" && scheduled)) {
         expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
         return;
       }
       expect(screen.getByText("排队已暂停")).toBeVisible();
       const resume = screen.getByRole("button", { name: "恢复" });
-      if (requiresReconcile) {
-        expect(resume).toBeDisabled();
-        return;
-      }
       expect(resume).toBeEnabled();
       fireEvent.click(resume);
       await waitFor(() => expect(runSessionAction).toHaveBeenCalledOnce());
     },
   );
 
-  it("keeps an unresolved paused queue and writer recovery in the same slot", async () => {
+  it("shows writer recovery independently of an unresolved paused queue", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const { container } = render(
@@ -848,10 +868,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
     expect(screen.getByText("占用中")).toBeVisible();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    const resume = screen.getByRole("button", { name: "恢复" });
-    expect(resume).toBeDisabled();
-    fireEvent.click(resume);
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "结束进程" }));
     await waitFor(() =>

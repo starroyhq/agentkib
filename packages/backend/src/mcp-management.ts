@@ -16,6 +16,7 @@ import { canonicalize, pathIdentity } from "./paths";
 import { safeAgentHomePath } from "./agent-home";
 import {
   effectiveMcp,
+  mcpRepairKeepsPrivateBindings,
   mergeMcpDocuments,
   readMcpDocument,
   readMcpManagementDocuments,
@@ -166,13 +167,13 @@ function invalidRemoval(
   { id, index, localValuesOnly }: McpManagementDocument["invalid"][number],
 ): InvalidRemoval {
   if (id === undefined) return { allowed: true };
-  const local = localDocument.rawIds.get(id);
-  const publicRows = publicDocument.rawIds.get(id);
-  const overlays = local?.privateOverlays ?? [];
-  const knownPublicBase = Boolean(publicRows?.fullDefinitions?.length);
+  const local = localDocument.rawIds.get(id) ?? [];
+  const publicRows = publicDocument.rawIds.get(id) ?? [];
+  const overlays = local.filter(({ server }) => server?.local_values_only);
+  const knownPublicBase = publicRows.some(({ server }) => server && !server.local_values_only);
   const survivingDefinition = source.rawIds
     .get(id)
-    ?.fullDefinitions?.some((position) => position !== index);
+    ?.some((row) => row.index !== index && row.server && !row.server.local_values_only);
   // Other workspaces may have values for this ID. A global repair must not reveal
   // a different owner to their overlays. Removing a values row can restore the same owner.
   const changesGlobalOwner =
@@ -182,15 +183,15 @@ function invalidRemoval(
   if (changesGlobalOwner) return { allowed: false };
   if (source === localDocument) {
     // Repair must not let a surviving private row bind to the newly revealed base.
-    return { allowed: !overlays.some((position) => position !== index) };
+    return { allowed: !overlays.some((row) => row.index !== index) };
   }
   if (!overlays.length) return { allowed: true };
   // A single broken definition and a single values row in the same scope can be
   // removed together. With another potential owner the user must edit the file.
-  if (local?.count !== 1 || publicRows?.count !== 1) return { allowed: false };
+  if (local.length !== 1 || publicRows.length !== 1) return { allowed: false };
   return {
     allowed: true,
-    privateOverlay: { document: localDocument, index: overlays[0]! },
+    privateOverlay: { document: localDocument, index: overlays[0]!.index },
   };
 }
 
@@ -202,7 +203,16 @@ function unreadableEntries(scope: Scope, documents: readonly McpManagementDocume
     .flatMap((document) =>
       document.invalid.slice(0, MAX_INVALID_SERVER_ROWS).map((row) => {
         const { id, index } = row;
-        const removal = invalidRemoval(scope, publicDocument, localDocument, document, row);
+        let removal = invalidRemoval(scope, publicDocument, localDocument, document, row);
+        if (
+          removal.allowed &&
+          id !== undefined &&
+          !mcpRepairKeepsPrivateBindings(documents, id, [
+            { document, index },
+            ...(removal.privateOverlay ? [removal.privateOverlay] : []),
+          ])
+        )
+          removal = { allowed: false };
         return {
           document,
           index,
@@ -211,7 +221,8 @@ function unreadableEntries(scope: Scope, documents: readonly McpManagementDocume
             key: createHash("sha256")
               .update(JSON.stringify([scope.revision, document.file, index]))
               .digest("hex"),
-            ...(id && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? { id } : {}),
+            fileName: document === localDocument ? "mcp.local.json" : "mcp.json",
+            rowNumber: index + 1,
             scope: scope.project ? "workspace" : "global",
             configPath: document.file,
             reason: "mcp-invalid-server",
@@ -606,7 +617,7 @@ export class McpManagement {
         outputs.push([document.file, editMcpConfigRow(document.before, index, null)]);
       }
       outputs.push([row.document.file, editMcpConfigRow(row.document.before, row.index, null)]);
-      this.#apply(scope, outputs);
+      this.#apply(scope, outputs, false);
       return this.state({ project: input.project });
     }
     const edit = editableDocuments(documents, input.id);
@@ -993,14 +1004,15 @@ export class McpManagement {
     this.#apply(scope, outputs);
   }
 
-  #apply(scope: Scope, outputs: [string, string][]) {
+  #apply(scope: Scope, outputs: [string, string][], enforcePrivateFileProtection = true) {
     const privateFile = path.join(scope.directory, "mcp.local.json");
-    const writesPrivate = outputs.some(([file]) => file === privateFile);
+    const protectPrivate =
+      enforcePrivateFileProtection && outputs.some(([file]) => file === privateFile);
     for (const [, after] of outputs)
       if (Buffer.byteLength(after) > 1024 * 1024)
         throw new Error("MCP configuration exceeds the 1 MiB limit");
     const snapshots = [...scope.snapshots];
-    if (scope.project && writesPrivate) {
+    if (scope.project && protectPrivate) {
       const ignore = snapshot(path.join(scope.project, ".gitignore"));
       snapshots.push(ignore);
       // An earlier ignore rule can be undone by a later negation. Keep a private-file
@@ -1037,7 +1049,7 @@ export class McpManagement {
     });
     this.#revision(this.#scope(scope.project ?? undefined), scope.revision);
     if (!changes.length) return;
-    if (writesPrivate && existsSync(privateFile) && process.platform !== "win32")
+    if (protectPrivate && existsSync(privateFile) && process.platform !== "win32")
       chmodSync(privateFile, 0o600);
     const backups = path.join(this.dataDir, "mcp-config-backups");
     mkdirSync(backups, { recursive: true, mode: 0o700 });
@@ -1055,7 +1067,7 @@ export class McpManagement {
       protectedHome: [],
       approvedApplication: changes.map((change) => change.target),
     });
-    if (writesPrivate && process.platform !== "win32") chmodSync(privateFile, 0o600);
+    if (protectPrivate && process.platform !== "win32") chmodSync(privateFile, 0o600);
   }
 }
 

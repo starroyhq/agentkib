@@ -70,8 +70,16 @@ export function editMcpConfigRow(text: string, index: number | undefined, entry:
   const range = ranges[index];
   if (!range) throw new Error("MCP server list changed");
   if (entry !== null) return text.slice(0, range.start) + entry + text.slice(range.end);
-  const next = ranges[index + 1];
-  if (next) return text.slice(0, range.start) + text.slice(next.start);
   const previous = ranges[index - 1];
-  return text.slice(0, previous?.end ?? range.start) + text.slice(range.end);
+  const next = ranges[index + 1];
+  const comma = next
+    ? skipWhitespace(text, range.end)
+    : previous
+      ? skipWhitespace(text, previous.end)
+      : undefined;
+  if (comma === undefined) return text.slice(0, range.start) + text.slice(range.end);
+  if (text[comma] !== ",") throw new Error("MCP server list changed");
+  return next
+    ? text.slice(0, range.start) + text.slice(range.end, comma) + text.slice(comma + 1)
+    : text.slice(0, comma) + text.slice(comma + 1, range.start) + text.slice(range.end);
 }

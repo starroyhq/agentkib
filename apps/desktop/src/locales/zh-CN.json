@@ -2619,6 +2619,8 @@
   "mcp.manage.readBusy": "MCP 繁忙",
   "mcp.manage.invalidServers": "部分服务不可用",
   "mcp.manage.invalidServer": "无法读取",
+  "mcp.manage.invalidRowName": "{{file}} · 第 {{number}} 项",
+  "mcp.manage.removeLinkedPrivateValues": "同时移除「{{scope}}」中的私密值。",
   "mcp.manage.openConfiguration": "打开配置文件",
   "mcp.manage.openConfigurationFailed": "无法打开配置文件",
   "mcp.manage.removeConfigurationFailed": "无法移除服务",

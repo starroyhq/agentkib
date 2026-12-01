@@ -13,6 +13,7 @@ import { useI18n } from "@/core/useI18n";
 
 export function McpInvalidServiceRow({
   entry,
+  name,
   target,
   scopeName,
   busy,
@@ -20,6 +21,7 @@ export function McpInvalidServiceRow({
   onRemove,
 }: {
   entry: McpInvalidEntry;
+  name: string;
   target: McpInvalidEntryTarget;
   scopeName: string;
   busy: boolean;
@@ -28,12 +30,11 @@ export function McpInvalidServiceRow({
 }) {
   const { tr } = useI18n();
   const status = tr("mcp.manage.invalidServer");
-  const name = entry.id ?? status;
   return (
     <tr className="border-t">
       <td className="p-3" />
       <td className="min-w-0 p-3">
-        {entry.id && <strong>{name}</strong>}
+        <strong>{name}</strong>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline">{scopeName}</Badge>
           <span className="text-xs text-muted-foreground">{status}</span>

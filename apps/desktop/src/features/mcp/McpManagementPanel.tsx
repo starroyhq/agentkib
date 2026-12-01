@@ -168,11 +168,12 @@ export function McpManagementPanel({
     if (!state?.invalidServers) return [];
     return state.invalidServers.map((entry) => ({
       entry,
+      name: tr("mcp.manage.invalidRowName", { file: entry.fileName, number: entry.rowNumber }),
       target: { project: sourceProject, revision: state.revision, invalidKey: entry.key },
     }));
   });
   const visibleInvalid = invalidRows.filter(
-    ({ entry }) => !search || entry.id?.toLowerCase().includes(search.toLowerCase()),
+    ({ name }) => !search || name.toLowerCase().includes(search.toLowerCase()),
   );
   // Legacy backends only report the count.
   const unlistedInvalidServers = queries.some(
@@ -250,7 +251,7 @@ export function McpManagementPanel({
         !(await dialogs.confirm({
           title: tr("mcp.manage.removeNamedTitle", { name }),
           description: removesPrivateValues
-            ? tr("mcp.manage.removeConfirm", { name })
+            ? tr("mcp.manage.removeLinkedPrivateValues", { scope: scopeName(target.project) })
             : scopeName(target.project),
           confirmLabel: tr("common.remove"),
           tone: "destructive",
@@ -855,10 +856,11 @@ export function McpManagementPanel({
                   </td>
                 </tr>
               ))}
-              {visibleInvalid.map(({ entry, target }) => (
+              {visibleInvalid.map(({ entry, name, target }) => (
                 <McpInvalidServiceRow
                   key={`invalid:${rowKey(target.project, entry.key)}`}
                   entry={entry}
+                  name={name}
                   target={target}
                   scopeName={scopeName(target.project)}
                   busy={busy}

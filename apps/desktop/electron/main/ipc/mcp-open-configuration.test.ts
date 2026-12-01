@@ -31,7 +31,14 @@ async function fixture() {
     revision,
     servers: [],
     invalidServers: [
-      { key: invalidKey, scope: "workspace", configPath, reason: "mcp-invalid-server" },
+      {
+        key: invalidKey,
+        fileName: "mcp.json",
+        rowNumber: 1,
+        scope: "workspace",
+        configPath,
+        reason: "mcp-invalid-server",
+      },
     ],
   };
   const request = vi.fn(async (_method: string, _params: unknown) => state);

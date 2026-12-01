@@ -2619,6 +2619,8 @@
   "mcp.manage.readBusy": "MCP busy",
   "mcp.manage.invalidServers": "Some services unavailable",
   "mcp.manage.invalidServer": "Unreadable",
+  "mcp.manage.invalidRowName": "{{file}} · #{{number}}",
+  "mcp.manage.removeLinkedPrivateValues": "Private values in {{scope}} will also be removed.",
   "mcp.manage.openConfiguration": "Open Configuration",
   "mcp.manage.openConfigurationFailed": "Could not open configuration",
   "mcp.manage.removeConfigurationFailed": "Could not remove service",

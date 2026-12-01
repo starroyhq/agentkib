@@ -1,5 +1,6 @@
 import path from "node:path";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
 import { isReparseOrSymlink } from "./native-files";
 import { z } from "zod";
@@ -130,11 +131,12 @@ function rawMcpId(entry: unknown): string | undefined {
 }
 
 export type McpSnapshot = { file: string; before: string | null };
+type McpConfigRow = { id?: string; index: number; server?: McpServer; localValuesOnly: boolean };
 export type McpManagementDocument = McpSnapshot & {
   servers: McpServer[];
   indexes: Map<string, number>;
-  rawIds: Map<string, { count: number; fullDefinitions?: number[]; privateOverlays?: number[] }>;
-  invalid: { id?: string; index: number; localValuesOnly: boolean }[];
+  rawIds: Map<string, McpConfigRow[]>;
+  invalid: McpConfigRow[];
   blockedIds: Set<string>;
   preserveRaw: boolean;
 };
@@ -154,6 +156,37 @@ function managementRows(before: string | null): unknown[] {
   return result.data.servers;
 }
 
+function classifiedMcpRows(
+  rows: readonly McpConfigRow[],
+  local: boolean,
+  rejectedPublicIds: Set<string>,
+) {
+  const servers: McpServer[] = [];
+  const indexes = new Map<string, number>();
+  const invalid: McpConfigRow[] = [];
+  const blockedIds = new Set<string>();
+  const counts = new Map<string, number>();
+  for (const { server } of rows)
+    if (server) counts.set(server.id, (counts.get(server.id) ?? 0) + 1);
+  for (const row of rows) {
+    const { id, index, server } = row;
+    if (!server || (counts.get(server.id) ?? 0) > 1) {
+      invalid.push(row);
+      if (id !== undefined) {
+        if (!local) rejectedPublicIds.add(id);
+        blockedIds.add(id);
+      }
+      continue;
+    }
+    // Keep private values from a rejected definition away from a surviving same-ID server.
+    if (server.local_values_only && rejectedPublicIds.has(server.id)) continue;
+    servers.push(server);
+    indexes.set(server.id, index);
+  }
+  for (const { id, local_values_only } of servers) if (!local_values_only) blockedIds.delete(id);
+  return { servers, indexes, invalid, blockedIds };
+}
+
 /** Check entries individually, while keeping whole-document and transport validation strict. */
 export function readMcpManagementDocuments(snapshots: readonly McpSnapshot[]) {
   const documents: McpManagementDocument[] = [];
@@ -161,58 +194,34 @@ export function readMcpManagementDocuments(snapshots: readonly McpSnapshot[]) {
   for (const snapshot of snapshots) {
     const local = path.basename(snapshot.file) === "mcp.local.json";
     if (!local) rejectedPublicIds = new Set();
-    const document: McpManagementDocument = {
-      ...snapshot,
-      servers: [],
-      indexes: new Map(),
-      rawIds: new Map(),
-      invalid: [],
-      blockedIds: new Set(),
-      preserveRaw: false,
-    };
-    documents.push(document);
-    const rows = managementRows(snapshot.before).map((row, index) => {
+    const rawIds: McpManagementDocument["rawIds"] = new Map();
+    const rows = managementRows(snapshot.before).map((row, index): McpConfigRow => {
       const id = rawMcpId(row);
       const result = serverSchema.safeParse(row);
       const server =
         result.success && !serverValidationError(result.data, local, false)
           ? result.data
           : undefined;
-      if (id !== undefined) {
-        let members = document.rawIds.get(id);
-        if (!members) document.rawIds.set(id, (members = { count: 0 }));
-        members.count++;
-        if (server && !server.local_values_only) (members.fullDefinitions ??= []).push(index);
-        if (local && server?.local_values_only) (members.privateOverlays ??= []).push(index);
-      }
       const localValuesOnly =
         !!row &&
         typeof row === "object" &&
         "local_values_only" in row &&
         row.local_values_only === true;
-      return { id, server, localValuesOnly };
-    });
-    const counts = new Map<string, number>();
-    for (const { server } of rows)
-      if (server) counts.set(server.id, (counts.get(server.id) ?? 0) + 1);
-    for (const [index, { id, server, localValuesOnly }] of rows.entries()) {
-      const rejectedOverlay = server?.local_values_only && rejectedPublicIds.has(server.id);
-      if (!server || (counts.get(server.id) ?? 0) > 1) {
-        document.invalid.push({ id, index, localValuesOnly });
-        if (id !== undefined) {
-          if (!local) rejectedPublicIds.add(id);
-          document.blockedIds.add(id);
-        }
-        continue;
+      const candidate = { id, index, server, localValuesOnly };
+      if (id !== undefined) {
+        const matches = rawIds.get(id);
+        if (matches) matches.push(candidate);
+        else rawIds.set(id, [candidate]);
       }
-      // Keep private values from a rejected definition away from a surviving same-ID server.
-      if (rejectedOverlay) continue;
-      document.servers.push(server);
-      document.indexes.set(server.id, index);
-    }
-    document.preserveRaw = document.servers.length !== rows.length;
-    for (const { id, local_values_only } of document.servers)
-      if (!local_values_only) document.blockedIds.delete(id);
+      return candidate;
+    });
+    const classified = classifiedMcpRows(rows, local, rejectedPublicIds);
+    documents.push({
+      ...snapshot,
+      ...classified,
+      rawIds,
+      preserveRaw: classified.servers.length !== rows.length,
+    });
   }
 
   return {
@@ -253,6 +262,39 @@ export function effectiveMcp(project: string | null, environment: NodeJS.Process
   return mergeMcpDocuments(mcpConfigFiles(project, environment).map(readMcpDocument));
 }
 
+function mergeMcpServer(base: McpServer | undefined, overlay: McpServer): McpServer | undefined {
+  if (overlay.local_values_only) {
+    if (!base) return;
+    const env = { ...base.env, ...overlay.env },
+      headers = { ...base.headers, ...overlay.headers };
+    for (const key of overlay.deleted_env ?? []) delete env[key];
+    for (const key of overlay.deleted_headers ?? []) delete headers[key];
+    return {
+      ...base,
+      env,
+      headers,
+      oauth_credentials: overlay.clear_oauth
+        ? undefined
+        : (overlay.oauth_credentials ?? base.oauth_credentials),
+    };
+  }
+  if (!base) return overlay;
+  return {
+    ...overlay,
+    targets: overlay.targets.length ? overlay.targets : base.targets,
+    allow_tools: overlay.allow_tools.length ? overlay.allow_tools : base.allow_tools,
+    lan_allow_tools: overlay.lan_allow_tools.length
+      ? overlay.lan_allow_tools
+      : base.lan_allow_tools,
+    package: overlay.package ?? base.package,
+    env: { ...base.env, ...overlay.env },
+    headers: { ...base.headers, ...overlay.headers },
+    oauth_credentials: overlay.clear_oauth
+      ? undefined
+      : (overlay.oauth_credentials ?? base.oauth_credentials),
+  };
+}
+
 /** Shared by reads and write preflight so inherited private values have identical semantics. */
 export function mergeMcpDocuments(
   documents: readonly (readonly McpServer[])[],
@@ -262,44 +304,79 @@ export function mergeMcpDocuments(
   for (const [index, document] of documents.entries()) {
     for (const id of blockedIds?.[index] ?? []) servers.delete(id);
     for (const overlay of document) {
-      const base = servers.get(overlay.id);
-      if (overlay.local_values_only) {
-        if (!base) continue;
-        const env = { ...base.env, ...overlay.env },
-          headers = { ...base.headers, ...overlay.headers };
-        for (const key of overlay.deleted_env ?? []) delete env[key];
-        for (const key of overlay.deleted_headers ?? []) delete headers[key];
-        servers.set(overlay.id, {
-          ...base,
-          env,
-          headers,
-          oauth_credentials: overlay.clear_oauth
-            ? undefined
-            : (overlay.oauth_credentials ?? base.oauth_credentials),
-        });
-        continue;
-      }
-      if (!base) {
-        servers.set(overlay.id, overlay);
-        continue;
-      }
-      servers.set(overlay.id, {
-        ...overlay,
-        targets: overlay.targets.length ? overlay.targets : base.targets,
-        allow_tools: overlay.allow_tools.length ? overlay.allow_tools : base.allow_tools,
-        lan_allow_tools: overlay.lan_allow_tools.length
-          ? overlay.lan_allow_tools
-          : base.lan_allow_tools,
-        package: overlay.package ?? base.package,
-        env: { ...base.env, ...overlay.env },
-        headers: { ...base.headers, ...overlay.headers },
-        oauth_credentials: overlay.clear_oauth
-          ? undefined
-          : (overlay.oauth_credentials ?? base.oauth_credentials),
-      });
+      const server = mergeMcpServer(servers.get(overlay.id), overlay);
+      if (server) servers.set(server.id, server);
     }
   }
   return [...servers.entries()].sort(([a], [b]) => compareUtf8(a, b)).map(([, server]) => server);
+}
+
+type RemovedMcpRow = { document: McpManagementDocument; index: number };
+
+function mcpBinding(
+  documents: readonly McpManagementDocument[],
+  id: string,
+  removed: readonly RemovedMcpRow[] = [],
+) {
+  let rejectedPublicIds = new Set<string>();
+  let current: McpServer | undefined;
+  let owner: string | undefined;
+  let privateSources = new Map<string, string | undefined>();
+  // Re-evaluate only this ID, using the same validation and merging as a real read.
+  for (const document of documents) {
+    const local = path.basename(document.file) === "mcp.local.json";
+    if (!local) rejectedPublicIds = new Set();
+    const omitted = removed.find((row) => row.document === document)?.index;
+    const rows = (document.rawIds.get(id) ?? []).filter(({ index }) => index !== omitted);
+    const { servers, blockedIds } = classifiedMcpRows(rows, local, rejectedPublicIds);
+    if (blockedIds.has(id)) {
+      current = undefined;
+      owner = undefined;
+      privateSources.clear();
+    }
+    for (const overlay of servers) {
+      const server = mergeMcpServer(current, overlay);
+      if (!server) continue;
+      if (!overlay.local_values_only) owner = document.file;
+      const sources = new Map<string, string | undefined>();
+      for (const field of ["env", "headers"] as const) {
+        for (const key of Object.keys(server[field])) {
+          const name = field + ":" + key;
+          sources.set(
+            name,
+            Object.hasOwn(overlay[field], key) ? document.file : privateSources.get(name),
+          );
+        }
+      }
+      if (server.oauth_credentials != null)
+        sources.set(
+          "oauth",
+          overlay.oauth_credentials != null ? document.file : privateSources.get("oauth"),
+        );
+      current = server;
+      privateSources = sources;
+    }
+  }
+  if (!current) return null;
+  const connection =
+    current.transport === "stdio"
+      ? [current.transport, current.command, current.args, current.cwd ?? null]
+      : [current.transport, current.url];
+  return { owner, connection, privateSources };
+}
+
+export function mcpRepairKeepsPrivateBindings(
+  documents: readonly McpManagementDocument[],
+  id: string,
+  removed: readonly RemovedMcpRow[],
+): boolean {
+  const before = mcpBinding(documents, id);
+  const after = mcpBinding(documents, id, removed);
+  if (!before?.privateSources.size && !after?.privateSources.size) return true;
+  if (!after?.owner || [...after.privateSources.values()].some((source) => !source)) return false;
+  // A workspace can uncover the unchanged global binding with its own private values.
+  const proven = before ?? (documents.length > 2 ? mcpBinding(documents.slice(0, 2), id) : null);
+  return isDeepStrictEqual(proven, after);
 }
 export function visibleMcpNames(
   project: string,

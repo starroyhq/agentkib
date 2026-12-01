@@ -48,7 +48,9 @@ export interface McpManagedEntry {
 export interface McpInvalidEntry {
   /** Opaque row identity for the current scope and revision. */
   key: string;
-  id?: string;
+  fileName: "mcp.json" | "mcp.local.json";
+  /** One-based position within the file's servers array. */
+  rowNumber: number;
   scope: "global" | "workspace";
   configPath: string;
   reason: "mcp-invalid-server";

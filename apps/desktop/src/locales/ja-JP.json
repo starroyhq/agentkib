@@ -2619,6 +2619,8 @@
   "mcp.manage.readBusy": "MCP が混雑",
   "mcp.manage.invalidServers": "一部のサービスは利用不可",
   "mcp.manage.invalidServer": "読み取り不可",
+  "mcp.manage.invalidRowName": "{{file}} · {{number}} 番目",
+  "mcp.manage.removeLinkedPrivateValues": "「{{scope}}」の秘密情報も削除します。",
   "mcp.manage.openConfiguration": "設定ファイルを開く",
   "mcp.manage.openConfigurationFailed": "設定ファイルを開けません",
   "mcp.manage.removeConfigurationFailed": "サービスを削除できません",

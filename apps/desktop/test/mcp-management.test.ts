@@ -220,7 +220,8 @@ describe("MCP management scope and invalid entries", () => {
         globalBad
           ? [
               {
-                id: "global-bad",
+                fileName: "mcp.json",
+                rowNumber: 2,
                 scope: "global",
                 configPath: globalFile,
                 reason: "mcp-invalid-server",
@@ -232,7 +233,8 @@ describe("MCP management scope and invalid entries", () => {
         projectBad
           ? [
               {
-                id: "workspace-bad",
+                fileName: "mcp.json",
+                rowNumber: 2,
                 scope: "workspace",
                 configPath: projectFile,
                 reason: "mcp-invalid-server",
@@ -350,7 +352,7 @@ describe("MCP management scope and invalid entries", () => {
       expect(() =>
         f.management.remove({ project: f.project, revision: state.revision, id: f.config.id }),
       ).toThrow("Remove the unreadable MCP entry with this ID");
-      const entry = state.invalidServers!.find(({ id }) => id === f.config.id)!;
+      const entry = state.invalidServers![0]!;
       const request = { project: f.project, revision: state.revision, invalidKey: entry.key };
       if (hasPrivateValues) {
         expect(entry.canRemove).toBe(false);
@@ -375,6 +377,14 @@ describe("MCP management scope and invalid entries", () => {
     const f = fixture();
     const global = { ...f.config, command: "global-command" };
     write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [global] }));
+    write(
+      path.join(f.home, ".agentkib", "mcp.local.json"),
+      JSON.stringify({
+        servers: [
+          { ...global, local_values_only: true, env: { GLOBAL_KEY: "fixture-global-value" } },
+        ],
+      }),
+    );
     const projectFile = path.join(f.project, ".agentkib", "mcp.json");
     const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
     const publicBytes = JSON.stringify({ servers: [{ ...f.config, transport: "nonsense" }] });
@@ -390,7 +400,7 @@ describe("MCP management scope and invalid entries", () => {
     expect(f.manager.getPrivate(f.config.id, f.project)).toBeNull();
     const state = f.state();
     const entry = state.invalidServers![0]!;
-    expect(entry).toMatchObject({ id: f.config.id, removesPrivateValues: true });
+    expect(entry).toMatchObject({ fileName: "mcp.json", rowNumber: 1, removesPrivateValues: true });
     expect(entry.canRemove).toBeUndefined();
     expect(JSON.stringify(state)).not.toContain("fixture-workspace-value");
 
@@ -403,8 +413,200 @@ describe("MCP management scope and invalid entries", () => {
     expect(readFileSync(privateFile, "utf8")).toBe(`{"servers":[${preserved}]}`);
     expect(f.manager.getPrivate(f.config.id, f.project)).toMatchObject({
       command: "global-command",
-      env: {},
+      env: { GLOBAL_KEY: "fixture-global-value" },
     });
+  });
+
+  it("does not rebind inherited private values to a full workspace private definition", () => {
+    const f = fixture();
+    const global = {
+      ...f.config,
+      transport: "streamable-http",
+      url: "https://global.example.invalid/mcp",
+    };
+    const globalPublic = path.join(f.home, ".agentkib", "mcp.json");
+    const globalPrivate = path.join(f.home, ".agentkib", "mcp.local.json");
+    const projectPublic = path.join(f.project, ".agentkib", "mcp.json");
+    const projectPrivate = path.join(f.project, ".agentkib", "mcp.local.json");
+    write(globalPublic, JSON.stringify({ servers: [global] }));
+    write(
+      globalPrivate,
+      JSON.stringify({
+        servers: [
+          {
+            ...global,
+            local_values_only: true,
+            env: { FIXTURE_ENV: "global-environment-fixture" },
+            headers: { "X-Fixture": "global-header-fixture" },
+            oauth_credentials: { access_token: "global-oauth-fixture" },
+          },
+        ],
+      }),
+    );
+    const sharedBytes = JSON.stringify({ servers: [{ ...f.config, transport: "nonsense" }] });
+    const privateBytes = JSON.stringify({
+      servers: [
+        {
+          ...global,
+          url: "https://workspace.example.invalid/mcp",
+          headers: { "X-Local-Fixture": "workspace-header-fixture" },
+        },
+      ],
+    });
+    write(projectPublic, sharedBytes);
+    write(projectPrivate, privateBytes);
+
+    const binding = f.manager.getPrivate(f.config.id, f.project);
+    expect(binding).toMatchObject({
+      url: "https://workspace.example.invalid/mcp",
+      env: {},
+      headers: { "X-Local-Fixture": "workspace-header-fixture" },
+    });
+    expect(binding?.oauth_credentials).toBeUndefined();
+    const state = f.state();
+    expect(state.invalidServers).toHaveLength(1);
+    expect(state.invalidServers![0]).toMatchObject({ canRemove: false });
+    expect(() =>
+      f.management.remove({
+        project: f.project,
+        revision: state.revision,
+        invalidKey: state.invalidServers![0]!.key,
+        confirmPrivateValuesRemoval: true,
+      }),
+    ).toThrow("ambiguous private values");
+    expect(readFileSync(projectPublic, "utf8")).toBe(sharedBytes);
+    expect(readFileSync(projectPrivate, "utf8")).toBe(privateBytes);
+    expect(f.manager.getPrivate(f.config.id, f.project)).toEqual(binding);
+  });
+
+  it("returns only a file name and ordinal for a malformed row whose ID contains private data", () => {
+    const f = fixture();
+    const marker = "synthetic_private_id_marker";
+    const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
+    write(
+      privateFile,
+      JSON.stringify({
+        servers: [
+          f.config,
+          { id: marker, name: marker, transport: "nonsense", env: { KEY: marker } },
+        ],
+      }),
+    );
+    const state = f.state();
+    expect(JSON.stringify(state)).not.toContain(marker);
+    expect(state.invalidServers).toEqual([
+      {
+        key: expect.stringMatching(/^[0-9a-f]{64}$/),
+        fileName: "mcp.local.json",
+        rowNumber: 2,
+        scope: "workspace",
+        configPath: privateFile,
+        reason: "mcp-invalid-server",
+      },
+    ]);
+  });
+
+  it.each([
+    { label: "first", size: 3, index: 0, comma: 0 },
+    { label: "middle", size: 3, index: 1, comma: 1 },
+    { label: "last", size: 3, index: 2, comma: 1 },
+    { label: "only", size: 1, index: 0, comma: -1 },
+  ])(
+    "removes the $label row and its delimiter without changing any other bytes",
+    ({ size, index, comma }) => {
+      const f = fixture();
+      const projectFile = path.join(f.project, ".agentkib", "mcp.json");
+      const rows = Array.from({ length: size }, (_, i) =>
+        JSON.stringify({
+          ...f.config,
+          id: `服务器-${i}`,
+          ...(i === index ? { transport: "nonsense" } : {}),
+        }),
+      );
+      const text = (remove: boolean) =>
+        '{"servers":[' +
+        rows
+          .map(
+            (value, i) =>
+              ["\n    ", "\r\n  ", "\r\n\t"][i] +
+              (remove && i === index ? "" : value) +
+              (i < size - 1 ? ` \t${remove && i === comma ? "" : ","}` : ""),
+          )
+          .join("") +
+        '\r\n],"kept":true}\r\n';
+      write(projectFile, text(false));
+      const state = f.state();
+      f.management.remove({
+        project: f.project,
+        revision: state.revision,
+        invalidKey: state.invalidServers![0]!.key,
+      });
+      expect(readFileSync(projectFile)).toEqual(Buffer.from(text(true)));
+    },
+  );
+
+  it.each([null, "keep-me\r\n", "directory"])(
+    "repairs a private row without writing .gitignore (%j)",
+    (ignore) => {
+      const f = fixture();
+      const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
+      const gitignore = path.join(f.project, ".gitignore");
+      const badRow = JSON.stringify({ ...f.config, transport: "nonsense" });
+      write(privateFile, `{"servers":[${badRow}]}\r\n`);
+      if (ignore === "directory") mkdirSync(gitignore);
+      else if (ignore !== null) write(gitignore, ignore);
+      const state = f.state();
+      f.management.remove({
+        project: f.project,
+        revision: state.revision,
+        invalidKey: state.invalidServers![0]!.key,
+      });
+      expect(readFileSync(privateFile, "utf8")).toBe('{"servers":[]}\r\n');
+      if (ignore === null) expect(existsSync(gitignore)).toBe(false);
+      else if (ignore === "directory") expect(statSync(gitignore).isDirectory()).toBe(true);
+      else expect(readFileSync(gitignore, "utf8")).toBe(ignore);
+    },
+  );
+
+  it("rolls back the private file when the public replacement fails", () => {
+    const f = fixture();
+    const publicFile = path.join(f.project, ".agentkib", "mcp.json");
+    const privateFile = path.join(f.project, ".agentkib", "mcp.local.json");
+    const read = (file: string) => readFileSync(file, "utf8");
+    const sharedBytes = JSON.stringify({ servers: [{ ...f.config, transport: "nonsense" }] });
+    const privateBytes = JSON.stringify({
+      servers: [
+        {
+          ...f.config,
+          local_values_only: true,
+          env: { FIXTURE: "private-value" },
+        },
+      ],
+    });
+    write(publicFile, sharedBytes);
+    write(privateFile, privateBytes);
+    const replaceFile = nativeFiles.replaceFile;
+    const replacements = vi.spyOn(nativeFiles, "replaceFile").mockImplementation((from, to) => {
+      if (to === publicFile) {
+        expect(read(privateFile)).toBe('{"servers":[]}');
+        throw new Error("synthetic public replacement failure");
+      }
+      replaceFile(from, to);
+    });
+    const state = f.state();
+    const target = {
+      project: f.project,
+      revision: state.revision,
+      invalidKey: state.invalidServers![0]!.key,
+    };
+    expect(() => f.management.remove({ ...target, confirmPrivateValuesRemoval: true })).toThrow(
+      "synthetic public replacement failure",
+    );
+    expect(replacements.mock.calls.map(([, target]) => target)).toEqual([privateFile, publicFile]);
+    expect(read(privateFile)).toBe(privateBytes);
+    expect(read(publicFile)).toBe(sharedBytes);
+    expect(existsSync(path.join(f.project, ".gitignore"))).toBe(false);
+    expect(f.state().revision).toBe(state.revision);
   });
 
   it("does not reveal a same-ID base by removing a private override with a competing values row", () => {

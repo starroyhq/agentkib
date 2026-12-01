@@ -901,8 +901,22 @@ try {
   });
   result.passed = true;
 } catch (error) {
-  result.error = error.message;
+  // The uploaded evidence keeps only a fixed stage and category: raw messages can carry
+  // temporary paths or local debugging endpoints. The thrown error still reaches the job log.
+  result.failure = {
+    stage: Math.max(0, result.stages.length - 1),
+    category: failureCategory(error),
+  };
   throw error;
 } finally {
   await writeFile(output, JSON.stringify(result, null, 2) + "\n", { mode: 0o600 });
+}
+
+function failureCategory(error) {
+  if (error instanceof assert.AssertionError) return "assertion";
+  const message = error instanceof Error ? error.message : "";
+  if (/timed out/i.test(message)) return "timeout";
+  if (/exited during acceptance/i.test(message)) return "app-exit";
+  if (/interrupted/i.test(message)) return "interrupted";
+  return "other";
 }

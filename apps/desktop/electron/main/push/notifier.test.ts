@@ -1180,6 +1180,33 @@ describe("push Live Activity", () => {
     ]);
   });
 
+  it("starts a Live Activity when only a Project Agent's Worker is running", async () => {
+    const lead = { ...session("lead", "idle"), orchestration: { role: "lead" as const } };
+    const worker = {
+      ...session("worker", "running"),
+      orchestration: { role: "worker" as const, leadId: "lead", name: "api" },
+    } as HomeSession;
+    const test = harness();
+    test.notifier.update([lead, worker]);
+    test.advance(61_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([
+      expect.objectContaining({
+        event: "start",
+        contentState: expect.objectContaining({ running: 1, waiting: 0 }),
+      }),
+    ]);
+
+    // A Worker whose Project Agent is not listed is not work for anyone.
+    const orphan = harness();
+    orphan.notifier.update([worker]);
+    orphan.advance(61_000);
+    orphan.notifier.refresh();
+    await settle();
+    expect(orphan.take()).toEqual([]);
+  });
+
   it("defers an alerting ActivityKit start in quiet hours and ends on policy disable", async () => {
     let quiet = true;
     let enabled = true;

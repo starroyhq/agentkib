@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BroadcastChannel } from "node:worker_threads";
@@ -14,6 +23,11 @@ import {
 } from "../../../packages/backend/src/git-checkouts";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { canonicalize } from "../../../packages/backend/src/paths";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, readdirSync: vi.fn(fs.readdirSync), readFileSync: vi.fn(fs.readFileSync) };
+});
 
 const roots: string[] = [];
 afterEach(() => {
@@ -115,6 +129,62 @@ parentPort.on("message", ({ id, input }) => {
     },
   };
 }
+
+it("reuses worktree facts and rescans only the repository whose Git metadata changed", () => {
+  const left = fixture();
+  const right = fixture();
+  left.worktree(path.join(left.root, "linked-left"), "linked-left");
+  const rightWorktree = right.worktree(path.join(right.root, "linked-right"), "linked-right");
+  const leftGit = path.join(left.repo, ".git");
+  const rightGit = path.join(right.repo, ".git");
+  const input = {
+    workspaces: [
+      { id: "left", path: left.repo },
+      { id: "right", path: right.repo },
+    ],
+    codexHome: left.codexHome,
+    directories: [],
+  };
+  const scans = () =>
+    vi
+      .mocked(readdirSync)
+      .mock.calls.map(([directory]) => directory)
+      .filter(
+        (directory) =>
+          directory === path.join(leftGit, "worktrees") ||
+          directory === path.join(rightGit, "worktrees"),
+      );
+  const reads = () =>
+    vi
+      .mocked(readFileSync)
+      .mock.calls.map(([file]) => String(file))
+      .filter(
+        (file) => file.startsWith(leftGit + path.sep) || file.startsWith(rightGit + path.sep),
+      );
+  vi.mocked(readdirSync).mockClear();
+  const first = readCatalogCheckoutFacts(input);
+  expect(scans()).toEqual([path.join(leftGit, "worktrees"), path.join(rightGit, "worktrees")]);
+  vi.mocked(readdirSync).mockClear();
+  vi.mocked(readFileSync).mockClear();
+  expect(readCatalogCheckoutFacts(input)).toEqual(first);
+  expect(scans()).toHaveLength(0);
+  expect(reads()).toHaveLength(0);
+
+  writeFileSync(path.join(leftGit, "HEAD"), "ref: refs/heads/changed\n");
+  expect(readCatalogCheckoutFacts(input).workspaces.get("left")?.branch).toBe("changed");
+  expect(scans()).toEqual([path.join(leftGit, "worktrees")]);
+  expect(reads()).not.toContain(path.join(rightGit, "HEAD"));
+  expect(reads().every((file) => file.startsWith(leftGit + path.sep))).toBe(true);
+  vi.mocked(readdirSync).mockClear();
+
+  // Moving a worktree updates its gitdir pointer, not necessarily the parent directory.
+  const moved = path.join(right.root, "moved-right");
+  right.git(right.repo, "worktree", "move", rightWorktree, moved);
+  expect(readCatalogCheckoutFacts(input).workspaces.get("right")).toEqual(
+    first.workspaces.get("right"),
+  );
+  expect(scans()).toEqual([path.join(rightGit, "worktrees")]);
+});
 
 describe("catalog checkout worker failures", () => {
   const emptyFacts = { workspaces: new Map(), sessions: [] };

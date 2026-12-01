@@ -1,11 +1,15 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate as yieldHeaderScan } from "node:timers/promises";
 import { lexicalPathIdentity } from "../../paths";
 import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { SESSION_LOG_BLOCK_BYTES, type SessionLogSnapshot } from "../../session-log-reader";
-import { readClaudeManagedCompletionModel } from "./claude-terminal-turn-evidence";
+import {
+  verifyClaudeManagedCompletionModel,
+  withClaudeModelReadDeadline,
+} from "./claude-terminal-turn-evidence";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
 function completedTurn(record: ClaudeRecord | null) {
@@ -38,7 +42,11 @@ function recordBinding(record: ClaudeRecord) {
   ]);
 }
 
-async function isNativeTranscriptPath(record: ClaudeRecord, transcript: string) {
+async function isNativeTranscriptPath(
+  record: ClaudeRecord,
+  transcript: string,
+  checkBudget: () => void,
+) {
   const projects = path.join(record.home, "projects");
   const relative = path.relative(projects, transcript);
   const parts = relative.split(path.sep);
@@ -49,7 +57,10 @@ async function isNativeTranscriptPath(record: ClaudeRecord, transcript: string) 
     path.basename(transcript).toLowerCase() !== `${record.nativeId.toLowerCase()}.jsonl`
   )
     return false;
-  const [root, file] = await Promise.all([realpath(projects), realpath(transcript)]);
+  const root = await realpath(projects);
+  checkBudget();
+  const file = await realpath(transcript);
+  checkBudget();
   return lexicalPathIdentity(path.resolve(root, relative)) === lexicalPathIdentity(file);
 }
 
@@ -70,18 +81,39 @@ async function verifiedHeader(
     if (!bytesRead) break;
     filled += bytesRead;
   }
-  const lines = header.subarray(0, filled).toString("utf8").split("\n");
-  if (filled < Number(version.size)) lines.pop();
-  for (const line of lines) {
+  const bytes = header.subarray(0, filled);
+  const sessionIdKey = Buffer.from('"sessionId"');
+  const nativeId = record.nativeId.toLowerCase();
+  let offset = 0;
+  let batchStart = 0;
+  let batchRows = 0;
+  while (offset < bytes.length) {
+    const start = offset;
+    const newline = bytes.indexOf(0x0a, start);
+    // An unterminated line is complete only at the end of the file.
+    if (newline === -1 && filled < Number(version.size)) return;
+    const end = newline === -1 ? bytes.length : newline;
+    offset = end + 1;
+    if (batchRows && (batchRows >= 512 || offset - batchStart > SESSION_LOG_BLOCK_BYTES)) {
+      await yieldHeaderScan();
+      checkBudget();
+      batchRows = 0;
+      batchStart = start;
+    }
+    batchRows++;
+    if (start === end) continue;
+    const line = bytes.subarray(start, end);
+    // A JSON escape can spell the key too. Still parse those rows, regardless of type,
+    // since their session or working directory may disprove this identity.
+    if (!line.includes(sessionIdKey) && !line.includes(0x5c)) continue;
     let row: Record<string, unknown> | null;
     try {
-      row = JSON.parse(line);
+      row = JSON.parse(line.toString("utf8"));
     } catch {
       continue;
     }
     if (typeof row?.sessionId !== "string") continue;
-    if (row.sessionId.toLowerCase() !== record.nativeId.toLowerCase() || row.isSidechain === true)
-      return;
+    if (row.sessionId.toLowerCase() !== nativeId || row.isSidechain === true) return;
     if (typeof row.cwd === "string" && path.isAbsolute(row.cwd)) {
       const matches =
         lexicalPathIdentity(await realpath(row.cwd)) === lexicalPathIdentity(record.workspace);
@@ -91,10 +123,34 @@ async function verifiedHeader(
   }
 }
 
+const RETRY_DELAYS_MS = [250, 1_000, 3_000];
+const RETRY_COOLDOWN_MS = 30_000;
+const MAX_OBSERVATIONS = 8;
+const MAX_NEGATIVE_VERSIONS = 64;
+const MAX_COOLDOWNS = 64;
+
+type ObservationTarget = {
+  key: string;
+  binding: string;
+  record: ClaudeRecord;
+  transcript: string;
+  generation: number;
+  turnId: string;
+};
+
+type Observation = ObservationTarget & {
+  failures: number;
+  attempt?: Promise<boolean>;
+  timer?: ReturnType<typeof setTimeout>;
+  pending?: ObservationTarget;
+};
+
 /** Display evidence for native resume. It never becomes a launch selection. */
 export class ClaudeHandoverModelObservation {
-  #pending = new Map<string, Promise<boolean>>();
+  #work = new Map<string, Observation>();
   #versions = new Map<string, BigIntStats>();
+  #cooldowns = new Map<string, number>();
+  #closed = false;
 
   constructor(
     private readonly load: (id: string) => ClaudeRecord | null,
@@ -107,11 +163,20 @@ export class ClaudeHandoverModelObservation {
     private readonly publish: (id: string) => void,
   ) {}
 
+  close() {
+    this.#closed = true;
+    for (const work of this.#work.values()) clearTimeout(work.timer);
+    this.#work.clear();
+    this.#versions.clear();
+    this.#cooldowns.clear();
+  }
+
   observe(record: ClaudeRecord | null, host: ClaudeHostState): Promise<boolean> | undefined {
     const policy = host.nativeHandoverModel;
     const turnId = completedTurn(record);
     if (
-      !record ||
+      this.#closed ||
+      !record?.terminalHandoverTranscript ||
       !turnId ||
       !policy ||
       host.settings.model ||
@@ -119,61 +184,143 @@ export class ClaudeHandoverModelObservation {
       turnId === policy.evidence?.turnId
     )
       return;
-    const transcript = record.terminalHandoverTranscript;
-    if (!transcript) return;
-    const generation = policy.generation;
     const binding = recordBinding(record);
-    const key = JSON.stringify([record.id, binding, generation, turnId]);
-    const pending = this.#pending.get(key);
-    if (pending) return pending;
-    // Share even the metadata read across simultaneous live, settings and stream reads.
-    const attempt = this.#observe(record, transcript, key, binding, generation, turnId)
+    const key = JSON.stringify([record.id, binding, policy.generation, turnId]);
+    const previous = this.#work.get(record.id);
+    if (previous?.key === key) return previous.attempt;
+    if (Date.now() < (this.#cooldowns.get(key) ?? 0)) return;
+    this.#cooldowns.delete(key);
+    const target: ObservationTarget = {
+      key,
+      binding,
+      record,
+      transcript: record.terminalHandoverTranscript,
+      generation: policy.generation,
+      turnId,
+    };
+    // Keep one physical read per session, even if an expired filesystem call is still draining.
+    // Another turn only replaces the queued target, so a burst cannot grow the waiting set.
+    if (previous?.attempt) {
+      previous.pending = target;
+      return;
+    }
+    if (previous) clearTimeout(previous.timer);
+    else if (this.#work.size >= MAX_OBSERVATIONS) return;
+    return this.#begin(target);
+  }
+
+  #begin(target: ObservationTarget): Promise<boolean> {
+    const work: Observation = { ...target, failures: 0 };
+    this.#work.set(target.record.id, work);
+    return this.#start(work);
+  }
+
+  #current({ record, turnId, binding }: ObservationTarget): boolean {
+    try {
+      const current = this.load(record.id);
+      return !!current && completedTurn(current) === turnId && recordBinding(current) === binding;
+    } catch {
+      return false;
+    }
+  }
+
+  #start(work: Observation): Promise<boolean> {
+    const { record, key, generation, turnId } = work;
+    let drained: Promise<void> | undefined;
+    let reading = true;
+    let conclusive = false;
+    const finish = () => {
+      if (this.#work.get(record.id) !== work) return;
+      delete work.attempt;
+      if (work.pending) {
+        this.#work.delete(record.id);
+        if (this.#current(work.pending)) void this.#begin(work.pending);
+        return;
+      }
+      if (conclusive || !this.#current(work)) {
+        this.#work.delete(record.id);
+        return;
+      }
+      const delay = RETRY_DELAYS_MS[work.failures++];
+      if (delay === undefined) {
+        // Continue only on demand after the burst, without occupying a physical read slot.
+        this.#work.delete(record.id);
+        if (this.#cooldowns.size >= MAX_COOLDOWNS)
+          this.#cooldowns.delete(this.#cooldowns.keys().next().value!);
+        this.#cooldowns.set(key, Date.now() + RETRY_COOLDOWN_MS);
+        return;
+      }
+      work.timer = setTimeout(() => {
+        delete work.timer;
+        if (this.#current(work)) void this.#start(work);
+        else this.#work.delete(record.id);
+      }, delay);
+      work.timer.unref();
+    };
+    const attempt = withClaudeModelReadDeadline((checkBudget) => {
+      const io = this.#read(work, checkBudget);
+      drained = io.then(
+        () => {
+          reading = false;
+        },
+        () => {
+          reading = false;
+        },
+      );
+      return io;
+    })
+      .catch(() => undefined)
+      .then((proof) => {
+        if (!proof || work.pending || this.#work.get(record.id) !== work) return false;
+        conclusive = true;
+        if (!this.#current(work)) return false;
+        if (!proof.model) {
+          this.#versions.delete(key);
+          if (this.#versions.size >= MAX_NEGATIVE_VERSIONS)
+            this.#versions.delete(this.#versions.keys().next().value!);
+          this.#versions.set(key, proof.version);
+          return false;
+        }
+        if (!this.confirm(record.id, generation, turnId, proof.model)) return false;
+        this.publish(record.id);
+        return true;
+      })
       .catch(() => false)
-      .finally(() => this.#pending.delete(key));
-    this.#pending.set(key, attempt);
+      .finally(() => {
+        if (reading) void drained?.then(finish);
+        else finish();
+      });
+    work.attempt = attempt;
     return attempt;
   }
 
-  async #observe(
-    record: ClaudeRecord,
-    transcript: string,
-    key: string,
-    binding: string,
-    generation: number,
-    turnId: string,
-  ): Promise<boolean> {
-    const { id, nativeId } = record;
+  async #read({ record, transcript, key, turnId }: ObservationTarget, checkBudget: () => void) {
     const version = await lstat(transcript, { bigint: true });
-    if (!version.isFile()) return false;
+    checkBudget();
+    if (!version.isFile()) return;
     const previous = this.#versions.get(key);
-    if (previous && sameClaudeTranscript(previous, version)) return false;
+    if (previous && sameClaudeTranscript(previous, version)) return { version, model: undefined };
 
-    // A negative proof is retried only when this turn's native transcript changes.
-    this.#versions.delete(key);
-    if (this.#versions.size >= 64) this.#versions.delete(this.#versions.keys().next().value!);
-    this.#versions.set(key, version);
-    if (!(await isNativeTranscriptPath(record, transcript))) return false;
-    const proof = await readClaudeManagedCompletionModel(
+    const source = await isNativeTranscriptPath(record, transcript, checkBudget);
+    checkBudget();
+    if (!source) return;
+    const proof = await verifyClaudeManagedCompletionModel(
       transcript,
-      nativeId,
+      record.nativeId,
       turnId,
+      checkBudget,
       (log, opened, checkBudget) =>
         sameClaudeTranscript(version, opened)
           ? verifiedHeader(record, log, opened, checkBudget)
           : Promise.resolve(false),
     );
-    if (
-      !proof ||
-      !sameClaudeTranscript(version, proof.version) ||
-      !(await isNativeTranscriptPath(record, transcript)) ||
-      !sameClaudeTranscript(version, await lstat(transcript, { bigint: true }))
-    )
-      return false;
-    const current = this.load(id);
-    if (!current || completedTurn(current) !== turnId || recordBinding(current) !== binding)
-      return false;
-    if (!this.confirm(id, generation, turnId, proof.model)) return false;
-    this.publish(id);
-    return true;
+    checkBudget();
+    if (!proof || !sameClaudeTranscript(version, proof.version)) return;
+    const stillSource = await isNativeTranscriptPath(record, transcript, checkBudget);
+    checkBudget();
+    if (!stillSource) return;
+    const current = await lstat(transcript, { bigint: true });
+    checkBudget();
+    if (sameClaudeTranscript(version, current)) return proof;
   }
 }

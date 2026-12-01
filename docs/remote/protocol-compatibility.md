@@ -71,6 +71,8 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
 
+Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历史事件仍以自己的 `id` 标识。设备绑定的发送或插话回执可带 `ack.nativeMessageId`（插件确认的原生行 UUID）。成功派发的托管命令或技能、以及已退役而未能核验的请求，会分别在即时回执或查询回执中返回 `nativeMessageId: null`，供客户端撤下该请求的乐观预览。`null` 只结束预览接手，原派发结果保持原义；普通在途回执和旧主机可省略字段。客户端不可通过正文或时间替换预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-input-correlation.json)
+
 出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
 
 ## 配对设备指派 Worker

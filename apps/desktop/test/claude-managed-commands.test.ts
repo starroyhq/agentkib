@@ -287,6 +287,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(userTexts(f)).toEqual([]);
     }, 30_000);
 
+    it("does not promise a native user row for a CLI command or skill expansion", async () => {
+      const { f, owner } = setup();
+      const id = await create(owner);
+      const result = await control(owner, id, "send", OWNER, { text: "/probe-skill" });
+      expect(result).toMatchObject({ accepted: true, nativeMessageId: null });
+      expect(f.frames().find((frame) => frame.type === "user")?.uuid).toBe(result.requestId);
+    }, 30_000);
+
     it("reports the catalog with built-in flags and aliases, and keeps it for the next host", async () => {
       const { owner, makeOwner } = setup();
       const id = await create(owner);

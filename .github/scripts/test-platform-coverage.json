@@ -75,6 +75,7 @@
   "apps/desktop/test/codex-auto-continue.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/codex-compressed-rollouts.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-follower-stream.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/codex-listing-cache.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-resume-command.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-runtime-preflight.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/codex-session-classification.test.ts": {"jobs": ["desktop"]},

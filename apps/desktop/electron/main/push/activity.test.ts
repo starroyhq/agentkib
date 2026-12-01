@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { homeSessionGroups } from "@agentkib/session-catalog";
 import {
   NotificationActivityWork,
+  notificationActivityGroups,
   projectNotificationActivity,
   type NotificationActivitySession,
 } from "./activity";
@@ -53,7 +54,7 @@ it("uses explicit native turn identity and does not substitute catalog timestamp
 });
 
 describe("notification activity snapshot", () => {
-  it("excludes Worker turns from activity counts, priority, and the lead's activity version", () => {
+  it("counts a running Worker for its Project Agent, never its requests or the priority", () => {
     const worker = (id: string, status: string) =>
       session(id, status, { orchestration: { role: "worker", leadId: "lead" } });
     const workers = [worker("working", "running"), worker("approval", "awaiting-approval")];
@@ -65,13 +66,17 @@ describe("notification activity snapshot", () => {
     const lead = session("lead", "waiting-input", { orchestration: { role: "lead" } });
     const active = projectNotificationActivity([lead, ...workers], scope, NOW);
     const finished = projectNotificationActivity([lead, worker("working", "idle")], scope, NOW);
-    expect(active).toEqual(finished);
     expect(active.snapshot).toMatchObject({
       waiting: 1,
-      running: 0,
+      running: 1,
       priority: { sessionId: "lead", category: "question" },
     });
-    expect([...active.work]).toEqual([["lead", "waiting"]]);
+    expect([...active.work].sort()).toEqual([
+      ["lead", "waiting"],
+      ["working", "running"],
+    ]);
+    expect(finished.snapshot).toMatchObject({ waiting: 1, running: 0 });
+    expect(finished.snapshot.version).not.toBe(active.snapshot.version);
   });
 
   it("chooses the newest approval ahead of a later question and counts each active session once", () => {
@@ -195,5 +200,89 @@ describe("notification activity snapshot", () => {
       projectNotificationActivity([{ ...first, created_at: EARLIER }], scope, NOW).snapshot.priority
         ?.time,
     ).toBe(EARLIER);
+  });
+});
+
+describe("a Project Agent and its Workers as one stretch of work", () => {
+  const lead = (id: string, status = "idle") =>
+    session(id, status, {
+      orchestration: { role: "lead" } as NotificationActivitySession["orchestration"],
+    });
+  const worker = (id: string, leadId: string, status: string) =>
+    session(id, status, {
+      orchestration: {
+        role: "worker",
+        leadId,
+        name: id,
+      } as NotificationActivitySession["orchestration"],
+    });
+  const tracker = () => {
+    const work = new NotificationActivityWork();
+    const observe = (rows: NotificationActivitySession[]) => {
+      work.observe(
+        rows,
+        notificationActivityGroups(homeSessionGroups(rows, { recent: 0 }), rows),
+        NOW,
+      );
+      return projectNotificationActivity(rows, scope, NOW).work;
+    };
+    return { work, observe };
+  };
+
+  it("stays dismissed while Workers take turns and starts again only after the whole group was idle", () => {
+    const { work, observe } = tracker();
+    observe([lead("pa"), worker("a", "pa", "idle"), worker("b", "pa", "idle")]);
+    expect(
+      work.startAfter(
+        observe([lead("pa"), worker("a", "pa", "running"), worker("b", "pa", "idle")]),
+        0,
+      ),
+    ).toBeDefined();
+    // Dismissed while A runs.
+    const boundary = work.sequence;
+    expect(
+      work.startAfter(
+        observe([lead("pa"), worker("a", "pa", "running"), worker("b", "pa", "running")]),
+        boundary,
+      ),
+    ).toBeUndefined();
+    expect(
+      work.startAfter(
+        observe([lead("pa"), worker("a", "pa", "idle"), worker("b", "pa", "running")]),
+        boundary,
+      ),
+    ).toBeUndefined();
+    // A and B stopped and the lead is idle: the stretch ended.
+    observe([lead("pa"), worker("a", "pa", "idle"), worker("b", "pa", "idle")]);
+    expect(
+      work.startAfter(
+        observe([lead("pa"), worker("a", "pa", "running"), worker("b", "pa", "idle")]),
+        boundary,
+      ),
+    ).toBeDefined();
+  });
+
+  it("keeps two Project Agents apart", () => {
+    const { work, observe } = tracker();
+    const rows = (a: string, c: string) => [
+      lead("pa"),
+      worker("a", "pa", a),
+      lead("pb"),
+      worker("c", "pb", c),
+    ];
+    observe(rows("idle", "idle"));
+    observe(rows("running", "idle"));
+    const boundary = work.sequence;
+    expect(work.startAfter(observe(rows("running", "running")), boundary)).toBeDefined();
+  });
+
+  it("keeps per-session turns for a Project Agent without Workers", () => {
+    const { work, observe } = tracker();
+    observe([lead("solo")]);
+    observe([lead("solo", "running")]);
+    const boundary = work.sequence;
+    expect(work.startAfter(observe([lead("solo", "running")]), boundary)).toBeUndefined();
+    observe([lead("solo")]);
+    expect(work.startAfter(observe([lead("solo", "running")]), boundary)).toBeDefined();
   });
 });

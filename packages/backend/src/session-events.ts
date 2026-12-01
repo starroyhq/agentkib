@@ -23,6 +23,8 @@ export interface ConversationImage {
 }
 export interface ConversationEvent {
   id: string;
+  /** Verified request UUID when a native user message has a different row ID. */
+  clientUserMessageId?: string;
   block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;

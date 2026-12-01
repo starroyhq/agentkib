@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { canonicalize } from "../../paths";
 import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
+import type { ClaudeRecord } from "./claude-managed-record";
+import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { measureClaudeSendStage } from "./claude-send-trace";
 
 export const CONTROL_TRANSCRIPT_LIMIT = 128n * 1024n * 1024n;
@@ -19,6 +21,16 @@ type ClaudeTranscriptProof = {
   metadata: BigIntStats;
   hash: Hash;
   fingerprint: string;
+};
+
+export type ClaudeResumeProof = {
+  nativeId: string;
+  workspace: string;
+  transcript: string;
+  canonicalTranscript: string;
+  metadata: BigIntStats;
+  version: string;
+  fingerprint: string | null;
 };
 
 export function sameClaudeTranscript(left: BigIntStats, right: BigIntStats): boolean {
@@ -31,6 +43,50 @@ export function sameClaudeTranscript(left: BigIntStats, right: BigIntStats): boo
     left.mtimeNs === right.mtimeNs &&
     left.ctimeNs === right.ctimeNs
   );
+}
+
+export function matchesClaudeResumeFile(
+  proof: ClaudeResumeProof,
+  current = lstatSync(proof.transcript, { bigint: true }),
+): boolean {
+  return (
+    sameClaudeTranscript(proof.metadata, current) &&
+    canonicalize(proof.transcript) === proof.canonicalTranscript
+  );
+}
+
+export function claudeFreshFingerprint(record: ClaudeRecord): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        record.id,
+        record.nativeId,
+        record.workspace,
+        record.home,
+        record.fresh,
+        record.released,
+        ...(record.forkSourceNativeId ? [record.forkSourceNativeId, record.forkCutoff] : []),
+      ]),
+    )
+    .digest("hex");
+}
+
+export async function verifyClaudeResumeBeforeStart(
+  refresh: () => ClaudeResumeProof | undefined,
+  verifyOwner: () => Promise<void>,
+): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const proof = refresh();
+    // The fresh ownership check stays after transcript discovery, including on retries.
+    await verifyOwner();
+    if (!proof) return;
+    try {
+      if (measureClaudeSendStage("transcriptMs", () => matchesClaudeResumeFile(proof))) return;
+    } catch {
+      // A disappeared or moved transcript also requires fresh discovery.
+    }
+  }
+  throw new ClaudeUndispatchedError("claude-session-fingerprint-changed");
 }
 
 /** Only for mutation admission. History and live display do not need a full-content proof. */
@@ -46,10 +102,7 @@ export class ClaudeTranscriptProofs {
   }
 
   /** Resuming needs a verified native identity. A large log's content is not a rename proof. */
-  resume(
-    nativeId: string,
-    workspace: string,
-  ): { version: string; fingerprint: string | null; transcript: string } {
+  resume(nativeId: string, workspace: string): ClaudeResumeProof {
     return measureClaudeSendStage("transcriptMs", () => this.#resume(nativeId, workspace));
   }
 
@@ -64,6 +117,7 @@ export class ClaudeTranscriptProofs {
         : null;
     if (!sameClaudeTranscript(metadata, lstatSync(transcript, { bigint: true })))
       throw new Error("Claude history changed during verification");
+    const canonicalTranscript = canonicalize(transcript);
     const version = [
       transcript,
       metadata.dev,
@@ -73,7 +127,7 @@ export class ClaudeTranscriptProofs {
       metadata.mtimeNs,
       metadata.ctimeNs,
     ].join("\0");
-    return { version, fingerprint, transcript };
+    return { nativeId, workspace, transcript, canonicalTranscript, metadata, version, fingerprint };
   }
 
   read(nativeId: string, workspace: string): ClaudeTranscriptProof {

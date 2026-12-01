@@ -611,6 +611,75 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(timings[1]).toMatchObject({ spawnMs: 0, initializeMs: 0, getSettingsMs: 0 });
     });
 
+    it.each(["stable", "replacement", "late owner"] as const)(
+      "reuses cold send discovery for the original input anchor with a %s transcript",
+      async (change) => {
+        const f = fixture();
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await start(f.owner, sessionId);
+        await f.owner.shutdown();
+        const owner = f.makeOwner();
+        const file = f.transcript(sourceSessionId);
+        const original = readFileSync(file);
+        const originalMark = captureClaudeTranscriptMark(file, sourceSessionId);
+        const locate = vi.spyOn(owner.sessions, "verifiedClaudeControlTarget");
+        const check = ClaudeSessionOwnerProbe.prototype.check;
+        let changed = false;
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(async function (
+          this: ClaudeSessionOwnerProbe,
+          ...args
+        ) {
+          if (!changed && locate.mock.calls.length === 3 && change !== "stable") {
+            changed = true;
+            if (change === "late owner")
+              return { kind: "interactive", source: "ps", pid: process.pid };
+            const replacement = `${file}.replacement`;
+            writeFileSync(replacement, original, { mode: 0o600 });
+            renameSync(replacement, file);
+          }
+          return check.apply(this, args);
+        });
+        const spawn = claudeRunnerSpawn.spawnClaudeRunner;
+        const lookupsAtSpawn: Array<unknown[]> = [];
+        vi.spyOn(claudeRunnerSpawn, "spawnClaudeRunner").mockImplementation((...args) => {
+          lookupsAtSpawn.push(...locate.mock.calls);
+          return spawn(...args);
+        });
+        const requestId = randomUUID();
+        const result = await control(owner, sessionId, "send", { requestId, text: "Cold resume" });
+        const evidence = withManagedLedgerReader(f.root, (database) => {
+          const row = database
+            .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+            .get(requestId);
+          return JSON.parse(String(row?.evidence));
+        });
+        expect(evidence.transcriptMark).toEqual(originalMark);
+        const nativeInputs = () =>
+          f.frames().filter((frame) => frame.type === "user" && frame.uuid === requestId);
+        if (change === "late owner") {
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "claude-owner-busy",
+          });
+          expect(lookupsAtSpawn).toEqual([]);
+          expect(nativeInputs()).toEqual([]);
+          return;
+        }
+        expect(result).toMatchObject({ accepted: true });
+        // A new content digest also verifies the locator after reading; a cache hit does not.
+        expect(lookupsAtSpawn).toEqual(
+          Array.from({ length: change === "stable" ? 3 : 5 }, () => [sourceSessionId, f.workspace]),
+        );
+        if (change === "replacement")
+          expect(captureClaudeTranscriptMark(file, sourceSessionId)?.ino).not.toBe(
+            originalMark?.ino,
+          );
+        await expect.poll(nativeInputs).toHaveLength(1);
+        await expect.poll(async () => (await owner.live(sessionId, true)).status).toBe("idle");
+      },
+    );
+
     function handoverFixture(
       mode = "inherited-plan",
       permissionMode = "plan",

@@ -155,7 +155,10 @@ import { projectClaudeSteeringRecovery } from "./claude-steering";
 import {
   ClaudeTranscriptProofs,
   CONTROL_TRANSCRIPT_LIMIT,
+  claudeFreshFingerprint,
   sameClaudeTranscript,
+  verifyClaudeResumeBeforeStart,
+  type ClaudeResumeProof,
 } from "./claude-transcript-proof";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { ReadStateTarget } from "../../conversation-read-state";
@@ -1130,6 +1133,7 @@ export class ClaudeManagedReadOwner {
     if (personalSend && !terminalAdoption) notePersonSent();
     let content: unknown;
     let executable: string | null | undefined;
+    let sendProof: ClaudeResumeProof | undefined;
     let newlyAcquiredOwnerLock = false;
     if (operation === "send" || operation === "steer") {
       if (
@@ -1165,7 +1169,7 @@ export class ClaudeManagedReadOwner {
         }
         try {
           await this.#ensureNoExternalOwner(record.nativeId);
-          this.#refreshIdleHistory(record, !terminalAdoption);
+          sendProof = this.#refreshIdleHistory(record, !terminalAdoption);
         } catch (error) {
           if (newlyAcquiredOwnerLock) {
             const release = this.#ownerLocks.get(id);
@@ -1186,7 +1190,7 @@ export class ClaudeManagedReadOwner {
       expectedRevision: value.expectedRevision,
       turnId: value.turnId ?? null,
       inputFingerprint,
-      ...(content !== undefined ? this.#inputReceiptMark(record) : {}),
+      ...(content !== undefined ? this.#inputReceiptMark(record, sendProof) : {}),
       executionMode: "claude-managed",
       ...(value.historyInputHash ? { historyInputHash: value.historyInputHash } : {}),
       ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
@@ -3958,22 +3962,6 @@ export class ClaudeManagedReadOwner {
     this.#catalogChanged?.();
   }
 
-  #freshFingerprint(record: ClaudeRecord): string {
-    return createHash("sha256")
-      .update(
-        JSON.stringify([
-          record.id,
-          record.nativeId,
-          record.workspace,
-          record.home,
-          record.fresh,
-          record.released,
-          ...(record.forkSourceNativeId ? [record.forkSourceNativeId, record.forkCutoff] : []),
-        ]),
-      )
-      .digest("hex");
-  }
-
   #targetFingerprint(nativeId: string, workspace: string): string {
     return this.#transcriptProofs.read(nativeId, workspace).fingerprint;
   }
@@ -4022,16 +4010,18 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #refreshIdleHistory(record: ClaudeRecord, persist = true): void {
+  #refreshIdleHistory(record: ClaudeRecord, persist = true): ClaudeResumeProof | undefined {
     this.#validate(record);
     if (record.fresh) return;
     const target = this.#nativeTarget(record.id);
     if (target.nativeId !== record.nativeId || target.workspace !== record.workspace)
       throw new Error("unverified-session-identity");
-    const { fingerprint } = this.#transcriptProofs.resume(record.nativeId, record.workspace);
-    if (fingerprint === null) return;
-    record.fingerprint = fingerprint;
-    if (persist) this.#save(record);
+    const proof = this.#transcriptProofs.resume(record.nativeId, record.workspace);
+    if (proof.fingerprint !== null) {
+      record.fingerprint = proof.fingerprint;
+      if (persist) this.#save(record);
+    }
+    return proof;
   }
 
   async #beforeRunnerStart(id: string): Promise<void> {
@@ -4053,19 +4043,30 @@ export class ClaudeManagedReadOwner {
     const starting = runner ? this.#streamLive(id, runner.snapshot(), record) : null;
     if (starting) this.#publishConversationEvent?.(id, "state", starting, starting);
     if ((await this.#installationVersion()) === null) throw new Error(this.#installationMissing());
+    const owner = claudeLiveOwner(record, runner, true);
+    const currentRecord = () => {
+      const current = this.#load(id);
+      if (
+        !current ||
+        this.#shuttingDown ||
+        current.fresh !== record.fresh ||
+        current.registeredWorkspace !== record.registeredWorkspace ||
+        !sameClaudeLiveOwner(
+          owner,
+          claudeLiveOwner(current, this.#runners.get(id), this.#starting.has(id)),
+        )
+      )
+        throw new ClaudeUndispatchedError("session-unavailable");
+      if (this.#isSessionBridged(current))
+        throw new ClaudeUndispatchedError("session-already-bridged");
+      return current;
+    };
     await this.#ensureNoExternalOwner(record.nativeId);
-    if (this.#shuttingDown || this.#runners.get(id) !== runner)
-      throw new Error("session-unavailable");
-    const current = this.#load(id);
-    if (!current || current.released || current.nativeId !== record.nativeId)
-      throw new Error("session-unavailable");
-    if (this.#isSessionBridged(record)) throw new Error("session-already-bridged");
-    this.#refreshIdleHistory(record);
-    // Recheck ownership after resolving the transcript, before spawning.
-    await this.#ensureNoExternalOwner(record.nativeId);
-    if (this.#shuttingDown || this.#runners.get(id) !== runner)
-      throw new Error("session-unavailable");
-    if (this.#isSessionBridged(record)) throw new Error("session-already-bridged");
+    await verifyClaudeResumeBeforeStart(
+      () => this.#refreshIdleHistory(currentRecord()),
+      () => this.#ensureNoExternalOwner(record.nativeId),
+    );
+    this.#validate(currentRecord());
     this.#assertNativeAliasesConfirmed(id, record.nativeId, record.workspace);
     this.#ownershipCache.set(id, { at: Date.now(), reason: null });
     this.#continuationNotices.delete(id);
@@ -6016,11 +6017,11 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  #inputReceiptMark(record: ClaudeRecord) {
-    return measureClaudeSendStage("transcriptMs", () =>
-      markClaudeManagedInput(record, () =>
-        this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
-      ),
+  #inputReceiptMark(record: ClaudeRecord, proof?: ClaudeResumeProof) {
+    return markClaudeManagedInput(
+      record,
+      () => this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace),
+      proof,
     );
   }
 
@@ -6970,7 +6971,7 @@ export class ClaudeManagedReadOwner {
     return {
       ...target,
       fingerprint: managed?.fresh
-        ? this.#freshFingerprint(managed)
+        ? claudeFreshFingerprint(managed)
         : this.#targetFingerprint(target.nativeId, target.workspace),
     };
   }

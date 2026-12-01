@@ -2586,7 +2586,10 @@ export class TypeScriptBackend {
     const run = (restrict: boolean) =>
       withPersonStop(
         params,
-        () => this.#withWebRead((owner) => owner.managedControl(params, restrict)),
+        () =>
+          this.#withWebRead((owner) =>
+            restrict ? owner.managedControl(params, true) : owner.managedControl(params),
+          ),
         (id) => this.#workerObserver.controlled(id, "stop", true),
       );
     const agent =

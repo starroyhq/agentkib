@@ -33,7 +33,9 @@ export function workerObserver(
     },
     controlled: (sessionId, operation, nativeDispatched) => {
       try {
-        orchestration()?.laneControlled(sessionId, operation, nativeDispatched);
+        const service = orchestration();
+        if (nativeDispatched) service?.laneControlled(sessionId, operation, true);
+        else service?.laneControlled(sessionId, operation);
       } catch {
         // The person's control has its own result, independent of delegation.
       }

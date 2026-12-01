@@ -710,7 +710,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(lead.report).toHaveBeenCalledTimes(2);
   });
 
-  it("delivers a saved quit report to a paused Codex lead before opening any sessions", async () => {
+  it("keeps a saved quit report for a paused Codex lead until delegation resumes", async () => {
     const f = await fixture();
     const lead = await f.assignLead();
     await f.before.session(
@@ -732,6 +732,21 @@ describe("Codex quit continuation through the backend runtime", () => {
     const after = await f.boot();
     after.backend.activateQuitWork();
     await after.rpc(RUNTIME_METHODS.quitWorkList);
+    const status = () =>
+      after.session(
+        { operation: "lead-status", sessionId: lead.lead, deviceId: lead.leadDevice },
+        "claude-code",
+      );
+    await vi.waitFor(async () =>
+      expect(await status()).toMatchObject({
+        lead: { paused: true, reason: "user-paused", pendingReports: 1 },
+      }),
+    );
+    expect(lead.report).not.toHaveBeenCalled();
+    await after.session(
+      { operation: "lead-resume", sessionId: lead.lead, deviceId: lead.leadDevice },
+      "claude-code",
+    );
     await vi.waitFor(() =>
       expect(lead.report).toHaveBeenCalledExactlyOnceWith(
         lead.lead,
@@ -741,12 +756,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         expect.stringMatching(/^[a-f0-9-]{36}$/),
       ),
     );
-    expect(
-      await after.session(
-        { operation: "lead-status", sessionId: lead.lead, deviceId: lead.leadDevice },
-        "claude-code",
-      ),
-    ).toMatchObject({ lead: { paused: true, reason: "user-paused" } });
+    expect(await status()).toMatchObject({ lead: { paused: false, reason: null } });
   });
 
   it.each([

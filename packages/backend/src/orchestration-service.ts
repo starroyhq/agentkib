@@ -34,6 +34,7 @@ import {
   quitWorkReportSummary,
   type QuitWorkReportOutcome,
 } from "./sessions/quit-work-result";
+import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import type { HostResourceSummary } from "./host-resource-summary";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import {
@@ -148,6 +149,7 @@ import {
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
+  workerHostQueue,
   workerIsRunning,
   workerLimit,
   workerMessageOperation,
@@ -2256,7 +2258,7 @@ export class OrchestrationService {
       switch (name) {
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
-            this.#list(lead, options.hostResources !== false),
+            withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
           );
         case "worker_send":
           return await this.#send(lead, input);
@@ -2377,8 +2379,10 @@ export class OrchestrationService {
         : live;
     const now = Date.now();
     const progress = this.#workerWatch.get(lane.id)?.progress;
+    const queue = workerHostQueue(live);
     return {
       ...(limit ? { usageLimit: limit } : {}),
+      ...(queue && { queue }),
       ...(offline
         ? {
             offline: {
@@ -2488,7 +2492,10 @@ export class OrchestrationService {
     }
     if (!live) return workerControlUnavailable(stateReason);
     let limit = workerLimit(live);
-    if (limit) {
+    let queue = workerHostQueue(live);
+    const quotaBlocksTask = () =>
+      mode !== "queue" || !(queue?.canQueue && queue.reason === "usage-limit");
+    if (limit && quotaBlocksTask()) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const refreshed = await this.lanes
@@ -2500,8 +2507,10 @@ export class OrchestrationService {
       if (!live) return workerControlUnavailable(stateReason);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
+      queue = workerHostQueue(live);
       if (
         limit &&
+        quotaBlocksTask() &&
         (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
       )
         return refuse("worker-usage-limited", {
@@ -2552,7 +2561,12 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    const operation = workerMessageOperation(live, mode, running, canWait);
+    if (running && mode === "queue" && queue?.canQueue === false) {
+      this.#currentAssignment(lead, lane, true);
+      if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
+      return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
+    }
+    const operation = workerMessageOperation(live, mode, running, canWait, queue);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);

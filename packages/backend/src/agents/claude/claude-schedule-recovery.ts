@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
@@ -73,7 +73,25 @@ export function claudeUserScheduleStopped(state: ClaudeHostState): boolean {
   );
 }
 
-export function normalizeClaudeScheduleStop(state: ClaudeHostState): void {
+function hasPendingUserQueue(state: ClaudeHostState): boolean {
+  return state.work.some((item) => item.kind === "queue" && active(item));
+}
+
+export function normalizeClaudeScheduleStop(
+  state: ClaudeHostState,
+  requireQueueConfirmation = false,
+): void {
+  if (
+    !requireQueueConfirmation &&
+    (state.userScheduleStopped !== undefined || state.reason === "cancelled") &&
+    !hasPendingUserQueue(state)
+  ) {
+    delete state.userScheduleStopped;
+    if (state.reason === "cancelled") {
+      state.reason = state.queueResumeRequired ? unconfirmedQueuePause : null;
+      state.paused = state.reason !== null;
+    }
+  }
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
     delete state.userScheduleStopped;
@@ -138,12 +156,60 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
     claudeUserScheduleStopped(state) ||
     (state.paused && (reason === "user-paused" || reason?.startsWith("authorization-") === true)) ||
     state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown") ||
     claudeScheduleNeedsUser(state) ||
     (state.paused &&
       reason === "usage-limit" &&
       ["never", "stale"].includes(usageLimitContinue(state.usageLimit, state.bootId)))
   );
+}
+
+/** Worker admission comes from the host queue even when there is no pause to display. */
+export function claudeWorkerQueueAdmission(state: ClaudeHostState | null) {
+  if (!state || state.reason === "released") return;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
+  if (!state.paused && !requiresResume) return;
+  const awaitingReceipt = isSchedulePaused(state) && state.work.some(unsettledWork);
+  const reason =
+    claudeUserScheduleStopped(state) || state.reason === "user-paused"
+      ? "user"
+      : state.reason === "usage-limit"
+        ? "usage-limit"
+        : "system";
+  return {
+    paused: true,
+    reason,
+    requiresResume,
+    canQueue: !requiresResume && !awaitingReceipt,
+  } as const;
+}
+
+export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  const { reason } = state;
+  const requiresResume = claudeWorkerQueueNeedsResume(state);
+  // A retired unknown attempt leaves a resume guard even after its item stops being active.
+  const receiptNeedsAttention =
+    state.queueResumeRequired === true ||
+    reason === unconfirmedQueuePause ||
+    state.work.some(({ status }) => status === "unknown");
+  // A stored pause without a reason has no automatic recovery path.
+  const rechecksAutomatically =
+    reason !== null &&
+    (scheduleRecheckReasons.includes(reason) ||
+      claudeScheduleQuitPaused(state) ||
+      reason === "usage-limit");
+  const paused =
+    !released &&
+    reason !== "released" &&
+    (receiptNeedsAttention ||
+      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+  return {
+    paused,
+    reason: paused ? reason : null,
+    revision: state.revision,
+    workerQueueRequiresResume: requiresResume,
+  };
 }
 
 export function claudeScheduleBlocksWork(
@@ -188,6 +254,20 @@ export function clearClaudeSchedulePause(state: ClaudeHostState): void {
       ? "cancelled"
       : null;
   state.paused = state.reason !== null;
+}
+
+export function stopClaudeUserSchedule(state: ClaudeHostState): void {
+  if (hasPendingUserQueue(state)) {
+    state.userScheduleStopped = true;
+    if (!state.paused || state.reason === "cancelled") clearClaudeSchedulePause(state);
+  }
+  for (const work of state.work)
+    if (work.status === "claimed" && (work.kind === "queue" || work.kind === "goal"))
+      work.status = "pending";
+  if (state.goal?.status === "active") {
+    state.goal.status = "paused";
+    state.goal.reason = "cancelled";
+  }
 }
 
 export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfirmed = true) {

@@ -15,6 +15,7 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -3420,15 +3421,49 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
-    it("reports a disconnected Claude terminal only when its owner was observed", async () => {
-      const terminal = vi.fn(async () => false);
+    it("preserves the original terminal receipt fence when the Claude Worker is offline", async () => {
+      const live = {
+        executionMode: "claude-follower",
+        executionLocation: null,
+        reason: "claude-bridge-disconnected",
+        status: "unsupported",
+      };
+      const bridge = {
+        claimsExecution: () => true,
+        live: () => live,
+        leadToolsReady: () => null,
+        terminalHandoverSource: () => ({ reason: codes.controlOutcomeUnconfirmed }),
+      } as unknown as ClaudeBridge;
+      const roles = projectAgentRoleAdapters({
+        session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
+        bridge: () => bridge,
+        web: () => {
+          throw new Error("unexpected Web read");
+        },
+        antigravityEnabled: false,
+      });
+
+      expect(await roles(WORKER, "worker")).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "worker", live)).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "lead")).toMatchObject({
+        reason: codes.leadClaudeTerminalDisconnected,
+      });
+    });
+
+    it("uses the provider send refusal for an idle Claude Worker candidate", async () => {
+      const idleSendRefusal = vi.fn<() => Promise<string | null>>(async () => null);
       const roles = projectAgentRoleAdapters({
         session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
         claude: {
           managedWorkspace: () => null,
-          hasRunningNativeTerminal: terminal,
+          hasRunningNativeTerminal: async () => false,
+          idleSendRefusal,
           projectAgentToolsReady: () => null,
-          projectAgentControlRefusal: () => undefined,
+          projectAgentControlRefusal: async () => undefined,
           externalTurn: () => undefined,
         },
         web: () => {
@@ -3436,14 +3471,11 @@ describe("orchestration service", () => {
         },
         antigravityEnabled: false,
       });
-      expect(await roles("native-history", "worker")).toMatchObject({
+      expect(await roles("native-history", "worker")).toEqual({ executionSide: null });
+      idleSendRefusal.mockResolvedValue("claude-owner-busy");
+      expect(await roles("native-history", "worker")).toEqual({
         executionSide: null,
-        reason: "worker-not-controllable",
-      });
-      terminal.mockResolvedValue(true);
-      expect(await roles("native-history", "worker")).toMatchObject({
-        executionSide: "terminal",
-        reason: "worker-terminal-disconnected",
+        reason: "claude-owner-busy",
       });
     });
 
@@ -4148,6 +4180,95 @@ describe("orchestration service", () => {
       "send:accepted",
       "stop:accepted",
     ]);
+  });
+
+  it("exposes the Worker host queue pause and refuses queued work until it resumes", async () => {
+    const { lanes, calls, lives } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    const session = await assignWorker(orchestration, "claude-other");
+    const send = async (title: string, mode?: "steer") =>
+      parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: title,
+          title,
+          mode,
+        }),
+      );
+    const workerQueue = { paused: true, reason: "user", requiresResume: true, canQueue: false };
+    const idle = {
+      status: "idle",
+      executionMode: "claude-managed",
+      revision: 3,
+      runtimeBootId: "boot",
+      sendEnabled: true,
+      schedule: { paused: false, reason: null },
+    };
+    lives.set(session, idle);
+    const sent = await send("Current task");
+    expect(sent).toMatchObject({ accepted: true, operation: "send" });
+    orchestration.registry.taskStarted(session, sent.requestId);
+    const running = {
+      ...idle,
+      status: "running",
+      turnId: sent.requestId,
+      revision: 4,
+      sendEnabled: false,
+      queueEnabled: true,
+      workerQueue,
+    };
+    lives.set(session, running);
+
+    const snapshot = (name: "worker_list" | "worker_read") =>
+      orchestration
+        .call(LEAD, name, name === "worker_read" ? { worker: "worker-1" } : {})
+        .then(parse);
+    expect(await snapshot("worker_list")).toMatchObject({
+      paused: false,
+      workers: [
+        { title: "Current task", queue: { paused: true, reason: "user", requiresResume: true } },
+      ],
+    });
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { paused: true, reason: "user", requiresResume: true },
+    });
+    const controls = () => calls.filter((call) => call.kind === "control");
+    const before = controls();
+    expect(await send("Refused follow-up")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({ title: "Current task" });
+    lives.set(session, {
+      ...running,
+      workerQueue: { paused: true, reason: "system", requiresResume: false, canQueue: false },
+    });
+    expect(await send("Wait for previous receipt")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { reason: "system", requiresResume: false, canQueue: false },
+    });
+    expect(await send("Join this turn", "steer")).toMatchObject({
+      accepted: true,
+      operation: "steer",
+    });
+    lives.set(session, {
+      ...running,
+      revision: 5,
+      workerQueue: undefined,
+    });
+    expect((await snapshot("worker_list")).workers[0]).not.toHaveProperty("queue");
+    expect(await send("Queue after resume")).toMatchObject({
+      accepted: true,
+      operation: "queue-add",
+    });
   });
 
   it("keeps the current task title until the exact queued Claude request starts", async () => {

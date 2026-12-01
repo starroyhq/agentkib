@@ -1,4 +1,5 @@
 import {
+  claudeModelIdentity,
   isClaudePermissionMode,
   REMOTE_ERROR_CODES,
   type ClaudeCommandEntry,
@@ -6,6 +7,7 @@ import {
 import { object } from "./claude-managed-io";
 import type {
   ClaudeEffort,
+  ClaudeModelOption,
   ClaudeObservedPermissionMode,
   ClaudeRunnerEffectiveSettings,
 } from "./claude-managed-runner";
@@ -25,6 +27,22 @@ export const shortString = (value: unknown, max: number): value is string =>
   !Array.from(value).some(
     (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
   );
+
+export function confirmedClaudeAppliedSettings(
+  applied: unknown,
+  expectedModel: string | null,
+  models: ClaudeModelOption[],
+): (Pick<ClaudeRunnerEffectiveSettings, "model"> & { effort?: ClaudeEffort }) | undefined {
+  if (!object(applied) || !shortString(applied.model, 256)) return;
+  const { model, effort } = applied;
+  if (
+    expectedModel &&
+    model !== expectedModel &&
+    claudeModelIdentity(models, expectedModel) !== model.trim().toLowerCase()
+  )
+    return;
+  return { model, ...(effortLevels.includes(effort) && { effort }) };
+}
 
 /**
  * Maps a `permissionMode` the CLI reported to the closed set AgentKib can show. The CLI's

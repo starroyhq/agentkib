@@ -36,7 +36,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | AgentKib 托管的 Codex | 会话可设为负责人。运行器加载 Worker 工具后才能派工。 | 可以发送、排队、加入本轮、读取、停止和重启，操作取决于本轮状态。 |
 | Codex App 或终端中的 Codex | 外部写入者持锁期间不可设为负责人。 | AgentKib 按已核验的跟随、排队和等候写锁能力派发。 |
 | AgentKib 托管的 Claude Code | 可以设为负责人。新进程连接 Worker 工具。 | 可以发送、排队、加入本轮、读取、停止和重启。可按授权代批、代答。 |
-| 终端中的 Claude Code | 需要已连接的终端插件支持 Worker 工具注册。 | 需要已连接的终端插件提供发送能力。终端的审批、提问及进程重启由用户处理。 |
+| 终端中的 Claude Code | 需要已连接的终端插件支持 Worker 工具注册。 | 运行时由已连接的终端插件接收任务。终端退出且 AgentKib 核实会话可发送后，可以直接指派。首次派工时由 AgentKib 接管。未连接过终端插件的会话沿用已选的模型和推理强度，权限采用终端记录与 AgentKib 设置中较严格的一档。终端运行时的审批、提问和进程重启由用户处理。 |
 | DeepSeek Harness | 在线执行端需要具备会话控制和负责人工具。离线时需要 AgentKib 能安全启动 DSH。 | 由已核验的插件控制，或在核实没有外部写入者后由 AgentKib 启动。 |
 | Devin ACP | 待真实账号验收。未登录时不可设定。 | 待真实账号验收。未登录时不可指派。 |
 | Antigravity | ACP 控制已停用。 | ACP 控制已停用。 |
@@ -48,7 +48,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | 工具 | 作用 |
 | --- | --- |
 | `worker_list` | 列出用户已指派的 Worker 及其 Agent、模型设置、职责、状态、当前任务和最近汇报。注明委派是否暂停，以及可观测到的限额、断线和无进展时间 |
-| `worker_send` | 给 Worker 派任务或跟进，立即返回回执。Worker 运行中时默认排到这一轮之后，也可以加入这一轮。结果未知时不自动重发。限额尚未重置时返回 `worker-usage-limited`，带上已知的重置和续跑时间 |
+| `worker_send` | 给 Worker 派任务或跟进，立即返回回执。Worker 运行中时默认排到这一轮之后，也可以加入这一轮。结果未知时不自动重发。限额阻止本次派工时返回 `worker-usage-limited`，带上已知的重置和续跑时间 |
 | `worker_read` | 读取与 `worker_list` 相同的状态，以及最近几条回复（每条最多 4,000 字符）和在等用户处理的事，并标出项目 Agent 能否替用户决定 |
 | `worker_settings` | 只传 `worker` 可读取设置及 Provider 提供的选项。附带 `modelId`、`reasoningEffort` 或 `serviceTierId` 可修改空闲 Worker 的设置，会话模型按钮会显示同一份设置。单独传 `role: { label, description }` 可编辑职责，`role: null` 清除 |
 | `worker_stop` | 停止 Worker 当前这一轮 |
@@ -57,6 +57,8 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | `worker_answer` | 只在允许代答时提供：回答 Worker 的提问卡片 |
 
 **Worker 职责**由用户或项目 Agent 设置，包括简短标签和职责说明。AgentKib 记录修改者和时间。每次派发、排队或加入当前轮次都会带上派发时的职责，汇报带上记录汇报时的标签。职责与当前任务标题分开，派工、停止和审批继续沿用既有权限。
+
+宿主暂停 Worker 队列时，`worker_list` 和 `worker_read` 返回 `queue.paused: true`。暂停原因 `queue.reason` 分为 `user`、`system`、`usage-limit`，`queue.requiresResume` 表示是否需要用户恢复，`queue.canQueue` 表示现在能否接受派工。已安排继续的额度暂停可以接收第一条任务，恢复后按顺序执行。需要用户恢复或仍在核对上一条派发时，排队派工返回 `worker-queue-paused` 和 `not-dispatched`。加入当前轮次沿用各自的准入规则。
 
 排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 
@@ -107,7 +109,7 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 AgentKib 每 20 秒查看已指派 Worker 的实时状态，同一轮检查里发给同一个项目 Agent 的异常合成一条汇报。汇报照常遵守委派暂停和自动轮次上限。
 
 - **断线**：连续超过 60 秒才汇报，附上原因代码。只有已经汇报过的断线才报恢复。连接终端的 Claude Code 需要用户重连。正常空闲、可以重新启动的托管会话仍是空闲。
-- **使用上限**：同一次限额汇报一次，附上类型、重置与自动续跑时间，或标明需要用户处理。项目 Agent 应等已安排的续跑。若重置时间已过，`worker_send` 可以照常发送。连接终端的 Claude Code 插件没有提供实时限额。
+- **使用上限**：同一次限额汇报一次，附上类型、重置与自动续跑时间，或标明需要用户处理。项目 Agent 可向已安排续跑的宿主队列添加后续任务。没有可用的宿主队列时，等待续跑或额度重置。连接终端的 Claude Code 插件没有提供实时限额。
 - **命令在跑**：有可核对的在途命令时不算卡住。能确认同一个命令持续超过静默阈值的 6 倍时，下一条汇报会附一句运行时长。默认约 60 分钟，沿用面板上的阈值换算，无需另设开关。
 - **疑似卡住**：能确认这一轮在运行、没有在途命令，且没有新的模型正文、思考、计划或工具执行进展，才计算静默时间。新轮次和后台重启后的首次有效观测会重新计时。超过静默阈值时可随其他汇报附带；静默持续超过阈值的两倍，且这次静默还未汇报，才单独叫醒项目 Agent。工具等待心跳和单纯的版本变化不会重置静默时间。无法确认的会话跳过疑似卡住判断。
 

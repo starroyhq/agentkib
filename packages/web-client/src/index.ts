@@ -666,6 +666,8 @@ export type ControlReceipt =
         sessionId?: string;
         reconciled?: boolean;
         recovery?: "orphaned-claude-command";
+        /** Verified replacement row, or null when the preview must stop waiting for one. */
+        nativeMessageId?: string | null;
         status?: string;
         reason?: string;
         error?: string;

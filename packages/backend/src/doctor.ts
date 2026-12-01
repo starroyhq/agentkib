@@ -5,6 +5,7 @@ import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { AGENTS, parameters } from "./rpc";
 import { Context } from "./context";
 import { scanWorkspace } from "./asset-scanner";
+import { BackendTaskError } from "./task-executor";
 import { withinLexical } from "./files";
 import { isDirectory, pathIdentity } from "./paths";
 import { loadManifest, manifestPath, type Manifest } from "./manifest";
@@ -137,6 +138,7 @@ export class Doctor {
     readonly context: Context,
     readonly workspacePath: (id: string) => string,
     readonly summaries: DoctorSummaryCache = memoryDoctorSummaries(),
+    readonly scanSummary?: (id: string, workspacePath: string) => Promise<DoctorSummary>,
   ) {}
   async request(method: string, value: unknown) {
     if (method === RUNTIME_METHODS.workspaceDoctorReport) {
@@ -185,10 +187,26 @@ export class Doctor {
       // Each workspace starts on a new turn of the event loop, so requests that arrive meanwhile
       // are answered between workspaces instead of waiting for the whole list.
       await nextEventLoopTurn();
-      if (await this.update(id)) checked++;
+      if (await this.#refreshWorkspace(id)) checked++;
       else failed++;
     }
     return { checked, failed };
+  }
+
+  async #refreshWorkspace(id: string): Promise<boolean> {
+    if (!this.scanSummary) return this.update(id);
+    try {
+      const workspace = this.workspacePath(id);
+      const summary = await this.scanSummary(id, workspace);
+      if (summary.workspace_id !== id || this.workspacePath(id) !== workspace) return false;
+      this.summaries.put(summary);
+      return true;
+    } catch (error) {
+      // A stopped or unavailable worker did not establish anything about the workspace.
+      if (error instanceof BackendTaskError) throw error;
+      this.summaries.delete(id);
+      return false;
+    }
   }
 
   /** Diagnoses one workspace and keeps its summary; one that cannot be checked loses it. */

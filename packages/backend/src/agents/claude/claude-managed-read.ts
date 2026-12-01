@@ -38,6 +38,7 @@ import {
   prepareClaudeSettingsRevision,
   projectClaudeManagedLiveSource,
   projectClaudeModelOptions,
+  projectClaudePermissionView,
   projectClaudeQueue,
   projectClaudeSettingsMenu,
   projectManagedClaudeSettings,
@@ -122,6 +123,8 @@ import {
 import { readClaudeTerminalMainModel } from "./claude-terminal-turn-evidence";
 import {
   adoptExitedClaudeTerminal,
+  ClaudeTerminalAdoptionState,
+  claudeTakeoverPending,
   automaticClaudeHandoverRefusal,
   installReturnedClaudeTerminal,
 } from "./claude-terminal-auto-adoption";
@@ -345,13 +348,6 @@ type ClaudeConversationAliaser = (
   itemId: string,
   live: Record<string, unknown>,
 ) => void;
-/** Display-only: which permission mode a managed session runs in (see `Live.permission`). */
-type ClaudePermissionView = {
-  mode: ClaudeObservedPermissionMode | null;
-  previous?: true;
-  possiblyAuto?: true;
-};
-
 /** What tells two sets of lead tools apart; undefined for none. */
 const toolKey = (tools: Record<string, unknown> | null | undefined): string | undefined =>
   tools ? JSON.stringify(tools) : undefined;
@@ -418,6 +414,7 @@ export class ClaudeManagedReadOwner {
   #idleSince = new Map<string, number>();
   #observed = new Set<string>();
   #starting = new Set<string>();
+  #terminalAdoption = new ClaudeTerminalAdoptionState();
   #quitInterruptions = new Map<string, string>();
   #activeHostClaims = new Map<string, string>();
   #continuationNotices = new Map<string, string>();
@@ -449,6 +446,7 @@ export class ClaudeManagedReadOwner {
   ) {
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
       quitContinuationPending: continuation.quitContinuationPending,
+      scheduleChanged: (id) => publishers?.publish(id, "invalidate", { domains: ["queue"] }),
     });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
@@ -2637,6 +2635,7 @@ export class ClaudeManagedReadOwner {
     const requested = id ? this.#load(id) : null;
     const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
+    let skipped = false;
     for (const candidate of candidates) {
       try {
         const record = requested ?? this.#load(candidate);
@@ -2644,7 +2643,10 @@ export class ClaudeManagedReadOwner {
         this.#validate(record);
         if (!this.#ownerLocks.has(record.id)) {
           const release = this.#tryLock(record.id);
-          if (!release) continue;
+          if (!release) {
+            skipped = true;
+            continue;
+          }
           this.#ownerLocks.set(record.id, release);
         }
         let before = await this.#live(record.id, true);
@@ -2668,14 +2670,15 @@ export class ClaudeManagedReadOwner {
           !this.continuation.quitContinuationPending?.(record.id)
             ? this.#hostState.next(record.id)
             : null;
-        const live = await this.#live(record.id, true);
+        // Without a dispatch candidate the host does not consume its revision.
+        const live = next ? await this.#live(record.id, true) : before;
         const host = this.#hostState.read(record.id);
         sessions.push(claudeScheduleListEntry(record, live, host, next));
       } catch {
-        /* Invalid or concurrently owned sessions are never scheduled. */
+        skipped = true;
       }
     }
-    return { sessions };
+    return { sessions, ...(skipped && { skipped }) };
   }
 
   /**
@@ -3192,12 +3195,13 @@ export class ClaudeManagedReadOwner {
     return adoptExitedClaudeTerminal({
       sessionId: id,
       runtimeBootId: this.bootId,
+      projection: this.#terminalAdoption,
       canAdopt: () => !this.#shuttingDown && canAdopt(),
       record: () => this.#load(id),
       source: () => bridge.terminalHandoverSource(id),
       returnRefusal: (record) => automaticClaudeHandoverRefusal(this.dataDir, record),
       // Without a plugin, a terminal exit leaves no event to invalidate a cached owner.
-      live: () => this.#requestOperation(live, () => this.live(id, true, true)),
+      live: () => this.#requestOperation(live, () => this.#live(id, true, 0, true)),
       adopt: (value, bindingId) =>
         this.adoptTerminal(value, bridge, reportOwner, { canAdopt, bindingId }),
       refused,
@@ -3441,12 +3445,13 @@ export class ClaudeManagedReadOwner {
         const accepted = result("accepted");
         receipt.finish(accepted);
         this.#catalogChanged?.();
-        if (automatic && this.continuation.isSessionObserved?.(id)) {
+        const live = await this.#live(id, true).catch(() => undefined);
+        if (live) {
+          publishClaudeLive(this.#publishConversationEvent, id, () => live);
           try {
-            const live = await this.#live(id, true);
-            this.#publishConversationEvent?.(id, "state", live, live);
+            this.#publishConversationEvent?.(id, "invalidate", { domains: ["capabilities"] });
           } catch {
-            // The activity is already durable and will appear on the next successful live read.
+            // The accepted takeover already committed.
           }
         }
         return accepted;
@@ -5304,35 +5309,14 @@ export class ClaudeManagedReadOwner {
    * kills the process, and #streamLive runs inside that callback for every CLI frame, so this
    * returns undefined (no `permission` field) instead of ever throwing.
    */
-  #permissionView(
-    id: string,
-    version: string | null,
-    host: ClaudeHostState,
-  ): ClaudePermissionView | undefined {
-    try {
-      const runner = this.#runners.get(id);
-      const observed = runner?.hasWorker ? runner.observedPermissionMode : null;
-      if (observed !== null && observed !== undefined) {
-        this.#lastPermission.set(id, observed);
-        return { mode: observed };
-      }
-      const previous = this.#lastPermission.get(id);
-      if (previous !== undefined) return { mode: previous, previous: true };
-      const cached = host.lastConfirmedOptions?.permissionMode;
-      if (cached !== null && cached !== undefined) return { mode: cached, previous: true };
-      // Documented start-mode rule: without feature flags (third-party provider, telemetry off)
-      // `claude -p` starts in auto from 2.1.285. Organization policy can change this, so the
-      // hint says "possibly" and only marks the unknown mode.
-      return {
-        mode: null,
-        ...(host.settings.permissionMode === undefined &&
-        supportsClaudeVersion(version ?? "", "2.1.285")
-          ? { possiblyAuto: true as const }
-          : {}),
-      };
-    } catch {
-      return undefined;
-    }
+  #permissionView(id: string, version: string | null, host: ClaudeHostState) {
+    return projectClaudePermissionView(
+      id,
+      this.#runners.get(id),
+      this.#lastPermission,
+      version,
+      host,
+    );
   }
 
   /** State patches merge shallowly, so clear the permission notice explicitly after release. */
@@ -5341,17 +5325,25 @@ export class ClaudeManagedReadOwner {
     try {
       const released = await this.#live(id, false);
       const record = this.#load(id);
-      if (record && this.#isSessionBridged(record, true)) return;
-      this.#publishConversationEvent?.(id, "state", { permission: { mode: null } }, released);
+      if (!record?.released || this.#isSessionBridged(record, true)) return;
+      publishClaudeLive(this.#publishConversationEvent, id, () => ({
+        ...released,
+        permission: { mode: null },
+      }));
     } catch {
       /* The release already committed; nothing to roll back. */
     }
   }
 
+  publishLiveState(id: string, live: Record<string, unknown>): void {
+    publishClaudeLive(this.#publishConversationEvent, id, () => live);
+  }
+
   async live(id: string, controls = false, freshOwnership = false) {
     const checking = this.#reconciliation.current(id, controls);
     if (checking && !this.#starting.has(id) && !this.#runners.get(id)?.hasWorker) return checking;
-    return this.#live(id, controls, 0, freshOwnership);
+    const live = await this.#live(id, controls, 0, freshOwnership);
+    return this.#terminalAdoption.pending(id, live) ? claudeTakeoverPending(live) : live;
   }
 
   #runningForQuit(id: string, checkAutomatic = true) {

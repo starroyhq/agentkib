@@ -13,6 +13,7 @@ import {
 import {
   adoptExitedClaudeTerminal,
   automaticClaudeHandoverRefusal,
+  ClaudeTerminalAdoptionState,
   installReturnedClaudeTerminal,
 } from "../../../packages/backend/src/agents/claude/claude-terminal-auto-adoption";
 import { readClaudeTerminalReturnEvidence } from "../../../packages/backend/src/agents/claude/claude-terminal-return-evidence";
@@ -263,6 +264,7 @@ describe("Claude terminal return publication", () => {
     const result = adoptExitedClaudeTerminal({
       sessionId: worker,
       runtimeBootId: "runtime",
+      projection: new ClaudeTerminalAdoptionState(),
       canAdopt: () => true,
       record: () => released,
       source: () => current,

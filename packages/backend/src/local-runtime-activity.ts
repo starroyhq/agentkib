@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { uptime } from "node:os";
 import { isAbsolute } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { observeCatalogReadTrace } from "./catalog-read-trace";
@@ -32,12 +33,21 @@ const MAX_TRACKED_REQUESTS = 128;
 const SUSPEND_GAP_MS = 30_000;
 const SUSPEND_CPU_SHARE = 0.02;
 const MAX_SUSPENSIONS = 256;
+/** The longest heartbeat gap counted as awake time; a longer one is a sleep or a block. */
+const AWAKE_STEP_MS = STALL_THRESHOLD_MS;
 
 /** Clocks and the heartbeat, injectable so sleep can be simulated. */
 export interface LocalRuntimeActivityClock {
   /** Wall clock, the same one the orchestration's progress timestamps use. */
   wall(): number;
+  /** Stops while the computer sleeps on macOS and Linux; keeps counting on Windows. */
   monotonic(): number;
+  /**
+   * Time since boot, sleep included, unaffected by changing the system clock: os.uptime() reads
+   * the boot time XNU shifts with each clock change on macOS, CLOCK_BOOTTIME on Linux and
+   * GetTickCount64 on Windows. Whole seconds on macOS, enough for the 30-second gap.
+   */
+  boot(): number;
   /** CPU time this process has used, in milliseconds. */
   cpuMs(): number;
   /** Starts the heartbeat; returns the function that stops it. */
@@ -47,6 +57,7 @@ export interface LocalRuntimeActivityClock {
 const systemClock: LocalRuntimeActivityClock = {
   wall: () => Date.now(),
   monotonic: () => performance.now(),
+  boot: () => uptime() * 1000,
   cpuMs: () => {
     const { user, system } = process.cpuUsage();
     return (user + system) / 1000;
@@ -84,9 +95,12 @@ export class LocalRuntimeActivity {
   #heartbeatDelays: number[] = [];
   #stopHeartbeat: () => void;
   #closed = false;
-  // Wall time and CPU at the last heartbeat, to tell sleep from a blocked loop.
-  #lastWall: number;
+  // Boot time and CPU at the last heartbeat, to tell sleep from a blocked loop.
+  #lastBoot: number;
   #lastCpu: number;
+  /** Awake time counted heartbeat by heartbeat, and when it was last counted (monotonic). */
+  #awake = 0;
+  #awakeAt: number;
   /** Suspended stretches in wall time, oldest first. */
   #suspensions: { start: number; end: number }[] = [];
 
@@ -100,46 +114,61 @@ export class LocalRuntimeActivity {
     this.#nextHeartbeat = clock.monotonic() + HEARTBEAT_MS;
     this.#lastHeartbeat = this.#nextHeartbeat - HEARTBEAT_MS;
     this.#windowStart = this.#lastHeartbeat;
-    this.#lastWall = clock.wall();
+    this.#lastBoot = clock.boot();
     this.#lastCpu = clock.cpuMs();
+    this.#awakeAt = this.#lastHeartbeat;
     this.#stopHeartbeat = clock.heartbeat(() => {
       const now = this.#clock.monotonic();
       if (!this.#resumedFromSuspension(now)) {
+        this.#awake += Math.min(now - this.#awakeAt, AWAKE_STEP_MS);
         this.#checkStall(now);
         this.#sampleHeartbeat(now);
       }
+      this.#awakeAt = now;
       this.#nextHeartbeat = now + HEARTBEAT_MS;
-      this.#lastWall = this.#clock.wall();
+      this.#lastBoot = this.#clock.boot();
       this.#lastCpu = this.#clock.cpuMs();
     }, HEARTBEAT_MS);
   }
 
   /**
    * Whether the time since the last heartbeat was the computer sleeping: at least 30 seconds of
-   * wall time with under 2% of it spent on CPU. That stretch is recorded and the heartbeat
+   * boot time with under 2% of it spent on CPU. Boot time includes sleep but not changes to the
+   * system clock, so setting the clock is never taken for sleep. The stretch is recorded, ending
+   * at the current wall time, and the heartbeat
    * restarts, so it never counts as a stall or an event-loop delay. A real block keeps the CPU
    * busy, and a short wait on synchronous I/O stays under 30 seconds; both are still recorded.
    */
   #resumedFromSuspension(now: number): boolean {
-    const wall = this.#clock.wall();
-    const gap = wall - this.#lastWall;
+    const boot = this.#clock.boot();
+    const gap = boot - this.#lastBoot;
     if (gap < SUSPEND_GAP_MS || this.#clock.cpuMs() - this.#lastCpu >= gap * SUSPEND_CPU_SHARE)
       return false;
-    this.#suspensions.push({ start: this.#lastWall, end: wall });
+    const wall = this.#clock.wall();
+    this.#suspensions.push({ start: wall - gap, end: wall });
     if (this.#suspensions.length > MAX_SUSPENSIONS) this.#suspensions.shift();
-    this.#lastWall = wall;
+    this.#lastBoot = boot;
     this.#lastCpu = this.#clock.cpuMs();
+    this.#awakeAt = now;
     this.#nextHeartbeat = now + HEARTBEAT_MS;
     this.#lastHeartbeat = now;
     return true;
   }
 
-  /** Wall-clock milliseconds since [since] that the computer spent suspended. */
-  suspendedMs(since: number): number {
+  /** Wall-clock milliseconds between [since] and [until] that the computer spent suspended. */
+  suspendedMs(since: number, until = Infinity): number {
     let total = 0;
     for (const { start, end } of this.#suspensions)
-      if (end > since) total += end - Math.max(start, since);
+      total += Math.max(0, Math.min(end, until) - Math.max(start, since));
     return total;
+  }
+
+  /**
+   * Awake time in milliseconds on a clock of its own. A heartbeat gap counts at most 2 seconds,
+   * so a sleep shorter than the 30 seconds that marks a suspension does not count either.
+   */
+  awakeMs(): number {
+    return this.#awake + Math.min(this.#clock.monotonic() - this.#awakeAt, AWAKE_STEP_MS);
   }
 
   beginRequest(value: unknown): FinishRequest | undefined {
@@ -297,9 +326,14 @@ export function recordDelegationAuthorizationPause(
   runtimeActivity?.recordDelegationAuthorizationPause(deviceId, source);
 }
 
-/** Wall-clock time since [since] the computer slept; 0 before diagnostics start. */
-export function localRuntimeSuspendedMs(since: number): number {
-  return runtimeActivity?.suspendedMs(since) ?? 0;
+/** Wall-clock time between [since] and [until] the computer slept; 0 before diagnostics start. */
+export function localRuntimeSuspendedMs(since: number, until?: number): number {
+  return runtimeActivity?.suspendedMs(since, until) ?? 0;
+}
+
+/** Awake milliseconds on the runtime's own clock; undefined before diagnostics start. */
+export function localRuntimeAwakeMs(): number | undefined {
+  return runtimeActivity?.awakeMs();
 }
 
 export function recentLocalRuntimeStalls(): StallSummary {

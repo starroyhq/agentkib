@@ -1,4 +1,4 @@
-import { localRuntimeSuspendedMs } from "./local-runtime-activity";
+import { localRuntimeAwakeMs, localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -158,7 +158,7 @@ import {
 
 /** Time awake since [since]: time the computer slept is neither waiting nor work. */
 function awakeMs(now: number, since: number): number {
-  return Math.max(0, now - since - localRuntimeSuspendedMs(since));
+  return Math.max(0, now - since - localRuntimeSuspendedMs(since, now));
 }
 
 export type LaneEndedTurn = {
@@ -1241,7 +1241,8 @@ export class OrchestrationService {
           const latest = await this.#state(lane.sessionId);
           if (this.#closed) return;
           if (canRecoverWorkerTaskTerminal(latest) && this.#inAssignedWorkspace(lane, latest)) {
-            const checkedAt = Date.now();
+            // Its own awake clock: a sleep too short to be marked as one must not use up the grace.
+            const checkedAt = localRuntimeAwakeMs() ?? Date.now();
             this.#reportBatch(
               lead.sessionId,
               reports.filter(({ missingTerminalTask, turnKeys }) => {
@@ -1249,7 +1250,7 @@ export class OrchestrationService {
                 const key = `${lane.id}:${missingTerminalTask}`;
                 const since = previousSamples.get(key) ?? checkedAt;
                 this.#missingTerminalSamples.set(key, since);
-                return awakeMs(checkedAt, since) >= CATCH_UP_GRACE_MS;
+                return checkedAt - since >= CATCH_UP_GRACE_MS;
               }),
               now,
             );

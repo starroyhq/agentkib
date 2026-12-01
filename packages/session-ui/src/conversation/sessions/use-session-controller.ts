@@ -611,11 +611,7 @@ export function useSessionController<Words extends ControllerWords>(
   const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
     usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
   const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
-  const {
-    keep: keepRefusedSend,
-    reset: resetRefusedSends,
-    previews: refusedSends,
-  } = useRefusedSends(client, selected, pendingScopeKey, {
+  const sendDraftContext = {
     selection,
     excludedIds,
     durableScope,
@@ -625,7 +621,9 @@ export function useSessionController<Words extends ControllerWords>(
     setMessage,
     setHistoryReferences,
     setNotice,
-  });
+  };
+  const refusedSends = useRefusedSends(client, selected, pendingScopeKey, sendDraftContext);
+  const resetRefusedSends = refusedSends.reset;
   const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
     readInteractionOutcome(durablePending.current, selected, kind, item);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
@@ -2619,6 +2617,7 @@ export function useSessionController<Words extends ControllerWords>(
   const modelRevision = () =>
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const control = createSessionControl({
+    ...sendDraftContext,
     committedModel,
     client,
     access,
@@ -2628,26 +2627,20 @@ export function useSessionController<Words extends ControllerWords>(
     selected,
     capabilities,
     message,
-    messageValue,
-    sendDraftVersion,
     sendPreviews,
-    keepRefusedSend,
+    keepRefusedSend: refusedSends.keep,
     sessions,
     page,
     accessRef,
     liveValue,
     controlReadyRef,
-    historyReferencesValue,
     generation,
-    selection,
     readinessEpoch,
     refreshRequired,
     streamReady,
     catalogSessions,
-    excludedIds,
     mutating,
     activeReceipts,
-    durableScope,
     durablePending,
     receipt,
     verifyCapabilities,
@@ -2658,11 +2651,8 @@ export function useSessionController<Words extends ControllerWords>(
     detachOutcomeDraft,
     settleResources,
     setBusy,
-    setNotice,
     setControlReady,
     setPendingSend,
-    setMessage,
-    setHistoryReferences,
     setModal,
     refresh,
     fail,
@@ -2827,7 +2817,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferencesValue,
     setHistoryReferences,
   });
-  const refusedSend = refusedSends.at(0);
+  const refusedSend = refusedSends.previews.at(0);
   return {
     historySearchOpen,
     setHistorySearchOpen,
@@ -2896,8 +2886,8 @@ export function useSessionController<Words extends ControllerWords>(
     takeContinuationDraft,
     pendingSend: pendingSend ?? (refusedSend && { ...refusedSend, sessionId: selected }),
     ...sendPreviews.projection,
-    pendingMessagePreviews: refusedSends.length
-      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends]
+    pendingMessagePreviews: refusedSends.previews.length
+      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends.previews]
       : sendPreviews.projection.pendingMessagePreviews,
     origin,
     connection: client.connection,
@@ -2955,7 +2945,7 @@ export function useSessionController<Words extends ControllerWords>(
     loadingEarlier,
     control,
     registerSendDraft,
-    keepRefusedSend,
+    keepRefusedSend: refusedSends.keep,
     current,
     currentWorkspace,
     currentTitle,

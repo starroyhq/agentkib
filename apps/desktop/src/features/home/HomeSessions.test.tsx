@@ -137,9 +137,10 @@ describe("HomeSessions", () => {
     expect(within(needs).getByRole("heading")).toHaveTextContent(`${home.needsYou}2`);
     const approvalRow = within(needs).getByRole("button", { name: /Fix the login timeout/ });
     expect(approvalRow).toHaveTextContent("Codex · northstar-api ·");
-    expect(approvalRow).toHaveTextContent(interactionCardCopy("en-US").waitingApproval);
+    // Both rows read the one word "Needs you" (ruling 2); the card says which kind.
+    expect(approvalRow).toHaveTextContent("Needs you");
     expect(within(needs).getByRole("button", { name: /Write the API docs/ })).toHaveTextContent(
-      interactionCardCopy("en-US").waitingAnswer,
+      "Needs you",
     );
     expect(
       within(pending).getByRole("button", {

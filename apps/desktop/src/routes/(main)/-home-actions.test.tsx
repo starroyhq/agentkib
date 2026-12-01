@@ -34,6 +34,8 @@ const doubles = vi.hoisted(() => ({
   search: {},
   emptyListQuery: { data: [], isPending: false, isSuccess: true, isError: false },
   workspaces: [] as WorkspaceSummary[],
+  workspacesError: undefined as Error | undefined,
+  refetchWorkspaces: vi.fn(),
   doctorSummaries: {} as Record<string, ContextDoctorSummary>,
   managed: vi.fn(),
 }));
@@ -75,7 +77,17 @@ vi.mock("@/features/sessions/conversation-catalog", () => ({
 }));
 vi.mock("@/features/home/home-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/home/home-query")>()),
-  useHomeWorkspaces: () => ({ ...doubles.emptyListQuery, data: doubles.workspaces }),
+  useHomeWorkspaces: () =>
+    doubles.workspacesError
+      ? {
+          data: undefined,
+          isPending: false,
+          isSuccess: false,
+          isError: true,
+          error: doubles.workspacesError,
+          refetch: doubles.refetchWorkspaces,
+        }
+      : { ...doubles.emptyListQuery, data: doubles.workspaces },
   useHomeMemories: () => doubles.emptyListQuery,
   useHomeRefreshJobs: () => doubles.emptyListQuery,
   useHomeInstallations: () => doubles.emptyListQuery,
@@ -138,6 +150,7 @@ describe("home add actions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     doubles.workspaces = [];
+    doubles.workspacesError = undefined;
     doubles.doctorSummaries = {};
     doubles.managed.mockReturnValue({ sessions: [], ready: true });
     useAppStore.setState(useAppStore.getInitialState(), true);
@@ -271,6 +284,17 @@ describe("home add actions", () => {
     } finally {
       delete (window as { desktopConversation?: unknown }).desktopConversation;
     }
+  });
+
+  it("a failed workspace read offers a retry instead of the empty home", async () => {
+    doubles.workspacesError = new Error(
+      "Error invoking remote method 'agentkib:home:workspaces': Error: request_failed",
+    );
+    await renderHome(() => screen.findByRole("button", { name: tr("common.retry") }));
+    expect(screen.queryByText(tr("home.emptyTitle"))).not.toBeInTheDocument();
+    expect(screen.queryByText(/request_failed|invoking remote method/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: tr("common.retry") }));
+    expect(doubles.refetchWorkspaces).toHaveBeenCalledOnce();
   });
 
   it("adds a single workspace through the shared safe navigation flow", async () => {

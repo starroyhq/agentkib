@@ -181,20 +181,20 @@ it("connects with the default service and bundled connector without an invitatio
     1,
   );
 });
-it("repairs invalid saved Web settings only after opening settings and explicitly saving", async () => {
+it("reports invalid saved Web settings without offering to overwrite them", async () => {
   request.mockResolvedValue({ ...status, error: "invalid_saved_configuration" });
-  render(<WebAccessSettings />);
+  render(<WebAccessSettings advancedOpen />);
+  const dialog = await screen.findByRole("dialog", { name: "Advanced settings" });
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent(/saved Web configuration/i);
   expect(alert).not.toHaveTextContent("Web settings unavailable");
-  fireEvent.click(within(alert).getByRole("button", { name: "Advanced settings" }));
-  const dialog = await screen.findByRole("dialog", { name: "Advanced settings" });
+  expect(within(alert).queryByRole("button")).toBeNull();
+  expandMore();
+  fireEvent.change(within(dialog).getByLabelText("Port"), { target: { value: "1422" } });
+  const save = within(dialog).getByRole("button", { name: "Save" });
+  expect(save).toBeDisabled();
+  fireEvent.click(save);
   expect(request.mock.calls.every(([input]) => input.operation === "status")).toBe(true);
-  request.mockResolvedValue(status);
-  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-  await waitFor(() =>
-    expect(request).toHaveBeenCalledWith({ operation: "configure", ...status.config }),
-  );
 });
 
 const officialRelay = {

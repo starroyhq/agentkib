@@ -168,6 +168,13 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const remoteConversationInputCorrelation = {
+    "eventField": "clientUserMessageId",
+    "receiptField": "nativeMessageId",
+    "optional": true,
+    "receiptNull": "stop-waiting-for-native-row",
+  };
+
   static const remoteConversationBlockIdentityContract = {
     "field": "block_identity",
     "optional": true,
@@ -350,6 +357,22 @@ abstract final class AgentKibRemoteContract {
             "occurredAt": {
               "type": "string",
               "description": "ISO 8601 event time, independent of delivery time.",
+            },
+            "eventId": {
+              "type": "string",
+              "description": "Stable identity of a single report event, independent of the delivery batch.",
+            },
+            "workerTurnId": {
+              "type": "string",
+              "description": "Verified Worker turn for this report, when known.",
+            },
+            "taskRequestIds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+              },
+              "minItems": 1,
+              "description": "Dispatch requests verified to have started or joined this Worker turn.",
             },
             "requiresUser": {
               "type": "boolean",
@@ -635,6 +658,7 @@ abstract final class AgentKibRemoteContract {
   static const remoteSessionActivitiesContract = {
     "container": "live",
     "field": "activities",
+    "legacyField": "subagents",
     "optional": true,
     "kinds": [
       "background-task",
@@ -2472,7 +2496,9 @@ abstract final class AgentKibRemoteContract {
     "devinSourceUnsupported": "devin-source-unsupported",
     "backendClosing": "backend-closing",
     "workerBusy": "worker-busy",
+    "workerQueuePaused": "worker-queue-paused",
     "workerCommandUnsupported": "worker-command-unsupported",
+    "workerTaskRegistrationFailed": "worker-task-registration-failed",
     "workerControlRecordFailed": "worker-control-record-failed",
     "workerFailed": "worker-failed",
     "devinWorkspaceUntrusted": "devin-workspace-untrusted",
@@ -4647,9 +4673,26 @@ abstract final class AgentKibRemoteContract {
         "kind": "none",
       },
     },
+    "workerQueuePaused": {
+      "code": "worker-queue-paused",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "none",
+      },
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerTaskRegistrationFailed": {
+      "code": "worker-task-registration-failed",
+      "retry": "after-backoff",
       "http": {
         "status": 409,
       },

@@ -178,8 +178,8 @@ const { syncBuiltinESMExports } = require("node:module");
 const { BroadcastChannel, threadId } = require("node:worker_threads");
 const filename = ${JSON.stringify(config)};
 const marker = ${JSON.stringify(path.join(root, "slow-read-entered"))};
-const readFileSync = fs.readFileSync;
-fs.readFileSync = function(file, ...args) {
+const openSync = fs.openSync;
+fs.openSync = function(file, ...args) {
   if (file === filename && !fs.existsSync(marker)) {
     fs.writeFileSync(marker, "entered");
     const channel = new BroadcastChannel(${JSON.stringify(channelName)});
@@ -187,7 +187,7 @@ fs.readFileSync = function(file, ...args) {
     channel.close();
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 32_000);
   }
-  return readFileSync.call(this, file, ...args);
+  return openSync.call(this, file, ...args);
 };
 syncBuiltinESMExports();
 require(${JSON.stringify(path.resolve("dist-electron/backend-handoff-read.cjs"))});

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -17,6 +18,7 @@ import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/c
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
+import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
@@ -26,6 +28,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function managedRuntime(root: string, workspace: string, environment: NodeJS.ProcessEnv) {
@@ -169,6 +172,98 @@ async function fixture(titleKind: "prompt" | "ai" | "custom" = "prompt") {
 }
 
 describe.skipIf(process.platform === "win32")("Claude verified managed catalog metadata", () => {
+  it("keeps a returned terminal Worker in the default catalog after transcript replacement", async () => {
+    const f = await fixture();
+    const native = new ClaudeSessions(f.environment);
+    const origin = (id: string) =>
+      native.list(f.workspace).sessions.find((source) => source.session.native_ref === id)?.session
+        .origin;
+    expect(origin(f.nativeId)).toBe("interactive");
+
+    const directory = path.join(f.root, "claude-managed");
+    mkdirSync(directory, { mode: 0o700 });
+    const record: ClaudeRecord = {
+      version: 1,
+      id: f.id,
+      workspaceId: "workspace",
+      workspace: f.workspace,
+      registeredWorkspace: f.workspace,
+      home: f.environment.CLAUDE_CONFIG_DIR!,
+      nativeId: f.nativeId,
+      title: f.expectedTitle,
+      createdAt: f.originalAt,
+      adopted: true,
+      terminalHandover: true,
+      terminalHandoverTranscript: f.file,
+      released: true,
+      fresh: false,
+      fingerprint: null,
+      snapshot: {},
+      completedRequests: [],
+    };
+    const save = (value: ClaudeRecord) =>
+      writeFileSync(path.join(directory, `${value.id}.json`), JSON.stringify(value), {
+        mode: 0o600,
+      });
+    save(record);
+
+    const sdkPrompt = (sessionId: string) => ({
+      type: "user",
+      uuid: randomUUID(),
+      sessionId,
+      cwd: f.workspace,
+      entrypoint: "sdk-cli",
+      message: { role: "user", content: "Synthetic SDK prompt" },
+    });
+    const replacement = `${f.file}.replacement`;
+    writeFileSync(
+      replacement,
+      readFileSync(f.file, "utf8") +
+        [
+          ...Array.from({ length: 300 }, () => ({ type: "progress", sessionId: f.nativeId })),
+          sdkPrompt(f.nativeId),
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n") +
+        "\n",
+    );
+    renameSync(replacement, f.file);
+
+    // Programmatic sessions stay hidden both without a host record and after ordinary release.
+    const programs = [randomUUID(), randomUUID()];
+    for (const id of programs) {
+      writeFileSync(
+        path.join(path.dirname(f.file), `${id}.jsonl`),
+        JSON.stringify(sdkPrompt(id)) + "\n",
+      );
+    }
+    save({
+      ...record,
+      id: f.store.sessions.id("claude-code", programs[1]),
+      nativeId: programs[1],
+      terminalHandover: undefined,
+      terminalHandoverTranscript: undefined,
+    });
+    expect(origin(f.nativeId)).toBe("execution");
+    expect(programs.map(origin)).toEqual(["execution", "execution"]);
+
+    const owner = f.makeOwner();
+    const index = new SessionIndex(
+      f.store.sessions,
+      f.sessions,
+      () => true,
+      () => {},
+      () => owner.managedNativeIds(),
+    );
+    cleanups.push(() => index.close());
+    const rows = await index.refresh({ workspaceId: "workspace", force: true });
+    const origins = new Map(rows.map(({ id, origin }) => [id, origin]));
+    expect(origins.get(f.id)).toBe("interactive");
+    for (const id of programs) {
+      expect(origins.get(f.store.sessions.id("claude-code", id))).toBe("execution");
+    }
+  });
+
   it("reads only selected managed metadata while suppressing native aliases of hidden records", async () => {
     const f = await fixture();
     const hidden = path.join(f.root, "hidden");
@@ -229,6 +324,10 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
 
   it("lists managed sessions before the default Claude config exists and rejects a redirected location", async () => {
     const { root, workspace, environment, frames } = createFakeClaude("agentkib-claude-catalog-");
+    // This fixture exercises the default directory, so isolate the process home
+    // as well as the runtime environment.
+    vi.stubEnv("HOME", environment.HOME);
+    vi.stubEnv("USERPROFILE", environment.HOME);
     const { makeOwner } = managedRuntime(root, workspace, {
       ...environment,
       CLAUDE_CONFIG_DIR: undefined,

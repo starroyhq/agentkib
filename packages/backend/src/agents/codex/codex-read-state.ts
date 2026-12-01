@@ -1,5 +1,6 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { statSync } from "node:fs";
 import type {
   ConversationReadResult,
@@ -35,6 +36,23 @@ type Snapshot = {
   stale: boolean;
   fileVersion?: string;
 };
+function observationOf(snapshot: Snapshot | undefined) {
+  if (!snapshot) return;
+  const { receipt, latest, ownerTurnId, activeTurnId, pendingTurnIds, stale, checkedAt } = snapshot;
+  return [
+    receipt,
+    latest,
+    ownerTurnId,
+    activeTurnId,
+    pendingTurnIds,
+    stale || Date.now() - checkedAt > 10_000,
+  ];
+}
+function markStale(snapshot: Snapshot | undefined) {
+  if (!snapshot || snapshot.stale) return false;
+  snapshot.stale = true;
+  return Date.now() - snapshot.checkedAt <= 10_000;
+}
 type Connection = {
   session: Promise<CodexAppServerSession>;
   child?: CodexAppServerSession;
@@ -112,6 +130,7 @@ export class CodexReadStateObserver {
     readonly changed: () => void,
     readonly start = CodexAppServerSession.start,
     readonly activeTurn: CodexReadActiveTurn = () => null,
+    private readonly resolveExecutable?: (environment: NodeJS.ProcessEnv) => string | null,
   ) {}
 
   close(): Promise<void> {
@@ -143,9 +162,10 @@ export class CodexReadStateObserver {
     this.#invalidateDirectory(key);
     for (const id of this.#directory.keys())
       if (id.startsWith(`${key}\0`)) this.#directory.delete(id);
+    let changed = false;
     for (const [id, snapshot] of this.#snapshots)
-      if (id.startsWith(`${key}\0`)) snapshot.stale = true;
-    if (!this.#closed) this.changed();
+      if (id.startsWith(`${key}\0`) && markStale(snapshot)) changed = true;
+    if (!this.#closed && changed) this.changed();
   }
 
   #retire(key: string, connection: Connection): Promise<void> {
@@ -171,8 +191,16 @@ export class CodexReadStateObserver {
         try {
           if (this.#closed || connection.retiring)
             throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+          // A process must use the winner at spawn, not the projected read
+          // path. If the winner changed, leave this pool and let the next read
+          // select its own key.
+          const executable = this.resolveExecutable
+            ? this.resolveExecutable(this.environment)
+            : target.executable;
+          if (!executable || executable !== target.executable || this.#poolKey(target) !== key)
+            throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
           const child = await this.start(
-            target.executable,
+            executable,
             target.workspace,
             target.home,
             this.environment,
@@ -188,11 +216,23 @@ export class CodexReadStateObserver {
                 return;
               this.#directory.delete(`${key}\0${event.params.threadId}`);
               this.#invalidateDirectory(key);
-              // Notifications invalidate receipts without granting permission to change them.
-              for (const [id, snapshot] of this.#snapshots) {
-                if (id.startsWith(`${key}\0${event.params.threadId}\0`)) snapshot.stale = true;
+              // A notice can invalidate a receipt, never supply a new authoritative one.
+              let announced: NativeRead | undefined;
+              try {
+                announced = receipt(event.params.readState);
+              } catch {
+                // An older event without a receipt still requests a fresh read.
               }
-              this.changed();
+              let changed = false;
+              for (const [id, snapshot] of this.#snapshots) {
+                if (
+                  id.startsWith(`${key}\0${event.params.threadId}\0`) &&
+                  (!announced || !isDeepStrictEqual(snapshot.receipt, announced)) &&
+                  markStale(snapshot)
+                )
+                  changed = true;
+              }
+              if (changed) this.changed();
             },
             capture,
           );
@@ -330,6 +370,25 @@ export class CodexReadStateObserver {
   }
   revision(target: CodexReadTarget): string | null {
     return this.#snapshots.get(this.#cacheKey(target))?.receipt.revision ?? null;
+  }
+
+  /** Retain the last projection only when a new native receipt and the file still agree. */
+  keepUnchangedPoll(target: CodexReadTarget): boolean {
+    const old = this.#snapshots.get(this.#cacheKey(target));
+    const entry = this.#directory.get(`${this.#poolKey(target)}\0${target.nativeId}`);
+    if (
+      !old?.fileVersion ||
+      old.stale ||
+      !entry ||
+      Date.now() - entry.checkedAt > 2_000 ||
+      old.receipt.revision !== entry.receipt.revision ||
+      JSON.stringify(old.receipt.firstUnread) !== JSON.stringify(entry.receipt.firstUnread) ||
+      this.#fileVersion(target, entry.thread) !== old.fileVersion ||
+      old.ownerTurnId !== this.activeTurn(target)
+    )
+      return false;
+    old.checkedAt = entry.checkedAt;
+    return true;
   }
 
   /** Directory observation includes old, unopened conversations and native manual unread. */
@@ -625,40 +684,32 @@ export class CodexReadStateObserver {
         if (poolChanged || threadChanged) this.#epochs.set(key, (this.#epochs.get(key) ?? 0) + 1);
         this.#snapshots.set(key, fresh);
         if (
-          JSON.stringify([
-            old?.receipt,
-            old?.latest,
-            old?.activeTurnId,
-            old?.pendingTurnIds,
-            old?.stale,
-          ]) !==
-          JSON.stringify([
-            fresh.receipt,
-            fresh.latest,
-            fresh.activeTurnId,
-            fresh.pendingTurnIds,
-            false,
-          ])
+          poolChanged ||
+          threadChanged ||
+          !isDeepStrictEqual(observationOf(old), observationOf(fresh))
         )
           this.changed();
         return this.#project(target, scope, fresh);
       } catch (error) {
         if (error instanceof Error && error.message === "read-state-thread-unsupported") {
+          const changed = !this.#unsupportedThreads.has(key);
           this.#unsupportedThreads.set(key, Date.now() + 30_000);
-          this.changed();
+          if (changed) this.changed();
           return null;
         }
         if (error instanceof Error && error.message === "read-state-method-unsupported") {
-          this.#unsupported.set(this.#poolKey(target), Date.now() + 30_000);
-          this.changed();
+          const pool = this.#poolKey(target);
+          const changed = !this.#unsupported.has(pool);
+          this.#unsupported.set(pool, Date.now() + 30_000);
+          if (changed) this.changed();
           return null;
         }
-        if (old) old.stale = true;
+        if (markStale(old)) this.changed();
         return this.#project(target, scope, old);
       }
     }).catch(() => {
       const old = this.#snapshots.get(this.#cacheKey(target));
-      if (old) old.stale = true;
+      if (markStale(old)) this.changed();
       return this.#project(target, scope, old);
     });
   }
@@ -675,9 +726,12 @@ export class CodexReadStateObserver {
       this.#unsupportedThreads.has(this.#cacheKey(target))
     )
       throw new Error(REMOTE_ERROR_CODES.readStateConflictDetail);
+    const key = this.#cacheKey(target);
+    let previous = observationOf(this.#snapshots.get(key));
     return this.#serialized(target, async (session) => {
+      previous = observationOf(this.#snapshots.get(key));
       const fresh = await this.#read(session, target);
-      this.#snapshots.set(this.#cacheKey(target), fresh);
+      this.#snapshots.set(key, fresh);
       const projected = this.#project(target, scope, fresh);
       if (projected.freshness !== "current")
         throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
@@ -696,8 +750,6 @@ export class CodexReadStateObserver {
           operation: { type: mark ?? "read" },
         });
       } catch (error) {
-        fresh.stale = true;
-        this.changed();
         if (error instanceof CodexAppServerError)
           throw new Error(REMOTE_ERROR_CODES.readStateConflictDetail);
         // Losing a write response is unknown. Only a subsequent GET may reconcile it.
@@ -708,12 +760,12 @@ export class CodexReadStateObserver {
       this.#invalidateDirectory(this.#poolKey(target));
       fresh.receipt = receipt(value.readState);
       fresh.checkedAt = Date.now();
-      this.changed();
+      if (!isDeepStrictEqual(previous, observationOf(fresh))) this.changed();
       return this.#project(target, scope, fresh);
     }).catch((error: unknown) => {
-      const snapshot = this.#snapshots.get(this.#cacheKey(target));
-      if (snapshot) snapshot.stale = true;
-      this.changed();
+      const snapshot = this.#snapshots.get(key);
+      markStale(snapshot);
+      if (!isDeepStrictEqual(previous, observationOf(snapshot))) this.changed();
       if (error instanceof Error && error.message === REMOTE_ERROR_CODES.readStateConflictDetail)
         throw error;
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);

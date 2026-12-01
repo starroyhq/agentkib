@@ -5,7 +5,28 @@
       "status": "idle",
       "revision": 1,
       "sendEnabled": true,
-      "approvals": []
+      "approvals": [],
+      "subagents": {
+        "version": 1,
+        "sessionId": "legacy-parent",
+        "agents": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Check release notes",
+            "agent": "claude-code",
+            "status": "completed",
+            "readable": true
+          },
+          {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "Check logs",
+            "agent": "claude-code",
+            "status": "unknown",
+            "readable": false
+          }
+        ],
+        "truncated": false
+      }
     }
   },
   "clear": {
@@ -119,5 +140,59 @@
         }
       ]
     }
-  }
+  },
+  "legacyWithActivities": {
+    "live": {
+      "sessionId": "legacy-parent",
+      "status": "idle",
+      "revision": 1,
+      "sendEnabled": true,
+      "approvals": [],
+      "subagents": {
+        "version": 1,
+        "sessionId": "legacy-parent",
+        "agents": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Check release notes",
+            "agent": "claude-code",
+            "status": "completed",
+            "readable": true
+          },
+          {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "Check logs",
+            "agent": "claude-code",
+            "status": "unknown",
+            "readable": false
+          }
+        ],
+        "truncated": false
+      },
+      "activities": [
+        {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "kind": "subagent",
+          "title": "Read the index",
+          "status": "unknown",
+          "startedAt": null
+        }
+      ]
+    }
+  },
+  "statePatches": [
+    {
+      "type": "state",
+      "payload": {
+        "revision": 3
+      }
+    },
+    {
+      "type": "state",
+      "payload": {
+        "revision": 4,
+        "activities": []
+      }
+    }
+  ]
 }

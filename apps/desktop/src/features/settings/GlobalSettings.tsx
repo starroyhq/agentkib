@@ -413,15 +413,16 @@ export function GlobalSettings({
         </SettingsAnchor>
       </SettingsPage>
     );
+  // An agent that is not installed has no usage data; only a reported failure needs handling.
   const providerIssues =
     insightsStatus?.providers.filter(
-      (provider) => agentSupportsInsights(provider.agent) && !provider.available,
+      (provider) =>
+        agentSupportsInsights(provider.agent) &&
+        !provider.available &&
+        Boolean(provider.error_key || provider.error),
     ).length ?? 0;
-  const diagnosticsHealthy =
-    quotaStatus !== undefined &&
-    insightsStatus !== undefined &&
-    !quotaStatus.error_key &&
-    providerIssues === 0;
+  const diagnosticsLoaded = quotaStatus !== undefined && insightsStatus !== undefined;
+  const diagnosticsHealthy = diagnosticsLoaded && !quotaStatus.error_key && providerIssues === 0;
   return (
     <SettingsPage variant="management">
       <SettingsPageHeader
@@ -433,13 +434,15 @@ export function GlobalSettings({
           <SettingsCopy>
             <strong>{tr("settings.diagnostics.healthStatus")}</strong>
           </SettingsCopy>
-          <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
-            {tr(
-              diagnosticsHealthy
-                ? "settings.diagnostics.healthy"
-                : "settings.diagnostics.needsAttention",
-            )}
-          </SettingsStatus>
+          {(diagnosticsLoaded || diagnosticsFailed) && (
+            <SettingsStatus tone={diagnosticsHealthy ? "success" : "warning"}>
+              {tr(
+                diagnosticsHealthy
+                  ? "settings.diagnostics.healthy"
+                  : "settings.diagnostics.needsAttention",
+              )}
+            </SettingsStatus>
+          )}
           {(diagnosticsFailed || quotaStatus?.error_key || retryingDiagnostics) && (
             <Button
               variant="outline"
@@ -527,8 +530,8 @@ function DiscoveryDiagnostics({ discovery }: { discovery?: DiscoveryReport }) {
                 </span>
                 <span className="min-w-0 flex-1">
                   <strong className="block truncate text-sm font-medium">
+                    {/* The internal source name (such as state-db) stays in the export. */}
                     {source.agent ? agentLabels[source.agent] : tr("agents.capability.unknown")}
-                    {` · ${source.source}`}
                   </strong>
                   <small className="mt-1 block truncate text-xs text-muted-foreground">
                     {source.path ?? tr("settings.discoveryPathUnavailable")}
@@ -541,7 +544,10 @@ function DiscoveryDiagnostics({ discovery }: { discovery?: DiscoveryReport }) {
                       ? "text-emerald-600 dark:text-emerald-400"
                       : source.status === "partial"
                         ? "text-amber-700 dark:text-amber-300"
-                        : "text-destructive-text",
+                        : // An agent that is not installed has no source: not an error.
+                          source.status === "missing"
+                          ? "text-muted-foreground"
+                          : "text-destructive-text",
                   )}
                 >
                   {discoverySourceStatusLabel(source.status, tr)}

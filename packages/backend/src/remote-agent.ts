@@ -16,10 +16,8 @@ import { constants } from "node:fs";
 import Bonjour, { type Browser, type Service } from "bonjour-service";
 import {
   closeSync,
-  existsSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -31,6 +29,7 @@ import {
   exchangeRemotePeer,
   listenRemoteAgent,
   loadRemoteTlsIdentity,
+  prepareRemoteDirectory,
   RemotePeerScopeError,
   restrictRemotePath,
   type RemoteTlsIdentity,
@@ -163,8 +162,8 @@ function defaultConfig(): Config {
   return { name: "AgentKib", enabled: false, address: null, authorized: {}, connections: {} };
 }
 function readConfig(file: string): Config {
-  if (!existsSync(file)) return defaultConfig();
-  const info = lstatSync(file);
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return defaultConfig();
   if (info.isSymbolicLink() || !info.isFile() || info.size >= 1024 * 1024)
     throw new Error("invalid device configuration");
   restrictRemotePath(file);
@@ -233,6 +232,14 @@ function localInterfaces() {
 }
 /** TypeScript implementation of the AgentKib paired-device service. */
 export class RemoteAgent {
+  static open(...args: ConstructorParameters<typeof RemoteAgent>): RemoteAgent | undefined {
+    try {
+      return new RemoteAgent(...args);
+    } catch {
+      console.warn("Could not load peer connection configuration");
+    }
+  }
+
   readonly #identity: RemoteTlsIdentity;
   readonly #file: string;
   #config = defaultConfig();
@@ -266,11 +273,10 @@ export class RemoteAgent {
     readonly catalogRevision: () => number = () => 0,
     readonly checkoutWork?: Pick<CatalogCheckoutWork, "read">,
   ) {
-    const remoteDirectory = path.join(directory, "remote");
-    mkdirSync(remoteDirectory, { recursive: true, mode: 0o700 });
+    const remoteDirectory = prepareRemoteDirectory(directory);
     this.#file = path.join(remoteDirectory, "devices.json");
-    this.#identity = loadRemoteTlsIdentity(directory);
     this.#updateConfig((config) => Object.assign(config, readConfig(this.#file)), "load");
+    this.#identity = loadRemoteTlsIdentity(directory);
   }
 
   async start(): Promise<void> {
@@ -1109,7 +1115,7 @@ export class RemoteAgent {
             if (previous !== catalogVersion())
               throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
           });
-          this.readStates?.touchCatalogObservation?.();
+          this.readStates?.touchCatalogObservation?.(peerId);
           this.#touchDevice(peerId);
           return { notModified: true, catalogVersion: previous };
         }
@@ -1149,7 +1155,7 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
-        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
+        this.readStates?.touchCatalogObservation?.(peerId, projected.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
@@ -1376,10 +1382,12 @@ export class RemoteAgent {
           ...(checkout && { checkout }),
         };
       }),
-      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
-        const worktree = facts?.sessions[index];
-        return worktree ? { ...row, worktree } : row;
-      }),
+      sessions: (this.readStates?.project(sessions, "local", null) ?? sessions).map(
+        (row, index) => {
+          const worktree = facts?.sessions[index];
+          return worktree ? { ...row, worktree } : row;
+        },
+      ),
     };
     return { catalog, input, facts, checkedAt, ownershipComplete };
   }

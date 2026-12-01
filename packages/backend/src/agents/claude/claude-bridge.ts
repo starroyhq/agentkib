@@ -115,7 +115,6 @@ import type { WorkerObserver } from "../../orchestration-service";
 import {
   canOfferTerminalReport,
   ClaudeBridgeReportStore,
-  MAX_QUEUED_REPORTS,
   NATIVE_REPORT_RETRY_MS,
   recordTerminalReportMessages,
   type QueuedReport,
@@ -271,6 +270,7 @@ export interface BridgeLead {
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  ownedReportIds?(sessionId: string): ReadonlySet<string>;
   drainReturnedReports?(sessionId: string, save: StoreReturnedTerminalReports): boolean;
 }
 interface BridgeOptions {
@@ -677,7 +677,10 @@ export class ClaudeBridge {
     const row = this.#bindings.get(source.target.sessionId);
     if (!row || row.bindingId !== source.bindingId || source.reports.length === 0) return;
     const imported = new Set(source.reports.map((report) => report.id));
-    this.#retireReports(row, (report) => imported.has(report.id));
+    this.#reportStore.saveQueue(
+      row.bindingId,
+      this.#reportStore.queue(row.bindingId).filter(({ id }) => !imported.has(id)),
+    );
   }
   #save(): void {
     privateJson(path.join(this.root, "bindings-v1.json"), {
@@ -697,7 +700,13 @@ export class ClaudeBridge {
 
   #reportQueue(sessionId: string): QueuedReport[] {
     const row = this.#bindings.get(sessionId);
-    return row && !row.revoked ? this.#reportStore.queue(row.bindingId) : [];
+    return row && !row.revoked
+      ? this.#reportStore.queue(row.bindingId, () => this.#ownedReports(sessionId))
+      : [];
+  }
+
+  #ownedReports(sessionId: string): ReadonlySet<string> {
+    return this.options.lead?.ownedReportIds?.(sessionId) ?? new Set();
   }
 
   #retireReports(
@@ -2037,7 +2046,7 @@ export class ClaudeBridge {
     else this.#declined.delete(target.nativeId);
     this.#saveAuto();
     this.#connectionAttempts.delete(target.sessionId);
-    const connection = this.#newConnection(row, hello, returned);
+    const connection = this.#newConnection(row, hello);
     return {
       protocol: 1,
       bindingId: row.bindingId,
@@ -2141,6 +2150,12 @@ export class ClaudeBridge {
     return this.#reportQueue(sessionId).length;
   }
 
+  reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
+    if (!reportId) return;
+    const binding = this.#bindings.get(sessionId);
+    return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
+  }
+
   /**
    * Queues a report for a terminal Project Agent; its plugin takes it on its next poll and
    * submits it as a turn once the terminal is idle. True when it joined one still waiting.
@@ -2148,7 +2163,9 @@ export class ClaudeBridge {
   queueReport(sessionId: string, text: string, reportId?: string): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(row.bindingId, text, reportId);
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, () =>
+      this.#ownedReports(sessionId),
+    );
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2527,13 +2544,13 @@ export class ClaudeBridge {
               if (row.revoked || this.#bindings.get(row.target.sessionId) !== row)
                 throw new Error("stale-bridge-lease");
             },
-            (returned) => {
+            () => {
               this.#disconnect(row.target.sessionId);
               row.cliVersion = hello.cliVersion;
               this.#save();
               this.#writeCredential(row);
               this.#connectionAttempts.delete(row.target.sessionId);
-              const connection = this.#newConnection(row, hello, returned);
+              const connection = this.#newConnection(row, hello);
               return {
                 protocol: 1,
                 bindingId: row.bindingId,
@@ -2632,14 +2649,13 @@ export class ClaudeBridge {
           );
           for (const id of nativeTaken) nativeOffers?.delete(id);
         }
-        if (
-          connection.leadTools &&
-          connection.returnedReports &&
-          this.#reportQueue(sessionId).length < MAX_QUEUED_REPORTS
-        )
+        if (connection.returnedReports)
           connection.returnedReports = this.options.lead?.drainReturnedReports?.(
             sessionId,
-            (reports) => this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts),
+            (reports) =>
+              this.#reportStore.importReturned(row.bindingId, reports, nativeReceipts, () =>
+                this.#ownedReports(sessionId),
+              ),
           );
         const reportCandidates = () =>
           (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
@@ -2647,17 +2663,19 @@ export class ClaudeBridge {
               ? (report.nativeReceipt === true) === nativeReceipts
               : canOfferTerminalReport(report.text, nativeReceipts),
           );
+        const pauseReason = () => {
+          try {
+            return this.options.lead?.paused?.(sessionId) ?? null;
+          } catch {
+            return "user-paused";
+          }
+        };
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
-        const lead = () => {
+        const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
           const tools = this.#leadTools(sessionId, connection);
           const toolsRegistrationId = connection.leadToolsRegistration?.offer(tools);
-          let paused: string | null = null;
-          try {
-            paused = this.options.lead.paused?.(sessionId) ?? null;
-          } catch {
-            /* The session is offered no tools rather than losing its commands. */
-          }
+          const paused = pauseReason();
           if (!tools) return { lead: null };
           const handover =
             connection.pending?.command.kind === "handover-exit" ||
@@ -2666,7 +2684,7 @@ export class ClaudeBridge {
             );
           const now = Date.now();
           const offered =
-            connection.leadReportsPaused || handover
+            stopping || connection.leadReportsPaused || paused === "user-paused" || handover
               ? []
               : reportCandidates()
                   .filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now)
@@ -2710,7 +2728,7 @@ export class ClaudeBridge {
           }
           const now = Date.now();
           const nextReportAt =
-            connection.leadReportsPaused || !connection.leadTools
+            connection.leadReportsPaused || !connection.leadTools || pauseReason() === "user-paused"
               ? Infinity
               : nextReportOfferAt(reportCandidates(), nativeOffers, now);
           const waitMs = Math.min(input.waitMs, Math.max(0, nextReportAt - now));
@@ -2735,7 +2753,7 @@ export class ClaudeBridge {
           const pending = connection.pending;
           if (pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
-            const offered = lead();
+            const offered = lead(pending.command.kind === "stop");
             pending.receipt.dispatch();
             pending.delivered = true;
             connection.workerStarts.remember(pending.command);
@@ -2787,68 +2805,42 @@ export class ClaudeBridge {
           return;
         }
         if (recovering) {
-          if (lateClaim?.evidence?.operation === "handover-terminal") {
-            // A late plugin ACK can't prove host process exit or the managed commit.
+          // A late plugin ACK cannot prove a managed handover committed.
+          const operation = lateClaim?.evidence?.operation;
+          if (operation === "handover-terminal") {
             reply(200, { ok: true });
             return;
           }
-          // A late receipt settles a message handed to the outbox, or its withdrawal. They
-          // start no turn of their own here, so nothing waits for a completion.
-          if (
-            lateClaim &&
-            ["steer", "queue-add", "queue-delete", "open-model-picker"].includes(
-              String(lateClaim.evidence?.operation),
-            )
-          ) {
-            if (input.status !== "unknown")
-              finishManagedCommand(
-                this.options.dataDir,
-                lateClaim.requestId,
-                this.#result(
-                  row,
-                  lateClaim.requestId,
-                  input.status === "accepted" ? "accepted" : "not-dispatched",
-                ),
-              );
-            this.#publish(row.target.sessionId);
-            reply(200, { ok: true });
-            return;
-          }
-          if (lateClaim?.evidence?.operation === "stop") {
-            if (input.status === "accepted" && input.turnId !== lateClaim.evidence.turnId)
+          const { sessionId } = row.target;
+          const { turnId, status } = input;
+          const accepted = status === "accepted";
+          const finish = (id: string, accepted: boolean, done?: boolean) => {
+            const result = this.#result(row, id, accepted ? "accepted" : "not-dispatched", done);
+            finishManagedCommand(this.options.dataDir, id, result);
+          };
+          if (lateClaim && operation === "stop") {
+            if (accepted && turnId !== lateClaim.evidence?.turnId)
               throw new Error("bridge-turn-mismatch");
-            if (input.status !== "unknown")
-              finishManagedCommand(
-                this.options.dataDir,
-                lateClaim.requestId,
-                this.#result(
-                  row,
-                  lateClaim.requestId,
-                  input.status === "accepted" ? "accepted" : "not-dispatched",
-                  !!input.turnId && connection.completed.get(input.turnId) === true,
-                ),
-              );
-            this.#publish(row.target.sessionId);
-            reply(200, { ok: true });
-            return;
+            const done = !!turnId && connection.completed.get(turnId) === true;
+            if (status !== "unknown") finish(lateClaim.requestId, accepted, done);
+          } else if (
+            lateClaim &&
+            ["steer", "queue-add", "queue-delete", "open-model-picker"].includes(String(operation))
+          ) {
+            // An outbox receipt settles the request without waiting for a separate turn.
+            if (status !== "unknown") finish(lateClaim.requestId, accepted);
+          } else {
+            const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
+            if (send) {
+              if (send.saveBinding) this.#save();
+              if (send.accepted) {
+                const latest = connection.workerStarts.isLatestTurn(turnId);
+                this.#workerObserver?.taskStarted?.(sessionId, send.requestId, turnId, latest);
+              }
+              finish(send.requestId, send.accepted, send.done);
+            }
           }
-          const send = observeLateTerminalSend(row, input, lateClaim, connection.completed);
-          if (send) {
-            if (send.saveBinding) this.#save();
-            finishManagedCommand(
-              this.options.dataDir,
-              send.requestId,
-              this.#result(
-                row,
-                send.requestId,
-                send.accepted ? "accepted" : "not-dispatched",
-                send.done,
-              ),
-            );
-            if (send.accepted && connection.workerStarts.isLatestTurn(input.turnId))
-              this.#workerObserver?.taskStarted?.(row.target.sessionId, send.requestId);
-          }
-          this.#publish(row.target.sessionId);
+          this.#publish(sessionId);
           reply(200, { ok: true });
           return;
         }
@@ -2886,7 +2878,11 @@ export class ClaudeBridge {
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
         if (outcome === "accepted" && pending.command.kind === "send")
-          this.#workerObserver?.taskStarted?.(row.target.sessionId, pending.requestId);
+          this.#workerObserver?.taskStarted?.(
+            row.target.sessionId,
+            pending.requestId,
+            input.turnId,
+          );
         connection.pending = null;
         pending.resolve(result);
         this.#publish(row.target.sessionId);
@@ -2910,11 +2906,7 @@ export class ClaudeBridge {
     }
   }
 
-  #newConnection(
-    row: Binding,
-    identity: ClaudeBridgeIdentity,
-    returnedReports?: boolean,
-  ): Connection {
+  #newConnection(row: Binding, identity: ClaudeBridgeIdentity): Connection {
     if (this.#terminalExitModels.delete(row.bindingId)) this.#saveTerminalExitModels();
     const connection: Connection = {
       leaseId: randomUUID(),
@@ -2927,7 +2919,7 @@ export class ClaudeBridge {
       terminalSubagentsObserved: false,
       gap: false,
       pending: null,
-      returnedReports,
+      returnedReports: true,
       pollActive: false,
       completed: new Map(),
       workerStarts: new ClaudeBridgeWorkerStarts(identity),
@@ -3059,7 +3051,14 @@ export class ClaudeBridge {
       }
     }
     const startedRequestId = connection.workerStarts.observe(event, connection.snapshot);
-    if (startedRequestId) this.#workerObserver?.taskStarted?.(id, startedRequestId);
+    if (startedRequestId)
+      this.#workerObserver?.taskStarted?.(
+        id,
+        startedRequestId,
+        event.type === "turn-start" || event.type === "steer-started"
+          ? event.turnId
+          : (connection.snapshot?.currentTurnId ?? undefined),
+      );
     if (previousTurnId !== connection.snapshot?.currentTurnId) connection.turnTools.clear();
     if (!keepRevision) connection.revision = ++this.#revision;
     let inflight: string | undefined;

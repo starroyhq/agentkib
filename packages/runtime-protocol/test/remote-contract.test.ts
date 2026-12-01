@@ -8,6 +8,7 @@ import {
   REMOTE_CONTRACT_VERSION,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_CONVERSATION_EVENTS,
+  REMOTE_CONVERSATION_INPUT_CORRELATION,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -47,8 +48,11 @@ import type {
   ProjectAgentAssignWorkersInput,
 } from "../src/project-agent-eligibility.ts";
 import type { SessionInteractionQuestion } from "../src/session-interactions.ts";
-import type { ConversationEventPage } from "../../web-client/src/conversation-event.ts";
-import type { Live } from "../../web-client/src/index.ts";
+import type {
+  ConversationEvent,
+  ConversationEventPage,
+} from "../../web-client/src/conversation-event.ts";
+import type { ControlReceipt, Live } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -57,10 +61,21 @@ const fixture = JSON.parse(
 test("session activity samples keep the legacy shape and supply host-ordered rows", () => {
   const samples = JSON.parse(
     readFileSync(new URL("./fixtures/session-activities.json", import.meta.url), "utf8"),
-  ) as Record<"legacy" | "clear" | "claude-code" | "codex" | "deepseek-harness", { live: Live }>;
+  ) as Record<
+    "legacy" | "legacyWithActivities" | "clear" | "claude-code" | "codex" | "deepseek-harness",
+    { live: Live }
+  > & { statePatches: { type: "state"; payload: Partial<Live> }[] };
   const contract = REMOTE_SESSION_ACTIVITIES_CONTRACT;
-  const { container, field, optional, kinds, activeStatuses, finishedStatuses, unprovenStatus } =
-    contract;
+  const {
+    container,
+    field,
+    legacyField,
+    optional,
+    kinds,
+    activeStatuses,
+    finishedStatuses,
+    unprovenStatus,
+  } = contract;
   const active = new Set<SessionActivity["status"]>(activeStatuses);
   const statuses = new Set<SessionActivity["status"]>([
     ...activeStatuses,
@@ -71,6 +86,15 @@ test("session activity samples keep the legacy shape and supply host-ordered row
   assert.equal(field, "activities");
   assert.equal(optional, true);
   assert.equal(Object.hasOwn(samples.legacy[container], field), false);
+  assert.equal(samples.legacy.live[legacyField]?.sessionId, samples.legacy.live.sessionId);
+  assert.deepEqual(
+    samples.legacy.live[legacyField]?.agents.map(({ readable }) => readable),
+    [true, false],
+  );
+  assert.equal(samples.legacyWithActivities.live[field]?.[0]?.startedAt, null);
+  assert.ok(samples.legacyWithActivities.live[legacyField]?.agents.length);
+  assert.equal(Object.hasOwn(samples.statePatches[0]!.payload, field), false);
+  assert.deepEqual(samples.statePatches[1]!.payload[field], []);
   assert.deepEqual(samples.clear[container][field], []);
   assert.equal(samples.clear.live.sessionId, samples["claude-code"].live.sessionId);
   assert.ok(samples.clear.live.revision > samples["claude-code"].live.revision);
@@ -783,4 +807,29 @@ test("the compaction boundary examples use the generated timeline contract", () 
     }
   }
   assert.deepEqual(boundaries, triggers);
+});
+
+test("native input correlation distinguishes a matching row, retirement and missing evidence", () => {
+  type FoundReceipt = Extract<ControlReceipt, { found: true; sessionId: string }>;
+  const { managedInsertion, terminalReceipt, exitedWriterReceipt, pendingReceipt } = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/conversation-input-correlation.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    managedInsertion: ConversationEvent;
+    terminalReceipt: FoundReceipt;
+    exitedWriterReceipt: FoundReceipt;
+    pendingReceipt: FoundReceipt;
+  };
+  const { eventField, receiptField, optional, receiptNull } = REMOTE_CONVERSATION_INPUT_CORRELATION;
+  assert.ok(optional);
+  assert.ok(managedInsertion[eventField]);
+  assert.notEqual(managedInsertion[eventField], managedInsertion.id);
+  assert.ok(terminalReceipt.ack?.[receiptField]);
+  assert.notEqual(terminalReceipt.ack?.[receiptField], terminalReceipt.requestId);
+  assert.equal(receiptNull, "stop-waiting-for-native-row");
+  assert.equal(exitedWriterReceipt.ack?.[receiptField], null);
+  assert.equal(exitedWriterReceipt.status, "unknown");
+  assert.equal(pendingReceipt.ack?.[receiptField], undefined);
 });

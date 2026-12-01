@@ -58,6 +58,8 @@ export interface SessionSchedule {
   revision: number;
   /** The original queued dispatch needs verification before resuming. */
   requiresReconcile?: true;
+  /** Whether new Worker queue work needs the user to resolve the pause. */
+  workerQueueRequiresResume?: boolean;
 }
 
 export interface SessionCommandEntry {

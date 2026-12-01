@@ -18,6 +18,19 @@ import {
   reportKeyWriter,
 } from "./orchestration-report-keys";
 import {
+  bindWorkerTaskStart,
+  discardUnstartedWorkerTask,
+  hasWorkerTasksTable,
+  pendingWorkerTaskRequestIds,
+  readWorkerTurnSources,
+  rememberWorkerTask,
+  removeWorkerTurnSources,
+  WORKER_TURN_SOURCES_TABLES,
+  type WorkerTaskSource,
+} from "./orchestration-turn-sources";
+import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
+import {
+  compactHeldReports,
   reportRetryDelay,
   takeHeldReports,
   type ReportDelivery,
@@ -155,6 +168,8 @@ export type Lead = {
   revision: number;
   paused: boolean;
   reason: string | null;
+  /** A person's next message resumes the pause created by Stop. */
+  resumeOnMessage?: true;
   scope: LeadScope;
   autoTurns: number;
   lanes: Lane[];
@@ -220,7 +235,7 @@ export class LeadRegistry {
 
   #open() {
     const database = openManagedLedger(this.dataDir, true)!;
-    database.exec(`${TABLE};${REPORT_KEYS_TABLE}`);
+    database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
     return database;
   }
 
@@ -251,23 +266,23 @@ export class LeadRegistry {
       } else {
         lead.records = lead.records.slice(-MAX_RECORDS);
         lead.pendingReports ??= [];
-        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports) {
-          lead.pendingReports = lead.pendingReports.slice(-MAX_PENDING_REPORTS);
-          if (lead.pendingReportParts)
-            lead.pendingReportParts = lead.pendingReportParts.slice(-MAX_PENDING_REPORTS);
-        }
+        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
+          compactHeldReports(lead, MAX_PENDING_REPORTS);
         if (lead.pendingQuitReports && lead.pendingQuitReports.length > MAX_PENDING_REPORTS)
           lead.pendingQuitReports = lead.pendingQuitReports.slice(-MAX_PENDING_REPORTS);
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
         const removedLanes = laneIds.filter((id) => !lead.lanes.some((lane) => lane.id === id));
-        if (removedLanes.length)
+        if (removedLanes.length) {
+          const removed = JSON.stringify(removedLanes);
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
             )
-            .run(sessionId, JSON.stringify(removedLanes));
+            .run(sessionId, removed);
+          removeWorkerTurnSources(database, sessionId, removed);
+        }
         database
           .prepare(
             "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
@@ -319,6 +334,7 @@ export class LeadRegistry {
       unsupportedLanes.push(lane);
     }
     this.#restarted(lead);
+    if (!lead.paused) delete lead.resumeOnMessage;
     migrateReportDelivery(lead);
     return { lead, unsupportedLanes };
   }
@@ -338,6 +354,25 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return this.pauseReason(sessionId) === "user-paused";
+  }
+
+  /** Null means an active lead, undefined means this session has no lead record. */
+  pauseReason(sessionId: string): string | null | undefined {
+    return withManagedLedgerReader(this.dataDir, (db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get()) return;
+      const row = db
+        .prepare(`
+        SELECT CASE WHEN json_extract(record, '$.paused')
+          THEN coalesce(json_extract(record, '$.reason'), 'paused') END AS reason
+        FROM orchestration_leads WHERE session_id=?
+      `)
+        .get(sessionId) as { reason: string | null } | undefined;
+      return row;
+    })?.reason;
   }
 
   /** Every lead, with any restart migration projected without writing it back. */
@@ -373,27 +408,89 @@ export class LeadRegistry {
     });
   }
 
-  rememberTaskTitle(leadId: string, laneId: string, requestId: string, title: string): void {
-    this.update(leadId, (lead) => {
-      const lane = lead.lanes.find(({ id }) => id === laneId);
-      if (!lane) return;
-      lane.pendingTaskTitles = [...(lane.pendingTaskTitles ?? []), { requestId, title }].slice(
-        -MAX_PENDING_TASK_TITLES,
-      );
+  /** Register a lead send or a host-forwarded message before sending it to its Worker. */
+  rememberWorkerTask(
+    leadId: string,
+    laneId: string,
+    requestId: string,
+    title?: string,
+    source: WorkerTaskSource["source"] = "worker-send",
+  ): void {
+    this.#transaction(leadId, (lead, database) => {
+      const lane = lead?.lanes.find(({ id }) => id === laneId);
+      if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      rememberWorkerTask(database, leadId, laneId, requestId, source);
+      if (title) {
+        lane.pendingTaskTitles = [...(lane.pendingTaskTitles ?? []), { requestId, title }].slice(
+          -MAX_PENDING_TASK_TITLES,
+        );
+        lead.revision++;
+      }
+      return { lead, value: undefined };
     });
   }
 
-  taskStarted(sessionId: string, requestId: string): boolean {
-    const owner = this.leadOfLane(sessionId);
-    if (!owner?.lane.pendingTaskTitles?.some((task) => task.requestId === requestId)) return false;
-    return this.update(owner.lead.sessionId, (lead) => {
-      const lane = lead.lanes.find(({ id }) => id === owner.lane.id);
-      const task = lane?.pendingTaskTitles?.find((entry) => entry.requestId === requestId);
-      if (!lane || !task) return false;
-      lane.title = task.title;
-      discardWorkerTaskTitle(lead, lane.id, requestId);
-      return true;
+  discardUnstartedWorkerTask(leadId: string, laneId: string, requestId: string): void {
+    this.#transaction(leadId, (lead, database) => {
+      discardUnstartedWorkerTask(database, leadId, laneId, requestId);
+      return { lead, value: undefined };
     });
+  }
+
+  taskStarted(sessionId: string, requestId: string, turnId?: string, updateTitle = true): boolean {
+    const owner = this.leadOfLane(sessionId);
+    if (
+      !owner ||
+      (!turnId && !owner.lane.pendingTaskTitles?.some((task) => task.requestId === requestId))
+    )
+      return false;
+    return this.#transaction(owner.lead.sessionId, (lead, database) => {
+      const lane = lead?.lanes.find(({ id }) => id === owner.lane.id);
+      if (!lead || !lane) return { lead, value: false };
+      const task = lane.pendingTaskTitles?.find((entry) => entry.requestId === requestId);
+      // Compatibility: Recover task sources from titles recorded by older hosts.
+      if (turnId && task)
+        rememberWorkerTask(database, lead.sessionId, lane.id, requestId, "worker-send");
+      const bound = turnId
+        ? bindWorkerTaskStart(database, lead.sessionId, lane.id, requestId, turnId)
+        : false;
+      if (!task) return { lead, value: bound };
+      if (updateTitle) lane.title = task.title;
+      discardWorkerTaskTitle(lead, lane.id, requestId);
+      lead.revision++;
+      return { lead, value: true };
+    });
+  }
+
+  pendingWorkerTaskRequestIds(leadId: string, laneId: string): string[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) => {
+        const row = database
+          .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+          .get(leadId);
+        if (typeof row?.record !== "string") return [];
+        const lane = this.#readRecord(row.record).lead.lanes.find(({ id }) => id === laneId);
+        const pending = lane?.pendingTaskTitles?.map(({ requestId }) => requestId) ?? [];
+        return [...new Set([...pending, ...pendingWorkerTaskRequestIds(database, leadId, laneId)])];
+      }) ?? []
+    );
+  }
+
+  /** Look up verified dispatch origins using either the live or the native-history turn ID. */
+  workerTurnTaskSources(leadId: string, laneId: string, turnId: string): WorkerTaskSource[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        readWorkerTurnSources(database, leadId, laneId, turnId),
+      ) ?? []
+    );
+  }
+
+  unreportedStartedTasks(leadId: string, laneId: string) {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) =>
+        hasWorkerTasksTable(database) ? readUnreportedStartedTasks(database, leadId, laneId) : [],
+      ) ?? []
+    );
   }
 
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */

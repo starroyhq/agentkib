@@ -5,6 +5,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { claudeWorkerHistoryTurns } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  annotateManagedInputMessage,
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
 import {
   bindWorkerReportMessage,
   projectWorkerReports,
@@ -104,6 +111,74 @@ function transcript(...records: unknown[]) {
 }
 
 describe("Claude queued user messages in persisted history", () => {
+  it("keeps the SDK request identity on the separately identified native insertion", () => {
+    const file = transcript(prompt(1, "Run the checks."), managed);
+    const input = new SessionPaging().read(file, null, 10, "claude-code").events.at(-1);
+    expect(input).toMatchObject({
+      id: id(4),
+      clientUserMessageId: remove.commandUuid,
+    });
+    const native = transcript(prompt(1, "Run the checks."), terminal);
+    expect(
+      new SessionPaging().read(native, null, 10, "claude-code").events.at(-1),
+    ).not.toHaveProperty("clientUserMessageId");
+  });
+
+  it("reads a terminal request's bound native message after the original ACK", () => {
+    const data = path.dirname(transcript());
+    const requestId = id(101);
+    const deviceId = "paired-device";
+    const claim = { requestId, sessionId, commandId: id(10), bindingId: id(11), nativeId: id(12) };
+    claimManagedCommand(data, requestId, sessionId, "fingerprint", deviceId, {
+      ...claim,
+      operation: "send",
+      executionMode: "claude-follower",
+    });
+    dispatchManagedCommand(data, requestId);
+    finishManagedCommand(data, requestId, {
+      accepted: true,
+      requestId,
+      controlOutcome: "accepted",
+    });
+    annotateManagedInputMessage(data, { ...claim, bindingId: id(99), messageId: id(4) });
+    expect(readControlReceipt(data, { requestId, deviceId })).not.toHaveProperty(
+      "ack.nativeMessageId",
+    );
+    annotateManagedInputMessage(data, { ...claim, messageId: id(4) });
+    expect(readControlReceipt(data, { requestId, deviceId })).toMatchObject({
+      requestId,
+      status: "accepted",
+      ack: { nativeMessageId: id(4) },
+    });
+    expect(readControlReceipt(data, { requestId, deviceId: "other-device" })).toMatchObject({
+      found: false,
+    });
+  });
+
+  it("leaves a live unknown receipt open and terminates preview ownership after retirement", () => {
+    const data = path.dirname(transcript());
+    const requestId = id(102);
+    const deviceId = "paired-device";
+    const receipt = { requestId, deviceId };
+    claimManagedCommand(data, requestId, sessionId, "fingerprint", deviceId, {
+      operation: "send",
+      executionMode: "claude-managed",
+    });
+    dispatchManagedCommand(data, requestId);
+    expect(readControlReceipt(data, receipt)).toMatchObject({ status: "unknown", ack: null });
+    finishManagedCommand(data, requestId, {
+      requestId,
+      sessionId,
+      accepted: false,
+      controlOutcome: "unknown",
+      recovery: "orphaned-claude-command",
+    });
+    expect(readControlReceipt(data, receipt)).toMatchObject({
+      status: "unknown",
+      ack: { nativeMessageId: null },
+    });
+  });
+
   it.each([
     ["terminal input", terminal, [enqueue, remove], []],
     ["managed SDK input", managed, [enqueue], [remove]],
@@ -137,6 +212,7 @@ describe("Claude queued user messages in persisted history", () => {
     expect(claudeWorkerHistoryTurns(file, sessionId)).toEqual([
       {
         turnId: `claude-history:${id(6)}`,
+        taskTurnId: id(1),
         outcome: "completed",
         startedAt: row(1).timestamp,
         endedAt: row(6).timestamp,

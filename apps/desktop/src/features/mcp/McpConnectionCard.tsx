@@ -52,7 +52,7 @@ export function McpConnectionCard({
   servicesRevision: string;
   onManageWorkspaces: () => void;
 }) {
-  const { tr, localizeMessage, formatDateTime } = useI18n();
+  const { tr, localizeMessage, localizeError, formatDateTime } = useI18n();
   const [workspaceId, setWorkspaceId] = useState(workspaces[0]?.id ?? "");
   const [targetAgent, setTargetAgent] = useState<AgentKind>("codex");
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId);
@@ -303,7 +303,7 @@ export function McpConnectionCard({
                 role="alert"
                 className="grid justify-items-start gap-2 text-sm text-destructive-text"
               >
-                <p>{localizeMessage(infoError)}</p>
+                <p>{localizeError(infoError, "errors.generic")}</p>
                 <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>
                   {tr("mcp.connection.retry")}
                 </Button>

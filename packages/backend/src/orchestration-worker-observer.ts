@@ -6,15 +6,24 @@ export function workerObserver(
   orchestration: () => OrchestrationService | undefined,
 ): WorkerObserver {
   return {
-    taskStarted: (sessionId, requestId) => {
+    taskStarted: (sessionId, requestId, turnId, updateTitle) => {
       preserveWorkerOutcome(() => {
         const current = orchestration();
-        if (current?.registry.taskStarted(sessionId, requestId)) current.delegationChanged();
+        if (current?.registry.taskStarted(sessionId, requestId, turnId, updateTitle))
+          current.delegationChanged();
       });
     },
-    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText) => {
+    turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText, ...evidence) => {
       void orchestration()
-        ?.laneTurnEnded(sessionId, turnId, outcome, durationMs, historyTurnId, replyText)
+        ?.laneTurnEnded(
+          sessionId,
+          turnId,
+          outcome,
+          durationMs,
+          historyTurnId,
+          replyText,
+          ...evidence,
+        )
         .catch(() => undefined);
     },
     waiting: (sessionId, turnId, status) => {
@@ -22,9 +31,11 @@ export function workerObserver(
         ?.laneWaiting(sessionId, turnId, status)
         .catch(() => undefined);
     },
-    controlled: (sessionId, operation) => {
+    controlled: (sessionId, operation, nativeDispatched) => {
       try {
-        orchestration()?.laneControlled(sessionId, operation);
+        const service = orchestration();
+        if (nativeDispatched) service?.laneControlled(sessionId, operation, true);
+        else service?.laneControlled(sessionId, operation);
       } catch {
         // The person's control has its own result, independent of delegation.
       }

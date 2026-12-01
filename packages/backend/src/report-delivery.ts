@@ -185,6 +185,40 @@ export function nextReportOfferAt(
 
 const MAX_REPORT_BYTES = 16_000;
 
+function fitsReportBatch(first: string, second: string): boolean {
+  return Buffer.byteLength(first) + Buffer.byteLength(second) + 2 <= MAX_REPORT_BYTES;
+}
+
+/** Reduce oldest eligible batches first. Batches without parts and oversized pairs stay separate. */
+export function compactHeldReports(lead: Lead, targetBatches: number): void {
+  const source = lead.pendingReportParts;
+  let excess = lead.pendingReports.length - targetBatches;
+  if (!source || excess <= 0) return;
+  const texts: string[] = [];
+  const parts: Array<ReportPart[] | null> = [];
+  for (const [index, text] of lead.pendingReports.entries()) {
+    const current = source[index] ?? null;
+    const last = parts.at(-1);
+    const previous = texts.at(-1);
+    if (
+      excess > 0 &&
+      previous !== undefined &&
+      last?.length &&
+      current?.length &&
+      fitsReportBatch(previous, text)
+    ) {
+      texts[texts.length - 1] = previous + "\n\n" + text;
+      parts[parts.length - 1] = [...last, ...current];
+      excess--;
+    } else {
+      texts.push(text);
+      parts.push(current);
+    }
+  }
+  lead.pendingReports = texts;
+  lead.pendingReportParts = parts;
+}
+
 /** Keep a combined report within the message limit, even with several long Worker replies. */
 function joinReports(reports: string[], urgent: (index: number) => boolean = () => false): string {
   const full = reports.join("\n\n");
@@ -232,11 +266,7 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
   for (const delivery of takeHeldReports(lead)) {
     const { text } = delivery;
     const eligible = enabled(delivery);
-    if (
-      eligible &&
-      waiting &&
-      Buffer.byteLength(waiting.text) + Buffer.byteLength(text) + 2 <= MAX_REPORT_BYTES
-    ) {
+    if (eligible && waiting && fitsReportBatch(waiting.text, text)) {
       waiting.parts = [
         ...(waiting.parts ?? [reportPart(waiting)]),
         ...(delivery.parts ?? [reportPart(delivery)]),
@@ -295,7 +325,7 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
       !entry.quitLaneId &&
       canMerge(last) &&
       canMerge(entry) &&
-      Buffer.byteLength(last.text) + Buffer.byteLength(entry.text) + 2 <= MAX_REPORT_BYTES
+      fitsReportBatch(last.text, entry.text)
     ) {
       last.parts = [...(last.parts ?? [reportPart(last)]), ...(entry.parts ?? [reportPart(entry)])];
       last.text += `\n\n${entry.text}`;
@@ -321,4 +351,23 @@ function deliveryOf(part: ReportPart, reportId: string = randomUUID()): ReportDe
     sourceLaneIds: part.sourceLaneIds,
     parts: [part],
   };
+}
+
+export function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): number {
+  // Count only batches with proven sources. Older records may have no attribution.
+  const visibleParts = (parts?: readonly ReportPart[] | null) =>
+    !!parts?.length &&
+    parts.every(
+      ({ sourceLaneIds }) =>
+        !!sourceLaneIds?.length && sourceLaneIds.every((id) => laneIds.has(id)),
+    );
+  const held = lead.pendingReports.filter((_, index) =>
+    visibleParts(lead.pendingReportParts?.[index]),
+  ).length;
+  const queued = (lead.reportDeliveries ?? []).filter(({ quitLaneId, sourceLaneIds, parts }) => {
+    const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
+    if (!sources.every((id) => laneIds.has(id))) return false;
+    return parts?.length ? visibleParts(parts) : sources.length > 0;
+  }).length;
+  return held + queued;
 }

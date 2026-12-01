@@ -127,6 +127,54 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("responsive composer behavior", () => {
+  it("keeps a running DSH preset writable after a fresh host settings read", async () => {
+    state.locale = "en-US";
+    state.t = dictionaries["en-US"];
+    state.current = { ...state.current!, agent: "deepseek-harness" };
+    state.live = {
+      ...state.live!,
+      executionMode: "dsh-follower",
+      status: "running",
+      turnId: "turn",
+    };
+    state.capabilities!.features = {
+      settings: { available: true },
+      "settings-state": { available: true },
+    };
+    const preset = settings();
+    preset.current.policyId = "workspace-write";
+    preset.writable.model = { available: false, reason: "session-busy" };
+    preset.writable.effort = { available: false, reason: "session-busy" };
+    preset.writable.policy = { available: true };
+    preset.options.policies = [
+      { id: "read-only", name: "Read Only" },
+      { id: "workspace-write", name: "Workspace Write" },
+    ];
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(preset);
+    const view = render(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: /Execution policy: Workspace Write/ })).toBeEnabled();
+
+    vi.mocked(state.client.sessionSettings).mockResolvedValue({
+      ...preset,
+      revision: 2,
+      current: { ...preset.current, policyId: "read-only" },
+    });
+    state.live = { ...state.live, revision: 2 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /Test Model/ })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ }));
+    await userEvent.click(
+      within(screen.getByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
+    );
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+      policyId: "workspace-write",
+    });
+  });
+
   it("locks model and permission controls during a turn, then uses each field grant when idle", async () => {
     state.locale = "en-US";
     state.t = dictionaries["en-US"];
@@ -169,6 +217,35 @@ describe("responsive composer behavior", () => {
     });
   });
 
+  it.each([true, false])(
+    "keeps user send available without a quota banner (scheduled: %s)",
+    async (scheduled) => {
+      state.message = "Continue with this message";
+      state.live = {
+        ...state.live!,
+        executionMode: "codex-managed",
+        usageLimit: {
+          agent: "codex",
+          kind: "five-hour",
+          scope: null,
+          resetsAt: 7_200_000,
+          continueAt: scheduled ? 7_200_000 : null,
+          manual: scheduled ? null : "off",
+          message: "native limit details",
+          autoContinues: 0,
+        },
+      };
+      render(<SessionComposer />);
+      expect(screen.queryByText("native limit details")).not.toBeInTheDocument();
+      expect(screen.queryByText(/不自动继续|重置后自动继续/)).not.toBeInTheDocument();
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(send).toBeEnabled();
+      fireEvent.click(send);
+      await waitFor(() => expect(state.control).toHaveBeenCalledTimes(1));
+      expect(state.runSessionAction).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["zh-CN", "电脑上的 AgentKib 尚未开启执行控制。"],
     ["zh-Hant", "電腦上的 AgentKib 尚未啟用執行控制。"],
@@ -184,8 +261,9 @@ describe("responsive composer behavior", () => {
       state.controlReady = false;
       state.message = "Keep this draft";
       render(<SessionComposer />);
-      expect(await screen.findByText(notice)).toBeVisible();
-      const send = screen.getByRole("button", { name: state.t.send });
+      // Nothing to do here: no floating reason, the controls are disabled (U16).
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(screen.queryByText(notice)).toBeNull();
       expect(send).toBeDisabled();
       fireEvent.click(send);
       expect(state.control).not.toHaveBeenCalled();
@@ -217,8 +295,8 @@ describe("responsive composer behavior", () => {
       state.message = "Keep this draft";
       render(<SessionComposer />);
 
-      expect(await screen.findByText(reason)).toBeVisible();
-      const send = screen.getByRole("button", { name: state.t.send });
+      const send = await screen.findByRole("button", { name: state.t.send });
+      expect(screen.queryByText(reason)).toBeNull();
       expect(send).toBeDisabled();
       fireEvent.click(send);
       expect(state.control).not.toHaveBeenCalled();
@@ -253,32 +331,33 @@ describe("responsive composer behavior", () => {
       );
     },
   );
-  it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
-    "keeps confirmation feedback outside the model panel after a local settings intent in %s",
-    async (locale) => {
-      state.locale = locale;
-      state.t = dictionaries[locale];
-      vi.mocked(state.client.sessionSettings).mockResolvedValue({
-        ...settings(),
-        applicationStatus: "unknown",
-      });
-      const view = render(<SessionComposer />);
-      const model = await screen.findByRole("button", { name: /Test Model/ });
-      fireEvent.click(model);
-      const panel = await screen.findByRole("dialog");
-      const unknown = composerLayoutCopy[locale].settingsUnknown;
-      expect(screen.queryByText(unknown)).not.toBeInTheDocument();
-      state = { ...state, settingsChangedHere: true };
-      view.rerender(<SessionComposer />);
-      expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
-      expect(
-        within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
-      ).toBeEnabled();
-      fireEvent.click(model);
-      expect(await screen.findByText(unknown)).toBeVisible();
-      expect(state.runSessionAction).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    ["zh-CN", "结果未确认"],
+    ["zh-Hant", "結果未確認"],
+    ["en-US", "Outcome unconfirmed"],
+    ["ja-JP", "結果未確認"],
+  ] as const)("keeps an unknown model result quiet in %s", async (locale, unknown) => {
+    state.locale = locale;
+    state.t = dictionaries[locale];
+    vi.mocked(state.client.sessionSettings).mockResolvedValue({
+      ...settings(),
+      applicationStatus: "unknown",
+    });
+    const view = render(<SessionComposer />);
+    const model = await screen.findByRole("button", { name: /Test Model/ });
+    fireEvent.click(model);
+    const panel = await screen.findByRole("dialog");
+    expect(screen.queryByText(unknown)).not.toBeInTheDocument();
+    state = { ...state, settingsChangedHere: true };
+    view.rerender(<SessionComposer />);
+    expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
+    expect(
+      within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
+    ).toBeEnabled();
+    fireEvent.click(model);
+    expect(screen.queryByText(unknown)).not.toBeInTheDocument();
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+  });
   it.each([
     ["zh-CN", "当前模型不在运行 AgentKib 的电脑已验证的模型列表中", "更改模型"],
     ["zh-Hant", "目前模型不在執行 AgentKib 的電腦已驗證的模型清單中", "變更模型"],
@@ -496,13 +575,13 @@ describe("responsive composer behavior", () => {
     expect(screen.queryByText(composerLayoutCopy["zh-CN"].permission)).not.toBeInTheDocument();
     state = { ...state, online: false, canSend: false };
     view.rerender(<SessionComposer />);
-    expect(screen.getByRole("status")).not.toBeEmptyDOMElement();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(state.control).not.toHaveBeenCalled();
   });
   it.each([
     ["unverified-installation", dictionaries["zh-CN"].unverifiedInstallation],
     ["open-in-original-client", dictionaries["zh-CN"].openOriginalClient],
-  ])("shows actionable %s advice beside the disabled composer", async (reason, expected) => {
+  ])("keeps %s off the composer and leaves it disabled", async (reason, expected) => {
     state = {
       ...state,
       canSend: false,
@@ -511,7 +590,7 @@ describe("responsive composer behavior", () => {
     };
     render(<SessionComposer />);
     await screen.findByRole("button", { name: /Test Model/ });
-    expect(screen.getByRole("status")).toHaveTextContent(expected);
+    expect(screen.queryByText(expected)).toBeNull();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(state.control).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
@@ -965,6 +1044,25 @@ describe("idle conversation revision calibration", () => {
     expect(state.client.codexContextOptions).toHaveBeenCalledOnce();
   });
 
+  it("retries the failed first settings read on another observation of the same revision", async () => {
+    vi.mocked(state.client.sessionSettings).mockRejectedValueOnce(new Error("unavailable"));
+    const view = render(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: /Test Model/ })).not.toBeInTheDocument();
+
+    state = { ...state, settingsObservation: 1 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /Test Model/ })).toBeVisible();
+
+    state = { ...state, settingsObservation: 2 };
+    view.rerender(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+  });
+
   it("retains settings after a failed calibration without retrying until another idle event", async () => {
     const view = render(<SessionComposer />);
     fireEvent.click(await screen.findByRole("button", { name: /Test Model/ }));
@@ -1145,7 +1243,7 @@ describe("idle conversation revision calibration", () => {
 
     const view = render(<SessionComposer />);
 
-    expect(screen.getByText(composerLayoutCopy["zh-CN"].settingsUnknown)).toBeVisible();
+    expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: composerLayoutCopy["zh-CN"].reloadDraft }),
     ).not.toBeInTheDocument();

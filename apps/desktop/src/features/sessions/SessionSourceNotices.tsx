@@ -324,15 +324,9 @@ export function SessionDirectoryNotices() {
     ...[...groupedIssues.values()].map((item) => item.action),
     ...(catalogFailure ? [catalogFailure.action] : []),
   ];
-  const actionKind: ReasonCodeActionKind = hasRetryableOtherErrors
-    ? "retry"
-    : incompleteWithoutDetails
-      ? "refresh"
-      : issueActions.some((item) => item === "retry")
-        ? "retry"
-        : issueActions.some((item) => item === "refresh")
-          ? "refresh"
-          : "none";
+  // An incomplete read fills in by itself (U49): only a failed read offers 重试.
+  const actionKind: ReasonCodeActionKind =
+    hasRetryableOtherErrors || issueActions.some((item) => item === "retry") ? "retry" : "none";
   const singleIssuePhrase =
     !hasOtherErrors && groupedIssues.size === 1 ? [...groupedIssues.values()][0].phrase : undefined;
   const directorySummary = catalogSummary

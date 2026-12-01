@@ -104,14 +104,14 @@ describe("handoff-aware session presentation", () => {
     state.capabilities!.sessionId = state.selected;
     state.notice = "uncertain";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Outcome unconfirmed",
-      tone: "warning",
+      label: "",
+      tone: "muted",
     });
     state.notice = undefined;
     state.live!.status = "outcome-unknown";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Outcome unconfirmed",
-      tone: "warning",
+      label: "",
+      tone: "muted",
     });
   });
   it("does not require management permission to send to an automatically continued Codex session", () => {
@@ -395,8 +395,8 @@ describe("handoff-aware session presentation", () => {
     expect(sessionDisplayState(state)).toMatchObject({ label: "Verifying state" });
     state.notice = "uncertain";
     expect(sessionDisplayState(state)).toMatchObject({
-      label: "Outcome unconfirmed",
-      tone: "warning",
+      label: "",
+      tone: "muted",
     });
   });
   it.each([

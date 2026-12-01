@@ -112,12 +112,11 @@ export type RemoteTlsListener = {
 
 /** Load or create the long-lived P-256 identity shared with the native mTLS implementation. */
 export function loadRemoteTlsIdentity(dataDirectory: string): RemoteTlsIdentity {
-  const directory = path.join(dataDirectory, "remote");
-  ensurePrivateDirectory(directory);
+  const directory = prepareRemoteDirectory(dataDirectory);
   const file = path.join(directory, "identity.json");
   let value: StoredIdentity;
-  if (existsSync(file)) {
-    const metadata = lstatSync(file);
+  const metadata = lstatSync(file, { throwIfNoEntry: false });
+  if (metadata) {
     if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size >= IDENTITY_LIMIT)
       throw new Error("invalid-remote-identity");
     restrictRemotePath(file);
@@ -444,18 +443,19 @@ function createSelfSignedCertificate(key: KeyObject, subjectPublicKeyInfo: Buffe
   return sequence([tbs, algorithm, derValue(0x03, Buffer.concat([Buffer.from([0]), signature]))]);
 }
 
-function ensurePrivateDirectory(directory: string): void {
-  const parent = path.dirname(directory);
-  if (existsSync(parent) && lstatSync(parent).isSymbolicLink())
+export function prepareRemoteDirectory(dataDirectory: string): string {
+  const directory = path.join(dataDirectory, "remote");
+  if (lstatSync(dataDirectory, { throwIfNoEntry: false })?.isSymbolicLink())
     throw new Error("remote-identity-parent-symlink");
-  if (existsSync(directory)) {
-    const metadata = lstatSync(directory);
+  const metadata = lstatSync(directory, { throwIfNoEntry: false });
+  if (metadata) {
     if (metadata.isSymbolicLink() || !metadata.isDirectory())
       throw new Error("invalid-remote-identity-directory");
   } else {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   }
   restrictRemotePath(directory, true);
+  return directory;
 }
 
 function writePrivateIdentity(file: string, identity: StoredIdentity): void {

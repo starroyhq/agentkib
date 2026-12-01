@@ -2066,7 +2066,7 @@ export class ClaudeManagedReadOwner {
             isClaudeCommandRefusal(reason) || isExplainedClaudeSettingsError(reason)
               ? reason
               : "control-preflight-rejected",
-          ...(value.operation === "queue-add" &&
+          ...((value.operation === "queue-add" || value.operation === "settings") &&
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
           ...(error instanceof ClaudeUndispatchedError &&
             reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),

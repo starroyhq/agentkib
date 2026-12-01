@@ -89,6 +89,7 @@ import {
   projectQueueActionAck,
   refusedReceiptReason,
   queueActionRefusal,
+  settingsActionRefusal,
   stopRefusal,
   validateSessionActionSnapshot,
   type SessionActionSnapshot,
@@ -4530,13 +4531,16 @@ export class WebAccessService {
         return { ack: prior.ack };
       }
       control.priorUncertain = prior.status !== REMOTE_CONTROL_OUTCOMES.notDispatched;
+      const reason = refusedReceiptReason(prior, requestId, sessionId);
+      const settingsRefusal = settingsActionRefusal(operation, reason);
+      if (settingsRefusal) throw settingsRefusal;
       throw new HttpError(
         409,
         control.priorUncertain
           ? REMOTE_ERROR_CODES.outcomeUnknown
           : REMOTE_ERROR_CODES.controlPreflightRejected,
         undefined,
-        refusedReceiptReason(prior, requestId, sessionId),
+        reason,
       );
     }
     if (body.historyReferences !== undefined || prior?.historyInputHash)
@@ -5023,6 +5027,9 @@ export class WebAccessService {
         if (dispatch.newlyPinnedDevice)
           await this.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
         if (queueRefusal) throw queueRefusal;
+        const settingsRefusal =
+          result.completed === false ? settingsActionRefusal(operation, reason) : undefined;
+        if (settingsRefusal) throw settingsRefusal;
         throw new HttpError(409, refusal ?? continuationPreflightReason(reason));
       }
       throw new HttpError(

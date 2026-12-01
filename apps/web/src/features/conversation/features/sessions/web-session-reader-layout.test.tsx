@@ -146,6 +146,69 @@ it("says the connection is lost in Slot A after two seconds and clears on return
   }
 });
 
+it("keeps a paused delegation's resume and failure per session, and shows only the lost connection when both apply", async () => {
+  const paused = { role: "lead", workers: 1, paused: true } as const;
+  let fail!: (error: Error) => void;
+  const manageProjectAgent = vi.fn(
+    () =>
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+  );
+  const base = {
+    ...state,
+    access: {
+      ...state.access!,
+      device: { id: "browser", name: "Browser", accessMode: "full", manage: true },
+    },
+    client: { manageProjectAgent },
+    refresh: vi.fn(async () => undefined),
+  } as unknown as Session;
+  const select = (id: string) =>
+    ({
+      ...base,
+      selected: id,
+      current: { id, agent: "codex", orchestration: paused },
+      live: { ...state.live!, sessionId: id },
+    }) as unknown as Session;
+  state = select("a");
+  const view = reader();
+  const resume = () => screen.getByRole("button", { name: /Resume delegation|恢复委派/ });
+  fireEvent.click(resume());
+  expect(manageProjectAgent).toHaveBeenCalledWith({ sessionId: "a", operation: "resume" });
+
+  // A's request is still in flight: B's resume is not busy.
+  state = select("b");
+  view.update();
+  expect(resume()).toBeEnabled();
+
+  const slotText = () =>
+    view.container.querySelector('[data-session-status-slot="A"]')?.textContent ?? "";
+  const bText = slotText();
+  await act(async () => fail(new Error("refused")));
+  // A's failure does not show on B.
+  expect(slotText()).toBe(bText);
+  state = select("a");
+  view.update();
+  expect(resume()).toBeEnabled();
+  // Back on A, the failure belongs to A: the slot says more than B's.
+  expect(slotText().length).toBeGreaterThan(bText.length);
+
+  // A lost connection outranks the paused delegation in Slot A.
+  vi.useFakeTimers();
+  try {
+    state = { ...select("a"), online: true } as Session;
+    view.update();
+    state = { ...select("a"), online: false } as Session;
+    view.update();
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.getByText(webLayoutCopy["en-US"].connectionLost)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Resume delegation|恢复委派/ })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("shows the return-to-bottom control on Web before new output arrives", () => {
   const view = reader();
   fireEvent.wheel(view.viewport, { deltaY: -200 });

@@ -367,6 +367,64 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     }
   });
 
+  it("reconnects Codex follow once per 15 seconds across re-renders and never overlaps a slow read", async () => {
+    const codexLive = baseLive({
+      executionMode: "codex-managed",
+      status: "idle",
+      sendEnabled: false,
+      stopEnabled: false,
+      reason: "codex-desktop-ipc-unavailable",
+      ownershipReason: "codex-owner-busy",
+    });
+    const codexCaps = baseCaps({
+      executionMode: "codex-managed",
+      reason: "codex-desktop-ipc-unavailable",
+      features: {
+        send: { available: false, reason: "codex-desktop-ipc-unavailable" },
+        stop: { available: false, reason: "codex-desktop-ipc-unavailable" },
+      },
+    });
+    let finish!: () => void;
+    const refresh = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.useFakeTimers();
+    try {
+      const slot = () => (
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={codexLive}
+          capabilities={codexCaps}
+          client={{} as unknown as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          // A new function on every render, as the real page passes.
+          refresh={() => refresh()}
+        />
+      );
+      const view = render(slot());
+      for (let second = 0; second < 15; second++) {
+        await act(async () => vi.advanceTimersByTime(1000));
+        view.rerender(slot());
+      }
+      expect(refresh).toHaveBeenCalledOnce();
+      // The read hangs for 40 seconds: no new read meanwhile.
+      await act(async () => vi.advanceTimersByTime(40_000));
+      expect(refresh).toHaveBeenCalledOnce();
+      await act(async () => finish());
+      await act(async () => vi.advanceTimersByTime(15_000));
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("supports multiple actions in Slot B ready for dual escape hatches without rendering handback", () => {
     const endProcess = vi.fn();
     const forkContinue = vi.fn();

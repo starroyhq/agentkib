@@ -195,16 +195,35 @@ export function SessionUnavailableSlot({
     };
   }, []);
 
-  // Codex follow reconnects by itself instead of offering 刷新 (U49).
+  // Codex follow reconnects by itself instead of offering 刷新 (U49). The timer only follows
+  // followApproved; the latest refresh comes from a ref so re-renders do not restart it.
   const followApproved = codexUnavailable && access.status === "approved";
+  const latestRefresh = useRef(refresh);
+  latestRefresh.current = refresh;
+  const followReading = useRef(false);
   useEffect(() => {
     if (!followApproved) return;
-    const timer = setInterval(() => {
-      if (pendingRefresh.current) return;
-      void refresh().catch(() => undefined);
-    }, 15_000);
-    return () => clearInterval(timer);
-  }, [followApproved, refresh]);
+    const read = () => {
+      // One read at a time, and none while the page is not visible.
+      if (followReading.current || document.visibilityState === "hidden") return;
+      followReading.current = true;
+      void latestRefresh
+        .current()
+        .catch(() => undefined)
+        .finally(() => {
+          followReading.current = false;
+        });
+    };
+    const timer = window.setInterval(read, 15_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") read();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [followApproved]);
 
   const writerRecovery = (pausedQueue?: ClaudePausedQueueStatus) => (
     <ClaudeSessionReconcile

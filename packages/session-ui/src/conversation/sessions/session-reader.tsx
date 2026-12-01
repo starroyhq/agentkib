@@ -22,7 +22,11 @@ import {
   noticeHandledExternally,
 } from "../../session-detail-composer";
 import { useDelayedBusy } from "../../delayed-busy";
-import { SessionDetailHeader } from "../../session-detail-header";
+import {
+  DelegationPausedSlot,
+  isDelegationPaused,
+  SessionDetailHeader,
+} from "../../session-detail-header";
 import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
@@ -209,8 +213,10 @@ export function SessionReader({
       ? selectedLive?.turnStartError
       : null;
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
-  const [resumingDelegation, setResumingDelegation] = useState(false);
-  const [delegationFailure, setDelegationFailure] = useState<string>();
+  // Kept per session: another session never shows this one's failure or busy resume.
+  const [delegationStates, setDelegationStates] = useState<
+    Readonly<Record<string, { busy: boolean; failure?: string }>>
+  >({});
   // A lost connection to the computer, after this page had it: Slot A says so until it returns.
   const wasOnline = useRef(false);
   if (online) wasOnline.current = true;
@@ -219,18 +225,23 @@ export function SessionReader({
   // The same operation as the Project Agent panel's resume; the host checks the device.
   const mayResumeDelegation =
     kind === "desktop" || (access.device?.accessMode === "full" && access.device?.manage === true);
+  const delegationState = delegationStates[selected] ?? { busy: false };
   const resumeDelegation = () => {
-    if (resumingDelegation) return;
-    setResumingDelegation(true);
-    setDelegationFailure(undefined);
-    void client
-      .manageProjectAgent({ sessionId: selected, operation: "resume" })
-      .then(
-        () => session.refresh(true, true),
-        (error: unknown) => setDelegationFailure(extractProjectAgentFailure(error, locale).phrase),
-      )
-      .finally(() => setResumingDelegation(false));
+    const target = selected;
+    if (delegationStates[target]?.busy) return;
+    const update = (next: { busy: boolean; failure?: string }) =>
+      setDelegationStates((states) => ({ ...states, [target]: next }));
+    update({ busy: true });
+    void client.manageProjectAgent({ sessionId: target, operation: "resume" }).then(
+      () => {
+        update({ busy: false });
+        return session.refresh(true, true);
+      },
+      (error: unknown) =>
+        update({ busy: false, failure: extractProjectAgentFailure(error, locale).phrase }),
+    );
   };
+  const delegationPaused = isDelegationPaused(current);
   const composerSurface = sessionComposerSurface(current, access);
   const writeLockLabel = claudeComposerWriteLock(
     selected,
@@ -358,7 +369,8 @@ export function SessionReader({
           />
         }
         statusBar={
-          connectionLost && (
+          // One Slot A at a time: a lost connection outranks a paused delegation.
+          connectionLost ? (
             <SessionStatusSlot
               slot="A"
               tone="amber"
@@ -367,7 +379,16 @@ export function SessionReader({
               className="mx-auto w-full max-w-3xl"
               label={webLayoutCopy[locale].connectionLost}
             />
-          )
+          ) : delegationPaused ? (
+            <DelegationPausedSlot
+              locale={locale}
+              delegation={{
+                onResume: mayResumeDelegation ? resumeDelegation : undefined,
+                busy: delegationState.busy,
+                failure: delegationState.failure,
+              }}
+            />
+          ) : undefined
         }
         beforeTranscript={
           <SessionDetailHeader
@@ -377,11 +398,7 @@ export function SessionReader({
             sourceTitle={session.sourceTitle}
             banner={inlineBanner}
             executionMode={selectedLive?.executionMode}
-            delegation={{
-              onResume: mayResumeDelegation ? resumeDelegation : undefined,
-              busy: resumingDelegation,
-              failure: delegationFailure,
-            }}
+            delegationInStatusBar
           />
         }
         composer={

@@ -452,7 +452,11 @@ export {
 export { sessionTurnStatus } from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
-export { SessionDetailHeader } from "./session-detail-header";
+export {
+  DelegationPausedSlot,
+  isDelegationPaused,
+  SessionDetailHeader,
+} from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
   sessionControlRefusalReason,

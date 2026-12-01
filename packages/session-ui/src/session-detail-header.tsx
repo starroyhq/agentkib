@@ -15,6 +15,43 @@ export type SessionDelegationResume = {
   failure?: string;
 };
 
+/** Whether this session is a Project Agent whose delegation is paused and not recovering. */
+export function isDelegationPaused(session?: ConversationSessionSummary): boolean {
+  const orchestration = session?.orchestration;
+  return (
+    orchestration?.role === "lead" && orchestration.paused && orchestration.recovering !== true
+  );
+}
+
+/** Slot A 委派已暂停 with 恢复委派; the page puts it in its fixed status bar. */
+export function DelegationPausedSlot({
+  locale,
+  delegation,
+}: {
+  locale: ComposerModelLocale;
+  delegation: SessionDelegationResume;
+}) {
+  return (
+    <SessionStatusSlot
+      slot="A"
+      tone="amber"
+      className="mx-auto w-full max-w-3xl"
+      label={catalogCopy[locale].delegationPaused}
+      scope={delegation.failure}
+      actions={[
+        {
+          id: "delegation-resume",
+          label: projectAgentCopy(locale).resume,
+          variant: "primary",
+          busy: delegation.busy,
+          disabled: !delegation.onResume || delegation.busy,
+          onClick: () => delegation.onResume?.(),
+        },
+      ]}
+    />
+  );
+}
+
 export function SessionDetailHeader({
   session,
   locale,
@@ -22,7 +59,7 @@ export function SessionDetailHeader({
   sourceTitle,
   banner,
   executionMode,
-  delegation,
+  delegationInStatusBar = false,
 }: {
   session?: ConversationSessionSummary;
   locale: ComposerModelLocale;
@@ -30,11 +67,11 @@ export function SessionDetailHeader({
   sourceTitle: (id: string) => string;
   banner?: { title: string; body: string };
   executionMode?: Live["executionMode"];
-  delegation?: SessionDelegationResume;
+  /** The paused delegation is already said in the page's status bar. */
+  delegationInStatusBar?: boolean;
 }) {
   const orchestration = session?.orchestration;
-  const paused =
-    orchestration?.role === "lead" && orchestration.paused && orchestration.recovering !== true;
+  const paused = isDelegationPaused(session);
   const leadTitle = orchestration?.role === "worker" ? sourceTitle(orchestration.leadId) : null;
   return (
     <>
@@ -49,26 +86,7 @@ export function SessionDetailHeader({
           {catalogCopy[locale].fork} {forkTitle}
         </p>
       )}
-      {paused && delegation && (
-        <SessionStatusSlot
-          slot="A"
-          tone="amber"
-          className="mx-auto mb-4 w-full max-w-3xl"
-          label={catalogCopy[locale].delegationPaused}
-          scope={delegation.failure}
-          actions={[
-            {
-              id: "delegation-resume",
-              label: projectAgentCopy(locale).resume,
-              variant: "primary",
-              busy: delegation.busy,
-              disabled: !delegation.onResume || delegation.busy,
-              onClick: () => delegation.onResume?.(),
-            },
-          ]}
-        />
-      )}
-      {orchestration && !(paused && delegation) && (
+      {orchestration && !(paused && delegationInStatusBar) && (
         <OrchestrationNote
           orchestration={orchestration}
           leadTitle={

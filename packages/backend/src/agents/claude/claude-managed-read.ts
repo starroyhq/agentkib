@@ -3456,7 +3456,11 @@ export class ClaudeManagedReadOwner {
               settingsProof.settings.permissionMode,
             );
           publishClaudeLive(this.#publishConversationEvent, id, () => live);
-          this.#publishConversationEvent?.(id, "invalidate", { domains: ["capabilities"] });
+          try {
+            this.#publishConversationEvent?.(id, "invalidate", { domains: ["capabilities"] });
+          } catch {
+            // The accepted takeover already committed.
+          }
         }
         return accepted;
       } catch (error) {
@@ -5329,8 +5333,11 @@ export class ClaudeManagedReadOwner {
     try {
       const released = await this.#live(id, false);
       const record = this.#load(id);
-      if (record && this.#isSessionBridged(record, true)) return;
-      this.#publishConversationEvent?.(id, "state", { permission: { mode: null } }, released);
+      if (!record?.released || this.#isSessionBridged(record, true)) return;
+      publishClaudeLive(this.#publishConversationEvent, id, () => ({
+        ...released,
+        permission: { mode: null },
+      }));
     } catch {
       /* The release already committed; nothing to roll back. */
     }

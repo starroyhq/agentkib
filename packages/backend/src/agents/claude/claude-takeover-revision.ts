@@ -80,6 +80,8 @@ export class ClaudeTakeoverRevision {
     if (
       !grant ||
       grant.deviceId !== request.deviceId ||
+      !object(live.execution) ||
+      live.execution.owner !== "agentkib" ||
       grant.from !== request.expectedRevision ||
       grant.expiresAt <= Date.now() ||
       grant.revision !== live.revision ||

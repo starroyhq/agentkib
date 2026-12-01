@@ -4752,8 +4752,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             .map((row) => row.message.content),
         ).toEqual(["uncertain"]);
         expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
-          paused: false,
-          requiresResume: false,
+          paused: true,
+          requiresResume: true,
           data: [
             { id: uncertain.body.queuedSubmission.id, status: "unknown" },
             { id: waiting.body.queuedSubmission.id, status: "pending" },

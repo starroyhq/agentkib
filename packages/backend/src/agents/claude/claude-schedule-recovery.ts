@@ -157,6 +157,7 @@ export function claudeScheduleView(state: ClaudeHostState, released = false): Se
     state.queueResumeRequired === true ||
     reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown");
+  // A stored pause without a reason has no automatic recovery path.
   const rechecksAutomatically =
     reason !== null &&
     (scheduleRecheckReasons.includes(reason) ||
@@ -166,9 +167,7 @@ export function claudeScheduleView(state: ClaudeHostState, released = false): Se
     !released &&
     reason !== "released" &&
     (receiptNeedsAttention ||
-      (state.paused &&
-        state.work.some(active) &&
-        (requiresResume || (reason !== null && !rechecksAutomatically))));
+      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
   return {
     paused,
     reason: paused ? reason : null,

@@ -6,7 +6,14 @@ import { webRecoveryCopy } from "./web-recovery-copy";
 import { webSettingsCopy } from "./web-settings-copy";
 
 type Locale = keyof typeof webRecoveryCopy;
-type RecoveryAction = "reload" | "settings" | "account" | "restart" | "generate-code" | "retry";
+type RecoveryAction =
+  | "reload"
+  | "settings"
+  | "account"
+  | "restart"
+  | "generate-code"
+  | "retry"
+  | "none";
 type RecoveryReason =
   | keyof (typeof webRecoveryCopy)["en-US"]["reasons"]
   | "port"
@@ -41,7 +48,7 @@ const recoveries: Record<WebAdminReason, [RecoveryReason, RecoveryAction]> = {
   web_state_save_failed: ["save", "settings"],
   web_start_failed: ["start", "settings"],
   lan_address_unavailable: ["addressLost", "settings"],
-  invalid_saved_configuration: ["savedConfigurationInvalid", "settings"],
+  invalid_saved_configuration: ["savedConfigurationInvalid", "none"],
   web_server_error: ["serverInterrupted", "restart"],
   account_login_required: ["loginRequired", "account"],
   account_claim_pending: ["claimPending", "account"],

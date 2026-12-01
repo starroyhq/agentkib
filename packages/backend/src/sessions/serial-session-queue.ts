@@ -132,7 +132,7 @@ export class SerialSessionQueue {
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
   ) {
-    this.#store = new ClaudeHostStateStore(dataDir, bootId);
+    this.#store = new ClaudeHostStateStore(dataDir, bootId, { requireQueueConfirmation: true });
   }
 
   #scope(sessionId: string): QueueScope | undefined {

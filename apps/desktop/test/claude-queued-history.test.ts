@@ -137,6 +137,7 @@ describe("Claude queued user messages in persisted history", () => {
     expect(claudeWorkerHistoryTurns(file, sessionId)).toEqual([
       {
         turnId: `claude-history:${id(6)}`,
+        taskTurnId: id(1),
         outcome: "completed",
         startedAt: row(1).timestamp,
         endedAt: row(6).timestamp,

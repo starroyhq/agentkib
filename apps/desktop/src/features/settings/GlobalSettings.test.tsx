@@ -277,8 +277,9 @@ describe("GlobalSettings diagnostics health", () => {
   ])("does not report healthy until both diagnostic datasets load", (statusProps) => {
     render(<GlobalSettings {...baseProps} {...statusProps} />);
 
+    // Still loading is neither healthy nor a problem.
     expect(screen.queryByText("Running normally")).toBeNull();
-    expect(screen.getByText("Needs attention")).toBeTruthy();
+    expect(screen.queryByText("Needs attention")).toBeNull();
   });
 
   it("reports healthy only when both datasets are available without issues", () => {
@@ -302,25 +303,33 @@ describe("GlobalSettings diagnostics health", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
-  it("reports attention when a supported provider is unavailable", () => {
-    render(
+  it("reports attention only when a supported provider reports a failure", () => {
+    const provider = {
+      agent: "codex" as const,
+      available: false,
+      quality: "incomplete" as const,
+      imported_events: 0,
+    };
+    const { rerender } = render(
+      <GlobalSettings
+        {...baseProps}
+        quotaStatus={quotaStatus}
+        insightsStatus={{ ...insightsStatus, providers: [provider] }}
+      />,
+    );
+    // A fresh install without that agent's data is healthy.
+    expect(screen.getByText("Running normally")).toBeTruthy();
+
+    rerender(
       <GlobalSettings
         {...baseProps}
         quotaStatus={quotaStatus}
         insightsStatus={{
           ...insightsStatus,
-          providers: [
-            {
-              agent: "codex",
-              available: false,
-              quality: "incomplete",
-              imported_events: 0,
-            },
-          ],
+          providers: [{ ...provider, error_key: "insights.providerReadFailed" }],
         }}
       />,
     );
-
     expect(screen.queryByText("Running normally")).toBeNull();
     expect(screen.getByText("Needs attention")).toBeTruthy();
   });
@@ -355,11 +364,12 @@ describe("GlobalSettings diagnostics health", () => {
     );
 
     expect(screen.getByRole("heading", { name: "Discovery sources" })).toBeTruthy();
-    expect(screen.getByText("OpenClaw · sessions")).toBeTruthy();
+    expect(screen.getByText("OpenClaw")).toBeTruthy();
+    expect(screen.queryByText(/· sessions/)).toBeNull();
     expect(screen.getByText("Partial")).toBeTruthy();
     expect(screen.getByText("/Users/example/.open-claw/very/deep/sessions.jsonl")).toBeTruthy();
     expect(screen.queryByText("source-read-failed")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /OpenClaw · sessions/ }));
+    fireEvent.click(screen.getByRole("button", { name: /OpenClaw/ }));
     expect(screen.getAllByText("/Users/example/.open-claw/very/deep/sessions.jsonl").length).toBe(
       2,
     );

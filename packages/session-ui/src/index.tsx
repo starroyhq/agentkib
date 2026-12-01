@@ -452,7 +452,11 @@ export {
 export { sessionTurnStatus } from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
-export { SessionDetailHeader } from "./session-detail-header";
+export {
+  DelegationPausedSlot,
+  isDelegationPaused,
+  SessionDetailHeader,
+} from "./session-detail-header";
 export { SessionDetailOperations } from "./session-detail-operations";
 export {
   sessionControlRefusalReason,
@@ -465,6 +469,7 @@ export {
   completedForkReceipt,
   dispatchSessionAction,
   readPendingControlReceipt,
+  reconcileControlReceipt,
   settingsNoticeGroup,
   verifySettingsWrite,
 } from "./session-control-receipts";
@@ -529,7 +534,7 @@ export {
   workerRolePresets,
   type WorkerRolePreset,
 } from "./worker-role-presets";
-export { usageLimitNotice, usageLimitTime, type UsageLimitNoticeInput } from "./usage-limit-copy";
+export { sessionTurnStatusLabel, usageLimitTime } from "./usage-limit-copy";
 
 export {
   ComposerModelPicker,

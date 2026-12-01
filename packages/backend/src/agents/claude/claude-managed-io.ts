@@ -10,6 +10,13 @@ export const MAX_LINE = 6 * MAX_TEXT + 1024 * 1024;
 export const object = (value: unknown): value is JsonObject =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+export function* todoWriteSteps(todos: unknown[]) {
+  for (const todo of todos) {
+    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
+    yield { text: record?.content, status: record?.status };
+  }
+}
+
 export type FinalizedClaudeTextBlock = {
   index: number;
   temporaryId: string;

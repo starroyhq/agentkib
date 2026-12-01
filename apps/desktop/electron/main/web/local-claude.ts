@@ -355,7 +355,11 @@ async function localClaudeRequestInner(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
   const replay = receipt.found === true && receipt.sessionId === sessionId;
-  if (!replay && live.revision !== input.expectedRevision) {
+  const olderManagedStop =
+    operation === "stop" &&
+    live.executionMode === "claude-managed" &&
+    Number(input.expectedRevision) < Number(live.revision);
+  if (!replay && !olderManagedStop && live.revision !== input.expectedRevision) {
     deps.expiredApproval?.(live, input);
     throw new Error("stale_state");
   }

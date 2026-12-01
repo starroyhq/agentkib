@@ -2,7 +2,7 @@ import type { Locale } from "@/features/conversation/i18n";
 
 const zh = {
   requesting: "正在请求连接…",
-  invalid_pairing_code: "配对码不正确、已过期或已使用。请在电脑上生成新码后重新输入。",
+  invalid_pairing_code: "配对码无效",
   device_limit: "已授权设备已达上限。请在电脑的远程访问设置中撤销不再使用的设备后重试。",
   pending_limit: "等待确认的设备请求过多。请先在电脑上处理或取消其他请求后重试。",
   rate_limited: "请求过于频繁，请稍后再试。",
@@ -16,7 +16,7 @@ export const pairingErrorCopy: Record<Locale, typeof zh> = {
   "zh-CN": zh,
   "zh-Hant": {
     requesting: "正在請求連線…",
-    invalid_pairing_code: "配對碼不正確、已過期或已使用。請在電腦上產生新碼後重新輸入。",
+    invalid_pairing_code: "配對碼無效",
     device_limit: "已授權裝置已達上限。請在電腦的遠端存取設定中撤銷不再使用的裝置後重試。",
     pending_limit: "等待確認的裝置請求過多。請先在電腦上處理或取消其他請求後重試。",
     rate_limited: "請求過於頻繁，請稍後再試。",
@@ -27,8 +27,7 @@ export const pairingErrorCopy: Record<Locale, typeof zh> = {
   },
   "en-US": {
     requesting: "Requesting connection…",
-    invalid_pairing_code:
-      "The pairing code is incorrect, expired or already used. Generate a new code on your computer and enter it again.",
+    invalid_pairing_code: "Invalid pairing code",
     device_limit:
       "The authorized device limit has been reached. Revoke an unused device in remote access settings on your computer, then retry.",
     pending_limit:
@@ -45,8 +44,7 @@ export const pairingErrorCopy: Record<Locale, typeof zh> = {
   },
   "ja-JP": {
     requesting: "接続をリクエスト中…",
-    invalid_pairing_code:
-      "ペアリングコードが正しくないか、有効期限切れ、または使用済みです。パソコンで新しいコードを発行して入力してください。",
+    invalid_pairing_code: "ペアリングコードが無効です",
     device_limit:
       "認証済みデバイスが上限に達しました。パソコンのリモートアクセス設定で使わないデバイスの認証を取り消してから再試行してください。",
     pending_limit:
@@ -63,22 +61,20 @@ export const pairingErrorCopy: Record<Locale, typeof zh> = {
 
 const accessCodeErrors: Record<Locale, { invalid_pairing_code: string; invalid_input: string }> = {
   "zh-CN": {
-    invalid_pairing_code: "授权码不正确、已过期或已使用。请在电脑上生成新码后重新输入。",
+    invalid_pairing_code: "授权码无效",
     invalid_input: "请检查授权码和浏览器名称，名称不得超过 80 个字符或包含控制字符。",
   },
   "zh-Hant": {
-    invalid_pairing_code: "授權碼不正確、已過期或已使用。請在電腦上產生新碼後重新輸入。",
+    invalid_pairing_code: "授權碼無效",
     invalid_input: "請檢查授權碼和瀏覽器名稱，名稱不得超過 80 個字元或包含控制字元。",
   },
   "en-US": {
-    invalid_pairing_code:
-      "The access code is incorrect, expired or already used. Generate a new code on your computer and enter it again.",
+    invalid_pairing_code: "Invalid access code",
     invalid_input:
       "Check the access code and browser name. Names must be at most 80 characters and contain no control characters.",
   },
   "ja-JP": {
-    invalid_pairing_code:
-      "認証コードが正しくないか、有効期限切れ、または使用済みです。パソコンで新しいコードを発行して入力してください。",
+    invalid_pairing_code: "認証コードが無効です",
     invalid_input:
       "認証コードとブラウザ名を確認してください。名前は 80 文字以内で、制御文字は使用できません。",
   },

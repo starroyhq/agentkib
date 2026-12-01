@@ -161,6 +161,7 @@ export function projectComposerSettingsControls({
   sessionId,
   locale,
   locked,
+  permissionLocked = locked,
   full,
   write,
 }: {
@@ -172,6 +173,7 @@ export function projectComposerSettingsControls({
   sessionId: string;
   locale: InteractionLocale;
   locked: boolean;
+  permissionLocked?: boolean;
   full: boolean;
   write: (fields: Partial<SessionActionBody>, control: "permission" | "plan") => Promise<boolean>;
 }) {
@@ -192,7 +194,8 @@ export function projectComposerSettingsControls({
       : field === "policyId"
         ? available?.writable.policy
         : undefined;
-  const canChoosePermission = !locked && !isTerminal && permissionField?.available === true;
+  const canChoosePermission =
+    !permissionLocked && !isTerminal && permissionField?.available === true;
   const policyId =
     selection?.policyId ??
     (settings?.sessionId === sessionId ? settings.current.policyId : undefined);

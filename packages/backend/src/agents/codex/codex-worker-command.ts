@@ -22,10 +22,17 @@ export function codexUserTaskRequestId(value: unknown): string | null {
   return item?.type === "userMessage" && typeof item.clientId === "string" ? item.clientId : null;
 }
 
-/** The request ID echoed by the engine on the user input that actually started. */
-export function codexStartedTask(value: unknown, threadId: string | null): string | null {
+/** The request and turn IDs echoed by the engine on the user input that actually started. */
+export function codexStartedTask(value: unknown, threadId: string | null) {
   const event = commandObject(value);
   if (event?.method !== "item/started" || !threadId) return null;
   const params = commandObject(event.params);
-  return params?.threadId === threadId ? codexUserTaskRequestId(params.item) : null;
+  if (params?.threadId !== threadId) return null;
+  const requestId = codexUserTaskRequestId(params.item);
+  return requestId
+    ? {
+        requestId,
+        turnId: typeof params.turnId === "string" && params.turnId ? params.turnId : undefined,
+      }
+    : null;
 }

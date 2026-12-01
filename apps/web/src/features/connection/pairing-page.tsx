@@ -63,7 +63,6 @@ export function PairingPage() {
         <MonitorSmartphone size={30} />
       </div>
       <h1>{direct ? copy.title : t.pairTitle}</h1>
-      <p>{direct ? copy.info : t.pairInfo}</p>
       <form onSubmit={pair} aria-busy={busy}>
         <label>
           {direct ? copy.code : t.code}
@@ -100,14 +99,17 @@ export function PairingPage() {
             <p id="pairing-error" role="alert" className="text-sm text-destructive-text">
               {pairingErrorText(locale, pairingError, direct ? "access" : "pairing")}
             </p>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void refresh(true)}
-            >
-              {t.retry}
-            </Button>
+            {/* A wrong code is fixed by typing a new one: the submit button stays the one action. */}
+            {pairingError !== "invalid_pairing_code" && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void refresh(true)}
+              >
+                {t.retry}
+              </Button>
+            )}
           </div>
         )}
         <Button

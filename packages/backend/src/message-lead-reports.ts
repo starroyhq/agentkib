@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readControlReceipt } from "./control-receipt";
 import { appendWorkerReportMessage, bindWorkerReportMessage } from "./worker-report-ledger";
 
 type LeadMessageReceipt = {
@@ -23,6 +24,14 @@ export type LeadMessageControls = {
 
 /** The provider has not applied a report, so it can be retried safely. */
 export class LeadReportNotDispatched extends Error {}
+
+export function leadReportReceiptReader(dataDirectory: () => string | undefined) {
+  return (requestId: string, deviceId: string) => {
+    const dataDir = dataDirectory();
+    if (!dataDir) throw new LeadReportNotDispatched("report-receipt-unavailable");
+    return readControlReceipt(dataDir, { requestId, deviceId });
+  };
+}
 
 /** A native usage hold was observed before sending any controls. */
 export class LeadReportUsageLimit extends LeadReportNotDispatched {

@@ -417,7 +417,7 @@ export function SkillSyncPolicyDialog({
   onClose(): void;
   onChanged(): Promise<unknown[]>;
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeMessage, localizeError } = useI18n();
   const client = useOptionalQueryClient();
   const query = useQuery(
     {
@@ -492,7 +492,9 @@ export function SkillSyncPolicyDialog({
         </DialogHeader>
         {(error || query.error) && (
           <p role="alert" className="text-sm text-destructive-text">
-            {localizeMessage(error ?? query.error)}
+            {error
+              ? localizeMessage(error)
+              : localizeError(query.error, "skills.manager.readFailed")}
           </p>
         )}
         {current ? (
@@ -699,7 +701,7 @@ export function SkillSyncRunsDialog({
   onClose(): void;
   onChanged(): Promise<unknown[]>;
 }) {
-  const { tr, localizeMessage, formatDateTime } = useI18n();
+  const { tr, localizeMessage, localizeError, formatDateTime } = useI18n();
   const client = useOptionalQueryClient();
   const query = useQuery(
     {
@@ -739,7 +741,9 @@ export function SkillSyncRunsDialog({
         </DialogHeader>
         {(error || query.error) && (
           <p role="alert" className="text-sm text-destructive-text">
-            {localizeMessage(error ?? query.error)}
+            {error
+              ? localizeMessage(error)
+              : localizeError(query.error, "skills.manager.readFailed")}
           </p>
         )}
         {query.isPending && <LoadingSkeleton label={tr("common.loading")} />}

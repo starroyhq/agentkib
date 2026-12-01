@@ -233,10 +233,6 @@ function NotificationSettingsEditor({
         .catch(() => undefined);
     };
     const stopPermission = bridge.onPermissionChanged?.(refreshPermission);
-    // Authorization may finish between the initial status read and this subscription.
-    if (initialSettings.permission === "not-determined" || initialSettings.permission === "unknown")
-      refreshPermission();
-
     const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
@@ -258,12 +254,14 @@ function NotificationSettingsEditor({
           reading = false;
         });
     });
+    // Permission can change between the initial snapshot and either subscription.
+    refreshPermission();
     return () => {
       active = false;
       stopForeground();
       stopPermission?.();
     };
-  }, [bridge, confirmSettings, initialSettings.permission]);
+  }, [bridge, confirmSettings]);
 
   const enqueue = (task: () => Promise<void>) => {
     policyVersion.current += 1;
@@ -444,8 +442,10 @@ function NotificationSettingsEditor({
         title={tr("settings.notifications.quietHours")}
         target="notifications-quiet-hours"
       >
+        {/* The section already names it: the switch row only says on. */}
         <NotificationSwitch
-          label={tr("settings.notifications.quietHours")}
+          label={tr("settings.notifications.quietHoursOn")}
+          accessibleName={tr("settings.notifications.quietHours")}
           checked={hoursDraft !== null}
           disabled={false}
           error={rowError("quietHours")}
@@ -514,9 +514,12 @@ function NotificationSwitch({
   muted = false,
   error,
   action,
+  accessibleName,
   onChange,
 }: {
   label: string;
+  /** The switch's name where the visible label leans on its section title. */
+  accessibleName?: string;
   checked: boolean;
   disabled: boolean;
   muted?: boolean;
@@ -543,7 +546,8 @@ function NotificationSwitch({
         )}
         {action}
         <Switch
-          aria-labelledby={labelId}
+          aria-labelledby={accessibleName ? undefined : labelId}
+          aria-label={accessibleName}
           checked={checked}
           disabled={disabled}
           onCheckedChange={onChange}

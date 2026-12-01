@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { createServer, request } from "node:http";
+import { createServer, request, Server, ServerResponse, type IncomingMessage } from "node:http";
 import { createRequire } from "node:module";
 import {
   appendFileSync,
@@ -14,6 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -28,13 +29,17 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   observeManagedCommandResolutions,
+  readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
+import { ClaudeHandoverModelObservation } from "../../../packages/backend/src/agents/claude/claude-handover-model-observation";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
+import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
@@ -44,7 +49,11 @@ import * as nativeLogs from "../../../packages/backend/src/session-log-reader";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
-import { WebAccessService, createWebControlState } from "../electron/main/web/service";
+import {
+  WebAccessService,
+  createWebControlState,
+  HOSTED_ORIGIN,
+} from "../electron/main/web/service";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import {
   CLAUDE_BRIDGE_PATHS,
@@ -73,6 +82,11 @@ import {
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
 import { createFakeClaude, processAlive } from "./fixtures/claude-fake-cli";
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs };
+});
 
 interface HttpResult<T> {
   status: number;
@@ -149,6 +163,7 @@ describe.skipIf(process.platform !== "darwin")(
   () => {
     let directory: string;
     let backend: TypeScriptBackend;
+    let hub: ConversationHub;
     let service: WebAccessService;
     let tickScheduler: () => Promise<void>;
     let port: number;
@@ -453,7 +468,7 @@ describe.skipIf(process.platform !== "darwin")(
       store.close();
       vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
       vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
-      const hub = new ConversationHub(rpc);
+      hub = new ConversationHub(rpc);
       backend = new TypeScriptBackend(
         {
           ...fixtureEnvironment,
@@ -1513,6 +1528,63 @@ describe.skipIf(process.platform !== "darwin")(
       return cli;
     }
 
+    async function awaitBridgeEvent<T>(event: Promise<T>, expected: string): Promise<T> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          event,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Claude fixture did not observe ${expected}`)),
+              9_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function readRestorableRevision(beforeObserve?: (available: boolean) => Promise<void>) {
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const updated = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "invalidate" &&
+          Array.isArray(event.payload.domains) &&
+          event.payload.domains.includes("settings")
+        )
+          updated.resolve();
+      };
+      const read = () =>
+        http<{ revision: number; writable: { restoreDefaults: { available: boolean } } }>(
+          `/managed/settings?sessionId=${sessionId}`,
+        );
+      try {
+        let response = await read();
+        expect(response.status).toBe(200);
+        const available = response.body.writable.restoreDefaults.available;
+        await beforeObserve?.(available);
+        if (!available) {
+          await awaitBridgeEvent(updated.promise, "settings invalidation for restore availability");
+          response = await read();
+        }
+        expect(response).toMatchObject({
+          status: 200,
+          body: { writable: { restoreDefaults: { available: true } } },
+        });
+        return response.body.revision;
+      } finally {
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+    }
+
     async function handBackOnMaintenanceWithoutPlugin(managedRecord: string) {
       const dataDir = join(directory, "data");
       const environment = backend.environment;
@@ -2100,6 +2172,7 @@ describe.skipIf(process.platform !== "darwin")(
           "@modelcontextprotocol/sdk/client/streamableHttp.js",
         );
         const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+        let modelView: SessionSubscription | undefined;
         try {
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
@@ -2336,6 +2409,8 @@ describe.skipIf(process.platform !== "darwin")(
             RUNTIME_METHODS.sessionsSubscribe,
             { sessionId },
           );
+          // These settings checks keep the conversation open, including between turns.
+          if (nativeModelResume) modelView = finishSubscription;
           onSessionEvent = (event) => {
             if (
               event.subscriptionId === finishSubscription.subscriptionId &&
@@ -2360,11 +2435,20 @@ describe.skipIf(process.platform !== "darwin")(
             );
           expect(launch?.args).toEqual(expect.arrayContaining(["--permission-mode", "plan"]));
           // Queue admission acknowledges a pipe write, which can finish before the CLI reads it.
-          const completion = await turnFinished.promise;
+          const completion = await awaitBridgeEvent(
+            turnFinished.promise,
+            "the first managed turn completing",
+          );
           onSessionEvent = undefined;
-          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-            subscriptionId: finishSubscription.subscriptionId,
-          });
+          const closeDetail = async () => {
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: finishSubscription.subscriptionId,
+            });
+            modelView = undefined;
+          };
+          // Keep the same detail view open through model proof and restore. Closing it
+          // between reads lets maintenance retire the idle CLI under test.
+          if (!modelView) await closeDetail();
           const userFrames = cli.frames().filter(({ type }) => type === "user");
           expect(userFrames.map(({ message }) => message.content)).toEqual([
             "Start the scoped Worker tools",
@@ -2457,14 +2541,10 @@ describe.skipIf(process.platform !== "darwin")(
             };
             const completeWorkerTurn = async (text: string) => {
               const before = (await live()).turnId;
-              const subscription = await rpc<SessionSubscription>(
-                RUNTIME_METHODS.sessionsSubscribe,
-                { sessionId },
-              );
               const settled = Promise.withResolvers<SessionStreamEvent>();
               onSessionEvent = (event) => {
                 if (
-                  event.subscriptionId === subscription.subscriptionId &&
+                  event.subscriptionId === finishSubscription.subscriptionId &&
                   event.type === "state" &&
                   event.payload.lastOutcome === "succeeded" &&
                   event.payload.turnId !== before
@@ -2473,7 +2553,10 @@ describe.skipIf(process.platform !== "darwin")(
               };
               try {
                 expect(await send(text)).toMatchObject({ accepted: true });
-                const { payload } = await settled.promise;
+                const { payload } = await awaitBridgeEvent(
+                  settled.promise,
+                  `managed completion of "${text}"`,
+                );
                 const inputs = cli
                   .frames()
                   .filter((frame) => frame.type === "user" && frame.message.content === text);
@@ -2482,9 +2565,33 @@ describe.skipIf(process.platform !== "darwin")(
                 return inputs[0];
               } finally {
                 onSessionEvent = undefined;
-                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-                  subscriptionId: subscription.subscriptionId,
-                });
+              }
+            };
+
+            const displayAfterProof = async (
+              input: { uuid: string; message: unknown },
+              model: string,
+            ) => {
+              const changed = Promise.withResolvers<void>();
+              onSessionEvent = (event) => {
+                if (
+                  event.subscriptionId === finishSubscription.subscriptionId &&
+                  event.type === "invalidate" &&
+                  Array.isArray(event.payload.domains) &&
+                  event.payload.domains.includes("settings")
+                )
+                  changed.resolve();
+              };
+              try {
+                appendProof(input, model);
+                await readSettings();
+                await awaitBridgeEvent(
+                  changed.promise,
+                  "settings invalidation after transcript model proof",
+                );
+                return await readSettings();
+              } finally {
+                onSessionEvent = undefined;
               }
             };
 
@@ -2494,33 +2601,43 @@ describe.skipIf(process.platform !== "darwin")(
             sourceBytes += title;
             const headerReading = Promise.withResolvers<number>();
             const releaseHeader = Promise.withResolvers<void>();
-            const open = nativeLogs.openSessionLog;
-            const held = vi.spyOn(nativeLogs, "openSessionLog").mockImplementation(async (file) => {
-              const log = await open(file);
-              if (file !== source) return log;
-              return {
-                ...log,
-                readCurrent: async (buffer, offset, length, position) => {
-                  if (position === 0) {
-                    headerReading.resolve(length);
-                    await releaseHeader.promise;
-                  }
-                  return log.readCurrent(buffer, offset, length, position);
-                },
-              };
-            });
+            const verify = terminalTurnEvidence.verifyClaudeManagedCompletionModel;
+            const held = vi
+              .spyOn(terminalTurnEvidence, "verifyClaudeManagedCompletionModel")
+              .mockImplementation((file, native, turn, checkBudget, verifyIdentity) => {
+                if (file !== source || !verifyIdentity)
+                  return verify(file, native, turn, checkBudget, verifyIdentity);
+                // Hold only the ownership proof's header, even if the detail view also reads history.
+                return verify(file, native, turn, checkBudget, (log, version, budget) =>
+                  verifyIdentity(
+                    {
+                      ...log,
+                      readCurrent: async (buffer, offset, length, position) => {
+                        if (position === 0) {
+                          headerReading.resolve(length);
+                          await releaseHeader.promise;
+                        }
+                        return log.readCurrent(buffer, offset, length, position);
+                      },
+                    },
+                    version,
+                    budget,
+                  ),
+                );
+              });
             const reading = claude("settings-state", { sessionId });
             try {
-              expect(await headerReading.promise).toBe(64 * 1024);
-              // The real model-evidence deadline must settle this read while the header is held.
+              expect(
+                await awaitBridgeEvent(headerReading.promise, "the handover identity header read"),
+              ).toBe(64 * 1024);
+              // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
             } finally {
               releaseHeader.resolve();
               held.mockRestore();
             }
 
-            appendProof(input, resumedModel);
-            const settings = await readSettings();
+            const settings = await displayAfterProof(input, resumedModel);
             expect(settings).toMatchObject({
               status: 200,
               body: {
@@ -2606,12 +2723,23 @@ describe.skipIf(process.platform !== "darwin")(
 
             const pid = runner.processId;
             expect(pid).not.toBeNull();
+            await readRestorableRevision();
             if (nativeWakePending) {
               // The native scheduler can wake before AgentKib sends another input.
               runner.state.backgroundTasksEnabled = true;
-              runner.state.durableJobs = () => true;
+              runner.state.pendingWakes = 1;
               const observed = runner.optionsSnapshot.settings;
               expect(observed.effort).toBe("max");
+              expect(await readSettings()).toMatchObject({
+                body: {
+                  writable: {
+                    model: { available: true },
+                    effort: { available: true },
+                    permissionMode: { available: true },
+                    restoreDefaults: { available: false },
+                  },
+                },
+              });
               expect(await changeSettings({ resetDefaults: true })).toMatchObject({
                 accepted: false,
                 controlOutcome: "not-dispatched",
@@ -2639,6 +2767,7 @@ describe.skipIf(process.platform !== "darwin")(
               expect(runner.state.turnId).not.toBe(explicitInput.uuid);
               expect(runner.optionsSnapshot.settings).toEqual(observed);
               expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(3);
+              await closeDetail();
               return;
             }
             const shutdownEntered = Promise.withResolvers<void>();
@@ -2692,11 +2821,11 @@ describe.skipIf(process.platform !== "darwin")(
               resumedProcesses[0].args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
             ).toBe(false);
             await expectUnknownModel();
-            appendProof(finalInput, finalNativeModel);
-            expect(await readSettings()).toMatchObject({
+            expect(await displayAfterProof(finalInput, finalNativeModel)).toMatchObject({
               body: { current: { modelId: finalNativeModel } },
             });
             expect(host.read(sessionId).settings.model).toBeUndefined();
+            await closeDetail();
           } else {
             expect(launch?.args).toEqual(expect.arrayContaining(["--model", selectedModel]));
             if (unprovedModel)
@@ -2876,6 +3005,10 @@ describe.skipIf(process.platform !== "darwin")(
           });
           expect(await commands()).toEqual([]);
         } finally {
+          if (modelView)
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: modelView.subscriptionId,
+            });
           await client.close();
         }
       },
@@ -3044,6 +3177,359 @@ describe.skipIf(process.platform !== "darwin")(
         ]);
       },
     );
+
+    it.each(["unreadable", "valid"])("guards settings with %s jobs", async (reservation) => {
+      const cli = installScriptedCli("ak-claude-stage-with-unreadable-reservation-");
+      const result = { type: "result", subtype: "success", is_error: false };
+      // Let the fixture end the turn only after the settings GET and write have returned.
+      appendFileSync(
+        join(directory, "bin", "claude"),
+        `\nprocess.on('SIGUSR2', () => send(${JSON.stringify(result)}));\n`,
+      );
+      cli.setPlan({ lifecycle: true, noResult: true });
+      await rpc("claude.managed", { operation: "background-tasks", enabled: false });
+      await connect({ handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      const control = (operation: string, fields: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(await control("adopt-terminal", { expectedRevision: before.revision })).toMatchObject({
+        accepted: true,
+      });
+
+      const initial = {
+        model: "fixture-model",
+        effort: "high",
+        permissionMode: "acceptEdits",
+      } as const;
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      host.update(sessionId, (state) => {
+        state.settings = { ...state.settings, ...initial };
+        state.revision++;
+      });
+      const managed = await live();
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const turnId = randomUUID();
+      const ended = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.turnId === turnId &&
+          event.payload.status === "idle" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          ended.resolve();
+      };
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
+      const capture = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, ...args) {
+          started.resolve(this);
+          return send.apply(this, args);
+        });
+      const file = join(workspace, ".claude", "scheduled_tasks.json");
+      mkdirSync(dirname(file), { recursive: true });
+      const scheduled = reservation === "valid";
+      writeFileSync(
+        file,
+        scheduled
+          ? JSON.stringify({ tasks: [{ createdBySessionId: nativeId, createdAt: Date.now() }] })
+          : "{broken JSON",
+      );
+      const open = vi.spyOn(fsPromises, "open");
+      const readSettings = () =>
+        http<{ revision: number }>(`/managed/settings?sessionId=${sessionId}`);
+      try {
+        expect(
+          await control("send", {
+            requestId: turnId,
+            text: "Start a managed turn",
+            expectedRevision: managed.revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        const runner = await started.promise;
+        const pid = runner.processId;
+        expect(pid).toBeTypeOf("number");
+        expect(runner.optionsSnapshot.settingsAcknowledged).toBe(true);
+        expect(await live()).toMatchObject({ status: "running", turnId });
+
+        const running = await readSettings();
+        if (scheduled) {
+          expect(runner.sessionId).toBe(nativeId);
+          expect(running).toMatchObject({
+            status: 200,
+            body: { writable: { effort: { available: false } } },
+          });
+          expect(
+            await control("settings", { expectedRevision: running.body.revision, effort: "low" }),
+          ).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "control-preflight-rejected",
+          });
+          expect(host.read(sessionId).settings).toMatchObject(initial);
+
+          process.kill(pid!, "SIGUSR2");
+          await ended.promise;
+          const idle = await live();
+          expect(idle).toMatchObject({ status: "idle" });
+          expect(
+            await control("send", {
+              text: "Send after the turn",
+              expectedRevision: idle.revision,
+            }),
+          ).toMatchObject({ accepted: true });
+          expect(runner.processId).toBe(pid);
+          expect(cli.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+          return;
+        }
+        expect(running).toMatchObject({
+          status: 200,
+          body: {
+            current: {
+              modelId: initial.model,
+              effort: initial.effort,
+              permissionMode: initial.permissionMode,
+            },
+            writable: {
+              model: { available: true },
+              effort: { available: true },
+              permissionMode: { available: true },
+              restoreDefaults: { available: false },
+            },
+          },
+        });
+        expect(
+          await control("settings", { expectedRevision: running.body.revision, effort: "low" }),
+        ).toMatchObject({ accepted: true, appliesTo: "next-turn" });
+        expect(await live()).toMatchObject({ status: "running", turnId });
+        expect(runner.optionsSnapshot.settings).toMatchObject(initial);
+        expect(open).not.toHaveBeenCalledWith(file, expect.anything());
+
+        process.kill(pid!, "SIGUSR2");
+        await ended.promise;
+        const idle = await readSettings();
+        expect(idle).toMatchObject({
+          status: 200,
+          body: { writable: { restoreDefaults: { available: false } } },
+        });
+        expect(
+          await control("settings", {
+            resetDefaults: true,
+            expectedRevision: idle.body.revision,
+          }),
+        ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(open).toHaveBeenCalledWith(file, expect.anything());
+        expect(runner.processId).toBe(pid);
+        expect(processAlive(pid!)).toBe(true);
+        expect(host.read(sessionId).settings).toMatchObject({ ...initial, effort: "low" });
+      } finally {
+        open.mockRestore();
+        capture.mockRestore();
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+    });
+
+    it("rechecks native reservations on restore after observing an empty schedule", async () => {
+      const deviceId = "agentkib-local-owner";
+      const cli = installScriptedCli("ak-claude-restore-reservation-");
+      cli.setPlan({ lifecycle: true });
+      await connect({ handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      const control = (operation: string, fields: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(await control("adopt-terminal", { expectedRevision: before.revision })).toMatchObject({
+        accepted: true,
+      });
+
+      const selected = { model: "selected-fixture-model", effort: "max" } as const;
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      host.update(sessionId, (state) => {
+        state.settings = { ...state.settings, ...selected };
+        state.revision++;
+      });
+      const managed = await live();
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const ended = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          ended.resolve();
+      };
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
+      const capture = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, ...args) {
+          started.resolve(this);
+          return send.apply(this, args);
+        });
+      try {
+        expect(
+          await control("send", {
+            text: "Start a managed worker",
+            expectedRevision: managed.revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        await ended.promise;
+      } finally {
+        capture.mockRestore();
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+      const runner = await started.promise;
+      const pid = runner.processId;
+      expect(pid).toBeTypeOf("number");
+
+      const file = join(workspace, ".claude", "scheduled_tasks.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ tasks: [] }));
+      const opened = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { open } = await vi.importActual<typeof fsPromises>("node:fs/promises");
+      let scheduleReads = 0;
+      const hold = vi.spyOn(fsPromises, "open").mockImplementation(async (path, ...args) => {
+        if (path === file) {
+          scheduleReads++;
+          opened.resolve();
+          await release.promise;
+        }
+        return open(path, ...args);
+      });
+      // Keep the observed empty result fresh in projection while the file changes underneath it.
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_000);
+      try {
+        const expectedRevision = await readRestorableRevision(async (available) => {
+          expect(available).toBe(false);
+          await opened.promise;
+          release.resolve();
+        });
+        expect(scheduleReads).toBe(1);
+        writeFileSync(file, JSON.stringify({ tasks: [{ createdBySessionId: runner.sessionId }] }));
+        expect(await control("settings", { resetDefaults: true, expectedRevision })).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "control-preflight-rejected",
+        });
+        expect(scheduleReads).toBe(2);
+        expect(runner.processId).toBe(pid);
+        expect(processAlive(pid!)).toBe(true);
+        expect(host.read(sessionId).settings).toMatchObject(selected);
+      } finally {
+        release.resolve();
+        hold.mockRestore();
+        clock.mockRestore();
+      }
+    });
+
+    it("pairs the settings model and revision when native evidence commits during the read", async () => {
+      const deviceId = "agentkib-local-owner";
+      await connect({ handover: true });
+      // A terminal transcript with valid identity but no completed model proof.
+      sourceBytes +=
+        JSON.stringify({
+          type: "permission-mode",
+          permissionMode: "plan",
+          sessionId: nativeId,
+          cwd: workspace,
+          timestamp: "2026-10-16T00:01:00Z",
+        }) + "\n";
+      writeFileSync(source, sourceBytes);
+      await events({ type: "invalidated", reason: "native-session-ended", revision: 2 });
+      const terminal = await live();
+      const control = (operation: string, fields?: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId,
+          runtimeBootId: terminal.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(
+        await control("adopt-terminal", {
+          requestId: randomUUID(),
+          expectedRevision: terminal.revision,
+        }),
+      ).toMatchObject({ accepted: true });
+      const before = await live();
+      expect(before).toMatchObject({ executionMode: "claude-managed", model: null });
+      const model = "claude-fable-5-2";
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      const read = new AsyncLocalStorage<boolean>();
+      let committed = false;
+      const observe = ClaudeHandoverModelObservation.prototype.observe;
+      const observation = vi
+        .spyOn(ClaudeHandoverModelObservation.prototype, "observe")
+        .mockImplementation(function (this: ClaudeHandoverModelObservation, record, state) {
+          if (!committed && read.getStore() && record?.id === sessionId) {
+            // The live projection has captured its host state. Complete the real settings
+            // transaction before the request can assemble the rest of its response.
+            const generation = state.nativeHandoverModel?.generation;
+            expect(generation).toBeTypeOf("number");
+            committed = host.confirmNativeHandoverModel(
+              sessionId,
+              generation!,
+              randomUUID(),
+              model,
+            );
+            expect(committed).toBe(true);
+            return;
+          }
+          return observe.call(this, record, state);
+        });
+      const settings = () =>
+        control("settings-state") as Promise<{
+          current: { model: string | null };
+          revision: number;
+        }>;
+      const concurrent = await read.run(true, settings).finally(() => observation.mockRestore());
+      expect(committed).toBe(true);
+      // The reads can overlap. Both complete snapshots are valid, but a mix is not.
+      const current = concurrent.current.model === model ? concurrent : await settings();
+      if (current !== concurrent) {
+        expect(concurrent).toMatchObject({ current: { model: null }, revision: before.revision });
+      }
+      expect(current).toMatchObject({ current: { model }, revision: before.revision + 1 });
+      expect(
+        await control("settings", {
+          requestId: randomUUID(),
+          expectedRevision: current.revision,
+          permissionMode: "acceptEdits",
+        }),
+      ).toMatchObject({ accepted: true, settings: { permissionMode: "acceptEdits" } });
+    });
 
     it.each([true, false])(
       "reads only the proved main-thread model after terminal exit (proof: %s)",
@@ -3235,6 +3721,93 @@ describe.skipIf(process.platform !== "darwin")(
         pid: process.pid,
         start: started.slice(0, 19).replace("T", " "),
       });
+    }
+
+    async function pairLanFixture() {
+      const listener = createServer();
+      await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+      const mobilePort = (listener.address() as { port: number }).port;
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      const address = "192.168.20.10";
+      const lan = new WebAccessService({
+        mode: "lan",
+        dataDir: join(directory, "phone-host"),
+        staticDir: directory,
+        addresses: () => [{ name: "fixture", address }],
+        conversationHub: hub,
+        sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+        workspaceRequest: async () => [{ id: "workspace", name: "Isolated", path: workspace }],
+        verifiedClaudeManaged: true,
+      });
+      onTestFinished(() => lan.dispose());
+      await lan.initialize();
+      const listen = Server.prototype.listen;
+      const localOnly = vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+        this: Server,
+        ...args: unknown[]
+      ) {
+        if (args[0] === mobilePort && args[1] === address) args[1] = "127.0.0.1";
+        return Reflect.apply(listen, this, args);
+      } as typeof listen);
+      try {
+        await lan.request({
+          operation: "configure",
+          enabled: true,
+          port: mobilePort,
+          externalOrigin: HOSTED_ORIGIN,
+          experimentalEnabled: true,
+          allowPlaintext: true,
+          lanAddress: address,
+          allowedWorkspaceIds: ["workspace"],
+        });
+      } finally {
+        localOnly.mockRestore();
+      }
+
+      const headers: Record<string, string> = {
+        Host: `${address}:${mobilePort}`,
+        Origin: HOSTED_ORIGIN,
+      };
+      const call = (route: string, options: { signal?: AbortSignal; body?: string } = {}) =>
+        new Promise<IncomingMessage>((resolve, reject) => {
+          const req = request(
+            {
+              host: "127.0.0.1",
+              port: mobilePort,
+              path: `/api/web/v1${route}`,
+              method: options.body ? "POST" : "GET",
+              headers,
+              signal: options.signal,
+            },
+            resolve,
+          );
+          req.on("error", reject);
+          req.end(options.body);
+        });
+      async function pairedJson<T>(route: string, body?: string): Promise<T> {
+        const response = await call(route, { body });
+        const bytes: Buffer[] = [];
+        for await (const chunk of response) bytes.push(chunk);
+        const data = Buffer.concat(bytes).toString("utf8");
+        expect(response.statusCode).toBe(200);
+        return JSON.parse(data) as T;
+      }
+      const { bearerToken, csrfToken } = await pairedJson<{
+        bearerToken: string;
+        csrfToken: string;
+      }>("/access");
+      headers.Authorization = `Bearer ${bearerToken}`;
+      headers["Content-Type"] = "application/json";
+      headers["X-CSRF-Token"] = csrfToken;
+      headers["X-AgentKib-Protocol"] = "2";
+      const code = (await lan.request({ operation: "generate-code", access: "full" })).code!.value;
+      const { pending } = await pairedJson<{ pending: { id: string } }>(
+        "/pair",
+        JSON.stringify({ code, name: "Synthetic phone" }),
+      );
+      await lan.request({ operation: "approve", id: pending.id, send: true, approve: false });
+      expect(await pairedJson("/access")).toMatchObject({ device: { send: true } });
+      return call;
     }
 
     it.each([false, true])(
@@ -3468,6 +4041,371 @@ describe.skipIf(process.platform !== "darwin")(
         unsubscribe();
       }
     }, 20_000);
+
+    it("publishes a quiet delegated turn after terminal release, restart and a window send", async () => {
+      const cli = installScriptedCli("ak-claude-live-after-restart-");
+      cli.setPlan({ lifecycle: true });
+      const deviceId = "agentkib-local-owner";
+      const dataDir = join(directory, "data");
+      const manage = <T>(operation: string, fields: Record<string, unknown> = {}) =>
+        rpc<T>("claude.managed", { sessionId, operation, deviceId, ...fields });
+      const liveState = (id = sessionId) =>
+        manage<LiveState>("live", { sessionId: id, experimentalEnabled: true });
+      const control = async (operation: string, fields: Record<string, unknown> = {}) => {
+        const before = await liveState(String(fields.sessionId ?? sessionId));
+        return manage(operation, {
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          ...(operation !== "release" && { experimentalEnabled: true }),
+          ...fields,
+        });
+      };
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      expect(await control("release")).toMatchObject({ accepted: true, completed: true });
+      const previousBoot = (await liveState()).runtimeBootId;
+      const environment = backend.environment;
+      await backend.close();
+      let probe!: Parameters<ClaudeAutomaticReconciliation["start"]>[0];
+      const startReconciliation = ClaudeAutomaticReconciliation.prototype.start;
+      vi.spyOn(ClaudeAutomaticReconciliation.prototype, "start").mockImplementationOnce(function (
+        this: ClaudeAutomaticReconciliation,
+        ...args
+      ) {
+        [probe] = args;
+        startReconciliation.apply(this, args);
+      });
+      backend = new TypeScriptBackend(environment, (method, params) => {
+        hub.notification(method, params);
+        if (method === SESSION_EVENT_NOTIFICATION) onSessionEvent?.(params as SessionStreamEvent);
+      });
+      await rpc("backend.initialize", { dataDir });
+      expect((await liveState()).runtimeBootId).not.toBe(previousBoot);
+
+      const desktop = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const firstTurn = randomUUID();
+      const completed = Promise.withResolvers<void>();
+      const events: SessionStreamEvent[] = [];
+      onSessionEvent = (event) => {
+        if (event.type === "state" && event.subscriptionId === desktop.subscriptionId) {
+          events.push(event);
+          if (event.payload.turnId === firstTurn && event.payload.lastOutcome === "succeeded")
+            completed.resolve();
+        }
+      };
+      expect(
+        await control("send", { requestId: firstTurn, text: "Continue from the window" }),
+      ).toMatchObject({ accepted: true });
+      await completed.promise;
+      const { sessionId: lead } = await rpc<{ sessionId: string }>("claude.managed", {
+        operation: "create",
+        deviceId,
+        workspaceId: "workspace",
+        requestId: randomUUID(),
+      });
+      expect(
+        await manage("lead-assign-workers", { sessionId: lead, workers: [sessionId] }),
+      ).toMatchObject({ lead: { workers: [{ name: "worker-1", sessionId }] } });
+      expect(
+        await control("send", { sessionId: lead, text: "Start the lead's Worker tools" }),
+      ).toMatchObject({ accepted: true });
+
+      const args = cli.frames().find(({ args }) => args?.includes("--mcp-config"))!.args;
+      const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8"));
+      const requireBackend = createRequire(
+        new URL("../../../packages/backend/package.json", import.meta.url),
+      );
+      const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+      const { StreamableHTTPClientTransport } = requireBackend(
+        "@modelcontextprotocol/sdk/client/streamableHttp.js",
+      );
+      const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+      const mobile = await pairLanFixture();
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      try {
+        await client.connect(
+          new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
+        );
+        const stream = `/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`;
+        const paired = await fetch(`http://127.0.0.1:${port}/api/web/v1${stream}`, {
+          headers: { Cookie: cookie },
+          signal: abort.signal,
+        });
+        expect(paired.status).toBe(200);
+        const phone = await mobile(stream, { signal: abort.signal });
+        expect(phone.statusCode).toBe(200);
+        const readers: AsyncIterable<Uint8Array>[] = [paired.body!, phone];
+        const catalog = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+          sessionId: "",
+        });
+        expect(catalog.events[0]?.payload.live).toMatchObject({
+          sessions: expect.arrayContaining([expect.objectContaining({ id: sessionId })]),
+        });
+        const sidebar = vi.spyOn(SessionStreamHub.prototype, "catalogContinuation");
+        // The accepted write is the last native progress. No model or lifecycle frame follows.
+        cli.setPlan({ noResult: true });
+        const from = events.length;
+        const publication = vi.spyOn(SessionStreamHub.prototype, "publish");
+        const inputWritten = Promise.withResolvers<string>();
+        const dispatchContinues = Promise.withResolvers<void>();
+        const runnerSend = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(
+          async function (this: ClaudeManagedRunnerProcess, ...args) {
+            await runnerSend.apply(this, args);
+            inputWritten.resolve(args[2]);
+            await dispatchContinues.promise;
+          },
+        );
+        const delegation = client.callTool({
+          name: "worker_send",
+          arguments: { worker: "worker-1", text: "Quiet delegated turn" },
+        });
+        try {
+          const written = await Promise.race([
+            inputWritten.promise,
+            delegation.then(() => {
+              throw new Error("Delegation settled before writing to the runner");
+            }),
+          ]);
+          const pending = () => readPendingManagedCommands(dataDir, sessionId);
+          expect(pending()).toMatchObject([{ requestId: written, phase: "dispatched" }]);
+          expect(await probe(sessionId, true)).toBe(false);
+          expect(pending()).toMatchObject([{ requestId: written, phase: "dispatched" }]);
+          expect(publication).not.toHaveBeenCalledWith(
+            sessionId,
+            "state",
+            { reconciliation: { phase: "reconciling" } },
+            expect.anything(),
+            undefined,
+            true,
+          );
+        } finally {
+          dispatchContinues.resolve();
+        }
+        const result = await delegation;
+        const report = JSON.parse(result.content[0].text);
+        expect(report).toMatchObject({ accepted: true, operation: "send" });
+        expect(readPendingManagedCommands(dataDir, sessionId)).toEqual([]);
+        const running = {
+          status: "running",
+          stopEnabled: true,
+          sendEnabled: false,
+          reconciliation: null,
+        };
+        expect(await liveState()).toMatchObject(running);
+        expect(publication).toHaveBeenCalledWith(
+          sessionId,
+          "state",
+          expect.objectContaining(running),
+          expect.objectContaining(running),
+          undefined,
+        );
+        expect(
+          events
+            .slice(from)
+            .some(
+              (event) => event.payload.status === "running" && event.payload.stopEnabled === true,
+            ),
+        ).toBe(true);
+        expect(await live()).toMatchObject(running);
+        for (const [transport, reader] of readers.entries()) {
+          let buffer = "";
+          const decode = new TextDecoder();
+          let published = false;
+          for await (const chunk of reader) {
+            buffer += decode.decode(chunk, { stream: true });
+            const frames = buffer.split("\n\n");
+            buffer = frames.pop() ?? "";
+            published = frames.some((frame) => {
+              const data = frame.split("\n").find((line) => line.startsWith("data: "));
+              if (!data) return false;
+              const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
+              if (event.type !== "state" || event.payload.turnId !== report.requestId) return false;
+              expect(
+                event.payload,
+                transport === 0 ? "paired Web frame" : "LAN phone frame",
+              ).toMatchObject({ ...running, stopEnabled: transport === 0 });
+              return true;
+            });
+            if (published) break;
+          }
+          expect(published).toBe(true);
+        }
+        expect(sidebar).toHaveBeenCalledWith(sessionId, expect.objectContaining(running));
+        const { sessions } = await rpc<{ sessions: ConversationSessionSummary[] }>(
+          RUNTIME_METHODS.sessionRequest,
+          {
+            host: { request: { operation: "catalog" } },
+          },
+        );
+        expect(sessions.find((row) => row.id === sessionId)).toMatchObject({
+          executionMode: "claude-managed",
+          continuation: { status: "running" },
+        });
+      } finally {
+        abort.abort();
+        await client.close();
+      }
+    }, 20_000);
+
+    it("settles a delivered legacy queue item in the first paired live snapshot", async () => {
+      const cli = installScriptedCli("ak-claude-legacy-schedule-");
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const deviceId = "agentkib-local-owner";
+      const before = await live();
+      expect(
+        await rpc("claude.managed", {
+          operation: "adopt-terminal",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(await live()).toMatchObject({ status: "idle", reconciliation: null });
+
+      const data = join(directory, "data");
+      const host = new ClaudeHostStateStore(data, before.runtimeBootId);
+      const requestId = randomUUID();
+      const originRequestId = randomUUID();
+      claimManagedCommand(data, requestId, sessionId, "legacy-queued-input", deviceId, {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(data, requestId);
+      finishManagedCommand(data, requestId, { accepted: true, completed: true });
+      host.update(sessionId, (state) => {
+        state.paused = true;
+        state.reason = "scheduled-outcome-unknown";
+        state.work.push({
+          id: randomUUID(),
+          requestId,
+          originRequestId,
+          deviceId,
+          originDeviceId: deviceId,
+          kind: "queue",
+          status: "pending",
+          input: "Delivered before restart",
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+        });
+      });
+      expect(host.peek(sessionId)).toMatchObject({ paused: true, work: [{ status: "pending" }] });
+
+      const first = await live();
+      expect(host.peek(sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+        settledRequests: [originRequestId],
+        work: [{ requestId, status: "succeeded", input: "" }],
+      });
+      expect(first).toMatchObject({
+        status: "idle",
+        reconciliation: null,
+        schedule: { paused: false },
+      });
+      expect(await live()).toMatchObject({
+        revision: first.revision,
+        schedule: first.schedule,
+        reconciliation: null,
+      });
+      expect(cli.frames().filter((entry) => entry.type === "user")).toEqual([]);
+    });
+
+    it("keeps cleanup failures unconfirmed on paired live reads and the active stream", async () => {
+      const cli = installScriptedCli("ak-claude-cleanup-projection-");
+      cli.setPlan({ noResult: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+
+      async function control(operation: string, fields: Record<string, unknown> = {}) {
+        const before = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: before.runtimeBootId,
+          expectedRevision: before.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      }
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      const abort = new AbortController();
+      onTestFinished(() => abort.abort());
+      const stream = await fetch(
+        `http://127.0.0.1:${port}/api/web/v1/stream?sessionId=${sessionId}&protocolVersion=${CONVERSATION_PROTOCOL_VERSION}`,
+        { headers: { Cookie: cookie }, signal: abort.signal },
+      );
+      expect(stream.status).toBe(200);
+      const chunks = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buffered = "";
+      async function stateFrame(status: string) {
+        for (;;) {
+          const boundary = buffered.indexOf("\n\n");
+          if (boundary === -1) {
+            const chunk = await chunks.read();
+            if (chunk.done) throw new Error(`Stream ended before ${status}`);
+            buffered += chunk.value;
+            continue;
+          }
+          const frame = buffered.slice(0, boundary);
+          buffered = buffered.slice(boundary + 2);
+          const data = frame.split("\n").find((line) => line.startsWith("data: "));
+          if (!data) continue;
+          const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
+          if (event.type === "state" && event.payload.status === status) return event.payload;
+        }
+      }
+
+      let runner: ClaudeManagedRunnerProcess | undefined;
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        runner = this;
+        return send.apply(this, args);
+      });
+      try {
+        expect(await control("send", { text: "Keep the synthetic writer running" })).toMatchObject({
+          accepted: true,
+        });
+        const running = { status: "running", stopEnabled: true, reconciliation: null };
+        expect(await stateFrame("running")).toMatchObject(running);
+        expect(await live()).toMatchObject(running);
+        expect(runner?.hasWorker).toBe(true);
+
+        vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockRejectedValueOnce(
+          new Error("fixture owned process tree could not be verified"),
+        );
+        await expect(runner!.shutdown()).rejects.toThrow("Claude process cleanup unconfirmed");
+        expect(runner?.hasWorker).toBe(true);
+        const unconfirmed = {
+          status: "outcome-unknown",
+          sendEnabled: false,
+          reconciliation: { phase: "unconfirmed" },
+        };
+        const frame = await stateFrame("outcome-unknown");
+        expect.soft(frame).toMatchObject(unconfirmed);
+        expect(await live()).toMatchObject(unconfirmed);
+      } finally {
+        abort.abort();
+        await runner?.shutdown();
+      }
+    });
 
     it("opens a cold paired stream and refreshes capabilities while a real reconciliation holds the session", async () => {
       await connect({ pluginVersion: "0.5.17", handover: true });
@@ -4533,6 +5471,149 @@ describe.skipIf(process.platform !== "darwin")(
         released: true,
         snapshot: { status: "idle", lastOutcome: "cancelled" },
       });
+    });
+
+    it("preserves the binding when an auto-pair claimant disconnects during managed handback", async () => {
+      const cli = installScriptedCli("ak-claude-disconnected-handback-");
+      cli.setPlan({ noResult: true, lifecycle: true });
+      await connect({ pluginVersion: "0.5.17", handover: true });
+      await disconnectTerminalForAdoption();
+      const local = "agentkib-local-owner";
+      const control = async (operation: string, fields: Record<string, unknown> = {}) => {
+        const current = await live();
+        return rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId: local,
+          requestId: randomUUID(),
+          runtimeBootId: current.runtimeBootId,
+          expectedRevision: current.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      };
+      expect(await control("adopt-terminal")).toMatchObject({ accepted: true });
+      const turnId = randomUUID();
+      expect(
+        await control("send", { requestId: turnId, text: "Hold the managed turn" }),
+      ).toMatchObject({
+        accepted: true,
+      });
+      expect(await live()).toMatchObject({ status: "running", turnId });
+
+      const managedRecord = join(directory, "data", "claude-managed", `${sessionId}.json`);
+      const ownershipRechecked = Promise.withResolvers<void>();
+      const allowOwnershipProof = Promise.withResolvers<void>();
+      const foreground = mockResumedTerminal(managedRecord);
+      const proveForeground = foreground.getMockImplementation()!;
+      foreground.mockImplementationOnce(proveForeground).mockImplementationOnce(async (...args) => {
+        ownershipRechecked.resolve();
+        await allowOwnershipProof.promise;
+        return proveForeground(...args);
+      });
+      const shutdown = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "shutdown");
+      const hello = {
+        protocol: snapshot.protocol,
+        cliVersion: snapshot.cliVersion,
+        pluginVersion: snapshot.pluginVersion,
+        nativeCapabilities: snapshot.nativeCapabilities,
+        clientFeatures: [CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE],
+        nativeId,
+        cwd: workspace,
+      };
+      const abandonedInstance = randomUUID();
+      const claimFinished = Promise.withResolvers<void>();
+      const acquire = ClaudeManagedReadOwner.prototype.acquireNativeTerminal;
+      const observeAcquisition = vi
+        .spyOn(ClaudeManagedReadOwner.prototype, "acquireNativeTerminal")
+        .mockImplementation(async function (this: ClaudeManagedReadOwner, ...args) {
+          try {
+            await acquire.apply(this, args);
+          } finally {
+            if (args[1].instanceId === abandonedInstance) claimFinished.resolve();
+          }
+        });
+      const responseClosed = Promise.withResolvers<ServerResponse>();
+      const emit = Server.prototype.emit;
+      const observeResponse = vi.spyOn(Server.prototype, "emit").mockImplementation(function (
+        this: Server,
+        event,
+        ...args
+      ) {
+        const response = args[1];
+        if (
+          event === "request" &&
+          response instanceof ServerResponse &&
+          response.req.url === CLAUDE_BRIDGE_PATHS.autoPair
+        )
+          response.once("close", () => responseClosed.resolve(response));
+        return emit.call(this, event, ...args);
+      });
+      const { autoKey, socketPath } = JSON.parse(
+        readFileSync(join(directory, "home", ".agentkib", "claude-bridge", "auto-v1.json"), "utf8"),
+      ) as { autoKey: string; socketPath: string };
+      const unexpectedReply = Promise.withResolvers<Error>();
+      const claimant = request({
+        socketPath,
+        path: CLAUDE_BRIDGE_PATHS.autoPair,
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+      });
+      claimant.once("error", (error) => unexpectedReply.resolve(error));
+      claimant.once("response", (response) => {
+        response.resume();
+        unexpectedReply.resolve(new Error(`Auto-pair replied early with ${response.statusCode}`));
+      });
+      claimant.end(JSON.stringify({ ...hello, autoKey, instanceId: abandonedInstance }));
+      try {
+        await Promise.race([
+          ownershipRechecked.promise,
+          claimFinished.promise.then(() => {
+            throw new Error("Auto-pair completed before the second foreground check");
+          }),
+          unexpectedReply.promise.then((error) => {
+            throw error;
+          }),
+        ]);
+        expect(shutdown).toHaveBeenCalledOnce();
+        claimant.destroy();
+        const closed = await responseClosed.promise;
+        expect(closed.destroyed).toBe(true);
+        expect(closed.writableEnded).toBe(false);
+        allowOwnershipProof.resolve();
+        await claimFinished.promise;
+      } finally {
+        claimant.destroy();
+        allowOwnershipProof.resolve();
+        observeResponse.mockRestore();
+        observeAcquisition.mockRestore();
+      }
+
+      const readRecord = () => JSON.parse(readFileSync(managedRecord, "utf8"));
+      const current = readRecord();
+      expect(current).toMatchObject({ released: true, snapshot: { status: "idle" } });
+      if ("terminalReturn" in current) expect(current.terminalReturn).toBe("terminal");
+      expect(existsSync(binding.credentialPath)).toBe(true);
+      expect(
+        await rpc("claude.managed", { operation: "bridge-status", sessionId, deviceId: local }),
+      ).toMatchObject({ hasBinding: true, connected: false });
+      const resumedInstance = randomUUID();
+      const resumed = await plugin<ClaudeBridgeConnection>(CLAUDE_BRIDGE_PATHS.reconnect, {
+        ...hello,
+        bindingId: binding.bindingId,
+        instanceId: resumedInstance,
+      });
+      expect(resumed.status).toBe(200);
+      expect(resumed.body.bindingId).toBe(binding.bindingId);
+      expect(resumed.body.leaseId).not.toBe(binding.leaseId);
+      binding = resumed.body;
+      instanceId = resumedInstance;
+      seq = 0;
+      await events({ type: "snapshot", snapshot: { ...snapshot, instanceId } });
+      expect(await live()).toMatchObject({ executionMode: "claude-follower", status: "idle" });
+      const returned = readRecord();
+      expect(returned).toMatchObject({ released: true });
+      if ("terminalReturn" in returned) expect(returned.terminalReturn).toBe("terminal");
     });
 
     it("keeps the original receipt readable after the bound terminal disconnects", async () => {

@@ -85,6 +85,9 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): LaneEn
         outcome: result.outcome === "ended" ? "completed" : result.outcome,
         startedAt: start,
         endedAt,
+        ...(result.turnId && nativeIdPattern.test(result.turnId)
+          ? { taskTurnId: result.turnId }
+          : {}),
         ...(result.itemId ? { historyTurnId: result.itemId } : {}),
       });
     }

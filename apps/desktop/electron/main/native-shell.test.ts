@@ -282,11 +282,11 @@ describe("native navigation shortcuts", () => {
       );
       const entries = [
         { id: "home", label: "nav.home" },
-        { id: "workspaces", label: "nav.workspaces" },
         { id: "sessions", label: "sessions.nav" },
+        { id: "workspaces", label: "nav.workspaces" },
         { id: "catalog", label: "nav.catalog" },
-        { id: "quota", label: "nav.quota" },
         { id: "insights", label: "nav.insights" },
+        { id: "quota", label: "nav.quota" },
       ];
       expect(items.map((item) => item.label)).toEqual(
         entries.map((entry) => shell.translate(entry.label)),

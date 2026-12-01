@@ -316,19 +316,23 @@ describe("Skill file read states", () => {
   );
 
   it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
-    "keeps an actual file read error readable in %s",
+    "shows a localized short label for a file read error in %s",
     async (locale) => {
       await initializeI18n(locale);
       render(
         <SkillFileBrowser
           files={[{ path: "SKILL.md", size: 20, executable: false }]}
-          readFile={vi.fn().mockRejectedValue(new Error("Skill preview could not be read"))}
+          readFile={vi.fn().mockRejectedValue({
+            key: "errors.withDetail",
+            params: { message: "Skill preview could not be read", detail: "/private/SKILL.md" },
+          })}
         />,
       );
 
       expect(screen.getByText(tr("skills.manager.readOnlyNotice"))).toBeTruthy();
       const alert = await screen.findByRole("alert");
-      await waitFor(() => expect(alert.textContent).toBe("Error: Skill preview could not be read"));
+      expect(alert.textContent).toBe(tr("skills.manager.readFailed"));
+      expect(alert.textContent).not.toContain("/private/SKILL.md");
       expect(screen.getAllByRole("alert")).toHaveLength(1);
       expect(screen.queryByRole("status")).toBeNull();
       expect(screen.queryByText("null")).toBeNull();

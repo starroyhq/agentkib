@@ -1,6 +1,7 @@
 import { useDelayedBusy } from "../../delayed-busy";
 import { DelayedSpinner } from "../../loading-feedback";
 import type { InteractionLocale } from "../../interaction-model";
+import { sessionTurnStatusLabel, type SessionTurnStatus } from "../../usage-limit-copy";
 import type { sessionDisplayState } from "./session-display-state";
 import { webLayoutCopy } from "./web-layout-copy";
 
@@ -8,10 +9,12 @@ export function SessionHeaderStatus({
   locale,
   status,
   reconnecting,
+  live,
 }: {
   locale: InteractionLocale;
   status: ReturnType<typeof sessionDisplayState>;
   reconnecting: boolean;
+  live?: SessionTurnStatus | null;
 }) {
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const copy = webLayoutCopy[locale];
@@ -26,8 +29,16 @@ export function SessionHeaderStatus({
         <span aria-hidden className="size-1.5 rounded-full bg-amber-500" />
       </span>
     ) : null;
+  const turnLabel = !status.offline && sessionTurnStatusLabel(locale, live);
+  if (turnLabel)
+    return (
+      <span role="status" className="min-w-0 truncate text-muted-foreground">
+        {turnLabel}
+      </span>
+    );
   if (!status.label || status.label === copy.ready) return null;
-  if (status.continuation === "status-unknown")
+  // 结果未确认 is said once, in Slot B; the title keeps only its dot.
+  if (status.continuation === "status-unknown" || status.label === copy.uncertain)
     return (
       <span role="status" aria-label={status.reason || status.label} title={status.label}>
         <span aria-hidden className="block size-1.5 rounded-full bg-amber-500" />

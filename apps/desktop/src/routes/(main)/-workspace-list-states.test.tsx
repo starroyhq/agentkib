@@ -283,10 +283,10 @@ it("refreshes cached workspace reads on entry and focus, and only scans on reque
     ).toBeVisible();
     expect(doubles.rescanWorkspace).not.toHaveBeenCalled();
     expect(doubles.requestRefresh).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: tr("workspace.refreshDiscovery") }));
-    await waitFor(() =>
-      expect(doubles.requestRefresh).toHaveBeenCalledExactlyOnceWith("discovery", true),
-    );
+    // Discovery follows by itself; the page has no manual refresh button (U49).
+    expect(
+      screen.queryByRole("button", { name: tr("workspace.refreshDiscovery") }),
+    ).not.toBeInTheDocument();
   } finally {
     visibility.mockRestore();
   }

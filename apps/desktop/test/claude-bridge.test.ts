@@ -9,6 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { Server, request } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -30,6 +31,7 @@ import {
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -52,7 +54,10 @@ import {
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import {
+  bindWorkerReportMessage,
   projectWorkerReports,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
@@ -183,7 +188,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         accept: (returned: boolean) => void,
       ) => {
         claim.assertAuthorized();
-        accept(true);
+        accept(false);
       },
     });
     await f.reconnect();
@@ -296,23 +301,145 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(accepted).not.toHaveBeenCalled();
   });
 
-  it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
-    const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
-    const receipts = new Map([
-      [report.id, false],
-      [report.mergedIds[0]!, true],
-    ]);
-    const overlapping = { ...report, id: randomUUID() };
-    const long = { id: randomUUID(), text: "字".repeat(17_000) };
-    expect(appendReturnedTerminalReports([], receipts, [report, overlapping, long], false)).toEqual(
+  it("keeps the binding when an authorized automatic pairing disconnects before handback", async () => {
+    const f = await fixture();
+    const discoveryFile = path.join(f.root, "bridge-discovery.json");
+    Object.assign(f.options, { discoveryFile, autoTarget: async () => f.target });
+
+    // Observe the actual server response closing. ClientRequest.close alone does not
+    // say whether the broker has seen the disconnect while the handback is waiting.
+    const responseClosed = Promise.withResolvers<boolean>();
+    const listen = Server.prototype.listen;
+    vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+      this: Server,
+      ...args: unknown[]
+    ) {
+      this.prependListener("request", (incoming, response) => {
+        if (incoming.url === CLAUDE_BRIDGE_PATHS.autoPair)
+          response.once("close", () => responseClosed.resolve(response.destroyed));
+      });
+      return Reflect.apply(listen, this, args);
+    } as typeof listen);
+    await f.restart();
+    await f.events({ type: "snapshot", snapshot: f.snapshot });
+    const original = f.connection;
+    const credential = readFileSync(original.credentialPath, "utf8");
+    const { socketPath, autoKey } = JSON.parse(readFileSync(discoveryFile, "utf8")) as {
+      socketPath: string;
+      autoKey: string;
+    };
+
+    const entered = Promise.withResolvers<void>();
+    const allowCommit = Promise.withResolvers<void>();
+    const refusal = Promise.withResolvers<string | undefined>();
+    let handbackCommitted = false;
+    Object.assign(f.options, {
+      acquireTerminal: async (
+        _target: unknown,
+        claim: ClaudeTerminalResumeClaim,
+        accept: (returned: boolean) => void,
+      ) => {
+        claim.assertAuthorized();
+        if (claim.source !== "auto-pair") {
+          accept(true);
+          return;
+        }
+        entered.resolve();
+        await allowCommit.promise;
+        try {
+          // The verified foreground terminal can own the session without a plugin lease.
+          claim.assertAuthorized();
+          handbackCommitted = true;
+          accept(true);
+          refusal.resolve(undefined);
+        } catch (error) {
+          refusal.resolve(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      },
+    });
+
+    const prematureReply = Promise.withResolvers<never>();
+    const abandoned = request(
       {
-        queue: [],
-        moved: new Set([report]),
-        remaining: false,
+        socketPath,
+        path: CLAUDE_BRIDGE_PATHS.autoPair,
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Connection: "close" },
+      },
+      (response) => {
+        response.resume();
+        prematureReply.reject(new Error("automatic pairing replied before its commit gate"));
       },
     );
-    expect(appendReturnedTerminalReports([], receipts, [overlapping, long], true)).toEqual({
-      queue: [long],
+    abandoned.once("error", prematureReply.reject);
+    abandoned.end(JSON.stringify({ ...f.hello, autoKey, instanceId: randomUUID() }));
+    try {
+      await Promise.race([entered.promise, prematureReply.promise]);
+      abandoned.destroy();
+      expect(await responseClosed.promise).toBe(true);
+    } finally {
+      abandoned.destroy();
+      allowCommit.resolve();
+    }
+    const reason = await refusal.promise;
+    const source = f.bridge.terminalHandoverSource(f.target.sessionId);
+    expect({
+      reason,
+      handbackCommitted,
+      bindingRetained: source?.bindingId === original.bindingId,
+      leaseRetained: source?.lastLeaseId === original.leaseId,
+      credentialRetained:
+        existsSync(original.credentialPath) &&
+        readFileSync(original.credentialPath, "utf8") === credential,
+    }).toEqual({
+      reason: "bridge-claim-disconnected",
+      handbackCommitted: true,
+      bindingRetained: true,
+      leaseRetained: true,
+      credentialRetained: true,
+    });
+
+    const terminal = { ...f.hello, instanceId: randomUUID(), bindingId: original.bindingId };
+    const reconnected = await f.http(CLAUDE_BRIDGE_PATHS.reconnect, terminal, original.token);
+    expect(reconnected.status).toBe(200);
+    expect(reconnected.body.bindingId === original.bindingId).toBe(true);
+    expect(reconnected.body.leaseId === original.leaseId).toBe(false);
+    const snapshot = await f.http(
+      CLAUDE_BRIDGE_PATHS.events,
+      {
+        bindingId: original.bindingId,
+        leaseId: reconnected.body.leaseId,
+        nativeId: terminal.nativeId,
+        cwd: terminal.cwd,
+        instanceId: terminal.instanceId,
+        events: [
+          {
+            seq: 1,
+            event: {
+              type: "snapshot",
+              snapshot: { ...f.snapshot, instanceId: terminal.instanceId },
+            },
+          },
+        ],
+      },
+      original.token,
+    );
+    expect(snapshot.status).toBe(200);
+    expect(await f.manage("bridge-status")).toMatchObject({ hasBinding: true, connected: true });
+  });
+
+  it("preserves a whole returned batch and respects the native report size", () => {
+    const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
+    const overlapping = { ...report, id: randomUUID() };
+    const long = { id: randomUUID(), text: "字".repeat(17_000) };
+    expect(appendReturnedTerminalReports([], [report, overlapping, long], false)).toEqual({
+      queue: [report],
+      moved: new Set([report]),
+      remaining: false,
+    });
+    expect(appendReturnedTerminalReports([report], [overlapping, long], true)).toEqual({
+      queue: [report, long],
       moved: new Set([long]),
       remaining: false,
     });
@@ -474,7 +601,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect((await f.events({ ...start, turnId: randomUUID() })).status).toBe(200);
     expect(taskStarted).not.toHaveBeenCalled();
     expect((await f.events(start)).status).toBe(200);
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
@@ -511,7 +642,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     });
     expect(taskStarted).not.toHaveBeenCalled();
     await f.events({ type: "snapshot", snapshot: { ...snapshot, revision: 1, outbox: [item] } });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {
@@ -2422,35 +2557,126 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect(f.live().sendEnabled).toBe(true);
     },
   );
-  it("settles a late send without replacing the title of a newer native turn", async () => {
+  it("binds a late send to the original task and report without replacing the newer title", async () => {
     const f = await fixture(30);
-    const taskStarted = vi.fn();
-    f.bridge.observeWorkers({
-      isWorker: () => true,
-      turnEnded: () => {},
-      waiting: () => {},
-      controlled: () => {},
-      taskStarted,
+    const worker = f.target.sessionId;
+    const workspaceId = f.target.workspaceId;
+    const lead = "late-task-project-agent";
+    const deliveredId = randomUUID();
+    const deliveries: Array<{ id: string; text: string }> = [];
+    const service = new OrchestrationService(
+      f.options.dataDir,
+      f.options.bootId,
+      {
+        control: (request) => f.bridge.request(request),
+        live: async () => f.live(),
+        events: async () => [],
+        session: (id) =>
+          id === worker || id === lead
+            ? { agent: "claude-code", workspaceId, title: "Fixture" }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: workspaceId, name: "Fixture" }],
+      },
+      (id) => id === lead,
+      (_session, _device, text, _canSend, id) => {
+        deliveries.push({ id: id!, text });
+        bindWorkerReportMessage(
+          f.options.dataDir,
+          lead,
+          { type: "request", id: deliveredId },
+          [id!],
+          text,
+        );
+        return false;
+      },
+    );
+    cleanups.push(() => service.close());
+    service.designate({ sessionId: lead, deviceId: "browser-a", workspaceId });
+    await service.assignWorkers({
+      sessionId: lead,
+      deviceId: "browser-a",
+      workspaceId,
+      workers: [worker],
     });
+    const laneId = service.status(lead)!.lanes[0]!.id;
+    let reportReady: Promise<void> | undefined;
+    const observer = {
+      ...workerObserver(() => service),
+      turnEnded: (...args: Parameters<OrchestrationService["laneTurnEnded"]>) => {
+        reportReady = service.laneTurnEnded(...args);
+      },
+    };
+    f.bridge.observeWorkers(observer);
     const original = f.control();
+    service.registry.rememberWorkerTask(lead, laneId, original.requestId, "Task A");
     const first = f.bridge.request(original);
     const [command] = (await f.poll()).body.commands;
     expect(await first).toMatchObject({ controlOutcome: "unknown" });
     const turnId = randomUUID();
     const newerRequestId = randomUUID();
-    await f.events(
-      { type: "turn-start", turnId, revision: 1 },
-      { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
-      { type: "turn-start", turnId: randomUUID(), revision: 3, taskRequestId: newerRequestId },
-    );
-    await f.post("/v1/results", {
+    const newerTurnId = randomUUID();
+    service.registry.rememberWorkerTask(lead, laneId, newerRequestId, "Task B");
+    expect(
+      (
+        await f.events(
+          { type: "turn-start", turnId, revision: 1 },
+          { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
+          { type: "turn-start", turnId: newerTurnId, revision: 3, taskRequestId: newerRequestId },
+        )
+      ).status,
+    ).toBe(200);
+    expect(reportReady).toBeDefined();
+    await reportReady;
+    expect(deliveries).toHaveLength(1);
+    const report = {
+      kind: "user-message",
+      content: deliveries[0]!.text,
+      worker_report_request_id: deliveredId,
+    };
+    const project = () => projectWorkerReports(f.options.dataDir, lead, report);
+    expect(project()).toMatchObject({ worker_reports: { parts: [{ workerTurnId: turnId }] } });
+    expect(project()).not.toMatchObject({
+      worker_reports: { parts: [{ taskRequestIds: expect.any(Array) }] },
+    });
+    expect(service.status(lead)?.lanes[0]?.title).toBe("Task B");
+
+    await f.restart();
+    f.bridge.observeWorkers(observer);
+    expect(
+      (
+        await f.events({
+          type: "snapshot",
+          snapshot: { ...f.snapshot, status: "running", currentTurnId: newerTurnId, revision: 3 },
+        })
+      ).status,
+    ).toBe(200);
+    const receipt = {
       commandId: command.commandId,
       status: "accepted",
       revision: 3,
       turnId,
-    });
+    };
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
     expect(await f.bridge.request(original)).toMatchObject({ accepted: true, completed: true });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, newerRequestId);
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
+    expect((await f.poll()).body.commands).toEqual([]);
+    const reopened = new LeadRegistry(f.options.dataDir, f.options.bootId);
+    expect(reopened.get(lead)?.lanes[0]?.title).toBe("Task B");
+    expect(reopened.workerTurnTaskSources(lead, laneId, turnId)).toEqual([
+      { requestId: original.requestId, source: "worker-send" },
+    ]);
+    expect(reopened.workerTurnTaskSources(lead, laneId, newerTurnId)).toEqual([
+      { requestId: newerRequestId, source: "worker-send" },
+    ]);
+    expect(project()).toMatchObject({
+      content: report.content,
+      worker_reports: {
+        reportId: deliveries[0]!.id,
+        parts: [{ workerTurnId: turnId, taskRequestIds: [original.requestId] }],
+      },
+    });
+    expect(deliveries).toHaveLength(1);
   });
   it("requires the exact current turn to cancel and does not kill a host process", async () => {
     const f = await fixture();

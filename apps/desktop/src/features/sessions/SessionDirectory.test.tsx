@@ -614,6 +614,15 @@ describe("SessionDirectory", () => {
     },
   );
 
+  it("shows one empty state instead of four zero counts when there are no sessions", () => {
+    hub.sessions = [];
+    render(<SessionOverview />);
+    expect(screen.getByText(tr("sessions.noSessions"))).toBeVisible();
+    expect(screen.queryByText(tr("sessions.stat.all"))).toBeNull();
+    expect(screen.queryByText(tr("sessions.stat.metadata"))).toBeNull();
+    expect(screen.queryByRole("heading", { name: tr("sessions.recent") })).toBeNull();
+  });
+
   it("keeps index diagnostics out of the recent conversation overview", () => {
     hub.statuses = [
       {
@@ -652,7 +661,9 @@ describe("SessionDirectory", () => {
     expect(current).toHaveTextContent("codex icon");
     expect(current).not.toHaveTextContent("Codex ·");
     expect(current.querySelector("small")).toBeNull();
-    expect(current.getAttribute("aria-description")).toContain("Codex ·");
+    // A readable session has no record word: just the Agent.
+    expect(current.getAttribute("aria-description")).toContain("\nCodex\n");
+    expect(current.getAttribute("aria-description")).not.toMatch(/Readable|history content/i);
     expect(current.getAttribute("aria-description")).toContain(workspaces[0].path);
     const other = screen.getByRole("button", { name: /Inspect token layout/ });
     expect(other).not.toHaveAttribute("aria-current");

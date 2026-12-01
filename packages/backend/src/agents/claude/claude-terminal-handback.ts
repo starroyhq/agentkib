@@ -28,3 +28,14 @@ export function claudeReportsForTerminal(work: readonly ClaudeHostWork[]) {
     return [{ workId: item.id, report: { id, text: item.input, mergedIds } }];
   });
 }
+
+export function hostReportIds(work: readonly ClaudeHostWork[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of work) {
+    if (item.kind !== "report") continue;
+    for (const id of item.workerReportIds ?? []) ids.add(id);
+    // Handback uses the work ID for an anonymous report.
+    if (!item.workerReportIds?.length || item.id === item.requestId) ids.add(item.id);
+  }
+  return ids;
+}

@@ -23,6 +23,7 @@ import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
+import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
@@ -305,8 +306,18 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           case "settings": {
             const handover = this.bridge.terminalHandoverSource(sessionId);
             if (handover) {
-              if (value.operation === "settings")
-                throw new Error(REMOTE_ERROR_CODES.claudeTerminalHandoverUnavailable);
+              if (value.operation === "settings") {
+                const reason = REMOTE_ERROR_CODES.claudeTerminalHandoverUnavailable;
+                const refusal = recordClaudeControlPreflightRefusal(
+                  this.managed.dataDir,
+                  this.managed.bootId,
+                  sessionId,
+                  value,
+                  reason,
+                );
+                if (refusal) return refusal;
+                throw new Error(reason);
+              }
               const model =
                 handover.reason === null
                   ? await this.managed.terminalHandoverModel(handover).catch(() => undefined)

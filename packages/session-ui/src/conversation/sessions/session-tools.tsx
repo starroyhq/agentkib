@@ -399,7 +399,6 @@ export function SessionTools({
   const settingsStatus =
     limitedSettings && settingsNotice
       ? composerSettingsStatus(
-          locale,
           settingsNotice,
           (reason) => explainReason(reason).text,
           t.notDispatched,

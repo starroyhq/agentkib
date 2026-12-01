@@ -26,7 +26,10 @@ import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 
 export function devinWorkerPromptObserver(
-  host: { dataDir: string; taskStarted?(sessionId: string, requestId: string): void },
+  host: {
+    dataDir: string;
+    taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+  },
   { sessionId, requestId }: { sessionId: string; requestId: string },
 ) {
   return {
@@ -36,7 +39,7 @@ export function devinWorkerPromptObserver(
         // Same identity as the native history projection of chat_message.message_id.
         id: `devin-${messageId}`,
       }),
-    onTaskStarted: () => host.taskStarted?.(sessionId, requestId),
+    onTaskStarted: (turnId: string) => host.taskStarted?.(sessionId, requestId, turnId),
   };
 }
 
@@ -759,7 +762,7 @@ export class DevinManagedRunner {
     options: {
       confirmPermission?: boolean;
       onNativeUserMessage?: (id: string) => boolean;
-      onTaskStarted?: () => void;
+      onTaskStarted?: (turnId: string) => void;
     } = {},
   ): Promise<void> {
     if (this.#closed) throw new Error("session-runner-unavailable");
@@ -845,7 +848,8 @@ export class DevinManagedRunner {
     this.#reason = null;
     this.#usageLimit = null;
     this.#approvals.clear();
-    this.#turnId = randomUUID();
+    const turnId = randomUUID();
+    this.#turnId = turnId;
     this.#planProgress = null;
     this.#revision++;
     this.#publishState();
@@ -866,7 +870,7 @@ export class DevinManagedRunner {
       startedAt,
       leadToolRules,
       reportPrompt,
-      observeAcpWorkerTaskStart(options.onTaskStarted),
+      observeAcpWorkerTaskStart(() => options.onTaskStarted?.(turnId)),
     );
   }
 

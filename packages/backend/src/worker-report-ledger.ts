@@ -1,3 +1,4 @@
+import { readWorkerReportTurnSources } from "./orchestration-turn-sources";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
@@ -170,7 +171,22 @@ function collectView(
     const row = select.get(sessionId, id) as { view: string } | undefined;
     if (!row) return;
     const view = JSON.parse(row.view) as WorkerReportView;
-    parts.push(...view.parts);
+    for (const part of view.parts) {
+      const sources = readWorkerReportTurnSources(database, sessionId, part);
+      parts.push(
+        sources.length
+          ? {
+              ...part,
+              taskRequestIds: [
+                ...new Set([
+                  ...(part.taskRequestIds ?? []),
+                  ...sources.map(({ requestId }) => requestId),
+                ]),
+              ],
+            }
+          : part,
+      );
+    }
     omitted ||= view.omittedDetails === true;
   }
   return parts.length

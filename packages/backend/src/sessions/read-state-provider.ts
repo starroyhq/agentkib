@@ -43,6 +43,7 @@ export interface NativeReadStateObserver {
   ): Promise<ConversationReadState>;
   revision(target: NativeReadStateTarget): string | null;
   pollPage(target: NativeReadStateTarget): Promise<void>;
+  keepUnchangedPoll?(target: NativeReadStateTarget): boolean;
   close(): Promise<void>;
 }
 
@@ -69,11 +70,7 @@ export interface ReadStateProvider {
   };
   readonly reuseTarget?: true;
   readTranscript?(transcript: string): Promise<string> | string;
-  observeTranscript?(
-    ledger: ReadStateLedger,
-    key: string,
-    file: string,
-  ): { changed: boolean; complete: boolean };
+  readonly transcriptProvider?: "codex" | "claude-code";
   verifyTranscriptResult?(
     ledger: ReadStateLedger,
     key: string,

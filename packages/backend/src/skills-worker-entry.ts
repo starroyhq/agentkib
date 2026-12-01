@@ -1,6 +1,14 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Catalog } from "./catalog";
+import { Commands } from "./commands";
+import { Context } from "./context";
+import { Doctor } from "./doctor";
 import { Skills } from "./skills";
+import { DOCTOR_SUMMARY_WORKER_TASK } from "./skills-worker";
+import { Sql } from "./sql";
 import { BackendTaskError, TaskContext, runWithTask, type TaskWorkspace } from "./task-executor";
 
 if (!parentPort) throw new Error("Skills must run in a worker");
@@ -10,6 +18,28 @@ let workspaces: Array<{ id: string; path: string }> = [];
 const skills = new Skills(data.environment, data.dataDir, () => workspaces);
 let active: TaskContext | undefined;
 const checks = new Map<string, { resolve(): void; reject(error: Error): void }>();
+let doctorDatabase: DatabaseSync | undefined;
+let doctor: Doctor | undefined;
+const doctorCommands = new Commands();
+
+function workspacePath(id: string): string {
+  const found = workspaces.find((workspace) => workspace.id === id);
+  if (!found) throw new Error("Workspace is unavailable");
+  return found.path;
+}
+
+async function doctorSummary(params: Record<string, unknown>) {
+  const { workspaceId, workspacePath: expectedPath } = params;
+  if (typeof workspaceId !== "string" || workspacePath(workspaceId) !== expectedPath)
+    throw new Error("Workspace is unavailable");
+  if (!doctor) {
+    doctorDatabase = new DatabaseSync(path.join(data.dataDir, "agentkib.db"), { readOnly: true });
+    doctorDatabase.exec("PRAGMA busy_timeout = 5000");
+    const catalog = new Catalog(new Sql(doctorDatabase));
+    doctor = new Doctor(new Context(catalog, doctorCommands, data.environment), workspacePath);
+  }
+  return (await doctor.report(workspaceId)).summary;
+}
 
 function verifyWorkspace(scope: TaskWorkspace): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -50,6 +80,8 @@ port.on("message", (message: WorkerRequest) => {
   }
   if (message.type === "close") {
     if (active) throw new Error("Cannot close a writing Skill worker");
+    doctorCommands.close();
+    doctorDatabase?.close();
     port.close();
     return;
   }
@@ -60,7 +92,9 @@ port.on("message", (message: WorkerRequest) => {
   void runWithTask(task, async () => {
     try {
       task.checkpoint();
-      const result = await skills.request(message.method, message.params);
+      const result = await (message.method === DOCTOR_SUMMARY_WORKER_TASK
+        ? doctorSummary(message.params)
+        : skills.request(message.method, message.params));
       // A completed local commit and a stale catalog remain truthful results after cancellation.
       const stale =
         message.method === "skills.listCatalog" &&

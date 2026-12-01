@@ -1,3 +1,4 @@
+import { WindowedSessionRows } from "@agentkib/session-ui";
 import {
   DelayedSpinner,
   LoadingSkeleton,
@@ -380,6 +381,7 @@ export function GlobalSearchDialog({
             </div>
             <div
               ref={resultsRef}
+              data-windowed-session-viewport
               className="min-h-0 overflow-y-auto p-2"
               style={{ maxHeight: "min(520px, calc(80dvh - 56px))" }}
             >
@@ -405,39 +407,52 @@ export function GlobalSearchDialog({
                         <h3 className="px-3 pb-1 pt-3 text-xs font-medium text-muted-foreground">
                           {group.title}
                         </h3>
-                        {group.results.slice(0, limits[group.id] ?? PAGE_SIZE).map((result) => (
-                          <Button
-                            key={result.id}
-                            id={optionId(visible.indexOf(result))}
-                            role="option"
-                            tabIndex={-1}
-                            title={result.title}
-                            aria-label={[result.label, result.description]
-                              .filter(Boolean)
-                              .join(" ")}
-                            aria-selected={active?.id === result.id}
-                            variant="bare"
-                            size="content"
-                            className="flex min-h-12 w-full justify-start gap-3 rounded-lg px-3 py-2 text-left hover:bg-muted aria-selected:bg-muted"
-                            onFocus={() => setActiveId(result.id)}
-                            onClick={result.select}
-                          >
-                            <span className="shrink-0 text-muted-foreground">{result.icon}</span>
-                            <span className="min-w-0">
-                              <span className="block truncate text-sm font-medium">
-                                {result.label}
-                              </span>
-                              {result.description && (
-                                <span
-                                  className="block truncate text-sm text-muted-foreground"
-                                  title={result.description}
-                                >
-                                  {result.description}
-                                </span>
+                        <WindowedSessionRows
+                          items={group.results.slice(0, limits[group.id] ?? PAGE_SIZE)}
+                          rowKey={(result) => result.id}
+                          estimate={56}
+                          viewport={resultsRef}
+                          enabled={(limits[group.id] ?? PAGE_SIZE) > 96}
+                          revealKey={active?.id}
+                          render={(result, index) => (
+                            <Button
+                              key={result.id}
+                              id={optionId(visible.indexOf(result))}
+                              role="option"
+                              tabIndex={-1}
+                              title={result.title}
+                              aria-label={[result.label, result.description]
+                                .filter(Boolean)
+                                .join(" ")}
+                              aria-selected={active?.id === result.id}
+                              aria-posinset={index + 1}
+                              aria-setsize={Math.min(
+                                group.results.length,
+                                limits[group.id] ?? PAGE_SIZE,
                               )}
-                            </span>
-                          </Button>
-                        ))}
+                              variant="bare"
+                              size="content"
+                              className="flex min-h-12 w-full justify-start gap-3 rounded-lg px-3 py-2 text-left hover:bg-muted aria-selected:bg-muted"
+                              onFocus={() => setActiveId(result.id)}
+                              onClick={result.select}
+                            >
+                              <span className="shrink-0 text-muted-foreground">{result.icon}</span>
+                              <span className="min-w-0">
+                                <span className="block truncate text-sm font-medium">
+                                  {result.label}
+                                </span>
+                                {result.description && (
+                                  <span
+                                    className="block truncate text-sm text-muted-foreground"
+                                    title={result.description}
+                                  >
+                                    {result.description}
+                                  </span>
+                                )}
+                              </span>
+                            </Button>
+                          )}
+                        />
                       </div>
                     ),
                 )}

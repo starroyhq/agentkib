@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { DoctorSummary } from "./doctor";
 import {
   BackendTaskError,
   BoundedTaskQueue,
@@ -19,6 +20,7 @@ export function skillWorkspaces(values: unknown[]): Workspace[] {
   });
 }
 type Pending = { task: TaskContext; resolve(value: unknown): void; reject(error: Error): void };
+export const DOCTOR_SUMMARY_WORKER_TASK = "doctor.summary";
 
 /** Skills state, scans and hashing live in one worker; only its bounded admission queue lives here. */
 export class SkillsWorker {
@@ -44,6 +46,12 @@ export class SkillsWorker {
     this.#worker.on("exit", () => {
       if (!this.#closing || this.#pending) this.#failed();
     });
+  }
+  async doctorSummary(workspaceId: string, workspacePath: string): Promise<DoctorSummary> {
+    return (await this.request(DOCTOR_SUMMARY_WORKER_TASK, {
+      workspaceId,
+      workspacePath,
+    })) as DoctorSummary;
   }
   request(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (this.#failure) return Promise.reject(this.#failure);

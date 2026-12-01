@@ -5,6 +5,10 @@ import {
   PendingReviewLane,
   presentCatalogSourceReason,
   reasonCodeActionLabel,
+  observeWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  WindowedSessionRows,
   sessionContinuationListState,
   SessionContinuationDot,
   SessionPinnedMark,
@@ -19,7 +23,7 @@ import { WorktreeMark, worktreeCopy, worktreeLabel } from "@agentkib/session-ui"
 import { NativeSelect } from "@agentkib/ui/native-select";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
-import { useId, useState, Fragment, type ReactNode } from "react";
+import { useId, useState, useRef, useLayoutEffect, Fragment, type ReactNode } from "react";
 import {
   Bot,
   ChevronDown,
@@ -115,6 +119,7 @@ export function SessionCatalog({
   execution?: boolean;
   onExecutionChange?: (execution: boolean) => void;
 }) {
+  const viewport = useRef<HTMLDivElement>(null);
   const t = dictionaries[locale],
     c = catalogCopyForSurface(locale, "web");
   const [query, setQuery] = useState("");
@@ -141,6 +146,21 @@ export function SessionCatalog({
     t.untitled,
   );
   const groups = groupSessions(filtered, workspaces ?? [], { execution });
+  const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
+  const positionScope = JSON.stringify([agent, filter, query, execution]);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    restoreSessionScrollAnchor(element, position.current, positionScope);
+    position.current = sessionScrollPosition(element, positionScope);
+  });
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    return observeWindowedSessionRows(element, () => {
+      position.current = sessionScrollPosition(element, positionScope);
+    });
+  }, [positionScope]);
   const agents = [
     ...new Set([...visibleSessions.map((s) => s.agent), ...(agent === "all" ? [] : [agent])]),
   ];
@@ -248,15 +268,25 @@ export function SessionCatalog({
           </label>
         )}
       </div>
-      {reviewLane && (
-        <PendingReviewLane
-          sessions={filtered}
-          locale={locale}
-          onSelect={onSelect}
-          context={readContext}
-        />
-      )}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4">
+      <div
+        ref={viewport}
+        data-windowed-session-viewport
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4"
+        style={{ overflowAnchor: "none" }}
+        onScroll={(event) => {
+          if (event.target === event.currentTarget)
+            position.current = sessionScrollPosition(event.currentTarget, positionScope);
+        }}
+      >
+        {reviewLane && (
+          <PendingReviewLane
+            sessions={filtered}
+            locale={locale}
+            onSelect={onSelect}
+            context={readContext}
+            viewport={viewport}
+          />
+        )}
         {!indexEnabled ? (
           <p>{t.indexDisabled}</p>
         ) : status === "loading" ? (
@@ -292,6 +322,7 @@ export function SessionCatalog({
             {groups.map((group) => {
               const { sessions: rows, label } = group;
               const open = !!query.trim() || !collapsed[group.id];
+              const workerGroups = groupWorkersUnderLeads(rows);
               const worktrees = group.worktrees.length
                 ? `${w.count(group.worktrees.length)}: ${group.worktrees.join(", ")}`
                 : "";
@@ -299,7 +330,10 @@ export function SessionCatalog({
               const activity = sessionGroupActivity(rows, locale);
               return (
                 <section key={group.id} className="space-y-1" aria-label={label}>
-                  <div className="relative flex items-center">
+                  <div
+                    className="relative flex items-center"
+                    data-directory-anchor={`workspace:${group.id}`}
+                  >
                     <Button
                       variant="ghost"
                       className="h-auto min-h-11 min-w-11 flex-1 justify-start gap-2 px-2 text-xs text-muted-foreground [&>strong]:min-w-0 [&>strong]:truncate [&>strong]:text-left [&>strong]:font-medium [&>small]:text-[11px]"
@@ -344,156 +378,183 @@ export function SessionCatalog({
                       <span>{group.path}</span>
                     </details>
                   </div>
-                  {open &&
-                    groupWorkersUnderLeads(rows).map(({ session: topSession, workers }) => {
-                      const renderCatalogRow = (
-                        s: ConversationSessionSummary,
-                        nested: boolean,
-                        leadWorkersCount = 0,
-                        workersOpen = true,
-                        hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
-                      ) => {
-                        const runtime = sessionContinuationListState(s, locale);
-                        const title = displaySessionTitle(s.title, t.untitled);
-                        const fork = s.origin === "interactive" && !!s.forked_from_session_id;
-                        const role = s.orchestration;
-                        const lead =
-                          role?.role === "worker"
-                            ? sessions.find((item) => item.id === role.leadId)
-                            : undefined;
-                        const delegation = s.orchestration
-                          ? orchestrationText(
-                              s.orchestration,
-                              lead ? displaySessionTitle(lead.title, t.untitled) : null,
-                              locale,
-                            )
-                          : "";
-                        const leadPaused =
-                          s.orchestration?.role === "lead" &&
-                          s.orchestration.paused &&
-                          !s.orchestration.recovering;
-                        const description = `${agentName(s.agent)} · ${title}${s.availability !== "readable" ? ` · ${t.metadataOnly}` : ""}${s.archived ? ` · ${c.archived}` : ""}${fork ? ` · ${c.fork}` : ""}${s.origin === "execution" ? ` · ${w.execution}` : ""}${delegation ? ` · ${delegation}` : ""}${s.worktree ? ` · ${worktreeLabel(s.worktree, locale)}` : ""}`;
-                        const toggleLabel = toggleLeadWorkersLabel(
-                          leadWorkersCount,
-                          workersOpen,
-                          locale,
-                        );
-                        return (
-                          <div
-                            key={s.id}
-                            className="group/session flex items-center gap-1"
-                            data-session-menu-row
-                            data-nested-worker={nested ? "true" : undefined}
-                          >
-                            <Button
-                              variant="ghost"
-                              className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left [&>strong]:min-w-0 [&>strong]:flex-1 [&>strong]:truncate [&>strong]:text-[13px] [&>strong]:font-normal ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
-                              aria-label={`${description}${runtime?.dot ? ` · ${runtime.label}` : ""}`}
-                              title={description}
-                              aria-current={s.id === selected ? "page" : undefined}
-                              disabled={s.availability !== "readable"}
-                              onClick={() => onSelect(s.id)}
-                              aria-keyshortcuts={rowMenu ? "Shift+F10 ContextMenu" : undefined}
+                  {open && (
+                    <WindowedSessionRows
+                      items={workerGroups}
+                      rowKey={({ session }) => session.id}
+                      estimate={({ session, workers }) =>
+                        44 +
+                        (query.trim() ||
+                        workers.some((worker) => worker.id === selected) ||
+                        !collapsedLeads[session.id]
+                          ? workers.length * 48
+                          : 0)
+                      }
+                      viewport={viewport}
+                      enabled={filtered.length > 96}
+                      listLabel={label}
+                      render={({ session: topSession, workers }) => {
+                        const renderCatalogRow = (
+                          s: ConversationSessionSummary,
+                          nested: boolean,
+                          leadWorkersCount = 0,
+                          workersOpen = true,
+                          hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
+                        ) => {
+                          const runtime = sessionContinuationListState(s, locale);
+                          const title = displaySessionTitle(s.title, t.untitled);
+                          const fork = s.origin === "interactive" && !!s.forked_from_session_id;
+                          const role = s.orchestration;
+                          const lead =
+                            role?.role === "worker"
+                              ? sessions.find((item) => item.id === role.leadId)
+                              : undefined;
+                          const delegation = s.orchestration
+                            ? orchestrationText(
+                                s.orchestration,
+                                lead ? displaySessionTitle(lead.title, t.untitled) : null,
+                                locale,
+                              )
+                            : "";
+                          const leadPaused =
+                            s.orchestration?.role === "lead" &&
+                            s.orchestration.paused &&
+                            !s.orchestration.recovering;
+                          const description = `${agentName(s.agent)} · ${title}${s.availability !== "readable" ? ` · ${t.metadataOnly}` : ""}${s.archived ? ` · ${c.archived}` : ""}${fork ? ` · ${c.fork}` : ""}${s.origin === "execution" ? ` · ${w.execution}` : ""}${delegation ? ` · ${delegation}` : ""}${s.worktree ? ` · ${worktreeLabel(s.worktree, locale)}` : ""}`;
+                          const toggleLabel = toggleLeadWorkersLabel(
+                            leadWorkersCount,
+                            workersOpen,
+                            locale,
+                          );
+                          return (
+                            <div
+                              key={s.id}
+                              className="group/session flex items-center gap-1"
+                              data-session-menu-row
+                              data-directory-anchor={`session:${s.id}`}
+                              data-nested-worker={nested ? "true" : undefined}
                             >
-                              <AgentMark agent={s.agent} />
-                              <strong>{title}</strong>
-                              {s.pinned === true && <SessionPinnedMark locale={locale} />}
-                              {runtime?.dot && (
-                                <SessionContinuationDot
-                                  label={runtime.label}
-                                  active={runtime.active}
-                                  waiting={runtime.waiting}
-                                  terminal={runtime.terminal}
-                                  unread={runtime.unread}
-                                />
-                              )}
-                              {runtime &&
-                                !runtime.dot &&
-                                s.continuation?.reason === "codex-cli-version-too-old" && (
-                                  <span className="shrink-0 text-xs text-muted-foreground">
-                                    {runtime.label}
-                                  </span>
-                                )}
-                              {pendingSessions[s.id] && !runtime?.waiting && (
-                                <span
-                                  aria-label={interactionCopy[locale].pending}
-                                  title={interactionCopy[locale].pending}
-                                  className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
-                                />
-                              )}
-                              {s.origin === "execution" && (
-                                <Bot size={12} className="shrink-0" aria-hidden="true" />
-                              )}
-                              {s.orchestration && (
-                                <OrchestrationIcon
-                                  role={s.orchestration.role}
-                                  paused={leadPaused}
-                                />
-                              )}
-                              {s.worktree && <WorktreeMark worktree={s.worktree} locale={locale} />}
-                              {fork && <GitBranch size={14} aria-hidden="true" />}
-                            </Button>
-                            {leadWorkersCount > 0 && (
                               <Button
-                                type="button"
                                 variant="ghost"
-                                size="sm"
-                                data-lead-workers-toggle={s.id}
-                                aria-expanded={workersOpen}
-                                aria-label={toggleLabel}
-                                title={toggleLabel}
-                                onClick={() => toggleLeadWorkers(s.id)}
-                                className="h-8 shrink-0 gap-0.5 rounded-md px-1.5 text-[11px] tabular-nums text-muted-foreground hover:bg-muted hover:text-foreground"
+                                className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left [&>strong]:min-w-0 [&>strong]:flex-1 [&>strong]:truncate [&>strong]:text-[13px] [&>strong]:font-normal ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
+                                aria-label={`${description}${runtime?.dot ? ` · ${runtime.label}` : ""}`}
+                                title={description}
+                                aria-current={s.id === selected ? "page" : undefined}
+                                disabled={s.availability !== "readable"}
+                                onClick={() => onSelect(s.id)}
+                                aria-keyshortcuts={rowMenu ? "Shift+F10 ContextMenu" : undefined}
                               >
-                                {!workersOpen && hiddenWorkerActivity?.label && (
+                                <AgentMark agent={s.agent} />
+                                <strong>{title}</strong>
+                                {s.pinned === true && <SessionPinnedMark locale={locale} />}
+                                {runtime?.dot && (
                                   <SessionContinuationDot
-                                    label={hiddenWorkerActivity.label}
-                                    active={
-                                      hiddenWorkerActivity.running > 0 &&
-                                      hiddenWorkerActivity.waiting === 0
-                                    }
-                                    waiting={hiddenWorkerActivity.waiting > 0}
+                                    label={runtime.label}
+                                    active={runtime.active}
+                                    waiting={runtime.waiting}
+                                    terminal={runtime.terminal}
+                                    unread={runtime.unread}
                                   />
                                 )}
-                                <span>{leadWorkersCount}</span>
-                                {workersOpen ? (
-                                  <ChevronDown size={12} aria-hidden="true" />
-                                ) : (
-                                  <ChevronRight size={12} aria-hidden="true" />
+                                {runtime &&
+                                  !runtime.dot &&
+                                  s.continuation?.reason === "codex-cli-version-too-old" && (
+                                    <span className="shrink-0 text-xs text-muted-foreground">
+                                      {runtime.label}
+                                    </span>
+                                  )}
+                                {pendingSessions[s.id] && !runtime?.waiting && (
+                                  <span
+                                    aria-label={interactionCopy[locale].pending}
+                                    title={interactionCopy[locale].pending}
+                                    className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+                                  />
                                 )}
+                                {s.origin === "execution" && (
+                                  <Bot size={12} className="shrink-0" aria-hidden="true" />
+                                )}
+                                {s.orchestration && (
+                                  <OrchestrationIcon
+                                    role={s.orchestration.role}
+                                    paused={leadPaused}
+                                  />
+                                )}
+                                {s.worktree && (
+                                  <WorktreeMark worktree={s.worktree} locale={locale} />
+                                )}
+                                {fork && <GitBranch size={14} aria-hidden="true" />}
                               </Button>
-                            )}
-                            {rowMenu?.(s)}
-                          </div>
-                        );
-                      };
-
-                      const workerSelected = workers.some((worker) => worker.id === selected);
-                      const workersOpen =
-                        !!query.trim() || workerSelected || !collapsedLeads[topSession.id];
-                      const workerActivity = workers.length
-                        ? sessionGroupActivity(workers, locale)
-                        : undefined;
-                      return (
-                        <Fragment key={topSession.id}>
-                          {renderCatalogRow(
-                            topSession,
-                            false,
-                            workers.length,
-                            workersOpen,
-                            workerActivity,
-                          )}
-                          {workers.length > 0 && workersOpen && (
-                            <div
-                              data-lead-workers-group={topSession.id}
-                              className="ml-4 space-y-1 border-l border-border/70 pl-2"
-                            >
-                              {workers.map((worker) => renderCatalogRow(worker, true))}
+                              {leadWorkersCount > 0 && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  data-lead-workers-toggle={s.id}
+                                  aria-expanded={workersOpen}
+                                  aria-label={toggleLabel}
+                                  title={toggleLabel}
+                                  onClick={() => toggleLeadWorkers(s.id)}
+                                  className="h-8 shrink-0 gap-0.5 rounded-md px-1.5 text-[11px] tabular-nums text-muted-foreground hover:bg-muted hover:text-foreground"
+                                >
+                                  {!workersOpen && hiddenWorkerActivity?.label && (
+                                    <SessionContinuationDot
+                                      label={hiddenWorkerActivity.label}
+                                      active={
+                                        hiddenWorkerActivity.running > 0 &&
+                                        hiddenWorkerActivity.waiting === 0
+                                      }
+                                      waiting={hiddenWorkerActivity.waiting > 0}
+                                    />
+                                  )}
+                                  <span>{leadWorkersCount}</span>
+                                  {workersOpen ? (
+                                    <ChevronDown size={12} aria-hidden="true" />
+                                  ) : (
+                                    <ChevronRight size={12} aria-hidden="true" />
+                                  )}
+                                </Button>
+                              )}
+                              {rowMenu?.(s)}
                             </div>
-                          )}
-                        </Fragment>
-                      );
-                    })}
+                          );
+                        };
+
+                        const workerSelected = workers.some((worker) => worker.id === selected);
+                        const workersOpen =
+                          !!query.trim() || workerSelected || !collapsedLeads[topSession.id];
+                        const workerActivity = workers.length
+                          ? sessionGroupActivity(workers, locale)
+                          : undefined;
+                        return (
+                          <Fragment key={topSession.id}>
+                            {renderCatalogRow(
+                              topSession,
+                              false,
+                              workers.length,
+                              workersOpen,
+                              workerActivity,
+                            )}
+                            {workers.length > 0 && workersOpen && (
+                              <div
+                                data-lead-workers-group={topSession.id}
+                                className="ml-4 space-y-1 border-l border-border/70 pl-2"
+                              >
+                                <WindowedSessionRows
+                                  items={workers}
+                                  rowKey={(worker) => worker.id}
+                                  estimate={48}
+                                  viewport={viewport}
+                                  enabled={filtered.length > 96 && workers.length > 24}
+                                  listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
+                                  render={(worker) => renderCatalogRow(worker, true)}
+                                />
+                              </div>
+                            )}
+                          </Fragment>
+                        );
+                      }}
+                    />
+                  )}
                 </section>
               );
             })}

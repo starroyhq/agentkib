@@ -266,7 +266,6 @@ import {
   BACKEND_PLAN_PROJECT_ASSETS,
 } from "./migration";
 import { haltOwnTurns } from "./lead-turn-origin";
-
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
 
@@ -781,6 +780,7 @@ export class TypeScriptBackend {
           this.#context,
           (id) => store.workspacePath(id),
           new StoredDoctorSummaries(store.sql),
+          this.#skills.doctorSummary.bind(this.#skills),
         );
         this.#workspaceApplications = new WorkspaceApplications(
           dataDir,

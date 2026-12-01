@@ -204,7 +204,7 @@ export function SessionUnavailableSlot({
     showsPausedSessionQueue(schedule, selectedLive) &&
     access.status === "approved" &&
     access.device?.advancedControl === true &&
-    hasPendingQueue !== false;
+    (hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed");
   const canResume = !!(
     queuePaused &&
     runSessionAction &&

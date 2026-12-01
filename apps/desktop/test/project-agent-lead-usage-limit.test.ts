@@ -403,7 +403,7 @@ describe("a Project Agent at its own usage limit", () => {
     expect(control).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a restored Codex hold until the user returns", async () => {
+  it("recovers a restored Codex deadline without requiring user action", async () => {
     let limited = true;
     const runtime = harness("codex", armed, () => limited);
     const before = runtime.open("boot");
@@ -411,12 +411,13 @@ describe("a Project Agent at its own usage limit", () => {
     await report(before, "first", "Done.");
     await before.close();
 
-    limited = false;
-    runtime.read(async () => cleared);
     const restored = runtime.open("new-boot");
     await restored.catchUp();
     expect(runtime.delivered).not.toHaveBeenCalled();
-    restored.userSpoke(owner.sessionId);
+    expect(restored.roles().get(owner.sessionId)).not.toHaveProperty("requiresUser");
+    limited = false;
+    runtime.read(async () => cleared);
+    await restored.catchUp();
     await restored.catchUp();
     expect(runtime.delivered).toHaveBeenCalledTimes(1);
   });

@@ -7,36 +7,66 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
   CODEX_ACCOUNT_LIMIT_PARAMS,
+  CODEX_ACCOUNT_SESSIONS_METHOD,
   CodexUsageLimits,
 } from "../../../packages/backend/src/agents/codex/usage-limits";
+import { readManagedUsageLimit } from "../../../packages/backend/src/managed-ledger";
+import * as ledger from "../../../packages/backend/src/managed-ledger";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const close of cleanup.splice(0)) await close();
 });
 
-async function fixture() {
+function account(userId: string) {
+  return {
+    activeSessionId: "login",
+    sessions: [
+      {
+        sessionId: "login",
+        isActive: true,
+        userId,
+        selectedWorkspaceAccountId: "workspace",
+      },
+    ],
+  };
+}
+
+async function fixture(
+  withAccount = false,
+  options: Partial<ConstructorParameters<typeof CodexUsageLimits>[0]> = {},
+) {
   const dataDir = await mkdtemp(path.join(tmpdir(), "agentkib-codex-usage-limits-"));
   const publishLimit = vi.fn();
-  const limits = new CodexUsageLimits({
-    dataDir,
-    runtimeBootId: "boot",
-    isShuttingDown: () => false,
-    readLive: async () => ({}),
-    controlSession: async () => ({}),
-    publishLimit,
-    limitEnded: () => undefined,
-    home: () => dataDir,
-    readAccountLimit: async () => ({}),
-    reloadIdleRunner: async () => undefined,
-  });
+  const controlSession = vi.fn(async () => ({ accepted: true }));
+  const readAccountLimit = vi.fn(async () => ({ ordinaryUsageAllowed: true }));
+  const readAccount = vi.fn(async () => account("fixture-original"));
+  const open = (runtimeBootId = "boot") =>
+    new CodexUsageLimits({
+      dataDir,
+      runtimeBootId,
+      isShuttingDown: () => false,
+      readLive: async () => ({ status: "idle", runtimeBootId, revision: 9 }),
+      controlSession,
+      publishLimit,
+      limitEnded: () => undefined,
+      home: () => dataDir,
+      readAccountLimit,
+      ...(withAccount && { readAccount, accountSalt: () => "fixture-local-salt" }),
+      reloadIdleRunner: async () => undefined,
+      ...options,
+    });
+  const limits = open();
   cleanup.push(async () => {
     limits.stopTimers();
     await rm(dataDir, { recursive: true, force: true });
   });
   const hit = (turnId: string) => {
     const quota = Promise.withResolvers<unknown>();
-    const request = vi.fn(() => quota.promise);
+    const request = vi.fn((method: string) =>
+      method === CODEX_ACCOUNT_SESSIONS_METHOD ? readAccount() : quota.promise,
+    );
     limits.onTurnCompleted(
       "session",
       { request },
@@ -70,14 +100,271 @@ async function fixture() {
       false,
     );
   const live = () => limits.projectLive("session", { executionMode: "codex-managed" });
-  return { limits, hit, publishLimit, userSend, live };
+  return {
+    dataDir,
+    limits,
+    open,
+    hit,
+    publishLimit,
+    userSend,
+    live,
+    controlSession,
+    readAccountLimit,
+    readAccount,
+  };
 }
 
 describe("Codex quota reads after a terminal usage-limit error", () => {
+  it("retires a restored deadline missed by 31 minutes unless a usage-limited goal can resume", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const f = await fixture();
+    f.hit("first")(Math.ceil(Date.now() / 1_000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    vi.setSystemTime(due + 31 * 60_000);
+    const later = f.open("replacement");
+    try {
+      later.view("session");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(f.readAccountLimit).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit).toMatchObject({
+        manual: "stale",
+        continueAt: null,
+      });
+    } finally {
+      later.stopTimers();
+    }
+  });
+
+  it.each(["deleted", "archived", "used in old version"] as const)(
+    "clears a restored Codex hold when the session is %s",
+    async (what) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const target = vi.fn<
+        NonNullable<ConstructorParameters<typeof CodexUsageLimits>[0]["target"]>
+      >(() => ({ stored: { archived: false }, indexed: null }));
+      const endedTurns = vi.fn(async () => [
+        {
+          turnId: "new",
+          outcome: "completed" as const,
+          startedAt: new Date(Date.now() - 1_000).toISOString(),
+          endedAt: new Date().toISOString(),
+        },
+      ]);
+      const f = await fixture(false, {
+        target,
+        ...(what === "used in old version" && { endedTurns }),
+      });
+      f.hit("first")(Math.ceil(Date.now() / 1_000) + 1);
+      await setImmediate();
+      const due = f.limits.view("session")!.continueAt!;
+      f.limits.stopTimers();
+      if (what === "archived")
+        target.mockReturnValue({ stored: { archived: true }, indexed: null });
+      if (what === "deleted") target.mockReturnValue({ stored: null, indexed: null });
+      vi.setSystemTime(due);
+      const later = f.open("replacement");
+      try {
+        later.view("session");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(readManagedUsageLimit(f.dataDir, "session")).toBeNull();
+        expect(f.controlSession).not.toHaveBeenCalled();
+      } finally {
+        later.stopTimers();
+      }
+    },
+  );
+
+  it("rechecks a restored quota with backoff without rewriting every probe, then retires the hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const readAccountLimit = vi.fn(async () => ({ ordinaryUsageAllowed: false }));
+    const live = { status: "idle", goal: { status: "usageLimited" } };
+    const f = await fixture(false, { readAccountLimit, readLive: async () => live });
+    f.hit("first")(Math.ceil(Date.now() / 1_000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    vi.setSystemTime(due);
+    const later = f.open("replacement");
+    const save = vi.spyOn(ledger, "saveManagedUsageLimit");
+    try {
+      later.view("session");
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(readAccountLimit).toHaveBeenCalledTimes(5);
+      expect(save).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(later.view("session")).toMatchObject({ manual: "stale", continueAt: null });
+      expect(f.controlSession).not.toHaveBeenCalled();
+    } finally {
+      later.stopTimers();
+      save.mockRestore();
+    }
+  });
+
+  it("retains the original deadline and attempt count after restart", async () => {
+    const { limits, open, hit } = await fixture();
+    const resetSeconds = Math.ceil(Date.now() / 1_000) + 3_600;
+    hit("first")(resetSeconds);
+    await setImmediate();
+    const held = limits.view("session");
+    expect(held).toMatchObject({ resetsAt: resetSeconds * 1000, autoContinues: 0, manual: null });
+    limits.stopTimers();
+    const restarted = open("next-boot");
+    try {
+      expect(restarted.view("session")).toEqual(held);
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
+  it("recognizes a replacement account after restart without dispatching or exposing its identity", async () => {
+    const f = await fixture(true);
+    const seconds = Math.ceil(Date.now() / 1000);
+    f.hit("first")(seconds + 3600);
+    await setImmediate();
+    const persisted = readManagedUsageLimit(f.dataDir, "session")?.limit;
+    expect(persisted?.accountKey).toMatch(/^[a-f0-9]{64}$/);
+    expect(f.limits.view("session")).not.toHaveProperty("accountKey");
+    f.limits.stopTimers();
+    const restarted = f.open("next-boot");
+    try {
+      f.readAccount.mockResolvedValue(account("fixture-replacement"));
+      restarted.observeAccount();
+      await setImmediate();
+      expect(f.readAccountLimit).toHaveBeenCalledTimes(1);
+      expect(restarted.view("session")).toBeNull();
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")).toBeNull();
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
+  it("waits for the replacement account proof before consuming a restored hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const limitEnded = vi.fn();
+    const f = await fixture(true, { limitEnded });
+    f.hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    const identity = Promise.withResolvers<ReturnType<typeof account>>();
+    f.readAccount.mockReturnValue(identity.promise);
+    const restarted = f.open("replacement");
+    try {
+      restarted.observeAccount();
+      await vi.advanceTimersByTimeAsync(due - Date.now());
+      expect(f.controlSession).not.toHaveBeenCalled();
+      identity.resolve(account("fixture-replacement"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")).toBeNull();
+      expect(limitEnded).toHaveBeenCalledExactlyOnceWith("session");
+    } finally {
+      identity.resolve(account("fixture-replacement"));
+      restarted.stopTimers();
+    }
+  });
+
+  it("keeps a known account's restored hold until that account is confirmed again", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const f = await fixture(true);
+    f.hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    f.readAccount.mockRejectedValueOnce(new Error("account evidence unavailable"));
+    const restarted = f.open("replacement");
+    try {
+      restarted.view("session");
+      await vi.advanceTimersByTimeAsync(due - Date.now());
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit.continueAt).toBe(due);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.controlSession).toHaveBeenCalledOnce();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit.continueAt).toBeNull();
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
+  it.each([1, 2])("retires a restored hold if native history read %s keeps failing", async (at) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const endedTurns = vi.fn(async () => {
+      if (at === 2 && endedTurns.mock.calls.length % 2 === 1) return [];
+      throw new Error("unreadable native history");
+    });
+    const f = await fixture(false, {
+      endedTurns,
+      readLive: async () => ({ status: "idle", goal: { status: "usageLimited" } }),
+    });
+    f.hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = f.limits.view("session")!.continueAt!;
+    f.limits.stopTimers();
+    vi.setSystemTime(due);
+    const restarted = f.open("replacement");
+    try {
+      restarted.view("session");
+      await vi.advanceTimersByTimeAsync(25 * 60 * 60_000);
+      expect(f.controlSession).not.toHaveBeenCalled();
+      expect(readManagedUsageLimit(f.dataDir, "session")?.limit).toMatchObject({
+        manual: "stale",
+        continueAt: null,
+      });
+      expect(endedTurns.mock.calls.length).toBeLessThan(120);
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
+  it("checks the current account before a restored automatic send and consumes the deadline once", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { limits, open, hit, readAccountLimit, controlSession } = await fixture();
+    hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const time = limits.view("session")!.continueAt!;
+    limits.stopTimers();
+    readAccountLimit.mockResolvedValueOnce({ ordinaryUsageAllowed: false });
+    const restarted = open("new-boot");
+    try {
+      restarted.view("session");
+      await vi.advanceTimersByTimeAsync(time - Date.now());
+      expect(readAccountLimit).toHaveBeenCalledTimes(1);
+      expect(controlSession).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(controlSession).toHaveBeenCalledTimes(1);
+      expect(controlSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: "send",
+          runtimeBootId: "new-boot",
+          expectedRevision: 9,
+        }),
+        false,
+      );
+      restarted.stopTimers();
+      const afterDispatch = open("another-boot");
+      try {
+        expect(afterDispatch.view("session")).toMatchObject({ continueAt: null, manual: "stale" });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(controlSession).toHaveBeenCalledTimes(1);
+      } finally {
+        afterDispatch.stopTimers();
+      }
+    } finally {
+      restarted.stopTimers();
+    }
+  });
+
   it("holds the session before the account read supplies a reset time", async () => {
     const { limits, hit, live, publishLimit } = await fixture();
     const resolveQuota = hit("first");
     expect(limits.isLimited("session")).toBe(true);
+    expect(() => limits.assertQueueAdmission("session")).toThrow("worker-usage-limited");
     expect(live()).toMatchObject({ usageLimit: null });
     await expect(limits.refreshWorker("session")).resolves.toBe(false);
     expect(publishLimit).not.toHaveBeenCalled();
@@ -89,6 +376,26 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
       expect.objectContaining({ kind: "weekly", resetsAt: resetSeconds * 1_000 }),
     );
     expect(live()).toMatchObject({ usageLimit: { resetsAt: resetSeconds * 1_000 } });
+  });
+
+  it("keeps a due hold and retries after a ledger write fails without dispatching", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { limits, hit, controlSession } = await fixture();
+    hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const original = limits.view("session")!;
+    const save = vi.spyOn(ledger, "saveManagedUsageLimit").mockImplementationOnce(() => {
+      throw new Error("database is busy");
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(original.continueAt! - Date.now());
+      expect(controlSession).not.toHaveBeenCalled();
+      expect(limits.view("session")).toEqual(original);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(controlSession).toHaveBeenCalledTimes(1);
+    } finally {
+      save.mockRestore();
+    }
   });
 
   it("does not put the hold back after the person's send takes over", async () => {

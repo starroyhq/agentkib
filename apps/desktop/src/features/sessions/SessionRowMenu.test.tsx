@@ -544,7 +544,7 @@ describe("a session row's menu on the desktop", () => {
     expect(within(dialog).queryByText("Codex")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("DeepSeek Harness")).not.toBeInTheDocument();
     expect(within(dialog).getByText("10 Worker slots remaining")).toBeVisible();
-    expect(within(dialog).getByText("Tools ready")).toBeVisible();
+    expect(dialog.querySelector("[data-lead-tools-ready]")).toBeNull();
     expect(otherLead).toBeDisabled();
     expect(existingWorker).toBeDisabled();
     expect(within(otherLead).getByText("Already Project Agent")).toBeVisible();
@@ -619,8 +619,7 @@ describe("a session row's menu on the desktop", () => {
       expect(candidate).toBeDisabled();
       expect(candidate).not.toHaveAttribute("aria-description");
       expect(within(dialog).getByText(expectedStatus)).toBeVisible();
-      expect(within(dialog).getByText("Tools unconfirmed")).toBeVisible();
-      expect(within(dialog).queryByText("Tools ready")).not.toBeInTheDocument();
+      expect(dialog.querySelector("[data-lead-tools-ready]")).toBeNull();
       expect(within(dialog).getByRole("button", { name: "Assign" })).toBeDisabled();
       const coordinatorBtn = await within(dialog).findByRole("button", {
         name: "Project coordinator",
@@ -1104,8 +1103,8 @@ describe("a session row's menu on the desktop", () => {
       );
 
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByText("Tools unconfirmed")).toBeVisible();
       await user.click(await within(dialog).findByRole("button", { name: "NEON477-FREE-WORKER" }));
+      expect(dialog.querySelector("[data-lead-tools-ready]")).toBeNull();
       await user.click(within(dialog).getByRole("button", { name: "Assign" }));
 
       const alert = await within(dialog).findByRole("alert");
@@ -1179,13 +1178,9 @@ describe("a session row's menu on the desktop", () => {
     expect(onOpenLeadPanel).toHaveBeenCalledExactlyOnceWith("cand-1");
   });
 
-  it.each([
-    [null, "unknown", "Tools unconfirmed"],
-    [false, "not-ready", "Tools not ready"],
-    [true, "ready", "Tools ready"],
-  ] as const)(
-    "displays toolsReady=%s as %s (%s) in the assignment dialog",
-    async (toolsReady, attr, expectedLabel) => {
+  it.each([null, false, true] as const)(
+    "shows a tools label in the assignment dialog only when toolsReady=%s is false",
+    async (toolsReady) => {
       const session = { ...summary("claude-code"), id: "lead", title: "Lead Session" };
       claudeRequest.mockResolvedValueOnce({
         capable: true,
@@ -1209,8 +1204,14 @@ describe("a session row's menu on the desktop", () => {
       );
 
       const dialog = await screen.findByRole("dialog");
-      const badge = await within(dialog).findByText(expectedLabel);
-      expect(badge).toHaveAttribute("data-lead-tools-ready", attr);
+      await within(dialog).findByText("4 Worker slots remaining");
+      const labels = dialog.querySelectorAll("[data-lead-tools-ready]");
+      if (toolsReady === false) {
+        expect([...labels].map((label) => label.textContent)).toEqual(["Tools not ready"]);
+        expect(labels[0]).toHaveAttribute("data-lead-tools-ready", "not-ready");
+      } else expect(labels).toHaveLength(0);
+      expect(within(dialog).queryByText("Tools ready")).not.toBeInTheDocument();
+      expect(within(dialog).queryByText("Tools unconfirmed")).not.toBeInTheDocument();
     },
   );
 });

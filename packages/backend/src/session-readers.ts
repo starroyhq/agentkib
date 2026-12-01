@@ -1,3 +1,4 @@
+import type { CatalogWorkspace } from "./agents/codex/catalog-observation";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import {
   closeSync,
@@ -215,6 +216,19 @@ export class SessionReaders {
     } catch {
       if (this.#codexRefLoad === load) this.#codexRefLoad = undefined;
     }
+  }
+
+  catalogSweepAgents() {
+    return SESSION_AGENTS.filter((agent) => this.#history.get(agent)?.observeCatalog);
+  }
+  /** Only the display observer can reuse raw thread metadata. */
+  observeCatalog(
+    agent: SessionAgent,
+    generation: string,
+    workspaces: CatalogWorkspace[],
+    sweep: boolean,
+  ) {
+    return this.#history.get(agent)?.observeCatalog?.(generation, workspaces, sweep);
   }
 
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {

@@ -10,7 +10,7 @@ import {
   usageLimitContinue,
   type UsageLimit,
 } from "../../usage-limit";
-import { usageLimitAccountChanged } from "../../usage-limit-account";
+import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
 export type TaskStartObserver = (sessionId: string, requestId: string) => void;

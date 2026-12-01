@@ -6,6 +6,7 @@ import { createAntigravityHistoryReader } from "../agents/antigravity/history-re
 import { claudeHandoffProvider } from "../agents/claude/handoff-provider";
 import { createClaudeHistoryReader } from "../agents/claude/history-reader";
 import { claudeReadStateProvider } from "../agents/claude/read-state-provider";
+import { codexCatalogReadTasks } from "../agents/codex/catalog-observation";
 import { codexHandoffProvider } from "../agents/codex/handoff-provider";
 import { createCodexHistoryReader } from "../agents/codex/history-reader";
 import { codexReadStateProvider } from "../agents/codex/read-state-provider";
@@ -83,6 +84,11 @@ const providerReaders: Readonly<Record<LiveSessionAgent, SessionProviderReader>>
     catalog: (session, { antigravity }) => antigravity.continuation(session),
     history: createAntigravityHistoryReader,
   },
+};
+
+export const sessionCatalogReadTasks = {
+  observeCodex: codexCatalogReadTasks.observe,
+  codexIndexedRefHints: codexCatalogReadTasks.indexedRefHints,
 };
 
 export function getSessionProviderReader(agent: string): SessionProviderReader | undefined {

@@ -96,8 +96,8 @@ it.each([
   { reason: "user-paused", reads: "pending", visible: true, resume: true },
   { reason: "user-paused", reads: "empty", visible: false, resume: false },
   { reason: "user-paused", reads: "failed", visible: true, resume: true },
-  { reason: "user-paused", reads: "denied", visible: true, resume: false },
-  { reason: "scheduled-outcome-unknown", reads: "empty", visible: true, resume: false },
+  { reason: "user-paused", reads: "denied", visible: false, resume: false },
+  { reason: "scheduled-outcome-unknown", reads: "skipped", visible: false, resume: false },
   { reason: "usage-limit", reads: "skipped", visible: false, resume: false },
 ])("uses queue evidence for $reason ($reads)", async ({ reason, reads, visible, resume }) => {
   const queue = vi.fn(async () => {
@@ -155,6 +155,7 @@ it.each([
     else expect(button).toBeDisabled();
   } else {
     expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(button).not.toBeInTheDocument();
   }
 });
 

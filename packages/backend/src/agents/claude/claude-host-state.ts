@@ -25,8 +25,6 @@ import type {
 } from "./claude-managed-runner";
 import {
   holdUsageLimit,
-  usageLimitAutoContinue,
-  usageLimitContinue,
   UsageLimitResumeSpacing,
   type UsageLimit,
   type UsageLimitHit,
@@ -64,6 +62,7 @@ import {
   unconfirmedQueuePause,
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
+import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
 import { claudeTurnTokens } from "./claude-context-usage";
 import {
   acceptNativeHandoverModel,
@@ -652,7 +651,6 @@ export class ClaudeHostStateStore {
                   OR (json_extract(record, '$.paused') = 1 AND (
                     json_extract(record, '$.reason') IN (${[...scheduleRecheckReasons].map(() => "?").join(",")})
                     OR (json_extract(record, '$.reason') = 'usage-limit'
-                      AND json_extract(record, '$.usageLimit.bootId') = ?
                       AND json_type(record, '$.usageLimit.continueAt') IN ('integer', 'real')
                       AND json_type(record, '$.usageLimit.manual') = 'null')
                   ))
@@ -667,7 +665,7 @@ export class ClaudeHostStateStore {
             ORDER BY session_id
             LIMIT ?
           `)
-          .all(...scheduleRecheckReasons, this.bootId, ...activeWorkStatuses, limit + 1);
+          .all(...scheduleRecheckReasons, ...activeWorkStatuses, limit + 1);
         if (rows.length > limit) throw new Error("Claude managed schedule exceeds limit");
         return rows.flatMap(({ session_id }) =>
           typeof session_id === "string" ? [session_id] : [],
@@ -1219,63 +1217,11 @@ export class ClaudeHostStateStore {
     sessionId: string,
     text: string,
     now = Date.now(),
+    accountKey?: string | null,
   ): "continued" | "off" | "wait" | "never" {
-    return this.#transaction(sessionId, (state) => {
-      const limit = state.usageLimit;
-      if (!limit) return "never";
-      const due = usageLimitContinue(limit, state.bootId, now);
-      if (due === "wait" || due === "never") return due;
-      if (!state.paused || state.reason !== "usage-limit") return "never";
-      if (!usageLimitAutoContinue(this.dataDir)) {
-        state.usageLimit = { ...limit, continueAt: null, manual: "off" };
-        state.revision++;
-        return "off";
-      }
-      const deferred = this.#resumeSpacing.deferUntil(now);
-      if (deferred !== null) {
-        state.usageLimit = { ...limit, continueAt: deferred };
-        state.revision++;
-        return "wait";
-      }
-      clearClaudeSchedulePause(state);
-      const goal = state.goal;
-      const goalResumes = goal?.status === "paused" && goal.reason === "usage-limit";
-      if (goalResumes) {
-        const blocked = claudeScheduleBlocksWork(state, "goal", now);
-        goal.status = blocked ? "paused" : "active";
-        goal.reason = blocked ? state.reason : null;
-      }
-      const waiting = state.work.some(
-        (work) =>
-          work.status === "pending" &&
-          !work.requiresUpgradeResume &&
-          (work.kind === "report" ||
-            (work.kind === "queue" && !claudeScheduleBlocksWork(state, work.kind, now))),
-      );
-      // A backoff delays work at dispatch, including a newly queued quota continuation.
-      const continues = !state.queueResumeRequired;
-      if (continues && !waiting && !goalResumes)
-        state.work.push({
-          id: randomUUID(),
-          requestId: randomUUID(),
-          deviceId: limit.deviceId,
-          originDeviceId: limit.deviceId,
-          kind: "continue",
-          status: "pending",
-          input: text,
-          requiresAttachments: false,
-          createdAt: new Date(now).toISOString(),
-          report: null,
-          usage: null,
-        });
-      state.usageLimit = {
-        ...limit,
-        continueAt: null,
-        autoContinues: limit.autoContinues + (continues ? 1 : 0),
-      };
-      state.revision++;
-      return "continued";
-    });
+    return this.#transaction(sessionId, (state) =>
+      continueClaudeAfterLimit(state, this.dataDir, this.#resumeSpacing, text, now, accountKey),
+    );
   }
 
   /**
@@ -1331,6 +1277,7 @@ export class ClaudeHostStateStore {
       /** The turn met the account's usage limit; `deviceId` sent it. */
       usageLimit?: UsageLimitHit | null;
       deviceId?: string | null;
+      accountKey?: string | null;
       /** Whether to continue after the reset, as chosen for this computer. */
       autoContinue?: boolean;
     },
@@ -1346,6 +1293,7 @@ export class ClaudeHostStateStore {
         state.usageLimit = holdUsageLimit("claude-code", result.usageLimit!, {
           deviceId: item?.deviceId ?? result.deviceId ?? state.usageLimit?.deviceId ?? "",
           bootId: state.bootId,
+          accountKey: result.accountKey,
           // Work AgentKib sent by itself (a continue, a report, a goal step) counts toward the
           // three in a row; the person's own message starts again from zero.
           previous: item && item.kind !== "queue" ? state.usageLimit : null,

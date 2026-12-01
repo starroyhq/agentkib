@@ -203,6 +203,7 @@ describe("Claude scheduling candidates", () => {
         "dispatched",
         "goal",
         "pending",
+        "previous-boot",
         "repairable",
         "unknown",
       ]);

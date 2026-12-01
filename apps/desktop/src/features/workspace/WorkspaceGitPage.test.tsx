@@ -247,6 +247,29 @@ describe("WorkspaceGitPage data loading", () => {
     }
   });
 
+  it("does not move the highlight to another commit when a filter hides the one being viewed (U167)", async () => {
+    const first = commit("a".repeat(40), "First commit");
+    const viewed = commit("b".repeat(40), "Viewed commit");
+    vi.mocked(api.workspaceGitSummary).mockResolvedValue(summary);
+    vi.mocked(api.workspaceGitHistory).mockImplementation(async (_id, options) =>
+      (options as { author?: string } | undefined)?.author ? page([first]) : page([first, viewed]),
+    );
+    vi.mocked(api.gitCommitFiles).mockResolvedValue([]);
+    renderPage();
+    fireEvent.click(await screen.findByRole("option", { name: /Viewed commit/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Back to Git/ }));
+    expect(
+      (await screen.findByRole("option", { name: /Viewed commit/ })).getAttribute("aria-selected"),
+    ).toBe("true");
+    fireEvent.change(screen.getByRole("textbox", { name: "Author" }), {
+      target: { value: "someone" },
+    });
+    await waitFor(() => expect(screen.queryByRole("option", { name: /Viewed commit/ })).toBeNull());
+    expect(screen.getByRole("option", { name: /First commit/ }).getAttribute("aria-selected")).toBe(
+      "false",
+    );
+  });
+
   it("loads commit files and the commit diff for a commit subview", async () => {
     const oid = "c".repeat(40);
     vi.mocked(api.workspaceGitSummary).mockResolvedValue(summary);

@@ -1021,7 +1021,7 @@ describe("Claude host orchestration persistence", () => {
     "reads legacy empty stops without changing serial queues (serial: %s)",
     async (serial) => {
       const { store, directory, sessionId } = await fixture();
-      const legacy = {
+      const stoppedOnV0373 = {
         ...store.read(sessionId),
         paused: true,
         reason: "cancelled",
@@ -1030,7 +1030,7 @@ describe("Claude host orchestration persistence", () => {
       const db = openManagedLedger(directory, true)!;
       try {
         db.prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?").run(
-          JSON.stringify(legacy),
+          JSON.stringify(stoppedOnV0373),
           sessionId,
         );
       } finally {

@@ -15,8 +15,15 @@
 
 import { plainTerminalText } from "./conversation-tools";
 import { readPreferences } from "./preferences";
+import { usageLimitAccountChanged } from "./usage-limit-account";
 
 export type UsageLimitAgent = "claude-code" | "codex" | "deepseek-harness" | "devin";
+const DURABLE_USAGE_LIMITS: Record<UsageLimitAgent, boolean> = {
+  "claude-code": true,
+  codex: true,
+  "deepseek-harness": false,
+  devin: false,
+};
 
 /** `model`: a model's own limit (`scope` names it); `credits`: usage credits; `quota`: an API balance. */
 export type UsageLimitKind = "five-hour" | "weekly" | "model" | "credits" | "quota";
@@ -55,8 +62,10 @@ export type UsageLimit = UsageLimitHit & {
   autoContinues: number;
   /** The device whose turn met the limit: the continue is sent in its name. */
   deviceId: string;
-  /** The AgentKib run that armed the continue; a later run does not fire it. */
+  /** The AgentKib run that armed the continue. */
   bootId: string;
+  /** Locally salted account identity. Null when the provider cannot verify one. */
+  accountKey?: string | null;
 };
 
 const MAX_TIMER_DELAY_MS = 24 * 60 * 60_000;
@@ -124,6 +133,7 @@ export function holdUsageLimit(
   context: {
     deviceId: string;
     bootId: string;
+    accountKey?: string | null;
     previous?: UsageLimit | null;
     /** The person's choice for this computer (`usageLimitAutoContinue`); on unless false. */
     autoContinue?: boolean;
@@ -132,8 +142,18 @@ export function holdUsageLimit(
   },
 ): UsageLimit {
   const now = context.now ?? Date.now();
-  const autoContinues = context.previous?.autoContinues ?? 0;
-  const base = { ...hit, agent, autoContinues, deviceId: context.deviceId, bootId: context.bootId };
+  const accountKey = context.accountKey ?? null;
+  const autoContinues = usageLimitAccountChanged(context.previous?.accountKey, accountKey)
+    ? 0
+    : (context.previous?.autoContinues ?? 0);
+  const base = {
+    ...hit,
+    agent,
+    autoContinues,
+    deviceId: context.deviceId,
+    bootId: context.bootId,
+    ...(DURABLE_USAGE_LIMITS[agent] ? { accountKey } : {}),
+  };
   const manual = (reason: UsageLimitManual): UsageLimit => ({
     ...base,
     continueAt: null,
@@ -154,7 +174,7 @@ export function holdUsageLimit(
 }
 
 /**
- * Whether the continue `limit` armed should be sent now. Holds from earlier boots stay manual.
+ * Whether the continue `limit` armed should be sent now. Devin's hold remains boot-local.
  */
 export function usageLimitContinue(
   limit: UsageLimit | null | undefined,
@@ -162,24 +182,25 @@ export function usageLimitContinue(
   now = Date.now(),
 ): "due" | "wait" | "never" {
   if (!limit || limit.continueAt === null || limit.manual !== null) return "never";
-  if (limit.bootId !== bootId || usageLimitCostsMoney(limit)) return "never";
+  if (usageLimitFromEarlierRun(limit, bootId) || usageLimitCostsMoney(limit)) return "never";
   return now < limit.continueAt ? "wait" : "due";
 }
 
 /** The hold as clients see it: no device or run identity. */
-export type UsageLimitView = Omit<UsageLimit, "deviceId" | "bootId">;
+export type UsageLimitView = Omit<UsageLimit, "deviceId" | "bootId" | "accountKey">;
 
-/**
- * What clients see. A hold armed by an earlier run of AgentKib reads as one the person
- * continues, as Claude Code's own wait ends when it exits.
- */
+function usageLimitFromEarlierRun(limit: UsageLimit, bootId: string): boolean {
+  return !DURABLE_USAGE_LIMITS[limit.agent] && limit.bootId !== bootId;
+}
+
+/** The public hold excludes the account binding and device identity. */
 export function usageLimitView(
   limit: UsageLimit | null | undefined,
   bootId: string,
 ): UsageLimitView | null {
   if (!limit) return null;
-  const { deviceId: _device, bootId: armedBy, ...view } = limit;
-  return armedBy !== bootId && view.continueAt !== null
+  const { deviceId: _device, bootId: _boot, accountKey: _key, ...view } = limit;
+  return usageLimitFromEarlierRun(limit, bootId) && view.continueAt !== null
     ? { ...view, continueAt: null, manual: "restarted" }
     : view;
 }
@@ -272,6 +293,14 @@ export function parseUsageLimit(value: unknown, agent: UsageLimitAgent): UsageLi
         autoContinues: limit.autoContinues,
         deviceId: limit.deviceId as string,
         bootId: limit.bootId as string,
+        ...(limit.accountKey !== undefined
+          ? {
+              accountKey:
+                typeof limit.accountKey === "string" && /^[a-f0-9]{64}$/.test(limit.accountKey)
+                  ? limit.accountKey
+                  : null,
+            }
+          : {}),
       }
     : null;
 }

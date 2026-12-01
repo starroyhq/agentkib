@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
+import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
 export type TaskStartObserver = (sessionId: string, requestId: string) => void;
@@ -353,7 +354,12 @@ export function claudeScheduleListEntry(
   live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
+  accountKey?: () => string | null,
 ) {
+  const limit = host.usageLimit;
+  const held = host.paused && host.reason === "usage-limit";
+  const changed =
+    held && limit?.accountKey && usageLimitAccountChanged(limit.accountKey, accountKey?.());
   return {
     sessionId: record.id,
     workspaceId: record.workspaceId,
@@ -364,11 +370,10 @@ export function claudeScheduleListEntry(
     paused: host.paused && !next,
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
-    continueAt:
-      host.paused &&
-      host.reason === "usage-limit" &&
-      usageLimitContinue(host.usageLimit, host.bootId) !== "never"
-        ? host.usageLimit!.continueAt
+    continueAt: changed
+      ? 0
+      : held && usageLimitContinue(limit, host.bootId) !== "never"
+        ? limit!.continueAt
         : null,
     next: next
       ? {

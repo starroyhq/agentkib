@@ -814,10 +814,7 @@ export class OrchestrationService {
   }
 
   #leadNeedsUser(sessionId: string): boolean {
-    return (
-      this.#leadUsageHolds.get(sessionId)?.needsUser ??
-      this.lanes.session(sessionId)?.agent === "codex"
-    );
+    return this.#leadUsageHolds.get(sessionId)?.needsUser === true;
   }
 
   async #checkReportRecovery(sessionId: string): Promise<void> {
@@ -851,19 +848,22 @@ export class OrchestrationService {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
     }
-    // Codex's in-memory limit projection is empty immediately after restart.
-    if (live?.executionMode !== "codex-managed" || !hold) return;
+    if (live?.executionMode !== "codex-managed") return;
     const limit = workerLimit(live);
     if (limit) {
       const needsUser = limit.continueAt === null && limit.manual !== null;
-      if (hold.needsUser !== needsUser) {
-        hold.needsUser = needsUser;
+      if (!hold || hold.needsUser !== needsUser) {
+        this.#leadUsageHolds.set(sessionId, {
+          resumeWhen: needsUser ? "user" : "native-reset",
+          needsUser,
+        });
         this.delegationChanged();
       }
       return;
     }
     // A disconnect or unavailable projection can omit the limit without clearing it.
     if (
+      !hold ||
       live.usageLimit !== null ||
       live.ownershipReason != null ||
       (live.sendEnabled !== true && live.stopEnabled !== true) ||

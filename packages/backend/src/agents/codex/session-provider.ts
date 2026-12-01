@@ -161,6 +161,7 @@ import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
   CODEX_ACCOUNT_LIMIT_PARAMS,
+  CODEX_ACCOUNT_SESSIONS_METHOD,
   CodexUsageLimits,
 } from "./usage-limits";
 import {
@@ -525,18 +526,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       limitEnded: (sessionId) => host.observeLane((observer) => observer.limitEnded?.(sessionId)),
       home: () => host.sessions.codexHome(),
-      readAccountLimit: async (id) => {
-        const executable = this.#codexReader();
-        if (!executable) throw new Error("codex-cli-unavailable");
-        const record = await this.#inactiveRecord(id);
-        return this.#codex.request(
-          executable,
-          this.#managedCwd(record),
-          this.#assertManagedHome(record),
-          CODEX_ACCOUNT_LIMIT_METHOD,
-          CODEX_ACCOUNT_LIMIT_PARAMS,
-        );
-      },
+      accountSalt: () => host.store.sessions.identitySalt(),
+      readAccountLimit: (id) =>
+        this.#readUsageAccount(id, CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS),
+      readAccount: (id) => this.#readUsageAccount(id, CODEX_ACCOUNT_SESSIONS_METHOD, {}),
       reloadIdleRunner: async (id) => {
         await this.restartManagedRunner(id);
         if (this.#managedRunners.has(id) || this.#startingRunners.has(id))
@@ -545,6 +538,19 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     });
     this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000);
     this.#retirementTimer.unref();
+  }
+
+  async #readUsageAccount(id: string, method: string, params: Record<string, unknown>) {
+    const executable = this.#codexReader();
+    if (!executable) throw new Error("codex-cli-unavailable");
+    const record = await this.#inactiveRecord(id);
+    return this.#codex.request(
+      executable,
+      this.#managedCwd(record),
+      this.#assertManagedHome(record),
+      method,
+      params,
+    );
   }
 
   create(value: Record<string, unknown>) {

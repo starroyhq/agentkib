@@ -246,6 +246,7 @@ import {
   resumeClaudeScheduleQueue,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
+import { claudeUsageLimitAccount } from "./claude-usage-limit-account";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { projectClaudeManagedActivities, publicBackgroundTasks } from "./claude-managed-activities";
@@ -1635,6 +1636,7 @@ export class ClaudeManagedReadOwner {
   ): ClaudeManagedRunnerProcess {
     const id = record.id;
     const mcpConfig = mergeMcpConfigs(options.mcpConfig, leadTools);
+    const accountKey = this.#usageLimitAccount();
     let activeTurn: { id: string; startedAt: string } | undefined;
     let lastWaiting: string | undefined;
     const runner = new ClaudeManagedRunnerProcess(
@@ -1800,6 +1802,7 @@ export class ClaudeManagedReadOwner {
             ...(cancelled ? { cancelled: true } : {}),
             usage: result.usage,
             usageLimit: result.success ? null : runner.state.usageLimit,
+            accountKey,
             deviceId: this.#senders.get(id) ?? null,
             autoContinue: usageLimitAutoContinue(this.dataDir),
           });
@@ -2598,6 +2601,7 @@ export class ClaudeManagedReadOwner {
     const requested = id ? this.#load(id) : null;
     const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
+    let accountKey: string | null | undefined;
     for (const candidate of candidates) {
       try {
         const record = requested ?? this.#load(candidate);
@@ -2631,7 +2635,11 @@ export class ClaudeManagedReadOwner {
             : null;
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
-        sessions.push(claudeScheduleListEntry(record, live, host, next));
+        sessions.push(
+          claudeScheduleListEntry(record, live, host, next, () =>
+            accountKey === undefined ? (accountKey = this.#usageLimitAccount()) : accountKey,
+          ),
+        );
       } catch {
         /* Invalid or concurrently owned sessions are never scheduled. */
       }
@@ -2639,18 +2647,22 @@ export class ClaudeManagedReadOwner {
     return { sessions };
   }
 
-  /**
-   * The scheduler found a continue armed after a usage limit due (`usage-limit.ts`): the session
-   * resumes and AgentKib's continue is queued. Sending it is then ordinary scheduled work,
-   * authorized in the name of the device whose turn met the limit.
-   */
   async #continueAfterLimit(id: string): Promise<Record<string, unknown>> {
     const record = this.#load(id);
     if (!record || record.released) throw new Error("session-unavailable");
     this.#validate(record);
-    const outcome = this.#hostState.continueAfterLimit(id, AUTO_CONTINUE_TEXT["claude-code"]);
+    const outcome = this.#hostState.continueAfterLimit(
+      id,
+      AUTO_CONTINUE_TEXT["claude-code"],
+      Date.now(),
+      this.#usageLimitAccount(),
+    );
     if (outcome === "continued" || outcome === "off") this.#catalogChanged?.();
     return { accepted: outcome === "continued", outcome };
+  }
+
+  #usageLimitAccount(): string | null {
+    return claudeUsageLimitAccount(this.environment, () => this.store.sessions.identitySalt());
   }
 
   async #schedule(value: Record<string, any>, id: string): Promise<Record<string, unknown>> {

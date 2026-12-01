@@ -1599,7 +1599,7 @@ export class WebAccessService {
   }
 
   /** A subscription or its transport availability changed. */
-  onPushChanged(listener: () => void): () => void {
+  onPushChanged(listener: (resubscribed?: PushTarget) => void): () => void {
     this.pushEvents.on("changed", listener);
     return () => this.pushEvents.off("changed", listener);
   }
@@ -1617,7 +1617,7 @@ export class WebAccessService {
   /**
    * A phone asks for notifications: alerts encrypted to its key, and a Live Activity while
    * sessions work. They go through the relay to the phone's account login only, and end with
-   * the pairing. Subscribing again with the same choices changes nothing.
+   * the pairing. An identical subscription allows this phone to try again without changing its epoch.
    */
   private async subscribePush(hash: string, body: Record<string, unknown>) {
     const fields = [
@@ -1665,7 +1665,7 @@ export class WebAccessService {
         earlier.approvalActions === push.approvalActions &&
         earlier.activityDetails === push.activityDetails
       )
-        return false;
+        return { ...earlier, session: credential.account!.sessionId };
       // An unsubscribe followed by a same-clock resubscribe must not restore old action tokens.
       this.pushSubscriptionAt = Math.max(
         this.pushSubscriptionAt + 1,
@@ -1677,10 +1677,9 @@ export class WebAccessService {
         row === credential ? { ...row, push: nextPush } : row,
       );
       await this.changeAuthorization({ credentials: next, persist: "before" });
-      return true;
     });
     this.adminQueue = work.catch(() => undefined);
-    if (await work) this.pushEvents.emit("changed");
+    this.pushEvents.emit("changed", await work);
     return { subscribed: true };
   }
 
@@ -2833,6 +2832,18 @@ export class WebAccessService {
         server.close(() => resolve());
         server.closeAllConnections();
       });
+    // An expired grant can enqueue an atomic snapshot write without waiting for it.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.persistence,
+        new Promise<void>((resolve) => {
+          deadline = setTimeout(resolve, 2_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(deadline);
+    }
   }
   runtimeUnavailable() {
     void this.changeAuthorization({ restart: REMOTE_ERROR_CODES.runtimeUnavailable });

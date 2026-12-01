@@ -5844,7 +5844,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (value, result, current) => {
           if (leadAdoption && !verifiedLeadAdoption) return;
           const task = codexStartedTask(value, current.nativeId);
-          if (task) this.host.observeLane((observer) => observer.taskStarted?.(record.id, task));
+          if (task)
+            this.host.observeLane((observer) =>
+              observer.taskStarted?.(record.id, task.requestId, task.turnId),
+            );
           const live = current.snapshot(this.host.runtimeBootId, session.connected);
           const envelope = isObject(value) ? value : {};
           const method = typeof envelope.method === "string" ? envelope.method : "";

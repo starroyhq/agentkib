@@ -185,7 +185,9 @@ export function GlobalSearchDialog({
           workspaceName(session.workspace_id),
           sessionAgentNames[session.agent],
           sessionRecordLabel(session, tr),
-        ].join(" · "),
+        ]
+          .filter(Boolean)
+          .join(" · "),
         icon: (
           <span className="inline-flex items-center gap-1">
             <AgentIcon agent={session.agent} compact />

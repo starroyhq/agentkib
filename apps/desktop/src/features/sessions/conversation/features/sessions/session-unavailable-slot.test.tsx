@@ -339,6 +339,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(display).toMatchObject({ label: "跟随不可用", continuation: "status-unknown" });
 
+    vi.useFakeTimers();
     render(
       <SessionUnavailableSlot
         sessionId="s-1"
@@ -356,9 +357,72 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     expect(screen.getByText("跟随不可用")).toBeVisible();
     expect(screen.getByText("Codex")).toBeVisible();
-    const refreshButton = screen.getByRole("button", { name: "刷新" });
-    fireEvent.click(refreshButton);
-    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    // It reconnects by itself: no 刷新 button (U49).
+    expect(screen.queryByRole("button", { name: "刷新" })).toBeNull();
+    try {
+      await act(async () => vi.advanceTimersByTime(15_000));
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconnects Codex follow once per 15 seconds across re-renders and never overlaps a slow read", async () => {
+    const codexLive = baseLive({
+      executionMode: "codex-managed",
+      status: "idle",
+      sendEnabled: false,
+      stopEnabled: false,
+      reason: "codex-desktop-ipc-unavailable",
+      ownershipReason: "codex-owner-busy",
+    });
+    const codexCaps = baseCaps({
+      executionMode: "codex-managed",
+      reason: "codex-desktop-ipc-unavailable",
+      features: {
+        send: { available: false, reason: "codex-desktop-ipc-unavailable" },
+        stop: { available: false, reason: "codex-desktop-ipc-unavailable" },
+      },
+    });
+    let finish!: () => void;
+    const refresh = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.useFakeTimers();
+    try {
+      const slot = () => (
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={codexLive}
+          capabilities={codexCaps}
+          client={{} as unknown as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          // A new function on every render, as the real page passes.
+          refresh={() => refresh()}
+        />
+      );
+      const view = render(slot());
+      for (let second = 0; second < 15; second++) {
+        await act(async () => vi.advanceTimersByTime(1000));
+        view.rerender(slot());
+      }
+      expect(refresh).toHaveBeenCalledOnce();
+      // The read hangs for 40 seconds: no new read meanwhile.
+      await act(async () => vi.advanceTimersByTime(40_000));
+      expect(refresh).toHaveBeenCalledOnce();
+      await act(async () => finish());
+      await act(async () => vi.advanceTimersByTime(15_000));
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("supports multiple actions in Slot B ready for dual escape hatches without rendering handback", () => {
@@ -435,6 +499,31 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(screen.queryByText("跟随不可用")).not.toBeInTheDocument();
     expect(view.container.querySelector('[data-session-status-slot="B"]')).toBeNull();
+  });
+
+  it("offers 结束进程 from the host's end-process feature when no lease is projected", () => {
+    // The backend sends only its own reason text and the feature, not state.lease.
+    render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          reason: "Claude process cleanup unconfirmed",
+          revision: 7,
+        })}
+        capabilities={baseCaps({ features: { "end-process": { available: true } } })}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        revision={7}
+        refresh={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "结束进程" })).toBeEnabled();
   });
 
   it("gates end-process and recovery-fork strictly to writer-unconfirmed and keeps ordinary outcome-unknown buttonless", async () => {
@@ -618,6 +707,63 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
   });
+
+  it.each([
+    { scheduled: true, requiresReconcile: false },
+    { scheduled: true, requiresReconcile: true },
+    { scheduled: false, requiresReconcile: false },
+  ])(
+    "shows queue recovery when needed during a quota pause ($scheduled, $requiresReconcile)",
+    async ({ scheduled, requiresReconcile }) => {
+      const runSessionAction = vi.fn(async () => ({ resumed: true }));
+      render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({
+            status: "idle",
+            schedule: {
+              paused: true,
+              reason: "usage-limit",
+              revision: 3,
+              ...(requiresReconcile ? { requiresReconcile: true } : {}),
+            },
+            usageLimit: {
+              agent: "claude-code",
+              message: "Usage limit",
+              kind: "weekly",
+              scope: null,
+              resetsAt: Date.now() - 60_000,
+              continueAt: scheduled ? Date.now() + 60_000 : null,
+              manual: scheduled ? null : "off",
+              autoContinues: 0,
+            },
+          })}
+          capabilities={baseCaps({ features: { "queue-resume": { available: true } } })}
+          client={{} as unknown as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          runSessionAction={runSessionAction}
+          refresh={async () => undefined}
+        />,
+      );
+      if (scheduled && !requiresReconcile) {
+        expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+        return;
+      }
+      expect(screen.getByText("排队已暂停")).toBeVisible();
+      const resume = screen.getByRole("button", { name: "恢复" });
+      if (requiresReconcile) {
+        expect(resume).toBeDisabled();
+        return;
+      }
+      expect(resume).toBeEnabled();
+      fireEvent.click(resume);
+      await waitFor(() => expect(runSessionAction).toHaveBeenCalledOnce());
+    },
+  );
 
   it("keeps an unresolved paused queue and writer recovery in the same slot", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));

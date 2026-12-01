@@ -2,11 +2,23 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { SessionHeaderStatus, webLayoutCopy } from "@agentkib/session-ui";
+import type { UsageLimitNotice } from "@agentkib/web-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const locale = "en-US";
 const copy = webLayoutCopy[locale];
 const offline = { label: copy.offline, reason: copy.offline, tone: "warning" } as const;
+const ready = { label: copy.ready, reason: "", tone: "active" } as const;
+const limit: UsageLimitNotice = {
+  agent: "claude-code",
+  resetsAt: null,
+  kind: "weekly",
+  scope: null,
+  message: "Native error detail",
+  continueAt: null,
+  manual: "off",
+  autoContinues: 0,
+};
 
 afterEach(() => {
   cleanup();
@@ -33,7 +45,7 @@ describe("session header status", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("keeps the result-verification badge visible even while reconnecting", () => {
+  it("keeps the result-verification dot visible even while reconnecting; Slot B has the word", () => {
     render(
       <SessionHeaderStatus
         locale={locale}
@@ -41,8 +53,9 @@ describe("session header status", () => {
         status={{ label: copy.uncertain, reason: "Do not send again", tone: "warning" }}
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent(copy.uncertainShort);
-    expect(screen.getByRole("status")).not.toHaveAttribute("title");
+    const status = screen.getByRole("status");
+    expect(status).not.toHaveTextContent(copy.uncertainShort);
+    expect(status).toHaveAttribute("aria-label", "Do not send again");
   });
 
   it("uses a delayed spinner for transient states and hides the normal ready label", () => {
@@ -64,6 +77,73 @@ describe("session header status", () => {
         locale={locale}
         reconnecting={false}
         status={{ label: copy.ready, reason: "", tone: "active" }}
+      />,
+    );
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("shows the scheduled continuation time in the header and adds the date across days", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 30, 14));
+    const today = new Date(2026, 10, 30, 18, 30).getTime();
+    const tomorrow = new Date(2026, 11, 1, 18, 30).getTime();
+    const state = (continueAt: number) => ({
+      status: "idle",
+      usageLimit: { ...limit, manual: null, continueAt },
+    });
+    const view = render(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={state(today)}
+      />,
+    );
+    const badge = screen.getByRole("status");
+    expect(badge).toHaveTextContent(/^Waiting for quota · 6:30 PM$/);
+    expect(badge).not.toHaveAttribute("title");
+    view.rerender(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={state(tomorrow)}
+      />,
+    );
+    expect(badge).toHaveTextContent(/^Waiting for quota · Dec 1.*6:30 PM$/);
+  });
+
+  it.each([
+    ["zh-CN", "额度已用完"],
+    ["zh-Hant", "額度已用完"],
+    ["ja-JP", "利用枠切れ"],
+    ["en-US", "Quota exhausted"],
+  ] as const)("shows and clears the short quota state in %s", (locale, exhausted) => {
+    const status = { ...ready, label: webLayoutCopy[locale].ready };
+    const view = render(
+      <SessionHeaderStatus
+        locale={locale}
+        status={status}
+        reconnecting={false}
+        live={{ status: "idle", usageLimit: limit }}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(exhausted);
+    view.rerender(
+      <SessionHeaderStatus
+        locale={locale}
+        status={status}
+        reconnecting={false}
+        live={{ status: "running", usageLimit: limit }}
+      />,
+    );
+    expect(screen.queryByText(limit.message)).not.toBeInTheDocument();
+    view.rerender(
+      <SessionHeaderStatus
+        locale={locale}
+        status={status}
+        reconnecting={false}
+        live={{ status: "idle" }}
       />,
     );
     expect(screen.queryByRole("status")).not.toBeInTheDocument();

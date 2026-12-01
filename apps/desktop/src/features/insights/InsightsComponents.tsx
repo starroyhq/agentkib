@@ -280,7 +280,11 @@ export function TokenTrendCard({
           y: 150 - (point.value / max) * 124,
         },
   );
-  const trendLabel = tr("insights.trend", { metric: metricLabel });
+  // "Token趋势" reads better as "Token 趋势": a space between a Latin metric and Han text.
+  const trendLabel = tr("insights.trend", { metric: metricLabel }).replace(
+    /([A-Za-z0-9])(?=\p{Script=Han})/gu,
+    "$1 ",
+  );
   const granularityItems = [
     { value: "day", label: tr("insights.byDay") },
     { value: "week", label: tr("insights.byWeek") },

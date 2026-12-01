@@ -18,6 +18,7 @@ import {
   worktreeLabel,
 } from "./session-labels";
 import { sessionGroupLabels } from "./session-catalog";
+import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { WorktreeMark } from "./WorktreeMark";
 
 export function SessionOverview() {
@@ -34,6 +35,27 @@ export function SessionOverview() {
   ] as const;
   // Name each session after the directory group it is listed in (its repository's, for a worktree).
   const groupLabels = sessionGroupLabels(hub.filtered, hub.workspaces, hub.visibility);
+  const failed =
+    !!hub.catalogError || !!hub.workspacesError || Object.values(hub.errors).some(Boolean);
+  const canCreate = hasDesktopConversation() && hub.localEnabled;
+
+  // No sessions at all: one empty state with the one action, not four zero counts (D9-38).
+  if (statsAvailable && !hub.loading && !failed && !hub.sessions.length)
+    return (
+      <section className="grid min-h-[260px] place-content-center justify-items-center gap-3 rounded-[14px] border border-dashed border-border p-8 text-center">
+        <p className="text-muted-foreground">{tr("sessions.noSessions")}</p>
+        {canCreate && (
+          <Button
+            onClick={() => {
+              useSessionViewStore.getState().setCreatingConversation(true);
+              hub.select();
+            }}
+          >
+            {tr("sessions.newConversation")}
+          </Button>
+        )}
+      </section>
+    );
 
   return (
     <>
@@ -100,8 +122,13 @@ export function SessionOverview() {
                   </strong>
                   <small className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
                     {session.remote && `${session.remote.host_name} · `}
-                    {groupLabels.get(session.id) ?? source?.name} ·{" "}
-                    {sessionAgentNames[session.agent]} · {sessionRecordLabel(session, tr)}
+                    {[
+                      groupLabels.get(session.id) ?? source?.name,
+                      sessionAgentNames[session.agent],
+                      sessionRecordLabel(session, tr),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </small>
                 </span>
                 {status && (

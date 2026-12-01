@@ -139,8 +139,6 @@ export type SessionComposerProps = {
     live?: Live;
     locale: InteractionLocale;
     surface?: "desktop" | "web";
-    onUsageLimitCancel: () => void;
-    onUsageLimitArm: () => void;
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
 };
@@ -874,13 +872,7 @@ export function SessionComposer({
   return (
     <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {provider && !("controls" in provider) && (
-        <TurnNotice
-          live={live}
-          locale={locale}
-          surface={surface}
-          onUsageLimitCancel={() => void runSessionAction("usage-limit-cancel")}
-          onUsageLimitArm={() => void runSessionAction("usage-limit-continue")}
-        />
+        <TurnNotice live={live} locale={locale} surface={surface} />
       )}
       {turnNotice && RegisteredTurnNotice && (
         <RegisteredTurnNotice
@@ -1122,32 +1114,7 @@ export function SessionComposer({
             {reason(commandNotice.reason)}
           </p>
         )}
-        {!canSend &&
-          display.continuation !== "busy" &&
-          display.continuation !== "terminal-watch" &&
-          display.continuation !== "status-unknown" &&
-          !terminalInteraction &&
-          !connectionReasonShown &&
-          !(connectionStatusInBanner && isClaude) &&
-          (!running || (live?.executionMode === "claude-follower" && display.tone === "warning")) &&
-          !compacting &&
-          !connectionFailure &&
-          display.reason &&
-          !display.loading && (
-            <div
-              role="status"
-              className={`${floatingNotice} flex min-w-0 items-start gap-2 ${
-                display.tone === "warning"
-                  ? "border-amber-500/30 bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-                  : "bg-background text-muted-foreground"
-              }`}
-            >
-              {display.tone === "warning" && (
-                <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-              )}
-              <span className="min-w-0">{display.reason}</span>
-            </div>
-          )}
+        {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
       </div>
     </div>
   );

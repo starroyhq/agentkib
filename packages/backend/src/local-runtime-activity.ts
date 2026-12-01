@@ -28,6 +28,34 @@ const MAX_HEARTBEAT_SAMPLES = TRACE_WINDOW_MS / HEARTBEAT_MS + 1;
 const STALL_THRESHOLD_MS = 2_000;
 const STALL_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED_REQUESTS = 128;
+/** A heartbeat gap this long with almost no CPU spent is the computer sleeping, not a block. */
+const SUSPEND_GAP_MS = 30_000;
+const SUSPEND_CPU_SHARE = 0.02;
+const MAX_SUSPENSIONS = 256;
+
+/** Clocks and the heartbeat, injectable so sleep can be simulated. */
+export interface LocalRuntimeActivityClock {
+  /** Wall clock, the same one the orchestration's progress timestamps use. */
+  wall(): number;
+  monotonic(): number;
+  /** CPU time this process has used, in milliseconds. */
+  cpuMs(): number;
+  /** Starts the heartbeat; returns the function that stops it. */
+  heartbeat(tick: () => void, intervalMs: number): () => void;
+}
+
+const systemClock: LocalRuntimeActivityClock = {
+  wall: () => Date.now(),
+  monotonic: () => performance.now(),
+  cpuMs: () => {
+    const { user, system } = process.cpuUsage();
+    return (user + system) / 1000;
+  },
+  heartbeat: (tick, intervalMs) => {
+    const timer = setInterval(tick, intervalMs).unref();
+    return () => clearInterval(timer);
+  },
+};
 
 interface StallSummary {
   count: number;
@@ -49,24 +77,69 @@ export class LocalRuntimeActivity {
   #active = new Set<LocalRuntimeTraceContext>();
   #stalls: { at: number; durationMs: number }[] = [];
   #activeCount = 0;
-  #nextHeartbeat = performance.now() + HEARTBEAT_MS;
-  #lastHeartbeat = this.#nextHeartbeat - HEARTBEAT_MS;
-  #windowStart = this.#lastHeartbeat;
+  readonly #clock: LocalRuntimeActivityClock;
+  #nextHeartbeat: number;
+  #lastHeartbeat: number;
+  #windowStart: number;
   #heartbeatDelays: number[] = [];
-  #timer: NodeJS.Timeout;
+  #stopHeartbeat: () => void;
   #closed = false;
+  // Wall time and CPU at the last heartbeat, to tell sleep from a blocked loop.
+  #lastWall: number;
+  #lastCpu: number;
+  /** Suspended stretches in wall time, oldest first. */
+  #suspensions: { start: number; end: number }[] = [];
 
   constructor(
     private readonly trace: Pick<LocalRuntimeTrace, "record">,
     private readonly methodPolicy?: TraceMethodPolicy,
     private readonly onTraceWindow?: () => void,
+    clock: LocalRuntimeActivityClock = systemClock,
   ) {
-    this.#timer = setInterval(() => {
-      const now = performance.now();
-      this.#checkStall(now);
-      this.#sampleHeartbeat(now);
+    this.#clock = clock;
+    this.#nextHeartbeat = clock.monotonic() + HEARTBEAT_MS;
+    this.#lastHeartbeat = this.#nextHeartbeat - HEARTBEAT_MS;
+    this.#windowStart = this.#lastHeartbeat;
+    this.#lastWall = clock.wall();
+    this.#lastCpu = clock.cpuMs();
+    this.#stopHeartbeat = clock.heartbeat(() => {
+      const now = this.#clock.monotonic();
+      if (!this.#resumedFromSuspension(now)) {
+        this.#checkStall(now);
+        this.#sampleHeartbeat(now);
+      }
       this.#nextHeartbeat = now + HEARTBEAT_MS;
-    }, HEARTBEAT_MS).unref();
+      this.#lastWall = this.#clock.wall();
+      this.#lastCpu = this.#clock.cpuMs();
+    }, HEARTBEAT_MS);
+  }
+
+  /**
+   * Whether the time since the last heartbeat was the computer sleeping: at least 30 seconds of
+   * wall time with under 2% of it spent on CPU. That stretch is recorded and the heartbeat
+   * restarts, so it never counts as a stall or an event-loop delay. A real block keeps the CPU
+   * busy, and a short wait on synchronous I/O stays under 30 seconds; both are still recorded.
+   */
+  #resumedFromSuspension(now: number): boolean {
+    const wall = this.#clock.wall();
+    const gap = wall - this.#lastWall;
+    if (gap < SUSPEND_GAP_MS || this.#clock.cpuMs() - this.#lastCpu >= gap * SUSPEND_CPU_SHARE)
+      return false;
+    this.#suspensions.push({ start: this.#lastWall, end: wall });
+    if (this.#suspensions.length > MAX_SUSPENSIONS) this.#suspensions.shift();
+    this.#lastWall = wall;
+    this.#lastCpu = this.#clock.cpuMs();
+    this.#nextHeartbeat = now + HEARTBEAT_MS;
+    this.#lastHeartbeat = now;
+    return true;
+  }
+
+  /** Wall-clock milliseconds since [since] that the computer spent suspended. */
+  suspendedMs(since: number): number {
+    let total = 0;
+    for (const { start, end } of this.#suspensions)
+      if (end > since) total += end - Math.max(start, since);
+    return total;
   }
 
   beginRequest(value: unknown): FinishRequest | undefined {
@@ -78,8 +151,9 @@ export class LocalRuntimeActivity {
 
   begin(method: unknown, input?: unknown): FinishRequest | undefined {
     if (this.#closed || typeof method !== "string") return;
-    const started = performance.now();
-    this.#checkStall(started);
+    const started = this.#clock.monotonic();
+    // A request can arrive after waking before the overdue heartbeat runs.
+    if (!this.#resumedFromSuspension(started)) this.#checkStall(started);
     const params = method === LOCAL_RUNTIME_SCOPE_SHADOW ? undefined : record(input);
     const request =
       method === RUNTIME_METHODS.sessionRequest && params && Object.hasOwn(params, "host")
@@ -117,9 +191,9 @@ export class LocalRuntimeActivity {
     return (response, observation) => {
       if (this.#closed || finished) return;
       finished = true;
-      const now = performance.now();
+      const now = this.#clock.monotonic();
       // A blocking request can complete before Node runs the overdue timer.
-      this.#checkStall(now, context);
+      if (!this.#resumedFromSuspension(now)) this.#checkStall(now, context);
       this.#active.delete(context);
       this.#activeCount--;
       this.trace.record({
@@ -193,7 +267,7 @@ export class LocalRuntimeActivity {
   }
 
   recentStalls(): StallSummary {
-    this.#expireStalls(performance.now());
+    this.#expireStalls(this.#clock.monotonic());
     return {
       count: this.#stalls.length,
       longestMs: this.#stalls.reduce((longest, stall) => Math.max(longest, stall.durationMs), 0),
@@ -202,9 +276,9 @@ export class LocalRuntimeActivity {
 
   close() {
     if (this.#closed) return;
-    this.#checkStall(performance.now());
+    this.#checkStall(this.#clock.monotonic());
     this.#closed = true;
-    clearInterval(this.#timer);
+    this.#stopHeartbeat();
     this.#active.clear();
   }
 }
@@ -220,6 +294,11 @@ export function recordDelegationAuthorizationPause(
   source: DelegationAuthorizationSource,
 ): void {
   runtimeActivity?.recordDelegationAuthorizationPause(deviceId, source);
+}
+
+/** Wall-clock time since [since] the computer slept; 0 before diagnostics start. */
+export function localRuntimeSuspendedMs(since: number): number {
+  return runtimeActivity?.suspendedMs(since) ?? 0;
 }
 
 export function recentLocalRuntimeStalls(): StallSummary {

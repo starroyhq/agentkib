@@ -43,12 +43,9 @@ export function sessionWithObservedActivity(
 }
 
 export function sessionRecordLabel(session: ConversationSessionSummary, tr = defaultTranslate) {
+  // A readable session is the normal case and needs no word.
   return [
-    tr(
-      session.availability === "metadata-only"
-        ? "conversations.filter.metadata"
-        : "sessions.readable",
-    ),
+    session.availability === "metadata-only" ? tr("conversations.filter.metadata") : "",
     session.archived ? tr("conversations.filter.archived") : "",
   ]
     .filter(Boolean)

@@ -164,11 +164,13 @@ export function SessionUnavailableSlot({
   );
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
-  const usageLimitScheduled =
-    selectedLive?.status === "idle" && selectedLive.usageLimit?.continueAt != null;
+  const usageLimitPause =
+    !schedule?.requiresReconcile &&
+    selectedLive?.status === "idle" &&
+    selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
-  const queuePaused = schedule?.paused === true && !usageLimitScheduled;
+  const queuePaused = schedule?.paused === true && !usageLimitPause;
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -192,6 +194,36 @@ export function SessionUnavailableSlot({
       mounted.current = false;
     };
   }, []);
+
+  // Codex follow reconnects by itself instead of offering 刷新 (U49). The timer only follows
+  // followApproved; the latest refresh comes from a ref so re-renders do not restart it.
+  const followApproved = codexUnavailable && access.status === "approved";
+  const latestRefresh = useRef(refresh);
+  latestRefresh.current = refresh;
+  const followReading = useRef(false);
+  useEffect(() => {
+    if (!followApproved) return;
+    const read = () => {
+      // One read at a time, and none while the page is not visible.
+      if (followReading.current || document.visibilityState === "hidden") return;
+      followReading.current = true;
+      void latestRefresh
+        .current()
+        .catch(() => undefined)
+        .finally(() => {
+          followReading.current = false;
+        });
+    };
+    const timer = window.setInterval(read, 15_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") read();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [followApproved]);
 
   const writerRecovery = (pausedQueue?: ClaudePausedQueueStatus) => (
     <ClaudeSessionReconcile
@@ -265,21 +297,6 @@ export function SessionUnavailableSlot({
 
   if (writerRecoverable) return writerRecovery();
 
-  const canRefreshSlot = access.status === "approved" && !busy && !refreshing;
-  const runSlotRefresh = async () => {
-    if (!canRefreshSlot || pendingRefresh.current) return;
-    pendingRefresh.current = true;
-    setRefreshing(true);
-    try {
-      await refresh();
-    } catch {
-      // The refreshed live state determines whether control recovered.
-    } finally {
-      pendingRefresh.current = false;
-      if (mounted.current) setRefreshing(false);
-    }
-  };
-
   if (codexUnavailable) {
     return (
       <SessionStatusSlot
@@ -288,16 +305,6 @@ export function SessionUnavailableSlot({
         label={copy.followUnavailable}
         scope="Codex"
         busy={refreshing}
-        actions={[
-          {
-            id: "refresh",
-            label: copy.refresh,
-            variant: "outline",
-            disabled: !canRefreshSlot,
-            busy: refreshing,
-            onClick: () => void runSlotRefresh(),
-          },
-        ]}
       />
     );
   }

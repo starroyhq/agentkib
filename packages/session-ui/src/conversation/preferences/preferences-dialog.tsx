@@ -54,8 +54,10 @@ export function PreferencesDialog({
     <SessionDialog closeLabel={t.close} title={t.preferences} onClose={onClose}>
       <div className="grid gap-5 [&>label]:flex [&>label]:items-center [&>label]:justify-between [&>label]:gap-3 [&>label]:text-sm">
         <label>
-          <Languages size={16} />
-          {t.language}
+          <span className="flex items-center gap-2">
+            <Languages size={16} aria-hidden />
+            {t.language}
+          </span>
           <NativeSelect
             value={locale}
             onChange={(e) => onLocaleChange(e.target.value as InteractionLocale)}

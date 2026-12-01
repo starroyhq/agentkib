@@ -1180,6 +1180,33 @@ describe("push Live Activity", () => {
     ]);
   });
 
+  it("starts a Live Activity when only a Project Agent's Worker is running", async () => {
+    const lead = { ...session("lead", "idle"), orchestration: { role: "lead" as const } };
+    const worker = {
+      ...session("worker", "running"),
+      orchestration: { role: "worker" as const, leadId: "lead", name: "api" },
+    } as HomeSession;
+    const test = harness();
+    test.notifier.update([lead, worker]);
+    test.advance(61_000);
+    test.notifier.refresh();
+    await settle();
+    expect(test.take()).toEqual([
+      expect.objectContaining({
+        event: "start",
+        contentState: expect.objectContaining({ running: 1, waiting: 0 }),
+      }),
+    ]);
+
+    // A Worker whose Project Agent is not listed is not work for anyone.
+    const orphan = harness();
+    orphan.notifier.update([worker]);
+    orphan.advance(61_000);
+    orphan.notifier.refresh();
+    await settle();
+    expect(orphan.take()).toEqual([]);
+  });
+
   it("defers an alerting ActivityKit start in quiet hours and ends on policy disable", async () => {
     let quiet = true;
     let enabled = true;
@@ -1315,7 +1342,7 @@ describe("push Live Activity", () => {
     await settle();
     test.notifier.refresh();
     await settle();
-    const retryAt = test.now() + 60 * MINUTE;
+    const retryAt = test.now() + MINUTE;
     const events = trace.mock.calls.map(([event]) => event);
     expect(events).toEqual(
       expect.arrayContaining([
@@ -1563,6 +1590,9 @@ describe("push Live Activity", () => {
       expect(await step(31_000)).toEqual(["update"]);
       test.context.answers.push({ delivered: false, error: "push_target_gone" });
       expect(await step(15 * MINUTE)).toEqual(["update"]);
+      test.notifier.refresh(test.context.targets[0]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(test.take()).toEqual([]);
 
       expect(await step(1, running)).toEqual([]);
       expect(await step(30_000)).toEqual([]);
@@ -1572,22 +1602,76 @@ describe("push Live Activity", () => {
     }
   });
 
-  it("does not retry a phone without Live Activities for an hour", async () => {
+  it("backs off an unavailable phone by 1, 5, 15 and at most 60 minutes", async () => {
     const test = harness();
-    test.context.answers.push({ delivered: false, error: "push_target_unavailable" });
-    test.notifier.update([session("a", "running")]);
+    const running = session("a", "running");
+    async function advance(ms: number) {
+      test.advance(ms);
+      test.notifier.update([running]);
+      await settle();
+      return activities(test.take());
+    }
+    expect(await advance(0)).toEqual([]);
+    const waits = [1, 5, 15, 60, 60];
+    test.context.answers.push(
+      ...waits.map(() => ({ delivered: false, error: "push_target_unavailable" }) as const),
+    );
+    expect(await advance(61_000)).toEqual([expect.objectContaining({ event: "start" })]);
+    for (const minutes of waits) {
+      expect(await advance(minutes * MINUTE - 1)).toEqual([]);
+      expect(await advance(1)).toEqual([expect.objectContaining({ event: "start" })]);
+    }
+  });
+
+  it("clears both kinds of cooldown for only the phone that subscribes again", async () => {
+    const test = harness();
+    const other = { ...target, session: "b".repeat(36) };
+    test.context.targets = [target, other];
+    const running = session("a", "running");
+    test.notifier.update([running]);
     test.advance(61_000);
+    const unavailable = { delivered: false, error: "push_target_unavailable" } as const;
+    test.context.answers.push(unavailable, unavailable);
     test.notifier.refresh();
     await settle();
-    expect(test.take()).toHaveLength(1);
-    test.advance(30 * MINUTE);
+    expect(activities(test.take())).toHaveLength(2);
+    test.context.answers.push(unavailable, unavailable);
+    test.notifier.update([running, session("first", "approval")]);
+    await settle();
+    expect(test.take().filter(({ kind }) => kind === "alert")).toHaveLength(2);
+
+    test.notifier.refresh(target);
+    await settle();
+    expect(activities(test.take()).map(({ session }) => session)).toEqual([target.session]);
+    test.notifier.update([running, session("second", "approval")]);
+    await settle();
+    expect(test.take().map(({ kind, session }) => [kind, session])).toEqual([
+      ["alert", target.session],
+    ]);
+  });
+
+  it("does not reinstate a cleared cooldown from a late refusal", async () => {
+    let refuse!: (result: PushSendResult) => void;
+    const send = vi
+      .fn<PushNotifierOptions["send"]>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            refuse = resolve;
+          }),
+      )
+      .mockResolvedValue({ delivered: true });
+    const test = harness(undefined, { send, activityDelayMs: 0 });
     test.notifier.update([session("a", "running")]);
     await settle();
-    expect(test.take()).toEqual([]);
-    test.advance(31 * MINUTE);
-    test.notifier.update([session("a", "running")]);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    test.notifier.refresh(target);
+    refuse({ delivered: false, error: "push_target_unavailable" });
     await settle();
-    expect(activities(test.take())).toEqual([expect.objectContaining({ event: "start" })]);
+    test.notifier.refresh();
+    await settle();
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("sends nothing from stale snapshots, and ends at once for a phone that stopped asking", async () => {

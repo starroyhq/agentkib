@@ -5171,9 +5171,9 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
   it("observes DSH Worker task starts from processed native prompts, not queue acceptance", async () => {
     const sessionId = "ak-session-a";
     const requestId = randomUUID();
-    const pendingTaskTitles = [{ requestId, title: "Next task" }];
     const registry = {
-      leadOfLane: () => ({ lane: { pendingTaskTitles } }),
+      leadOfLane: () => ({ lead: { sessionId: "lead" }, lane: { id: "lane" } }),
+      pendingWorkerTaskRequestIds: () => [requestId],
     } as unknown as LeadRegistry;
     const record = (rpcId: string, seq: number): DshBridgeHistoryRecord => ({
       kind: "user",
@@ -5195,10 +5195,7 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
       .fn()
       .mockResolvedValueOnce({ data: [{ clientUserMessageId: requestId }] })
       .mockResolvedValue({ data: [] });
-    const observedStart = Promise.withResolvers<void>();
-    const started = vi.fn((id: string, observedRequestId: string) => {
-      if (id === sessionId && observedRequestId === requestId) observedStart.resolve();
-    });
+    const started = vi.fn();
     const taskStarts = dshTaskStarts(
       { nativeId: () => "session-a", request, events },
       () => registry,
@@ -5209,18 +5206,24 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
     expect(await taskStarts.read(sessionId)).toEqual([]);
     expect(started).not.toHaveBeenCalled();
 
+    const ended = Promise.withResolvers<void>();
     const watch = new DshLaneWatch({
       isLane: () => true,
-      endedTurns: async () => [],
-      turnEnded: async () => undefined,
+      endedTurns: async () => [
+        { turnId: "dsh-turn-3", outcome: "completed", startedAt: null, endedAt: null },
+      ],
+      turnEnded: async (id, turnId) => {
+        expect(started).toHaveBeenCalledExactlyOnceWith(id, requestId, turnId);
+        ended.resolve();
+      },
       waiting: async () => undefined,
       taskStarts,
     });
     try {
-      nativeHistory.push(record(requestId, 2));
-      watch.observeTasks(sessionId, ["history"]);
-      await observedStart.promise;
-      expect(started).toHaveBeenCalledExactlyOnceWith(sessionId, requestId);
+      nativeHistory.push({ kind: "turn-start", seq: 2, time: null, turn: 3 }, record(requestId, 3));
+      watch.observe(sessionId, { status: "running", turnId: "dsh-turn-3" });
+      watch.observe(sessionId, { status: "idle" });
+      await ended.promise;
     } finally {
       watch.close();
     }

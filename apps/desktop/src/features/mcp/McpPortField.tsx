@@ -103,7 +103,7 @@ export function McpPortField({
         value={draft.value}
         disabled={disabled || saving}
         aria-invalid={invalid || undefined}
-        aria-describedby={`${id}-hint ${id}-current${invalid ? ` ${id}-error` : ""}${draft.unconfirmed ? ` ${id}-unconfirmed` : ""}`}
+        aria-describedby={`${id}-current${invalid ? ` ${id}-error` : ""}${draft.unconfirmed ? ` ${id}-unconfirmed` : ""}`}
         onChange={(event) =>
           setDraft((current) => ({ ...current, value: event.target.value, unconfirmed: false }))
         }
@@ -123,9 +123,6 @@ export function McpPortField({
           }
         }}
       />
-      <p id={`${id}-hint`} className="max-w-64 text-xs text-muted-foreground">
-        {tr("mcp.portHint")}
-      </p>
       <p id={`${id}-current`} className="text-xs text-muted-foreground">
         {tr("mcp.portCurrent", { port: draft.confirmedPort })}
       </p>

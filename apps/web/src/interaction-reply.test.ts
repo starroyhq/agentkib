@@ -92,7 +92,7 @@ describe("needsDurableReceipt", () => {
 
 describe("replyToInteraction", () => {
   it("keeps the identity, sends against the current revision and forgets it once accepted", async () => {
-    const { value, request } = client();
+    const { value, request } = client({ state: live({ runtimeBootId: "runtime" }) });
     const { log, pending } = store();
     request.mockImplementation(async () => {
       log.push("request");
@@ -106,6 +106,17 @@ describe("replyToInteraction", () => {
     );
     expect(result).toEqual({ status: "accepted", requestId: expect.any(String) });
     expect(log).toEqual(["remember:approve", "request", "forget"]);
+    expect(pending.remember).toHaveBeenCalledExactlyOnceWith({
+      requestId: (result as { requestId: string }).requestId,
+      sessionId: "s1",
+      kind: "approve",
+      interaction: { requestId: approval.requestId, turnId: approval.turnId },
+      runtimeBootId: "runtime",
+    });
+    expect(pending.forget).toHaveBeenCalledExactlyOnceWith(
+      (result as { requestId: string }).requestId,
+      "accepted",
+    );
     expect(request).toHaveBeenCalledWith("approve", {
       sessionId: "s1",
       bootId: "boot",

@@ -14,6 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -34,6 +35,7 @@ import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import * as terminalTurnEvidence from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
+import { ClaudeHandoverModelObservation } from "../../../packages/backend/src/agents/claude/claude-handover-model-observation";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
@@ -80,6 +82,11 @@ import {
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
 import { createFakeClaude, processAlive } from "./fixtures/claude-fake-cli";
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs };
+});
 
 interface HttpResult<T> {
   status: number;
@@ -1521,6 +1528,63 @@ describe.skipIf(process.platform !== "darwin")(
       return cli;
     }
 
+    async function awaitBridgeEvent<T>(event: Promise<T>, expected: string): Promise<T> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          event,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Claude fixture did not observe ${expected}`)),
+              9_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function readRestorableRevision(beforeObserve?: (available: boolean) => Promise<void>) {
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const updated = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "invalidate" &&
+          Array.isArray(event.payload.domains) &&
+          event.payload.domains.includes("settings")
+        )
+          updated.resolve();
+      };
+      const read = () =>
+        http<{ revision: number; writable: { restoreDefaults: { available: boolean } } }>(
+          `/managed/settings?sessionId=${sessionId}`,
+        );
+      try {
+        let response = await read();
+        expect(response.status).toBe(200);
+        const available = response.body.writable.restoreDefaults.available;
+        await beforeObserve?.(available);
+        if (!available) {
+          await awaitBridgeEvent(updated.promise, "settings invalidation for restore availability");
+          response = await read();
+        }
+        expect(response).toMatchObject({
+          status: 200,
+          body: { writable: { restoreDefaults: { available: true } } },
+        });
+        return response.body.revision;
+      } finally {
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+    }
+
     async function handBackOnMaintenanceWithoutPlugin(managedRecord: string) {
       const dataDir = join(directory, "data");
       const environment = backend.environment;
@@ -2108,6 +2172,7 @@ describe.skipIf(process.platform !== "darwin")(
           "@modelcontextprotocol/sdk/client/streamableHttp.js",
         );
         const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+        let modelView: SessionSubscription | undefined;
         try {
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
@@ -2344,6 +2409,8 @@ describe.skipIf(process.platform !== "darwin")(
             RUNTIME_METHODS.sessionsSubscribe,
             { sessionId },
           );
+          // These settings checks keep the conversation open, including between turns.
+          if (nativeModelResume) modelView = finishSubscription;
           onSessionEvent = (event) => {
             if (
               event.subscriptionId === finishSubscription.subscriptionId &&
@@ -2368,11 +2435,20 @@ describe.skipIf(process.platform !== "darwin")(
             );
           expect(launch?.args).toEqual(expect.arrayContaining(["--permission-mode", "plan"]));
           // Queue admission acknowledges a pipe write, which can finish before the CLI reads it.
-          const completion = await turnFinished.promise;
+          const completion = await awaitBridgeEvent(
+            turnFinished.promise,
+            "the first managed turn completing",
+          );
           onSessionEvent = undefined;
-          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-            subscriptionId: finishSubscription.subscriptionId,
-          });
+          const closeDetail = async () => {
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: finishSubscription.subscriptionId,
+            });
+            modelView = undefined;
+          };
+          // Keep the same detail view open through model proof and restore. Closing it
+          // between reads lets maintenance retire the idle CLI under test.
+          if (!modelView) await closeDetail();
           const userFrames = cli.frames().filter(({ type }) => type === "user");
           expect(userFrames.map(({ message }) => message.content)).toEqual([
             "Start the scoped Worker tools",
@@ -2465,14 +2541,10 @@ describe.skipIf(process.platform !== "darwin")(
             };
             const completeWorkerTurn = async (text: string) => {
               const before = (await live()).turnId;
-              const subscription = await rpc<SessionSubscription>(
-                RUNTIME_METHODS.sessionsSubscribe,
-                { sessionId },
-              );
               const settled = Promise.withResolvers<SessionStreamEvent>();
               onSessionEvent = (event) => {
                 if (
-                  event.subscriptionId === subscription.subscriptionId &&
+                  event.subscriptionId === finishSubscription.subscriptionId &&
                   event.type === "state" &&
                   event.payload.lastOutcome === "succeeded" &&
                   event.payload.turnId !== before
@@ -2481,7 +2553,10 @@ describe.skipIf(process.platform !== "darwin")(
               };
               try {
                 expect(await send(text)).toMatchObject({ accepted: true });
-                const { payload } = await settled.promise;
+                const { payload } = await awaitBridgeEvent(
+                  settled.promise,
+                  `managed completion of "${text}"`,
+                );
                 const inputs = cli
                   .frames()
                   .filter((frame) => frame.type === "user" && frame.message.content === text);
@@ -2490,9 +2565,33 @@ describe.skipIf(process.platform !== "darwin")(
                 return inputs[0];
               } finally {
                 onSessionEvent = undefined;
-                await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
-                  subscriptionId: subscription.subscriptionId,
-                });
+              }
+            };
+
+            const displayAfterProof = async (
+              input: { uuid: string; message: unknown },
+              model: string,
+            ) => {
+              const changed = Promise.withResolvers<void>();
+              onSessionEvent = (event) => {
+                if (
+                  event.subscriptionId === finishSubscription.subscriptionId &&
+                  event.type === "invalidate" &&
+                  Array.isArray(event.payload.domains) &&
+                  event.payload.domains.includes("settings")
+                )
+                  changed.resolve();
+              };
+              try {
+                appendProof(input, model);
+                await readSettings();
+                await awaitBridgeEvent(
+                  changed.promise,
+                  "settings invalidation after transcript model proof",
+                );
+                return await readSettings();
+              } finally {
+                onSessionEvent = undefined;
               }
             };
 
@@ -2502,33 +2601,43 @@ describe.skipIf(process.platform !== "darwin")(
             sourceBytes += title;
             const headerReading = Promise.withResolvers<number>();
             const releaseHeader = Promise.withResolvers<void>();
-            const open = nativeLogs.openSessionLog;
-            const held = vi.spyOn(nativeLogs, "openSessionLog").mockImplementation(async (file) => {
-              const log = await open(file);
-              if (file !== source) return log;
-              return {
-                ...log,
-                readCurrent: async (buffer, offset, length, position) => {
-                  if (position === 0) {
-                    headerReading.resolve(length);
-                    await releaseHeader.promise;
-                  }
-                  return log.readCurrent(buffer, offset, length, position);
-                },
-              };
-            });
+            const verify = terminalTurnEvidence.verifyClaudeManagedCompletionModel;
+            const held = vi
+              .spyOn(terminalTurnEvidence, "verifyClaudeManagedCompletionModel")
+              .mockImplementation((file, native, turn, checkBudget, verifyIdentity) => {
+                if (file !== source || !verifyIdentity)
+                  return verify(file, native, turn, checkBudget, verifyIdentity);
+                // Hold only the ownership proof's header, even if the detail view also reads history.
+                return verify(file, native, turn, checkBudget, (log, version, budget) =>
+                  verifyIdentity(
+                    {
+                      ...log,
+                      readCurrent: async (buffer, offset, length, position) => {
+                        if (position === 0) {
+                          headerReading.resolve(length);
+                          await releaseHeader.promise;
+                        }
+                        return log.readCurrent(buffer, offset, length, position);
+                      },
+                    },
+                    version,
+                    budget,
+                  ),
+                );
+              });
             const reading = claude("settings-state", { sessionId });
             try {
-              expect(await headerReading.promise).toBe(64 * 1024);
-              // The real model-evidence deadline must settle this read while the header is held.
+              expect(
+                await awaitBridgeEvent(headerReading.promise, "the handover identity header read"),
+              ).toBe(64 * 1024);
+              // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
             } finally {
               releaseHeader.resolve();
               held.mockRestore();
             }
 
-            appendProof(input, resumedModel);
-            const settings = await readSettings();
+            const settings = await displayAfterProof(input, resumedModel);
             expect(settings).toMatchObject({
               status: 200,
               body: {
@@ -2614,12 +2723,23 @@ describe.skipIf(process.platform !== "darwin")(
 
             const pid = runner.processId;
             expect(pid).not.toBeNull();
+            await readRestorableRevision();
             if (nativeWakePending) {
               // The native scheduler can wake before AgentKib sends another input.
               runner.state.backgroundTasksEnabled = true;
-              runner.state.durableJobs = () => true;
+              runner.state.pendingWakes = 1;
               const observed = runner.optionsSnapshot.settings;
               expect(observed.effort).toBe("max");
+              expect(await readSettings()).toMatchObject({
+                body: {
+                  writable: {
+                    model: { available: true },
+                    effort: { available: true },
+                    permissionMode: { available: true },
+                    restoreDefaults: { available: false },
+                  },
+                },
+              });
               expect(await changeSettings({ resetDefaults: true })).toMatchObject({
                 accepted: false,
                 controlOutcome: "not-dispatched",
@@ -2647,6 +2767,7 @@ describe.skipIf(process.platform !== "darwin")(
               expect(runner.state.turnId).not.toBe(explicitInput.uuid);
               expect(runner.optionsSnapshot.settings).toEqual(observed);
               expect(cli.frames().filter(({ type }) => type === "user")).toHaveLength(3);
+              await closeDetail();
               return;
             }
             const shutdownEntered = Promise.withResolvers<void>();
@@ -2700,11 +2821,11 @@ describe.skipIf(process.platform !== "darwin")(
               resumedProcesses[0].args.some((arg: string) => /^--(model|effort)(=|$)/.test(arg)),
             ).toBe(false);
             await expectUnknownModel();
-            appendProof(finalInput, finalNativeModel);
-            expect(await readSettings()).toMatchObject({
+            expect(await displayAfterProof(finalInput, finalNativeModel)).toMatchObject({
               body: { current: { modelId: finalNativeModel } },
             });
             expect(host.read(sessionId).settings.model).toBeUndefined();
+            await closeDetail();
           } else {
             expect(launch?.args).toEqual(expect.arrayContaining(["--model", selectedModel]));
             if (unprovedModel)
@@ -2884,6 +3005,10 @@ describe.skipIf(process.platform !== "darwin")(
           });
           expect(await commands()).toEqual([]);
         } finally {
+          if (modelView)
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: modelView.subscriptionId,
+            });
           await client.close();
         }
       },
@@ -3052,6 +3177,359 @@ describe.skipIf(process.platform !== "darwin")(
         ]);
       },
     );
+
+    it.each(["unreadable", "valid"])("guards settings with %s jobs", async (reservation) => {
+      const cli = installScriptedCli("ak-claude-stage-with-unreadable-reservation-");
+      const result = { type: "result", subtype: "success", is_error: false };
+      // Let the fixture end the turn only after the settings GET and write have returned.
+      appendFileSync(
+        join(directory, "bin", "claude"),
+        `\nprocess.on('SIGUSR2', () => send(${JSON.stringify(result)}));\n`,
+      );
+      cli.setPlan({ lifecycle: true, noResult: true });
+      await rpc("claude.managed", { operation: "background-tasks", enabled: false });
+      await connect({ handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      const control = (operation: string, fields: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId: "agentkib-local-owner",
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(await control("adopt-terminal", { expectedRevision: before.revision })).toMatchObject({
+        accepted: true,
+      });
+
+      const initial = {
+        model: "fixture-model",
+        effort: "high",
+        permissionMode: "acceptEdits",
+      } as const;
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      host.update(sessionId, (state) => {
+        state.settings = { ...state.settings, ...initial };
+        state.revision++;
+      });
+      const managed = await live();
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const turnId = randomUUID();
+      const ended = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.turnId === turnId &&
+          event.payload.status === "idle" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          ended.resolve();
+      };
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
+      const capture = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, ...args) {
+          started.resolve(this);
+          return send.apply(this, args);
+        });
+      const file = join(workspace, ".claude", "scheduled_tasks.json");
+      mkdirSync(dirname(file), { recursive: true });
+      const scheduled = reservation === "valid";
+      writeFileSync(
+        file,
+        scheduled
+          ? JSON.stringify({ tasks: [{ createdBySessionId: nativeId, createdAt: Date.now() }] })
+          : "{broken JSON",
+      );
+      const open = vi.spyOn(fsPromises, "open");
+      const readSettings = () =>
+        http<{ revision: number }>(`/managed/settings?sessionId=${sessionId}`);
+      try {
+        expect(
+          await control("send", {
+            requestId: turnId,
+            text: "Start a managed turn",
+            expectedRevision: managed.revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        const runner = await started.promise;
+        const pid = runner.processId;
+        expect(pid).toBeTypeOf("number");
+        expect(runner.optionsSnapshot.settingsAcknowledged).toBe(true);
+        expect(await live()).toMatchObject({ status: "running", turnId });
+
+        const running = await readSettings();
+        if (scheduled) {
+          expect(runner.sessionId).toBe(nativeId);
+          expect(running).toMatchObject({
+            status: 200,
+            body: { writable: { effort: { available: false } } },
+          });
+          expect(
+            await control("settings", { expectedRevision: running.body.revision, effort: "low" }),
+          ).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "control-preflight-rejected",
+          });
+          expect(host.read(sessionId).settings).toMatchObject(initial);
+
+          process.kill(pid!, "SIGUSR2");
+          await ended.promise;
+          const idle = await live();
+          expect(idle).toMatchObject({ status: "idle" });
+          expect(
+            await control("send", {
+              text: "Send after the turn",
+              expectedRevision: idle.revision,
+            }),
+          ).toMatchObject({ accepted: true });
+          expect(runner.processId).toBe(pid);
+          expect(cli.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+          return;
+        }
+        expect(running).toMatchObject({
+          status: 200,
+          body: {
+            current: {
+              modelId: initial.model,
+              effort: initial.effort,
+              permissionMode: initial.permissionMode,
+            },
+            writable: {
+              model: { available: true },
+              effort: { available: true },
+              permissionMode: { available: true },
+              restoreDefaults: { available: false },
+            },
+          },
+        });
+        expect(
+          await control("settings", { expectedRevision: running.body.revision, effort: "low" }),
+        ).toMatchObject({ accepted: true, appliesTo: "next-turn" });
+        expect(await live()).toMatchObject({ status: "running", turnId });
+        expect(runner.optionsSnapshot.settings).toMatchObject(initial);
+        expect(open).not.toHaveBeenCalledWith(file, expect.anything());
+
+        process.kill(pid!, "SIGUSR2");
+        await ended.promise;
+        const idle = await readSettings();
+        expect(idle).toMatchObject({
+          status: 200,
+          body: { writable: { restoreDefaults: { available: false } } },
+        });
+        expect(
+          await control("settings", {
+            resetDefaults: true,
+            expectedRevision: idle.body.revision,
+          }),
+        ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(open).toHaveBeenCalledWith(file, expect.anything());
+        expect(runner.processId).toBe(pid);
+        expect(processAlive(pid!)).toBe(true);
+        expect(host.read(sessionId).settings).toMatchObject({ ...initial, effort: "low" });
+      } finally {
+        open.mockRestore();
+        capture.mockRestore();
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+    });
+
+    it("rechecks native reservations on restore after observing an empty schedule", async () => {
+      const deviceId = "agentkib-local-owner";
+      const cli = installScriptedCli("ak-claude-restore-reservation-");
+      cli.setPlan({ lifecycle: true });
+      await connect({ handover: true });
+      await disconnectTerminalForAdoption();
+      const before = await live();
+      const control = (operation: string, fields: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: before.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(await control("adopt-terminal", { expectedRevision: before.revision })).toMatchObject({
+        accepted: true,
+      });
+
+      const selected = { model: "selected-fixture-model", effort: "max" } as const;
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      host.update(sessionId, (state) => {
+        state.settings = { ...state.settings, ...selected };
+        state.revision++;
+      });
+      const managed = await live();
+      const subscription = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+        sessionId,
+      });
+      const ended = Promise.withResolvers<void>();
+      onSessionEvent = (event) => {
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          ended.resolve();
+      };
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const started = Promise.withResolvers<ClaudeManagedRunnerProcess>();
+      const capture = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(function (this: ClaudeManagedRunnerProcess, ...args) {
+          started.resolve(this);
+          return send.apply(this, args);
+        });
+      try {
+        expect(
+          await control("send", {
+            text: "Start a managed worker",
+            expectedRevision: managed.revision,
+          }),
+        ).toMatchObject({ accepted: true });
+        await ended.promise;
+      } finally {
+        capture.mockRestore();
+        onSessionEvent = undefined;
+        await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          subscriptionId: subscription.subscriptionId,
+        });
+      }
+      const runner = await started.promise;
+      const pid = runner.processId;
+      expect(pid).toBeTypeOf("number");
+
+      const file = join(workspace, ".claude", "scheduled_tasks.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ tasks: [] }));
+      const opened = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { open } = await vi.importActual<typeof fsPromises>("node:fs/promises");
+      let scheduleReads = 0;
+      const hold = vi.spyOn(fsPromises, "open").mockImplementation(async (path, ...args) => {
+        if (path === file) {
+          scheduleReads++;
+          opened.resolve();
+          await release.promise;
+        }
+        return open(path, ...args);
+      });
+      // Keep the observed empty result fresh in projection while the file changes underneath it.
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_000);
+      try {
+        const expectedRevision = await readRestorableRevision(async (available) => {
+          expect(available).toBe(false);
+          await opened.promise;
+          release.resolve();
+        });
+        expect(scheduleReads).toBe(1);
+        writeFileSync(file, JSON.stringify({ tasks: [{ createdBySessionId: runner.sessionId }] }));
+        expect(await control("settings", { resetDefaults: true, expectedRevision })).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "control-preflight-rejected",
+        });
+        expect(scheduleReads).toBe(2);
+        expect(runner.processId).toBe(pid);
+        expect(processAlive(pid!)).toBe(true);
+        expect(host.read(sessionId).settings).toMatchObject(selected);
+      } finally {
+        release.resolve();
+        hold.mockRestore();
+        clock.mockRestore();
+      }
+    });
+
+    it("pairs the settings model and revision when native evidence commits during the read", async () => {
+      const deviceId = "agentkib-local-owner";
+      await connect({ handover: true });
+      // A terminal transcript with valid identity but no completed model proof.
+      sourceBytes +=
+        JSON.stringify({
+          type: "permission-mode",
+          permissionMode: "plan",
+          sessionId: nativeId,
+          cwd: workspace,
+          timestamp: "2026-10-16T00:01:00Z",
+        }) + "\n";
+      writeFileSync(source, sourceBytes);
+      await events({ type: "invalidated", reason: "native-session-ended", revision: 2 });
+      const terminal = await live();
+      const control = (operation: string, fields?: Record<string, unknown>) =>
+        rpc("claude.managed", {
+          operation,
+          sessionId,
+          deviceId,
+          runtimeBootId: terminal.runtimeBootId,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      expect(
+        await control("adopt-terminal", {
+          requestId: randomUUID(),
+          expectedRevision: terminal.revision,
+        }),
+      ).toMatchObject({ accepted: true });
+      const before = await live();
+      expect(before).toMatchObject({ executionMode: "claude-managed", model: null });
+      const model = "claude-fable-5-2";
+      const host = new ClaudeHostStateStore(join(directory, "data"), before.runtimeBootId);
+      const read = new AsyncLocalStorage<boolean>();
+      let committed = false;
+      const observe = ClaudeHandoverModelObservation.prototype.observe;
+      const observation = vi
+        .spyOn(ClaudeHandoverModelObservation.prototype, "observe")
+        .mockImplementation(function (this: ClaudeHandoverModelObservation, record, state) {
+          if (!committed && read.getStore() && record?.id === sessionId) {
+            // The live projection has captured its host state. Complete the real settings
+            // transaction before the request can assemble the rest of its response.
+            const generation = state.nativeHandoverModel?.generation;
+            expect(generation).toBeTypeOf("number");
+            committed = host.confirmNativeHandoverModel(
+              sessionId,
+              generation!,
+              randomUUID(),
+              model,
+            );
+            expect(committed).toBe(true);
+            return;
+          }
+          return observe.call(this, record, state);
+        });
+      const settings = () =>
+        control("settings-state") as Promise<{
+          current: { model: string | null };
+          revision: number;
+        }>;
+      const concurrent = await read.run(true, settings).finally(() => observation.mockRestore());
+      expect(committed).toBe(true);
+      // The reads can overlap. Both complete snapshots are valid, but a mix is not.
+      const current = concurrent.current.model === model ? concurrent : await settings();
+      if (current !== concurrent) {
+        expect(concurrent).toMatchObject({ current: { model: null }, revision: before.revision });
+      }
+      expect(current).toMatchObject({ current: { model }, revision: before.revision + 1 });
+      expect(
+        await control("settings", {
+          requestId: randomUUID(),
+          expectedRevision: current.revision,
+          permissionMode: "acceptEdits",
+        }),
+      ).toMatchObject({ accepted: true, settings: { permissionMode: "acceptEdits" } });
+    });
 
     it.each([true, false])(
       "reads only the proved main-thread model after terminal exit (proof: %s)",

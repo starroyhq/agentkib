@@ -444,10 +444,12 @@ describe("AppRuntimeBridge", () => {
         </QueryClientProvider>,
       );
 
-      expect((await screen.findByRole("alert")).textContent).toContain("本地 Runtime 启动失败");
-      await waitFor(() =>
-        expect(useWorkspaceStore.getState().message).toContain("fixture startup failure"),
-      );
+      const notice = await screen.findByRole("alert");
+      expect(notice.textContent).toContain("本地 Runtime 启动失败");
+      // One notice, without the Runtime's own error text, and no second banner.
+      expect(notice.textContent).not.toContain("fixture startup failure");
+      await waitFor(() => expect(runtimeInfo).toHaveBeenCalled());
+      expect(useWorkspaceStore.getState().message).toBe("");
       fireEvent.click(screen.getByRole("button", { name: "重试" }));
       await waitFor(() => expect(retry).toHaveBeenCalledOnce());
 

@@ -100,19 +100,19 @@ describe.runIf(posix)("Devin managed runner", () => {
   it("anchors an exact ACP user message echo and skips ambiguous native identities", async () => {
     const root = temp();
     const devin = fakeDevinAcp(root);
-    const runner = new DevinManagedRunner(
-      root,
-      "known-session",
-      host(devin.file, () => [], []),
-    );
+    let finished = Promise.withResolvers<string>();
+    const runner = new DevinManagedRunner(root, "known-session", {
+      ...host(devin.file, () => [], []),
+      turnEnded: ({ turnId }) => finished.resolve(turnId),
+    });
     const observed: string[] = [];
-    let started = 0;
+    const started: string[] = [];
     const options = {
       onNativeUserMessage: (id: string) => {
         observed.push(id);
         return true;
       },
-      onTaskStarted: () => started++,
+      onTaskStarted: (turnId: string) => started.push(turnId),
     };
     const update = (text: string, id: string) => ({
       sessionUpdate: "user_message_chunk",
@@ -122,10 +122,11 @@ describe.runIf(posix)("Devin managed runner", () => {
     try {
       devin.turn({ updates: [update("Report ", "report-id"), update("body", "report-id")] });
       await runner.send("Report body", 0, () => {}, {}, undefined, options);
-      await settled(runner);
+      const firstTurnId = await finished.promise;
       expect(observed).toEqual(["report-id"]);
-      expect(started).toBe(1);
+      expect(started).toEqual([firstTurnId]);
 
+      finished = Promise.withResolvers<string>();
       devin.turn({ updates: [update("Report ", "first-id"), update("body", "second-id")] });
       await runner.send(
         "Report body",
@@ -135,11 +136,13 @@ describe.runIf(posix)("Devin managed runner", () => {
         undefined,
         options,
       );
-      await settled(runner);
+      const secondTurnId = await finished.promise;
       expect(observed).toEqual(["report-id"]);
       // The exact prompt's success proves the second task ran despite its ambiguous echo.
-      expect(started).toBe(2);
+      expect(started).toEqual([firstTurnId, secondTurnId]);
+      expect(secondTurnId).not.toBe(firstTurnId);
 
+      finished = Promise.withResolvers<string>();
       devin.turn({ error: "Prompt refused" });
       await runner.send(
         "Refused prompt",
@@ -149,8 +152,8 @@ describe.runIf(posix)("Devin managed runner", () => {
         undefined,
         options,
       );
-      await settled(runner);
-      expect(started).toBe(2);
+      await finished.promise;
+      expect(started).toEqual([firstTurnId, secondTurnId]);
     } finally {
       runner.close();
     }
@@ -600,10 +603,10 @@ describe("Devin usage limits", () => {
       continueAt: now + 3_600_000 + 30_000,
       manual: null,
     });
-    // A weekly reset days away is the person's to continue, as for the other agents.
+    // A weekly reset days away still arms the continue.
     expect(
       holdUsageLimit("devin", { ...hit, resetsAt: now + 3 * 86_400_000 }, context),
-    ).toMatchObject({ continueAt: null, manual: "reset-too-far" });
+    ).toMatchObject({ continueAt: now + 3 * 86_400_000 + 30_000, manual: null });
   });
 });
 

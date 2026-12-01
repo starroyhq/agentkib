@@ -61,6 +61,45 @@ async function local(directory: string) {
   );
   return folder;
 }
+
+it("refreshes a workspace Doctor summary by scanning skills inside the worker", async () => {
+  const root = await home();
+  const project = path.join(root, "project");
+  const data = path.join(root, "data");
+  const skill = await local(project);
+  const skillDirectory = await fs.realpath(path.dirname(skill));
+  const store = new BackendStore(path.join(data, "agentkib.db"));
+  store.close();
+  const witness = path.join(root, "scanned-by-worker");
+  const filename = await wrapper(
+    root,
+    `
+    const fs = require('node:fs');
+    const { isMainThread } = require('node:worker_threads');
+    const original = fs.readdirSync;
+    fs.readdirSync = function (file, ...options) {
+      if (!isMainThread && String(file).startsWith(${JSON.stringify(skillDirectory)}))
+        fs.writeFileSync(${JSON.stringify(witness)}, 'worker');
+      return original.call(fs, file, ...options);
+    };
+  `,
+  );
+  const worker = new SkillsWorker(
+    environment(root),
+    data,
+    () => [{ id: "workspace", path: project }],
+    {
+      filename,
+    },
+  );
+  workers.push(worker);
+  await expect(worker.doctorSummary("workspace", project)).resolves.toMatchObject({
+    workspace_id: "workspace",
+    error_count: expect.any(Number),
+  });
+  expect(await fs.readFile(witness, "utf8")).toBe("worker");
+  await expect(worker.doctorSummary("workspace", root)).rejects.toThrow("Workspace is unavailable");
+});
 async function prepare(worker: SkillsWorker) {
   const result = (await worker.request("skills.inventory", {})) as {
     observations: Array<{ id: string }>;

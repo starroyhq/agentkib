@@ -381,6 +381,7 @@ export function claudeScheduleListEntry(
     ownershipBlocked: Boolean(live.ownershipReason),
     scheduleRevision: host.revision,
     paused: host.paused && !next,
+    pending: host.work.some(active),
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
     continueAt: changed
@@ -455,6 +456,54 @@ export const activeWorkStatuses: readonly ClaudeHostWork["status"][] = [
   "unknown",
 ];
 export const active = (item: ClaudeHostWork) => activeWorkStatuses.includes(item.status);
+
+/** Capture candidate selection without copying message text, receipts or historical work. */
+export function claudeScheduleSignature(state: ClaudeHostState) {
+  const signature = [
+    state.paused,
+    state.reason,
+    state.queueResumeRequired,
+    state.userScheduleStopped,
+    state.goal?.id,
+    state.goal?.generation,
+    state.goal?.status,
+    state.goal?.reason,
+    state.usageLimit?.continueAt,
+    state.usageLimit?.manual,
+    state.usageLimit?.bootId,
+    state.automaticWorkFailures?.retryAt,
+  ];
+  for (const item of state.work)
+    if (active(item))
+      signature.push(
+        item.id,
+        item.status,
+        item.requestId,
+        item.originRequestId,
+        item.requiresUpgradeResume,
+      );
+  return signature;
+}
+
+export function changedClaudeSchedule(
+  before: ReturnType<typeof claudeScheduleSignature>,
+  state: ClaudeHostState,
+): boolean {
+  const after = claudeScheduleSignature(state);
+  return before.length !== after.length || before.some((value, index) => value !== after[index]);
+}
+
+/** Migrate the pause left by a release that could archive Claude sessions. */
+export function retireLegacyArchive(state: ClaudeHostState & { archived?: unknown }): boolean {
+  const archived = state.archived === true || state.reason === "resume-confirmation-required";
+  delete state.archived;
+  if (!archived) return false;
+  state.paused = true;
+  state.reason = "user-paused";
+  if (state.goal?.reason === "archived" || state.goal?.reason === "resume-confirmation-required")
+    state.goal.reason = "user-paused";
+  return true;
+}
 
 // Compatibility: Migrate pauses written by older schedulers.
 const schedulePauseReasons = new Set([

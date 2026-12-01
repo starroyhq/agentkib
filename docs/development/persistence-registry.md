@@ -1,0 +1,104 @@
+# 桌面落盘登记表
+
+[落盘往返](../../.github/workflows/desktop-persistence-roundtrip.yml)覆盖持久化代码和发版版本变更的 PR。任务在 macOS arm64 runner 上构建当前候选，并核验上一稳定版的官方安装包。上一稳定版取 PR 目标提交祖先中已正式发布且不高于候选桌面版本的最新稳定标签。普通 PR 的候选可能还保留同一个版本号。
+
+按旧 → 新 → 旧 → 新顺次使用同一个沙盒数据目录和 Electron profile。在第一个新版阶段额外重启一次后台，验证终端 Worker 退出后，打开会话能自动接管，项目 Agent 随即能派活，降级后仍沿原绑定连回。各版本阶段检查目录、会话读写、终端桥、委派、续跑、通知和配对。队列使用真实 `/live.schedule` 和只读账本取证。降级阶段确认汇报 B，最后一个新版阶段只接收汇报 C，再核对三份汇报的 ID、正文标记和此前四次普通发送均恰好一次。配对范围、自动连接选择、暂停、模型和权限，以及通知策略在往返后保留。
+
+新增或改变落盘位置时，同一个 PR 更新表、配置的触发路径及对应回归。含不识别字段的记录应按该类数据的兼容规则处理。修改已有严格格式或枚举前，先证明上一稳定版仍能打开，或通过独立文件或新表承载新增内容。标为「可重建」的缓存失败时应重建。
+
+`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定列表排除，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
+
+<!-- persistence-registry:begin -->
+
+| 根目录    | 文件或目录                                        | 主要读写模块                                               | 旧版处理未知值和失败范围                                                                       |
+| --------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。新增表和列须保留原表可读。                           |
+| `runtime` | `preferences.json`                                | `preferences.ts`                                           | 旧版普通重写保留未知键。坏 JSON 读回默认，下次写入可能覆盖。                                   |
+| `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
+| `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |
+| `runtime` | `quit-work.json.{uuid}.tmp`                       | `sessions/quit-work.ts`                                    | 原子替换的临时文件。正式读取只认目标文件。                                                     |
+| `runtime` | `claude-bridge/bindings-v1.json`                  | `claude-bridge.ts`、`claude-bridge-schema.ts`              | 数组项严格，未知键或坏记录能使全部桥接和托管启动不可用。                                       |
+| `runtime` | `claude-bridge/auto-v1.json`                      | `claude-bridge.ts`                                         | 严格，失败时自动连接回默认，原停用、拒绝选择可能在下一次写入时丢失。                           |
+| `runtime` | `claude-bridge/{uuid}.credential.json`            | `claude-bridge.ts`                                         | 私有桥接凭据。不可用时仅该绑定不能重连，验收只核对文件类型与实际连接结果。                     |
+| `runtime` | `claude-bridge/broker.lock`                       | `claude-bridge.ts`                                         | 进程互斥租约，按实际 PID 与锁回收协议处理。                                                    |
+| `runtime` | `claude-bridge/terminal-exit-models-v1.json`      | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败仅影响显示。                                                         |
+| `runtime` | `claude-bridge/context-usage-v1.json`             | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败只影响上下文用量提示。                                               |
+| `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。           |
+| `runtime` | `claude-bridge/lead-report-receipts/{uuid}.json`  | `claude-bridge-reports.ts`                                 | 终端收据按绑定保存。字段兼容失败影响同绑定汇报去重。                                           |
+| `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
+| `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。旧接管重建会移除部分新字段。 |
+| `runtime` | `claude-managed/{session-id}.lock`                | `claude-managed-read.ts`                                   | 每会话写入锁，影响该会话。                                                                     |
+| `runtime` | `codex-managed/executions.sqlite{sqlite-sidecar}` | `managed-ledger.ts`、下表各模块                            | 单库多格式，往返检查现有 schema、回执、主控、报告和设置。                                      |
+| `runtime` | `remote/devices.json`                             | `remote-agent.ts`                                          | 根已知字段类型严格，条目未知键保留。失败可能使后台无法启动。                                   |
+| `runtime` | `remote/identity.json`                            | `remote-tls.ts`                                            | 校验设备身份字段。失败可能使对端或后台不可用。                                                 |
+| `runtime` | `remote-gateways.local.json`                      | `remote-gateways.ts`                                       | 根版本及档位枚举严格，未知键可能在旧版重写丢失。失败影响网关页。                               |
+| `runtime` | `devin-session-settings.json`                     | `agents/devin/devin-session-settings.ts`                   | 逐条读取，未知键在旧版重写可能丢失。坏文件读空，有覆盖风险。                                   |
+| `runtime` | `dsh-bridge/sessions-v1.json`                     | `agents/dsh/dsh-bridge.ts`                                 | 严格。失败清空离线目录，插件可重新登记。                                                       |
+| `runtime` | `dsh-bridge/context-usage-v1.json`                | `agents/dsh/dsh-bridge.ts`                                 | 可重建的显示观察。                                                                             |
+| `runtime` | `dsh-bridge/broker.lock`                          | `agents/dsh/dsh-bridge.ts`                                 | 进程互斥租约。                                                                                 |
+| `runtime` | `session-search.sqlite{sqlite-sidecar}`           | `history-search.ts`、`history-search-store.ts`             | 可重建的会话搜索缓存。                                                                         |
+| `runtime` | `skill-cache/**`                                  | `skills.ts`                                                | 逐技能重建的原生元数据缓存。                                                                   |
+| `runtime` | `tool-cache/agent-tools.json`                     | `agent-tools.ts`                                           | 可重建的工具清单缓存。                                                                         |
+| `runtime` | `quota/**`                                        | `quota.ts`                                                 | 可重建的额度探查和第三方费用缓存。跨版本额度保持本身另由账本处理。                             |
+| `runtime` | `diagnostics/runtime-trace.ndjson{trace-segment}` | `local-runtime-trace.ts`                                   | 可轮转的诊断，不影响会话状态。                                                                 |
+| `runtime` | `diagnostics/runtime-trace.lock`                  | `local-runtime-trace.ts`                                   | 诊断写入互斥租约。                                                                             |
+| `runtime` | `approval-rule-backups/**`                        | `agents/claude/approval-rules.ts`                          | 用户规则的版本备份，保留原文件。                                                               |
+| `runtime` | `mcp-policy-backups/**`                           | `mcp-policy.ts`                                            | 用户 MCP 策略的版本备份，保留原文件。                                                          |
+| `runtime` | `backups/**`                                      | `changes.ts`                                               | 应用修改时创建的工作区文件备份，按内容保留。                                                   |
+| `runtime` | `attachments/**`                                  | `acp-prompt-attachments.ts`、`session-sent-attachments.ts` | 背景任务可访问的用户附件数据，文件名和内容均由附件来源决定。                                   |
+| `profile` | `web/notification-policy.json`                    | `push/policy.ts`                                           | 严格。未知属性或坏数据可能使全部远程通知关闭，旧版写回不能覆盖原选择。                         |
+| `profile` | `web/notification-worker-results.json`            | `push/policy.ts`                                           | 严格。失败回默认关，仅影响 Worker 结果开关。                                                   |
+| `profile` | `web/notification-desktop.json`                   | `push/policy.ts`                                           | 严格。失败回各版默认值，仅影响电脑总开关。                                                     |
+| `profile` | `web/notification-desktop-permission-requested`   | `push/policy.ts`、`push/desktop-notification-startup.ts`   | 旧版忽略标记。沙盒禁止触发系统授权。                                                           |
+| `profile` | `web/web-access.json`                             | `web/access-state.ts`、`web/service.ts`                    | 配置结构严格。设备按条目过滤，未知 `accessMode` 可能在旧版保存时丢设备。                       |
+| `profile` | `web-lan/web-access.json`                         | `web/access-state.ts`、`web/lan-service.ts`                | 同配对规则，另验证局域网绑定。                                                                 |
+| `profile` | `web/attachments/index.json`                      | `web/attachments.ts`                                       | 版本严格，读取失败时附件索引不可用。                                                           |
+| `profile` | `web/attachments/requests.json`                   | `web/attachments.ts`                                       | 版本严格，读取失败时附件请求记录不可用。                                                       |
+| `profile` | `web/attachments/{attachment-id}`                 | `web/attachments.ts`                                       | 附件原始字节，按 ID 写入和读取。                                                               |
+| `profile` | `web/relay/{relay-key}/registration.json`         | `web/relay/manager.ts`                                     | 中继登记记录，读取失败时重新登记。                                                             |
+| `profile` | `web/relay/{relay-key}/registration-pending.json` | `web/relay/manager.ts`                                     | 等待提交的中继登记记录，读取失败时重新登记。                                                   |
+| `profile` | `web/relay/{relay-key}/device-key.pem`            | `web/relay/manager.ts`                                     | 私有中继密钥，验收只核对文件类型。                                                             |
+| `profile` | `web/relay/{relay-key}/certificate.pem`           | `web/relay/manager.ts`                                     | 中继证书，失败时更新登记。                                                                     |
+| `profile` | `web/relay/{relay-key}/roots.pem`                 | `web/relay/manager.ts`                                     | 中继信任根，失败影响中继连接。                                                                 |
+| `profile` | `web/relay/{relay-key}/frpc-control.toml`         | `web/relay/manager.ts`                                     | 可重建的控制中继配置。                                                                         |
+| `profile` | `web/relay/{relay-key}/frpc-preview.toml`         | `web/relay/manager.ts`                                     | 可重建的预览中继配置。                                                                         |
+| `profile` | `web/relay/{relay-key}/verified-frpc`             | `web/relay/manager.ts`                                     | 校验过的自带中继执行文件快照，可重建。                                                         |
+| `profile` | `web/relay/{relay-key}/verified-frpc.exe`         | `web/relay/manager.ts`                                     | 同一快照的 Windows 文件名。                                                                    |
+| `profile` | `account/refresh.enc`                             | `account/service.ts`                                       | 系统加密的刷新数据，不可解密时需要重新登录。                                                   |
+| `profile` | `Local Storage/**`                                | Electron Chromium、窗口会话与偏好存储                      | 由 Chromium 管理文件格式，应用按各项校验。记录回执引用和显示偏好。                             |
+| `profile` | `Session Storage/**`                              | Electron Chromium                                          | 由 Chromium 管理文件格式，保存窗口生命周期内的状态。                                           |
+| `profile` | `Local State`                                     | Electron Chromium                                          | 引擎 profile 状态。                                                                            |
+| `profile` | `Preferences`                                     | Electron Chromium                                          | 引擎 profile 偏好。                                                                            |
+
+<!-- persistence-registry:end -->
+
+## 托管和编排账本
+
+| 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
+| -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `managed_commands`                                                                     | `managed-ledger.ts`                                            | 可补列。未知阶段可能让旧版持续认为回执未结清。                                       |
+| `claude_host_states`                                                                   | `claude-host-state.ts`                                         | 行版本、队列基本结构和版本号有约束，新增字段保留。未知队列种类或阶段可能永远不派发。 |
+| `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
+| `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
+| `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |
+| `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |
+| `worker_report_*`                                                                      | `managed-ledger.ts`、`orchestration-service.ts`                | 可补表和列，主要影响报告卡和回放。                                                   |
+| `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
+| `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
+
+## 复跑
+
+在隔离 macOS arm64 运行器准备候选包，使用仓库的桌面构建。下载器可选填正式标签以固定对照。默认下载最新的已发布正式版本，每次核验 GitHub SHA-256、包版本、arm64、Developer ID、公证及 Gatekeeper。
+
+```sh
+roundtrip_root=$(mktemp -d)
+node .github/scripts/download-desktop-persistence-stable.mjs "$roundtrip_root/stable" v0.37.2
+pnpm --filter @agentkib/desktop build:electron
+pnpm --filter @agentkib/desktop exec electron-builder --mac --arm64 --dir --publish never -c.mac.identity=null
+node .github/scripts/run-desktop-persistence-roundtrip.mjs \
+  "$roundtrip_root/stable/AgentKib.app/Contents/MacOS/AgentKib" \
+  "$PWD/apps/desktop/release-electron/mac-arm64/AgentKib.app/Contents/MacOS/AgentKib" \
+  "$roundtrip_root/result.json"
+```
+
+工作流只保留下载验证摘要和往返结果。真实用户数据、凭据与原生转录内容不上传。门禁按本次夹具实际触达的持久化路径和行为取证，登记中列出的其他路径仍可独立追加针对性的往返场景。

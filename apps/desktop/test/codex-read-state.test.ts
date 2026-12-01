@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,12 +12,66 @@ import {
   CodexAppServerSession,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 
+import {
+  cachedCodexReadExecutable,
+  codexExecutable,
+} from "../../../packages/backend/src/agents/codex/codex-executable";
+import * as paths from "../../../packages/backend/src/paths";
+
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
-function fixture(options: { metadata?: boolean } = {}) {
+it("shares Codex lookup between read targets and rechecks installations and PATH", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-read-cli-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const first = path.join(root, "first");
+  const second = path.join(root, "second");
+  const name = process.platform === "win32" ? "codex.exe" : "codex";
+  const original = path.join(second, name);
+  const replacement = path.join(first, name);
+  mkdirSync(first);
+  mkdirSync(second);
+  writeFileSync(original, "original", { mode: 0o700 });
+  const env = { PATH: [first, second].join(path.delimiter), HOME: root };
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const canonicalize = vi.spyOn(paths, "pathIdentity");
+
+  expect(cachedCodexReadExecutable(env)).toBe(original);
+  expect(canonicalize).toHaveBeenCalled();
+  canonicalize.mockClear();
+  for (let n = 0; n < 20; n++) expect(cachedCodexReadExecutable(env)).toBe(original);
+  now += 1_000;
+  expect(cachedCodexReadExecutable(env)).toBe(original);
+  expect(canonicalize).not.toHaveBeenCalled();
+
+  writeFileSync(replacement, "replacement", { mode: 0o700 });
+  expect(codexExecutable(env)).toBe(replacement);
+  now += 1_000;
+  expect(cachedCodexReadExecutable(env)).toBe(replacement);
+  env.PATH = second;
+  expect(cachedCodexReadExecutable(env)).toBe(original);
+});
+
+it("rechecks the executable before spawning and discards a stale pool key", async () => {
+  const resolveExecutable = vi.fn<() => string | null>();
+  const { owner, target, start } = fixture({ resolveExecutable });
+  resolveExecutable.mockReturnValueOnce(null).mockReturnValue(target.executable);
+  await owner.pollPage(target);
+  expect(resolveExecutable).toHaveBeenCalledOnce();
+  expect(start).not.toHaveBeenCalled();
+  await owner.pollPage(target);
+  expect(resolveExecutable).toHaveBeenCalledTimes(2);
+  expect(start).toHaveBeenCalledOnce();
+  await owner.pollPage(target);
+  expect(resolveExecutable).toHaveBeenCalledTimes(2);
+  expect(start).toHaveBeenCalledOnce();
+});
+
+function fixture(options: { metadata?: boolean; resolveExecutable?: () => string | null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-native-state-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const executable = path.join(root, "codex");
@@ -122,7 +176,13 @@ function fixture(options: { metadata?: boolean } = {}) {
     },
   );
   const changed = vi.fn(),
-    owner = new CodexReadStateObserver({}, changed, start, () => ownerTurnId);
+    owner = new CodexReadStateObserver(
+      {},
+      changed,
+      start,
+      () => ownerTurnId,
+      options.resolveExecutable,
+    );
   cleanups.push(() => owner.close());
   return {
     owner,

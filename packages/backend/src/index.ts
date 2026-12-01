@@ -1,7 +1,7 @@
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
-import { SessionSubagentSnapshots, type SubagentSnapshot } from "./session-subagent-snapshots";
+import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
 import { withSessionActivities } from "./session-activities";
 import {
   continueCursorNativeImport,
@@ -266,9 +266,9 @@ import {
   BACKEND_PLAN_PROJECT_ASSETS,
 } from "./migration";
 import { haltOwnTurns } from "./lead-turn-origin";
-
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
+import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 
 const directMethodSignal = new AbortController().signal;
 
@@ -781,6 +781,7 @@ export class TypeScriptBackend {
           this.#context,
           (id) => store.workspacePath(id),
           new StoredDoctorSummaries(store.sql),
+          this.#skills.doctorSummary.bind(this.#skills),
         );
         this.#workspaceApplications = new WorkspaceApplications(
           dataDir,
@@ -1080,7 +1081,7 @@ export class TypeScriptBackend {
           { ...process.env, ...this.environment },
           (id) => claudeOwner.readStateTarget(id),
           () => this.#catalogChanged("read-state"),
-          () => this.#sessionStream?.hasSubscribers("") ?? false,
+          (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
           (target) => this.#webRead?.codexActiveTurn(target) ?? null,
         );
         const readTerminalObservation = (target: ClaudeBridgeTarget, searchEarlier: boolean) => {
@@ -3508,11 +3509,12 @@ export class TypeScriptBackend {
     try {
       const operation = String(params.operation);
       if (operation === "schedule-list") {
+        let skipped = false;
         const serial = this.#withWebRead(async (owner) => [
-          ...(await owner.serialScheduleList()),
+          ...(await owner.serialScheduleList(() => (skipped = true))),
           ...(owner.codexSessionProvider() as CodexSessionProvider).ownerWaitScheduleList(),
         ]);
-        if (params.serialOnly === true) return { sessions: await serial };
+        if (params.serialOnly === true) return { sessions: await serial, skipped };
         const [claude, queued] = await Promise.all([
           this.#claudeManaged!.request(params) as Promise<{ sessions?: unknown[] }>,
           serial.catch(() => null),
@@ -3520,7 +3522,7 @@ export class TypeScriptBackend {
         return {
           ...claude,
           sessions: [...(claude.sessions ?? []), ...(queued ?? [])],
-          ...(queued === null ? { serialQueueUnavailable: true } : {}),
+          ...(queued === null ? { serialQueueUnavailable: true } : skipped ? { skipped } : {}),
         };
       }
       if (operation.startsWith("schedule-") && typeof params.sessionId === "string") {
@@ -3682,10 +3684,7 @@ export class TypeScriptBackend {
     const [subagents] = await Promise.all([legacy, activities]);
     return subagents;
   }
-  #currentActivitySubagents(
-    sessionId: string,
-    live: Record<string, unknown>,
-  ): SubagentSnapshot | undefined {
+  #currentActivitySubagents(sessionId: string, live: Record<string, unknown>) {
     if (this.#usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
@@ -3703,6 +3702,7 @@ export class TypeScriptBackend {
       this.#sessionStream?.publish(sessionId, type, payload, live, undefined, true);
       return;
     }
+    if (schedulesMayBeReady(type, payload, live)) this.notify(SCHEDULE_CHANGED, {});
     const contentInvalidated = invalidatesContent(type, payload.domains);
     if (contentInvalidated) {
       this.#childSnapshots.invalidate(sessionId || undefined);

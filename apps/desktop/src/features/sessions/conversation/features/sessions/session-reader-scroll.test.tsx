@@ -195,14 +195,16 @@ it("updates activities for the displayed session without showing another session
   } as const;
   localStorage.setItem("agentkib.session-activities.open", "true");
   const view = reader();
-  const panel = screen.getByRole("region", { name: "Session activities" });
-  expect(view.viewport).not.toContainElement(panel);
-  expect(panel.parentElement).toHaveStyle({ bottom: "80px" });
+  // No activity yet: no empty panel.
+  expect(screen.queryByRole("region", { name: "Session activities" })).toBeNull();
 
   state = { ...state, live: { ...state.live!, activities: [activity] } };
   view.update();
+  const panel = screen.getByRole("region", { name: "Session activities" });
+  expect(view.viewport).not.toContainElement(panel);
+  expect(panel.parentElement).toHaveStyle({ bottom: "80px" });
   expect(screen.getByText(activity.title)).toBeVisible();
-  expect(screen.getByText("Running")).toBeVisible();
+  expect(screen.getByLabelText("Running")).toBeInTheDocument();
 
   composerHeight = 160;
   resize();
@@ -217,8 +219,8 @@ it("updates activities for the displayed session without showing another session
 
   state = { ...state, live: { ...state.live!, sessionId: "another-session" } };
   view.update();
-  expect(panel).toBeVisible();
   expect(screen.queryByText(activity.title)).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Session activities" })).toBeNull();
   localStorage.removeItem("agentkib.session-activities.open");
 });
 

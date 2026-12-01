@@ -25,7 +25,7 @@ import {
   type McpManagementDocument,
   type McpServer,
 } from "./mcp-config-read";
-import { editMcpConfigRow } from "./mcp-config-edit";
+import { editMcpConfigRow } from "./mcp/config-edit";
 import {
   hasInlineMcpCredentials,
   McpRedactionLimitError,

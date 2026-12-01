@@ -1,4 +1,4 @@
-import { readAvailableMcp, type McpServer } from "./mcp-config-read";
+import { readAvailableMcp, type McpServer } from "../mcp-config-read";
 
 export function publicToolNamespace(
   scope: string | null,

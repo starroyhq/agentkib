@@ -28,7 +28,7 @@ import {
 } from "./mcp-config-read";
 import { oauthProvider } from "./mcp-oauth";
 import { BUILTIN_MCP_TOOLS } from "./mcp-builtin";
-import { publicToolNamespace, resolvePublicTool } from "./mcp-tool-namespace";
+import { publicToolNamespace, resolvePublicTool } from "./mcp/tool-namespace";
 import {
   mcpToolAllowed,
   readMcpPolicy,

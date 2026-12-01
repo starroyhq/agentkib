@@ -501,6 +501,7 @@ export class SessionCatalogStream {
   #fast = new Map<string, CatalogContinuationUpdate>();
   #nextFastAt = 0;
   #reconcile?: "refresh" | "reconcile";
+  #readStateChanged = false;
   #dueAt = Infinity;
   #scope?: ScopeStamp;
   #reading?: {
@@ -578,10 +579,15 @@ export class SessionCatalogStream {
     return { ...live, sessions };
   }
 
-  invalidate(dueAt = Date.now() + CATALOG_SETTLE_MS, full = true) {
+  invalidate(dueAt = Date.now() + CATALOG_SETTLE_MS, full: boolean | "read-state" = true) {
+    this.#dueAt = Math.min(this.#dueAt, dueAt);
+    // Read state is projected separately for each reader. Keep pending row patches.
+    if (full === "read-state") {
+      this.#readStateChanged = true;
+      return;
+    }
     if (full || !this.#reconcile) this.#reconcile = full ? "refresh" : "reconcile";
     this.#updates.clear();
-    this.#dueAt = Math.min(this.#dueAt, dueAt);
   }
 
   #reconcileActivity(full = false) {
@@ -687,12 +693,21 @@ export class SessionCatalogStream {
     if (now < this.#dueAt) return;
     if (!isDeepStrictEqual(this.#scope, scope)) this.invalidate(now, false);
     this.#dueAt = Infinity;
+    const readStateChanged = this.#readStateChanged;
+    this.#readStateChanged = false;
     if (this.#reconcile) {
       const reconcile = this.#reconcile;
       this.#reconcile = undefined;
-      return reconcile;
+      return readStateChanged ? "refresh" : reconcile;
     }
-    return this.#takeUpdates(live, this.#updates);
+    const updates = this.#takeUpdates(live, this.#updates);
+    if (readStateChanged)
+      return {
+        live: updates?.live ?? live,
+        payload: CATALOG_DOMAIN,
+        continuations: updates?.continuations ?? [],
+      };
+    return updates;
   }
 
   #takeUpdates(live: RecordValue, pending: Map<string, CatalogContinuationUpdate>) {

@@ -255,10 +255,13 @@ export class CodexDesktopFollower {
     watch: { running: Set<string>; tasks: Set<string>; waiting: string },
   ): void {
     if (!this.dependencies.hasLaneObserver()) return;
-    const tasks = new Set(state.activeTaskRequestIds());
+    const active = state.activeTaskRequests();
+    const tasks = new Set(active?.requestIds);
     for (const requestId of tasks)
       if (!watch.tasks.has(requestId))
-        this.dependencies.observeLane((observer) => observer.taskStarted?.(sessionId, requestId));
+        this.dependencies.observeLane((observer) =>
+          observer.taskStarted?.(sessionId, requestId, active?.turnId),
+        );
     watch.tasks = tasks;
     for (const turn of state.turnOutcomes()) {
       if (turn.running) watch.running.add(turn.turnId);

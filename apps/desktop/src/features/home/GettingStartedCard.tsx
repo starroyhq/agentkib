@@ -169,27 +169,31 @@ export function GettingStartedCard({
             </p>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {installationsPending && showInstallationLoading ? (
-            <span
-              className="inline-block h-7 w-24 animate-pulse rounded-full bg-muted motion-reduce:animate-none"
-              role="status"
-              aria-label={tr("common.loading")}
-            />
-          ) : (
-            detectedAgents.map((agent) => (
+        <div className="flex items-start gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {installationsPending && showInstallationLoading ? (
               <span
-                key={agent}
-                className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
-              >
-                <AgentMark agent={agent} size={14} />
-                <span>{AGENT_LABELS[agent]}</span>
-              </span>
-            ))
-          )}
+                className="inline-block h-7 w-24 animate-pulse rounded-full bg-muted motion-reduce:animate-none"
+                role="status"
+                aria-label={tr("common.loading")}
+              />
+            ) : (
+              detectedAgents.map((agent) => (
+                <span
+                  key={agent}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                >
+                  <AgentMark agent={agent} size={14} />
+                  <span>{AGENT_LABELS[agent]}</span>
+                </span>
+              ))
+            )}
+          </div>
+          {/* Apart from the Agent chips, so it does not read as removing one. */}
           <Button
             variant="ghost"
             size="icon-sm"
+            className="shrink-0 self-start"
             aria-label={tr("onboarding.dismiss")}
             disabled={busy || additionsBusy}
             onClick={() => void dismiss()}
@@ -360,7 +364,7 @@ export function GettingStartedCard({
             variant="outline"
             size="sm"
             className="shrink-0"
-            disabled={busy || additionsBusy || !onOpenProjectAgent}
+            disabled={busy || additionsBusy || !onOpenProjectAgent || visibleSessions.length === 0}
             onClick={() => onOpenProjectAgent?.()}
           >
             {tr("onboarding.buildTeam")}

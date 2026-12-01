@@ -80,7 +80,10 @@ function identity(file: BigIntStats) {
   return { dev: String(file.dev), ino: String(file.ino), birthtimeNs: String(file.birthtimeNs) };
 }
 
-function markForNative(value: unknown, nativeId: string): ClaudeTranscriptMark | undefined {
+export function parseClaudeTranscriptMark(
+  value: unknown,
+  nativeId: string,
+): ClaudeTranscriptMark | undefined {
   if (!value || typeof value !== "object") return undefined;
   const mark = value as Partial<ClaudeTranscriptMark>;
   if (
@@ -154,7 +157,7 @@ export async function scanClaudeMarkedRange(
   match: (line: readonly Buffer[]) => boolean,
   budget: ClaudeInputReadBudget,
 ): Promise<ClaudeMarkedInputRead | "fallback"> {
-  const mark = markForNative(value, nativeId);
+  const mark = parseClaudeTranscriptMark(value, nativeId);
   if (!mark) return "fallback";
   const result = await readVerifiedClaudeTail(transcript, async (log, file) => {
     const current = identity(file);

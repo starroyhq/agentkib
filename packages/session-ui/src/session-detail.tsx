@@ -56,6 +56,8 @@ export interface SessionDetailProps {
     externalTurn?: SessionExternalTurn | null;
     liveContentVersion?: number;
     pending?: SessionTranscriptProps["pendingMessage"];
+    pendingMessagePreviews?: SessionTranscriptProps["pendingMessagePreviews"];
+    messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
@@ -65,6 +67,8 @@ export interface SessionDetailProps {
   };
   operations?: ReactNode;
   beforeTranscript?: ReactNode;
+  /** Slot A: a state of the whole session, fixed above the transcript. */
+  statusBar?: ReactNode;
   activityPanel?: ReactNode;
   composer: ReactNode;
   agentMark?: SessionTranscriptProps["agentMark"];
@@ -109,6 +113,7 @@ export function SessionDetail({
   history,
   operations,
   beforeTranscript,
+  statusBar,
   activityPanel,
   composer,
   agentMark,
@@ -272,6 +277,7 @@ export function SessionDetail({
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
+      {statusBar && <div className="shrink-0 px-4 pt-3 md:px-8">{statusBar}</div>}
       {activityPanel && (
         <div
           className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-end overflow-hidden pb-1 pt-2 ${desktop ? "px-3" : "px-2 md:px-5"}`}
@@ -320,6 +326,8 @@ export function SessionDetail({
               key={sessionId}
               events={page.events}
               pendingMessage={pending}
+              pendingMessagePreviews={history.pendingMessagePreviews}
+              messageReceiptPhases={history.messageReceiptPhases}
               streamText={liveStreamText}
               streamTextTruncated={live?.streamTextTruncated}
               liveTurnId={live?.transcriptTurnId ?? live?.turnId}

@@ -80,6 +80,8 @@ server {
 
 配置与凭据摘要保存在 Electron 用户数据目录的 `web/web-access.json`。macOS 正式版通常为 `~/Library/Application Support/ai.agentkib/electron/web/`，开发版为 `ai.agentkib.dev`。Windows/Linux 跟随 Electron 的用户数据目录。备份应在退出应用后进行，包含此目录和原有 AgentKib 数据；文件虽不含明文凭据，仍属于敏感授权资料。浏览器 cookie 不在服务端备份中，换浏览器需重新配对。
 
+显示「已保存的 Web 配置无效」时，应用会保留配置文件并拒绝保存。退出应用，保留原文件并从可信备份恢复，然后重新打开应用。恢复备份后，请检查保留下来的设备授权。
+
 升级时安装与源码版本对应的发行包；网页与 runtime 一起升级，不要混用其他版本的静态网页。回滚前备份配置。当前版本号来自 `apps/desktop/package.json` 与 `apps/web/package.json`，构建源码应对应同一 Git commit/tag；未提交开发构建不能冒充正式发布版本。
 
 ## 故障诊断

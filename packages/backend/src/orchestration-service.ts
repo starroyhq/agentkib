@@ -1,7 +1,9 @@
+import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
+  REMOTE_CONTROL_OUTCOMES,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
   sessionProviderCapabilities,
@@ -46,6 +48,7 @@ import {
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
+  attributeTurnReport,
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
@@ -54,6 +57,12 @@ import {
   type LaneReport,
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
+import {
+  canRecoverWorkerTaskTerminal,
+  interruptedTaskReports,
+  workerTaskTerminalKey,
+  workerTaskUnknownKey,
+} from "./orchestration-worker-task-recovery";
 import {
   bounded,
   delegatedApproval,
@@ -153,13 +162,14 @@ export type LaneEndedTurn = {
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
+  taskTurnId?: string;
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -372,6 +382,7 @@ export class OrchestrationService {
   #closed = false;
   #catchUp: ReturnType<typeof setInterval> | undefined;
   #catchingUp: Promise<void> | undefined;
+  #missingTerminalSamples = new Map<string, number>();
 
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<
@@ -1038,7 +1049,13 @@ export class OrchestrationService {
     this.registry.updateReports(assignment.leadId, (lead, keys) => {
       const lane = lead.lanes.find((item) => item.id === assignment.laneId);
       const key = `quit:${turnId}`;
-      if (!lane || !this.#inAssignedWorkspace(lane) || !keys.remember(lane, key)) return;
+      if (!lane || !this.#inAssignedWorkspace(lane) || keys.has(lane, key)) return;
+      const tasks = keys
+        .taskSources(lane, turnId)
+        .map(({ requestId }) => workerTaskTerminalKey(requestId));
+      if (tasks.some((task) => keys.has(lane, task))) return;
+      keys.remember(lane, key);
+      for (const task of tasks) keys.rememberDurable(lane, task);
       // The quit status supersedes the generic cancelled-turn report. Persist the status
       // before QuitWork marks this interruption reported in its journal.
       keys.remember(lane, turnId);
@@ -1075,6 +1092,8 @@ export class OrchestrationService {
   }
 
   async #scanWorkers(now: number): Promise<void> {
+    const previousSamples = this.#missingTerminalSamples;
+    this.#missingTerminalSamples = new Map();
     try {
       await recoverWorkerRestartLeases(
         this.registry.dataDir,
@@ -1091,6 +1110,10 @@ export class OrchestrationService {
         if (!this.#enabledLead(lead.sessionId)) continue;
         const reports: LaneReport[] = [];
         const observations: WorkerObservation[] = [];
+        const recoveries: Array<{
+          lane: Lane;
+          reports: LaneReport[];
+        }> = [];
         for (const lane of lead.lanes) {
           if (!this.#inAssignedWorkspace(lane)) {
             this.#workerWatch.delete(lane.id);
@@ -1109,12 +1132,18 @@ export class OrchestrationService {
           let reported: Set<string>;
           const started = performance.now();
           try {
+            const tasks =
+              workerStatus(live) === "idle" && this.lanes.endedTurns
+                ? this.registry.unreportedStartedTasks(lead.sessionId, lane.id)
+                : [];
             turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
             reported = this.registry.reportedKeys(
               lead,
               lane,
               turns.map(({ turnId }) => turnId),
             );
+            const missing = interruptedTaskReports(lane, tasks, turns, now);
+            if (missing.length) recoveries.push({ lane, reports: missing });
           } catch (error) {
             traceWorkerFailure(
               "worker-turn-scan",
@@ -1160,7 +1189,7 @@ export class OrchestrationService {
               skipEmpty,
             );
             if (report && !this.isUpgradeInterruption(lane.sessionId, turn.turnId))
-              reports.push(report);
+              reports.push({ ...report, taskTurnId: turn.taskTurnId });
           }
         }
         if (this.#closed) return;
@@ -1203,6 +1232,24 @@ export class OrchestrationService {
           reports.filter(({ laneId }) => allowed.has(laneId)),
           now,
         );
+        for (const { lane, reports } of recoveries) {
+          const latest = await this.#state(lane.sessionId);
+          if (this.#closed) return;
+          if (canRecoverWorkerTaskTerminal(latest) && this.#inAssignedWorkspace(lane, latest)) {
+            const checkedAt = Date.now();
+            this.#reportBatch(
+              lead.sessionId,
+              reports.filter(({ missingTerminalTask, turnKeys }) => {
+                if (this.isUpgradeInterruption(lane.sessionId, turnKeys![0]!)) return false;
+                const key = `${lane.id}:${missingTerminalTask}`;
+                const since = previousSamples.get(key) ?? checkedAt;
+                this.#missingTerminalSamples.set(key, since);
+                return checkedAt - since >= CATCH_UP_GRACE_MS;
+              }),
+              now,
+            );
+          }
+        }
         await this.#checkReportRecovery(lead.sessionId);
         await this.#maybeAutoAdoptTerminalLead(lead, observations);
         this.#kickReports(lead.sessionId, now);
@@ -1384,7 +1431,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since <= LONG_COMMAND_FACTOR * threshold) continue;
+        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
+          continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1415,7 +1463,8 @@ export class OrchestrationService {
         : now;
     const progress: Progress = { turnId, signal, since };
     watch.progress = progress;
-    const duration = now - since;
+    // Time the computer slept is not time without progress.
+    const duration = now - since - localRuntimeSuspendedMs(since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -1551,21 +1600,33 @@ export class OrchestrationService {
             .filter((lane) => this.#inAssignedWorkspace(lane))
             .map((lane) => [lane.id, lane]),
         );
-        const pending = (waiting?.reports ?? []).filter(({ laneId, key }) => {
-          const lane = lanes.get(laneId);
-          return lane && !keys.has(lane, key);
-        });
+        const pending: LaneReport[] = [];
         const ready: LaneReport[] = [];
         let until = waiting?.until ?? Infinity;
-        for (const report of reports) {
+        for (const report of [...(waiting?.reports ?? []), ...reports]) {
           const lane = lanes.get(report.laneId);
-          if (!lane || keys.has(lane, report.key)) continue;
+          if (!lane) continue;
+          const turnKeys =
+            report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+          if (turnKeys?.some((key) => keys.has(lane, key))) {
+            if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
+            continue;
+          }
+          if (keys.has(lane, report.key)) continue;
           if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
-            if (!pending.some(({ laneId, key }) => laneId === report.laneId && key === report.key))
-              pending.push(report);
+            const index = pending.findIndex(
+              (item) =>
+                item.laneId === report.laneId &&
+                (item.key === report.key || item.turnKeys?.some((key) => turnKeys?.includes(key))),
+            );
+            if (index === -1) pending.push({ ...report, turnKeys });
+            else if (turnKeys)
+              pending[index]!.turnKeys = [
+                ...new Set([...turnKeys, ...(pending[index]!.turnKeys ?? [])]),
+              ];
             until = Math.min(until, report.coalesceUntil);
           } else {
-            ready.push(report);
+            ready.push({ ...report, turnKeys });
           }
         }
         if (ready.some(({ text }) => text !== null) || lead.paused || hold || now >= until)
@@ -1586,11 +1647,44 @@ export class OrchestrationService {
         }
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
-          const { laneId, key, text, reply, occurredAt, meta } = report;
+          const {
+            laneId,
+            key,
+            text,
+            reply,
+            occurredAt,
+            meta,
+            turnKeys,
+            taskTurnId,
+            missingTerminalTask,
+          } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
-          if (key !== null && !keys.remember(lane, key)) continue;
+          const turnId = turnKeys?.[0];
+          const attributedTurn = taskTurnId ?? turnId;
+          const taskRequests = attributedTurn
+            ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)
+            : [];
+          const terminalKeys = taskRequests.map(workerTaskTerminalKey);
+          if (missingTerminalTask) {
+            if (
+              !taskRequests.includes(missingTerminalTask) ||
+              turnKeys?.some((id) => keys.has(lane, id)) ||
+              terminalKeys.some((id) => keys.has(lane, id)) ||
+              !keys.rememberTurn(lane, [], taskRequests.map(workerTaskUnknownKey))
+            )
+              continue;
+          } else if (
+            turnKeys
+              ? !keys.rememberTurn(lane, turnKeys, terminalKeys)
+              : key !== null && !keys.remember(lane, key)
+          )
+            continue;
           if (text === null) continue;
+          const content =
+            turnId && meta
+              ? attributeTurnReport(lane, text, meta, turnId, taskRequests)
+              : { text, ...(meta && { meta }) };
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {
               at: new Date().toISOString(),
@@ -1598,13 +1692,13 @@ export class OrchestrationService {
             };
             previews.add(laneId);
           }
-          addLeadRecord(lead, "report", laneId, held ? null : reportId, key ?? "notice");
+          const recordKey = missingTerminalTask ? key : (turnId ?? key);
+          addLeadRecord(lead, "report", laneId, held ? null : reportId, recordKey ?? "notice");
           parts.push({
-            text,
+            ...content,
             occurredAt,
             sourceLaneIds: [laneId],
             urgent: report.coalesceUntil === undefined,
-            ...(meta && { meta }),
           });
         }
         recordReports(lead, reportId, parts, held);
@@ -2449,18 +2543,27 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    if (title)
-      preserveWorkerOutcome(() =>
-        this.registry.rememberTaskTitle(lead.sessionId, lane.id, request.requestId, title),
-      );
-    const reply = await workerControl(this.registry.dataDir, request, () =>
-      defer
+    const reply = await workerControl(this.registry.dataDir, request, async () => {
+      try {
+        this.registry.rememberWorkerTask(lead.sessionId, lane.id, request.requestId, title);
+      } catch {
+        return {
+          accepted: false,
+          controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+          reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
+        };
+      }
+      return defer
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
         : intent
           ? this.lanes.control(request, intent)
-          : this.lanes.control(request),
-    );
+          : this.lanes.control(request);
+    });
     const { result } = reply;
+    if (result.controlOutcome === "not-dispatched")
+      preserveWorkerOutcome(() =>
+        this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
+      );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);

@@ -11,7 +11,8 @@ import {
   holdUsageLimit,
   usageLimitArmable,
   usageLimitAutoContinue,
-  usageLimitContinue,
+  UsageLimitResumeSpacing,
+  usageLimitTimerDelay,
   usageLimitView,
   type UsageLimit,
   type UsageLimitView,
@@ -60,7 +61,8 @@ export class CodexUsageLimits {
   /** The device whose message each managed Codex session last took. */
   #senders = new Map<string, { deviceId: string; restrictNativePolicy: boolean }>();
   #credentialVersion?: string;
-  #refreshing?: Promise<boolean>;
+  #refreshing?: { result: Promise<boolean>; workers: Set<string> };
+  #resumeSpacing = new UsageLimitResumeSpacing();
 
   constructor(private readonly dependencies: CodexUsageLimitDependencies) {}
 
@@ -157,22 +159,32 @@ export class CodexUsageLimits {
     const version = this.#credentials();
     if (!nativeUpdate && (version === undefined || version === this.#credentialVersion)) return;
     this.#credentialVersion = version;
-    void this.refreshWorker(sessionId).catch(() => undefined);
+    void this.#refresh(sessionId).catch(() => undefined);
   }
 
   refreshWorker(sessionId: string): Promise<boolean> {
-    if (this.dependencies.isShuttingDown() || this.#limits.get(sessionId)?.pendingRead)
-      return Promise.resolve(false);
-    if (this.#refreshing) return this.#refreshing;
-    if (!this.#limits.has(sessionId)) return Promise.resolve(true);
-    return (this.#refreshing = this.#refreshAccount(sessionId).finally(() => {
-      this.#refreshing = undefined;
-    }));
+    return this.#refresh(sessionId, sessionId);
   }
 
-  async #refreshAccount(sessionId: string): Promise<boolean> {
+  #refresh(sessionId: string, workerId?: string): Promise<boolean> {
+    if (this.dependencies.isShuttingDown() || this.#limits.get(sessionId)?.pendingRead)
+      return Promise.resolve(false);
+    if (this.#refreshing) {
+      if (workerId) this.#refreshing.workers.add(workerId);
+      return this.#refreshing.result;
+    }
+    if (!this.#limits.has(sessionId)) return Promise.resolve(true);
+    const workers = new Set(workerId ? [workerId] : []);
+    const result = this.#refreshAccount(sessionId, workers).finally(() => {
+      this.#refreshing = undefined;
+    });
+    this.#refreshing = { workers, result };
+    return result;
+  }
+
+  async #refreshAccount(sessionId: string, workers: ReadonlySet<string>): Promise<boolean> {
     const version = this.#credentials();
-    const held = [...this.#limits].filter(([, entry]) => !entry.pendingRead);
+    const held = new Map([...this.#limits].filter(([, entry]) => !entry.pendingRead));
     const read = await this.dependencies.readAccountLimit(sessionId).catch(() => null);
     if (!isObject(read) || version !== this.#credentials() || this.dependencies.isShuttingDown())
       return false;
@@ -181,33 +193,47 @@ export class CodexUsageLimits {
     if (read.ordinaryUsageAllowed !== true && read.ordinaryUsageAllowed !== false) return false;
     this.#credentialVersion = version;
     const recovered: string[] = [];
-    await Promise.all(
-      held.map(async ([id, entry]) => {
-        const current = () => this.#limits.get(id) === entry && !entry.continuing;
-        if (!current()) return;
-        const hit = codexUsageLimitHit(read, entry.limit.message);
-        if (read.ordinaryUsageAllowed === true) {
-          // The runner that hit the hold may still have the previous auth cached.
-          // Close only idle children, using the ordinary managed teardown fence.
-          try {
-            await this.dependencies.reloadIdleRunner(id);
-          } catch {
-            return;
-          }
-          if (!current() || version !== this.#credentials() || this.dependencies.isShuttingDown())
-            return;
-          this.#arm(id, null);
-          recovered.push(id);
-        } else if (
-          hit.resetsAt !== entry.limit.resetsAt ||
-          hit.kind !== entry.limit.kind ||
-          hit.scope !== entry.limit.scope
-        ) {
-          const limit = { ...entry.limit, ...hit };
-          this.#arm(id, limit.continueAt === null ? limit : this.#updatedContinue(limit));
+    const now = Date.now();
+    const armedAfterReset = (limit: UsageLimit) =>
+      read.ordinaryUsageAllowed === true &&
+      limit.continueAt !== null &&
+      limit.resetsAt !== null &&
+      limit.resetsAt <= now;
+    const refresh = async (id: string, entry: NonNullable<ReturnType<typeof held.get>>) => {
+      const current = () => this.#limits.get(id) === entry && !entry.continuing;
+      if (!current()) return;
+      const hit = codexUsageLimitHit(read, entry.limit.message);
+      if (read.ordinaryUsageAllowed === true) {
+        // The runner that hit the hold may still have the previous auth cached.
+        // Close only idle children, using the ordinary managed teardown fence.
+        try {
+          await this.dependencies.reloadIdleRunner(id);
+        } catch {
+          return;
         }
-      }),
+        if (!current() || version !== this.#credentials() || this.dependencies.isShuttingDown())
+          return;
+        this.#arm(id, null);
+        recovered.push(id);
+      } else if (
+        hit.resetsAt !== entry.limit.resetsAt ||
+        hit.kind !== entry.limit.kind ||
+        hit.scope !== entry.limit.scope
+      ) {
+        const limit = { ...entry.limit, ...hit };
+        this.#arm(id, limit.continueAt === null ? limit : this.#updatedContinue(limit));
+      }
+    };
+    await Promise.all(
+      [...held]
+        .filter(([, entry]) => !armedAfterReset(entry.limit))
+        .map(([id, entry]) => refresh(id, entry)),
     );
+    // Preserve other sessions' armed resumes. A background probe's session is only a lookup key.
+    for (const id of workers) {
+      const entry = held.get(id);
+      if (entry && armedAfterReset(entry.limit)) await refresh(id, entry);
+    }
     for (const id of recovered) this.dependencies.limitEnded(id);
     return true;
   }
@@ -282,7 +308,7 @@ export class CodexUsageLimits {
           ? undefined
           : setTimeout(
               () => void this.#fireContinue(sessionId).catch(() => undefined),
-              Math.max(0, limit.continueAt - Date.now()),
+              usageLimitTimerDelay(limit.continueAt),
             );
       timer?.unref?.();
       this.#limits.set(sessionId, {
@@ -306,11 +332,9 @@ export class CodexUsageLimits {
   async #fireContinue(sessionId: string): Promise<void> {
     const held = this.#limits.get(sessionId);
     if (!held || this.dependencies.isShuttingDown()) return;
-    const due = usageLimitContinue(held.limit, this.dependencies.runtimeBootId);
-    if (due === "never") return;
-    if (due === "wait") return this.#arm(sessionId, held.limit);
-    if (due === "stale")
-      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "stale" });
+    const next = this.#resumeSpacing.plan(held.limit, this.dependencies);
+    if (next === "never") return;
+    if (next !== "due") return this.#arm(sessionId, next);
     const requestId = randomUUID();
     this.#arm(
       sessionId,
@@ -319,6 +343,8 @@ export class CodexUsageLimits {
     );
     const live = await this.dependencies.readLive(sessionId).catch(() => null);
     if (this.#limits.get(sessionId)?.continuing !== requestId) return;
+    if (!usageLimitAutoContinue(this.dependencies.dataDir))
+      return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle") {
       // Something else runs: look again shortly.
       return this.#arm(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
@@ -390,7 +416,7 @@ export class CodexUsageLimits {
     for (const [sessionId, held] of this.#limits) {
       if (held.limit.deviceId !== deviceId) continue;
       if (held.pendingRead) held.pendingRead.cancelled = true;
-      else if (held.limit.continueAt !== null)
+      else if (held.limit.continueAt !== null || held.continuing)
         this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
     }
   }

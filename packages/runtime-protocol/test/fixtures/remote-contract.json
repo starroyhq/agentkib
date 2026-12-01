@@ -2065,11 +2065,20 @@
         }
       }
     },
+    "workerQueuePaused": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,
         "body": {
           "error": "worker-command-unsupported"
+        }
+      }
+    },
+    "workerTaskRegistrationFailed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "worker-task-registration-failed"
         }
       }
     },

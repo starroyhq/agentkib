@@ -300,6 +300,58 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("batches read-state invalidations without recomputing the shared catalog", async () => {
+    vi.useFakeTimers();
+    const scope = { boot: "boot", registry: 1, attribution: 1 };
+    const result = { sessions: [{ id: "session", workspace_id: "workspace" }] };
+    const load = vi.fn().mockResolvedValue(result);
+    const read = new SessionCatalogRead(() => scope);
+    const { hub, notify } = createHub(async () =>
+      catalogSnapshot((await read.read(load)).sessions),
+    );
+    const first = await hub.subscribe("");
+    const second = await hub.subscribe("");
+    const readStates = new Map<string, string>();
+    const project = (rows: unknown[], readerScope: string) =>
+      rows.map((row) => ({ row, status: readStates.get(readerScope) ?? "unread" }));
+
+    readStates.set("local", "read");
+    for (let update = 0; update < 30; update++) hub.invalidateCatalog("read-state");
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    expect(notify.mock.calls.map(([event]) => event.subscriptionId)).toEqual([
+      first.subscriptionId,
+      second.subscriptionId,
+    ]);
+    expect(notify.mock.calls.map(([event]) => event.payload)).toEqual([
+      { domains: ["catalog"] },
+      { domains: ["catalog"] },
+    ]);
+    for (let request = 0; request < 10; request++) {
+      const readerScope = request % 2 === 0 ? "local" : "account:fixture";
+      await expect(
+        read.readProjection(
+          load,
+          { catalogDisplay: true, catalogProof: true, assignmentScopeCheck: false, readerScope },
+          project,
+        ),
+      ).resolves.toEqual({
+        result: {
+          sessions: [{ row: result.sessions[0], status: request % 2 === 0 ? "read" : "unread" }],
+        },
+        scope,
+      });
+    }
+    expect(load).toHaveBeenCalledTimes(1);
+
+    read.invalidate();
+    hub.invalidateCatalog(false);
+    hub.invalidateCatalog("read-state");
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledTimes(4);
+  });
+
   it("coalesces structural invalidations and retains a slow audit for external catalog changes", async () => {
     vi.useFakeTimers();
     const catalog = (sessions: unknown[]) => ({
@@ -1578,8 +1630,148 @@ describe("session stream snapshot reads", () => {
     expect(notify.mock.calls[0]?.[0].subscriptionId).toBe(first.subscriptionId);
   });
 
+  it.each([
+    { readMs: 200, delayMs: 800 },
+    { readMs: 750, delayMs: 2_000 },
+  ])("waits $delayMs ms after a successful $readMs ms detail poll", async ({ readMs, delayMs }) => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const started = deferred<void>();
+    const delayed = deferred<Snapshot>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return delayed.promise;
+      })
+      .mockResolvedValue(snapshot());
+    const { hub, notify } = createHub(read);
+    await hub.subscribe("session");
+
+    await vi.advanceTimersByTimeAsync(250);
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(readMs);
+    expect(read).toHaveBeenCalledTimes(2);
+    delayed.resolve(snapshot());
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(delayMs - 1);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each(["item-upsert", "state"] as const)(
+    "keeps the poll delay when %s supersedes an in-flight detail read",
+    async (type) => {
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+      const delayed = deferred<Snapshot>();
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(snapshot())
+        .mockReturnValueOnce(delayed.promise)
+        .mockResolvedValue(snapshot());
+      const { hub, notify } = createHub(read);
+      await hub.subscribe("session");
+      await vi.advanceTimersByTimeAsync(250);
+      expect(read).toHaveBeenCalledTimes(2);
+
+      const live = { status: "running", revision: 2 };
+      if (type === "state") hub.publish("session", type, live, live);
+      else hub.publish("session", type, { id: "new", content: "newer event" });
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({ type }));
+      await vi.advanceTimersByTimeAsync(750);
+      delayed.resolve(snapshot());
+      await vi.advanceTimersByTimeAsync(250);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(notify).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_749);
+      expect(read).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("uses the longer of the elapsed delay and the failure backoff", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const delayed = deferred<Snapshot>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockReturnValueOnce(delayed.promise)
+      .mockRejectedValue(new Error("provider-read-failed"));
+    const { hub } = createHub(read);
+    await hub.subscribe("session");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(read).toHaveBeenCalledTimes(2);
+
+    delayed.reject(new Error("slow provider read failed"));
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(read).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("publishes direct state and preserves a scope wake during an in-flight poll", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const delayed = deferred<Snapshot>();
+    const rechecking = deferred<void>();
+    const rechecked = deferred<boolean>();
+    const snapshotAfterScopeChange = { ...snapshot(), live: { status: "idle", revision: 3 } };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot())
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValue(snapshotAfterScopeChange);
+    const { hub, notify } = createHub(read);
+    const subscription = await hub.subscribe("session", undefined, {
+      workspaceId: "approved-workspace",
+      current: () => true,
+      check: vi
+        .fn()
+        .mockResolvedValueOnce(true)
+        .mockImplementationOnce(() => {
+          rechecking.resolve();
+          return rechecked.promise;
+        }),
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(read).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(750);
+    const live = { status: "running", revision: 2 };
+    hub.publish("session", "state", live, live);
+    expect(notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        subscriptionId: subscription.subscriptionId,
+        type: "state",
+        payload: live,
+      }),
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+
+    hub.scopeChanged();
+    await rechecking.promise;
+    rechecked.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    delayed.resolve(snapshot());
+    await vi.advanceTimersByTimeAsync(250);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        subscriptionId: subscription.subscriptionId,
+        type: "snapshot",
+        payload: expect.objectContaining({ live: snapshotAfterScopeChange.live }),
+      }),
+    );
+  });
+
   it("keeps polling other sessions while a provider read stalls and then fails", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
     const stalled = deferred<Snapshot>();
     const blocked = vi
       .fn()
@@ -1604,13 +1796,17 @@ describe("session stream snapshot reads", () => {
     blocked.mockResolvedValue(snapshot("blocked"));
     stalled.reject(new Error("provider-read-failed"));
     await vi.advanceTimersByTimeAsync(250);
-    expect(blocked).toHaveBeenCalledTimes(3);
+    expect(blocked).toHaveBeenCalledTimes(2);
     expect(notify).toHaveBeenLastCalledWith(
       expect.objectContaining({
         subscriptionId: healthy.subscriptionId,
         payload: expect.objectContaining({ live: { revision: 4 } }),
       }),
     );
+    await vi.advanceTimersByTimeAsync(749);
+    expect(blocked).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(blocked).toHaveBeenCalledTimes(3);
   });
 
   it("backs off repeated failures for only the affected source", async () => {

@@ -1,3 +1,4 @@
+import { workerTurnReportId } from "./orchestration-turn-sources";
 import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-protocol";
 import type { Lane, LaneAgent } from "./orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "./orchestration-service";
@@ -24,6 +25,10 @@ export type LaneReport = {
   laneId: string;
   occurredAt: number;
   key: string | null;
+  turnKeys?: readonly string[];
+  /** Verified native task identity, when history uses a completion record's ID as its key. */
+  taskTurnId?: string;
+  missingTerminalTask?: string;
   text: string | null;
   reply: string | null;
   meta?: WorkerReportPart;
@@ -117,12 +122,14 @@ export async function turnReport(
   }
   const reply = body?.model ?? null;
   // Record a verified empty backfill as seen without spending a Project Agent turn.
+  const turnKeys = [turnId];
   if (skipEmpty && reply === null)
-    return { laneId: lane.id, occurredAt: endedAt, key: turnId, text: null, reply };
+    return { laneId: lane.id, occurredAt: endedAt, key: turnId, turnKeys, text: null, reply };
   return {
     laneId: lane.id,
     occurredAt: endedAt,
     key: turnId,
+    turnKeys,
     text: workerReport(
       lane,
       `turn ended: ${outcome}${durationMs === null ? "" : ` after ${elapsed(durationMs)}`}`,
@@ -139,4 +146,33 @@ export async function turnReport(
       ? { coalesceUntil: endedAt + COMPLETION_WINDOW_MS }
       : {}),
   };
+}
+
+/** Per-part provenance stays the same when a delivery is held, batched or handed off. */
+export function attributeTurnReport(
+  lane: Lane,
+  text: string,
+  part: WorkerReportPart,
+  turnId: string,
+  taskRequestIds: string[],
+): { text: string; meta: WorkerReportPart } {
+  const eventId = workerTurnReportId(lane.id, turnId, part.kind);
+  const meta = {
+    ...part,
+    eventId,
+    workerTurnId: turnId,
+    ...(taskRequestIds.length > 0 && { taskRequestIds }),
+  };
+  const firstLine = text.indexOf("\n");
+  const clean = (id: string) => id.replace(/[\p{Cc}\p{Cf}`<>]/gu, " ").slice(0, 256);
+  const when = part.kind === "turn-ended" && part.outcome !== "unknown" ? "Completed" : "Recorded";
+  const details = [
+    `${when}: ${part.occurredAt}`,
+    `Worker turn: \`${clean(turnId)}\``,
+    ...(taskRequestIds.length
+      ? [`Task requests: ${taskRequestIds.map((id) => `\`${clean(id)}\``).join(", ")}`]
+      : []),
+  ].join(" · ");
+  const head = firstLine === -1 ? text : text.slice(0, firstLine);
+  return { text: `${head}\n\n${details}${firstLine === -1 ? "" : text.slice(firstLine)}`, meta };
 }

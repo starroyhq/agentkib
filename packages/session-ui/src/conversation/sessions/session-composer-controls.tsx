@@ -60,6 +60,12 @@ import { sessionModelSettings } from "../../agents/session-model-settings";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useComposerModelPanel } from "../../use-composer-model-panel";
 import { useComposerModelDisplay } from "../../use-composer-model-display";
+import { canChangeRunningPolicy, isPolicyChange } from "../../session-settings-access";
+import {
+  modelReadDenied,
+  useComposerRevisionReads,
+  useComposerSettingsReadback,
+} from "../../use-composer-settings-reads";
 import { composerLayoutCopy, composerSettingsStatus, composerTerm } from "./composer-layout-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
@@ -100,6 +106,7 @@ type ComposerControlsSession = {
   ) => Promise<unknown>;
   capabilities?: SessionCapabilities;
   usageEpoch: string;
+  settingsObservation?: number;
   notice?: string;
   noticeReason?: string;
   settingsChangedHere?: boolean;
@@ -130,10 +137,6 @@ function unavailable(error: unknown) {
   return error instanceof ApiError ? error.code : "request_failed";
 }
 
-function modelReadDenied(error: unknown) {
-  return error instanceof ApiError && [401, 403, 404, 410].includes(error.status);
-}
-
 export function SessionComposerControls({
   session,
   composerCapabilities,
@@ -162,6 +165,7 @@ export function SessionComposerControls({
     runSessionAction,
     capabilities,
     usageEpoch,
+    settingsObservation,
     notice,
     noticeReason,
     settingsChangedHere,
@@ -232,6 +236,10 @@ export function SessionComposerControls({
   const reason = (code?: string) =>
     sessionReason(locale, code, kind, platformCopy.unavailableReason).text;
   const loadGeneration = useRef(0);
+  const { read: readSettings, retry: retrySettings } = useComposerSettingsReadback(
+    settingsObservation,
+    loadGeneration,
+  );
   const loadFlight = useRef<
     | {
         generation: number;
@@ -394,6 +402,7 @@ export function SessionComposerControls({
   const compacting = live?.activity === "compacting";
   const running = (live?.status !== "idle" && live?.status !== "outcome-unknown") || compacting;
   const turnActive = !!sessionTurnStatus(selected, live, current?.externalTurn);
+  const runningPolicy = canChangeRunningPolicy(declaration, currentLive, feature("settings"));
   const activeWrite = settingWrite?.scope === historyScope ? settingWrite : undefined;
   const history =
     full &&
@@ -561,18 +570,23 @@ export function SessionComposerControls({
         await Promise.resolve();
         while (flight.sections.size && generation === loadGeneration.current) {
           const quiet = flight.background;
-          const readSettings = flight.sections.has("settings");
+          const readsSettings = flight.sections.has("settings");
           const readVersion = settingsReadVersion.current;
           const readGoal = flight.sections.has("goal") && (!desktop || goalReadable);
           flight.sections.clear();
           flight.background = true;
           await Promise.all([
             (async () => {
-              if (!readSettings) return;
+              if (!readsSettings) return;
               try {
                 const value =
                   settingsReadable && settingsAgent
-                    ? await client.sessionSettings(selected, settingsAgent)
+                    ? await readSettings(
+                        () => client.sessionSettings(selected, settingsAgent),
+                        () =>
+                          generation === loadGeneration.current &&
+                          readVersion === settingsReadVersion.current,
+                      )
                     : undefined;
                 if (
                   generation !== loadGeneration.current ||
@@ -658,6 +672,7 @@ export function SessionComposerControls({
       historyScope,
       selected,
       managedAgent,
+      readSettings,
       settingsAgent,
       settingsReadable,
       goalReadable,
@@ -756,42 +771,18 @@ export function SessionComposerControls({
     });
   }, [client, desktop, full, load, online, selected]);
 
-  const desktopGoalDialog = desktop ? goalDialog?.kind : undefined;
-  const desktopApplyingStartupGoal = desktop && applyingStartupGoal;
-  useEffect(() => {
-    // Settings and goals use the conversation's CAS revision. An unrelated
-    // idle update can advance it without invalidating either domain. Running
-    // token revisions do not trigger reads; entering idle calibrates it once.
-    if (
-      full &&
-      online &&
-      live?.sessionId === selected &&
-      live.status === "idle" &&
-      live.revision !== undefined &&
-      live.revision !== null
-    )
-      void load(
-        true,
-        (
-          desktop
-            ? desktopGoalDialog === "goal" || desktopApplyingStartupGoal
-            : !changingSettings.current
-        )
-          ? undefined
-          : "settings",
-      );
-  }, [
-    desktop,
-    full,
-    load,
-    online,
+  useComposerRevisionReads({
+    ready: full && online,
+    live,
     selected,
-    live?.sessionId,
-    live?.status,
-    live?.revision,
-    desktopGoalDialog,
-    desktopApplyingStartupGoal,
-  ]);
+    load,
+    retry: retrySettings,
+    runningPolicy,
+    desktop,
+    desktopGoalDialog: desktop ? goalDialog?.kind : undefined,
+    desktopApplyingStartupGoal: desktop && applyingStartupGoal,
+    changingSettings,
+  });
 
   useEffect(() => {
     if (live?.settings?.sessionId === selected) {
@@ -841,7 +832,14 @@ export function SessionComposerControls({
     return runComposerSettingsMutation({
       action: name,
       fields,
-      permitted: full && !compacting && (!changesSettings || !turnActive),
+      permitted:
+        full &&
+        !compacting &&
+        (!changesSettings ||
+          !turnActive ||
+          (runningPolicy &&
+            isPolicyChange(fields) &&
+            settings?.writable.policy?.available === true)),
       settingsAllowed:
         !!settings?.available &&
         (desktop || settingsScopeMatches) &&
@@ -1196,7 +1194,7 @@ export function SessionComposerControls({
   const settingsWriteLocked = composerSettingsWriteLocked({
     settings: scopedSettings,
     online,
-    busy: disabled || busy || saving || preparingSettings || turnActive,
+    busy: disabled || busy || saving || preparingSettings,
     stale: settingsReadStale,
     uncertain:
       settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || standaloneNoticeUnknown,
@@ -1235,7 +1233,8 @@ export function SessionComposerControls({
     live: settingsUnavailable ? undefined : live,
     sessionId: selected,
     locale,
-    locked: settingsWriteLocked,
+    locked: settingsWriteLocked || turnActive,
+    permissionLocked: settingsWriteLocked || (turnActive && !runningPolicy),
     full,
     write: (fields, control) => mutate("settings", fields, control),
   });
@@ -1263,7 +1262,9 @@ export function SessionComposerControls({
   const permissionTriggerLocked =
     providerDisabled ||
     disabled ||
-    (turnActive && !permissionTerminalObserved) ||
+    (turnActive &&
+      !permissionTerminalObserved &&
+      (!runningPolicy || !permissionField?.available)) ||
     !!activeWrite ||
     permissionCatalogEmpty ||
     !!nativePolicyReadOnlyReason ||
@@ -1284,7 +1285,6 @@ export function SessionComposerControls({
       ? mutationError.reason
       : undefined;
   const writeStatus = composerSettingsStatus(
-    locale,
     settingsUnknown
       ? { status: "uncertain" }
       : (settingsNotice ??
@@ -1524,7 +1524,7 @@ export function SessionComposerControls({
                 reportedSettings: settingsUnavailable ? undefined : reportedSettings,
                 displayFallback: settingsUnavailable ? undefined : displayModelFallback,
                 retainedEffortOptions,
-                disabled: settingsWriteLocked,
+                disabled: settingsWriteLocked || turnActive,
                 triggerDisabled: modelTriggerLocked,
                 readOnly: settingsReadOnly,
                 settingsAuthority: followerAuthority,

@@ -1874,8 +1874,10 @@ export interface InteractionReplyPending {
     requestId: string;
     sessionId: string;
     kind: "approve" | "answer" | "stop";
+    interaction?: { requestId: string | number; turnId: string };
+    runtimeBootId?: string;
   }): void;
-  forget(requestId: string): void;
+  forget(requestId: string, status?: "accepted" | "not-dispatched"): void;
 }
 
 export type InteractionReplyResult =
@@ -1904,6 +1906,7 @@ async function controlFromOutside(
   session: { id: string; agent: string },
   check: (access: Access, live: Live) => ControlCheck,
   pending?: InteractionReplyPending,
+  interaction?: { requestId: string | number; turnId: string },
 ): Promise<InteractionReplyResult> {
   let access: Access;
   let live: Live;
@@ -1926,7 +1929,12 @@ async function controlFromOutside(
   if (durable)
     try {
       if (!pending) throw new Error(REMOTE_ERROR_CODES.pendingStorageUnavailable);
-      pending.remember({ requestId, sessionId: session.id, kind: checked.kind });
+      pending.remember({
+        requestId,
+        sessionId: session.id,
+        kind: checked.kind,
+        ...(interaction && { interaction, runtimeBootId: live.runtimeBootId }),
+      });
     } catch {
       return {
         status: REMOTE_CONTROL_OUTCOMES.notDispatched,
@@ -1941,7 +1949,7 @@ async function controlFromOutside(
       error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
     ) {
       try {
-        if (durable) pending?.forget(requestId);
+        if (durable) pending?.forget(requestId, REMOTE_CONTROL_OUTCOMES.notDispatched);
       } catch {
         // Storage that cannot be written keeps the identity; its receipt settles it later.
       }
@@ -1953,7 +1961,7 @@ async function controlFromOutside(
   }
   if (durable)
     try {
-      pending?.forget(requestId);
+      pending?.forget(requestId, "accepted");
     } catch {
       // Kept identities are settled by their receipt.
     }
@@ -1974,6 +1982,7 @@ export function replyToInteraction(
   pending?: InteractionReplyPending,
 ): Promise<InteractionReplyResult> {
   const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  const { requestId, turnId } = reply.kind === "approve" ? reply.approval : reply.question;
   return controlFromOutside(
     client,
     session,
@@ -2024,6 +2033,7 @@ export function replyToInteraction(
       };
     },
     pending,
+    { requestId, turnId },
   );
 }
 

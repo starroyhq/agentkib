@@ -9,7 +9,6 @@ const copy = {
     nativeChanged: "会话已更新",
     reloadDraft: "重新载入",
     retry: "重试",
-    settingsUnknown: "结果未确认",
     done: "完成",
     selected: "已选",
     pending: "结果未确认",
@@ -27,7 +26,6 @@ const copy = {
     nativeChanged: "對話已更新",
     reloadDraft: "重新載入",
     retry: "重試",
-    settingsUnknown: "結果未確認",
     done: "完成",
     selected: "已選",
     pending: "結果未確認",
@@ -45,7 +43,6 @@ const copy = {
     nativeChanged: "Conversation updated",
     reloadDraft: "Reload",
     retry: "Retry",
-    settingsUnknown: "Outcome unconfirmed",
     done: "Done",
     selected: "Selected",
     pending: "Outcome unconfirmed",
@@ -63,7 +60,6 @@ const copy = {
     nativeChanged: "会話が更新されました",
     reloadDraft: "再読み込み",
     retry: "再試行",
-    settingsUnknown: "結果未確認",
     done: "完了",
     selected: "選択済み",
     pending: "結果未確認",
@@ -79,18 +75,15 @@ export const composerLayoutCopy = copy;
 type SettingsFeedback = { status: "writing" | "uncertain" | "notDispatched"; reason?: string };
 
 export function composerSettingsStatus(
-  locale: Locale,
   notice: SettingsFeedback | undefined,
   explain: (reason: string) => string,
   notDispatched: string,
 ) {
   if (!notice) return undefined;
-  const copy = composerLayoutCopy[locale];
   switch (notice.status) {
     case "writing":
-      return undefined;
     case "uncertain":
-      return copy.settingsUnknown;
+      return undefined;
     case "notDispatched":
       return notice.reason ? explain(notice.reason) : notDispatched;
   }

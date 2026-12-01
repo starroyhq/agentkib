@@ -1142,10 +1142,7 @@ export class TypeScriptBackend {
                 ? null
                 : { stopAs: lead.deviceId };
             },
-            paused: (sessionId) => {
-              const lead = this.#orchestration?.status(sessionId);
-              return lead?.paused ? (lead.reason ?? "paused") : null;
-            },
+            paused: (sessionId) => this.#orchestration?.leadPauseReason(sessionId) ?? null,
             ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
             drainReturnedReports: (sessionId, save) =>
               claudeOwner.drainReturnedReports(sessionId, save),
@@ -2444,16 +2441,14 @@ export class TypeScriptBackend {
         orchestration.removeWorker(sessionId, projectAgentId(params.worker));
         break;
       case "lead-worker-stop": {
-        const result = await orchestration.stopWorker(
-          sessionId,
-          projectAgentId(params.worker),
-          deviceId,
-        );
+        const worker = projectAgentId(params.worker);
+        const result = await orchestration.stopWorker(sessionId, worker, deviceId);
         if (!result.accepted)
           throw new ProjectAgentCommandRefusal(
             result.reason ?? REMOTE_ERROR_CODES.projectAgentFailed,
             result.rpcReason,
           );
+        if (!result.cancelled && !result.dismissed) this.#claudeManaged?.recordPersonStop(worker);
         break;
       }
       default:
@@ -2651,7 +2646,11 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
-      resumeDueUsageLimit: (id) => this.#webRead?.resumeDueUsageLimit(id),
+      resumeDueUsageLimit: (id) => {
+        this.#webRead?.resumeDueUsageLimit(id);
+        this.#claudeBridge?.leadChanged(id);
+        this.#publishSession(id, "invalidate", { domains: ["queue"] });
+      },
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       assignmentProjectKey: assignmentProjectLookup(
         store,
@@ -3517,6 +3516,8 @@ export class TypeScriptBackend {
             ? "legacy-device-invalidation"
             : parseDelegationAuthorizationSource(params.authorizationSource);
         if (!authorizationSource) throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+        // Recheck an in-flight Claude settings commit before awaiting other providers.
+        this.#claudeManaged?.invalidateSchedulePermits(sessionId, deviceId);
         this.#claudeBridge?.invalidate(deviceId, sessionId);
         this.#dshBridge?.invalidate(deviceId, sessionId);
         // Quitting changes no device's access. Keep the paired lead's authorization.

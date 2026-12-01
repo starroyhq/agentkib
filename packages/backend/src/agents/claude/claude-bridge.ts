@@ -2663,17 +2663,19 @@ export class ClaudeBridge {
               ? (report.nativeReceipt === true) === nativeReceipts
               : canOfferTerminalReport(report.text, nativeReceipts),
           );
+        const pauseReason = () => {
+          try {
+            return this.options.lead?.paused?.(sessionId) ?? null;
+          } catch {
+            return "user-paused";
+          }
+        };
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
           const tools = this.#leadTools(sessionId, connection);
           const toolsRegistrationId = connection.leadToolsRegistration?.offer(tools);
-          let paused: string | null = null;
-          try {
-            paused = this.options.lead.paused?.(sessionId) ?? null;
-          } catch {
-            /* The session is offered no tools rather than losing its commands. */
-          }
+          const paused = pauseReason();
           if (!tools) return { lead: null };
           const handover =
             connection.pending?.command.kind === "handover-exit" ||
@@ -2726,7 +2728,7 @@ export class ClaudeBridge {
           }
           const now = Date.now();
           const nextReportAt =
-            connection.leadReportsPaused || !connection.leadTools
+            connection.leadReportsPaused || !connection.leadTools || pauseReason() === "user-paused"
               ? Infinity
               : nextReportOfferAt(reportCandidates(), nativeOffers, now);
           const waitMs = Math.min(input.waitMs, Math.max(0, nextReportAt - now));

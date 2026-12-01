@@ -786,6 +786,9 @@ export class OrchestrationService {
   userDelegationPaused(sessionId: string): boolean {
     return this.registry.userDelegationPaused(sessionId);
   }
+  leadPauseReason(sessionId: string): string | null | undefined {
+    return this.registry.pauseReason(sessionId);
+  }
 
   resume(
     sessionId: string,
@@ -828,10 +831,7 @@ export class OrchestrationService {
   }
 
   #leadNeedsUser(sessionId: string): boolean {
-    return (
-      this.#leadUsageHolds.get(sessionId)?.needsUser ??
-      this.lanes.session(sessionId)?.agent === "codex"
-    );
+    return this.#leadUsageHolds.get(sessionId)?.needsUser === true;
   }
 
   async #checkReportRecovery(sessionId: string): Promise<void> {
@@ -865,19 +865,22 @@ export class OrchestrationService {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
     }
-    // Codex's in-memory limit projection is empty immediately after restart.
-    if (live?.executionMode !== "codex-managed" || !hold) return;
+    if (live?.executionMode !== "codex-managed") return;
     const limit = workerLimit(live);
     if (limit) {
       const needsUser = limit.continueAt === null && limit.manual !== null;
-      if (hold.needsUser !== needsUser) {
-        hold.needsUser = needsUser;
+      if (!hold || hold.needsUser !== needsUser) {
+        this.#leadUsageHolds.set(sessionId, {
+          resumeWhen: needsUser ? "user" : "native-reset",
+          needsUser,
+        });
         this.delegationChanged();
       }
       return;
     }
     // A disconnect or unavailable projection can omit the limit without clearing it.
     if (
+      !hold ||
       live.usageLimit !== null ||
       live.ownershipReason != null ||
       (live.sendEnabled !== true && live.stopEnabled !== true) ||
@@ -939,7 +942,7 @@ export class OrchestrationService {
    */
   leadSelfTurn(sessionId: string): boolean {
     if (!this.#enabledLead(sessionId)) return false;
-    if (!this.registry.get(sessionId)) return true;
+    if (this.registry.pauseReason(sessionId) === undefined) return true;
     return this.registry.update(sessionId, (lead) => {
       if (lead.reason === "user-paused") return false;
       if (
@@ -1578,11 +1581,11 @@ export class OrchestrationService {
   /** The person sent to or stopped a lane themselves; called for requests the service did not make. */
   laneControlled(sessionId: string, operation: string, nativeDispatched = false): void {
     if (!["send", "steer", "queue-add", "stop"].includes(operation)) return;
-    const lead = this.registry.get(sessionId);
-    if (lead && this.#enabledLead(sessionId)) {
+    const reason = this.registry.pauseReason(sessionId);
+    if (reason !== undefined && this.#enabledLead(sessionId)) {
       if (operation === "stop") {
         if (!nativeDispatched) return;
-        if (lead.reason === "user-paused" || lead.reason === "authorization-changed") return;
+        if (reason === "user-paused" || reason === "authorization-changed") return;
         this.pause(sessionId, "user-paused", true);
         this.delegationChanged();
       } else this.userSpoke(sessionId);

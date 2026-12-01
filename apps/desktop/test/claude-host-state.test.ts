@@ -164,10 +164,10 @@ describe("Claude scheduling candidates", () => {
         { revision: 1 },
         lead.read(sessionId),
         null,
-        paused,
+        { delegationPaused: paused },
       );
     expect(lead.next(sessionId)).toBeNull();
-    expect(view().continueAt).toBeNull();
+    expect(view()).toMatchObject({ continueAt: null, pending: false });
     expect(paused).not.toHaveBeenCalled();
 
     const user = queued();
@@ -286,6 +286,7 @@ describe("Claude scheduling candidates", () => {
         "dispatched",
         "goal",
         "pending",
+        "previous-boot",
         "repairable",
         "unknown",
       ]);

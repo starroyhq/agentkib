@@ -1,3 +1,4 @@
+import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
@@ -7435,6 +7436,64 @@ describe("Codex Desktop follow", () => {
 });
 
 describe("a managed Codex turn that meets the usage limit", () => {
+  it.each(["same account", "replacement account", "unverified account", "logout during check"])(
+    "uses verified account evidence for native enqueue: %s",
+    async (scenario) => {
+      const f = fixture();
+      const auth = path.join(f.home, "auth.json");
+      const account = (userId: string) => ({
+        activeSessionId: "login",
+        sessions: [
+          {
+            sessionId: "login",
+            isActive: true,
+            userId,
+            selectedWorkspaceAccountId: "fixture-workspace",
+          },
+        ],
+      });
+      let replacement = false;
+      let checked = 0;
+      f.intercept((method) => {
+        if (method !== "accountSession/list") return undefined;
+        if (!replacement) return account("original");
+        checked++;
+        if (scenario === "logout during check") unlinkSync(auth);
+        return scenario === "unverified account"
+          ? {}
+          : account(scenario === "same account" ? "original" : "replacement");
+      });
+      writeFileSync(auth, "synthetic original login");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(f.methods).not.toContain("accountSession/list");
+      const enqueue = async () => f.sendWithState(await f.live(), { operation: "queue-add" });
+      expect(await enqueue()).toMatchObject({ accepted: true });
+      replacement = true;
+      writeFileSync(auth, "synthetic replacement login");
+      const refused = scenario === "replacement account";
+      expect(await enqueue()).toMatchObject(
+        refused
+          ? { accepted: false, controlOutcome: "not-dispatched", error: "account_unavailable" }
+          : { accepted: true },
+      );
+      expect(checked).toBe(1);
+      if (scenario === "same account") {
+        expect(await enqueue()).toMatchObject({ accepted: true });
+        expect(checked).toBe(1);
+      }
+      expect(
+        f.methods.filter(
+          (method) => method.startsWith("thread/queue/") && method !== "thread/queue/list",
+        ),
+      ).toEqual(
+        Array.from(
+          { length: refused ? 1 : scenario === "same account" ? 3 : 2 },
+          () => "thread/queue/add",
+        ),
+      );
+    },
+  );
+
   // Codex 0.167.0's own shapes: the final `error` and the failed turn carry
   // `codexErrorInfo: "usageLimitExceeded"` and no reset time; `account/rateLimits/read` has the
   // account's windows, `resetsAt` in seconds.

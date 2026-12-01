@@ -289,7 +289,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
       const result = await withPersonStop(
         value,
         () => request(value),
-        (id) => this.personControlled(id, "stop", true),
+        (id) => {
+          this.managed.recordPersonStop(id);
+          this.personControlled(id, "stop", true);
+        },
       );
       if (
         typeof value.sessionId === "string" &&

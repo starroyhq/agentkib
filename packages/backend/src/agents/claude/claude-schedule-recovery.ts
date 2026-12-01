@@ -3,7 +3,8 @@ import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
-import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
+import { armUsageLimit, usageLimitContinue, type UsageLimit } from "../../usage-limit";
+import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
 export type TaskStartObserver = (sessionId: string, requestId: string) => void;
@@ -29,6 +30,17 @@ export type ClaudeSchedulePermit = {
   revision: number;
   turnId: unknown;
 };
+
+export function expireClaudeSchedulePermits(
+  permits: Map<string, ClaudeSchedulePermit>,
+  host: Pick<ClaudeHostStateStore, "releaseClaim">,
+): void {
+  for (const [id, permit] of permits) {
+    if (permit.expiresAt >= Date.now()) continue;
+    permits.delete(id);
+    host.releaseClaim(permit.sessionId, permit.item.id);
+  }
+}
 
 export const unconfirmedQueuePause = "scheduled-input-unconfirmed";
 
@@ -348,19 +360,46 @@ export function fenceClaudeSchedulePermit(
   return true;
 }
 
+export function mayResumeClaudeOnAccountChange(
+  limit: UsageLimit | null | undefined,
+  accountKey: (() => string | null | undefined) | undefined,
+  autoContinue: (() => boolean) | undefined,
+): boolean {
+  return (
+    !!limit?.accountKey &&
+    limit.manual !== "cancelled" &&
+    usageLimitAccountChanged(limit.accountKey, accountKey?.()) &&
+    autoContinue?.() === true
+  );
+}
+
+export function claudeScheduleReady(live: Record<string, unknown>): boolean {
+  return live.status === "idle" && live.activity !== "compacting" && !live.ownershipReason;
+}
+
 export function claudeScheduleListEntry(
   record: { id: string; workspaceId: string },
   live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
-  delegationPaused?: () => boolean | undefined,
+  options: {
+    accountKey?: () => string | null;
+    autoContinue?: () => boolean;
+    delegationPaused?: (sessionId: string) => boolean | undefined;
+  } = {},
 ) {
-  const continueAt =
-    host.paused &&
-    host.reason === "usage-limit" &&
-    usageLimitContinue(host.usageLimit, host.bootId) !== "never"
-      ? host.usageLimit!.continueAt
+  const limit = host.usageLimit;
+  const held = host.paused && host.reason === "usage-limit";
+  const changed =
+    held && mayResumeClaudeOnAccountChange(limit, options.accountKey, options.autoContinue);
+  const continueAt = changed
+    ? 0
+    : held && usageLimitContinue(limit, host.bootId) !== "never"
+      ? limit!.continueAt
       : null;
+  const paused =
+    (continueAt !== null || host.work.some((item) => item.kind !== "queue" && active(item))) &&
+    options.delegationPaused?.(record.id) === true;
   return {
     sessionId: record.id,
     workspaceId: record.workspaceId,
@@ -371,7 +410,8 @@ export function claudeScheduleListEntry(
     paused: host.paused && !next,
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
-    continueAt: continueAt !== null && !delegationPaused?.() ? continueAt : null,
+    continueAt: paused ? null : continueAt,
+    pending: host.work.some((item) => active(item) && (!paused || item.kind === "queue")),
     next: next
       ? {
           itemId: next.id,

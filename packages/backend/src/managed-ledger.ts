@@ -484,6 +484,21 @@ export function readManagedUsageLimit(
   }
 }
 
+export function listManagedUsageLimits(
+  dataDir: string,
+  agent: string,
+): Array<{ session_id: string; record: string; saved_at: number }> {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!hasLedgerTable(database, "managed_usage_limits")) return [];
+      return database
+        .prepare(`SELECT session_id,record,saved_at FROM managed_usage_limits WHERE CASE WHEN json_valid(record)
+        THEN json_extract(record, '$.agent') = ? END`)
+        .all(agent) as Array<{ session_id: string; record: string; saved_at: number }>;
+    }) ?? []
+  );
+}
+
 // Read-only lookups also work before the evidence column has been added.
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 

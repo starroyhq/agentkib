@@ -3491,6 +3491,44 @@ describe.skipIf(process.platform === "win32")(
     const leadPoll = (f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) =>
       f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true, ...extra });
 
+    it("holds one terminal poll across ten paused seconds and wakes it on resume", async () => {
+      const l = terminalLead();
+      let paused: string | null = "user-paused";
+      l.setLeading(true);
+      const f = await fixture(1000, { ...l.lead, paused: () => paused });
+      const id = f.target.sessionId;
+      expect(f.bridge.queueReport(id, "Waiting report")).toBe(false);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const entered = Promise.withResolvers<void>();
+      const setTimer = globalThis.setTimeout;
+      const timer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, delay, ...args) => {
+          if (delay === 20_000) entered.resolve();
+          return setTimer(callback, delay, ...args);
+        });
+      try {
+        let finished = false;
+        const poll = leadPoll(f, { waitMs: 20_000, reportAckIds: [] }).then((result) => {
+          finished = true;
+          return result;
+        });
+        expect(
+          await Promise.race([entered.promise.then(() => "waiting"), poll.then(() => "returned")]),
+        ).toBe("waiting");
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(finished).toBe(false);
+        paused = null;
+        f.bridge.leadChanged(id);
+        expect((await poll).body.lead.reports).toEqual([
+          { id: expect.any(String), text: "Waiting report" },
+        ]);
+      } finally {
+        timer.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     it("offers retained terminal reports once the user resumes delegation", async () => {
       const l = terminalLead();
       let paused: string | null = "user-paused";

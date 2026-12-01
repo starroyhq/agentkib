@@ -16,6 +16,7 @@ import {
   SessionComposerInput,
   SessionComposerToolbar,
   SessionDetail,
+  SessionActivitiesProvider,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
 import {
@@ -235,9 +236,14 @@ function EmbeddedShell() {
     setFilesOpen,
     session.setHistorySearchOpen,
   ]);
-  return (
+  const content = (
     <EmbeddedSessionShell
-      panels={{ ...panels, terminalOpen, setTerminalOpen, statusOutsideComposer: statusInToolbar }}
+      panels={{
+        ...panels,
+        terminalOpen,
+        setTerminalOpen,
+        statusOutsideComposer: statusInToolbar,
+      }}
     >
       <ConversationWindowTools
         filesOpen={filesOpen}
@@ -304,6 +310,7 @@ function EmbeddedShell() {
       <SessionDialogs />
     </EmbeddedSessionShell>
   );
+  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
 }
 const noParkedSubscription = () => () => {};
 

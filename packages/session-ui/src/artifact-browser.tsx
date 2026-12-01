@@ -65,10 +65,28 @@ interface ArtifactBrowserUI {
   ArtifactPanel: ComponentType<ArtifactPanelProps>;
 }
 
+export function readSessionArtifacts(
+  client: WebClient,
+  workspaceId: string,
+  sessionId: string,
+  signal: AbortSignal,
+  cursor?: string,
+) {
+  const query = new URLSearchParams({ workspaceId, sessionId });
+  if (cursor) query.set("cursor", cursor);
+  return client.request<{ artifacts: ArtifactEntry[]; next_cursor?: string }>(
+    `artifacts?${query}`,
+    undefined,
+    signal,
+  );
+}
+
 export interface ArtifactBrowserControls {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   showTrigger?: boolean;
+  alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
+  previewOnly?: ArtifactEntry;
 }
 
 export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
@@ -125,6 +143,8 @@ export function ArtifactBrowser({
   open: controlledOpen,
   onOpenChange,
   showTrigger = true,
+  alternate,
+  previewOnly,
   session,
   surface,
   components,
@@ -171,7 +191,8 @@ export function ArtifactBrowser({
     [onOpenChange],
   );
   const [roots, setRoots] = useState<Root[]>([]);
-  const [workspaceId, setWorkspaceId] = useState("");
+  const [browsedWorkspaceId, setWorkspaceId] = useState("");
+  const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
   const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>("artifacts");
@@ -232,6 +253,7 @@ export function ArtifactBrowser({
       resetPreview();
       return;
     }
+    if (previewOnly) return;
     const abort = new AbortController();
     setError(undefined);
     void client
@@ -250,7 +272,7 @@ export function ArtifactBrowser({
           setError({ text: message(e), retry: () => setRootsRevision((value) => value + 1) });
       });
     return () => abort.abort();
-  }, [open, client, current?.workspace_id, resetPreview, message, rootsRevision]);
+  }, [open, client, current?.workspace_id, resetPreview, message, rootsRevision, previewOnly]);
   const load = useCallback(
     async (directoryId?: string, older?: string): Promise<void> => {
       requests.current?.abort();
@@ -278,12 +300,12 @@ export function ArtifactBrowser({
             setCursor(undefined);
             return;
           }
-          query.set("sessionId", selected);
-          if (older) query.set("cursor", older);
-          const result = await client.request<{ artifacts: ArtifactEntry[]; next_cursor?: string }>(
-            `artifacts?${query}`,
-            undefined,
+          const result = await readSessionArtifacts(
+            client,
+            workspaceId,
+            selected,
             abort.signal,
+            older,
           );
           if (g === generation.current) {
             setArtifacts((old) =>
@@ -325,51 +347,57 @@ export function ArtifactBrowser({
     setArtifacts([]);
     setDiff(undefined);
     setCursor(undefined);
-    if (open && workspaceId) void load();
+    if (open && workspaceId && !previewOnly) void load();
     return () => {
       generation.current++;
       requests.current?.abort();
     };
-  }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load]);
-  async function preview(item: ArtifactEntry) {
-    if (item.kind === "directory") return load(item.id);
-    requests.current?.abort();
-    const abort = new AbortController();
-    requests.current = abort;
-    const g = ++generation.current;
-    setLoading(true);
-    setError(undefined);
-    resetPreview();
-    setEntry(item);
-    playback.current = { time: 0, playing: false };
-    try {
-      if (item.previewKind === "text") {
-        const query = new URLSearchParams({
-          workspaceId,
-          artifactId: item.id,
-          revision: item.revision,
-        });
-        const result = await client.request<{ text: string }>(
-          `files/text?${query}`,
-          undefined,
-          abort.signal,
-        );
-        if (g === generation.current) setText(result.text);
-      } else {
-        const result = await client.request<ArtifactTicket>(
-          "artifact-tickets",
-          { workspaceId, artifactId: item.id },
-          abort.signal,
-        );
-        if (g === generation.current) setTicket(result);
+  }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly]);
+  const preview = useCallback(
+    async (item: ArtifactEntry) => {
+      if (item.kind === "directory") return load(item.id);
+      requests.current?.abort();
+      const abort = new AbortController();
+      requests.current = abort;
+      const g = ++generation.current;
+      setLoading(true);
+      setError(undefined);
+      resetPreview();
+      setEntry(item);
+      playback.current = { time: 0, playing: false };
+      try {
+        if (item.previewKind === "text") {
+          const query = new URLSearchParams({
+            workspaceId,
+            artifactId: item.id,
+            revision: item.revision,
+          });
+          const result = await client.request<{ text: string }>(
+            `files/text?${query}`,
+            undefined,
+            abort.signal,
+          );
+          if (g === generation.current) setText(result.text);
+        } else {
+          const result = await client.request<ArtifactTicket>(
+            "artifact-tickets",
+            { workspaceId, artifactId: item.id },
+            abort.signal,
+          );
+          if (g === generation.current) setTicket(result);
+        }
+      } catch (e) {
+        if (g === generation.current && !abort.signal.aborted)
+          setError({ text: message(e), retry: () => void preview(item) });
+      } finally {
+        if (g === generation.current) setLoading(false);
       }
-    } catch (e) {
-      if (g === generation.current && !abort.signal.aborted)
-        setError({ text: message(e), retry: () => void preview(item) });
-    } finally {
-      if (g === generation.current) setLoading(false);
-    }
-  }
+    },
+    [client, workspaceId, load, resetPreview, message],
+  );
+  useEffect(() => {
+    if (open && workspaceId && previewOnly) void preview(previewOnly);
+  }, [open, workspaceId, previewOnly, preview]);
   // Renew only through the authenticated parent. The untrusted document never receives control credentials.
   useEffect(() => {
     if (!open || !ticket || !entry) return;
@@ -459,7 +487,80 @@ export function ArtifactBrowser({
     setLoading(false);
     setError(undefined);
   }
-  if (!access?.device?.files) return null;
+  function previewContent(listBack: boolean) {
+    if (!entry) return null;
+    return (
+      <div className="min-w-0 space-y-3 [&_audio]:max-w-full">
+        {listBack && (
+          <Button
+            variant="ghost"
+            className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
+            onClick={backToList}
+          >
+            <ArrowLeft size={16} />
+            {copy.back}
+          </Button>
+        )}
+        <div className="space-y-2 text-sm">
+          {listBack && <strong className="block break-all">{entry.name}</strong>}
+          <span className="block text-xs text-muted-foreground">
+            {entry.mime} · {formatFileSize(entry.size, locale)}
+          </span>
+          <Button
+            className="min-h-11"
+            variant="outline"
+            disabled={loading}
+            onClick={() => void downloadFile()}
+          >
+            {copy.prepareDownload}
+          </Button>
+          {download && (
+            <a
+              href={download.url}
+              download
+              target={embedded ? "_blank" : undefined}
+              rel="noreferrer"
+              className="inline-flex min-h-11 items-center px-3 underline"
+            >
+              {copy.download}
+            </a>
+          )}
+        </div>
+        <ArtifactPreview
+          entry={entry}
+          ticket={ticket}
+          text={text}
+          onMediaRef={setMedia}
+          onLoadedMetadata={restorePlayback}
+          onMediaError={() => setError({ text: copy.mediaError })}
+          openLabel={copy.open}
+        />
+      </div>
+    );
+  }
+  if (previewOnly) {
+    if (!open) return null;
+    return (
+      <div className="min-h-0 space-y-3 overflow-y-auto p-3">
+        {loading && !ticket && text === undefined && <LoadingSkeleton label={copy.loading} />}
+        {error && (
+          <div className="flex items-center gap-2">
+            <p role="alert" className="break-words text-sm text-destructive-text">
+              {error.text}
+            </p>
+            {error.retry && (
+              <Button variant="outline" onClick={error.retry}>
+                {copy.retry}
+              </Button>
+            )}
+          </div>
+        )}
+        {previewContent(false)}
+      </div>
+    );
+  }
+  if (!access?.device?.files && !alternate) return null;
+
   return (
     <>
       {showTrigger && (
@@ -468,8 +569,12 @@ export function ArtifactBrowser({
           {copy.title}
         </Button>
       )}
-      {open && (
-        <ArtifactPanel labelledBy={titleId} onClose={() => setOpen(false)}>
+      {(open || alternate) && (
+        <ArtifactPanel
+          alternate={alternate?.content}
+          labelledBy={alternate?.labelledBy ?? titleId}
+          onClose={alternate?.onClose ?? (() => setOpen(false))}
+        >
           <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
             <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <SheetTitle id={titleId} className="min-w-0 flex-1 truncate text-[13px] font-semibold">
@@ -716,52 +821,7 @@ export function ArtifactBrowser({
                   )}
                 </div>
               )}
-              {fileView && entry && (
-                <div className="min-w-0 space-y-3 [&_audio]:max-w-full">
-                  <Button
-                    variant="ghost"
-                    className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
-                    onClick={backToList}
-                  >
-                    <ArrowLeft size={16} />
-                    {copy.back}
-                  </Button>
-                  <div className="space-y-2 text-sm">
-                    <strong className="block break-all">{entry.name}</strong>
-                    <span className="block text-xs text-muted-foreground">
-                      {entry.mime} · {formatFileSize(entry.size, locale)}
-                    </span>
-                    <Button
-                      className="min-h-11"
-                      variant="outline"
-                      disabled={loading}
-                      onClick={() => void downloadFile()}
-                    >
-                      {copy.prepareDownload}
-                    </Button>
-                    {download && (
-                      <a
-                        href={download.url}
-                        download
-                        target={embedded ? "_blank" : undefined}
-                        rel="noreferrer"
-                        className="inline-flex min-h-11 items-center px-3 underline"
-                      >
-                        {copy.download}
-                      </a>
-                    )}
-                  </div>
-                  <ArtifactPreview
-                    entry={entry}
-                    ticket={ticket}
-                    text={text}
-                    onMediaRef={setMedia}
-                    onLoadedMetadata={restorePlayback}
-                    onMediaError={() => setError({ text: copy.mediaError })}
-                    openLabel={copy.open}
-                  />
-                </div>
-              )}
+              {fileView && previewContent(true)}
             </TabsContent>
           </Tabs>
         </ArtifactPanel>

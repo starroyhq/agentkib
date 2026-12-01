@@ -69,7 +69,6 @@ export interface SessionDetailProps {
   beforeTranscript?: ReactNode;
   /** Slot A: a state of the whole session, fixed above the transcript. */
   statusBar?: ReactNode;
-  activityPanel?: ReactNode;
   composer: ReactNode;
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
@@ -114,7 +113,6 @@ export function SessionDetail({
   operations,
   beforeTranscript,
   statusBar,
-  activityPanel,
   composer,
   agentMark,
   onOpenSession,
@@ -278,14 +276,6 @@ export function SessionDetail({
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
       {statusBar && <div className="shrink-0 px-4 pt-3 md:px-8">{statusBar}</div>}
-      {activityPanel && (
-        <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-end overflow-hidden pb-1 pt-2 ${desktop ? "px-3" : "px-2 md:px-5"}`}
-          style={{ bottom: composerHeight }}
-        >
-          {activityPanel}
-        </div>
-      )}
       <section
         className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
         style={{ scrollPaddingBottom: composerHeight }}

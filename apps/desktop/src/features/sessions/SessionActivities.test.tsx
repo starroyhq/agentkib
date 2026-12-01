@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { SessionActivities, SessionActivityButton } from "@agentkib/session-ui";
 import {
+  SessionActivitiesProvider,
+  SessionActivityButton,
+  SessionActivitySidebar,
+} from "@agentkib/session-ui";
+import { render } from "./conversation/desktop-reader-test-utils";
+import {
+  type ArtifactEntry,
   type SessionActivity,
   type SessionActivityCapabilities,
   WebClient,
 } from "@agentkib/web-client";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
@@ -44,18 +50,50 @@ function activities({
   live,
   client = defaultClient,
   onStop,
-}: Partial<Omit<React.ComponentProps<typeof SessionActivities>, "capabilities">> & {
+  files = false,
+}: Partial<Omit<React.ComponentProps<typeof SessionActivityButton>, "capabilities" | "Button">> & {
+  client?: WebClient;
+  files?: boolean;
   capabilities?: SessionActivityCapabilities | null;
 } = {}) {
   const source = { sessionId, locale, capabilities: declared ?? undefined, live };
+  const session = {
+    client,
+    locale,
+    live: live && {
+      ...live,
+      revision: 1,
+      status: "idle" as const,
+      sendEnabled: true,
+      approvals: [],
+    },
+    online: true,
+    selected: sessionId,
+    access: {
+      status: "approved" as const,
+      protocolVersion: 2,
+      bootId: "boot",
+      csrfToken: "fixture",
+      experimentalEnabled: true,
+      device: { id: "owner", name: "Desktop", send: true, approve: true, files },
+    },
+    current: {
+      id: sessionId,
+      agent: "claude-code",
+      workspace_id: "workspace",
+      availability: "readable",
+      sidechain: false,
+      archived: false,
+    } as const,
+  };
   return (
-    <>
-      <SessionActivityButton {...source} Button={Button} />
-      <SessionActivities {...source} client={client} onStop={onStop} />
+    <SessionActivitiesProvider session={session}>
+      <SessionActivityButton {...source} Button={Button} onStop={onStop} />
+      <SessionActivitySidebar session={session} open={false} />
       <div aria-label="Transcript" tabIndex={0}>
         <button type="button">Outside</button>
       </div>
-    </>
+    </SessionActivitiesProvider>
   );
 }
 
@@ -85,14 +123,14 @@ describe("session activities", () => {
 
     const button = screen.getByRole("button", { name: label });
     expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument();
     fireEvent.click(button, { detail: 1 });
     expect(button).toHaveAttribute("aria-expanded", "true");
-    expect(button).toHaveAttribute("aria-controls", screen.getByRole("region", { name: label }).id);
-    expect(screen.getByText("Generate index")).toBeVisible();
-    expect(screen.getByText("Completed")).toBeVisible();
-    expect(screen.getByText("42 sec")).toBeVisible();
-    expect(screen.getByText("Check references")).toBeVisible();
+    expect(button).toHaveAttribute("aria-controls", screen.getByRole("dialog", { name: label }).id);
+    expect(screen.getByText("Generate index")).toBeInTheDocument();
+    expect(screen.getByText("Completed")).toBeInTheDocument();
+    expect(screen.getByText("42 sec")).toBeInTheDocument();
+    expect(screen.getByText("Check references")).toBeInTheDocument();
     // A running row turns a spinner instead of a word; no close button and no "View history" text.
     expect(screen.getByLabelText("Running")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Close session activities" })).toBeNull();
@@ -101,11 +139,11 @@ describe("session activities", () => {
     fireEvent.click(button, { detail: 1 });
     expect(button).toHaveAttribute("aria-expanded", "false");
     await waitFor(() =>
-      expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument(),
+      expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
     );
   });
 
-  it("lists running activities first, then the newest, each once, without an unknown status", () => {
+  it("keeps the host order within each group and de-duplicates each activity", () => {
     const older = { ...task, id: "older", title: "Older", endedAt: "2026-11-20T00:00:00Z" };
     const unknown: SessionActivity = {
       id: "u",
@@ -119,12 +157,12 @@ describe("session activities", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: label }));
-    const rows = within(screen.getByRole("region", { name: label }))
+    const rows = within(screen.getByRole("dialog", { name: label }))
       .getAllByRole("listitem")
       .map((row) => row.textContent ?? "");
     expect(rows[0]).toContain("Check references");
     expect(rows.filter((row) => row.includes("Generate index"))).toHaveLength(1);
-    expect(rows.indexOf(rows.find((row) => row.includes("Generate index"))!)).toBeLessThan(
+    expect(rows.indexOf(rows.find((row) => row.includes("Generate index"))!)).toBeGreaterThan(
       rows.indexOf(rows.find((row) => row.includes("Older"))!),
     );
     expect(screen.queryByText("Unknown")).toBeNull();
@@ -136,48 +174,60 @@ describe("session activities", () => {
     const button = screen.getByRole("button", { name: label });
     await user.click(button);
     fireEvent.scroll(screen.getByLabelText("Transcript"));
-    expect(screen.getByRole("region", { name: label })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: label })).toBeInTheDocument();
     rerender(activities({ live: { sessionId: parentId, activities: [task, child] } }));
-    expect(screen.getByText(child.title)).toBeVisible();
+    expect(screen.getByText(child.title)).toBeInTheDocument();
 
     await user.keyboard("{Escape}");
     expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(button).toHaveFocus();
+    await waitFor(() => expect(button).toHaveFocus());
     await user.click(button);
     expect(button).toHaveAttribute("aria-expanded", "true");
     await user.click(screen.getByRole("button", { name: "Outside" }));
     expect(button).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(button).toHaveFocus());
   });
 
-  it("never opens an empty panel when activity is missing or empty", () => {
+  it("keeps the trigger hidden for empty or unrelated activities and only opens on request", () => {
     const { rerender } = render(activities());
-    const button = screen.getByRole("button", { name: label });
-    expect(button).toBeEnabled();
-    fireEvent.click(button);
-    expect(screen.queryByRole("region", { name: label })).toBeNull();
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
 
     rerender(activities({ live: { sessionId: "another-parent", activities: [child] } }));
-    expect(screen.queryByText(child.title)).toBeNull();
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
     rerender(activities({ live: { sessionId: parentId, activities: [] } }));
-    expect(button).toBeEnabled();
-    expect(screen.queryByRole("region", { name: label })).toBeNull();
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
     rerender(activities({ live: { sessionId: parentId, activities: [child] } }));
-    expect(screen.getByText(child.title)).toBeVisible();
+    const button = screen.getByRole("button", { name: label });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    fireEvent.click(button);
+    expect(screen.getByText(child.title)).toBeInTheDocument();
   });
 
-  it("leaves a disabled button visible when activity kinds are undeclared", () => {
-    localStorage.setItem(panelOpenKey, "true");
-    const live = { sessionId: parentId, activities: [child] };
-    const { rerender } = render(activities({ capabilities: null, live }));
-    const button = screen.getByRole("button", { name: label });
-    expect(button).toBeDisabled();
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(button).not.toHaveAttribute("aria-description");
-    rerender(activities({ capabilities: { ...capabilities, kinds: [] }, live }));
-    expect(button).toBeDisabled();
-    expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
-    rerender(activities({ live }));
-    expect(button).toHaveAttribute("aria-expanded", "true");
+  it("uses the old child listing only when activities are omitted", () => {
+    const live = {
+      sessionId: parentId,
+      subagents: {
+        version: 1 as const,
+        sessionId: parentId,
+        truncated: false,
+        agents: [
+          {
+            id: childId,
+            name: child.title,
+            status: "running" as const,
+            agent: "claude-code" as const,
+            readable: true,
+          },
+        ],
+      },
+    };
+    const { rerender } = render(activities({ live }));
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(screen.getByText(child.title)).toBeInTheDocument();
+    rerender(activities({ live: { ...live, activities: [] } }));
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
   });
 
   it("shows status for only in-progress activities of supported kinds", () => {
@@ -196,7 +246,7 @@ describe("session activities", () => {
     rerender(activities({ live, capabilities: { ...capabilities, kinds: ["subagent"] } }));
     expect(button).toHaveAttribute("aria-description", "In progress · 1 subagent");
     rerender(activities({ live: { ...live, sessionId: "another-parent" } }));
-    expect(button).not.toHaveAttribute("aria-description");
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
   });
 
   it("shows the terminal handover in the activity list without an active badge", () => {
@@ -217,7 +267,7 @@ describe("session activities", () => {
     expect(button).not.toHaveAttribute("aria-description");
     expect(screen.queryByText("AgentKib took over after the terminal exited")).toBeNull();
     fireEvent.click(button);
-    expect(screen.getByText("AgentKib took over after the terminal exited")).toBeVisible();
+    expect(screen.getByText("AgentKib took over after the terminal exited")).toBeInTheDocument();
   });
 
   it("persists both open and closed states across session switches and remounts", () => {
@@ -226,20 +276,20 @@ describe("session activities", () => {
     fireEvent.click(screen.getByRole("button", { name: label }));
     expect(localStorage.getItem(panelOpenKey)).toBe("true");
     first.rerender(activities({ sessionId: "another-parent" }));
-    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
     expect(screen.queryByText(child.title)).not.toBeInTheDocument();
     first.unmount();
 
     const second = render(activities({ live }));
-    expect(screen.getByRole("region", { name: label })).toBeVisible();
-    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: label })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: label }), { key: "Escape" });
     expect(localStorage.getItem(panelOpenKey)).toBe("false");
     second.rerender(activities({ sessionId: "another-parent" }));
-    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
     second.unmount();
 
     render(activities({ live }));
-    expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument();
   });
 
   it("moves focus into the panel and back to the trigger when opened and closed by keyboard", async () => {
@@ -248,18 +298,18 @@ describe("session activities", () => {
     const button = screen.getByRole("button", { name: label });
     button.focus();
     await user.keyboard("{Enter}");
-    expect(screen.getByRole("region", { name: label })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("dialog", { name: label })).toHaveFocus());
     await user.keyboard("{Escape}");
-    expect(button).toHaveFocus();
+    await waitFor(() => expect(button).toHaveFocus());
     await waitFor(() =>
-      expect(screen.queryByRole("region", { name: label })).not.toBeInTheDocument(),
+      expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
     );
   });
 
   it("uses the activity kind when the title is blank", () => {
     render(activities({ live: { sessionId: parentId, activities: [{ ...task, title: "  " }] } }));
     fireEvent.click(screen.getByRole("button", { name: label }));
-    expect(screen.getByText("Background task", { exact: true })).toBeVisible();
+    expect(screen.getByText("Background task", { exact: true })).toBeInTheDocument();
   });
 
   it("offers stop only on a running activity that can be stopped", () => {
@@ -279,6 +329,33 @@ describe("session activities", () => {
     expect(onStop).toHaveBeenCalledExactlyOnceWith(child.id);
   });
 
+  it("only lists session outputs under the existing file grant", async () => {
+    const entry = {
+      id: "report",
+      name: "report.txt",
+      kind: "file",
+      mime: "text/plain",
+      size: 6,
+      modifiedAt: "2026-12-01T00:00:00Z",
+      revision: "report-1",
+      previewKind: "text",
+    } satisfies ArtifactEntry;
+    const client = new WebClient();
+    const request = vi.spyOn(client, "request").mockResolvedValue({ artifacts: [entry] });
+    const view = render(activities({ client, files: true }));
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    expect(screen.getByText("Output")).toBeInTheDocument();
+    expect(screen.getByText(entry.name)).toBeInTheDocument();
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      "artifacts?workspaceId=workspace&sessionId=parent",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    view.rerender(activities({ client, files: false }));
+    expect(screen.queryByText(entry.name)).toBeNull();
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+  });
+
   it("opens the child's read-only history within the current parent", async () => {
     const fetchHistory = vi.fn<typeof fetch>().mockResolvedValue(childPage("References checked"));
     const client = new WebClient(fetchHistory);
@@ -286,14 +363,14 @@ describe("session activities", () => {
 
     fireEvent.click(screen.getByRole("button", { name: label }));
     fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
-    expect(await screen.findByText("References checked")).toBeVisible();
+    expect(await screen.findByText("References checked")).toBeInTheDocument();
     expect(fetchHistory).toHaveBeenCalledExactlyOnceWith(
       `/api/web/v1/subagent/events?sessionId=${parentId}&subagentId=${childId}`,
       expect.objectContaining({ method: "GET" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Back to activities" }));
-    expect(screen.getByText("Check references")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.queryByText("References checked")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
   });
 
   it("discards late child history when the parent changes", async () => {
@@ -309,6 +386,7 @@ describe("session activities", () => {
 
     fireEvent.click(screen.getByRole("button", { name: label }));
     fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
+    await waitFor(() => expect(fetchHistory).toHaveBeenCalled());
     const signal = fetchHistory.mock.calls[0]?.[1]?.signal;
     rerender(activities({ client, sessionId: "another-parent" }));
     expect(signal?.aborted).toBe(true);

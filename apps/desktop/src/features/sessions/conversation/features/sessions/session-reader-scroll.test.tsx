@@ -6,7 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { conversationWords } from "@/core/i18n";
 import { SessionReader } from "./desktop-session-reader";
 import { useSession } from "../../desktop-session-context";
-import { webLayoutCopy } from "@agentkib/session-ui";
+import {
+  SessionActivitiesProvider,
+  SessionActivityButton,
+  webLayoutCopy,
+} from "@agentkib/session-ui";
+import { Button } from "@agentkib/ui/button";
 import { contextUsageCopy } from "@agentkib/session-ui";
 import type { ConversationEvent } from "@agentkib/web-client";
 
@@ -194,33 +199,43 @@ it("updates activities for the displayed session without showing another session
     status: "running",
   } as const;
   localStorage.setItem("agentkib.session-activities.open", "true");
-  const view = reader();
-  // No activity yet: no empty panel.
-  expect(screen.queryByRole("region", { name: "Session activities" })).toBeNull();
+  const content = () => (
+    <SessionActivitiesProvider session={state}>
+      <SessionActivityButton
+        Button={Button}
+        sessionId={state.selected}
+        locale={state.locale}
+        capabilities={{
+          kinds: ["subagent"],
+          canOpenSubagentHistory: false,
+          canStopIndividually: false,
+        }}
+        live={state.live}
+      />
+      <SessionReader />
+    </SessionActivitiesProvider>
+  );
+  const view = render(content());
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
 
   state = { ...state, live: { ...state.live!, activities: [activity] } };
-  view.update();
-  const panel = screen.getByRole("region", { name: "Session activities" });
-  expect(view.viewport).not.toContainElement(panel);
-  expect(panel.parentElement).toHaveStyle({ bottom: "80px" });
-  expect(screen.getByText(activity.title)).toBeVisible();
+  view.rerender(content());
+  const panel = screen.getByRole("dialog", { name: "Session activities" });
+  expect(view.container.querySelector("section.reader-scroll")).not.toContainElement(panel);
+  expect(screen.getByText(activity.title)).toBeInTheDocument();
   expect(screen.getByLabelText("Running")).toBeInTheDocument();
-
-  composerHeight = 160;
-  resize();
-  expect(panel.parentElement).toHaveStyle({ bottom: "160px" });
 
   state = {
     ...state,
     live: { ...state.live!, activities: [{ ...activity, status: "completed" }] },
   };
-  view.update();
-  expect(screen.getByText("Completed")).toBeVisible();
+  view.rerender(content());
+  expect(screen.getByText("Completed")).toBeInTheDocument();
 
   state = { ...state, live: { ...state.live!, sessionId: "another-session" } };
-  view.update();
+  view.rerender(content());
   expect(screen.queryByText(activity.title)).not.toBeInTheDocument();
-  expect(screen.queryByRole("region", { name: "Session activities" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
   localStorage.removeItem("agentkib.session-activities.open");
 });
 

@@ -1,29 +1,46 @@
-import type {
-  Live,
-  SessionActivity,
-  SessionActivityCapabilities,
-  SessionActivityKind,
-  WebClient,
+import {
+  ApiError,
+  sessionProviderDeclaration,
+  type Access,
+  type ArtifactEntry,
+  type ConversationSessionSummary,
+  type Live,
+  type SessionActivity,
+  type SessionActivityCapabilities,
+  type SessionActivityKind,
+  type WebClient,
 } from "@agentkib/web-client";
-import { Bot, ListTodo, LoaderCircle, Square, SquareTerminal } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Bot, File, ListTodo, LoaderCircle, Square, SquareTerminal } from "lucide-react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Popover } from "@base-ui/react/popover";
+import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { readSessionArtifacts } from "./artifact-browser";
 import {
   setActivityPanelOpen,
   useActivityPanelOpen,
 } from "./conversation/preferences/activity-panel";
 import type { InteractionLocale } from "./interaction-model";
-import { SessionActivityHistory } from "./session-activity-history";
 import type { SessionPlatform } from "./session-platform";
 
 type ActivityGroup = SessionActivityKind | "mixed";
 type ActivityCopy = {
   label: string;
   active: string;
+  output: string;
   history: string;
   stop: string;
   terminalAutoAdopted: string;
   kinds: Record<SessionActivityKind, string>;
-  status: Record<SessionActivity["status"], string>;
+  status: Record<Exclude<SessionActivity["status"], "unknown">, string>;
   counts: Record<ActivityGroup, string>;
   singular?: Record<ActivityGroup, string>;
 };
@@ -31,6 +48,7 @@ type ActivityCopy = {
 const activityCopy: Record<InteractionLocale, ActivityCopy> = {
   "zh-CN": {
     label: "会话活动",
+    output: "输出内容",
     active: "进行中",
     history: "查看记录",
     stop: "停止",
@@ -44,7 +62,6 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
       completed: "已完成",
       failed: "失败",
       stopped: "已停止",
-      unknown: "状态未知",
     },
     counts: {
       "background-task": "{count} 个后台任务",
@@ -55,6 +72,7 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
   },
   "zh-Hant": {
     label: "對話活動",
+    output: "輸出內容",
     active: "進行中",
     history: "查看記錄",
     stop: "停止",
@@ -68,7 +86,6 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
       completed: "已完成",
       failed: "失敗",
       stopped: "已停止",
-      unknown: "狀態未知",
     },
     counts: {
       "background-task": "{count} 項背景工作",
@@ -79,6 +96,7 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
   },
   "en-US": {
     label: "Session activities",
+    output: "Output",
     active: "In progress",
     history: "View history",
     stop: "Stop",
@@ -92,7 +110,6 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
       completed: "Completed",
       failed: "Failed",
       stopped: "Stopped",
-      unknown: "Unknown",
     },
     counts: {
       "background-task": "{count} background tasks",
@@ -109,6 +126,7 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
   },
   "ja-JP": {
     label: "セッションのアクティビティ",
+    output: "出力",
     active: "進行中",
     history: "履歴を表示",
     stop: "停止",
@@ -126,7 +144,6 @@ const activityCopy: Record<InteractionLocale, ActivityCopy> = {
       completed: "完了",
       failed: "失敗",
       stopped: "停止済み",
-      unknown: "状態不明",
     },
     counts: {
       "background-task": "バックグラウンドタスク {count} 件",
@@ -170,47 +187,184 @@ type ActivitySource = {
   sessionId: string;
   locale: InteractionLocale;
   capabilities?: SessionActivityCapabilities;
-  live?: Pick<Live, "sessionId" | "activities">;
+  live?: Pick<Live, "sessionId" | "activities" | "subagents">;
 };
 
-type SessionActivitiesProps = ActivitySource & {
-  client: WebClient;
-  onStop?: (activityId: string) => void;
-};
-
-const panelId = (id: string) => `session-activities-${encodeURIComponent(id)}`;
-const triggerId = (id: string) => `${panelId(id)}-trigger`;
-
-function activityProjection({ sessionId, live }: ActivitySource) {
-  return live?.sessionId === sessionId ? live.activities : undefined;
+function activityRows({ sessionId, live, capabilities }: ActivitySource) {
+  if (live?.sessionId !== sessionId || !capabilities) return [];
+  const kinds = capabilities.kinds;
+  const legacy = live.subagents;
+  const rows =
+    live.activities ??
+    (kinds.includes("subagent") && legacy?.sessionId === sessionId && legacy.available !== false
+      ? legacy.agents.map((agent): SessionActivity => ({
+          id: agent.id,
+          kind: "subagent",
+          title: agent.name,
+          status: agent.status,
+          ...(agent.readable && { childId: agent.id }),
+        }))
+      : []);
+  const unique = new Map<string, SessionActivity>();
+  for (const row of rows) {
+    if (kinds.includes(row.kind) && !unique.has(row.id)) unique.set(row.id, row);
+  }
+  return [...unique.values()];
 }
 
-function supportedActivities(
-  projection: ReturnType<typeof activityProjection>,
-  capabilities?: SessionActivityCapabilities,
-) {
-  return (projection ?? []).filter((activity) => capabilities?.kinds.includes(activity.kind));
+type SidebarEntry =
+  | { kind: "subagent"; id: string; childId: string; title: string }
+  | { kind: "output"; artifact: ArtifactEntry };
+
+type ActivitySession = {
+  client: WebClient;
+  access?: Access | null;
+  current?: ConversationSessionSummary;
+  live?: Live;
+  selected: string;
+  locale: InteractionLocale;
+  online?: boolean;
+  modal?: unknown;
+};
+
+const ActivityContext = createContext<{
+  outputs: readonly ArtifactEntry[];
+  selected?: SidebarEntry;
+  select: (entry?: SidebarEntry) => void;
+} | null>(null);
+const noOutputs: readonly ArtifactEntry[] = [];
+
+export function SessionActivitiesProvider({
+  session,
+  children,
+}: {
+  session: ActivitySession;
+  children: ReactNode;
+}) {
+  const { client, access, selected, current, online, modal } = session;
+  const currentSession = current?.id === selected ? current : undefined;
+  const workspaceId = currentSession?.workspace_id;
+  const capabilities = sessionProviderDeclaration(currentSession?.agent)?.activities;
+  const canRead =
+    !!workspaceId && currentSession?.availability === "readable" && access?.status === "approved";
+  const canReadOutputs = canRead && access.device?.files === true;
+  const authority = JSON.stringify([
+    selected,
+    workspaceId,
+    access?.bootId,
+    access?.device?.id,
+    access?.historySearchScope,
+    access?.accountLogin?.bound,
+    access?.accountLogin?.accountId,
+    canRead,
+    canReadOutputs,
+  ]);
+  const scope = useMemo(() => ({ client, authority }), [client, authority]);
+  const [listing, setListing] = useState<{ scope: typeof scope; outputs: ArtifactEntry[] }>();
+  const [selection, setSelection] = useState<{ scope: typeof scope; entry: SidebarEntry }>();
+  const outputs = listing?.scope === scope && canReadOutputs ? listing.outputs : noOutputs;
+
+  useEffect(() => {
+    if (!canReadOutputs || !workspaceId || online === false) return;
+    const lifetime = new AbortController();
+    let flight: AbortController | undefined;
+    let timer: number | undefined;
+    const read = async () => {
+      flight?.abort();
+      const request = (flight = new AbortController());
+      try {
+        const { artifacts } = await readSessionArtifacts(
+          client,
+          workspaceId,
+          selected,
+          AbortSignal.any([lifetime.signal, request.signal]),
+        );
+        if (!request.signal.aborted && !lifetime.signal.aborted)
+          setListing({ scope, outputs: artifacts.filter(({ kind }) => kind === "file") });
+      } catch (error) {
+        if (
+          !lifetime.signal.aborted &&
+          !request.signal.aborted &&
+          error instanceof ApiError &&
+          [401, 403, 404, 409, 410].includes(error.status)
+        )
+          setListing(undefined);
+      }
+    };
+    // Keep the first page warm for artifact-only sessions. Coalesce history notifications.
+    void read();
+    const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
+      if ((id && id !== selected) || !domains.includes("history")) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void read(), 300);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      lifetime.abort();
+      unsubscribe();
+    };
+  }, [canReadOutputs, client, online, scope, selected, workspaceId]);
+
+  const proposed = selection?.scope === scope && canRead && !modal ? selection.entry : undefined;
+  const valid =
+    proposed?.kind === "output"
+      ? canReadOutputs
+      : proposed?.kind === "subagent" &&
+        capabilities?.canOpenSubagentHistory &&
+        activityRows({
+          sessionId: selected,
+          live: session.live,
+          locale: session.locale,
+          capabilities,
+        }).some(
+          (row) =>
+            row.kind === "subagent" && row.id === proposed.id && row.childId === proposed.childId,
+        );
+  const active = valid ? proposed : undefined;
+  useEffect(() => {
+    if (selection && !active) setSelection(undefined);
+  }, [active, selection]);
+  return (
+    <ActivityContext
+      value={{
+        outputs,
+        selected: active,
+        select: (entry) => setSelection(entry ? { scope, entry } : undefined),
+      }}
+    >
+      {children}
+    </ActivityContext>
+  );
+}
+
+export function useSessionActivitySelection() {
+  return useContext(ActivityContext);
 }
 
 export function SessionActivityButton({
   Button,
   className,
   variant = "outline",
+  onStop,
   ...source
 }: ActivitySource & {
   Button: SessionPlatform["components"]["Button"];
   className?: string;
   variant?: "outline" | "ghost";
+  onStop?: (activityId: string) => void;
 }) {
-  const { sessionId, locale, capabilities } = source;
+  const { locale, capabilities } = source;
   const copy = activityCopy[locale];
+  const context = useSessionActivitySelection();
+  const activities = activityRows(source);
+  const outputs = context?.outputs ?? noOutputs;
   const open = useActivityPanelOpen();
-  const disabled = !capabilities?.kinds.length;
-  const expanded = open && !disabled;
-  const focusOnOpen = useRef(false);
-  const active = supportedActivities(activityProjection(source), capabilities).filter(
-    ({ status }) => inProgress.has(status),
-  );
+  const triggerId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const openingRecord = useRef(false);
+  if (!context || (!outputs.length && !activities.length)) return null;
+  const active = activities.filter(({ status }) => inProgress.has(status));
   const first = active[0];
   const group = first && active.every(({ kind }) => kind === first.kind) ? first.kind : "mixed";
   const count = active.length;
@@ -220,111 +374,92 @@ export function SessionActivityButton({
         count.toLocaleString(locale),
       )
     : undefined;
-  useLayoutEffect(() => {
-    if (expanded && focusOnOpen.current) {
-      focusOnOpen.current = false;
-      document.getElementById(panelId(sessionId))?.focus({ preventScroll: true });
-    }
-  }, [expanded, sessionId]);
+  function openRecord(entry: SidebarEntry) {
+    openingRecord.current = true;
+    setActivityPanelOpen(false);
+    context?.select(entry);
+  }
   return (
-    <Button
-      id={triggerId(sessionId)}
-      type="button"
-      variant={expanded ? "secondary" : variant}
-      size="icon"
-      className={className}
-      disabled={disabled}
-      aria-label={copy.label}
-      aria-description={status ? `${copy.active} · ${status}` : undefined}
-      aria-expanded={expanded}
-      aria-controls={expanded ? panelId(sessionId) : undefined}
-      title={copy.label}
-      onClick={(event) => {
-        focusOnOpen.current = !expanded && event.detail === 0;
-        setActivityPanelOpen(!expanded);
+    <Popover.Root
+      modal={false}
+      open={open}
+      triggerId={open ? triggerId : undefined}
+      onOpenChangeComplete={(next) => {
+        if (!next && !openingRecord.current) trigger.current?.focus();
+      }}
+      onOpenChange={(next) => {
+        openingRecord.current = false;
+        setActivityPanelOpen(next);
       }}
     >
-      <span className="relative" aria-hidden="true">
-        <ListTodo className="size-4" />
-        {!!count && (
-          <span className="absolute -right-1 -top-0.5 size-1.5 rounded-full bg-primary-text" />
-        )}
-      </span>
-    </Button>
+      <Popover.Trigger
+        id={triggerId}
+        ref={trigger}
+        render={<Button variant={open ? "secondary" : variant} size="icon" className={className} />}
+        aria-label={copy.label}
+        aria-description={status ? `${copy.active} · ${status}` : undefined}
+        title={copy.label}
+      >
+        <span className="relative" aria-hidden>
+          <ListTodo className="size-4" />
+          {!!count && (
+            <span className="absolute -right-1 -top-0.5 size-1.5 rounded-full bg-primary-text" />
+          )}
+        </span>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          collisionPadding={8}
+          className="z-[90]"
+        >
+          <Popover.Popup
+            ref={popup}
+            aria-label={copy.label}
+            initialFocus={popup}
+            finalFocus={() => (openingRecord.current ? false : trigger.current)}
+            inert={!open}
+            className="flex max-h-[var(--available-height)] w-[22rem] max-w-[var(--available-width)] flex-col rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none transition-[translate,opacity] duration-180 data-[ending-style]:duration-140 data-[starting-style]:translate-x-4 data-[ending-style]:translate-x-4 data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:translate-x-0 motion-reduce:data-[ending-style]:translate-x-0"
+          >
+            <h2 className="shrink-0 px-3 pt-3 pb-1 text-xs font-medium">{copy.label}</h2>
+            <ActivityRows
+              locale={locale}
+              activities={activities}
+              outputs={outputs}
+              capabilities={capabilities}
+              onOpen={openRecord}
+              onStop={onStop}
+            />
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }
 
-const PANEL_EXIT_MS = 140;
-
-export function SessionActivities({ capabilities, ...props }: SessionActivitiesProps) {
-  const open = useActivityPanelOpen() && !!capabilities?.kinds.length;
-  // Stays mounted for the slide-out after it closes.
-  const [leaving, setLeaving] = useState(false);
-  const [wasOpen, setWasOpen] = useState(open);
-  if (wasOpen !== open) {
-    setWasOpen(open);
-    if (!open) setLeaving(true);
-  }
-  useEffect(() => {
-    if (!leaving) return;
-    const timer = window.setTimeout(() => setLeaving(false), PANEL_EXIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [leaving]);
-  if ((!open && !leaving) || !capabilities?.kinds.length) return null;
-  return (
-    <ActivityPanel key={props.sessionId} capabilities={capabilities} closing={!open} {...props} />
-  );
-}
-
-/** Running first, then the newest; each activity once. */
-function orderedActivities(activities: SessionActivity[]) {
-  const unique = [...new Map(activities.map((activity) => [activity.id, activity])).values()];
-  const time = ({ endedAt, startedAt }: SessionActivity) =>
-    Date.parse(endedAt ?? startedAt ?? "") || 0;
-  return unique
-    .map((activity, index) => ({ activity, index }))
-    .sort(
-      (a, b) =>
-        Number(inProgress.has(b.activity.status)) - Number(inProgress.has(a.activity.status)) ||
-        time(b.activity) - time(a.activity) ||
-        a.index - b.index,
-    )
-    .map(({ activity }) => activity);
-}
-
-function ActivityPanel({
-  sessionId,
+function ActivityRows({
   locale,
+  activities,
+  outputs,
   capabilities,
-  live,
-  client,
+  onOpen,
   onStop,
-  closing,
-}: SessionActivitiesProps & { capabilities: SessionActivityCapabilities; closing: boolean }) {
+}: {
+  locale: InteractionLocale;
+  activities: SessionActivity[];
+  outputs: readonly ArtifactEntry[];
+  capabilities?: SessionActivityCapabilities;
+  onOpen: (entry: SidebarEntry) => void;
+  onStop?: (activityId: string) => void;
+}) {
   const copy = activityCopy[locale];
-  const projection = activityProjection({ sessionId, locale, live });
-  const activities = orderedActivities(supportedActivities(projection, capabilities));
-  const [selection, setSelection] = useState<{ id: string; childId: string; client: WebClient }>();
   const [now, setNow] = useState(Date.now);
-  const panel = useRef<HTMLElement>(null);
-  const selectedActivity =
-    capabilities.canOpenSubagentHistory && selection && selection.client === client
-      ? activities.find(
-          ({ id, kind, childId }) =>
-            id === selection.id && kind === "subagent" && childId === selection.childId,
-        )
-      : undefined;
-
-  useEffect(() => {
-    if (!selectedActivity) setSelection(undefined);
-  }, [selectedActivity]);
-
-  const ticking =
-    !selectedActivity &&
-    activities.some(
-      ({ startedAt, endedAt, status }) =>
-        endedAt == null && inProgress.has(status) && Number.isFinite(Date.parse(startedAt ?? "")),
-    );
+  const ticking = activities.some(
+    ({ startedAt, endedAt, status }) =>
+      endedAt == null && inProgress.has(status) && Number.isFinite(Date.parse(startedAt ?? "")),
+  );
   useEffect(() => {
     if (!ticking) return;
     const update = () => setNow(Date.now());
@@ -333,133 +468,103 @@ function ActivityPanel({
     return () => window.clearInterval(timer);
   }, [ticking]);
 
-  // No close button: the trigger again, Esc or a click outside closes it.
-  useEffect(() => {
-    if (closing) return;
-    const close = () => {
-      document.getElementById(triggerId(sessionId))?.focus({ preventScroll: true });
-      setActivityPanelOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    const onPointer = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (
-        target &&
-        !panel.current?.contains(target) &&
-        !document.getElementById(triggerId(sessionId))?.contains(target)
-      )
-        close();
-    };
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("pointerdown", onPointer);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("pointerdown", onPointer);
-    };
-  }, [closing, sessionId]);
-
-  // Nothing to show is not a panel.
-  if (!selectedActivity && !activities.length) return null;
-
+  const rowStyle =
+    "flex min-h-8 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left text-xs outline-none enabled:hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11";
+  const groupLabel = "px-1.5 pt-1 pb-0.5 text-[11px] text-muted-foreground";
   return (
-    <section
-      ref={panel}
-      id={panelId(sessionId)}
-      aria-label={copy.label}
-      tabIndex={-1}
-      data-closing={closing || undefined}
-      className="pointer-events-auto flex max-h-full w-[22rem] max-w-full flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none animate-in fade-in-0 slide-in-from-right-4 duration-180 data-closing:animate-out data-closing:fade-out-0 data-closing:slide-out-to-right-4 data-closing:duration-140 motion-reduce:slide-in-from-right-0 motion-reduce:data-closing:slide-out-to-right-0"
-    >
-      <h2 className="shrink-0 px-3 pt-3 pb-1 text-xs font-medium">{copy.label}</h2>
-      <div className="min-h-0 max-h-[19rem] overflow-y-auto overscroll-contain px-1.5 pb-1.5 [scrollbar-width:thin]">
-        {selectedActivity && selection ? (
-          <SessionActivityHistory
-            key={selection.childId}
-            client={client}
-            sessionId={sessionId}
-            childId={selection.childId}
-            title={selectedActivity.title.trim() || copy.kinds[selectedActivity.kind]}
-            locale={locale}
-            onClose={() => {
-              setSelection(undefined);
-              panel.current?.focus();
-            }}
-          />
-        ) : (
-          <>
-            <p className="px-1.5 pt-1 pb-0.5 text-[11px] text-muted-foreground">
-              {copy.kinds.subagent}
-            </p>
-            <ul>
-              {activities.map((activity) => {
-                const { childId } = activity;
-                const title =
-                  activity.event === "terminal-auto-adopted"
-                    ? copy.terminalAutoAdopted
-                    : activity.title.trim() || copy.kinds[activity.kind];
-                const running = inProgress.has(activity.status);
-                const elapsed = activityDuration(activity, now, locale);
-                const stopEnabled =
-                  capabilities.canStopIndividually &&
-                  running &&
-                  activity.actions?.stop?.available === true &&
-                  !!onStop;
-                const opens =
-                  capabilities.canOpenSubagentHistory && activity.kind === "subagent" && !!childId;
-                const Icon = activity.kind === "subagent" ? Bot : SquareTerminal;
-                // Without evidence the host reports unknown: no word rather than "Unknown".
-                const status =
-                  activity.status === "unknown" ? undefined : copy.status[activity.status];
-                return (
-                  <li key={activity.id} className="group relative flex min-w-0 items-center">
+    <div className="min-h-0 max-h-[19rem] space-y-2 overflow-y-auto overscroll-contain px-1.5 pb-1.5 [scrollbar-width:thin]">
+      {!!outputs.length && (
+        <section aria-label={copy.output}>
+          <h3 className={groupLabel}>{copy.output}</h3>
+          <ul>
+            {outputs.map((artifact) => (
+              <li key={artifact.id}>
+                <button
+                  type="button"
+                  className={rowStyle}
+                  onClick={() => onOpen({ kind: "output", artifact })}
+                >
+                  <File className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="min-w-0 flex-1 truncate" title={artifact.name}>
+                    {artifact.name}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {!!activities.length && (
+        <section aria-label={copy.kinds.subagent}>
+          <h3 className={groupLabel}>{copy.kinds.subagent}</h3>
+          <ul>
+            {[
+              ...activities.filter(({ kind }) => kind === "subagent"),
+              ...activities.filter(({ kind }) => kind !== "subagent"),
+            ].map((activity) => {
+              const { childId } = activity;
+              const title =
+                activity.event === "terminal-auto-adopted"
+                  ? copy.terminalAutoAdopted
+                  : activity.title.trim() || copy.kinds[activity.kind];
+              const running = inProgress.has(activity.status);
+              const elapsed = activityDuration(activity, now, locale);
+              const stopEnabled =
+                capabilities?.canStopIndividually &&
+                running &&
+                activity.actions?.stop?.available === true &&
+                !!onStop;
+              const opens =
+                capabilities?.canOpenSubagentHistory && activity.kind === "subagent" && !!childId;
+              const Icon = activity.kind === "subagent" ? Bot : SquareTerminal;
+              const status =
+                activity.status === "unknown" ? undefined : copy.status[activity.status];
+              return (
+                <li key={activity.id} className="group relative flex min-w-0 items-center">
+                  <button
+                    type="button"
+                    disabled={!opens}
+                    aria-label={opens ? `${copy.history} · ${title}` : undefined}
+                    className={rowStyle}
+                    onClick={() =>
+                      childId && onOpen({ kind: "subagent", id: activity.id, childId, title })
+                    }
+                  >
+                    <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate" title={title}>
+                      {title}
+                    </span>
+                    <span
+                      className={`flex shrink-0 items-center gap-1.5 text-muted-foreground tabular-nums ${stopEnabled ? "group-hover:invisible group-focus-within:invisible" : ""}`}
+                    >
+                      {elapsed && <span>{elapsed}</span>}
+                      {running ? (
+                        <LoaderCircle
+                          className="size-3.5 animate-spin motion-reduce:animate-none"
+                          aria-label={status}
+                        />
+                      ) : (
+                        status && <span>{status}</span>
+                      )}
+                    </span>
+                  </button>
+                  {stopEnabled && (
                     <button
                       type="button"
-                      disabled={!opens}
-                      aria-label={opens ? `${copy.history} · ${title}` : undefined}
-                      className="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 text-left text-xs outline-none enabled:hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default pointer-coarse:min-h-11"
-                      onClick={() => childId && setSelection({ id: activity.id, childId, client })}
+                      aria-label={`${copy.stop} · ${title}`}
+                      title={copy.stop}
+                      className="absolute right-1.5 grid size-6 place-items-center rounded-md text-muted-foreground opacity-0 outline-none hover:bg-background hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
+                      onClick={() => onStop?.(activity.id)}
                     >
-                      <Icon
-                        className="size-3.5 shrink-0 text-muted-foreground"
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 flex-1 truncate" title={title}>
-                        {title}
-                      </span>
-                      <span
-                        className={`flex shrink-0 items-center gap-1.5 text-muted-foreground tabular-nums ${stopEnabled ? "group-hover:invisible group-focus-within:invisible" : ""}`}
-                      >
-                        {elapsed && <span>{elapsed}</span>}
-                        {running ? (
-                          <LoaderCircle
-                            className="size-3.5 animate-spin motion-reduce:animate-none"
-                            aria-label={status}
-                          />
-                        ) : (
-                          status && <span>{status}</span>
-                        )}
-                      </span>
+                      <Square className="size-3 fill-current" aria-hidden />
                     </button>
-                    {stopEnabled && (
-                      <button
-                        type="button"
-                        aria-label={`${copy.stop} · ${title}`}
-                        title={copy.stop}
-                        className="absolute right-1.5 grid size-6 place-items-center rounded-md text-muted-foreground opacity-0 outline-none hover:bg-background hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
-                        onClick={() => onStop?.(activity.id)}
-                      >
-                        <Square className="size-3 fill-current" aria-hidden="true" />
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        )}
-      </div>
-    </section>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+    </div>
   );
 }

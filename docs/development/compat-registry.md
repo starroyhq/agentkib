@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/session-ui/src/session-activities.tsx` | `legacy` | 同一父会话完整快照省略 activities 时，展示旧子代理目录；显式空数组清空。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyField` | 旧宿主快照仅给子代理目录时，同一父会话仍可读取。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/test/remote-contract.test.ts` | `legacyField` | 锁定旧字段的契约名称。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |
 | `packages/runtime-protocol/test/remote-contract.test.ts` | `legacyWithActivities` | 已有活动数组的旧宿主优先使用该数组。 | 支持旧活动投影的宿主。 | 最低支持宿主都提供当前活动投影后移除。 |

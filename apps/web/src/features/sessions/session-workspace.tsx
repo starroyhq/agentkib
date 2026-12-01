@@ -6,6 +6,7 @@ import {
   PendingCenter,
   requestReadStateRefresh,
   SessionActivityButton,
+  SessionActivitiesProvider,
   SessionHeaderStatus,
   subscribeSessionForegroundRefresh,
 } from "@agentkib/session-ui";
@@ -165,7 +166,7 @@ function WorkspaceShell() {
     session.current?.id === selected
       ? sessionProviderDeclaration(session.current.agent)?.activities
       : undefined;
-  return (
+  const content = (
     <SessionPanelsContext
       value={{
         filesOpen: filesOpen && !session.modal,
@@ -524,6 +525,7 @@ function WorkspaceShell() {
       </Dialog>
     </SessionPanelsContext>
   );
+  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
 }
 
 function NewSessionDialogComposer({ disabled, close }: { disabled: boolean; close: () => void }) {

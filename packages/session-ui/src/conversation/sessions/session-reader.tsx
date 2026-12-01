@@ -2,16 +2,15 @@ import { sessionMessageLimit } from "@agentkib/web-client";
 import {
   isLiveSessionAgent,
   sessionProviderCapabilities,
-  sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
   type SessionAction,
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
 import { useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
-import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
+import type { SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
-import { SessionActivities } from "../../session-activities";
+import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
@@ -307,12 +306,11 @@ export function SessionReader({
   return (
     <ArtifactWorkspace
       browser={
-        <SessionArtifactBrowser
+        <SessionActivitySidebar
           session={session}
           key={selected}
           open={panels?.filesOpen ?? false}
           onOpenChange={(open) => panels?.setFilesOpen(open)}
-          showTrigger={false}
         />
       }
     >
@@ -354,18 +352,6 @@ export function SessionReader({
             key={`operations-${selected}`}
             open={panels?.actionsOpen ?? false}
             onOpenChange={(open) => panels?.setActionsOpen(open)}
-          />
-        }
-        activityPanel={
-          <SessionActivities
-            sessionId={selected}
-            locale={locale}
-            capabilities={
-              sessionProviderDeclaration(current?.id === selected ? current.agent : undefined)
-                ?.activities
-            }
-            live={selectedLive}
-            client={client}
           />
         }
         statusBar={

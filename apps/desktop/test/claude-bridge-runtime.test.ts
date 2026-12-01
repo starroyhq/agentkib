@@ -2153,10 +2153,23 @@ describe.skipIf(process.platform !== "darwin")(
       { sourceKind: "bound terminal", recordedMode: null, launchMode: "default" },
       { sourceKind: "unbound terminal", recordedMode: "acceptEdits", launchMode: "acceptEdits" },
       { sourceKind: "unbound terminal", recordedMode: null, launchMode: "default" },
+      {
+        sourceKind: "unbound terminal",
+        recordedMode: "acceptEdits",
+        launchMode: "acceptEdits",
+        staged: "model",
+      },
+      {
+        sourceKind: "unbound terminal",
+        recordedMode: "acceptEdits",
+        launchMode: "plan",
+        staged: "plan",
+      },
+      { sourceKind: "unbound terminal", recordedMode: "plan", launchMode: "plan", staged: "auto" },
       { sourceKind: "fresh managed", recordedMode: null, launchMode: null },
       { sourceKind: "idle managed", recordedMode: null, launchMode: null },
     ] as const)(
-      "assigns and sends the first Worker task without opening $sourceKind (permission: $recordedMode, long tail: $longTail)",
+      "assigns and sends the first Worker task without opening $sourceKind (permission: $recordedMode, long tail: $longTail, staged: $staged)",
       async ({ sourceKind, recordedMode, launchMode, ...options }) => {
         const cli = installScriptedCli("ak-claude-idle-worker-assignment-");
         cli.setPlan({ lifecycle: true });
@@ -2289,7 +2302,32 @@ describe.skipIf(process.platform !== "darwin")(
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
           );
-          if (sourceKind === "unbound terminal" && recordedMode === "acceptEdits") {
+          const staged = "staged" in options ? options.staged : undefined;
+          const host = new ClaudeHostStateStore(join(directory, "data"), bootId);
+          if (staged === "model") {
+            const updated = await client.callTool({
+              name: "worker_settings",
+              arguments: { worker: "worker-1", modelId: "fixture-model", reasoningEffort: "high" },
+            });
+            expect(JSON.parse(updated.content[0].text)).toMatchObject({ accepted: true });
+          } else if (staged === "plan") {
+            const current = await manage<LiveState>("live", { sessionId: worker.sessionId });
+            expect(
+              await manage("settings", {
+                sessionId: worker.sessionId,
+                requestId: randomUUID(),
+                runtimeBootId: current.runtimeBootId,
+                expectedRevision: current.revision,
+                experimentalEnabled: true,
+                permissionMode: "plan",
+              }),
+            ).toMatchObject({ accepted: true });
+          } else if (staged === "auto") {
+            host.update(worker.sessionId, (state) => {
+              state.settings.permissionMode = "auto";
+            });
+          }
+          if (!staged && sourceKind === "unbound terminal" && recordedMode === "acceptEdits") {
             const readingList = new AsyncLocalStorage<boolean>();
             const call = OrchestrationService.prototype.call;
             const endpoint = vi
@@ -2363,10 +2401,21 @@ describe.skipIf(process.platform !== "darwin")(
               .frames()
               .find((frame) => frame.args?.includes(`--resume=${worker.sourceSessionId}`))?.args;
             expect(args).toEqual(expect.arrayContaining(["--permission-mode", launchMode]));
-            expect(args).not.toContain("--model");
-            expect(args).not.toContain("--effort");
-            const host = new ClaudeHostStateStore(join(directory, "data"), bootId);
-            expect(host.read(worker.sessionId).settings).toEqual({ permissionMode: launchMode });
+            const settings = host.read(worker.sessionId).settings;
+            if (staged === "model") {
+              expect(args).toEqual(
+                expect.arrayContaining(["--model", "fixture-model", "--effort", "high"]),
+              );
+              expect(settings).toEqual({
+                model: "fixture-model",
+                effort: "high",
+                permissionMode: launchMode,
+              });
+            } else {
+              expect(args).not.toContain("--model");
+              expect(args).not.toContain("--effort");
+              expect(settings).toEqual({ permissionMode: launchMode });
+            }
           }
         } finally {
           await client.close();

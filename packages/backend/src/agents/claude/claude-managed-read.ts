@@ -115,6 +115,7 @@ import {
 } from "./claude-reconciliation-state";
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import {
+  applyUnboundWorkerPermission,
   currentClaudeHandoverSource,
   proveClaudeHandoverSettings,
   prepareClaudeTerminalSend,
@@ -3596,8 +3597,10 @@ export class ClaudeManagedReadOwner {
       source: () => this.continuation.terminalHandover?.source(record.id),
       settingsProof: (source, worker) =>
         this.#terminalHandoverSettingsProof(source, undefined, worker),
-      installUnbound: (settings) => {
-        this.#hostState.importTerminalHandover(record.id, settings, [], undefined);
+      installUnbound: (mode) => {
+        this.#hostState.update(record.id, (state) =>
+          applyUnboundWorkerPermission(state.settings, mode),
+        );
         this.#save(record, true);
       },
       prepareBound: (source, settings, bridge) =>

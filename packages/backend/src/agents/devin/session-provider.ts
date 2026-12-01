@@ -48,7 +48,7 @@ import {
   type UsageLimit,
   type UsageLimitHit,
 } from "../../usage-limit";
-import { DevinRoleLogin } from "./devin-role-login";
+import { DevinRoleReadiness } from "./devin-role-readiness";
 import { devinExecutable } from "./devin-executable";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
@@ -348,13 +348,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       lexicalPathIdentity(workspace) === lexicalPathIdentity(record.runner.workspace);
     return { agent: this.agent, workspace_id: sameRoot ? record.workspaceId : null };
   }
-  #roleLogin = new DevinRoleLogin();
+  #roleReadiness = new DevinRoleReadiness();
 
   projectAgentRefusal(sessionId: string) {
-    const row = this.host.store.sessions.get(sessionId);
-    return row?.agent === this.agent && !row.archived && row.availability === "readable"
-      ? this.#roleLogin.refusal(this.host.environment)
-      : REMOTE_ERROR_CODES.workerNotControllable;
+    return this.#roleReadiness.refusal(this.host, sessionId, this.#runners.get(sessionId)?.runner);
   }
   #savedSettings: DevinSessionSettings | undefined;
   /**

@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,7 +24,9 @@ import {
   type HomeSession,
 } from "@agentkib/session-catalog";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-prompt-attachments";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -1493,9 +1496,16 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
 });
 
 describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
-  function project(f: ReturnType<typeof fixture>) {
+  function project(f: ReturnType<typeof fixture>, providerEligibility = false) {
     const lead = "fixture-lead";
     const reports: string[] = [];
+    const session = (id: string) =>
+      id === f.id ? { agent: "devin" as const, workspaceId: "workspace", title: null } : null;
+    const roles = projectAgentRoleAdapters({
+      session,
+      web: async (read) => await read(f.web),
+      antigravityEnabled: false,
+    });
     const orchestration = new OrchestrationService(
       f.root,
       "fixture-boot",
@@ -1504,8 +1514,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         live: () => f.live(),
         events: async (_sessionId, limit) => f.history.slice(-limit),
         endedTurns: (id) => f.web.devinEndedTurns(id),
-        session: (id) =>
-          id === f.id ? { agent: "devin", workspaceId: "workspace", title: null } : null,
+        session,
+        ...(providerEligibility && {
+          projectAgentRole: (id, role, live) =>
+            id === lead ? Promise.resolve({ executionSide: "agentkib" }) : roles(id, role, live),
+        }),
         managed: async () => true,
         workspaces: () => [{ id: "workspace", name: "Fixture" }],
       },
@@ -1519,6 +1532,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     return {
       orchestration,
       reports,
+      options: () => orchestration.assignmentOptions(lead, "workspace", [f.id]),
       assign: () =>
         orchestration.assignWorkers({
           sessionId: lead,
@@ -1530,6 +1544,60 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         JSON.parse((await orchestration.call(lead, name, input)).text),
     };
   }
+
+  it.each(["indexed hint", "cold index"])(
+    "disables assignment until an external Devin writer exits (%s)",
+    async (source) => {
+      const f = fixture();
+      const { options, assign } = project(f, true);
+      const login = vi.spyOn(DevinRoleLogin.prototype, "refusal").mockResolvedValue(undefined);
+      const resolve = vi.mocked(f.readers.resolve);
+      resolve.mockRejectedValue(new Error("assignment must not open Devin history"));
+      if (source === "cold index")
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const fake = path.join(f.root, "Devin Desktop");
+      copyFileSync("/bin/sleep", fake);
+      chmodSync(fake, 0o755);
+      const writer = spawn(fake, ["30"], { stdio: "ignore" });
+      const exited = once(writer, "exit");
+      try {
+        await once(writer, "spawn");
+        const locks = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli", "session_locks");
+        mkdirSync(locks, { recursive: true });
+        const marker = path.join(locks, "brisk-otter.lock");
+        writeFileSync(marker, String(writer.pid));
+        await expect(options()).resolves.toMatchObject({
+          candidates: [
+            {
+              sessionId: f.id,
+              reason: "session-open-elsewhere",
+              eligibility: {
+                executionSide: "external",
+                availability: { available: false, reason: "session-open-elsewhere" },
+                actions: { send: false },
+              },
+            },
+          ],
+        });
+        await expect(assign()).rejects.toThrow("session-open-elsewhere");
+        expect(login).not.toHaveBeenCalled();
+        writer.kill();
+        await exited;
+        expect(existsSync(marker)).toBe(true);
+        await expect(options()).resolves.toMatchObject({
+          candidates: [{ sessionId: f.id, reason: null }],
+        });
+        await expect(assign()).resolves.toMatchObject({ designated: true });
+        expect(login).toHaveBeenCalledTimes(2);
+        expect(resolve).not.toHaveBeenCalled();
+        expect(f.log("initialize.log")).toBe("");
+        expect(f.log("prompts.log")).toBe("");
+      } finally {
+        if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+        await exited;
+      }
+    },
+  );
 
   function recordAnswer(f: ReturnType<typeof fixture>, prompt: string, reply: string) {
     const turnId = `worker-${f.history.length}`;

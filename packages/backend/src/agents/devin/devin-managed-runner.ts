@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
@@ -12,7 +12,7 @@ import {
 import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
-import { devinSessionDatabase } from "./devin-sessions";
+import { devinSessionHome } from "./devin-sessions";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
@@ -148,6 +148,21 @@ export function devinRunFailure(output: string, code: number | null): string {
   return code === null ? "devin-run-stopped" : "devin-run-failed";
 }
 
+function devinSessionLockDirectory(environment: NodeJS.ProcessEnv): string {
+  return path.join(devinSessionHome(environment), "session_locks");
+}
+
+export async function devinSessionLockIds(environment: NodeJS.ProcessEnv): Promise<string[]> {
+  const names = await readdir(devinSessionLockDirectory(environment)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  });
+  return names
+    .filter((name) => name.endsWith(".lock"))
+    .map((name) => name.slice(0, -".lock".length))
+    .filter((id) => NATIVE_ID.test(id));
+}
+
 /**
  * Whether another live Devin process holds the session. Devin keeps one lock file per session
  * with its holder's PID and leaves it behind, so the PID must still be a running Devin.
@@ -158,11 +173,7 @@ export async function devinSessionLockedElsewhere(
   ownPid?: number,
 ): Promise<boolean> {
   if (!NATIVE_ID.test(nativeId)) return false;
-  const file = path.join(
-    path.dirname(devinSessionDatabase(environment)),
-    "session_locks",
-    `${nativeId}.lock`,
-  );
+  const file = path.join(devinSessionLockDirectory(environment), `${nativeId}.lock`);
   const text = await readFile(file, "utf8").then(
     (value) => value.trim(),
     () => "",

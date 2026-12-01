@@ -37,9 +37,7 @@ export type ProjectAgentCopy = {
   removeWorker: string;
   removeConfirm: (name: string) => string;
   reported: (time: string) => string;
-  toolsReady: string;
   toolsNotReady: string;
-  toolsUnknown: string;
   executionTerminal: string;
   executionExternal: string;
   roleEdit: string;
@@ -100,9 +98,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `移出 ${name}？它的会话保留为普通会话，不再向项目 Agent 汇报，也不再占名额。`,
     reported: (time) => `${time} 汇报`,
-    toolsReady: "工具已就绪",
     toolsNotReady: "工具未就绪",
-    toolsUnknown: "工具待确认",
     executionTerminal: "终端",
     executionExternal: "外部",
     roleEdit: "职责",
@@ -185,9 +181,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `移出 ${name}？它的對話保留為一般對話，不再向專案 Agent 回報，也不再佔名額。`,
     reported: (time) => `${time} 回報`,
-    toolsReady: "工具已就緒",
     toolsNotReady: "工具未就緒",
-    toolsUnknown: "工具待確認",
     executionTerminal: "終端",
     executionExternal: "外部",
     roleEdit: "職責",
@@ -272,9 +266,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `${name} を外しますか？会話は通常の会話として残り、プロジェクト Agent に報告しなくなります。枠も空きます。`,
     reported: (time) => `${time}に報告`,
-    toolsReady: "ツール準備完了",
     toolsNotReady: "ツール未準備",
-    toolsUnknown: "ツール未確認",
     executionTerminal: "ターミナル",
     executionExternal: "外部",
     roleEdit: "役割",
@@ -358,9 +350,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `Remove ${name} from this Project Agent? Its session stays as an ordinary session, it no longer reports here, and its place is free.`,
     reported: (time) => `reported ${time}`,
-    toolsReady: "Tools ready",
     toolsNotReady: "Tools not ready",
-    toolsUnknown: "Tools unconfirmed",
     executionTerminal: "Terminal",
     executionExternal: "External",
     roleEdit: "Role",

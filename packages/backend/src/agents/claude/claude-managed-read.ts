@@ -2254,10 +2254,7 @@ export class ClaudeManagedReadOwner {
       const catalog = runner.optionsSnapshot;
       nextSettings = verifyClaudeCatalogSelection(nextSettings, catalog);
       const model = nextSettings.model ?? catalog.settings.model;
-      const requested =
-        value.model !== undefined || (nextSettings.model && !state.settings.model)
-          ? { ...value, model: nextSettings.model }
-          : value;
+      const requested = value.model === undefined ? value : { ...value, model: nextSettings.model };
       if (
         nextSettings.permissionMode === "auto" &&
         (value.permissionMode === "auto" || value.model !== undefined) &&
@@ -2380,9 +2377,11 @@ export class ClaudeManagedReadOwner {
             commitClaudeSettings(host, nextSettings!, live.turnId, value.resetDefaults);
             return {
               settings: host.settings,
-              ...(stageSettings
-                ? { appliesTo: "next-turn", revision: Number(live.revision) + 1 }
-                : {}),
+              ...(stageSettings && { appliesTo: "next-turn" }),
+              ...(stageSettings &&
+                value.resetDefaults !== true && {
+                  revision: settingsRunner.snapshot().revision + host.revision + 1,
+                }),
             };
           case "rename": {
             if (localRename) host.localTitle = renamedTitle!;
@@ -6847,7 +6846,11 @@ export class ClaudeManagedReadOwner {
       // compares only the host baseline captured before the asynchronous catalog read.
       if (host.revision !== state.revision) throw new Error("stale-Claude-revision");
       commitClaudeSettings(host, next, live.turnId, value.resetDefaults);
-      return { settings: next, appliesTo: "next-turn", revision: expectedRevision + 1 };
+      return {
+        settings: next,
+        appliesTo: "next-turn",
+        ...(value.resetDefaults !== true && { revision: expectedRevision + 1 }),
+      };
     });
     // A retired runner retains its original launch overrides. Discard that inactive
     // configuration so the next send constructs a runner from the saved host settings.

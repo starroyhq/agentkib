@@ -1,4 +1,8 @@
-import { CLAUDE_COMMAND_REFUSALS, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  CLAUDE_COMMAND_REFUSALS,
+  claudeInputUsesSlashCommand,
+  parseRemoteErrorCode,
+} from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import {
   controlReceiptFingerprint,
@@ -50,6 +54,7 @@ export function claudeAcceptedReceipt(
   runtimeBootId: string,
   publicInputHash?: string,
   live?: Record<string, unknown>,
+  input?: unknown,
 ) {
   return {
     accepted: true,
@@ -58,6 +63,7 @@ export function claudeAcceptedReceipt(
     sessionId,
     runtimeBootId,
     controlOutcome: "accepted",
+    ...(claudeInputUsesSlashCommand(input) ? { nativeMessageId: null } : {}),
     ...(publicInputHash ? { publicInputHash } : {}),
     ...(live ? { live } : {}),
   };

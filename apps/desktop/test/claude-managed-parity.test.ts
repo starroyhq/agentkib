@@ -143,7 +143,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
   if(frame.request.subtype==='get_settings' && autoHandover) {
    const model = (!resumed && autoHandover.preflightModel) || 'fixture-model';
-   send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{applied:{model}}}});
+   send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{applied:{model,effort:'medium'}}}});
    return;
   }
   setTimeout(()=>send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:
@@ -1076,6 +1076,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ]);
       expect(f.bridge.requestTerminalExit).not.toHaveBeenCalled();
       expect(f.bridge.finishTerminalHandover).toHaveBeenCalledOnce();
+      expect(await f.owner.settingsState(f.id)).toMatchObject({
+        current: { model: "fixture-model", effort: "medium", permissionMode: "auto" },
+      });
       const state = new ClaudeHostStateStore(f.root, f.owner.bootId).read(f.id);
       expect(state).toMatchObject({
         settings: { model: "fixture-model", permissionMode: "auto" },
@@ -1658,6 +1661,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         writable: { model: { available: true }, effort: { available: true } },
       });
       expect(f.frames()).toEqual(before);
+    });
+
+    it("stages effort for the verified handover model despite an old settings receipt", async () => {
+      const f = fixture("2.1.332", 0, "inherited-plan");
+      const { sessionId } = await create(f.owner);
+      await start(f.owner, sessionId);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      host.update(sessionId, (state) => {
+        state.nativeHandoverModel = {
+          generation: 1,
+          evidence: { turnId: randomUUID(), model: "fixture-model" },
+        };
+      });
+      const oldRequestId = randomUUID();
+      const deviceId = "browser-device-b";
+      claimManagedCommand(f.root, oldRequestId, sessionId, "old settings", deviceId, {
+        operation: "settings",
+        executionMode: "claude-managed",
+      });
+      dispatchManagedCommand(f.root, oldRequestId);
+      const frames = f.frames();
+
+      expect(await f.owner.settingsState(sessionId)).toMatchObject({
+        current: { model: "fixture-model" },
+        writable: { effort: { available: true } },
+      });
+      expect(await control(f.owner, sessionId, "settings", { effort: "high" })).toMatchObject({
+        accepted: true,
+        appliesTo: "next-turn",
+        settings: { model: "fixture-model", effort: "high" },
+      });
+      expect(f.frames()).toEqual(frames);
+      expect(readControlReceipt(f.root, { requestId: oldRequestId, deviceId })).toMatchObject({
+        status: "unknown",
+      });
+      await start(f.owner, sessionId);
+      const launch = f
+        .frames()
+        .filter(({ args }) => args)
+        .at(-1)!.args;
+      expect(launch).toEqual(
+        expect.arrayContaining(["--model", "fixture-model", "--effort", "high"]),
+      );
     });
 
     it.each(["retired", "restarted"])(

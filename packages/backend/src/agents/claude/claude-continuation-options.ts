@@ -1,3 +1,4 @@
+import type { ClaudePermissionMode } from "@agentkib/runtime-protocol";
 import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
@@ -40,7 +41,6 @@ export type TerminalHandoverBridge = Pick<
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
 >;
-export type StagedTerminalAdoption = {
-  bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>;
-  bindingId: string;
-};
+export type StagedTerminalAdoption =
+  | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
+  | { version: string; permissionMode: ClaudePermissionMode };

@@ -3291,15 +3291,16 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
-    it("reports a disconnected Claude terminal only when its owner was observed", async () => {
-      const terminal = vi.fn(async () => false);
+    it("uses the provider send refusal for an idle Claude Worker candidate", async () => {
+      const idleSendRefusal = vi.fn<() => Promise<string | null>>(async () => null);
       const roles = projectAgentRoleAdapters({
         session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
         claude: {
           managedWorkspace: () => null,
-          hasRunningNativeTerminal: terminal,
+          hasRunningNativeTerminal: async () => false,
+          idleSendRefusal,
           projectAgentToolsReady: () => null,
-          projectAgentControlRefusal: () => undefined,
+          projectAgentControlRefusal: async () => undefined,
           externalTurn: () => undefined,
         },
         web: () => {
@@ -3307,14 +3308,11 @@ describe("orchestration service", () => {
         },
         antigravityEnabled: false,
       });
-      expect(await roles("native-history", "worker")).toMatchObject({
+      expect(await roles("native-history", "worker")).toEqual({ executionSide: null });
+      idleSendRefusal.mockResolvedValue("claude-owner-busy");
+      expect(await roles("native-history", "worker")).toEqual({
         executionSide: null,
-        reason: "worker-not-controllable",
-      });
-      terminal.mockResolvedValue(true);
-      expect(await roles("native-history", "worker")).toMatchObject({
-        executionSide: "terminal",
-        reason: "worker-terminal-disconnected",
+        reason: "claude-owner-busy",
       });
     });
 

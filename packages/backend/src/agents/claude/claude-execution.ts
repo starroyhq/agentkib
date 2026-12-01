@@ -1,5 +1,6 @@
 import type { ClaudeBridge } from "./claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
+import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { UnknownManagedCommands } from "../../managed-ledger";
 import type { ClaudeHostWork } from "./claude-host-state";
@@ -105,6 +106,68 @@ export function settledClaudeSnapshot(snapshot: Record<string, unknown>, turnId:
     apiRetry: null,
     revision: Number(snapshot.revision ?? 0) + 1,
   };
+}
+
+export function claudeLiveOwner(
+  record: ClaudeRecord,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  starting: boolean,
+) {
+  return {
+    record,
+    runner,
+    starting,
+    pid: runner?.hasWorker ? runner.processId : null,
+    startupPending: runner?.startupPending === true,
+  };
+}
+
+export function sameClaudeLiveOwner(
+  previous: ReturnType<typeof claudeLiveOwner>,
+  current: ReturnType<typeof claudeLiveOwner>,
+) {
+  const { record: before } = previous;
+  const { record: after } = current;
+  return (
+    before.createdAt === after.createdAt &&
+    before.nativeId === after.nativeId &&
+    before.home === after.home &&
+    before.workspaceId === after.workspaceId &&
+    before.workspace === after.workspace &&
+    before.released === after.released &&
+    previous.runner === current.runner &&
+    previous.pid === current.pid &&
+    previous.startupPending === current.startupPending &&
+    previous.starting === current.starting
+  );
+}
+
+export function claudeManagedLiveSnapshot(
+  record: Pick<ClaudeRecord, "snapshot" | "released">,
+  hasWorker: boolean,
+  unconfirmed: boolean,
+  cleanupUnconfirmed: boolean,
+): Record<string, unknown> {
+  const { snapshot, released } = record;
+  if (unconfirmed || cleanupUnconfirmed)
+    return {
+      ...snapshot,
+      status: "outcome-unknown",
+      sendEnabled: false,
+      stopEnabled: false,
+      approvals: [],
+      questions: [],
+      streamText: "",
+      // A pending command takes precedence over a process cleanup diagnostic.
+      reason: unconfirmed ? "control-outcome-unconfirmed" : snapshot.reason,
+    };
+  const live =
+    !hasWorker && snapshot.status !== "idle"
+      ? { ...settledClaudeSnapshot(snapshot, null), revision: snapshot.revision }
+      : { ...snapshot };
+  if (released && live.status !== "outcome-unknown")
+    return { ...live, status: "idle", reason: null, sendEnabled: true };
+  return live;
 }
 
 /** A retained credential lets Claude reconnect. Only a lease or an unsettled bridge command

@@ -177,6 +177,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
       source = this.executionSource(sessionId);
     }
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    const refusal =
+      source === null
+        ? await this.managed.idleSendRefusal(sessionId, { freshOwnership: intent === "send" })
+        : null;
     const live = (await this.native({
       operation: "live",
       sessionId,
@@ -186,16 +190,8 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     // Its revision and operation flags must come from the new bridge lease.
     source = this.executionSource(sessionId);
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
-    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
-      return {
-        ...live,
-        workerTerminalDisconnected: true,
-        reason:
-          live.reason ||
-          this.#openedWorkerRefusal(sessionId) ||
-          REMOTE_ERROR_CODES.workerTerminalDisconnected,
-        sendEnabled: false,
-      };
+    if (source === null && refusal)
+      return { ...live, workerTerminalDisconnected: true, reason: refusal, sendEnabled: false };
     return live;
   }
 

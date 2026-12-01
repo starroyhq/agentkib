@@ -167,7 +167,8 @@ export function SessionUnavailableSlot({
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
   const usageLimitPause =
-    !schedule?.requiresReconcile &&
+    schedule?.reason === "usage-limit" &&
+    !schedule.requiresReconcile &&
     selectedLive?.status === "idle" &&
     selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =

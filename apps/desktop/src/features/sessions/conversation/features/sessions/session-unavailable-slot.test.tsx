@@ -207,7 +207,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     ).toEqual(newer);
   });
 
-  it("shows paused host queue with Resume action, enforces U16 dimming, and yields to scheduled usage limits", async () => {
+  it("keeps manual queue recovery visible alongside scheduled quota continuation", async () => {
     const runSessionAction = vi.fn(async () => ({ accepted: true }));
     const schedule = { paused: true, reason: "user-paused", revision: 4 };
 
@@ -259,7 +259,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(disabledResume).toBeDisabled();
     expect(disabledResume).not.toHaveAttribute("title");
 
-    // Usage limit with scheduled auto-continue takes precedence over queue-paused bar.
+    // A quota continuation does not clear a user pause.
     view.rerender(
       <SessionUnavailableSlot
         hasPendingQueue
@@ -289,7 +289,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
   });
 
   it("shows Follow unavailable in Slot B and disables send and stop on codex-desktop-ipc-unavailable", async () => {
@@ -751,12 +752,14 @@ describe("SessionUnavailableSlot (Slot B)", () => {
   });
 
   it.each([
-    { scheduled: true, requiresReconcile: false },
-    { scheduled: true, requiresReconcile: true },
-    { scheduled: false, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: true, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: true, requiresReconcile: true },
+    { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: true },
+    { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: false, requiresReconcile: false },
   ])(
-    "shows queue recovery when needed during a quota pause ($scheduled, $requiresReconcile)",
-    async ({ scheduled, requiresReconcile }) => {
+    "shows queue recovery when needed during a quota wait ($reason, $scheduled, $requiresReconcile)",
+    async ({ reason, scheduled, requiresReconcile }) => {
       const runSessionAction = vi.fn(async () => ({ resumed: true }));
       render(
         <SessionUnavailableSlot
@@ -767,7 +770,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
             status: "idle",
             schedule: {
               paused: true,
-              reason: "usage-limit",
+              reason,
               revision: 3,
               ...(requiresReconcile ? { requiresReconcile: true } : {}),
             },
@@ -792,7 +795,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      if (scheduled && !requiresReconcile) {
+      if (reason === "usage-limit" && scheduled && !requiresReconcile) {
         expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
         return;
       }

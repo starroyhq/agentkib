@@ -1,5 +1,13 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import { ReadStateLedger, type ReadCheckpoint } from "./read-state-ledger";
 import { jsonTimestamp } from "./session-history";
@@ -155,12 +163,17 @@ export function historyReadResult(
   };
 }
 
+export function readStateFileVersion(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.birthtimeNs, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
 /** At most one bounded slice per call. Cursor and markers survive process restarts. */
 export function observeReadHistory(
   ledger: ReadStateLedger,
   key: string,
   provider: "codex" | "claude-code",
   file: string,
+  expectedVersion?: string,
 ): { changed: boolean; complete: boolean } {
   const metadata = lstatSync(file);
   if (!metadata.isFile() || metadata.isSymbolicLink())
@@ -168,6 +181,11 @@ export function observeReadHistory(
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fstatSync(fd);
+    if (
+      expectedVersion &&
+      readStateFileVersion(fstatSync(fd, { bigint: true })) !== expectedVersion
+    )
+      throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     if (!stat.isFile() || stat.dev !== metadata.dev || stat.ino !== metadata.ino)
       throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
     const saved = ledger.checkpoint(key),

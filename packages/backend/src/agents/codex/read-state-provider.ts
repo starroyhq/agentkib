@@ -2,7 +2,6 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedRecord } from "../../managed-ledger";
 import { canonicalize, pathIdentity } from "../../paths";
-import { observeReadHistory } from "../../read-state-history";
 import {
   emptyReadState,
   type ReadStateProvider,
@@ -74,7 +73,7 @@ export const codexReadStateProvider: ReadStateProvider = {
     },
   },
   readTranscript: (transcript) => codexRollouts.plain(transcript),
-  observeTranscript: (ledger, key, file) => observeReadHistory(ledger, key, "codex", file),
+  transcriptProvider: "codex",
   native: {
     source: "codex-native",
     executable: codexExecutable,

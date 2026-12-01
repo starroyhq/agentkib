@@ -42,7 +42,10 @@ export function createClaudeHistoryReader({
       const matches = (source: { session: { native_ref: string } }) =>
         store.id("claude-code", source.session.native_ref) === id;
       const hint = store.nativeRefHint?.(id);
-      const target = hint && claude.targetedSource(hint, workspace);
+      const target = claude.targetedSource(
+        hint ?? ((nativeRef) => store.id("claude-code", nativeRef) === id),
+        workspace,
+      );
       const source =
         (target && matches(target) ? target : undefined) ??
         claude.list(workspace).sessions.find(matches);

@@ -70,11 +70,7 @@ export interface ReadStateProvider {
   };
   readonly reuseTarget?: true;
   readTranscript?(transcript: string): Promise<string> | string;
-  observeTranscript?(
-    ledger: ReadStateLedger,
-    key: string,
-    file: string,
-  ): { changed: boolean; complete: boolean };
+  readonly transcriptProvider?: "codex" | "claude-code";
   verifyTranscriptResult?(
     ledger: ReadStateLedger,
     key: string,

@@ -120,6 +120,25 @@ export class AntigravityLocalHistory {
           value.availability === "readable",
       );
   }
+  /**
+   * The local read still finds this record in this workspace, with no read failure for its
+   * source, and has no readable body for it: only the title is left.
+   */
+  #titleOnly(record: AntigravityLocalRecord, workspace: string) {
+    const listing = this.#local.list(workspace, record.id);
+    const workspaceKey = pathIdentity(workspace);
+    const found = listing.records.find(
+      (value) =>
+        value.surface === record.surface &&
+        value.id === record.id &&
+        pathIdentity(value.workspace) === workspaceKey,
+    );
+    return (
+      found?.availability === "metadata-only" &&
+      !listing.incomplete &&
+      !listing.issues?.some((issue) => issue.surface === record.surface)
+    );
+  }
   /** Local pages; a session with only its title left reads as empty rather than failing. */
   #localEvents(
     record: AntigravityLocalRecord,
@@ -127,7 +146,7 @@ export class AntigravityLocalHistory {
     cursor: string | null,
     limit: number,
   ) {
-    if (!this.#native && !cursor && !this.#offlineReadable(record, workspace))
+    if (!this.#native && !cursor && this.#titleOnly(record, workspace))
       return { events: [], next_cursor: null, warnings: [] };
     return this.#local.events(record.surface, record.id, workspace, cursor, limit);
   }

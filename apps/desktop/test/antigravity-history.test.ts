@@ -251,6 +251,35 @@ describe("Antigravity read-only history aggregation", () => {
     expect(sources.runtime.events).not.toHaveBeenCalled();
   });
 
+  it("reads a title-only record as empty only while its local source reads cleanly", async () => {
+    const ref = antigravityLocalRef("app", ID);
+    const titleOnly = { ...record("app"), availability: "metadata-only" as const };
+    const read = () => new AntigravityHistory({}).readEvents(ref, null, 20, workspace);
+    sources.local.events.mockImplementation(() => {
+      throw new Error("session-workspace-mismatch");
+    });
+    localRecords([titleOnly]);
+    await expect(read()).resolves.toMatchObject({ events: [], next_cursor: null });
+    expect(sources.local.events).not.toHaveBeenCalled();
+
+    // The body database is temporarily unreadable: the summary still lists the title.
+    sources.local.list.mockImplementation(() => ({
+      records: [titleOnly],
+      incomplete: true,
+      issues: [{ surface: "app", code: "antigravity-database-source", scope: "source" }],
+    }));
+    await expect(read()).rejects.toThrow("session-workspace-mismatch");
+
+    // Found on the first look, gone on the second: ownership is no longer proven.
+    let calls = 0;
+    sources.local.list.mockImplementation(() => ({
+      records: calls++ ? [] : [titleOnly],
+      incomplete: false,
+    }));
+    await expect(read()).rejects.toThrow("session-workspace-mismatch");
+    expect(sources.runtime.events).not.toHaveBeenCalled();
+  });
+
   it("prefers verified native body over offline search text", async () => {
     const source = record("app");
     localRecords([source]);

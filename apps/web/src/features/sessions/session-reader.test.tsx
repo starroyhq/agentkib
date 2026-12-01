@@ -358,6 +358,53 @@ describe("conversation reading position", () => {
     },
   );
 
+  it.each(["input source", "receipt alias", "same UUID"] as const)(
+    "replaces an authoritative %s in place and anchors the next send",
+    (evidence) => {
+      const requestId = "request-a";
+      const nativeId = evidence === "same UUID" ? requestId : "native-a";
+      const first = {
+        requestId,
+        text: "Repeated",
+        afterEventId: "tail",
+        ...(evidence === "receipt alias" && { nativeMessageId: nativeId }),
+      };
+      const second = {
+        requestId: "request-b",
+        text: "Repeated",
+        afterEventId: "tail",
+        precedingRequestIds: [requestId],
+      };
+      state.pendingMessagePreviews = [first, second];
+      const view = render(<SessionReader />);
+      const original = view.container.querySelector('[data-message-role="user"]');
+      const base = state.page!.events;
+      const event = {
+        ...message(nativeId, "Repeated"),
+        kind: "user-message" as const,
+        turn_id: "new-turn",
+        ...(evidence === "input source" && { clientUserMessageId: requestId }),
+      };
+      const ids = () =>
+        [...view.container.querySelectorAll('[data-message-role="user"] [data-event-id]')].map(
+          (element) => element.getAttribute("data-event-id"),
+        );
+      state.page = { events: [...base, { ...event, ephemeral: true }], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([requestId, "request-b"]);
+      state.page = { events: [...base, event, message("reply", " reply")], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([nativeId, "request-b"]);
+      expect(view.container.querySelector('[data-message-role="user"]')).toBe(original);
+      state.page = { events: [], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([requestId, "request-b"]);
+      state.page = { events: [...base, event], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([nativeId, "request-b"]);
+    },
+  );
+
   it("keeps same-text submissions in send order and settles each receipt independently", () => {
     vi.useFakeTimers();
     try {

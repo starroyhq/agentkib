@@ -95,6 +95,7 @@ type ReaderSession = ReadState["session"] &
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
     pendingMessagePreviews?: History["pendingMessagePreviews"];
+    sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
   };
 
@@ -350,6 +351,10 @@ export function SessionReader({
   ])
     if (preview.sending && preview.requestId)
       messageReceiptPhases.set(preview.requestId, "sending");
+  for (const [requestId, nativeId] of session.sendPreviewCorrelation?.nativeIds ?? []) {
+    const phase = messageReceiptPhases.get(requestId);
+    if (phase) messageReceiptPhases.set(nativeId, phase);
+  }
   return (
     <ArtifactWorkspace
       browser={
@@ -387,6 +392,7 @@ export function SessionReader({
           liveContentVersion,
           pending: pendingMessage,
           pendingMessagePreviews: session.pendingMessagePreviews,
+          sendPreviewCorrelation: session.sendPreviewCorrelation,
           messageReceiptPhases,
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,

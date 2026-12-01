@@ -10,6 +10,7 @@ import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
 import type { PendingSend, PendingSendPreview } from "./session-control";
+import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
   ConversationImages,
   conversationImageCopy,
@@ -176,6 +177,7 @@ function projectTranscript(
   incomplete: boolean,
   previous?: TranscriptProjection,
   openProcesses: Readonly<Record<string, boolean>> = {},
+  requestIds?: ReadonlyMap<string, string>,
 ): TranscriptProjection {
   const messages = projectMessages(events, incomplete);
   const previousByItem = new Map<string, TranscriptMessage>();
@@ -196,7 +198,7 @@ function projectTranscript(
       : undefined;
     const prior =
       message.events
-        .map((event) => previousByItem.get(event.id))
+        .map(({ id }) => previousByItem.get(id) ?? previousByItem.get(requestIds?.get(id) ?? ""))
         .find(
           (candidate) =>
             candidate &&
@@ -205,7 +207,11 @@ function projectTranscript(
             (candidate.turnId === message.turnId ||
               (candidate.role === "user" &&
                 candidate.events.some(
-                  (event) => event.ephemeral && message.events.some((next) => next.id === event.id),
+                  (event) =>
+                    event.ephemeral &&
+                    message.events.some(
+                      (next) => next.id === event.id || requestIds?.get(next.id) === event.id,
+                    ),
                 ))),
         ) ?? (status && !usedMessages.has(status.id) ? status : undefined);
     if (prior) usedMessages.add(prior.id);
@@ -726,6 +732,7 @@ export interface SessionTranscriptProps {
   events: ConversationEvent[];
   pendingMessage?: PendingSend;
   pendingMessagePreviews?: readonly PendingSendPreview[];
+  sendPreviewCorrelation?: SendPreviewCorrelation;
   messageReceiptPhases?: ReadonlyMap<string, MessageReceiptPhase>;
   streamText?: string;
   streamTextTruncated?: boolean;
@@ -751,6 +758,7 @@ export function SessionTranscript({
   events,
   pendingMessage,
   pendingMessagePreviews,
+  sendPreviewCorrelation,
   messageReceiptPhases,
   streamText,
   streamTextTruncated = false,
@@ -771,6 +779,20 @@ export function SessionTranscript({
   onOpenSession,
   historyDetailTurnId,
 }: SessionTranscriptProps) {
+  const correlation = useMemo(
+    () =>
+      sendPreviewCorrelation ??
+      correlateSendPreviews(
+        [
+          ...(pendingMessagePreviews ?? []),
+          ...(pendingMessage?.requestId
+            ? [{ ...pendingMessage, requestId: pendingMessage.requestId }]
+            : []),
+        ],
+        events,
+      ),
+    [events, pendingMessage, pendingMessagePreviews, sendPreviewCorrelation],
+  );
   const projectedEvents = useMemo(() => {
     // The live dock owns pending prompts. Terminal observations include the exact native tool
     // ID. Managed requests may use a different identity, so match only their latest prompt.
@@ -810,7 +832,11 @@ export function SessionTranscript({
     }
     const projected: ConversationEvent[] = [];
     for (const event of events) {
-      if (docked.has(event.id)) continue;
+      if (
+        docked.has(event.id) ||
+        (event.ephemeral && correlation.supersededTransientIds.has(event.id))
+      )
+        continue;
       if (
         !activeTurnId ||
         event.turn_id !== activeTurnId ||
@@ -838,9 +864,6 @@ export function SessionTranscript({
     )
       previews.push(pendingMessage);
     const anchors = new Set(projected.map((event) => event.id));
-    const nativeUserIds = new Set(
-      projected.filter((event) => event.kind === "user-message").map((event) => event.id),
-    );
     const insertedAfter = new Map<string | undefined, string>();
     for (const preview of previews) {
       const boundary =
@@ -849,14 +872,17 @@ export function SessionTranscript({
           : undefined;
       const previous = insertedAfter.get(boundary) ?? boundary;
       // A settled preview exits the pending list, but its exact native row remains an anchor.
-      const verified = preview.precedingRequestIds?.find((id) => nativeUserIds.has(id));
+      const verified = preview.precedingRequestIds
+        ?.map((id) => correlation.nativeIds.get(id))
+        .find((id) => id !== undefined);
       const index =
         Math.max(
           previous ? projected.findIndex((item) => item.id === previous) : -1,
           verified ? projected.findIndex((item) => item.id === verified) : -1,
         ) + 1;
-      if (preview.requestId && nativeUserIds.has(preview.requestId)) {
-        insertedAfter.set(boundary, preview.requestId);
+      const nativeId = preview.requestId && correlation.nativeIds.get(preview.requestId);
+      if (nativeId) {
+        insertedAfter.set(boundary, nativeId);
         continue;
       }
       // Only the old, single transient preview uses this visual deduplication.
@@ -909,6 +935,7 @@ export function SessionTranscript({
     observesTerminalQuestions,
     pendingMessage,
     pendingMessagePreviews,
+    correlation,
     streamText,
     streamTextTruncated,
   ]);
@@ -919,7 +946,13 @@ export function SessionTranscript({
   const current =
     projection.events === projectedEvents && projection.incomplete === incomplete
       ? projection
-      : projectTranscript(projectedEvents, incomplete, projection, openProcesses);
+      : projectTranscript(
+          projectedEvents,
+          incomplete,
+          projection,
+          openProcesses,
+          correlation.requestIds,
+        );
   // Reconcile before committing children; an effect would already have replaced
   // their DOM nodes and discarded keyboard focus and process expansion.
   if (current !== projection) setProjection(current);

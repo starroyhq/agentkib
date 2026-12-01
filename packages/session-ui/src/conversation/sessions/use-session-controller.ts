@@ -500,7 +500,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const { pendingSend, setPendingSend, ...sendPreviews } = useSendPreviews(selected, page?.events);
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -579,6 +578,8 @@ export function useSessionController<Words extends ControllerWords>(
     access?.status === "approved" && access.device?.id
       ? pendingScope(origin, access.device.id)
       : undefined;
+  const sendPreviews = useSendPreviews(selected, pendingScopeKey, page?.events);
+  const { pendingSend, setPendingSend } = sendPreviews;
   const messageValue = useRef(message);
   messageValue.current = message;
   const current = sessions.find((s) => s.id === selected);
@@ -1084,8 +1085,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
-            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
-              sendPreviews.drop(entry.requestId);
+            sendPreviews.settleReceipt(scope, entry, result);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
@@ -2891,7 +2891,7 @@ export function useSessionController<Words extends ControllerWords>(
     forkContinuation,
     takeContinuationDraft,
     pendingSend,
-    pendingMessagePreviews: sendPreviews.read(pendingScopeKey, selected),
+    ...sendPreviews.projection,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

@@ -904,6 +904,28 @@ describe("stale direct send", () => {
     expect(writes).toHaveLength(1);
   });
 
+  it("ends only the acknowledged command preview before history refresh returns", async () => {
+    const { client, writes, perform, send, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean; nativeMessageId: null }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.pendingMessagePreviews).toHaveLength(1);
+    await act(async () => response.resolve({ accepted: true, nativeMessageId: null }));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    expect(view.result.current.pendingSend).toBeUndefined();
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await sending;
+    });
+    expect(writes).toHaveLength(1);
+  });
+
   it.each(["native-first", "receipt-first", "unknown"] as const)(
     "separates the native projection from receipt completion (%s)",
     async (order) => {

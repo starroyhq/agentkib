@@ -235,6 +235,7 @@ function WorkspaceShell() {
                     locale={locale}
                     status={status}
                     reconnecting={session.streamReconnecting && !session.error}
+                    live={session.live?.sessionId === selected ? session.live : undefined}
                   />
                 </div>
               </div>

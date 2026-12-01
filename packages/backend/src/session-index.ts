@@ -69,6 +69,7 @@ export class SessionIndex {
   #watch?: SessionCatalogWatch;
   #observations = new Map<SessionAgent, Set<string> | null>();
   #observing = false;
+  #observationCooldown?: ReturnType<typeof setTimeout>;
   constructor(
     readonly store: SessionStore,
     readonly readers: Pick<SessionReaders, "list"> &
@@ -98,6 +99,8 @@ export class SessionIndex {
   invalidate(): void {
     this.#epoch++;
     this.#observations.clear();
+    clearTimeout(this.#observationCooldown);
+    this.#observationCooldown = undefined;
     this.#syncCatalogWatch();
     for (const timer of this.#classification.values()) clearTimeout(timer);
     this.#classification.clear();
@@ -296,11 +299,13 @@ export class SessionIndex {
       const combined = paths && new Set([...(prior ?? []), ...paths]);
       this.#observations.set(agent, combined && combined.size <= 256 ? combined : null);
     }
-    if (this.#observing || !this.#observations.size) return;
+    if (this.#observing || this.#observationCooldown || !this.#observations.size) return;
     this.#observing = true;
     const epoch = this.#epoch;
+    let started: number | undefined;
     const observation = this.#scanTail.then(async () => {
       if (this.#closed || this.#epoch !== epoch || !this.enabled()) return;
+      started = performance.now();
       const pending = this.#observations;
       this.#observations = new Map();
       let rowsChanged = false;
@@ -334,7 +339,17 @@ export class SessionIndex {
     });
     const settle = () => {
       this.#observing = false;
-      this.#observeCatalog([]);
+      const delay =
+        started !== undefined && this.#epoch === epoch
+          ? Math.min(30_000, Math.ceil((performance.now() - started) * 10))
+          : 0;
+      if (delay === 0) return this.#observeCatalog([]);
+      // Repeated watcher hints share this delay. Manual refreshes still use the scan queue.
+      this.#observationCooldown = setTimeout(() => {
+        this.#observationCooldown = undefined;
+        this.#observeCatalog([]);
+      }, delay);
+      this.#observationCooldown.unref();
     };
     this.#scanTail = observation.then(settle, settle);
   }

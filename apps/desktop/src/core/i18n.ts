@@ -1,3 +1,5 @@
+import { parseRemoteErrorCode, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { lookupRegisteredReasonPhrase } from "@agentkib/session-ui";
 import { setUiDefaultCloseLabelSource } from "@agentkib/ui/config";
 import i18n, { type TOptions } from "i18next";
 import { initReactI18next } from "react-i18next";
@@ -250,18 +252,58 @@ export function formatRelativeTime(value: string | Date, locale = currentLocale(
   return formatter.format(Math.round(hours / 24), "day");
 }
 
+const ipcErrorPrefix = /^Error invoking remote method '[^'\r\n]+':\s*/;
+const errorClassPrefix = /^(?:(?:Error|RuntimeRequestError|RuntimeUnavailableError):\s*)+/;
+const rpcErrorPrefix = /^AgentKib command failed(?::\s*|$)/;
+
 export function localizeMessage(
-  message: LocalizedMessage | string | unknown,
+  message: unknown,
   translate = tr,
+  defaultMessageKey?: string,
 ): string {
-  if (typeof message === "object" && message !== null && "key" in message) {
-    const value = message as LocalizedMessage;
-    const translated = translate(value.key, value.params);
-    return value.detail
-      ? translate("errors.withDetail", { message: translated, detail: value.detail })
-      : translated;
+  if (
+    typeof message === "object" &&
+    message !== null &&
+    "key" in message &&
+    typeof message.key === "string" &&
+    Object.hasOwn(enUS, message.key)
+  ) {
+    const localized = message as LocalizedMessage;
+    if (defaultMessageKey === undefined) {
+      const label = translate(localized.key, localized.params);
+      return localized.detail
+        ? translate("errors.withDetail", { message: label, detail: localized.detail })
+        : label;
+    }
+    // Read surfaces accept fixed labels. Interpolations can carry diagnostic text.
+    const label = enUS[message.key as keyof typeof enUS];
+    if (!label.includes("{{")) return translate(localized.key);
   }
-  return String(message);
+
+  const text =
+    typeof message === "string" ? message : message instanceof Error ? message.message : "";
+  // Electron preserves the envelope text but drops the error class and RPC data.
+  const plain = text.replace(/^(?:Error:\s*)+/, "");
+  const body = plain
+    .replace(ipcErrorPrefix, "")
+    .replace(errorClassPrefix, "")
+    .replace(rpcErrorPrefix, "");
+  const record = typeof message === "object" && message !== null ? message : undefined;
+  const code =
+    parseRemoteErrorCode(record && "reason" in record ? record.reason : undefined) ??
+    parseRemoteErrorCode(record && "code" in record ? record.code : undefined) ??
+    parseRemoteErrorCode(body);
+  if (code === REMOTE_ERROR_CODES.queueFull || code === REMOTE_ERROR_CODES.operationBusy)
+    return translate("errors.requestBusy");
+  const phrase = code && lookupRegisteredReasonPhrase(code, currentLocale());
+  if (phrase) return phrase;
+
+  const localText =
+    typeof message === "string" || (message instanceof Error && message.name === "Error");
+  if (defaultMessageKey === undefined && code === undefined && body === plain && localText) {
+    return String(message);
+  }
+  return translate(defaultMessageKey ?? "errors.generic");
 }
 
 setUiDefaultCloseLabelSource({

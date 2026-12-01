@@ -44,15 +44,16 @@ describe("AppUpdateSetting", () => {
 
   it("updates the memoized description and buttons when the locale changes", async () => {
     renderSetting();
-    expect(screen.getByText("Current version 0.2.0")).toBeTruthy();
+    // The heading names the version once; no second "Current version" line.
+    expect(screen.getByText("AgentKib v0.2.0")).toBeTruthy();
+    expect(screen.queryByText("Current version 0.2.0")).toBeNull();
 
     try {
       await act(() => changeLocale("zh-CN"));
       expect(
-        screen.getByText(tr("settings.updateCurrentVersion", { version: "0.2.0" })),
-      ).toBeTruthy();
+        screen.queryByText(tr("settings.updateCurrentVersion", { version: "0.2.0" })),
+      ).toBeNull();
       expect(screen.getByRole("button", { name: tr("settings.checkForUpdates") })).toBeTruthy();
-      expect(screen.queryByText("Current version 0.2.0")).toBeNull();
     } finally {
       await act(() => changeLocale("en-US"));
     }

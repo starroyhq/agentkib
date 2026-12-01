@@ -2172,6 +2172,7 @@ describe.skipIf(process.platform !== "darwin")(
           "@modelcontextprotocol/sdk/client/streamableHttp.js",
         );
         const client = new Client({ name: "synthetic-lead", version: "1.0.0" });
+        let modelView: SessionSubscription | undefined;
         try {
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
@@ -2408,6 +2409,8 @@ describe.skipIf(process.platform !== "darwin")(
             RUNTIME_METHODS.sessionsSubscribe,
             { sessionId },
           );
+          // These settings checks keep the conversation open, including between turns.
+          if (nativeModelResume) modelView = finishSubscription;
           onSessionEvent = (event) => {
             if (
               event.subscriptionId === finishSubscription.subscriptionId &&
@@ -2437,13 +2440,15 @@ describe.skipIf(process.platform !== "darwin")(
             "the first managed turn completing",
           );
           onSessionEvent = undefined;
-          const closeDetail = () =>
-            rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+          const closeDetail = async () => {
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
               subscriptionId: finishSubscription.subscriptionId,
             });
+            modelView = undefined;
+          };
           // Keep the same detail view open through model proof and restore. Closing it
           // between reads lets maintenance retire the idle CLI under test.
-          if (!nativeModelResume) await closeDetail();
+          if (!modelView) await closeDetail();
           const userFrames = cli.frames().filter(({ type }) => type === "user");
           expect(userFrames.map(({ message }) => message.content)).toEqual([
             "Start the scoped Worker tools",
@@ -3000,6 +3005,10 @@ describe.skipIf(process.platform !== "darwin")(
           });
           expect(await commands()).toEqual([]);
         } finally {
+          if (modelView)
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: modelView.subscriptionId,
+            });
           await client.close();
         }
       },

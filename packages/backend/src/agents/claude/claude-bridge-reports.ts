@@ -83,7 +83,7 @@ export class ClaudeBridgeReportStore {
     return receipts;
   }
 
-  queue(bindingId: string): QueuedReport[] {
+  queue(bindingId: string, owned?: () => ReadonlySet<string>): QueuedReport[] {
     let queued = this.#queues.get(bindingId);
     if (!queued) {
       const file = this.#queueFile(bindingId);
@@ -91,6 +91,21 @@ export class ClaudeBridgeReportStore {
         ? reportQueueSchema.parse(readPrivateBridgeJson(file, MAX_REPORT_FILE_BYTES))
         : [];
       this.#queues.set(bindingId, queued);
+    }
+    if (queued.length && owned) {
+      const managed = owned();
+      const retained = queued.filter(
+        ({ id, mergedIds }) => !managed.has(id) || mergedIds?.some((id) => !managed.has(id)),
+      );
+      if (retained.length !== queued.length) {
+        // Managed work owns these batches even if removing the stale file copy fails.
+        try {
+          this.saveQueue(bindingId, retained);
+        } catch {
+          /* Cleanup is best effort; never offer the stale copy. */
+        }
+        queued = retained;
+      }
     }
     const receipts = this.receipts(bindingId);
     return queued.filter(({ id }) => !receipts.has(id));
@@ -124,19 +139,33 @@ export class ClaudeBridgeReportStore {
     bindingId: string,
     incoming: readonly ReturnedTerminalReport[],
     nativeReceipts: boolean,
+    owned?: () => ReadonlySet<string>,
   ): ReturnType<StoreReturnedTerminalReports> {
-    const existing = this.queue(bindingId);
+    const existing = this.queue(bindingId, owned);
     const { queue, moved, remaining } = appendReturnedTerminalReports(
       existing,
-      this.receipts(bindingId),
       incoming,
       nativeReceipts,
     );
     if (queue !== existing) this.saveQueue(bindingId, queue);
+    if (moved.size) {
+      // Compatibility: Older hosts acknowledged a report when taking it over.
+      // Pending managed work owns that report. Publish the returned payload before clearing its receipt.
+      const prior = this.receipts(bindingId);
+      const receipts = new Map(prior);
+      for (const { id, mergedIds } of moved)
+        for (const member of [id, ...(mergedIds ?? [])]) receipts.delete(member);
+      if (receipts.size !== prior.size) this.saveReceipts(bindingId, receipts);
+    }
     return { moved, remaining };
   }
 
-  push(bindingId: string, text: string, reportId?: string): boolean {
+  push(
+    bindingId: string,
+    text: string,
+    reportId?: string,
+    owned?: () => ReadonlySet<string>,
+  ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
       throw new Error("invalid-report-id");
@@ -146,7 +175,7 @@ export class ClaudeBridgeReportStore {
         const prior = this.receipts(bindingId).get(reportId);
         if (prior !== undefined) return prior;
       }
-      const queued = this.queue(bindingId);
+      const queued = this.queue(bindingId, owned);
       if (reportId) {
         const prior = queued.find(
           ({ id, mergedIds }) => id === reportId || mergedIds?.includes(reportId),
@@ -192,7 +221,6 @@ export class ClaudeBridgeReportStore {
 /** Preserve each host batch as a unit through a lease change and any replay of the transfer. */
 export function appendReturnedTerminalReports(
   existing: QueuedReport[],
-  receipts: ReadonlyMap<string, boolean>,
   incoming: readonly ReturnedTerminalReport[],
   nativeReceipts: boolean,
 ): { queue: QueuedReport[]; moved: ReadonlySet<ReturnedTerminalReport>; remaining: boolean } {
@@ -214,22 +242,12 @@ export function appendReturnedTerminalReports(
     const ids = [report.id, ...aliases];
     if (ids.some((id) => !uuid.safeParse(id).success) || new Set(ids).size !== ids.length) continue;
     const previous = queuedIds.get(report.id);
-    if (
-      previous?.id === report.id &&
-      previous.text === report.text &&
-      (previous.mergedIds ?? []).length === aliases.length &&
-      aliases.every((id) => queuedIds.get(id) === previous)
-    ) {
+    if (previous && aliases.every((id) => queuedIds.get(id) === previous)) {
       moved.add(report);
       continue;
     }
     if (ids.some((id) => queuedIds.has(id))) continue;
-    if (receipts.get(report.id) === false && aliases.every((id) => receipts.get(id) === true)) {
-      moved.add(report);
-      continue;
-    }
-    if (ids.some((id) => receipts.has(id)) || !canOfferTerminalReport(report.text, nativeReceipts))
-      continue;
+    if (!canOfferTerminalReport(report.text, nativeReceipts)) continue;
     if (next.length >= MAX_QUEUED_REPORTS) {
       remaining = true;
       continue;

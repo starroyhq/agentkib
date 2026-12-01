@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   replyToInteraction,
-  settledReceipt,
   stopSessionTurn,
   type Access,
   type InteractionReply,
@@ -14,6 +13,7 @@ import {
   forgetPending,
   pendingScope,
   readPending,
+  reconcileControlReceipt,
   rememberPending,
   subscribePending,
   type PendingControl,
@@ -109,9 +109,10 @@ export function useHomeReplies(
       }
       for (const entry of entries) {
         try {
-          const outcome = settledReceipt(await client.receipt(entry.requestId), entry);
+          const outcome = await reconcileControlReceipt(client, scope, entry, () => !cancelled);
           if (cancelled) return;
-          if (outcome) forgetPending(scope, entry.requestId);
+          if (outcome && !entry.interaction && outcome.status !== "unknown")
+            forgetPending(scope, entry.requestId);
         } catch {
           // The identity stays until a receipt settles it.
         }
@@ -152,7 +153,7 @@ export function useHomeReplies(
           scope
             ? {
                 remember: (entry) => rememberPending(scope, entry),
-                forget: (requestId) => forgetPending(scope, requestId),
+                forget: (requestId, status) => forgetPending(scope, requestId, status),
               }
             : undefined,
         );

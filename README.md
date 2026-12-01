@@ -30,16 +30,16 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.2
+## What’s new in 0.37.3
 
-- AgentKib checks send results automatically. The **Verify** button and the banner above the composer are gone. You can send another message when the previous outcome is unconfirmed, and AgentKib leaves the original input alone.
-- Claude Code Workers can keep receiving tasks after switching between the terminal and AgentKib, including long conversations that haven’t been compacted. Without a model or reasoning-effort selection, Claude Code uses its own settings.
-- The sidebar shows when a session starts or stops running sooner. If the conversation list can’t refresh, it keeps the last list and offers **Retry** when needed.
-- Late send receipts preserve history references you add again to a new draft.
-- Supported Codex and Claude Code sessions accept messages up to 640 KiB in UTF-8.
-- When pairing computers, compare the six-digit verification number shown on both. New pairing requires both computers to update. Existing connections continue to work.
+- Claude Code Workers can receive tasks after their terminal closes and AgentKib restarts. Long Claude Code turns have better recovery when you quit.
+- The conversation keeps showing when a turn is running, and confirmations for stopping, adding a message to the current turn, and sending better reflect what happened.
+- Worker reports waiting after an interruption can continue when the host is ready. Moving between the terminal and AgentKib preserves pending reports.
+- Usage limits appear beside the session title. Scheduled work can continue after the reset, including after waking the computer.
+- AgentKib requests system notification permission on the first eligible launch if you have never set desktop notifications. Phones retry Live Activities after re-registering.
+- Background conversation reads use less CPU under load. Skills and MCP keep readable entries visible when individual entries fail, and AgentKib protects unreadable settings from being overwritten.
 
-See the [changelog](CHANGELOG.md) for details.
+Before updating from 0.37.2, wait for active Claude Code conversations to finish, then quit when they are all idle. See the [upgrade guide](docs/UPGRADING.md#updating-to-0373) and [changelog](CHANGELOG.md).
 
 ## Get started
 

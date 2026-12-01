@@ -48,7 +48,6 @@ export function UsageLimitAutoContinueSetting() {
     <SettingsRow>
       <SettingsCopy>
         <strong>{tr("settings.usageLimitAutoContinue")}</strong>
-        <small>{tr("settings.usageLimitAutoContinueHint")}</small>
       </SettingsCopy>
       <Label className="inline-flex items-center justify-self-end">
         <Switch

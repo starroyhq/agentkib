@@ -1451,17 +1451,18 @@ describe("NewSessionComposer", () => {
     });
     const props = renderComposer();
     fireEvent.change(message(), { target: { value: "Add rate limiting" } });
-    expect(await screen.findByText(/Choose another Agent, or check Settings/)).toBeVisible();
+    expect(await screen.findByText("Unavailable")).toBeVisible();
+    expect(screen.queryByText(/Choose another Agent/)).not.toBeInTheDocument();
     expect(send()).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
     expect(props.onOpenSettings).toHaveBeenCalledOnce();
   });
 
-  it("offers an icon-only add action when there is no workspace", async () => {
+  it("offers a labelled add action when there is no workspace", async () => {
     const props = renderComposer({ workspaces: [] });
     const user = userEvent.setup();
     const add = screen.getByRole("button", { name: copy.addWorkspaceButton });
-    expect(add).not.toHaveTextContent(copy.addWorkspaceButton);
+    expect(add).toHaveTextContent(copy.addWorkspaceButton);
     await user.tab();
     expect(add).toHaveFocus();
     await user.keyboard("{Enter}");
@@ -1469,7 +1470,7 @@ describe("NewSessionComposer", () => {
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
-  it("keeps workspace names and exposes the icon-only add action in the workspace picker", async () => {
+  it("keeps workspace names and a labelled add action in the workspace picker", async () => {
     const props = renderComposer();
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Workspace: northstar-api" }));
@@ -1478,7 +1479,7 @@ describe("NewSessionComposer", () => {
       "northstar-api",
     );
     const add = within(picker).getByRole("button", { name: copy.addWorkspace });
-    expect(add).not.toHaveTextContent(copy.addWorkspace);
+    expect(add).toHaveTextContent(copy.addWorkspace);
     await user.click(add);
     expect(props.onAddWorkspace).toHaveBeenCalledOnce();
   });

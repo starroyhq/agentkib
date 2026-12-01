@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 
 const THEMES = ["system", "light", "dark"];
 const ACCENTS = ["minimal-neutral", "vtron", "claude", "sakura", "ocean-breeze"];
@@ -8,16 +9,28 @@ const ICONS = ["white", "black"];
 const CLOSE_BEHAVIORS = ["minimize-to-tray", "quit"];
 
 export function readPreferences(dataDir: string): Record<string, unknown> {
+  return readPreferenceFile(dataDir, false);
+}
+
+function readPreferenceFile(dataDir: string, writing: boolean): Record<string, unknown> {
+  const file = path.join(dataDir, "preferences.json");
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(readFileSync(path.join(dataDir, "preferences.json"), "utf8"));
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : {};
+    value = JSON.parse(readFileSync(file, "utf8"));
   } catch (error) {
-    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT")
+    if (
+      (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      (!writing || !lstatSync(file, { throwIfNoEntry: false }))
+    )
       return {};
+    if (writing) throw new Error(REMOTE_ERROR_CODES.invalidSavedConfiguration, { cause: error });
+    if (error instanceof SyntaxError) return {};
     throw error;
   }
+  if (typeof value === "object" && value !== null && !Array.isArray(value))
+    return value as Record<string, unknown>;
+  if (writing) throw new Error(REMOTE_ERROR_CODES.invalidSavedConfiguration);
+  return {};
 }
 
 /** The indexed session scope is unavailable if its persisted preference cannot be verified. */
@@ -45,7 +58,7 @@ export function writePreferences(
   changes: Record<string, unknown>,
   onReplaced?: () => void,
 ): void {
-  const preferences = { ...readPreferences(dataDir), ...changes };
+  const preferences = { ...readPreferenceFile(dataDir, true), ...changes };
   mkdirSync(dataDir, { recursive: true });
   const destination = path.join(dataDir, "preferences.json");
   const temporary = `${destination}.${randomUUID()}.tmp`;

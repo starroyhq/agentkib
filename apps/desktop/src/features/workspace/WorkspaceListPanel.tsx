@@ -1,3 +1,4 @@
+import { workspaceSourceLabel } from "./workspace-source-label";
 import { currentAppPlatform } from "@/core/keyboard-shortcuts";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
@@ -24,7 +25,6 @@ import {
   Trash2,
   TriangleAlert,
 } from "lucide-react";
-import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import { usePathDisplay } from "@/lib/usePathDisplay";
 import { getWorkspaceStatus } from "./workspace-status";
 import { workspaceWorktreeLabel, type WorkspaceTreeRow } from "./workspace-tree";
@@ -117,13 +117,7 @@ export function WorkspaceListPanel({
                   const sourceAgents = workspace.sources
                     .flatMap((source) => (source.agent ? [source.agent] : []))
                     .filter((value, index, values) => values.indexOf(value) === index);
-                  const sourceLabel = sourceAgents.length
-                    ? sourceAgents.map((value) => agentLabels[value]).join(" · ")
-                    : tr(
-                        workspace.sources.length
-                          ? "workspace.source.scan"
-                          : "workspace.source.manual",
-                      );
+                  const sourceLabel = workspaceSourceLabel(workspace, tr);
                   const favorite = favoriteWorkspaceIds.includes(workspace.id);
                   const status = statuses.get(workspace.id)!;
                   const statusLabel = tr(`workspace.status.${status.state}`, {
@@ -197,7 +191,7 @@ export function WorkspaceListPanel({
                               ? "border-transparent bg-[var(--amber)]/10 text-[var(--amber)]"
                               : status.state === "healthy"
                                 ? "border-transparent bg-[var(--green)]/10 text-[var(--green)]"
-                                : "text-muted-foreground"
+                                : "border-border bg-background text-muted-foreground"
                           }
                         >
                           <StatusIcon size={12} className="mr-1" aria-hidden="true" />

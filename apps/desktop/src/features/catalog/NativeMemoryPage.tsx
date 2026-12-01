@@ -53,7 +53,7 @@ export function NativeMemoryPage({
   workspaces: WorkspaceSummary[];
   onReload: () => Promise<void>;
 }) {
-  const { tr, formatDateTime } = useI18n();
+  const { tr, localizeError, formatDateTime } = useI18n();
   const client = useQueryClient();
   const [source, setSource] = useState("all");
   const [workspaceId, setWorkspaceId] = useState("");
@@ -280,7 +280,9 @@ export function NativeMemoryPage({
             )}
             {detail.error && (
               <div role="alert">
-                <p className="text-sm text-destructive-text">{tr("memory.native.detailError")}</p>
+                <p className="text-sm text-destructive-text">
+                  {localizeError(detail.error, "memory.native.detailError")}
+                </p>
                 <Button variant="outline" onClick={() => void detail.refetch()}>
                   {tr("common.retry")}
                 </Button>
@@ -466,7 +468,7 @@ export function NativeMemoryPage({
           role="alert"
           className="flex shrink-0 items-center gap-2 text-sm text-destructive-text"
         >
-          <p>{tr("memory.native.loadError")}</p>
+          <p>{localizeError(query.error, "memory.native.loadError")}</p>
           <Button
             variant="outline"
             size="sm"

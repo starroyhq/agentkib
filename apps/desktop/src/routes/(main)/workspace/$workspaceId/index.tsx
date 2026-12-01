@@ -1,3 +1,4 @@
+import { workspaceSourceLabel } from "@/features/workspace/workspace-source-label";
 import { useI18n } from "@/core/useI18n";
 import { createFileRoute, useNavigate, useParams } from "@tanstack/react-router";
 import { WorkspaceOverviewSkeleton } from "@/features/workspace/WorkspaceSkeleton";
@@ -54,11 +55,7 @@ function Overview({
     (agent) => !agent.detected && agent.warnings.length === 0,
   );
   const agentAssetCount = configuredAgents.reduce((total, agent) => total + agent.asset_count, 0);
-  const sources =
-    workspace.sources
-      .flatMap((source) => (source.agent ? [agentLabels[source.agent]] : []))
-      .filter((value, index, values) => values.indexOf(value) === index)
-      .join(" · ") || tr("workspace.source.manual");
+  const sources = workspaceSourceLabel(workspace, tr);
   const sourceRows = [
     [tr("assets.sharedInstructions"), manifest.instructions.shared.trim() ? 1 : 0],
     [tr("overview.sharedSkills"), manifest.skills.length],

@@ -96,6 +96,7 @@ export class QuitWork {
   #resultsSignature = "[]";
   #journalUnavailable = false;
   #started = false;
+  #automaticResumeScanned = false;
   #stopping = false;
 
   constructor(
@@ -336,6 +337,19 @@ export class QuitWork {
     );
   }
 
+  /** Give a session's original turn first use of its queue after an interrupted quit. */
+  continuationPending(sessionId: string): boolean {
+    return (
+      this.#stopping ||
+      this.#entries.some(
+        ({ id, sessionId: session, evidence, phase }) =>
+          sessionId === session &&
+          (this.#dispatching.has(id) ||
+            (!this.#automaticResumeScanned && phase === "pending" && evidence.manualOnly !== true)),
+      )
+    );
+  }
+
   start(): void {
     if (this.#started || this.#stopping) return;
     this.#started = true;
@@ -345,7 +359,12 @@ export class QuitWork {
     // A delayed auto attempt can become a manual task. Index the finished batch for
     // the first Home read so it cannot cache an empty result while recovery is in flight.
     this.#startupReady = this.#run(
-      Promise.allSettled([this.#verifyManual(), this.#continuePending()]),
+      Promise.allSettled([
+        this.#verifyManual(),
+        this.#continuePending().finally(() => {
+          this.#automaticResumeScanned = true;
+        }),
+      ]),
     );
   }
 

@@ -16,7 +16,13 @@ import type { SessionSurface } from "./session-surface-copy";
 import { InteractionDock, type InteractionNotice } from "./interaction-card";
 import { interactionKey, sessionInteractionItems } from "./interaction-items";
 import { interactionCardCopy, type InteractionLocale } from "./interaction-model";
+import type {
+  InteractionIdentity,
+  InteractionOperation,
+  InteractionOutcome,
+} from "./interaction-outcomes";
 import type { SessionOutcomeControls } from "./conversation/sessions/session-outcome-action";
+import { managedErrorCopyForSurface } from "./conversation/sessions/managed-error-copy";
 
 interface SessionInteractionState extends SessionOutcomeControls {
   current?: Parameters<typeof resolveSessionProvider>[0];
@@ -34,6 +40,10 @@ interface SessionInteractionState extends SessionOutcomeControls {
   currentWorkspace?: { path?: string };
   modal?: unknown;
   setModal: (modal: undefined) => void;
+  interactionOutcome?: (
+    kind: InteractionOperation,
+    item: InteractionIdentity,
+  ) => InteractionOutcome | undefined;
   canStop: boolean;
   runSessionAction?: (
     action: "adopt-terminal" | "handover-terminal",
@@ -103,8 +113,6 @@ export function SessionInteractionDock({
     live.reason,
   );
   const fromCard = noticeSource === "approve" || noticeSource === "answer";
-  // U118: Unknown outcomes never lock approval/question controls.
-  const uncertain = false;
   const connection = resolveSessionProvider(session.current, session.capabilities)?.connection
     ?.kind;
   const native = sessionApprovalRuntime(live, connection);
@@ -128,7 +136,20 @@ export function SessionInteractionDock({
     canStop: canStop && !providerDisabled,
     ready: online && controlReady && !providerDisabled,
     blocked: session.blocksOutcome,
-    uncertain,
+    uncertain: false,
+  });
+  const cards = items.map((item) => {
+    const kind = item.kind === "approval" ? "approve" : "answer";
+    const identity = item.kind === "approval" ? approvals.get(item.key) : questions.get(item.key);
+    const outcome = identity && session.interactionOutcome?.(kind, identity);
+    if (!outcome) return item;
+    const notice: InteractionNotice =
+      outcome === "checking"
+        ? { tone: "pending", text: t.uncertain }
+        : outcome === "accepted"
+          ? { tone: "done", text: t.handled }
+          : { tone: "neutral", text: managedErrorCopyForSurface(locale, surface).unconfirmed };
+    return { ...item, enabled: false, outcome, notice };
   });
   const handoverFeatures =
     session.capabilities?.sessionId === selected ? session.capabilities.features : undefined;
@@ -160,7 +181,7 @@ export function SessionInteractionDock({
       locale={locale}
       surface={surface}
       terminalAction={terminalAction}
-      items={items.filter(
+      items={cards.filter(
         (item) =>
           item.kind !== "question" ||
           !item.readOnly ||

@@ -312,6 +312,23 @@ export const REMOTE_WORKER_REPORT_CONTRACT = {
             type: "string",
             description: "ISO 8601 event time, independent of delivery time.",
           },
+          eventId: {
+            type: "string",
+            description:
+              "Stable identity of a single report event, independent of the delivery batch.",
+          },
+          workerTurnId: {
+            type: "string",
+            description: "Verified Worker turn for this report, when known.",
+          },
+          taskRequestIds: {
+            type: "array",
+            items: {
+              type: "string",
+            },
+            minItems: 1,
+            description: "Dispatch requests verified to have started or joined this Worker turn.",
+          },
           requiresUser: {
             type: "boolean",
           },
@@ -2248,7 +2265,9 @@ export const REMOTE_ERROR_CODES = {
   devinSourceUnsupported: "devin-source-unsupported",
   backendClosing: "backend-closing",
   workerBusy: "worker-busy",
+  workerQueuePaused: "worker-queue-paused",
   workerCommandUnsupported: "worker-command-unsupported",
+  workerTaskRegistrationFailed: "worker-task-registration-failed",
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
   devinWorkspaceUntrusted: "devin-workspace-untrusted",
@@ -4423,9 +4442,26 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "none",
     },
   },
+  workerQueuePaused: {
+    code: "worker-queue-paused",
+    retry: "after-user-action",
+    ipc: {
+      kind: "none",
+    },
+  },
   workerCommandUnsupported: {
     code: "worker-command-unsupported",
     retry: "never",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "none",
+    },
+  },
+  workerTaskRegistrationFailed: {
+    code: "worker-task-registration-failed",
+    retry: "after-backoff",
     http: {
       status: 409,
     },
@@ -8201,6 +8237,12 @@ export type WorkerReportPart = {
   workerRoleLabel?: string;
   /** ISO 8601 event time, independent of delivery time. */
   occurredAt: string;
+  /** Stable identity of a single report event, independent of the delivery batch. */
+  eventId?: string;
+  /** Verified Worker turn for this report, when known. */
+  workerTurnId?: string;
+  /** Dispatch requests verified to have started or joined this Worker turn. */
+  taskRequestIds?: Array<string>;
   requiresUser: boolean;
   outcome?: string;
   durationMs?: number;

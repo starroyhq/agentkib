@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
@@ -126,6 +126,23 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
       reason === "usage-limit" &&
       ["never", "stale"].includes(usageLimitContinue(state.usageLimit, state.bootId)))
   );
+}
+
+export function claudeScheduleView(state: ClaudeHostState, released = false): SessionSchedule {
+  // A retired unknown attempt leaves a resume guard even after its item stops being active.
+  const paused =
+    !released &&
+    state.paused &&
+    state.reason !== "released" &&
+    (state.queueResumeRequired === true ||
+      state.reason === unconfirmedQueuePause ||
+      state.work.some(active));
+  return {
+    paused,
+    reason: paused ? state.reason : null,
+    revision: state.revision,
+    workerQueueRequiresResume: claudeWorkerQueueNeedsResume(state),
+  };
 }
 
 export function claudeScheduleBlocksWork(

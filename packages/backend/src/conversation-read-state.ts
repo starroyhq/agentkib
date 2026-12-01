@@ -37,6 +37,7 @@ type Candidate = {
 const observationWindowMs = 12_000;
 const maxPollActiveMs = 50;
 const catalogWindowSize = 20;
+const backgroundWindowSize = 8;
 const pendingObservationLimit = 64;
 
 function recentCatalogIds(
@@ -675,37 +676,54 @@ export class ConversationReadStates {
       const start = recent.length ? this.#cursor % recent.length : 0;
       const visible = [...recent.slice(start), ...recent.slice(0, start)];
       const changed = [...this.#pendingObservation].slice(0, catalogWindowSize);
-      const slow = budget.measure(
-        () =>
-          this.store.sessions.nextReadObservation(this.#backgroundCursor, this.#indexedAgents) ??
-          (this.#backgroundCursor
-            ? this.store.sessions.nextReadObservation("", this.#indexedAgents)
-            : undefined),
+      const background = budget.measure(() =>
+        this.store.sessions.nextReadObservations(
+          this.#backgroundCursor,
+          this.#indexedAgents,
+          backgroundWindowSize,
+        ),
       );
-      const background = slow ? [slow] : [];
       // Rotate the first slot among index activity, visible rows and background work.
       // Even a pass that can afford only one read moves a queue forward.
-      const groups = [
-        [changed, visible, background],
-        [visible, changed, background],
-        [background, changed, visible],
-      ][this.#pollRound++ % 3]!;
-      const candidates = [...new Set(groups.flat())];
-      const count = Math.min(catalogWindowSize, candidates.length);
+      const first = this.#pollRound++ % 3;
+      const foreground = [
+        ...new Set(first === 1 ? [...visible, ...changed] : [...changed, ...visible]),
+      ].slice(0, catalogWindowSize);
+      const firstBackground = first === 2 ? background[0] : undefined;
+      const remainingBackground = firstBackground ? background.slice(1) : background;
+      const candidates = [
+        ...(firstBackground ? [{ id: firstBackground, slow: true }] : []),
+        ...foreground.map((id) => ({ id, slow: false })),
+        ...remainingBackground.map((id) => ({ id, slow: true })),
+      ];
       const deadline = now + 4_500;
       let freshnessChanged = false;
-      for (let n = 0; n < count && !this.#closed; n++) {
+      let resolvedNewBackground = false;
+      const visited = new Set<string>();
+      for (const { id, slow } of candidates) {
+        if (visited.has(id)) {
+          if (slow) this.#backgroundCursor = id;
+          continue;
+        }
         // An async resolver may complete synchronously. Give the IPC and heartbeat
         // an event-loop turn, then stop starting reads after this round's budget.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        if (this.#closed || (n > 0 && (budget.used >= maxPollActiveMs || Date.now() >= deadline)))
+        if (
+          this.#closed ||
+          (visited.size > 0 && (budget.used >= maxPollActiveMs || Date.now() >= deadline))
+        )
           break;
-        const id = candidates[n]!;
-        if (onScreen.has(id)) this.#cursor++;
-        if (id === slow) this.#backgroundCursor = id;
-        const needsRead = this.#pendingObservation.delete(id);
         const candidate = this.#candidates.get(id);
         const target = candidate?.target;
+        // Leave the cursor before the first deferred target for the next round.
+        if (slow && !target && resolvedNewBackground) break;
+        visited.add(id);
+        if (onScreen.has(id)) this.#cursor++;
+        if (slow) {
+          this.#backgroundCursor = id;
+          resolvedNewBackground ||= !target;
+        }
+        const needsRead = this.#pendingObservation.delete(id);
         const wasStale = candidate?.stale ?? true;
         const unchanged = budget.measure(() => {
           if (

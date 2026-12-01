@@ -645,7 +645,7 @@ describe("conversation read-state coordination", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture();
     const owner = f.makeOwner();
-    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
+    vi.spyOn(f.store.sessions, "nextReadObservations").mockReturnValue([]);
     const rows = Array.from({ length: 90 }, (_, index) => ({
       id: `visible-${index}`,
       workspace_id: `w-${Math.floor(index / 30)}`,
@@ -711,7 +711,7 @@ describe("conversation read-state coordination", () => {
     const id = f.store.sessions.id("claude-code", nativeId);
     await owner.get(id, "observer");
     // Keep the slow path pointed at another real row on this tick.
-    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(f.alias);
+    vi.spyOn(f.store.sessions, "nextReadObservations").mockReturnValue([f.alias]);
     const turn = randomUUID();
     appendFileSync(
       file,
@@ -748,6 +748,74 @@ describe("conversation read-state coordination", () => {
     for (let n = 0; n < 3; n++) await new Promise<void>((resolve) => setImmediate(resolve));
     expect(get.mock.calls.some(([observed]) => observed === id)).toBe(false);
   });
+
+  it.each(["established", "new"] as const)(
+    "paces slow observations of %s targets without skipping indexed sessions",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      vi.spyOn(performance, "now").mockReturnValue(0);
+      const f = fixture();
+      f.store.sessions.sync("workspace", "codex", []);
+      const rows: NativeSession[] = Array.from({ length: 11 }, () => ({
+        native_ref: randomUUID(),
+        agent: "claude-code",
+        title: null,
+        created_at: null,
+        updated_at: null,
+        message_count: null,
+        git_branch: null,
+        archived: false,
+        availability: "readable",
+        origin: "interactive",
+        sidechain: false,
+      }));
+      f.store.sessions.sync("workspace", "claude-code", rows);
+      const targets = new Map(
+        rows.map(({ native_ref }) => {
+          const transcript = path.join(f.root, `${native_ref}.jsonl`);
+          writeFileSync(transcript, "");
+          return [
+            f.store.sessions.id("claude-code", native_ref),
+            {
+              provider: "claude-code" as const,
+              nativeId: native_ref,
+              home: f.home,
+              workspace: f.workspace,
+              transcript,
+            },
+          ];
+        }),
+      );
+      const owner = f.makeOwner((id) => targets.get(id) ?? null);
+      const ids = [...targets.keys()].sort();
+      if (mode === "established") {
+        for (const id of ids)
+          expect(await owner.get(id, "observer")).toMatchObject({ freshness: "current" });
+      }
+      const read = vi.spyOn(owner, "get");
+      const checked = vi.spyOn(f.store.sessions, "get");
+      vi.mocked(openSync).mockClear();
+      for (let tick = 0; tick < 2; tick++) {
+        read.mockClear();
+        checked.mockClear();
+        await vi.advanceTimersByTimeAsync(5_000);
+        for (let n = 0; n < 9; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (mode === "established") {
+          const expected = tick === 0 ? ids.slice(0, 8) : [...ids.slice(8), ...ids.slice(0, 5)];
+          expect(checked.mock.calls.map(([id]) => id)).toEqual(expected);
+          expect(read).not.toHaveBeenCalled();
+        } else {
+          expect(read.mock.calls.map(([id]) => id)).toEqual([ids[tick]]);
+        }
+      }
+      if (mode === "established") {
+        const transcripts = new Set([...targets.values()].map(({ transcript }) => transcript));
+        expect(vi.mocked(openSync).mock.calls.some(([file]) => transcripts.has(String(file)))).toBe(
+          false,
+        );
+      }
+    },
+  );
 
   it("visits every ordinary indexed row with a one-read budget while a catalog is active", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
@@ -918,7 +986,7 @@ describe("conversation read-state coordination", () => {
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
       const f = fixture();
       const owner = f.makeOwner();
-      vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
+      vi.spyOn(f.store.sessions, "nextReadObservations").mockReturnValue([]);
       let time = 0;
       vi.spyOn(performance, "now").mockImplementation(() => time);
       vi.spyOn(performance, "eventLoopUtilization").mockReturnValue({
@@ -991,7 +1059,7 @@ describe("conversation read-state coordination", () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     const f = fixture();
     const owner = f.makeOwner();
-    vi.spyOn(f.store.sessions, "nextReadObservation").mockReturnValue(undefined);
+    vi.spyOn(f.store.sessions, "nextReadObservations").mockReturnValue([]);
     await owner.get(f.alias, "local");
     await owner.get("managed", "local");
     const rows = [

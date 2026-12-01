@@ -128,23 +128,30 @@ export class SessionStore {
     return () => this.#activityObservers.delete(observe);
   }
 
-  /** One keyset step through indexed, non-auxiliary conversations. */
-  nextReadObservation(after: string, agents: readonly string[]): string | undefined {
+  /** A bounded keyset page through indexed, non-auxiliary conversations. */
+  nextReadObservations(after: string, agents: readonly string[], limit: number): string[] {
     const list = JSON.stringify(agents);
-    const row = this.sql.one(
-      `SELECT id FROM conversation_sessions
+    const read = (cursor: string, count: number) =>
+      this.sql
+        .rows(
+          `SELECT id FROM conversation_sessions
          WHERE id>? AND origin IS NOT 'auxiliary' AND agent IN (SELECT value FROM json_each(?))
            AND ${visibleClassification("conversation_sessions")}
        UNION ALL SELECT id FROM conversation_collection_sessions
          WHERE id>? AND origin IS NOT 'auxiliary' AND agent IN (SELECT value FROM json_each(?))
            AND ${visibleClassification("conversation_collection_sessions")}
-       ORDER BY id LIMIT 1`,
-      after,
-      list,
-      after,
-      list,
-    );
-    if (typeof row?.id === "string") return row.id;
+       ORDER BY id LIMIT ?`,
+          cursor,
+          list,
+          cursor,
+          list,
+          count,
+        )
+        .flatMap(({ id }) => (typeof id === "string" ? [id] : []));
+    const ids = read(after, limit);
+    if (after && ids.length < limit)
+      ids.push(...read("", limit - ids.length).filter((id) => id <= after));
+    return ids;
   }
 
   nativeRefHint(id: string): string | undefined {

@@ -94,7 +94,7 @@ Browsing, previewing, and diagnostics do not create a manifest or modify agent c
 
 #### Read state
 
-- Open conversations and the 20 most recently updated entries in each active catalog get priority. An indexed update can put an unopened conversation into the next read-state poll. A separate slow pass visits every indexed non-auxiliary conversation with a supported read-state source within three polling rounds per eligible conversation. At a healthy five-second cadence, that is at most 15 seconds × the number of eligible conversations. For example, 360 entries take at most 90 minutes. This covers results after the first successful observation. A paused host, an unreadable source, or a history that is still being read can take longer.
+- Open conversations and the 20 most recently updated entries in each active catalog get priority. An indexed update can put an unopened conversation into the next read-state poll. The background scan checks up to eight eligible non-auxiliary conversations every five seconds, within the 50 ms polling budget. With established targets and enough budget, a full scan takes about 5 seconds × conversation count ÷ 8, or about 4 minutes for 362 entries. Under load, the scan advances at least one entry every three completed polls. It resolves at most one new target per poll. The estimate covers readable sources with an established baseline while the host is running.
 
 - Desktop and Web offer opt-in keyword search over the current host's user/assistant text and readable tool input/output, with workspace, agent, text/tool and archive filters. Search snippets lead to bounded source passages; selected quotations enter the current draft without changing its target and are sent only on explicit user action. Other paired hosts remain title-search only. The local owner controls enable/clear/rebuild, and the global session-index switch also clears the derived body cache.
 - Content adapters cover the eight agents below. Cursor tool records are unsupported; attachments and hidden reasoning are excluded. Damaged, oversized or unsupported source records are marked partial rather than presented as complete. Source changes invalidate old locations and unsent references; Web reads and sends retain separate source/target authorization. See [source matrix, limits and cleanup](sessions/content-search.md). This feature's evidence is TypeScript automation; Windows/Linux native acceptance and model calls were not performed for this round, and historical Rust evidence is not reused.
@@ -270,7 +270,7 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 
 #### 已读状态
 
-- 优先核对已打开的会话，以及每个活跃目录里最近更新的 20 条。索引发现更新后，未打开的会话可进入下一轮已读核对。另有低频轮读，覆盖所有已索引、有已读来源的非辅助会话，最多用会话数的三倍轮次遍历一遍。后台按 5 秒节拍完成轮询时，完整遍历的上限为 15 秒 × 会话数，例如 360 条最多 90 分钟。这个上限适用于已建立基线后的新结果。宿主暂停、来源不可读或历史尚未读完时，核对可能更久。
+- 优先核对已打开的会话，以及每个活跃目录里最近更新的 20 条。索引发现更新后，未打开的会话可进入下一轮已读核对。后台轮读每 5 秒最多检查 8 条符合条件的非辅助会话，受 50 毫秒轮询预算约束。目标已建立且预算充足时，完整遍历约需 5 秒 × 会话数 ÷ 8，362 条约 4 分钟。预算紧张时，每三轮完成的轮询至少推进一条。每轮最多解析一个新目标。时间估算适用于宿主正常运行、来源可读且已建立基线的会话。
 
 - 桌面与 Web 支持默认关闭的本机正文关键字搜索，覆盖用户/助手文字与可读取的工具输入输出，可按工作区、Agent、正文/工具及归档状态筛选。命中片段可定位并选段引用到当前草稿，保持目标会话不变，只有用户明确发送才带入引用；其他配对主机仍只搜索标题。启用、清理、重建限本机所有者操作，会话索引总开关也会清除派生正文缓存。
 - 下表八个 Agent 均有正文来源适配器；Cursor 工具记录尚未支持，附件正文与隐藏推理不在范围内。超限、损坏或不支持的记录明确显示部分覆盖；原文变化会使旧位置及未发送引用失效，Web 来源读取与目标发送分别授权。详见[来源矩阵、上限与清理行为](sessions/content-search.md)。本轮仅有 TypeScript 自动化证据，未执行 Windows/Linux 本机验收或模型调用，不复用历史 Rust 证据。

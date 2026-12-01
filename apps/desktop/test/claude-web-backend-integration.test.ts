@@ -2790,7 +2790,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { local, post, snapshot, reconnect };
     }
 
-    async function exitedTerminalForSend(assigned = false) {
+    async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
       const { nativeId, sessionId } = await terminalSession();
       const { post, snapshot } = await connectTerminal(sessionId, nativeId);
       if (assigned) {
@@ -2804,6 +2804,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           }),
         ).toMatchObject({ lead: { workers: [expect.objectContaining({ sessionId })] } });
       }
+      if (observeWhileConnected)
+        expect(
+          await rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          }),
+        ).toBe(false);
       await post("/v1/events", {
         events: [
           {
@@ -2876,6 +2882,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           state,
           route === "send-only phone" ? route : "desktop",
         );
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps the composer enabled when a terminal exits after its Worker is opened",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true, true);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+        await sendOnceAfterTerminalExit(sessionId, state, "desktop");
       },
     );
 

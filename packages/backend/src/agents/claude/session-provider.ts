@@ -395,6 +395,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
             opened?.sessionId === sessionId &&
             opened.workspaceId === handover.target.workspaceId &&
             opened.stillAssigned() &&
+            this.#openedWorkerAdoptions.has(sessionId) &&
             !automaticReason;
           return {
             ...(awaitingAutomaticTakeover ? claudeTakeoverPending(live) : live),

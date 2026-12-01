@@ -1,4 +1,3 @@
-import { WindowedSessionRows } from "@agentkib/session-ui";
 import {
   catalogIncompletePhrase,
   IconAction,
@@ -6,6 +5,10 @@ import {
   PendingReviewLane,
   presentCatalogSourceReason,
   reasonCodeActionLabel,
+  observeWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  WindowedSessionRows,
   sessionContinuationListState,
   SessionContinuationDot,
   SessionPinnedMark,
@@ -20,7 +23,7 @@ import { WorktreeMark, worktreeCopy, worktreeLabel } from "@agentkib/session-ui"
 import { NativeSelect } from "@agentkib/ui/native-select";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
-import { useId, useState, useRef, Fragment, type ReactNode } from "react";
+import { useId, useState, useRef, useLayoutEffect, Fragment, type ReactNode } from "react";
 import {
   Bot,
   ChevronDown,
@@ -143,6 +146,21 @@ export function SessionCatalog({
     t.untitled,
   );
   const groups = groupSessions(filtered, workspaces ?? [], { execution });
+  const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
+  const positionScope = JSON.stringify([agent, filter, query, execution]);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    restoreSessionScrollAnchor(element, position.current, positionScope);
+    position.current = sessionScrollPosition(element, positionScope);
+  });
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    return observeWindowedSessionRows(element, () => {
+      position.current = sessionScrollPosition(element, positionScope);
+    });
+  }, [positionScope]);
   const agents = [
     ...new Set([...visibleSessions.map((s) => s.agent), ...(agent === "all" ? [] : [agent])]),
   ];
@@ -250,7 +268,16 @@ export function SessionCatalog({
           </label>
         )}
       </div>
-      <div ref={viewport} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4">
+      <div
+        ref={viewport}
+        data-windowed-session-viewport
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4"
+        style={{ overflowAnchor: "none" }}
+        onScroll={(event) => {
+          if (event.target === event.currentTarget)
+            position.current = sessionScrollPosition(event.currentTarget, positionScope);
+        }}
+      >
         {reviewLane && (
           <PendingReviewLane
             sessions={filtered}
@@ -296,12 +323,6 @@ export function SessionCatalog({
               const { sessions: rows, label } = group;
               const open = !!query.trim() || !collapsed[group.id];
               const workerGroups = groupWorkersUnderLeads(rows);
-              const selectedLead =
-                selected &&
-                workerGroups.find(
-                  ({ session, workers }) =>
-                    session.id === selected || workers.some(({ id }) => id === selected),
-                )?.session.id;
               const worktrees = group.worktrees.length
                 ? `${w.count(group.worktrees.length)}: ${group.worktrees.join(", ")}`
                 : "";
@@ -309,7 +330,10 @@ export function SessionCatalog({
               const activity = sessionGroupActivity(rows, locale);
               return (
                 <section key={group.id} className="space-y-1" aria-label={label}>
-                  <div className="relative flex items-center">
+                  <div
+                    className="relative flex items-center"
+                    data-directory-anchor={`workspace:${group.id}`}
+                  >
                     <Button
                       variant="ghost"
                       className="h-auto min-h-11 min-w-11 flex-1 justify-start gap-2 px-2 text-xs text-muted-foreground [&>strong]:min-w-0 [&>strong]:truncate [&>strong]:text-left [&>strong]:font-medium [&>small]:text-[11px]"
@@ -368,7 +392,7 @@ export function SessionCatalog({
                       }
                       viewport={viewport}
                       enabled={filtered.length > 96}
-                      revealKey={selectedLead || undefined}
+                      listLabel={label}
                       render={({ session: topSession, workers }) => {
                         const renderCatalogRow = (
                           s: ConversationSessionSummary,
@@ -407,6 +431,7 @@ export function SessionCatalog({
                               key={s.id}
                               className="group/session flex items-center gap-1"
                               data-session-menu-row
+                              data-directory-anchor={`session:${s.id}`}
                               data-nested-worker={nested ? "true" : undefined}
                             >
                               <Button
@@ -414,7 +439,6 @@ export function SessionCatalog({
                                 className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left [&>strong]:min-w-0 [&>strong]:flex-1 [&>strong]:truncate [&>strong]:text-[13px] [&>strong]:font-normal ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
                                 aria-label={`${description}${runtime?.dot ? ` · ${runtime.label}` : ""}`}
                                 title={description}
-                                data-windowed-session-button
                                 aria-current={s.id === selected ? "page" : undefined}
                                 disabled={s.availability !== "readable"}
                                 onClick={() => onSelect(s.id)}
@@ -521,7 +545,7 @@ export function SessionCatalog({
                                   estimate={48}
                                   viewport={viewport}
                                   enabled={filtered.length > 96 && workers.length > 24}
-                                  revealKey={selected}
+                                  listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
                                   render={(worker) => renderCatalogRow(worker, true)}
                                 />
                               </div>

@@ -752,7 +752,12 @@ export function WorkspaceSessionsPage({
             refreshing={refreshing}
             onRetry={catalog.refresh}
           />
-          <div ref={sessionListViewport} role="list" className="min-h-0 flex-1 overflow-auto p-2">
+          <div
+            ref={sessionListViewport}
+            data-windowed-session-viewport
+            role="list"
+            className="min-h-0 flex-1 overflow-auto p-2"
+          >
             <WindowedSessionRows
               items={filtered}
               rowKey={(session) => session.id}

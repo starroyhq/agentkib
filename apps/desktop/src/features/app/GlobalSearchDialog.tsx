@@ -381,6 +381,7 @@ export function GlobalSearchDialog({
             </div>
             <div
               ref={resultsRef}
+              data-windowed-session-viewport
               className="min-h-0 overflow-y-auto p-2"
               style={{ maxHeight: "min(520px, calc(80dvh - 56px))" }}
             >

@@ -1,4 +1,10 @@
-import { WindowedSessionRows } from "@agentkib/session-ui";
+import {
+  observeWindowedSessionRows,
+  resampleWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  WindowedSessionRows,
+} from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
 import { sessionCollection } from "@agentkib/runtime-protocol";
@@ -50,19 +56,6 @@ import {
   useSessionDirectoryAgentMotion,
 } from "./session-directory-agent-motion";
 
-function directoryPosition(element: HTMLElement, scope: string) {
-  const viewport = element.getBoundingClientRect();
-  return {
-    scope,
-    scroll: element.scrollTop,
-    anchors: Array.from(element.querySelectorAll<HTMLElement>("[data-directory-anchor]"))
-      .map((node) => ({ node, box: node.getBoundingClientRect() }))
-      .filter(({ box }) => box.height > 0 && box.bottom > viewport.top && box.top < viewport.bottom)
-      .slice(0, 3)
-      .map(({ node, box }) => ({ id: node.dataset.directoryAnchor!, top: box.top - viewport.top })),
-  };
-}
-
 export function SessionDirectory({
   onMenuOpenChange,
 }: { onMenuOpenChange?: (open: boolean) => void } = {}) {
@@ -93,7 +86,7 @@ export function SessionDirectory({
     })),
   );
   const scrollRef = useRef<HTMLDivElement>(null);
-  const position = useRef<ReturnType<typeof directoryPosition> | undefined>(undefined);
+  const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([view.agent, view.filter, view.host, view.unreadOnly]);
   // Review filtering is directory-only: an ACK must not close the reader it came from.
   const directorySessions = useMemo(
@@ -111,6 +104,7 @@ export function SessionDirectory({
     const element = scrollRef.current;
     if (!element) return;
     element.scrollTop = useSessionViewStore.getState().scrollTop;
+    resampleWindowedSessionRows(element);
     useSessionViewStore.getState().setScrollTop(element.scrollTop);
   }, [directoryReady]);
   const {
@@ -145,29 +139,28 @@ export function SessionDirectory({
       position.current = undefined;
       return;
     }
-    const previous = position.current;
-    if (previous?.scope === positionScope && previous.scroll > 0) {
-      const top = element.getBoundingClientRect().top;
-      const nodes = Array.from(element.querySelectorAll<HTMLElement>("[data-directory-anchor]"));
-      for (const anchor of previous.anchors) {
-        const node = nodes.find((item) => item.dataset.directoryAnchor === anchor.id);
-        const box = node?.getBoundingClientRect();
-        if (!box || box.height <= 0) continue;
-        element.scrollTop += box.top - top - anchor.top;
-        break;
-      }
-    }
-    position.current = directoryPosition(element, positionScope);
+    restoreSessionScrollAnchor(element, position.current, positionScope);
+    position.current = sessionScrollPosition(element, positionScope);
     setScrollTop(element.scrollTop);
   }, [
     agentMotion.active,
     directorySessions,
     hub.workspaces,
     directoryReady,
+    view.sessionOrder,
+    view.collapsed,
+    view.collapsedLeads,
     positionScope,
     revealed,
     setScrollTop,
   ]);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element || !directoryReady || agentMotion.active || revealed) return;
+    return observeWindowedSessionRows(element, () => {
+      position.current = sessionScrollPosition(element, positionScope);
+    });
+  }, [agentMotion.active, directoryReady, positionScope, revealed]);
   // A revealed session can sit in its repository's group rather than its own workspace's.
   const windowed = directorySessions.length > 96;
   const revealedGroup = revealed
@@ -193,12 +186,14 @@ export function SessionDirectory({
       </div>
       <div
         className="session-directory-tree min-h-0 flex-1 overflow-auto overscroll-contain pl-2 pr-2 pb-3"
+        data-windowed-session-viewport
+        style={{ overflowAnchor: "none" }}
         data-directory-agent-motion={agentMotion.active || undefined}
         ref={scrollRef}
         onScroll={(event) => {
           if (directoryReady && event.target === event.currentTarget) {
             if (!agentMotion.active)
-              position.current = directoryPosition(event.currentTarget, positionScope);
+              position.current = sessionScrollPosition(event.currentTarget, positionScope);
             view.setScrollTop(event.currentTarget.scrollTop);
           }
         }}
@@ -230,7 +225,7 @@ export function SessionDirectory({
               sessions[index] = sessionWithObservedActivity(sessions[index], selectedLive);
           }
           const workerGroups = groupWorkersUnderLeads(sessions);
-          const revealRow = revealed ?? hub.selected?.id;
+          const revealRow = revealed;
           const revealLead =
             revealRow &&
             workerGroups.find(
@@ -361,6 +356,7 @@ export function SessionDirectory({
                   <WindowedSessionRows
                     items={expanded || agentMotion.active ? workerGroups : []}
                     rowKey={({ session }) => session.id}
+                    listLabel={label ?? group.name}
                     estimate={({ session, workers }) =>
                       32 +
                       (view.unreadOnly ||
@@ -659,6 +655,7 @@ export function SessionDirectory({
                                 items={workers}
                                 rowKey={(worker) => worker.id}
                                 estimate={34}
+                                listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
                                 viewport={scrollRef}
                                 enabled={windowed && workers.length > 24}
                                 revealKey={revealRow}

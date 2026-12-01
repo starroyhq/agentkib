@@ -185,7 +185,7 @@ export function PendingReviewLane<
   locale: string;
   onSelect: (id: string) => void;
   context?: object | string | ((session: T) => object | string);
-  viewport?: import("react").RefObject<HTMLElement | null>;
+  viewport?: RefObject<HTMLElement | null>;
 }) {
   const rows = pendingReviewSessions(sessions);
   const copy = readStateCopy(locale);
@@ -194,7 +194,7 @@ export function PendingReviewLane<
     <button
       type="button"
       key={row.id}
-      data-windowed-session-button
+      data-directory-anchor={`review:${row.id}`}
       className="flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
       onClick={() => {
         requestReadReview(
@@ -226,6 +226,7 @@ export function PendingReviewLane<
           items={rows}
           rowKey={(row) => row.id}
           estimate={44}
+          listLabel={copy.pending}
           viewport={viewport}
           enabled={rows.length > 96}
           render={render}

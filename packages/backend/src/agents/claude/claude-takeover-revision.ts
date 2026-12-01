@@ -12,6 +12,11 @@ type Grant = {
 const ttlMs = 15_000;
 const maxGrants = 256;
 
+// Trusted desktop IPC and its conversation HTTP adapter represent the same local person.
+function deviceKey(deviceId: unknown) {
+  return deviceId === "desktop-local" ? "agentkib-local-owner" : deviceId;
+}
+
 export function claudeTakeoverPending(live: Live): Live {
   return { ...live, status: "starting", sendEnabled: false };
 }
@@ -79,7 +84,7 @@ export class ClaudeTakeoverRevision {
     const grant = this.#grants.get(sessionId);
     if (
       !grant ||
-      grant.deviceId !== request.deviceId ||
+      deviceKey(grant.deviceId) !== deviceKey(request.deviceId) ||
       !object(live.execution) ||
       live.execution.owner !== "agentkib" ||
       grant.from !== request.expectedRevision ||
@@ -98,7 +103,10 @@ export class ClaudeTakeoverRevision {
 
   invalidate(sessionId?: string, deviceId?: string): void {
     for (const [id, grant] of this.#grants)
-      if ((!sessionId || id === sessionId) && (!deviceId || grant.deviceId === deviceId))
+      if (
+        (!sessionId || id === sessionId) &&
+        (!deviceId || deviceKey(grant.deviceId) === deviceKey(deviceId))
+      )
         this.#grants.delete(id);
   }
 }

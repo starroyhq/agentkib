@@ -51,6 +51,16 @@ describe("Claude takeover first input", () => {
     expect(grant.consume(owned, send)).toBe(false);
   });
 
+  it("shares the one allowance across the two trusted local transport IDs", () => {
+    const grant = new ClaudeTakeoverRevision();
+    grant.remember(before, owned, "agentkib-local-owner", "plan");
+    expect(grant.consume(owned, { ...send, deviceId: "desktop-local" })).toBe(true);
+    expect(grant.consume(owned, { ...send, deviceId: "agentkib-local-owner" })).toBe(false);
+    grant.remember(before, owned, "desktop-local", "plan");
+    grant.invalidate(undefined, "agentkib-local-owner");
+    expect(grant.consume(owned, { ...send, deviceId: "desktop-local" })).toBe(false);
+  });
+
   it("expires and cannot be used after device revocation", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2026, 11, 1, 0, 0, 0));

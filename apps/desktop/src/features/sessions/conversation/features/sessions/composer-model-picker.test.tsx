@@ -333,6 +333,61 @@ describe("composer model picker", () => {
     expect(props.onChange).toHaveBeenCalledOnce();
   });
 
+  it("uses the host effort decision without writing back the displayed native model", async () => {
+    const native = settings();
+    native.current = { modelId: "opus", effort: "low" };
+    native.selected = {};
+    native.options.models = [
+      { id: "opus", name: "Opus", efforts: ["low", "high"], serviceTierIds: [] },
+      { id: "opus[1m]", name: "Opus 1M", efforts: ["low", "high"], serviceTierIds: [] },
+    ];
+    native.writable.effort = { available: false, reason: "native-model-unconfirmed" };
+    const { rerender } = render(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={native.current}
+        coalescedChanges
+      />,
+    );
+    const popup = await openPicker();
+    const slider = within(popup).getByRole("slider", { name: copy.chooseEffort });
+    expect(slider).toBeDisabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).not.toHaveBeenCalled();
+
+    const selection = { modelId: "opus[1m]", effort: "low" };
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={selection}
+        coalescedChanges
+        showDraftSelection
+        explicitModelDraft
+      />,
+    );
+    expect(slider).toBeEnabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+    vi.mocked(props.onChange).mockClear();
+
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={{
+          ...native,
+          selected: selection,
+          writable: { ...native.writable, effort: { available: true } },
+        }}
+        selection={selection}
+        coalescedChanges
+      />,
+    );
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+  });
+
   it("supports keyboard selection and Escape dismissal without an extra save", async () => {
     const user = userEvent.setup();
     render(<ComposerModelPicker {...props} />);

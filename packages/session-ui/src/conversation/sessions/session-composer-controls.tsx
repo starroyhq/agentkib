@@ -1530,6 +1530,7 @@ export function SessionComposerControls({
                 saving,
                 coalescedChanges: true,
                 showDraftSelection: !!modelDraft.fields,
+                explicitModelDraft: modelDraft.fields?.model !== undefined,
                 loading:
                   preparingSettings || (online && settingsReadable && !settings && !settingsError),
                 readError: settingsError,

@@ -203,6 +203,7 @@ export function ComposerModelPicker({
   saving,
   coalescedChanges = false,
   showDraftSelection = false,
+  explicitModelDraft = false,
   loading = false,
   readError,
   provider = settings?.provider,
@@ -236,6 +237,7 @@ export function ComposerModelPicker({
   saving: boolean;
   coalescedChanges?: boolean;
   showDraftSelection?: boolean;
+  explicitModelDraft?: boolean;
   loading?: boolean;
   readError?: string;
   provider?: SessionProviderCapabilities;
@@ -446,9 +448,12 @@ export function ComposerModelPicker({
   // An effort or tier-only write may target another model until a selection is known.
   const tierWritable = writable && !fallback && settings?.writable.serviceTier?.available;
   const fastWritable = tierWritable && fastSupported;
-  const effortWritable =
-    writable && !fallback && !retainedScale && settings?.writable.effort?.available;
   const effortNeedsModel = settings?.writable.effort?.reason === "native-model-unconfirmed";
+  const effortWritable =
+    writable &&
+    !fallback &&
+    !retainedScale &&
+    (settings?.writable.effort?.available || (effortNeedsModel && explicitModelDraft));
   const restoresDefaults = settings?.writable.restoreDefaults?.available === true;
   const clearsEffort = !restoresDefaults && clearEffort && !!selection?.effort;
   const resetLabel = clearsEffort ? copy.useDefaultEffort : copy.reset;

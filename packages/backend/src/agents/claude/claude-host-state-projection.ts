@@ -16,14 +16,13 @@ import type {
 import type { ClaudeRecord } from "./claude-managed-record";
 import {
   canSteerClaudeQueueItem,
-  claudeScheduleView,
   validClaudeDeviceId,
   type ClaudeHostState,
   type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
 
-import { claudeScheduleNeedsUser } from "./claude-schedule-recovery";
+import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
 
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
@@ -49,7 +48,11 @@ export function projectClaudeQueue(state: ClaudeHostState): Record<string, unkno
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
     .map((item) => item.id);
   const schedule = claudeScheduleView(state);
-  const automationPaused = claudeScheduleNeedsUser(state);
+  const automationPaused =
+    claudeScheduleNeedsUser(state) &&
+    state.work.some(
+      ({ kind, status }) => status === "pending" && (kind === "report" || kind === "continue"),
+    );
   return {
     available: true,
     ...(unconfirmedItemIds.length ? { unconfirmedItemIds } : {}),

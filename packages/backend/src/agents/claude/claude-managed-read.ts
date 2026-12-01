@@ -80,6 +80,7 @@ import {
   type ClaudeRecord,
 } from "./claude-managed-record";
 import {
+  claudeAcceptedReceipt,
   claudeHasPendingOwnership,
   claudeOwnershipPending,
   recordClaudeControlPreflightRefusal,
@@ -225,7 +226,6 @@ import {
   claudeCommandFingerprintInput,
   canSteerClaudeQueueItem,
   scheduleRequiresReconcile,
-  claudeScheduleView,
   type ClaudeHostState,
   type ClaudeHostWork,
   type ClaudeLocalTitleScope,
@@ -242,6 +242,7 @@ import {
   claudeScheduleBlocksWork,
   claudeScheduleListEntry,
   claudeScheduleNeedsUser,
+  claudeScheduleView,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
   type ClaudeSchedulePermit,
@@ -1329,23 +1330,29 @@ export class ClaudeManagedReadOwner {
       current.snapshot = snapshot as unknown as Record<string, unknown>;
       if (operation === "send") current.fresh = false;
       this.#save(current);
-      if (operation === "send" && snapshot.status !== "idle")
-        publishClaudeLive(this.#publishConversationEvent, id, () =>
-          this.#streamLive(id, snapshot, current),
-        );
-      // This optional projection cannot change the outcome of an accepted native control.
-      const nextLive = await this.#live(id, true).catch(() => undefined);
-      const result = {
-        accepted: true,
-        completed: false,
+      // Send state has a separate stream. A second ownership check must not delay its receipt.
+      const nextLive =
+        operation === "send" ? undefined : await this.#live(id, true).catch(() => undefined);
+      const result = claudeAcceptedReceipt(
+        id,
         requestId,
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        controlOutcome: "accepted",
-        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
-        ...(nextLive ? { live: nextLive } : {}),
-      };
+        this.bootId,
+        value.publicInputHash,
+        nextLive,
+      );
       receipt.finish(result);
+      if (operation === "send") {
+        try {
+          if (this.#hostState.peek(id)?.reason === "released")
+            this.#hostState.recoverObservedPause(id);
+        } catch {
+          // The scheduler will recheck the pause independently of the accepted send.
+        }
+        if (snapshot.status !== "idle")
+          publishClaudeLive(this.#publishConversationEvent, id, () =>
+            this.#streamLive(id, snapshot, current),
+          );
+      }
       return result;
     } catch (error) {
       if (quit && !dispatched && error instanceof ClaudeUndispatchedError) {

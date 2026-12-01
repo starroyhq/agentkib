@@ -44,6 +44,25 @@ export function claudeHasPendingOwnership(
   return claudeOwnershipPending(readPendingManagedCommands(dataDir, sessionId), transferring);
 }
 
+export function claudeAcceptedReceipt(
+  sessionId: string,
+  requestId: string,
+  runtimeBootId: string,
+  publicInputHash?: string,
+  live?: Record<string, unknown>,
+) {
+  return {
+    accepted: true,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId,
+    controlOutcome: "accepted",
+    ...(publicInputHash ? { publicInputHash } : {}),
+    ...(live ? { live } : {}),
+  };
+}
+
 /** Preserve the original request's receipt if a valid control is refused before dispatch. */
 export function recordClaudeControlPreflightRefusal(
   dataDir: string,

@@ -29,7 +29,10 @@ import {
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
-import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import {
+  ClaudeOwnershipCache,
+  ClaudeSessionOwnerProbe,
+} from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { captureClaudeTranscriptMark } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import * as sessionLogs from "../../../packages/backend/src/session-log-reader";
 import {
@@ -3299,6 +3302,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("commits an accepted send without waiting for a second ownership read", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const requestId = randomUUID();
+      const readStarted = deferred<void>();
+      const releaseRead = deferred<void>();
+      let written = false;
+      const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+      vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(async function (
+        this: ClaudeManagedRunnerProcess,
+        ...args
+      ) {
+        await nativeSend.apply(this, args);
+        written = true;
+      });
+      const read = ClaudeOwnershipCache.prototype.reason;
+      vi.spyOn(ClaudeOwnershipCache.prototype, "reason").mockImplementation(async function (
+        this: ClaudeOwnershipCache,
+        ...args
+      ) {
+        if (written && args[1] === sessionId) {
+          readStarted.resolve();
+          await releaseRead.promise;
+        }
+        return read.apply(this, args);
+      });
+      const send = control(f.owner, sessionId, "send", {
+        requestId,
+        text: "Persist the acknowledged native input",
+      });
+      try {
+        const first = await Promise.race([send, readStarted.promise.then(() => "read before ack")]);
+        expect(first).toMatchObject({ accepted: true, controlOutcome: "accepted", requestId });
+        expect(written).toBe(true);
+        expect(
+          readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" }),
+        ).toMatchObject({ status: "accepted" });
+      } finally {
+        releaseRead.resolve();
+        await send;
+      }
+    });
+
     it.each([false, true])(
       "preserves a lazy fork through release and the next send (restart=%s)",
       async (restart) => {
@@ -3327,7 +3373,34 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           owner = f.makeOwner();
         }
         expect(f.frames()).toHaveLength(before);
-        await control(owner, fork.sessionId, "send", { text: "child continuation" });
+        expect(await owner.live(fork.sessionId, true)).toMatchObject({
+          schedule: { paused: false, reason: null },
+        });
+        const starting = deferred<void>();
+        const release = deferred<void>();
+        const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(
+          async function (this: ClaudeManagedRunnerProcess, ...args) {
+            starting.resolve();
+            await release.promise;
+            await nativeSend.apply(this, args);
+          },
+        );
+        const sending = control(owner, fork.sessionId, "send", { text: "child continuation" });
+        try {
+          await Promise.race([
+            starting.promise,
+            sending.then(() => {
+              throw new Error("The send returned before the resumed runner started");
+            }),
+          ]);
+          expect(await owner.live(fork.sessionId, true)).toMatchObject({
+            schedule: { paused: false, reason: null },
+          });
+        } finally {
+          release.resolve();
+          expect(await sending).toMatchObject({ accepted: true });
+        }
         await expect.poll(async () => (await owner.live(fork.sessionId, true)).status).toBe("idle");
         expect(
           f
@@ -5486,6 +5559,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect
         .poll(async () => (await f.owner.live(second.sessionId, true)).status)
         .toBe("idle");
+      expect(new ClaudeHostStateStore(f.root, owner.bootId).read(fork.sessionId)).toMatchObject({
+        paused: false,
+        reason: null,
+      });
       const third = await create(f.owner, { deviceId: "device-c" });
       await control(f.owner, third.sessionId, "queue-add", { deviceId: "device-c", text: "C" });
       const initializations = f

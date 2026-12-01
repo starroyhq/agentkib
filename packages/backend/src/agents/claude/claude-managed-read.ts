@@ -234,19 +234,15 @@ import {
   type ClaudeLocalTitleScope,
   type ClaudeSettings,
 } from "./claude-host-state";
-import {
-  AUTO_CONTINUE_TEXT,
-  usageLimitArmable,
-  usageLimitAutoContinue,
-  usageLimitView,
-} from "../../usage-limit";
+import { usageLimitArmable, usageLimitAutoContinue, usageLimitView } from "../../usage-limit";
 import {
   armClaudeScheduleUsageLimit,
   claudeScheduleBlocksWork,
   claudeScheduleListEntry,
   claudeScheduleNeedsUser,
-  claudeScheduleReady,
   claudeScheduleQuotaReaders,
+  claudeScheduleReady,
+  continueScheduledClaudeLimit,
   expireClaudeSchedulePermits,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
@@ -2672,12 +2668,7 @@ export class ClaudeManagedReadOwner {
     const record = this.#load(id);
     if (!record || record.released) throw new Error("session-unavailable");
     this.#validate(record);
-    const outcome = this.#hostState.continueAfterLimit(
-      id,
-      AUTO_CONTINUE_TEXT["claude-code"],
-      Date.now(),
-      this.#usageLimitAccount(),
-    );
+    const outcome = continueScheduledClaudeLimit(this.#hostState, id, this.#usageLimitAccount());
     if (outcome === "continued" || outcome === "off") this.#catalogChanged?.();
     return { accepted: outcome === "continued", outcome };
   }

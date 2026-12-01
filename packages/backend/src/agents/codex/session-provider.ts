@@ -4623,8 +4623,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("stale-or-disabled-control");
       };
       const beforeDispatch = () => {
-        assertDispatchable();
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
+        assertDispatchable();
         if (method === "thread/queue/add")
           this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();

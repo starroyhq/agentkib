@@ -153,6 +153,23 @@ function pendingReport(stepId: string, outcome: "continue" | "complete" | "block
 }
 
 describe("Claude scheduling candidates", () => {
+  it("does not keep the one-second cadence for a paused lead's queued report", async () => {
+    const { sessionId, store } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued({ kind: "report" })));
+    let paused = true;
+    const list = () =>
+      claudeScheduleListEntry(
+        { id: sessionId, workspaceId: "fixture" },
+        { revision: 1 },
+        store.read(sessionId),
+        null,
+        { delegationPaused: () => paused },
+      );
+    expect(list()).toMatchObject({ pending: false, continueAt: null });
+    paused = false;
+    expect(list()).toMatchObject({ pending: true });
+  });
+
   it("reads delegation pause only for eligible automatic work and a real quota deadline", async () => {
     const { directory, sessionId, store } = await fixture();
     const paused = vi.fn(() => true);

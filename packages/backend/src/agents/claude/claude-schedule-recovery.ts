@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import {
+  AUTO_CONTINUE_TEXT,
   armUsageLimit,
   usageLimitAutoContinue,
   usageLimitContinue,
@@ -394,6 +395,14 @@ export function claudeScheduleQuotaReaders(
     autoContinue: () => (autoContinue ??= usageLimitAutoContinue(dataDir)),
     delegationPaused: continuation.userDelegationPaused,
   };
+}
+
+export function continueScheduledClaudeLimit(
+  host: Pick<ClaudeHostStateStore, "continueAfterLimit">,
+  id: string,
+  accountKey: string | null,
+) {
+  return host.continueAfterLimit(id, AUTO_CONTINUE_TEXT["claude-code"], Date.now(), accountKey);
 }
 
 export function claudeScheduleListEntry(

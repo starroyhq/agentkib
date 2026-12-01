@@ -1016,7 +1016,8 @@ describe.each(["codex", "claude-code"] as const)(
         sessionId: "original",
         text: "First continued message",
       });
-      expect(result.current.message).toBe(agent === "claude-code" ? "" : "First continued message");
+      const detaches = host.liveById.get("original")?.executionMode === "claude-managed";
+      expect(result.current.message).toBe(detaches ? "" : "First continued message");
       expect(result.current.canSend).toBe(false);
       expect(readPending(host.scope)).toEqual([
         expect.objectContaining({ sessionId: "original", kind: "send" }),

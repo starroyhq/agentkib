@@ -114,23 +114,23 @@ function trackThreadRows() {
 }
 
 describe("Codex single-thread resolution", () => {
-  it("uses a bound native ID after the first opaque lookup without changing directory lists", async () => {
+  it("uses a bound native ID from the first lookup without changing directory lists", async () => {
     const f = fixture(40);
     const id = f.store.sessions.id("codex", "thread-17");
     const queries = trackThreadRows();
     const first = await f.readers.resolve(id);
     expect(first.native.native_ref).toBe("thread-17");
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatchObject({ bindings: [], rows: 40 });
+    expect(first.workspace).toBe(f.workspace);
+    expect(first.transcript).toBe(path.join(f.home, "thread-17.jsonl"));
     for (let index = 0; index < 8; index += 1) expect(await f.readers.resolve(id)).toEqual(first);
-    expect(queries.slice(1)).toHaveLength(8);
-    for (const query of queries.slice(1)) {
+    expect(await f.newReaders().resolve(id)).toEqual(first);
+    expect(queries).toHaveLength(10);
+    for (const query of queries) {
       expect(query.sql).toContain(" WHERE id=?");
       expect(query).toMatchObject({ bindings: ["thread-17"], rows: 1 });
     }
     expect(f.codex.list(f.workspace).sessions).toHaveLength(40);
-    expect(queries.at(-1)).toMatchObject({ bindings: [], rows: 40 });
-    expect(await f.newReaders().resolve(id)).toEqual(first);
+    expect(queries).toHaveLength(11);
     expect(queries.at(-1)).toMatchObject({ bindings: [], rows: 40 });
   });
 

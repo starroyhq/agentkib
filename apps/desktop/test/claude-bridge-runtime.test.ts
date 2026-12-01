@@ -2289,6 +2289,39 @@ describe.skipIf(process.platform !== "darwin")(
           await client.connect(
             new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
           );
+          if (sourceKind === "unbound terminal" && recordedMode === "acceptEdits") {
+            const readingList = new AsyncLocalStorage<boolean>();
+            const call = OrchestrationService.prototype.call;
+            const endpoint = vi
+              .spyOn(OrchestrationService.prototype, "call")
+              .mockImplementation(function (this: OrchestrationService, ...args) {
+                return readingList.run(args[1] === "worker_list", () => call.apply(this, args));
+              });
+            const original = ClaudeSessions.prototype.targetedSource;
+            const locate = vi.fn();
+            const targeted = vi
+              .spyOn(ClaudeSessions.prototype, "targetedSource")
+              .mockImplementation(function (this: ClaudeSessions, match, workspace) {
+                if (
+                  readingList.getStore() &&
+                  (typeof match === "string" ? match === nativeId : match(nativeId))
+                )
+                  locate();
+                return original.call(this, match, workspace);
+              });
+            try {
+              for (let request = 1; request <= 2; request++) {
+                const listed = await client.callTool({ name: "worker_list", arguments: {} });
+                expect(JSON.parse(listed.content[0].text)).toMatchObject({
+                  workers: [{ worker: "worker-1", status: "idle" }],
+                });
+                expect(locate).toHaveBeenCalledTimes(request);
+              }
+            } finally {
+              targeted.mockRestore();
+              endpoint.mockRestore();
+            }
+          }
           const send = async () => {
             const result = await client.callTool({
               name: "worker_send",

@@ -34,6 +34,7 @@ import {
   quitWorkReportSummary,
   type QuitWorkReportOutcome,
 } from "./sessions/quit-work-result";
+import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import type { HostResourceSummary } from "./host-resource-summary";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import {
@@ -2218,7 +2219,7 @@ export class OrchestrationService {
       switch (name) {
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
-            this.#list(lead, options.hostResources !== false),
+            withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
           );
         case "worker_send":
           return await this.#send(lead, input);

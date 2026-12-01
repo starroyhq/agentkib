@@ -410,6 +410,7 @@ export class CodexOwnerWait {
     const remote = !entry.worker && !isLocalCodexSender(entry.request.deviceId);
     if (remote && !authorizedByHost) {
       this.#ready.set(request.sessionId, entry);
+      this.deps.changed(request.sessionId);
       return;
     }
     const beforeDispatch = () => {

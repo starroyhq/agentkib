@@ -70,6 +70,7 @@ import { NativeMemoryObservation } from "./native-memory-observation";
 import {
   NATIVE_MEMORY_CHANGED,
   QUIT_WORK_RESULTS_CHANGED,
+  SCHEDULE_CHANGED,
   type QuitWorkDecision,
   type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
@@ -379,6 +380,7 @@ async function startApplication(): Promise<void> {
   selectedRuntimeHost.on("ready", (handshake: RuntimeHandshakeResult) => {
     runtimeHandshake = handshake;
     observeVisibleWorker();
+    sharedControl.claudeScheduler?.wake();
     startupBenchmark.setRuntimePid(handshake.pid);
     startupBenchmark.mark("runtime-handshake");
     refreshCoordinator?.setRuntimeAvailable(true);
@@ -421,7 +423,8 @@ async function startApplication(): Promise<void> {
         runtimePresence = params;
         applyRuntimeClientRole();
       }
-    } else if (method === NATIVE_MEMORY_CHANGED)
+    } else if (method === SCHEDULE_CHANGED) sharedControl.claudeScheduler?.wake();
+    else if (method === NATIVE_MEMORY_CHANGED)
       sendRendererEvent("agentkib:native-memory-changed", {});
     else if (method === QUIT_WORK_RESULTS_CHANGED)
       sendRendererEvent("agentkib:home:quit-work-results-changed", {});
@@ -672,6 +675,7 @@ async function startApplication(): Promise<void> {
   });
   powerMonitor.on("resume", () => {
     systemSuspended = false;
+    sharedControl.claudeScheduler?.wake();
     void webAccess?.resumeRelay();
     updatePowerActivity();
   });

@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const io = vi.hoisted(() => ({
   files: new Map<number, string>(),
   bytes: new Map<string, number>(),
+  headers: new Map<string, number>(),
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -45,6 +46,10 @@ vi.mock("node:fs", async (importOriginal) => {
     readSync: ((...args: Parameters<typeof actual.readSync>) => {
       const bytes = Reflect.apply(actual.readSync, actual, args) as number;
       count(args[0], bytes);
+      const file = io.files.get(args[0]);
+      if (file && (args as readonly unknown[])[4] === 0 && bytes > 0) {
+        io.headers.set(file, (io.headers.get(file) ?? 0) + 1);
+      }
       return bytes;
     }) as typeof actual.readSync,
     readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
@@ -68,6 +73,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   io.bytes.clear();
+  io.headers.clear();
   vi.restoreAllMocks();
 });
 
@@ -473,27 +479,29 @@ describe("Claude read observation cost and identity boundaries", () => {
     expect(document).not.toHaveBeenCalled();
   });
 
-  it("uses one discovery and no complete document for an unmanaged live read and each history page", async () => {
+  it("resolves only the target for an unmanaged live read and each history page", async () => {
     const f = await fixture();
     const discoveries = vi.spyOn(ClaudeSessions.prototype, "list");
+    const targeted = vi.spyOn(ClaudeSessions.prototype, "targetedSource");
     const document = vi.spyOn(f.sessions, "document");
     const fingerprint = vi.spyOn(f.sessions, "verifiedClaudeControlTarget");
     await f.owner.live(f.id, true);
-    expect(discoveries).toHaveBeenCalledTimes(1);
+    expect(targeted).toHaveBeenCalledExactlyOnceWith(f.nativeId, f.workspace);
     expect(document).not.toHaveBeenCalled();
     expect(fingerprint).not.toHaveBeenCalled();
-    discoveries.mockClear();
+    targeted.mockClear();
     const page = (await f.owner.events(f.id, null, 50)) as {
       events: unknown[];
       next_cursor: string;
     };
     expect(page.events).toHaveLength(40); // 20 user turns with one reply each.
     expect(page.next_cursor).toBeTruthy();
-    expect(discoveries).toHaveBeenCalledTimes(1);
-    discoveries.mockClear();
+    expect(targeted).toHaveBeenCalledExactlyOnceWith(f.nativeId, f.workspace);
+    targeted.mockClear();
     const older = (await f.owner.events(f.id, page.next_cursor, 50)) as { events: unknown[] };
     expect(older.events).toHaveLength(50);
-    expect(discoveries).toHaveBeenCalledTimes(1);
+    expect(targeted).toHaveBeenCalledExactlyOnceWith(f.nativeId, f.workspace);
+    expect(discoveries).not.toHaveBeenCalled();
     expect(document).not.toHaveBeenCalled();
     expect(fingerprint).not.toHaveBeenCalled();
   });
@@ -608,7 +616,9 @@ describe("Claude read observation cost and identity boundaries", () => {
         changed === "workspace"
           ? "session-workspace-mismatch"
           : "auxiliary-session-not-controllable";
+      const headsBefore = io.headers.get(f.file) ?? 0;
       await expect(f.owner.live(f.id, true)).rejects.toThrow(reason);
+      expect(io.headers.get(f.file)).toBeGreaterThan(headsBefore);
       await expect(f.owner.events(f.id, null, 50)).rejects.toThrow(reason);
       await expect(f.owner.historyVersion(f.id)).rejects.toThrow(reason);
     },

@@ -3,7 +3,12 @@ import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
-import { armUsageLimit, usageLimitContinue, type UsageLimit } from "../../usage-limit";
+import {
+  armUsageLimit,
+  usageLimitAutoContinue,
+  usageLimitContinue,
+  type UsageLimit,
+} from "../../usage-limit";
 import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
@@ -377,6 +382,20 @@ export function claudeScheduleReady(live: Record<string, unknown>): boolean {
   return live.status === "idle" && live.activity !== "compacting" && !live.ownershipReason;
 }
 
+export function claudeScheduleQuotaReaders(
+  dataDir: string,
+  readAccount: () => string | null,
+  continuation: { userDelegationPaused?: (sessionId: string) => boolean },
+) {
+  let accountKey: string | null | undefined;
+  let autoContinue: boolean | undefined;
+  return {
+    accountKey: () => (accountKey === undefined ? (accountKey = readAccount()) : accountKey),
+    autoContinue: () => (autoContinue ??= usageLimitAutoContinue(dataDir)),
+    delegationPaused: continuation.userDelegationPaused,
+  };
+}
+
 export function claudeScheduleListEntry(
   record: { id: string; workspaceId: string },
   live: { revision?: unknown; ownershipReason?: unknown },
@@ -479,6 +498,54 @@ export const activeWorkStatuses: readonly ClaudeHostWork["status"][] = [
   "unknown",
 ];
 export const active = (item: ClaudeHostWork) => activeWorkStatuses.includes(item.status);
+
+/** Capture candidate selection without copying message text, receipts or historical work. */
+export function claudeScheduleSignature(state: ClaudeHostState) {
+  const signature = [
+    state.paused,
+    state.reason,
+    state.queueResumeRequired,
+    state.userScheduleStopped,
+    state.goal?.id,
+    state.goal?.generation,
+    state.goal?.status,
+    state.goal?.reason,
+    state.usageLimit?.continueAt,
+    state.usageLimit?.manual,
+    state.usageLimit?.bootId,
+    state.automaticWorkFailures?.retryAt,
+  ];
+  for (const item of state.work)
+    if (active(item))
+      signature.push(
+        item.id,
+        item.status,
+        item.requestId,
+        item.originRequestId,
+        item.requiresUpgradeResume,
+      );
+  return signature;
+}
+
+export function changedClaudeSchedule(
+  before: ReturnType<typeof claudeScheduleSignature>,
+  state: ClaudeHostState,
+): boolean {
+  const after = claudeScheduleSignature(state);
+  return before.length !== after.length || before.some((value, index) => value !== after[index]);
+}
+
+/** Migrate the pause left by a release that could archive Claude sessions. */
+export function retireLegacyArchive(state: ClaudeHostState & { archived?: unknown }): boolean {
+  const archived = state.archived === true || state.reason === "resume-confirmation-required";
+  delete state.archived;
+  if (!archived) return false;
+  state.paused = true;
+  state.reason = "user-paused";
+  if (state.goal?.reason === "archived" || state.goal?.reason === "resume-confirmation-required")
+    state.goal.reason = "user-paused";
+  return true;
+}
 
 // Compatibility: Migrate pauses written by older schedulers.
 const schedulePauseReasons = new Set([

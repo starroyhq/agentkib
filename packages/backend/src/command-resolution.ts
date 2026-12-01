@@ -3,13 +3,16 @@ import { readdirSync, statSync } from "node:fs";
 import { pathIdentity } from "./paths";
 import { compareUtf8 } from "./workspaces";
 
-/** Common native command lookup; diagnostic-only registry roots must not change this order. */
-export function commandDirectories(env: NodeJS.ProcessEnv = process.env): string[] {
+export function commandEnvironment(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  return process.platform === "win32"
+    ? env[Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase()) ?? name]
+    : env[name];
+}
+
+/** Lookup order before canonicalizing aliases. */
+export function commandSearchDirectories(env: NodeJS.ProcessEnv): string[] {
   const directories: string[] = [];
-  const environment = (name: string) =>
-    process.platform === "win32"
-      ? env[Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase()) ?? name]
-      : env[name];
+  const environment = (name: string) => commandEnvironment(env, name);
   const inherited = environment("PATH");
   if (inherited !== undefined) {
     if (process.platform !== "win32") directories.push(...inherited.split(":"));
@@ -83,45 +86,46 @@ export function commandDirectories(env: NodeJS.ProcessEnv = process.env): string
     append("npm_config_prefix", "bin");
     directories.push("/snap/bin");
   }
+  return directories;
+}
+
+/** Common native command lookup; diagnostic-only registry roots must not change this order. */
+export function commandDirectories(env: NodeJS.ProcessEnv = process.env): string[] {
   const seen = new Set<string>();
-  return directories.filter((directory) => {
+  return commandSearchDirectories(env).filter((directory) => {
     const identity = pathIdentity(directory);
     if (seen.has(identity)) return false;
     seen.add(identity);
     return true;
   });
 }
+export function commandFileNames(file: string, env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32" || path.extname(file)) return [file];
+  const extensions = (commandEnvironment(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .map((value) => (value.startsWith(".") ? value : "." + value));
+  for (const required of [".COM", ".EXE", ".BAT", ".CMD"])
+    if (!extensions.some((value) => value.toUpperCase() === required)) extensions.push(required);
+  return extensions.map((extension) => file + extension);
+}
+
 export function resolveCommand(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
 ): string | null {
-  const extensions: string[] = [];
-  if (process.platform === "win32") {
-    const configured =
-      env[Object.keys(env).find((key) => key.toUpperCase() === "PATHEXT") ?? "PATHEXT"];
-    extensions.push(
-      ...(configured ?? ".COM;.EXE;.BAT;.CMD")
-        .split(";")
-        .map((value) => value.trim())
-        .filter(Boolean)
-        .map((value) => (value.startsWith(".") ? value : "." + value)),
-    );
-    for (const required of [".COM", ".EXE", ".BAT", ".CMD"])
-      if (!extensions.some((value) => value.toUpperCase() === required)) extensions.push(required);
-  }
-  const candidates = (file: string) =>
-    !extensions.length || path.extname(file)
-      ? [file]
-      : extensions.map((extension) => file + extension);
+  const names = commandFileNames(command, env);
   const roots =
     path.isAbsolute(command) ||
     command.includes(path.sep) ||
     (process.platform === "win32" && command.includes("/"))
-      ? [path.resolve(cwd, command)]
-      : commandDirectories(env).map((directory) => path.resolve(cwd, directory, command));
+      ? [cwd]
+      : commandDirectories(env).map((directory) => path.resolve(cwd, directory));
   for (const root of roots)
-    for (const candidate of candidates(root)) {
+    for (const name of names) {
+      const candidate = path.resolve(root, name);
       try {
         const metadata = statSync(candidate);
         if (metadata.isFile() && (process.platform === "win32" || (metadata.mode & 0o111) !== 0))

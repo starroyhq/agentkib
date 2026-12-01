@@ -318,6 +318,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const attributionChanged = vi.fn();
   const capabilitiesInvalidated = vi.fn();
+  const queueInvalidated = vi.fn();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -333,6 +334,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       {
         publish: (id, type, payload, live) => {
           if (publish && type === "state") publish(structuredClone(live));
+          if (
+            type === "invalidate" &&
+            Array.isArray(payload.domains) &&
+            payload.domains.includes("queue")
+          )
+            queueInvalidated(id);
           if (
             type === "invalidate" &&
             Array.isArray(payload.domains) &&
@@ -366,6 +373,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     workspace,
     attributionChanged,
     capabilitiesInvalidated,
+    queueInvalidated,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -658,10 +666,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.owner.queuedReports(f.id)).toBe(0);
       expect(f.bridge.finishTerminalHandover).not.toHaveBeenCalled();
       expect(f.attributionChanged).not.toHaveBeenCalled();
+      expect(f.queueInvalidated).not.toHaveBeenCalled();
 
       eligible = true;
       await expect(take()).resolves.toBe(true);
       expect(f.owner.queuedReports(f.id)).toBe(1);
+      expect(f.queueInvalidated).toHaveBeenCalledExactlyOnceWith(f.id);
       expect(f.bridge.finishTerminalHandover).toHaveBeenCalledOnce();
       expect(f.attributionChanged).toHaveBeenCalledOnce();
     });
@@ -1098,6 +1108,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const request = f.remoteRequest();
       await expect(f.take(request)).resolves.toMatchObject({ accepted: true });
+      expect(f.queueInvalidated).toHaveBeenCalledExactlyOnceWith(f.id);
       expect(beforeExit).toMatchObject([
         {
           args: expect.arrayContaining([
@@ -4628,6 +4639,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(id).work).toHaveLength(1);
     });
 
+    it("asks for a rescan when a scheduled candidate read fails", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      await start(f.owner, sessionId);
+      await control(f.owner, sessionId, "queue-add", { text: "Keep until the read recovers" });
+      const failed = vi.spyOn(ClaudeHostStateStore.prototype, "read").mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      try {
+        expect(await f.owner.request({ operation: "schedule-list" })).toEqual({
+          sessions: [],
+          skipped: true,
+        });
+        expect(failed).toHaveBeenCalled();
+      } finally {
+        failed.mockRestore();
+      }
+      expect(await f.owner.request({ operation: "schedule-list" })).toMatchObject({
+        sessions: [{ sessionId, pending: true }],
+      });
+    });
+
     it("does not let another owner read-trigger recovery or claim scheduled work", async () => {
       const f = fixture();
       const sends = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
@@ -4640,14 +4673,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const original = new ClaudeHostStateStore(f.root, f.owner.bootId).read(id);
       const second = f.makeOwner();
       expect(second.catalog()).toHaveLength(1);
-      expect(
-        (
-          (await second.request({ operation: "schedule-list", sessionId: id })) as Record<
-            string,
-            any
-          >
-        ).sessions,
-      ).toEqual([]);
+      expect(await second.request({ operation: "schedule-list", sessionId: id })).toEqual({
+        sessions: [],
+        skipped: true,
+      });
       await expect(second.request({ operation: "queue-list", sessionId: id })).rejects.toThrow(
         "session-managed-by-another-runtime",
       );

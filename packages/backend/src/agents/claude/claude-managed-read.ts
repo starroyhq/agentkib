@@ -246,6 +246,7 @@ import {
   claudeScheduleListEntry,
   claudeScheduleNeedsUser,
   claudeScheduleReady,
+  claudeScheduleQuotaReaders,
   expireClaudeSchedulePermits,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
@@ -451,6 +452,7 @@ export class ClaudeManagedReadOwner {
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
       quitContinuationPending: continuation.quitContinuationPending,
       userDelegationPaused: continuation.userDelegationPaused,
+      scheduleChanged: (id) => publishers?.publish(id, "invalidate", { domains: ["queue"] }),
     });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
@@ -2615,23 +2617,26 @@ export class ClaudeManagedReadOwner {
 
   async #scheduleList(id?: string): Promise<Record<string, unknown>> {
     expireClaudeSchedulePermits(this.#permits, this.#hostState);
-    const candidates = id ? [id] : this.#hostState.scheduleCandidateIds();
+    const requested = id ? this.#load(id) : null;
+    const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
-    let accountKey: string | null | undefined, autoContinue: boolean | undefined;
-    const quota = {
-      accountKey: () =>
-        accountKey === undefined ? (accountKey = this.#usageLimitAccount()) : accountKey,
-      autoContinue: () => (autoContinue ??= usageLimitAutoContinue(this.dataDir)),
-      delegationPaused: this.continuation.userDelegationPaused,
-    };
+    const quota = claudeScheduleQuotaReaders(
+      this.dataDir,
+      this.#usageLimitAccount,
+      this.continuation,
+    );
+    let skipped = false;
     for (const candidate of candidates) {
       try {
-        const record = this.#load(candidate);
+        const record = requested ?? this.#load(candidate);
         if (!record || record.released) continue;
         this.#validate(record);
         if (!this.#ownerLocks.has(record.id)) {
           const release = this.#tryLock(record.id);
-          if (!release) continue;
+          if (!release) {
+            skipped = true;
+            continue;
+          }
           this.#ownerLocks.set(record.id, release);
         }
         let before = await this.#live(record.id, true);
@@ -2652,14 +2657,15 @@ export class ClaudeManagedReadOwner {
           claudeScheduleReady(before) && !this.continuation.quitContinuationPending?.(record.id)
             ? this.#hostState.next(record.id)
             : null;
-        const live = await this.#live(record.id, true);
+        // Without a dispatch candidate the host does not consume its revision.
+        const live = next ? await this.#live(record.id, true) : before;
         const host = this.#hostState.read(record.id);
         sessions.push(claudeScheduleListEntry(record, live, host, next, quota));
       } catch {
-        /* Invalid or concurrently owned sessions are never scheduled. */
+        skipped = true;
       }
     }
-    return { sessions };
+    return { sessions, ...(skipped && { skipped }) };
   }
 
   async #continueAfterLimit(id: string): Promise<Record<string, unknown>> {

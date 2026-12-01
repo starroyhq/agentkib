@@ -1,0 +1,145 @@
+name: Desktop persistence round trip
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/setup-quality/action.yml"
+      - ".github/scripts/desktop-acceptance-launch.mjs"
+      - ".github/scripts/desktop-persistence-*"
+      - ".github/scripts/download-desktop-persistence-stable.mjs"
+      - ".github/scripts/run-desktop-persistence-roundtrip.mjs"
+      - ".github/workflows/desktop-persistence-roundtrip.yml"
+      - "docs/development/persistence-registry.md"
+      - "apps/desktop/package.json"
+      - "apps/desktop/electron-builder.yml"
+      - "apps/desktop/scripts/backend-worker-smoke-environment.cjs"
+      - "apps/desktop/electron/main/account/service.ts"
+      - "apps/desktop/electron/main/account/state.ts"
+      - "apps/desktop/electron/main/index.ts"
+      - "apps/desktop/electron/main/push/desktop-notification-startup.ts"
+      - "apps/desktop/electron/main/push/policy.ts"
+      - "apps/desktop/electron/main/web/access-state.ts"
+      - "apps/desktop/electron/main/web/attachments.ts"
+      - "apps/desktop/electron/main/web/claude-scheduler.ts"
+      - "apps/desktop/electron/main/web/lan-service.ts"
+      - "apps/desktop/electron/main/web/pairing-code.ts"
+      - "apps/desktop/electron/main/web/relay/manager.ts"
+      - "apps/desktop/electron/main/web/service.ts"
+      - "apps/desktop/electron/main/web/web-access-config.ts"
+      - "apps/desktop/src/features/sessions/session-view-store.ts"
+      - "packages/backend/src/acp-prompt-attachments.ts"
+      - "packages/backend/src/agents/claude/approval-rules.ts"
+      - "packages/backend/src/agents/claude/claude-bridge*.ts"
+      - "packages/backend/src/agents/claude/claude-handover-model-state.ts"
+      - "packages/backend/src/agents/claude/claude-host-state*.ts"
+      - "packages/backend/src/agents/claude/claude-managed-*.ts"
+      - "packages/backend/src/agents/claude/claude-report-delivery-ledger.ts"
+      - "packages/backend/src/agents/claude/claude-schedule-recovery.ts"
+      - "packages/backend/src/agents/claude/claude-terminal-auto-adoption.ts"
+      - "packages/backend/src/agents/claude/claude-terminal-return-evidence.ts"
+      - "packages/backend/src/agents/claude/session-provider.ts"
+      - "packages/backend/src/agents/codex/codex-quit-work.ts"
+      - "packages/backend/src/agents/codex/managed-records.ts"
+      - "packages/backend/src/agents/devin/devin-session-settings.ts"
+      - "packages/backend/src/agents/dsh/dsh-bridge.ts"
+      - "packages/backend/src/agent-tools.ts"
+      - "packages/backend/src/changes.ts"
+      - "packages/backend/src/history-search.ts"
+      - "packages/backend/src/history-search-store.ts"
+      - "packages/backend/src/index.ts"
+      - "packages/backend/src/local-runtime-trace.ts"
+      - "packages/backend/src/managed-ledger.ts"
+      - "packages/backend/src/mcp-policy.ts"
+      - "packages/backend/src/orchestration-registry.ts"
+      - "packages/backend/src/orchestration-report-keys.ts"
+      - "packages/backend/src/orchestration-service.ts"
+      - "packages/backend/src/preferences.ts"
+      - "packages/backend/src/quota.ts"
+      - "packages/backend/src/read-state-ledger.ts"
+      - "packages/backend/src/remote-agent.ts"
+      - "packages/backend/src/remote-gateways.ts"
+      - "packages/backend/src/remote-tls.ts"
+      - "packages/backend/src/session-sent-attachments.ts"
+      - "packages/backend/src/sessions/quit-work*.ts"
+      - "packages/backend/src/skills.ts"
+      - "packages/backend/src/store.ts"
+      - "packages/backend/src/store-migrations.ts"
+      - "packages/backend/src/usage-limit.ts"
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request replaces the queued run on the scarce macOS runner.
+concurrency:
+  group: desktop-persistence-roundtrip-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  roundtrip:
+    name: Persisted state round trip (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 28
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify native runner architecture
+        shell: bash
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
+
+      - name: Test persistence inventory
+        timeout-minutes: 2
+        run: node --test .github/scripts/desktop-persistence-inventory.test.mjs
+
+      - name: Download and verify the previous stable application
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PERSISTENCE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desktop-persistence-evidence"
+          node .github/scripts/download-desktop-persistence-stable.mjs \
+            "$RUNNER_TEMP/desktop-persistence-stable" \
+            > "$RUNNER_TEMP/desktop-persistence-evidence/old-package.json"
+
+      - name: Build desktop application
+        timeout-minutes: 10
+        run: pnpm --filter @agentkib/desktop build:electron
+
+      - name: Package the macOS arm64 candidate
+        timeout-minutes: 10
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm --filter @agentkib/desktop exec electron-builder --mac --arm64 --dir --publish never -c.mac.identity=null
+
+      - name: Exercise the same data across old, new, old and new
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          old="$RUNNER_TEMP/desktop-persistence-stable/AgentKib.app/Contents/MacOS/AgentKib"
+          candidate="$PWD/apps/desktop/release-electron/mac-arm64/AgentKib.app/Contents/MacOS/AgentKib"
+          test -x "$old"
+          test -x "$candidate"
+          env -u GITHUB_TOKEN -u GH_TOKEN node .github/scripts/run-desktop-persistence-roundtrip.mjs \
+            "$old" "$candidate" "$RUNNER_TEMP/desktop-persistence-evidence/result.json"
+
+      - name: Upload structured round-trip evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-persistence-roundtrip-macos-arm64
+          path: |
+            ${{ runner.temp }}/desktop-persistence-evidence/old-package.json
+            ${{ runner.temp }}/desktop-persistence-evidence/result.json
+          if-no-files-found: warn
+          retention-days: 7

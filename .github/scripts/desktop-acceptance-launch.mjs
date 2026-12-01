@@ -127,7 +127,7 @@ async function removeClaudeSocket(data) {
   await rmdir(directory);
 }
 
-async function writeSandbox(scratch, bundle) {
+async function writeSandbox(scratch, bundles) {
   const homes = new Set(
     await Promise.all([homedir(), userInfo().homedir].map((home) => realpath(home))),
   );
@@ -156,9 +156,10 @@ async function writeSandbox(scratch, bundle) {
     ),
     '(deny file-read* (subpath "/Applications/AgentKib.app"))',
     '(deny file-write* (subpath "/Applications"))',
-    `(deny file-write* (subpath ${quoted(bundle)}))`,
+    ...bundles.map((bundle) => `(deny file-write* (subpath ${quoted(bundle)}))`),
     '(deny process-exec (literal "/usr/bin/security"))',
     '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc"))',
+    '(deny mach-lookup (global-name "com.apple.usernoted.daemon") (global-name "com.apple.usernoted.agent") (global-name "com.apple.usernotifications.usernotificationservice"))',
     '(allow process-exec (with no-sandbox) (literal "/bin/ps"))',
     '(deny network-outbound (remote ip "*:*"))',
     '(allow network-outbound (remote ip "localhost:*"))',
@@ -170,27 +171,7 @@ async function writeSandbox(scratch, bundle) {
   return sandbox;
 }
 
-/**
- * Launch a native packaged desktop with an isolated profile and an owned CDP
- * endpoint. Callbacks use the supplied paths and abort signal for fixture I/O.
- */
-export async function withDesktopAcceptance({
-  executable,
-  prepare,
-  exercise,
-  captureReadState = false,
-  timeoutMs = 90_000,
-}) {
-  if (process.platform !== "darwin" || process.arch !== "arm64") {
-    throw new Error("Packaged desktop acceptance requires native macOS arm64");
-  }
-  if (typeof executable !== "string" || typeof exercise !== "function") {
-    throw new Error("Expected a packaged desktop executable and an exercise callback");
-  }
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
-    throw new Error("Desktop acceptance timeout must be between 1 and 300000 ms");
-  }
-
+async function inspectExecutable(executable) {
   const target = await realpath(executable);
   const bundle = path.resolve(path.dirname(target), "../..");
   if (!bundle.endsWith(".app") || path.dirname(target) !== path.join(bundle, "Contents/MacOS")) {
@@ -205,11 +186,35 @@ export async function withDesktopAcceptance({
   if (architecture.trim() !== "arm64") {
     throw new Error("Packaged desktop acceptance requires an arm64 application");
   }
+  return { target, bundle };
+}
+
+/** Start each packaged desktop in order, preserving only the isolated fixture paths. */
+export async function withDesktopAcceptanceSequence({
+  executables,
+  prepare,
+  exercise,
+  afterStop,
+  captureReadState = false,
+  timeoutMs = 90_000,
+}) {
+  if (process.platform !== "darwin" || process.arch !== "arm64") {
+    throw new Error("Packaged desktop acceptance requires native macOS arm64");
+  }
+  if (!Array.isArray(executables) || !executables.length || typeof exercise !== "function") {
+    throw new Error("Expected packaged desktop executables and an exercise callback");
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
+    throw new Error("Desktop acceptance timeout must be between 1 and 300000 ms");
+  }
+
+  const apps = await Promise.all(executables.map(inspectExecutable));
 
   const scratch = await realpath(await mkdtemp("/private/tmp/agentkib-desktop-acceptance-"));
   const home = path.join(scratch, "home");
   const data = path.join(scratch, "data");
   const profile = path.join(scratch, "profile");
+  const fixtureBin = path.join(scratch, "bin");
   const localWeb = path.join(profile, "web");
   const env = {
     ...createIsolatedWorkerEnvironment(home),
@@ -217,6 +222,8 @@ export async function withDesktopAcceptance({
     AGENTKIB_DATA_DIR: data,
     AGENTKIB_BENCHMARK_DATA_DIR: data,
     AGENTKIB_BENCHMARK_USER_DATA: profile,
+    DISABLE_AUTOUPDATER: "1",
+    PATH: [fixtureBin, process.env.PATH].filter(Boolean).join(path.delimiter),
     ...(captureReadState && { AGENTKIB_DESKTOP_ACCEPTANCE_READ_STATE: "1" }),
   };
   const controller = new AbortController();
@@ -248,9 +255,16 @@ export async function withDesktopAcceptance({
       reservations.map(([name, server]) => [name, server.address().port]),
     );
     await Promise.all(
-      [home, data, profile, localWeb, env.TMPDIR, env.CLAUDE_CONFIG_DIR, env.CODEX_HOME].map(
-        (folder) => mkdir(folder, { mode: 0o700, recursive: true }),
-      ),
+      [
+        home,
+        data,
+        profile,
+        fixtureBin,
+        localWeb,
+        env.TMPDIR,
+        env.CLAUDE_CONFIG_DIR,
+        env.CODEX_HOME,
+      ].map((folder) => mkdir(folder, { mode: 0o700, recursive: true })),
     );
     await writeFile(
       path.join(data, "preferences.json"),
@@ -270,48 +284,62 @@ export async function withDesktopAcceptance({
       }),
       { mode: 0o600 },
     );
-    const sandbox = await writeSandbox(scratch, bundle);
-    const context = { scratch, home, data, profile, ports, sandbox, signal };
+    const sandbox = await writeSandbox(scratch, [...new Set(apps.map(({ bundle }) => bundle))]);
+    const context = { scratch, home, data, profile, fixtureBin, ports, sandbox, signal };
     const prepared = await Promise.race([Promise.resolve(prepare?.(context)), aborted]);
     await Promise.all(reservations.map(([, server]) => releasePort(server)));
     signal.throwIfAborted();
 
     const cdpUrl = `http://${loopback}:${ports.cdp}`;
-    child = spawn(
-      "/usr/bin/sandbox-exec",
-      [
-        "-f",
-        sandbox,
-        target,
-        // The outer Seatbelt profile applies to Electron and its descendants.
-        "--no-sandbox",
-        "--use-mock-keychain",
-        `--remote-debugging-address=${loopback}`,
-        `--remote-debugging-port=${ports.cdp}`,
-      ],
-      { cwd: home, env, detached: true, stdio: ["ignore", "ignore", "pipe"] },
-    );
-    let logTail = "";
-    let browserEndpoint;
-    child.stderr.on("data", (chunk) => {
-      logTail = (logTail + chunk).slice(-4_096);
-      browserEndpoint ??= logTail.match(
-        /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)/,
-      )?.[1];
-    });
-    child.once("error", (error) => controller.abort(error));
-    child.once("exit", (code, reason) => {
-      if (!signal.aborted) {
-        controller.abort(
-          new Error(`Packaged desktop exited during acceptance (${reason ?? code})\n${logTail}`),
-        );
-      }
-    });
-    await untilReady(cdpUrl, () => browserEndpoint, signal);
-    result = await Promise.race([
-      Promise.resolve(exercise({ ...context, cdpUrl, prepared })),
-      aborted,
-    ]);
+    const results = [];
+    for (const [stage, { target }] of apps.entries()) {
+      let stopping = false;
+      signal.throwIfAborted();
+      child = spawn(
+        "/usr/bin/sandbox-exec",
+        [
+          "-f",
+          sandbox,
+          target,
+          // The outer Seatbelt profile applies to Electron and its descendants.
+          "--no-sandbox",
+          "--use-mock-keychain",
+          `--remote-debugging-address=${loopback}`,
+          `--remote-debugging-port=${ports.cdp}`,
+        ],
+        { cwd: home, env, detached: true, stdio: ["ignore", "ignore", "pipe"] },
+      );
+      let logTail = "";
+      let browserEndpoint;
+      child.stderr.on("data", (chunk) => {
+        logTail = (logTail + chunk).slice(-4_096);
+        browserEndpoint ??= logTail.match(
+          /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)/,
+        )?.[1];
+      });
+      child.once("error", (error) => controller.abort(error));
+      child.once("exit", (code, reason) => {
+        if (!signal.aborted && !stopping) {
+          controller.abort(
+            new Error(`Packaged desktop exited during acceptance (${reason ?? code})\n${logTail}`),
+          );
+        }
+      });
+      await untilReady(cdpUrl, () => browserEndpoint, signal);
+      results.push(
+        await Promise.race([
+          Promise.resolve(exercise({ ...context, cdpUrl, prepared, stage })),
+          aborted,
+        ]),
+      );
+      stopping = true;
+      await stopDesktop(child);
+      await removeClaudeSocket(data);
+      child.stderr.destroy();
+      child = undefined;
+      await Promise.race([Promise.resolve(afterStop?.({ ...context, prepared, stage })), aborted]);
+    }
+    result = results;
   } catch (error) {
     failure = signal.reason ?? error;
   } finally {
@@ -335,5 +363,10 @@ export async function withDesktopAcceptance({
     }
   }
   if (failure) throw failure;
+  return result;
+}
+
+export async function withDesktopAcceptance({ executable, ...options }) {
+  const [result] = await withDesktopAcceptanceSequence({ ...options, executables: [executable] });
   return result;
 }

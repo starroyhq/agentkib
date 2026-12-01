@@ -1,3 +1,4 @@
+import { useKeepWindowedSessionRow } from "../../windowed-session-rows";
 import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
   Archive,
@@ -301,6 +302,7 @@ export function SessionManagementRowMenu({
   const [dialog, setDialog] = useState<
     "rename" | "delete" | "notice" | "pin-notice" | "action-notice" | null
   >(null);
+  useKeepWindowedSessionRow(open || dialog !== null);
   const [noticeTitle, setNoticeTitle] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);

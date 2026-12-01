@@ -87,10 +87,10 @@ function harness(
     deviceId: () => context.deviceId,
     send,
     terminalSummary,
-    activitySnapshot: async (_target, sessions) =>
+    activitySnapshot: async (_target, sessions, observedStart) =>
       projectNotificationActivity(
         sessions,
-        { workspaceIds: ["w"], versionScope: "fixture" },
+        { workspaceIds: ["w"], versionScope: "fixture", observedStart },
         clock,
       ),
     computerName: async () => "Studio",
@@ -1178,6 +1178,141 @@ describe("push Live Activity", () => {
         },
       }),
     ]);
+  });
+
+  it("encrypts waiting details only for a phone that declares v2 and sends a light end", async () => {
+    const test = harness(undefined, {
+      alertContext: async () => ({ summary: "git status" }),
+      activityDelayMs: 0,
+    });
+    test.context.targets = [
+      { ...target, activityDetails: 1, activityEnvelopeVersion: 2, alerts: false },
+    ];
+    test.notifier.update([
+      {
+        ...session("approval", "approval"),
+        title: "Private report",
+        notificationTitle: "Private report",
+      },
+      session("question", "question"),
+    ]);
+    await settle();
+    const [start] = activities(test.take());
+    expect(start).toMatchObject({ event: "start", contentState: { need: "approval", waiting: 2 } });
+    expect(start?.contentState).not.toHaveProperty("version");
+    expect(JSON.stringify(start)).not.toMatch(/Private report|git status|Studio/);
+    const bytes = start?.contentState.activityEnvelope;
+    expect(
+      openPushEnvelope(String(bytes), phone.privateKey, target.publicKey, DEVICE),
+    ).toMatchObject({
+      v: 2,
+      c: "Studio",
+      p: { id: "approval", k: "approval", t: "Private report", m: "git status" },
+    });
+    expect(() =>
+      openPushEnvelope(String(bytes), phone.privateKey, target.publicKey, "wrong-computer"),
+    ).toThrow();
+    await test.notifier.stop();
+    const [end] = activities(test.take());
+    expect(end).toMatchObject({ event: "end", contentState: { waiting: 0, running: 0 } });
+    expect(
+      openPushEnvelope(
+        String(end?.contentState.activityEnvelope),
+        phone.privateKey,
+        target.publicKey,
+        DEVICE,
+      ),
+    ).toEqual({ v: 2, c: "Studio" });
+  });
+
+  it("sends the counting tier when the phone's key cannot seal details", async () => {
+    const test = harness(undefined, { activityDelayMs: 0 });
+    test.context.targets = [
+      {
+        ...target,
+        publicKey: "malformed",
+        activityDetails: 1,
+        activityEnvelopeVersion: 2,
+        alerts: false,
+      },
+    ];
+    test.notifier.update([session("q1", "question"), session("q2", "question")]);
+    await settle();
+    const [start] = activities(test.take());
+    expect(start?.contentState).toEqual({
+      need: "question",
+      waiting: 2,
+      running: 0,
+      startedAt: seconds(START),
+    });
+  });
+
+  it("does not hold an activity for an unfinished terminal summary", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const summary = vi.fn(() => new Promise<string>(() => {}));
+      const test = harness(summary, { alertContext: async () => ({}), activityDelayMs: 0 });
+      test.context.targets = [
+        { ...target, activityDetails: 1, activityEnvelopeVersion: 2, alerts: false },
+      ];
+      test.notifier.update([
+        {
+          ...session("terminal", "approval"),
+          agent: "claude-code",
+          continuation: { status: "awaiting-approval", executionLocation: "terminal" },
+        },
+      ]);
+      await settle();
+      expect(summary).toHaveBeenCalledWith(test.context.targets[0], "terminal", "approval", true);
+      expect(activities(test.take())).toEqual([]);
+      await vi.advanceTimersByTimeAsync(250);
+      const [start] = activities(test.take());
+      expect(start?.event).toBe("start");
+      const envelope = openPushEnvelope(
+        String(start?.contentState.activityEnvelope),
+        phone.privateKey,
+        target.publicKey,
+        DEVICE,
+      );
+      expect(envelope).toMatchObject({ v: 2, p: { k: "approval" } });
+      expect(envelope).not.toHaveProperty("p.m");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops an enriched snapshot if the device or workspace grant changed during the lookup", async () => {
+    let bound = true;
+    const test = harness(undefined, {
+      activitySnapshot: async () => ({
+        snapshot: {
+          version: "scoped",
+          observedAt: START,
+          waiting: 1,
+          running: 0,
+          priority: {
+            agent: "codex",
+            sessionId: "a",
+            category: "approval",
+            count: 1,
+            title: "private report",
+          },
+        },
+        isCurrent: () => bound,
+        work: new Map(),
+      }),
+      alertContext: async () => {
+        bound = false;
+        return { summary: "private command" };
+      },
+      activityDelayMs: 0,
+    });
+    test.context.targets = [
+      { ...target, activityDetails: 1, activityEnvelopeVersion: 2, alerts: false },
+    ];
+    test.notifier.update([session("a", "approval")]);
+    await settle();
+    expect(test.take()).toEqual([]);
   });
 
   it("starts a Live Activity when only a Project Agent's Worker is running", async () => {

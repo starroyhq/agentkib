@@ -65,12 +65,12 @@ import { AttachmentStore, AttachmentError, type AttachmentFormat } from "./attac
 import { LivePreviewError, LivePreviewService } from "./live-preview";
 import {
   lanWebAccessBinding,
-  PUSH_REF,
+  hasPushContext,
+  requestedPushSubscription,
   SESSION_ID,
   WebAccessSnapshot,
   type AccountBinding,
   type Credential,
-  type PushSubscription,
 } from "./access-state";
 import { isReadStateUpdateBody } from "./read-state-request";
 import {
@@ -220,7 +220,6 @@ import {
   type PushSendInput,
   type PushSendResult,
 } from "./relay/manager";
-import { pushPublicKey } from "../push/envelope";
 import type { PushAlertContext, PushAlertKind, PushTarget } from "../push/notifier";
 import { PushApprovalActions } from "../push/actions";
 import { projectNotificationActivity, type NotificationActivitySession } from "../push/activity";
@@ -1430,7 +1429,8 @@ export class WebAccessService {
           alerts: push.alerts,
           liveActivity: push.liveActivity,
           ...(push.approvalActions === 1 ? { approvalActions: 1 } : {}),
-          ...(push.activityDetails === 1 ? { activityDetails: 1 } : {}),
+          activityDetails: push.activityDetails,
+          activityEnvelopeVersion: push.activityEnvelopeVersion,
           updatedAt: push.updatedAt,
         });
     }
@@ -1482,9 +1482,11 @@ export class WebAccessService {
     target: PushTarget,
     session: NotificationActivitySession,
     kind: PushAlertKind,
+    forActivity = false,
   ): Promise<PushAlertContext | undefined> {
     const credential = this.notificationTarget(target);
-    if (!credential?.push?.alerts || !session.workspace_id) return;
+    if (!credential?.push || !hasPushContext(credential.push, forActivity) || !session.workspace_id)
+      return;
     const workspaceId = session.workspace_id;
     const { hash, device } = credential;
     const boot = this.bootId;
@@ -1502,7 +1504,7 @@ export class WebAccessService {
     if (!isCurrent()) return;
     const context = { isCurrent };
     if (
-      credential.push.approvalActions !== 1 ||
+      (!forActivity && credential.push.approvalActions !== 1) ||
       (kind !== "approval" && kind !== "question") ||
       (session.agent === "claude-code" && session.continuation?.executionLocation === "terminal")
     )
@@ -1528,6 +1530,7 @@ export class WebAccessService {
     )?.filter((interaction) => interaction.kind === kind);
     if (!(await this.workspaceAllowed(workspaceId, this.grant(hash), true)) || !isCurrent()) return;
     if (matching?.length !== 1) return context;
+    if (forActivity) return { ...context, interaction: matching[0] };
     return {
       ...this.pushApprovalActions.project(
         matching[0]!,
@@ -1543,11 +1546,18 @@ export class WebAccessService {
   async notificationActivityForTarget(
     target: PushTarget,
     sessions: readonly NotificationActivitySession[],
+    observedStart?: (id: string) => number | undefined,
   ) {
     const credential = this.notificationTarget(target);
     if (!credential?.push?.liveActivity) return;
-    const result = await this.notificationActivity(credential.hash, sessions);
-    if (this.notificationTarget(target) === credential) return result;
+    const scope = this.readerScope();
+    const generation = this.options.conversationHub?.scopeGeneration;
+    const isCurrent = () =>
+      this.readerScope() === scope &&
+      this.options.conversationHub?.scopeGeneration === generation &&
+      this.notificationTarget(target) === credential;
+    const result = await this.notificationActivity(credential.hash, sessions, observedStart);
+    if (isCurrent()) return { ...result, isCurrent };
   }
 
   /** Native preview data follows the receiving phone's read scope. */
@@ -1555,16 +1565,10 @@ export class WebAccessService {
     target: PushTarget,
     sessionId: string,
     kind: "approval" | "question",
+    forActivity = false,
   ): Promise<string | undefined> {
-    const credential = this.credentials.find(
-      (entry) =>
-        entry.account?.sessionId === target.session &&
-        entry.push?.updatedAt === target.updatedAt &&
-        entry.push.publicKey === target.publicKey &&
-        entry.push.alerts &&
-        this.pushReady(entry),
-    );
-    if (!credential) return;
+    const credential = this.notificationTarget(target);
+    if (!credential || !hasPushContext(credential.push, forActivity)) return;
     const device = this.grant(credential.hash);
     const scope = this.readerScope();
     const session = await this.sessionScope(sessionId, credential.hash, true, false);
@@ -1620,36 +1624,10 @@ export class WebAccessService {
    * the pairing. An identical subscription allows this phone to try again without changing its epoch.
    */
   private async subscribePush(hash: string, body: Record<string, unknown>) {
-    const fields = [
-      "publicKey",
-      "ref",
-      "alerts",
-      "liveActivity",
-      "approvalActions",
-      "activityDetails",
-    ];
-    if (
-      Object.keys(body).some((key) => !fields.includes(key)) ||
-      !pushPublicKey(body.publicKey) ||
-      typeof body.ref !== "string" ||
-      !PUSH_REF.test(body.ref) ||
-      typeof body.alerts !== "boolean" ||
-      typeof body.liveActivity !== "boolean" ||
-      (body.approvalActions !== undefined && body.approvalActions !== 1) ||
-      (body.activityDetails !== undefined && body.activityDetails !== 1)
-    )
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidPushSubscription);
+    const push = requestedPushSubscription(body);
+    if (!push) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidPushSubscription);
     this.grant(hash);
     this.rate(`push:${hash}`, 12);
-    const push: PushSubscription = {
-      publicKey: body.publicKey as string,
-      ref: body.ref,
-      alerts: body.alerts,
-      liveActivity: body.liveActivity,
-      ...(body.approvalActions === 1 ? { approvalActions: 1 } : {}),
-      ...(body.activityDetails === 1 ? { activityDetails: 1 } : {}),
-      updatedAt: Date.now(),
-    };
     const work = this.adminQueue.then(async () => {
       const credential = this.credentials.find((row) => row.hash === hash);
       if (!credential || this.browsers.get(hash)?.ended)
@@ -1663,7 +1641,8 @@ export class WebAccessService {
         earlier.alerts === push.alerts &&
         earlier.liveActivity === push.liveActivity &&
         earlier.approvalActions === push.approvalActions &&
-        earlier.activityDetails === push.activityDetails
+        earlier.activityDetails === push.activityDetails &&
+        earlier.activityEnvelopeVersion === push.activityEnvelopeVersion
       )
         return { ...earlier, session: credential.account!.sessionId };
       // An unsubscribe followed by a same-clock resubscribe must not restore old action tokens.
@@ -6591,6 +6570,7 @@ export class WebAccessService {
   private async notificationActivity(
     hash: string,
     sessions?: readonly NotificationActivitySession[],
+    observedStart?: (id: string) => number | undefined,
   ) {
     this.checkPairedHostScope(hash);
     const device = this.grant(hash);
@@ -6610,6 +6590,7 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.orchestrationUnavailable);
     return projectNotificationActivity(sessions ?? catalogRows ?? [], {
       workspaceIds: access.workspaces,
+      observedStart,
       versionScope: JSON.stringify([access.token, readerScope]),
     });
   }
@@ -7114,6 +7095,7 @@ export class WebAccessService {
           ? {
               [REMOTE_CAPABILITIES.access.push]: {
                 version: REMOTE_FEATURE_VERSIONS.push,
+                activityEnvelopeVersion: REMOTE_FEATURE_VERSIONS.activityEnvelopeVersion,
                 subscribed: !!credential.push,
                 ...(this.options.notificationPolicy && !this.options.acceptanceSessionId
                   ? { approvalActionsVersion: REMOTE_FEATURE_VERSIONS.approvalActionsVersion }

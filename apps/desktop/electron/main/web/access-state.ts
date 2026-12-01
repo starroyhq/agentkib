@@ -164,6 +164,7 @@ export type PushSubscription = {
   liveActivity: boolean;
   approvalActions?: 1;
   activityDetails?: 1;
+  activityEnvelopeVersion?: 2;
   updatedAt: number;
 };
 export const PUSH_REF = /^[A-Za-z0-9_-]{8,64}$/;
@@ -178,10 +179,37 @@ const validPushSubscription = (value: unknown): value is PushSubscription => {
     typeof push.liveActivity === "boolean" &&
     (push.approvalActions === undefined || push.approvalActions === 1) &&
     (push.activityDetails === undefined || push.activityDetails === 1) &&
+    (push.activityEnvelopeVersion === undefined ||
+      (push.activityEnvelopeVersion === 2 && push.activityDetails === 1)) &&
     Number.isSafeInteger(push.updatedAt) &&
     push.updatedAt > 0
   );
 };
+export function requestedPushSubscription(
+  body: Record<string, unknown>,
+): PushSubscription | undefined {
+  const fields = [
+    "publicKey",
+    "ref",
+    "alerts",
+    "liveActivity",
+    "approvalActions",
+    "activityDetails",
+    "activityEnvelopeVersion",
+  ];
+  if (Object.keys(body).some((key) => !fields.includes(key))) return;
+  const push = { ...body, updatedAt: Date.now() };
+  return validPushSubscription(push) ? push : undefined;
+}
+
+export function hasPushContext(subscription: PushSubscription | undefined, forActivity: boolean) {
+  return forActivity
+    ? subscription?.liveActivity &&
+        subscription.activityDetails === 1 &&
+        subscription.activityEnvelopeVersion === 2
+    : subscription?.alerts;
+}
+
 export type AccountBinding = {
   accountId: string;
   sessionId: string;

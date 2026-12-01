@@ -1,5 +1,4 @@
-/** Reads the user's input from an attachment delivered to the running turn. */
-export function claudeInsertedInput(attachment?: {
+type ClaudeInputAttachment = {
   type?: unknown;
   plugin?: unknown;
   content?: unknown;
@@ -10,7 +9,11 @@ export function claudeInsertedInput(attachment?: {
   isMeta?: unknown;
   promptRewritten?: unknown;
   verifiedSlackHumanTurn?: unknown;
-}): unknown {
+  source_uuid?: unknown;
+};
+
+/** Reads the user's input from an attachment delivered to the running turn. */
+export function claudeInsertedInput(attachment?: ClaudeInputAttachment): unknown {
   // Newer CLIs persist $.session.append as a plugin note, with held text outside content.
   if (attachment?.type === "plugin_note") {
     if (
@@ -25,13 +28,38 @@ export function claudeInsertedInput(attachment?: {
   if (attachment.origin?.kind === "human") return attachment.prompt;
   // The CLI's managed SDK input can omit origin. Claude itself recognizes the
   // originless hostsOwnTurn flag; require a prompt and exclude internal rewrites.
-  if (
+  if (managedInsertion(attachment)) return attachment.prompt;
+}
+
+function managedInsertion(attachment: ClaudeInputAttachment): boolean {
+  return (
+    attachment.type === "queued_command" &&
     attachment.origin === undefined &&
     attachment.commandMode === "prompt" &&
     attachment.hostsOwnTurn === true &&
     attachment.isMeta !== true &&
     attachment.promptRewritten !== true &&
     attachment.verifiedSlackHumanTurn !== true
+  );
+}
+
+/** The SDK's source UUID is independent of the attachment's own native row UUID. */
+export function claudeInsertedInputRequest(row: {
+  entrypoint?: unknown;
+  isSidechain?: unknown;
+  isMeta?: unknown;
+  isSynthetic?: unknown;
+  attachment?: ClaudeInputAttachment;
+}): string | undefined {
+  const attachment = row.attachment;
+  if (
+    row.entrypoint === "sdk-cli" &&
+    !row.isSidechain &&
+    !row.isMeta &&
+    !row.isSynthetic &&
+    attachment &&
+    managedInsertion(attachment) &&
+    typeof attachment.source_uuid === "string"
   )
-    return attachment.prompt;
+    return attachment.source_uuid;
 }

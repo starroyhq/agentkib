@@ -44,7 +44,11 @@ import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
 import { composerDraftUnavailableReason } from "../../session-composer-access";
 import { existingSessionComposerCapabilities } from "../../session-composer-capabilities";
-import { ComposerPrimaryAction, SessionComposerInput } from "../../session-composer-input";
+import {
+  ComposerPrimaryAction,
+  ComposerPrimaryStatus,
+  SessionComposerInput,
+} from "../../session-composer-input";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
@@ -128,14 +132,13 @@ export type SessionComposerProps = {
   display: ComposerDisplay;
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
+  writeLockLabel?: string;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
     locale: InteractionLocale;
     surface?: "desktop" | "web";
-    onUsageLimitCancel: () => void;
-    onUsageLimitArm: () => void;
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
 };
@@ -150,6 +153,7 @@ export function SessionComposer({
   display,
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
+  writeLockLabel,
   retryRef,
   Controls,
   TurnNotice,
@@ -315,7 +319,7 @@ export function SessionComposer({
     (session.settingsNotice?.target ?? session.settingsNotice?.group) === "permissions"
       ? session.settingsNotice
       : undefined;
-  const planWriteStatus = composerSettingsStatus(locale, settingsNotice, reason, t.notDispatched);
+  const planWriteStatus = composerSettingsStatus(settingsNotice, reason, t.notDispatched);
   const planWriting = settingsNotice?.status === "writing";
   const canChooseAttachments = uploadPermission && !busy && !submitted;
   const canOpenAddMenu = canChooseAttachments || canChangeLimitedPlan;
@@ -829,6 +833,8 @@ export function SessionComposer({
   const showSending = useDelayedBusy(submitted);
   const standardPrimaryAction = stopping ? (
     <ComposerPrimaryAction kind="stop" label={t.stop} onStop={() => void control("stop")} />
+  ) : writeLockLabel ? (
+    <ComposerPrimaryStatus label={writeLockLabel} />
   ) : (
     <ComposerPrimaryAction
       label={runningReady ? runningLabel : t.send}
@@ -866,13 +872,7 @@ export function SessionComposer({
   return (
     <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {provider && !("controls" in provider) && (
-        <TurnNotice
-          live={live}
-          locale={locale}
-          surface={surface}
-          onUsageLimitCancel={() => void runSessionAction("usage-limit-cancel")}
-          onUsageLimitArm={() => void runSessionAction("usage-limit-continue")}
-        />
+        <TurnNotice live={live} locale={locale} surface={surface} />
       )}
       {turnNotice && RegisteredTurnNotice && (
         <RegisteredTurnNotice
@@ -1087,12 +1087,8 @@ export function SessionComposer({
         )}
         {planWriteStatus && !session.blocksOutcome?.("settings") && (
           <div
-            role={settingsNotice?.status === "uncertain" ? "status" : "alert"}
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background ${
-              settingsNotice?.status === "uncertain"
-                ? "text-muted-foreground"
-                : "text-destructive-text"
-            }`}
+            role="alert"
+            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
           >
             <span>{planWriteStatus}</span>
             {settingsNotice?.status === "notDispatched" && (
@@ -1118,32 +1114,7 @@ export function SessionComposer({
             {reason(commandNotice.reason)}
           </p>
         )}
-        {!canSend &&
-          display.continuation !== "busy" &&
-          display.continuation !== "terminal-watch" &&
-          display.continuation !== "status-unknown" &&
-          !terminalInteraction &&
-          !connectionReasonShown &&
-          !(connectionStatusInBanner && isClaude) &&
-          (!running || (live?.executionMode === "claude-follower" && display.tone === "warning")) &&
-          !compacting &&
-          !connectionFailure &&
-          display.reason &&
-          !display.loading && (
-            <div
-              role="status"
-              className={`${floatingNotice} flex min-w-0 items-start gap-2 ${
-                display.tone === "warning"
-                  ? "border-amber-500/30 bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
-                  : "bg-background text-muted-foreground"
-              }`}
-            >
-              {display.tone === "warning" && (
-                <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
-              )}
-              <span className="min-w-0">{display.reason}</span>
-            </div>
-          )}
+        {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
       </div>
     </div>
   );

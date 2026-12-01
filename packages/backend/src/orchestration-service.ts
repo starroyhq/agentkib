@@ -1,7 +1,9 @@
+import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
+  REMOTE_CONTROL_OUTCOMES,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
   sessionProviderCapabilities,
@@ -32,6 +34,7 @@ import {
   quitWorkReportSummary,
   type QuitWorkReportOutcome,
 } from "./sessions/quit-work-result";
+import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import type { HostResourceSummary } from "./host-resource-summary";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import {
@@ -43,9 +46,11 @@ import {
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
+  scopedPendingReportCount,
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
+  attributeTurnReport,
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
@@ -54,6 +59,12 @@ import {
   type LaneReport,
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
+import {
+  canRecoverWorkerTaskTerminal,
+  interruptedTaskReports,
+  workerTaskTerminalKey,
+  workerTaskUnknownKey,
+} from "./orchestration-worker-task-recovery";
 import {
   bounded,
   delegatedApproval,
@@ -139,6 +150,7 @@ import {
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
+  workerHostQueue,
   workerIsRunning,
   workerLimit,
   workerMessageOperation,
@@ -153,13 +165,14 @@ export type LaneEndedTurn = {
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
+  taskTurnId?: string;
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -169,7 +182,7 @@ export interface WorkerObserver {
     replyText?: string | null,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
-  controlled(sessionId: string, operation: string): void;
+  controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
   isWorker(sessionId: string): boolean;
 }
 
@@ -209,6 +222,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  resumeDueUsageLimit?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
@@ -333,25 +347,6 @@ type WorkerWatch = {
   commands?: { turnId: string; started: Map<string, number> };
   longCommands?: Array<LaneReport & { key: string }>;
 };
-function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): number {
-  // Count only batches with proven sources. Older records may have no attribution.
-  const visibleParts = (parts?: readonly ReportPart[] | null) =>
-    !!parts?.length &&
-    parts.every(
-      ({ sourceLaneIds }) =>
-        !!sourceLaneIds?.length && sourceLaneIds.every((id) => laneIds.has(id)),
-    );
-  const held = lead.pendingReports.filter((_, index) =>
-    visibleParts(lead.pendingReportParts?.[index]),
-  ).length;
-  const queued = (lead.reportDeliveries ?? []).filter(({ quitLaneId, sourceLaneIds, parts }) => {
-    const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
-    if (!sources.every((id) => laneIds.has(id))) return false;
-    return parts?.length ? visibleParts(parts) : sources.length > 0;
-  }).length;
-  return held + queued;
-}
-
 export class OrchestrationService {
   readonly registry: LeadRegistry;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
@@ -372,6 +367,7 @@ export class OrchestrationService {
   #closed = false;
   #catchUp: ReturnType<typeof setInterval> | undefined;
   #catchingUp: Promise<void> | undefined;
+  #missingTerminalSamples = new Map<string, number>();
 
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<
@@ -748,13 +744,19 @@ export class OrchestrationService {
     if (this.registry.get(sessionId)) await this.release(sessionId);
   }
 
-  pause(sessionId: string, reason = "user-paused"): Lead {
+  pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
     const paused = this.registry.update(sessionId, (lead) => {
       // Pausing again cannot restore the device's authorization.
       if (lead.reason === "authorization-changed") return structuredClone(lead);
+      if (lead.paused && lead.reason === "user-paused" && reason !== "authorization-changed") {
+        // A later Stop cannot turn the person's explicit pause into a message-resumable one.
+        if (resumeOnMessage || reason !== "user-paused") return structuredClone(lead);
+      }
       if (!lead.paused) addLeadRecord(lead, "pause", null, null, reason);
       lead.paused = true;
       lead.reason = reason;
+      if (reason === "user-paused" && resumeOnMessage) lead.resumeOnMessage = true;
+      else delete lead.resumeOnMessage;
       return structuredClone(lead);
     });
     if (reason !== "usage-limit") {
@@ -763,6 +765,13 @@ export class OrchestrationService {
       this.#endedUsageHolds.delete(sessionId);
     }
     return paused;
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return this.registry.userDelegationPaused(sessionId);
+  }
+  leadPauseReason(sessionId: string): string | null | undefined {
+    return this.registry.pauseReason(sessionId);
   }
 
   resume(
@@ -780,6 +789,7 @@ export class OrchestrationService {
       if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
       lead.paused = false;
       lead.reason = null;
+      delete lead.resumeOnMessage;
       lead.autoTurns = 0;
       // Whoever resumes now answers for what the lead does.
       lead.deviceId = deviceId;
@@ -788,6 +798,7 @@ export class OrchestrationService {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
+    this.lanes.resumeDueUsageLimit?.(sessionId);
     this.#kickReports(sessionId, Date.now(), true, true);
     return this.registry.get(sessionId)!;
   }
@@ -804,10 +815,7 @@ export class OrchestrationService {
   }
 
   #leadNeedsUser(sessionId: string): boolean {
-    return (
-      this.#leadUsageHolds.get(sessionId)?.needsUser ??
-      this.lanes.session(sessionId)?.agent === "codex"
-    );
+    return this.#leadUsageHolds.get(sessionId)?.needsUser === true;
   }
 
   async #checkReportRecovery(sessionId: string): Promise<void> {
@@ -841,19 +849,22 @@ export class OrchestrationService {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
     }
-    // Codex's in-memory limit projection is empty immediately after restart.
-    if (live?.executionMode !== "codex-managed" || !hold) return;
+    if (live?.executionMode !== "codex-managed") return;
     const limit = workerLimit(live);
     if (limit) {
       const needsUser = limit.continueAt === null && limit.manual !== null;
-      if (hold.needsUser !== needsUser) {
-        hold.needsUser = needsUser;
+      if (!hold || hold.needsUser !== needsUser) {
+        this.#leadUsageHolds.set(sessionId, {
+          resumeWhen: needsUser ? "user" : "native-reset",
+          needsUser,
+        });
         this.delegationChanged();
       }
       return;
     }
     // A disconnect or unavailable projection can omit the limit without clearing it.
     if (
+      !hold ||
       live.usageLimit !== null ||
       live.ownershipReason != null ||
       (live.sendEnabled !== true && live.stopEnabled !== true) ||
@@ -874,21 +885,30 @@ export class OrchestrationService {
 
   #resumeOnMessage(sessionId: string): void {
     if (!this.#enabledLead(sessionId)) return;
+    let resumeAfterStop = false;
     const hold = this.#leadUsageHolds.get(sessionId);
     const dsh = hold
       ? hold.resumeWhen !== "native-reset"
       : this.lanes.session(sessionId)?.agent === "deepseek-harness";
     const waitForUsage = this.registry.update(sessionId, (lead) => {
       lead.autoTurns = 0;
-      if (!lead.paused || !RESUMED_BY_MESSAGE.has(lead.reason ?? "")) return false;
+      if (
+        !lead.paused ||
+        (!RESUMED_BY_MESSAGE.has(lead.reason ?? "") &&
+          !(lead.reason === "user-paused" && lead.resumeOnMessage))
+      )
+        return false;
       // Wait for the person's native send before using its next control revision.
       if (lead.reason === "usage-limit") return true;
+      resumeAfterStop = lead.resumeOnMessage === true;
       lead.paused = false;
       lead.reason = null;
+      delete lead.resumeOnMessage;
       addLeadRecord(lead, "resume", null, null, "user-message");
       queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
       return false;
     });
+    if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
     if (waitForUsage) {
       this.#leadUsageHolds.set(sessionId, {
         resumeWhen: dsh ? "native-ready" : "native-reset",
@@ -906,8 +926,9 @@ export class OrchestrationService {
    */
   leadSelfTurn(sessionId: string): boolean {
     if (!this.#enabledLead(sessionId)) return false;
-    if (!this.registry.get(sessionId)) return true;
+    if (this.registry.pauseReason(sessionId) === undefined) return true;
     return this.registry.update(sessionId, (lead) => {
+      if (lead.reason === "user-paused") return false;
       if (
         lead.autoTurns + Number(this.#reservingReportTurn.has(sessionId)) <
         lead.scope.maxAutoTurns
@@ -1038,7 +1059,13 @@ export class OrchestrationService {
     this.registry.updateReports(assignment.leadId, (lead, keys) => {
       const lane = lead.lanes.find((item) => item.id === assignment.laneId);
       const key = `quit:${turnId}`;
-      if (!lane || !this.#inAssignedWorkspace(lane) || !keys.remember(lane, key)) return;
+      if (!lane || !this.#inAssignedWorkspace(lane) || keys.has(lane, key)) return;
+      const tasks = keys
+        .taskSources(lane, turnId)
+        .map(({ requestId }) => workerTaskTerminalKey(requestId));
+      if (tasks.some((task) => keys.has(lane, task))) return;
+      keys.remember(lane, key);
+      for (const task of tasks) keys.rememberDurable(lane, task);
       // The quit status supersedes the generic cancelled-turn report. Persist the status
       // before QuitWork marks this interruption reported in its journal.
       keys.remember(lane, turnId);
@@ -1075,6 +1102,8 @@ export class OrchestrationService {
   }
 
   async #scanWorkers(now: number): Promise<void> {
+    const previousSamples = this.#missingTerminalSamples;
+    this.#missingTerminalSamples = new Map();
     try {
       await recoverWorkerRestartLeases(
         this.registry.dataDir,
@@ -1091,6 +1120,10 @@ export class OrchestrationService {
         if (!this.#enabledLead(lead.sessionId)) continue;
         const reports: LaneReport[] = [];
         const observations: WorkerObservation[] = [];
+        const recoveries: Array<{
+          lane: Lane;
+          reports: LaneReport[];
+        }> = [];
         for (const lane of lead.lanes) {
           if (!this.#inAssignedWorkspace(lane)) {
             this.#workerWatch.delete(lane.id);
@@ -1109,12 +1142,18 @@ export class OrchestrationService {
           let reported: Set<string>;
           const started = performance.now();
           try {
+            const tasks =
+              workerStatus(live) === "idle" && this.lanes.endedTurns
+                ? this.registry.unreportedStartedTasks(lead.sessionId, lane.id)
+                : [];
             turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
             reported = this.registry.reportedKeys(
               lead,
               lane,
               turns.map(({ turnId }) => turnId),
             );
+            const missing = interruptedTaskReports(lane, tasks, turns, now);
+            if (missing.length) recoveries.push({ lane, reports: missing });
           } catch (error) {
             traceWorkerFailure(
               "worker-turn-scan",
@@ -1160,7 +1199,7 @@ export class OrchestrationService {
               skipEmpty,
             );
             if (report && !this.isUpgradeInterruption(lane.sessionId, turn.turnId))
-              reports.push(report);
+              reports.push({ ...report, taskTurnId: turn.taskTurnId });
           }
         }
         if (this.#closed) return;
@@ -1203,6 +1242,24 @@ export class OrchestrationService {
           reports.filter(({ laneId }) => allowed.has(laneId)),
           now,
         );
+        for (const { lane, reports } of recoveries) {
+          const latest = await this.#state(lane.sessionId);
+          if (this.#closed) return;
+          if (canRecoverWorkerTaskTerminal(latest) && this.#inAssignedWorkspace(lane, latest)) {
+            const checkedAt = Date.now();
+            this.#reportBatch(
+              lead.sessionId,
+              reports.filter(({ missingTerminalTask, turnKeys }) => {
+                if (this.isUpgradeInterruption(lane.sessionId, turnKeys![0]!)) return false;
+                const key = `${lane.id}:${missingTerminalTask}`;
+                const since = previousSamples.get(key) ?? checkedAt;
+                this.#missingTerminalSamples.set(key, since);
+                return checkedAt - since >= CATCH_UP_GRACE_MS;
+              }),
+              now,
+            );
+          }
+        }
         await this.#checkReportRecovery(lead.sessionId);
         await this.#maybeAutoAdoptTerminalLead(lead, observations);
         this.#kickReports(lead.sessionId, now);
@@ -1384,7 +1441,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since <= LONG_COMMAND_FACTOR * threshold) continue;
+        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
+          continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1415,7 +1473,8 @@ export class OrchestrationService {
         : now;
     const progress: Progress = { turnId, signal, since };
     watch.progress = progress;
-    const duration = now - since;
+    // Time the computer slept is not time without progress.
+    const duration = now - since - localRuntimeSuspendedMs(since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -1504,8 +1563,19 @@ export class OrchestrationService {
   }
 
   /** The person sent to or stopped a lane themselves; called for requests the service did not make. */
-  laneControlled(sessionId: string, operation: string): void {
+  laneControlled(sessionId: string, operation: string, nativeDispatched = false): void {
     if (!["send", "steer", "queue-add", "stop"].includes(operation)) return;
+    const reason = this.registry.pauseReason(sessionId);
+    if (reason !== undefined && this.#enabledLead(sessionId)) {
+      if (operation === "stop") {
+        if (!nativeDispatched) return;
+        if (reason === "user-paused" || reason === "authorization-changed") return;
+        this.pause(sessionId, "user-paused", true);
+        this.delegationChanged();
+      } else this.userSpoke(sessionId);
+      return;
+    }
+    if (nativeDispatched) return;
     const owner = this.registry.leadOfLane(sessionId);
     if (!owner) return;
     if (operation === "send" || operation === "stop") this.#clearStall(owner.lane.id, null);
@@ -1551,21 +1621,33 @@ export class OrchestrationService {
             .filter((lane) => this.#inAssignedWorkspace(lane))
             .map((lane) => [lane.id, lane]),
         );
-        const pending = (waiting?.reports ?? []).filter(({ laneId, key }) => {
-          const lane = lanes.get(laneId);
-          return lane && !keys.has(lane, key);
-        });
+        const pending: LaneReport[] = [];
         const ready: LaneReport[] = [];
         let until = waiting?.until ?? Infinity;
-        for (const report of reports) {
+        for (const report of [...(waiting?.reports ?? []), ...reports]) {
           const lane = lanes.get(report.laneId);
-          if (!lane || keys.has(lane, report.key)) continue;
+          if (!lane) continue;
+          const turnKeys =
+            report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+          if (turnKeys?.some((key) => keys.has(lane, key))) {
+            if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
+            continue;
+          }
+          if (keys.has(lane, report.key)) continue;
           if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
-            if (!pending.some(({ laneId, key }) => laneId === report.laneId && key === report.key))
-              pending.push(report);
+            const index = pending.findIndex(
+              (item) =>
+                item.laneId === report.laneId &&
+                (item.key === report.key || item.turnKeys?.some((key) => turnKeys?.includes(key))),
+            );
+            if (index === -1) pending.push({ ...report, turnKeys });
+            else if (turnKeys)
+              pending[index]!.turnKeys = [
+                ...new Set([...turnKeys, ...(pending[index]!.turnKeys ?? [])]),
+              ];
             until = Math.min(until, report.coalesceUntil);
           } else {
-            ready.push(report);
+            ready.push({ ...report, turnKeys });
           }
         }
         if (ready.some(({ text }) => text !== null) || lead.paused || hold || now >= until)
@@ -1586,11 +1668,44 @@ export class OrchestrationService {
         }
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
-          const { laneId, key, text, reply, occurredAt, meta } = report;
+          const {
+            laneId,
+            key,
+            text,
+            reply,
+            occurredAt,
+            meta,
+            turnKeys,
+            taskTurnId,
+            missingTerminalTask,
+          } = report;
           const lane = lanes.get(laneId);
           if (!lane) continue;
-          if (key !== null && !keys.remember(lane, key)) continue;
+          const turnId = turnKeys?.[0];
+          const attributedTurn = taskTurnId ?? turnId;
+          const taskRequests = attributedTurn
+            ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)
+            : [];
+          const terminalKeys = taskRequests.map(workerTaskTerminalKey);
+          if (missingTerminalTask) {
+            if (
+              !taskRequests.includes(missingTerminalTask) ||
+              turnKeys?.some((id) => keys.has(lane, id)) ||
+              terminalKeys.some((id) => keys.has(lane, id)) ||
+              !keys.rememberTurn(lane, [], taskRequests.map(workerTaskUnknownKey))
+            )
+              continue;
+          } else if (
+            turnKeys
+              ? !keys.rememberTurn(lane, turnKeys, terminalKeys)
+              : key !== null && !keys.remember(lane, key)
+          )
+            continue;
           if (text === null) continue;
+          const content =
+            turnId && meta
+              ? attributeTurnReport(lane, text, meta, turnId, taskRequests)
+              : { text, ...(meta && { meta }) };
           if (primary.has(report) || !previews.has(laneId)) {
             lane.lastReport = {
               at: new Date().toISOString(),
@@ -1598,13 +1713,13 @@ export class OrchestrationService {
             };
             previews.add(laneId);
           }
-          addLeadRecord(lead, "report", laneId, held ? null : reportId, key ?? "notice");
+          const recordKey = missingTerminalTask ? key : (turnId ?? key);
+          addLeadRecord(lead, "report", laneId, held ? null : reportId, recordKey ?? "notice");
           parts.push({
-            text,
+            ...content,
             occurredAt,
             sourceLaneIds: [laneId],
             urgent: report.coalesceUntil === undefined,
-            ...(meta && { meta }),
           });
         }
         recordReports(lead, reportId, parts, held);
@@ -1715,7 +1830,8 @@ export class OrchestrationService {
       while (!this.#closed) {
         if (!this.#enabledLead(leadId)) return;
         const lead = this.registry.get(leadId);
-        if (!lead || lead.reason === "authorization-changed") return;
+        if (!lead || lead.reason === "authorization-changed" || lead.reason === "user-paused")
+          return;
         const canUseHeldReport = (current: Lead) =>
           !current.paused ||
           (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
@@ -1741,7 +1857,8 @@ export class OrchestrationService {
         const started = performance.now();
         const allowed = (current: Lead) =>
           report.quitLaneId
-            ? current.lanes.some(
+            ? current.reason !== "user-paused" &&
+              current.lanes.some(
                 (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
               )
             : canUseHeldReport(current) && this.#assignedReport(current, report);
@@ -2123,7 +2240,7 @@ export class OrchestrationService {
       switch (name) {
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
-            this.#list(lead, options.hostResources !== false),
+            withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
           );
         case "worker_send":
           return await this.#send(lead, input);
@@ -2244,8 +2361,10 @@ export class OrchestrationService {
         : live;
     const now = Date.now();
     const progress = this.#workerWatch.get(lane.id)?.progress;
+    const queue = workerHostQueue(live);
     return {
       ...(limit ? { usageLimit: limit } : {}),
+      ...(queue && { queue }),
       ...(offline
         ? {
             offline: {
@@ -2355,7 +2474,10 @@ export class OrchestrationService {
     }
     if (!live) return workerControlUnavailable(stateReason);
     let limit = workerLimit(live);
-    if (limit) {
+    let queue = workerHostQueue(live);
+    const quotaBlocksTask = () =>
+      mode !== "queue" || !(queue?.canQueue && queue.reason === "usage-limit");
+    if (limit && quotaBlocksTask()) {
       this.#currentAssignment(lead, lane, true);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const refreshed = await this.lanes
@@ -2367,8 +2489,10 @@ export class OrchestrationService {
       if (!live) return workerControlUnavailable(stateReason);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
+      queue = workerHostQueue(live);
       if (
         limit &&
+        quotaBlocksTask() &&
         (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
       )
         return refuse("worker-usage-limited", {
@@ -2419,7 +2543,12 @@ export class OrchestrationService {
     }
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
-    const operation = workerMessageOperation(live, mode, running, canWait);
+    if (running && mode === "queue" && queue?.canQueue === false) {
+      this.#currentAssignment(lead, lane, true);
+      if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
+      return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
+    }
+    const operation = workerMessageOperation(live, mode, running, canWait, queue);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);
@@ -2449,18 +2578,27 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    if (title)
-      preserveWorkerOutcome(() =>
-        this.registry.rememberTaskTitle(lead.sessionId, lane.id, request.requestId, title),
-      );
-    const reply = await workerControl(this.registry.dataDir, request, () =>
-      defer
+    const reply = await workerControl(this.registry.dataDir, request, async () => {
+      try {
+        this.registry.rememberWorkerTask(lead.sessionId, lane.id, request.requestId, title);
+      } catch {
+        return {
+          accepted: false,
+          controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+          reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
+        };
+      }
+      return defer
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
         : intent
           ? this.lanes.control(request, intent)
-          : this.lanes.control(request),
-    );
+          : this.lanes.control(request);
+    });
     const { result } = reply;
+    if (result.controlOutcome === "not-dispatched")
+      preserveWorkerOutcome(() =>
+        this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
+      );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);

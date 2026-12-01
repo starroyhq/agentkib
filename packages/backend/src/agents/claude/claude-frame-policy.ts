@@ -123,6 +123,26 @@ export const controlDeny = (requestId: string, message = REFUSED_INTERACTION_TEX
 /** At most this many unsupported control requests are answered in one turn before the stream is judged broken. */
 export const MAX_UNKNOWN_REQUESTS_PER_TURN = 1024;
 
+export const PERMISSION_KEYS: ReadonlySet<string> = new Set([
+  "subtype",
+  "tool_name",
+  "input",
+  "tool_use_id",
+  "permission_suggestions",
+  "blocked_path",
+  "decision_reason",
+  "agent_id",
+  "title",
+  "display_name",
+  "description",
+  "decision_reason_type",
+  "matched_ask_rule",
+  "classifier_approvable",
+  "suppress_always_allow_rule",
+  "default_to_no",
+  "requires_user_interaction",
+]);
+
 const MAX_UNKNOWN_FIELDS = 32;
 const MAX_UNKNOWN_FIELD_BYTES = 4096;
 const TRUNCATED = "[truncated]";

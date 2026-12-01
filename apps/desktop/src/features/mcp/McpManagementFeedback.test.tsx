@@ -371,7 +371,11 @@ describe("MCP inventory empty feedback", () => {
     search("unmatched-term");
     expect(screen.queryByText(tr("mcp.configuredEmpty"))).toBeNull();
     await act(async () => read.reject(new Error("Inventory failed")));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Inventory failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      tr("mcp.manage.scopeReadFailed", {
+        scope: tr("mcp.manage.projectScope", { name: "/workspace/pending" }),
+      }),
+    );
     expect(screen.queryByRole("status", { name: tr("common.loading") })).toBeNull();
     expect(screen.queryByText(tr("mcp.configuredEmpty"))).toBeNull();
     expect(
@@ -389,7 +393,11 @@ describe("MCP inventory empty feedback", () => {
         queryKey: ["mcp", "management", "/workspace/one"],
       });
     });
-    expect(await screen.findByRole("alert")).toHaveTextContent("Refresh failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      tr("mcp.manage.scopeReadFailed", {
+        scope: tr("mcp.manage.projectScope", { name: "/workspace/one" }),
+      }),
+    );
     expect(
       screen.getByText(tr("mcp.manage.searchEmpty", { query: "unmatched-term" })),
     ).toBeVisible();

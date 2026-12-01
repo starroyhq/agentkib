@@ -1,10 +1,12 @@
 import {
+  accessSync,
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   openSync,
   readdirSync,
+  statSync,
   type BigIntStats,
 } from "node:fs";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
@@ -23,7 +25,7 @@ import { withinIdentity } from "../../files";
 import { pathIdentity } from "../../paths";
 import { compareUtf8 } from "../../workspaces";
 import { timestamp } from "../../timestamps";
-import type { NativeSession } from "../../session-store";
+import { sessionIdentity, type NativeSession } from "../../session-store";
 import { isReparseOrSymlink } from "../../native-files";
 
 export type { CodexHistoricalSettings } from "./codex-historical-fields";
@@ -31,6 +33,17 @@ export type { CodexHistoricalSettings } from "./codex-historical-fields";
 // The built-in section installed by the Codex state database migration.
 export const CODEX_PINNED_SECTION = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
 const MAX_PIN_THREADS = 100_000;
+
+type ListingSelection = {
+  collection?: SessionCollection;
+  nativeRef?: string;
+  nativeRefs?: Iterable<string>;
+  matches?: (nativeRef: string) => boolean;
+  /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
+  matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
+  parents?: ReadonlySet<string>;
+  limit?: number;
+};
 
 type ThreadPin = { pinned: boolean; available: boolean; cwd: string | null };
 
@@ -161,14 +174,68 @@ function regularOpen(value: string): number {
   }
   return fd;
 }
-function readable(value: string): boolean {
+/**
+ * Listing results for unchanged rollouts, keyed by path and checked against the file identity
+ * (`dev:ino:birthtimeNs:size:mtimeNs:ctimeNs`): a hit opens nothing. An access check also
+ * detects permission changes on parent directories that do not change the file identity. Only
+ * the listing's header() and readable() use it;
+ * the control and identity checks (verifiedControlIds, verifiedIndexedIdentities,
+ * verifiedControlDirectories, historicalSettings) keep reading the file every time.
+ */
+const LISTING_CACHE_LIMIT = 50_000;
+const listingHeaders = new Map<
+  string,
+  { identity: string; value: ReturnType<typeof readHeader> }
+>();
+const listingReadable = new Map<string, { identity: string; value: boolean }>();
+function listingIdentity(value: string): string | null {
   try {
-    const fd = regularOpen(value);
-    closeSync(fd);
-    return true;
+    const metadata = lstatSync(value, { bigint: true });
+    return metadata.isFile() ? rolloutIdentity(metadata) : null;
   } catch {
-    return false;
+    return null;
   }
+}
+function cachedListing<T>(
+  cache: Map<string, { identity: string; value: T }>,
+  value: string,
+  missing: T,
+  read: () => T,
+): T {
+  const identity = listingIdentity(value);
+  if (identity === null) {
+    cache.delete(value);
+    return missing;
+  }
+  const hit = cache.get(value);
+  // Most recently used last, so a large catalog keeps what each listing touches.
+  cache.delete(value);
+  if (hit?.identity === identity) {
+    try {
+      accessSync(value, constants.R_OK);
+    } catch {
+      return missing;
+    }
+    cache.set(value, hit);
+    return hit.value;
+  }
+  const result = read();
+  // A failed open may recover without a change to the file (e.g. parent permissions).
+  if (result === missing || listingIdentity(value) !== identity) return result;
+  if (cache.size >= LISTING_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+  cache.set(value, { identity, value: result });
+  return result;
+}
+function readable(value: string): boolean {
+  return cachedListing(listingReadable, value, false, () => {
+    try {
+      const fd = regularOpen(value);
+      closeSync(fd);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 function sessionMeta(line: Buffer): Record<string, unknown> | null {
   const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
@@ -215,7 +282,7 @@ function headerPayload(value: string, limit: number): Record<string, unknown> | 
 }
 
 function rolloutIdentity(metadata: BigIntStats) {
-  return `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+  return `${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
 }
 
 function openedHeaderPayload(fd: number, value: string, limit: number) {
@@ -247,6 +314,9 @@ function openedHeaderPayload(fd: number, value: string, limit: number) {
   return entry.newline < 0 || entry.newline >= limit ? null : entry.payload;
 }
 function header(value: string) {
+  return cachedListing(listingHeaders, value, null, () => readHeader(value));
+}
+function readHeader(value: string) {
   const p = headerPayload(value, 256 * 1024);
   if (!p) return null;
   const id = nonempty(p.id),
@@ -316,6 +386,22 @@ export class CodexSessions {
     const databases = current.length ? current : this.databases(path.join(home, "sqlite"));
     this.#state.keep(databases);
     return databases;
+  }
+
+  /** Cold restart helper, run by the native-read worker. No transcript or ownership evidence. */
+  indexedRefHints(salt: string): Map<string, string> {
+    const result = new Map<string, string>();
+    for (const file of this.#stateDatabases(this.home())) {
+      this.#state.read(file, 50, ({ sql }) => {
+        if (!sql.rows("PRAGMA table_info(threads)").some(({ name }) => name === "id")) return;
+        for (const { id } of sql.rows("SELECT id FROM threads LIMIT 20000")) {
+          if (typeof id === "string") result.set(sessionIdentity(salt, "codex", id), id);
+          if (result.size >= 20_000) break;
+        }
+      });
+      if (result.size >= 20_000) break;
+    }
+    return result;
   }
 
   knownIndexedRef(id: string): string | undefined {
@@ -630,22 +716,88 @@ export class CodexSessions {
     }
     return verified;
   }
-  list(
+  #listingRows(file: string, selection: ListingSelection, ids?: readonly string[], timeout = 5000) {
+    return this.#state.read(file, timeout, (database) => {
+      const columns = new Set(
+        database.sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
+      );
+      if (["id", "cwd", "rollout_path"].some((column) => !columns.has(column))) return null;
+      const first = (names: string[], fallback = "NULL") =>
+          names.find((name) => columns.has(name)) ?? fallback,
+        titleColumns = ["name", "title", "preview"]
+          .filter((name) => columns.has(name))
+          .map((name) => `NULLIF(TRIM(${name}), '')`),
+        title =
+          titleColumns.length > 1
+            ? `COALESCE(${titleColumns.join(",")})`
+            : (titleColumns[0] ?? "NULL");
+      const expressions = [
+        "id",
+        "rollout_path",
+        "cwd",
+        title,
+        first(["created_at_ms", "created_at"]),
+        first(["recency_at_ms", "updated_at_ms", "recency_at", "updated_at"]),
+        first(["git_branch"]),
+        first(["archived"], "0"),
+        first(["source"]),
+        first(["parent_thread_id"]),
+        first(["forked_from_id"]),
+        first(["thread_source"]),
+        first(["agent_path"]),
+        first(["agent_nickname"]),
+        first(["project_id"]),
+        first(["git_origin_url"]),
+      ];
+      const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
+      return selection.nativeRef === undefined
+        ? database.rows(query, ids, true)
+        : database.sql.rows(`${query} WHERE id=?`, selection.nativeRef);
+    });
+  }
+
+  *#listingBatches(
+    databases: readonly string[],
+    selection: ListingSelection,
+    ids?: readonly string[],
+  ) {
+    for (const file of databases) yield this.#listingRows(file, selection, ids);
+  }
+
+  /** Thread rows for catalog observation only. No rollout or cwd has been opened. */
+  catalogThreadRows() {
+    const identity = (file: string) => {
+      const stat = statSync(file, { bigint: true });
+      return [file, stat.dev, stat.ino, stat.birthtimeNs].join("\0");
+    };
+    const rows = new Map<string, Row>();
+    const databases: string[] = [];
+    let incomplete = false;
+    for (const file of this.#stateDatabases(this.home())) {
+      const before = identity(file);
+      const batch = this.#listingRows(file, {}, undefined, 50);
+      if (identity(file) !== before) throw new Error("codex-state-database-changed");
+      databases.push(before);
+      if (!batch) incomplete = true;
+      else for (const row of batch) rows.set(String(row.k0), row);
+    }
+    return { rows, databases, incomplete };
+  }
+
+  /** Only the observation worker passes a slice of a freshly read native snapshot. */
+  catalogThreadSources(rows: Iterable<Row>, ownership: CodexSessionOwnership) {
+    return this.#listing(null, {}, rows, ownership).sessions;
+  }
+
+  list(workspace: string | null, selection: ListingSelection = {}) {
+    return this.#listing(workspace, selection);
+  }
+
+  #listing(
     workspace: string | null,
-    selection: {
-      collection?: SessionCollection;
-      nativeRef?: string;
-      nativeRefs?: Iterable<string>;
-      matches?: (nativeRef: string) => boolean;
-      /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
-      matchesScope?: (
-        nativeRef: string,
-        cwd: string,
-        collection: SessionCollection | null,
-      ) => boolean;
-      parents?: ReadonlySet<string>;
-      limit?: number;
-    } = {},
+    selection: ListingSelection,
+    observedRows?: Iterable<Row>,
+    observedOwnership?: CodexSessionOwnership,
   ) {
     const home = this.home();
     const sessions = new Map<string, NativeSessionSource>();
@@ -654,50 +806,16 @@ export class CodexSessions {
         ? [...normalizedIds(selection.nativeRefs)]
         : undefined;
     if (ids?.length === 0) return { sessions: [], incomplete: false };
+    const targeted =
+      selection.nativeRef !== undefined || ids !== undefined || !!selection.matchesScope;
     const acrossScopes = ids !== undefined && workspace === null && !!selection.matchesScope;
-    const ownership = new CodexSessionOwnership(home, this.environment);
+    const ownership = observedOwnership ?? new CodexSessionOwnership(home, this.environment);
     const workspaceIdentity = workspace === null ? null : pathIdentity(workspace);
-    const databases = this.#stateDatabases(home);
+    const databases = observedRows ? [] : this.#stateDatabases(home);
     // A targeted ownership read needs a native source before it can attest no match.
     let incomplete = acrossScopes && databases.length === 0;
-    for (const file of databases) {
-      const rows = this.#state.read(file, 5000, (database) => {
-        const columns = new Set(
-          database.sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
-        );
-        if (["id", "cwd", "rollout_path"].some((column) => !columns.has(column))) return null;
-        const first = (names: string[], fallback = "NULL") =>
-            names.find((name) => columns.has(name)) ?? fallback,
-          titleColumns = ["name", "title", "preview"]
-            .filter((name) => columns.has(name))
-            .map((name) => `NULLIF(TRIM(${name}), '')`),
-          title =
-            titleColumns.length > 1
-              ? `COALESCE(${titleColumns.join(",")})`
-              : (titleColumns[0] ?? "NULL");
-        const expressions = [
-          "id",
-          "rollout_path",
-          "cwd",
-          title,
-          first(["created_at_ms", "created_at"]),
-          first(["recency_at_ms", "updated_at_ms", "recency_at", "updated_at"]),
-          first(["git_branch"]),
-          first(["archived"], "0"),
-          first(["source"]),
-          first(["parent_thread_id"]),
-          first(["forked_from_id"]),
-          first(["thread_source"]),
-          first(["agent_path"]),
-          first(["agent_nickname"]),
-          first(["project_id"]),
-          first(["git_origin_url"]),
-        ];
-        const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
-        return selection.nativeRef === undefined
-          ? database.rows(query, ids, true)
-          : database.sql.rows(`${query} WHERE id=?`, selection.nativeRef);
-      });
+    const batches = observedRows ? [observedRows] : this.#listingBatches(databases, selection, ids);
+    for (const rows of batches) {
       if (!rows) {
         incomplete = true;
         continue;
@@ -706,11 +824,29 @@ export class CodexSessions {
         // The cheap ID filter runs first; classification resolves paths on disk.
         const nativeRef = String(row.k0);
         if (selection.matches && !selection.matches(nativeRef)) continue;
+        const parsed = sourceValue(row.k8),
+          p = nonempty(row.k9),
+          f = nonempty(row.k10);
+        let m = metadata(parsed.source, row.k11, p, f, parsed.malformed),
+          agentPath = nonempty(row.k12) ?? m.agent_path,
+          nickname = nonempty(row.k13) ?? m.agent_nickname;
+        // Child discovery filters on database columns before any path is resolved on disk.
+        if (
+          selection.parents &&
+          (m.spawned_by_session_id
+            ? !selection.parents.has(m.spawned_by_session_id)
+            : m.origin !== "auxiliary")
+        )
+          continue;
         const cwd = String(row.k2);
-        const collection = ownership.collection(nativeRef, cwd, row.k14);
+        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted);
         if (
           workspaceIdentity !== null &&
-          (collection !== null || !withinIdentity(pathIdentity(cwd), workspaceIdentity))
+          (collection !== null ||
+            !withinIdentity(
+              targeted ? pathIdentity(cwd) : ownership.identity(cwd),
+              workspaceIdentity,
+            ))
         )
           continue;
         if (selection.collection && collection !== selection.collection) continue;
@@ -719,20 +855,6 @@ export class CodexSessions {
         if (!path.isAbsolute(transcript)) transcript = path.join(home, transcript);
         // An idle thread's rollout may only exist compressed.
         transcript = resolveRollout(transcript);
-        const parsed = sourceValue(row.k8),
-          p = nonempty(row.k9),
-          f = nonempty(row.k10);
-        let m = metadata(parsed.source, row.k11, p, f, parsed.malformed),
-          agentPath = nonempty(row.k12) ?? m.agent_path,
-          nickname = nonempty(row.k13) ?? m.agent_nickname;
-        // Child discovery filters authoritative metadata before touching unrelated histories.
-        if (
-          selection.parents &&
-          (m.spawned_by_session_id
-            ? !selection.parents.has(m.spawned_by_session_id)
-            : m.origin !== "auxiliary")
-        )
-          continue;
         const needsOrigin = !nonempty(row.k8),
           needsImportIdentity = m.origin === "execution",
           needsSpawned = !p && !m.spawned_by_session_id,

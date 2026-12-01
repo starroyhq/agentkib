@@ -39,6 +39,8 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 
 托管 Claude 的会话核对在确认旧进程已退出且没有在途输入后，可以解除旧回执对新操作的阻塞。原回执仍是 `unknown`，并可在 `ack.recovery` 返回 `orphaned-claude-command`。客户端据此结束对该回执的自动核对，不重发原请求。会话返回 `reconciled: true` 后，客户端重新读取发送和设置能力。旧客户端仍可按原有回执形状读取结果。
 
+「核对中」「结果未确认」属于发送端的本地回执状态。只有发出原请求的客户端可以显示，且只显示在能用该请求 ID 识别的用户消息旁。历史记录、其他设备、委派和 Worker 汇报不共享这个状态。旧宿主无法提供消息归属证据时，客户端继续核对原回执，不给历史消息添加状态。旧宿主仍可能以整份实时状态发布核对变化，连接此类主机时仍可能短暂看见过期的运行控制。
+
 失败响应可以附带登记过的 `reason`。契约里的 `http.reasonFor` 指明这个原因所配对的旧 `error`；桌面桥和 Web API 通过 `ApiError.reason` 读取。主机运行时读取到达时限时，响应为 504、`error=outcome_unknown`、`reason=runtime_read_timeout`。历史索引到达时限时，响应为 408、`error=history_request_cancelled`、`reason=history_read_timeout`。切换界面中止历史读取时，响应只有 `history_request_cancelled`。新的客户端先判断 `controlOutcome`，再按 `reason` 或 `error` 选择恢复条件。
 
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。分页游标陈旧仍返回 409 `stale_cursor`。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
@@ -69,6 +71,8 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 历史页可选的 `block_source_scope` 是有界读取核验过的主转录代别名，格式与 `block_identity.scope` 一致。空页和缺逐块身份的旧记录仍可携带这个字段。追加内容沿用当前值，转录替换后换值。客户端用首页的证据撤下旧代实时覆盖，并拒绝在途的旧代分页。较旧主机没有该字段，客户端沿用逐行取证。
 
+Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历史事件仍以自己的 `id` 标识。设备绑定的发送或插话回执可带 `ack.nativeMessageId`（插件确认的原生行 UUID）。成功派发的托管命令或技能、以及已退役而未能核验的请求，会分别在即时回执或查询回执中返回 `nativeMessageId: null`，供客户端撤下该请求的乐观预览。`null` 只结束预览接手，原派发结果保持原义；普通在途回执和旧主机可省略字段。客户端不可通过正文或时间替换预览。 [共享样例](../../packages/runtime-protocol/test/fixtures/conversation-input-correlation.json)
+
 出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
 
 ## 配对设备指派 Worker
@@ -84,17 +88,21 @@ Claude 终端的详情实时状态可附 `transcriptTurnId`，表示本次连接
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主是否需要用户处理才能接收新的排队派工。字段缺失时客户端沿用旧宿主的暂停显示。可自动恢复的暂停仍可接收派工，等待原有调度条件成立后发送。需要用户处理时，宿主在入队事务里返回 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
+
 ## 会话活动
 
-详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史，按进行中优先、组内按可核验的活动时间倒序投影。客户端沿用主机给的顺序。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时表示没有活动投影，旧主机仍可提供原有 `live.subagents`。
+详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史，按进行中优先、组内按可核验的活动时间倒序投影。客户端沿用主机给的顺序。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时，可以只用同一父会话中可用的旧 `live.subagents` 目录。只呈现目录已有的状态，有 `readable: true` 才提供该子代理的历史入口。旧目录可保留已报告的时序，客户端不从历史猜测终态。显式 `[]` 即便同时带了旧目录也保持为空。有 `activities` 时不把旧目录拼进去。旧宿主也可能发同形状的 `activities`，字段存在不保证主机已归并历史或补齐标题。
 
-子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略。
+子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略，旧宿主的 `null` 同样视为缺少时间。
 
 `childId` 仅用于读取当前父会话下可读的子代理记录。`actions.stop.available` 表示该项当前可请求停止，执行时仍由主机核权。终端事件沿用既有形状，产物继续走原有的产物读取接口。会话协议版本、旧子代理接口和活动字段形状均沿用原值。 [Claude Code、Codex 与 DeepSeek Harness 样例](../../packages/runtime-protocol/test/fixtures/session-activities.json)
 
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。
+
+可选的 `eventId` 标识单条汇报，与合批和投递路径无关。`workerTurnId` 保存已核验的轮次标识，`taskRequestIds` 保存该轮次已确认启动或插入的派工请求。用户直接在 Worker 会话里发送的消息可以没有派工请求。客户端忽略未识别的可选字段，旧汇报允许省略这些字段。
 
 客户端根据 `kind`、`outcome`、`reasonCode` 和对应数据生成界面文案。模型使用原会话事件的 `content`，卡片使用结构化字段。`worker_reports` 缺失时按普通会话消息显示。各事件类型、合批和普通消息见[共享样例](../../packages/runtime-protocol/test/fixtures/worker-reports.json)。
 

@@ -102,6 +102,68 @@ it("shows owned services from every scope without inherited duplicates and write
     ),
   );
 });
+
+it("shows HOME and links to HOME only as the global scope", async () => {
+  const home = { ...workspace, id: "home", name: "Registered home", path: "/fixture/home" };
+  const alias = { ...home, id: "alias", name: "Home alias", path: "/fixture/home-link" };
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) =>
+    project === home.path || project === alias.path
+      ? { revision: "global", scopeAlias: "mcp-scope-is-global", servers: [] }
+      : {
+          revision: project ? "project" : "global",
+          servers: [entry(project ? "workspace" : "global")],
+        },
+  );
+  show("__all_scopes__", [home, alias, workspace]);
+  expect(await screen.findByText("Project service")).toBeVisible();
+  expect(screen.getAllByText("Global service")).toHaveLength(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("combobox", { name: tr("mcp.scope") }));
+  expect(await screen.findByRole("option", { name: tr("mcp.globalScope") })).toBeVisible();
+  expect(screen.getByRole("option", { name: workspace.name })).toBeVisible();
+  expect(screen.queryByRole("option", { name: home.name })).toBeNull();
+  expect(screen.queryByRole("option", { name: alias.name })).toBeNull();
+});
+
+it("requires an explicit new destination when a pending selection resolves as a HOME alias", async () => {
+  const alias = { ...workspace, id: "alias", name: "Home alias", path: "/fixture/home" };
+  const read = deferred<Awaited<ReturnType<typeof api.mcpManagementState>>>();
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) =>
+    project === alias.path ? read.promise : { revision: "global", servers: [entry("global")] },
+  );
+  show("__all_scopes__", [alias]);
+  await screen.findByText("Global service");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: tr("mcp.manage.add") }));
+  await user.click(screen.getByRole("combobox", { name: tr("mcp.manage.targetScope") }));
+  await user.click(await screen.findByRole("option", { name: alias.name }));
+  expect(screen.queryByText(/^Target:/)).toBeNull();
+
+  await act(async () =>
+    read.resolve({ revision: "", scopeAlias: "mcp-scope-is-global", servers: [] }),
+  );
+  const destination = await screen.findByRole("combobox", { name: tr("mcp.manage.targetScope") });
+  expect(screen.queryByText(/^Target:/)).toBeNull();
+  await user.click(destination);
+  expect(screen.queryByRole("option", { name: alias.name })).toBeNull();
+  await user.click(await screen.findByRole("option", { name: tr("mcp.globalScope") }));
+  expect(await screen.findByText("Target: global")).toBeVisible();
+  expect(api.saveMcpConfiguration).not.toHaveBeenCalled();
+});
+
+it("retains readable services when configuration contains invalid rows", async () => {
+  vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => ({
+    revision: "partial",
+    servers: [entry(project ? "workspace" : "global")],
+    ...(project ? { diagnostics: [{ reason: "mcp-invalid-server", count: 1 }] } : {}),
+  }));
+  show();
+  expect(await screen.findByText("Some services unavailable")).toBeVisible();
+  expect(screen.getByText("Project service")).toBeVisible();
+  expect(screen.getByText("Global service")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 it("keeps the global and eight workspace reads within the same concurrency limit", async () => {
   vi.useFakeTimers();
   const workspaces = Array.from({ length: 8 }, (_, index) => ({
@@ -230,12 +292,21 @@ it("never treats a failed scope as an empty catalog", async () => {
 
 it("keeps successful project rows visible when another scope fails", async () => {
   vi.mocked(api.mcpManagementState).mockImplementation(async ({ project }) => {
-    if (!project) throw new Error("Synthetic global read failure");
+    if (!project)
+      throw new Error(
+        "Error invoking remote method 'agentkib:mcp:management-state': RuntimeRequestError: AgentKib command failed: Synthetic global read failure",
+      );
     return { revision: "project-only", servers: [entry("workspace")] };
   });
   show();
   expect(await screen.findByText("Project service", { selector: "strong" })).toBeVisible();
-  expect(await screen.findByRole("alert")).toHaveTextContent("Synthetic global read failure");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    tr("mcp.manage.scopeReadFailed", { scope: tr("mcp.globalScope") }),
+  );
+  expect(
+    screen.queryByText(/agentkib:mcp:management-state|Synthetic global read failure/),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
   expect(screen.queryByText(tr("mcp.manage.catalogEmpty"))).toBeNull();
   fireEvent.click(screen.getByRole("switch"));
   await waitFor(() =>

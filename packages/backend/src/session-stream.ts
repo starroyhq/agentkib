@@ -14,7 +14,12 @@ import {
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
 import { bindNativeBlockRemovals, SessionBlockProjection } from "./session-block-projection";
-import type { SnapshotHistory } from "./session-snapshot-history";
+import {
+  isReconciling,
+  mergeReconciliationPhase,
+  reconcilingSessionSnapshot,
+  type SessionStreamSnapshot as Snapshot,
+} from "./session-stream-reconciliation";
 import {
   CATALOG_RECONCILE_MS,
   type CatalogContinuationUpdate,
@@ -35,20 +40,6 @@ const TEXT_BATCH_DELAY_MS = 20;
 const SNAPSHOT_INTERVAL_MS = 250;
 const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
-
-interface Snapshot extends SnapshotHistory {
-  live: Record<string, unknown>;
-  authoritativeTurnIds?: string[];
-  stateOnly?: true;
-}
-
-function isReconciling(live: Record<string, unknown>): boolean {
-  return isRecord(live.reconciliation) && live.reconciliation.phase === "reconciling";
-}
-
-export function reconcilingSessionSnapshot(live: Record<string, unknown>): Snapshot | undefined {
-  if (isReconciling(live)) return { live, items: [], completeItems: false, stateOnly: true };
-}
 
 interface HistoryPrefix {
   length: number;
@@ -533,7 +524,7 @@ export class SessionStreamHub {
     return { subscriptionId, events: [event], cursor: event.cursor };
   }
 
-  invalidateCatalog(full = true): void {
+  invalidateCatalog(full: boolean | "read-state" = true): void {
     this.#sources.get("")?.catalog?.invalidate(undefined, full);
   }
 
@@ -582,6 +573,7 @@ export class SessionStreamHub {
     payload: Record<string, unknown>,
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
+    reconciliationOnly = false,
   ): void {
     const payloadLive =
       type === "state"
@@ -590,19 +582,23 @@ export class SessionStreamHub {
           ? payload.live
           : undefined;
     const state = live ?? payload;
-    const checking = type === "state" ? reconcilingSessionSnapshot(state) : undefined;
-    this.#updateOpening(sessionId, type, payload, state, checking);
+    this.#updateOpening(sessionId, type, payload, state, reconciliationOnly);
     for (const pending of this.#pendingScopes.get(sessionId) ?? []) {
       if (outsideWorkspace(pending.guard, live) || outsideWorkspace(pending.guard, payloadLive))
         pending.moved = true;
       if (!pending.moved && this.#currentScope(pending.guard))
-        this.#updateOpening(pending.key, type, payload, state, checking);
+        this.#updateOpening(pending.key, type, payload, state, reconciliationOnly);
     }
     for (const source of this.#sources.values()) {
       if (source.sessionId !== sessionId) continue;
       if (!this.#acceptPublication(source, live, payloadLive)) continue;
+      const current = reconciliationOnly
+        ? mergeReconciliationPhase(source.snapshot.live, state, payload)
+        : live;
+      if (reconciliationOnly && !current) continue;
+      const checking = type === "state" && reconcilingSessionSnapshot(current ?? state);
       if (source.scope && checking) this.#snapshotReads.get(source.key)?.complete(checking);
-      this.#publishSource(sessionId, source, type, payload, live, textItem);
+      this.#publishSource(sessionId, source, type, payload, current, textItem);
     }
   }
 
@@ -611,12 +607,15 @@ export class SessionStreamHub {
     type: SessionStreamEvent["type"],
     payload: Record<string, unknown>,
     state: Record<string, unknown>,
-    checking?: Snapshot,
+    reconciliationOnly: boolean,
   ): void {
     const opening = this.#opening.get(key);
+    const known = this.#sources.get(key)?.snapshot.live ?? opening?.reconciliationLive;
+    const observed = reconciliationOnly ? mergeReconciliationPhase(known, state, payload) : state;
+    if (!observed) return;
     if (opening && !this.#sources.has(key)) {
       if (type === "state" && Object.hasOwn(state, "reconciliation"))
-        opening.reconciliationLive = state;
+        opening.reconciliationLive = observed;
       if (
         type === "invalidate" &&
         Array.isArray(payload.domains) &&
@@ -624,6 +623,7 @@ export class SessionStreamHub {
       )
         opening.capabilitiesChanged = true;
     }
+    const checking = type === "state" && reconcilingSessionSnapshot(observed);
     if (checking) this.#snapshotReads.get(key)?.complete(checking);
   }
 
@@ -876,6 +876,8 @@ export class SessionStreamHub {
   }
 
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
+    const started = performance.now();
+    let retryDelay = 0;
     source.polling = true;
     source.catalog?.beginRead(this.catalogScope?.());
     try {
@@ -902,19 +904,15 @@ export class SessionStreamHub {
         }
         return;
       }
-      if (source.historyRevision !== historyRevision) {
-        source.nextPollAt = Date.now();
-        return;
-      }
+      if (source.historyRevision !== historyRevision) return;
       if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
-      if (
+      const unchanged =
         !source.scope?.needsSnapshot &&
         previousCacheEpoch === source.historyCacheEpoch &&
-        JSON.stringify(source.snapshot) === JSON.stringify(snapshot)
-      )
-        return;
+        JSON.stringify(source.snapshot) === JSON.stringify(snapshot);
+      if (unchanged) return;
       if (source.scope) source.scope.needsSnapshot = false;
       this.#flushProgress(sessionId, source);
       source.historyRevision += 1;
@@ -923,14 +921,21 @@ export class SessionStreamHub {
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
       source.pollFailures = failures;
-      source.nextPollAt =
-        Date.now() +
-        Math.min(
-          MAX_SNAPSHOT_RETRY_MS,
-          (sessionId ? SNAPSHOT_INTERVAL_MS : 2_000) * 2 ** (failures - 1),
-        );
-      if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
+      retryDelay = Math.min(
+        MAX_SNAPSHOT_RETRY_MS,
+        (sessionId ? SNAPSHOT_INTERVAL_MS : 2_000) * 2 ** (failures - 1),
+      );
+      if (!sessionId) {
+        source.nextPollAt = Date.now() + retryDelay;
+        if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
+      }
     } finally {
+      // A successful scope recheck can request an immediate read during this poll.
+      if (sessionId && source.nextPollAt !== 0) {
+        const elapsedDelay = Math.min(2_000, Math.ceil((performance.now() - started) * 4));
+        const nextPollAt = Date.now() + Math.max(elapsedDelay, retryDelay);
+        source.nextPollAt = Math.max(source.nextPollAt, nextPollAt);
+      }
       source.catalog?.cancelRead();
       source.polling = false;
     }

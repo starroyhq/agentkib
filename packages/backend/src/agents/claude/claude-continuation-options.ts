@@ -1,3 +1,4 @@
+import type { ClaudePermissionMode } from "@agentkib/runtime-protocol";
 import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
@@ -8,6 +9,9 @@ export type ClaudeContinuationOptions = {
   maintenanceIntervalMs?: number;
   /** Ownership checks still need to run after the backend's ordinary commands are stopped. */
   quitCommands?: () => Commands;
+  quitContinuationPending?: (sessionId: string) => boolean;
+  /** Explicit user pause applies to scheduled work even outside an open conversation. */
+  userDelegationPaused?: (sessionId: string) => boolean;
   /** Whether the person lets managed sessions do background work; read when a worker starts. */
   backgroundTasks?: () => boolean;
   /**
@@ -39,7 +43,6 @@ export type TerminalHandoverBridge = Pick<
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
 >;
-export type StagedTerminalAdoption = {
-  bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>;
-  bindingId: string;
-};
+export type StagedTerminalAdoption =
+  | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
+  | { version: string; permissionMode: ClaudePermissionMode };

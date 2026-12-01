@@ -54,7 +54,10 @@ import {
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import {
+  bindWorkerReportMessage,
   projectWorkerReports,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
@@ -185,7 +188,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         accept: (returned: boolean) => void,
       ) => {
         claim.assertAuthorized();
-        accept(true);
+        accept(false);
       },
     });
     await f.reconnect();
@@ -426,23 +429,17 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(await f.manage("bridge-status")).toMatchObject({ hasBinding: true, connected: true });
   });
 
-  it("does not enqueue part of a batch already acknowledged or overlapping another batch", () => {
+  it("preserves a whole returned batch and respects the native report size", () => {
     const report = { id: randomUUID(), mergedIds: [randomUUID()], text: "One combined report." };
-    const receipts = new Map([
-      [report.id, false],
-      [report.mergedIds[0]!, true],
-    ]);
     const overlapping = { ...report, id: randomUUID() };
     const long = { id: randomUUID(), text: "字".repeat(17_000) };
-    expect(appendReturnedTerminalReports([], receipts, [report, overlapping, long], false)).toEqual(
-      {
-        queue: [],
-        moved: new Set([report]),
-        remaining: false,
-      },
-    );
-    expect(appendReturnedTerminalReports([], receipts, [overlapping, long], true)).toEqual({
-      queue: [long],
+    expect(appendReturnedTerminalReports([], [report, overlapping, long], false)).toEqual({
+      queue: [report],
+      moved: new Set([report]),
+      remaining: false,
+    });
+    expect(appendReturnedTerminalReports([report], [overlapping, long], true)).toEqual({
+      queue: [report, long],
       moved: new Set([long]),
       remaining: false,
     });
@@ -604,7 +601,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect((await f.events({ ...start, turnId: randomUUID() })).status).toBe(200);
     expect(taskStarted).not.toHaveBeenCalled();
     expect((await f.events(start)).status).toBe(200);
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
@@ -641,7 +642,11 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     });
     expect(taskStarted).not.toHaveBeenCalled();
     await f.events({ type: "snapshot", snapshot: { ...snapshot, revision: 1, outbox: [item] } });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, input.requestId);
+    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      input.requestId,
+      turnId,
+    );
   });
 
   it("runs a terminal Worker through the native send, queue, steer and stop gates", async () => {
@@ -2552,35 +2557,126 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect(f.live().sendEnabled).toBe(true);
     },
   );
-  it("settles a late send without replacing the title of a newer native turn", async () => {
+  it("binds a late send to the original task and report without replacing the newer title", async () => {
     const f = await fixture(30);
-    const taskStarted = vi.fn();
-    f.bridge.observeWorkers({
-      isWorker: () => true,
-      turnEnded: () => {},
-      waiting: () => {},
-      controlled: () => {},
-      taskStarted,
+    const worker = f.target.sessionId;
+    const workspaceId = f.target.workspaceId;
+    const lead = "late-task-project-agent";
+    const deliveredId = randomUUID();
+    const deliveries: Array<{ id: string; text: string }> = [];
+    const service = new OrchestrationService(
+      f.options.dataDir,
+      f.options.bootId,
+      {
+        control: (request) => f.bridge.request(request),
+        live: async () => f.live(),
+        events: async () => [],
+        session: (id) =>
+          id === worker || id === lead
+            ? { agent: "claude-code", workspaceId, title: "Fixture" }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: workspaceId, name: "Fixture" }],
+      },
+      (id) => id === lead,
+      (_session, _device, text, _canSend, id) => {
+        deliveries.push({ id: id!, text });
+        bindWorkerReportMessage(
+          f.options.dataDir,
+          lead,
+          { type: "request", id: deliveredId },
+          [id!],
+          text,
+        );
+        return false;
+      },
+    );
+    cleanups.push(() => service.close());
+    service.designate({ sessionId: lead, deviceId: "browser-a", workspaceId });
+    await service.assignWorkers({
+      sessionId: lead,
+      deviceId: "browser-a",
+      workspaceId,
+      workers: [worker],
     });
+    const laneId = service.status(lead)!.lanes[0]!.id;
+    let reportReady: Promise<void> | undefined;
+    const observer = {
+      ...workerObserver(() => service),
+      turnEnded: (...args: Parameters<OrchestrationService["laneTurnEnded"]>) => {
+        reportReady = service.laneTurnEnded(...args);
+      },
+    };
+    f.bridge.observeWorkers(observer);
     const original = f.control();
+    service.registry.rememberWorkerTask(lead, laneId, original.requestId, "Task A");
     const first = f.bridge.request(original);
     const [command] = (await f.poll()).body.commands;
     expect(await first).toMatchObject({ controlOutcome: "unknown" });
     const turnId = randomUUID();
     const newerRequestId = randomUUID();
-    await f.events(
-      { type: "turn-start", turnId, revision: 1 },
-      { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
-      { type: "turn-start", turnId: randomUUID(), revision: 3, taskRequestId: newerRequestId },
-    );
-    await f.post("/v1/results", {
+    const newerTurnId = randomUUID();
+    service.registry.rememberWorkerTask(lead, laneId, newerRequestId, "Task B");
+    expect(
+      (
+        await f.events(
+          { type: "turn-start", turnId, revision: 1 },
+          { type: "turn-complete", turnId, revision: 2, text: "done", aborted: false },
+          { type: "turn-start", turnId: newerTurnId, revision: 3, taskRequestId: newerRequestId },
+        )
+      ).status,
+    ).toBe(200);
+    expect(reportReady).toBeDefined();
+    await reportReady;
+    expect(deliveries).toHaveLength(1);
+    const report = {
+      kind: "user-message",
+      content: deliveries[0]!.text,
+      worker_report_request_id: deliveredId,
+    };
+    const project = () => projectWorkerReports(f.options.dataDir, lead, report);
+    expect(project()).toMatchObject({ worker_reports: { parts: [{ workerTurnId: turnId }] } });
+    expect(project()).not.toMatchObject({
+      worker_reports: { parts: [{ taskRequestIds: expect.any(Array) }] },
+    });
+    expect(service.status(lead)?.lanes[0]?.title).toBe("Task B");
+
+    await f.restart();
+    f.bridge.observeWorkers(observer);
+    expect(
+      (
+        await f.events({
+          type: "snapshot",
+          snapshot: { ...f.snapshot, status: "running", currentTurnId: newerTurnId, revision: 3 },
+        })
+      ).status,
+    ).toBe(200);
+    const receipt = {
       commandId: command.commandId,
       status: "accepted",
       revision: 3,
       turnId,
-    });
+    };
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
     expect(await f.bridge.request(original)).toMatchObject({ accepted: true, completed: true });
-    expect(taskStarted).toHaveBeenCalledExactlyOnceWith(f.target.sessionId, newerRequestId);
+    expect((await f.post("/v1/results", receipt)).status).toBe(200);
+    expect((await f.poll()).body.commands).toEqual([]);
+    const reopened = new LeadRegistry(f.options.dataDir, f.options.bootId);
+    expect(reopened.get(lead)?.lanes[0]?.title).toBe("Task B");
+    expect(reopened.workerTurnTaskSources(lead, laneId, turnId)).toEqual([
+      { requestId: original.requestId, source: "worker-send" },
+    ]);
+    expect(reopened.workerTurnTaskSources(lead, laneId, newerTurnId)).toEqual([
+      { requestId: newerRequestId, source: "worker-send" },
+    ]);
+    expect(project()).toMatchObject({
+      content: report.content,
+      worker_reports: {
+        reportId: deliveries[0]!.id,
+        parts: [{ workerTurnId: turnId, taskRequestIds: [original.requestId] }],
+      },
+    });
+    expect(deliveries).toHaveLength(1);
   });
   it("requires the exact current turn to cancel and does not kill a host process", async () => {
     const f = await fixture();
@@ -3395,6 +3491,66 @@ describe.skipIf(process.platform === "win32")(
     const leadPoll = (f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) =>
       f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true, ...extra });
 
+    function observePollTimer(waitMs: number) {
+      const entered = Promise.withResolvers<void>();
+      const setTimer = globalThis.setTimeout;
+      const timer = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, delay, ...args) => {
+          if (delay === waitMs) entered.resolve();
+          return setTimer(callback, delay, ...args);
+        });
+      return { entered: entered.promise, restore: () => timer.mockRestore() };
+    }
+
+    it("holds one terminal poll across ten paused seconds and wakes it on resume", async () => {
+      const l = terminalLead();
+      let paused: string | null = "user-paused";
+      l.setLeading(true);
+      const f = await fixture(1000, { ...l.lead, paused: () => paused });
+      const id = f.target.sessionId;
+      expect(f.bridge.queueReport(id, "Waiting report")).toBe(false);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const timer = observePollTimer(20_000);
+      try {
+        let finished = false;
+        const poll = leadPoll(f, { waitMs: 20_000, reportAckIds: [] }).then((result) => {
+          finished = true;
+          return result;
+        });
+        expect(
+          await Promise.race([timer.entered.then(() => "waiting"), poll.then(() => "returned")]),
+        ).toBe("waiting");
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(finished).toBe(false);
+        paused = null;
+        f.bridge.leadChanged(id);
+        expect((await poll).body.lead.reports).toEqual([
+          { id: expect.any(String), text: "Waiting report" },
+        ]);
+      } finally {
+        timer.restore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("offers retained terminal reports once the user resumes delegation", async () => {
+      const l = terminalLead();
+      let paused: string | null = "user-paused";
+      const f = await fixture(1000, { ...l.lead, paused: () => paused });
+      l.setLeading(true);
+      const id = randomUUID();
+      expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      await f.reconnect();
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      paused = null;
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+        { id, text: "waiting" },
+      ]);
+      expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
+    });
+
     it("offers only assigned-worker tools and refuses retired calls through the bridge", async () => {
       const lead = projectAgentFixture("indexed-session", "workspace");
       cleanups.push(lead.close);
@@ -3463,12 +3619,19 @@ describe.skipIf(process.platform === "win32")(
       ).toEqual([]);
       expect(f.bridge.queuedReports(f.target.sessionId)).toBe(0);
       // A poll waiting for commands wakes for a new report.
-      const waiting = leadPoll(f, { waitMs: 10_000 });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const started = Date.now();
-      f.bridge.queueReport(f.target.sessionId, "report three");
-      expect((await waiting).body.lead.reports).toMatchObject([{ text: "report three" }]);
-      expect(Date.now() - started).toBeLessThan(5_000);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const timer = observePollTimer(10_000);
+      try {
+        const waiting = leadPoll(f, { waitMs: 10_000 });
+        expect(
+          await Promise.race([timer.entered.then(() => "waiting"), waiting.then(() => "returned")]),
+        ).toBe("waiting");
+        f.bridge.queueReport(f.target.sessionId, "report three");
+        expect((await waiting).body.lead.reports).toMatchObject([{ text: "report three" }]);
+      } finally {
+        timer.restore();
+        vi.useRealTimers();
+      }
       const call = await f.post("/v1/lead-call", { name: "worker_list", input: { limit: 1 } });
       expect(call).toMatchObject({ status: 200, body: { text: '{"workers":[]}', isError: false } });
       expect(l.calls).toEqual([

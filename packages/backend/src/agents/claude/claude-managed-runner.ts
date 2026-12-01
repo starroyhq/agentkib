@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
-import { mkdirSync, chmodSync, readFileSync } from "node:fs";
+import { mkdirSync, chmodSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { MacOwnedProcessTree } from "../../mac-owned-process-tree";
@@ -10,11 +10,8 @@ import { sanitizeSessionText } from "../../session-handoff";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
-import {
-  claudeManagedQuestionAnswer,
-  claudeManagedQuestions,
-  UnsupportedClaudeQuestionError,
-} from "./claude-managed-questions";
+import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
+import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
 import {
   boundedUnknownFields,
   ClaudeProtocolDiagnostics,
@@ -27,6 +24,7 @@ import {
   frameOrigin,
   isClaudeToolItemId,
   MAX_UNKNOWN_REQUESTS_PER_TURN,
+  PERMISSION_KEYS,
   REFUSED_QUESTION_TEXT,
   type ClaudeTerminationCode,
   type FrameOrigin,
@@ -38,7 +36,6 @@ import {
   type ContextUsage,
 } from "../../context-usage";
 import {
-  claudeModelIdentity,
   claudeModelOption,
   isClaudePermissionMode,
   parseClaudeSlashCommand,
@@ -49,6 +46,7 @@ import {
 import { projectSessionPlanProgress } from "../../session-plan-progress";
 import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subagent-state";
 import type { ConversationEvent } from "../../session-events";
+import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
 import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
 import {
@@ -61,6 +59,7 @@ import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
 import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
 import {
   effortLevels,
+  confirmedClaudeAppliedSettings,
   normalizeObservedPermissionMode,
   projectCommands,
   shortString,
@@ -72,7 +71,6 @@ import {
   ClaudeSteeringVerificationError,
   type ClaudeSteeringSnapshot,
 } from "./claude-steering";
-
 import {
   MAX_LINE,
   MAX_TEXT,
@@ -80,6 +78,7 @@ import {
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
+  todoWriteSteps,
   validateClaudeContent,
   type FinalizedClaudeTextBlock,
   type JsonObject,
@@ -95,47 +94,17 @@ const MAX_INTERACTIONS = 1024 * 1024;
 // Stable texts that tests and logs match on.
 const BACKGROUND_REFUSED = "Claude background tasks are unsupported in managed sessions";
 const MAX_BACKGROUND_TASKS = 64;
-/** How long a scheduled job may still fire: the CLI expires jobs after 7 days. */
-const CRON_LIFETIME_MS = 7 * 24 * 60 * 60_000 + 60 * 60_000;
 /** A wakeup fires within its delay, which the CLI clamps to 60–3600 s; this much later it has. */
 const WAKEUP_SLACK_MS = 10 * 60_000;
 const MAX_SCHEDULED = 64;
-/** The project's durable jobs (`CronCreate` with `durable: true`), as the CLI keeps them. */
-const DURABLE_JOBS_FILE = path.join(".claude", "scheduled_tasks.json");
-const DURABLE_JOBS_TTL_MS = 5_000;
 /** Turns in a row the CLI may start by itself; a message from AgentKib starts the count again. */
 export const CLAUDE_SELF_TURN_LIMIT = 25;
 const REFUSED_BACKGROUND_APPROVAL_TEXT =
   "AgentKib cannot ask the user for this approval: it came from background work while no turn was running, so the call was not run. Do work that needs approval in the foreground.";
 const MAX_BACKGROUND_DESCRIPTION = 240;
 const UNVERIFIED_START = "unverified Claude foreground Bash task";
-const PERMISSION_KEYS: ReadonlySet<string> = new Set([
-  "subtype",
-  "tool_name",
-  "input",
-  "tool_use_id",
-  "permission_suggestions",
-  "blocked_path",
-  "decision_reason",
-  "agent_id",
-  "title",
-  "display_name",
-  "description",
-  "decision_reason_type",
-  "matched_ask_rule",
-  "classifier_approvable",
-  "suppress_always_allow_rule",
-  "default_to_no",
-  "requires_user_interaction",
-]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function* todoWriteSteps(todos: unknown[]) {
-  for (const todo of todos) {
-    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
-    yield { text: record?.content, status: record?.status };
-  }
-}
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /**
  * Modes the CLI can report in the initialize response and system frames. Only
@@ -198,7 +167,7 @@ export type ClaudeRunnerOptions = {
     result: ClaudeRunnerTerminalResult,
     observation: { durationMs: number | null; itemId?: string; replyText?: string },
   ) => void;
-  onTaskStarted?: (requestId: string) => void;
+  onTaskStarted?: (requestId: string, turnId?: string) => void;
   controlTimeoutMs?: number;
   /** Revalidate native ownership immediately before every new worker, including retirement reuse. */
   beforeStart?: () => Promise<void>;
@@ -601,9 +570,9 @@ export class ClaudeRunnerState {
   }
 
   /** Whether a prompt scheduled in this session may still make the CLI begin a turn by itself. */
-  hasScheduledWork(now = Date.now()): boolean {
-    for (const [key, job] of this.scheduled) if (job.until <= now) this.scheduled.delete(key);
-    return this.scheduled.size > 0 || this.durableJobs();
+  hasScheduledWork(now = Date.now(), includeDurable = true): boolean {
+    for (const job of this.scheduled.values()) if (job.until > now) return true;
+    return includeDurable && this.durableJobs();
   }
 
   /** A main-thread call of a scheduling tool, whose result says whether it scheduled. */
@@ -645,7 +614,7 @@ export class ClaudeRunnerState {
       return;
     }
     let key = block.tool_use_id;
-    let until = now + CRON_LIFETIME_MS;
+    let until = now + CLAUDE_CRON_LIFETIME_MS;
     if (call.name === "ScheduleWakeup") {
       // One wakeup at a time; scheduling another replaces it, `stop` ends the loop.
       key = "wakeup";
@@ -660,6 +629,8 @@ export class ClaudeRunnerState {
         WAKEUP_SLACK_MS;
     }
     this.scheduled.delete(key);
+    for (const [expired, job] of this.scheduled)
+      if (job.until <= now) this.scheduled.delete(expired);
     if (this.scheduled.size >= MAX_SCHEDULED)
       this.scheduled.delete(this.scheduled.keys().next().value!);
     this.scheduled.set(key, { until, text });
@@ -725,33 +696,14 @@ export class ClaudeRunnerState {
     };
   }
 
-  approve(requestId: unknown, turnId: string, decision: string, revision: number): JsonObject {
-    if (revision !== this.revision) throw new Error("stale Claude revision");
-    if (turnId !== this.turnId || !["waiting-approval", "waiting-input"].includes(this.status))
-      throw new Error("stale Claude turn");
-    if (decision !== "allow" && decision !== "deny")
-      throw new Error("unsupported Claude approval decision");
-    const index = this.approvals.findIndex((item) => item.requestId === requestId);
-    if (index < 0) throw new Error("unknown or already answered Claude approval");
-    const [approval] = this.approvals.splice(index, 1);
-    this.subagentObservation.resolve(requestId);
-    this.revision++;
-    this.status = this.questions.length
-      ? "waiting-input"
-      : this.approvals.length
-        ? "waiting-approval"
-        : "running";
-    return {
-      type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: requestId,
-        response:
-          decision === "allow"
-            ? { behavior: "allow", updatedInput: approval.input }
-            : { behavior: "deny", message: "Denied by the user" },
-      },
-    };
+  approve(
+    requestId: unknown,
+    turnId: string,
+    decision: string,
+    revision: number,
+    deferCommit?: (commit: () => void) => void,
+  ): JsonObject {
+    return claudeApprovalResponse(this, requestId, turnId, decision, revision, deferCommit);
   }
 
   answer(
@@ -760,34 +712,17 @@ export class ClaudeRunnerState {
     answers: unknown,
     revision: number,
     answerNotes?: unknown,
+    deferCommit?: (commit: () => void) => void,
   ): JsonObject {
-    if (revision !== this.revision || turnId !== this.turnId)
-      throw new Error("stale Claude question");
-    const index = this.questions.findIndex((item) => item.requestId === requestId);
-    if (index < 0) throw new Error("question no longer pending");
-    const pending = this.questions[index]!;
-    const input = claudeManagedQuestionAnswer(
-      pending.input,
-      pending.questions,
+    return claudeAnswerResponse(
+      this,
+      requestId,
+      turnId,
       answers,
+      revision,
       answerNotes,
+      deferCommit,
     );
-    this.questions.splice(index, 1);
-    this.subagentObservation.resolve(requestId);
-    this.revision++;
-    this.status = this.questions.length
-      ? "waiting-input"
-      : this.approvals.length
-        ? "waiting-approval"
-        : "running";
-    return {
-      type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: requestId,
-        response: { behavior: "allow", updatedInput: input },
-      },
-    };
   }
 
   assertCanStop(turnId: string, revision: number): void {
@@ -1551,6 +1486,13 @@ export class ClaudeRunnerState {
     return ["running", "waiting-approval", "waiting-input"].includes(this.status);
   }
 
+  startedTaskTurn(requestId: string): string | undefined {
+    if (!this.#turnActive()) return;
+    if (this.#steering.started.has(requestId)) return this.turnId;
+    if (this.turnId === requestId && this.turnOrigin === "host" && this.hostTurnPhase === "started")
+      return this.turnId;
+  }
+
   /**
    * The CLI's report on a user message it was sent: queued, then started, then completed (seen
    * from 2.1.263 on). Until the message AgentKib sent has started, what the CLI does is not
@@ -1996,7 +1938,7 @@ export class ClaudeManagedRunnerProcess {
     fresh: boolean,
     revision: number,
     readonly environment: NodeJS.ProcessEnv,
-    readonly onSnapshot: (snapshot: ClaudeRunnerSnapshot) => void,
+    readonly onSnapshot: (snapshot: ClaudeRunnerSnapshot, deferPublish?: boolean) => void,
     foregroundBashContract = false,
     readonly onConversationEvent?: (
       type: "text-delta" | "item-upsert" | "item-alias" | "snapshot",
@@ -2017,7 +1959,8 @@ export class ClaudeManagedRunnerProcess {
       foregroundBashContract &&
       !options.catalogOnly &&
       process.platform === "darwin";
-    this.state.durableJobs = () => this.#durableJobs();
+    this.#durableJobs = new ClaudeDurableJobs(workspace, sessionId);
+    this.state.durableJobs = () => this.#durableJobs.hasJobsForFrame();
     if (
       options.selfTurnLimit !== undefined &&
       (!Number.isSafeInteger(options.selfTurnLimit) || options.selfTurnLimit < 1)
@@ -2195,22 +2138,43 @@ export class ClaudeManagedRunnerProcess {
       !model?.supportedEffortLevels?.includes(next.effort)
     )
       throw new Error("unsupported Claude effort");
-    beforeDispatch?.();
+    const child = this.#child;
+    const acknowledged = this.#settingsAcknowledged;
+    let dispatched = false;
+    const dispatch = () => {
+      if (dispatched) return;
+      if (this.state.revision !== revision || this.state.status !== "idle")
+        throw new Error("stale-Claude-revision");
+      beforeDispatch?.();
+      dispatched = true;
+    };
     this.#configuring = true;
     this.#settingsAcknowledged = false;
     try {
       if (settings.model !== undefined)
-        await this.#requestControl({ subtype: "set_model", model: next.model ?? "default" });
+        await this.#requestControl(
+          { subtype: "set_model", model: next.model ?? "default" },
+          undefined,
+          dispatch,
+        );
       if (settings.effort !== undefined)
-        await this.#requestControl({
-          subtype: "apply_flag_settings",
-          settings: { effortLevel: next.effort },
-        });
+        await this.#requestControl(
+          {
+            subtype: "apply_flag_settings",
+            settings: { effortLevel: next.effort },
+          },
+          undefined,
+          dispatch,
+        );
       if (settings.permissionMode !== undefined) {
-        const ack = await this.#requestControl({
-          subtype: "set_permission_mode",
-          mode: next.permissionMode,
-        });
+        const ack = await this.#requestControl(
+          {
+            subtype: "set_permission_mode",
+            mode: next.permissionMode,
+          },
+          undefined,
+          dispatch,
+        );
         if (next.permissionMode === "auto" && ack.mode !== "auto")
           throw new Error("unsupported-permission-mode");
       }
@@ -2224,7 +2188,9 @@ export class ClaudeManagedRunnerProcess {
       return this.optionsSnapshot;
     } catch (error) {
       // A partial or lost acknowledgement cannot be represented as the old effective settings.
-      this.#fail(`Claude settings unconfirmed: ${errorMessage(error)}`);
+      if (dispatched) this.#fail(`Claude settings unconfirmed: ${errorMessage(error)}`);
+      else if (this.#child === child && this.state.initialized)
+        this.#settingsAcknowledged = acknowledged;
       throw error;
     } finally {
       this.#configuring = false;
@@ -2234,14 +2200,10 @@ export class ClaudeManagedRunnerProcess {
   async confirmsAutoPermission(): Promise<boolean> {
     if (this.#observedPermissionMode !== "auto") return false;
     const { applied } = await this.#requestControl({ subtype: "get_settings" }, 4_000);
-    const actual = object(applied) ? applied.model : undefined;
-    if (!shortString(actual, 256) || this.#observedPermissionMode !== "auto") return false;
-    const expected = this.#settings.model;
-    return (
-      !expected ||
-      expected === actual ||
-      claudeModelIdentity(this.#models, expected) === actual.trim().toLowerCase()
-    );
+    const confirmed = confirmedClaudeAppliedSettings(applied, this.#settings.model, this.#models);
+    if (!confirmed || this.#observedPermissionMode !== "auto") return false;
+    Object.assign(this.#effectiveSettings, confirmed);
+    return true;
   }
 
   async steer(
@@ -2260,7 +2222,7 @@ export class ClaudeManagedRunnerProcess {
     let dispatched = false;
     try {
       await this.#write(user, () => {
-        this.state.steer(content, requestId, turnId, revision);
+        this.state.steer(content, requestId, turnId, this.state.revision);
         beforeDispatch?.();
         // Persist the native input fence before writing to stdin. On failure the ledger
         // still records an unconfirmed dispatch, even if the frame could not be written.
@@ -2309,36 +2271,7 @@ export class ClaudeManagedRunnerProcess {
     return this.#retiring || this.#closing !== undefined;
   }
 
-  /** Background work the worker still does; it keeps the worker from being retired. */
-  #durableRead: { at: number; found: boolean } | null = null;
-
-  /**
-   * Whether the project's durable schedule holds a job this session made: it fires in whichever
-   * worker runs the session, a later one too. Read again at most every few seconds.
-   */
-  #durableJobs(now = Date.now()): boolean {
-    if (this.#durableRead && now - this.#durableRead.at < DURABLE_JOBS_TTL_MS)
-      return this.#durableRead.found;
-    let found = false;
-    try {
-      const raw = readFileSync(path.join(this.workspace, DURABLE_JOBS_FILE), "utf8");
-      if (raw.length <= 1024 * 1024) {
-        const tasks = (JSON.parse(raw) as { tasks?: unknown }).tasks;
-        found =
-          Array.isArray(tasks) &&
-          tasks.some(
-            (task) =>
-              object(task) &&
-              task.createdBySessionId === this.sessionId &&
-              (typeof task.createdAt !== "number" || now - task.createdAt < CRON_LIFETIME_MS),
-          );
-      }
-    } catch {
-      // No schedule, or one being written: nothing durable to wait for.
-    }
-    this.#durableRead = { at: now, found };
-    return found;
-  }
+  readonly #durableJobs: ClaudeDurableJobs;
 
   get backgroundTaskCount(): number {
     return this.state.backgroundTasks.size;
@@ -2349,22 +2282,52 @@ export class ClaudeManagedRunnerProcess {
     return this.state.retireRequested && this.state.status === "idle";
   }
 
-  retireIfInactive(): Promise<boolean> | null {
-    if (
-      !this.#child ||
-      this.isRetiring ||
-      this.#configuring ||
-      this.state.status !== "idle" ||
-      this.state.waitingForSteering ||
-      this.state.activity === "compacting" ||
+  #canRetireInactive(preservePendingWakes: boolean): boolean {
+    return (
+      this.hasWorker &&
+      !this.isRetiring &&
+      !this.#configuring &&
+      this.state.status === "idle" &&
+      !this.state.waitingForSteering &&
+      this.state.activity !== "compacting" &&
+      (!preservePendingWakes || this.state.pendingWakes === 0) &&
       // The worker is still doing something for the session, or about to report on it.
-      this.state.backgroundTasks.size > 0 ||
+      this.state.backgroundTasks.size === 0 &&
       // A prompt scheduled here fires only while the worker runs (`/loop`, reminders).
-      this.state.hasScheduledWork()
-    )
-      return null;
-    this.#retiring = true;
+      !this.state.hasScheduledWork(Date.now(), false)
+    );
+  }
+
+  canRestoreNativeDefaults(changed: () => void): boolean {
+    return this.#canRetireInactive(true) && this.#durableJobs.observeEmpty(changed);
+  }
+
+  canStageIdleSettings(): boolean {
+    return (
+      this.#settingsAcknowledged &&
+      this.state.initialized &&
+      this.#canRetireInactive(true) &&
+      !this.state.durableJobs()
+    );
+  }
+
+  retireIfInactive(preservePendingWakes = false, revalidate?: () => void): Promise<boolean> | null {
+    if (!this.#canRetireInactive(preservePendingWakes)) return null;
+    if (!preservePendingWakes && this.state.durableJobs()) return null;
+    const child = this.#child;
+    const revision = this.state.revision;
     return (async () => {
+      if (preservePendingWakes) {
+        if (
+          !(await this.#durableJobs.verifyEmpty()) ||
+          this.#child !== child ||
+          this.state.revision !== revision ||
+          !this.#canRetireInactive(true)
+        )
+          return false;
+        revalidate?.();
+      }
+      this.#retiring = true;
       try {
         await this.shutdown();
         this.state.retireRequested = false;
@@ -2378,7 +2341,8 @@ export class ClaudeManagedRunnerProcess {
           reason: "connection-unavailable",
         };
         this.state.revision++;
-        this.#notify();
+        // The owner publishes an explicit defaults reset after committing the new selection.
+        this.#notify(revalidate !== undefined);
         return true;
       } finally {
         this.#retiring = false;
@@ -2527,10 +2491,13 @@ export class ClaudeManagedRunnerProcess {
     turnId: string,
     decision: string,
     revision: number,
+    beforeDispatch?: () => void,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
-    const response = this.state.approve(requestId, turnId, decision, revision);
-    await this.#writeInteraction(response);
+    await this.#writeInteraction(
+      (commit) => this.state.approve(requestId, turnId, decision, revision, commit),
+      beforeDispatch,
+    );
   }
 
   async answer(
@@ -2539,23 +2506,35 @@ export class ClaudeManagedRunnerProcess {
     answers: unknown,
     revision: number,
     answerNotes?: unknown,
+    beforeDispatch?: () => void,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
-    const response = this.state.answer(requestId, turnId, answers, revision, answerNotes);
-    await this.#writeInteraction(response);
+    await this.#writeInteraction(
+      (commit) => this.state.answer(requestId, turnId, answers, revision, answerNotes, commit),
+      beforeDispatch,
+    );
   }
 
-  async stop(turnId: string, revision: number): Promise<boolean> {
+  async stop(turnId: string, revision: number, beforeDispatch?: () => void): Promise<boolean> {
     this.#assertUserWriteAvailable();
     this.state.assertCanStop(turnId, revision);
     if (!this.#child) throw new Error("Claude session has not started");
     // Where background work may outlive the turn, only the turn is ended, as Esc does in the
     // terminal; the process, and what runs in the background, stays.
+    let dispatched = false;
+    const dispatch = () => {
+      this.#assertUserWriteAvailable();
+      this.state.assertCanStop(turnId, this.state.revision);
+      if (dispatched) return;
+      beforeDispatch?.();
+      dispatched = true;
+    };
     const interrupted =
-      this.state.backgroundTasksEnabled && (await this.#interrupt(turnId, revision));
+      this.state.backgroundTasksEnabled && (await this.#interrupt(turnId, dispatch));
     if (this.state.turnId !== turnId) return false;
-    if (interrupted || (this.state.terminalResult && this.state.lastOutcome !== "cancelled"))
-      return this.state.lastOutcome === "cancelled";
+    if (interrupted || this.state.terminalResult?.turnId === turnId || this.state.status === "idle")
+      return dispatched && this.state.lastOutcome === "cancelled";
+    dispatch();
     await this.#terminate();
     // The interrupt may have moved the revision on, or ended the turn, before it gave up.
     this.state.processStopped();
@@ -2602,10 +2581,22 @@ export class ClaudeManagedRunnerProcess {
     if (this.#steeringIds.size > 0) throw new Error("worker-restart-native-input-pending");
     this.state.assertCanStop(this.state.turnId, revision);
     dispatch();
+    await this.#stopActiveProcess(false);
+  }
+
+  /** Explicit app shutdown also stops turns that cannot be continued automatically. */
+  stopForQuit(turnId: string, revision: number, prepare: () => void): Promise<void> | undefined {
+    if (!this.#child || this.isRetiring || this.#terminating) return;
+    this.state.assertCanStop(turnId, revision);
+    prepare();
+    return this.#stopActiveProcess(true);
+  }
+
+  async #stopActiveProcess(preserveSteering: boolean): Promise<void> {
     this.#retiring = true;
     try {
       await this.#terminate();
-      this.state.processStopped();
+      this.state.processStopped(preserveSteering);
       this.#notify();
     } finally {
       this.#retiring = false;
@@ -2620,10 +2611,9 @@ export class ClaudeManagedRunnerProcess {
    * background tasks. False when the turn did not end that way in time; the caller then ends the
    * process as before.
    */
-  async #interrupt(turnId: string, revision: number): Promise<boolean> {
+  async #interrupt(turnId: string, dispatch: () => void): Promise<boolean> {
     if (!this.#child || this.#retiring || this.#configuring || !this.state.initialized)
       return false;
-    this.state.beginInterrupt(turnId, revision);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const turnEnded = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(false), this.options.interruptTimeoutMs ?? 5_000);
@@ -2633,6 +2623,10 @@ export class ClaudeManagedRunnerProcess {
       const acknowledgement = await this.#requestControl(
         { subtype: "interrupt", cancel_queued: true },
         this.options.interruptTimeoutMs ?? 5_000,
+        () => {
+          dispatch();
+          this.state.beginInterrupt(turnId, this.state.revision);
+        },
       );
       // A CLI that keeps a message for later would start a turn of it after this one.
       if (Array.isArray(acknowledgement.still_queued) && acknowledgement.still_queued.length)
@@ -2992,7 +2986,10 @@ export class ClaudeManagedRunnerProcess {
           frame.state === "started" &&
           typeof frame.command_uuid === "string"
         )
-          this.options.onTaskStarted?.(frame.command_uuid);
+          this.options.onTaskStarted?.(
+            frame.command_uuid,
+            this.state.startedTaskTurn(frame.command_uuid),
+          );
         if (
           this.state.turnOrigin === "self" &&
           this.state.status !== "idle" &&
@@ -3386,17 +3383,12 @@ export class ClaudeManagedRunnerProcess {
     return items;
   }
 
-  async #write(frame: JsonObject, beforeWrite?: () => void): Promise<void> {
+  async #write(input: JsonObject | (() => JsonObject), beforeWrite?: () => void): Promise<void> {
     const child = this.#child;
     if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
     if (++this.#writeCount > 32) {
       this.#writeCount--;
       throw new Error("Claude stdin queue unavailable");
-    }
-    const data = Buffer.from(`${JSON.stringify(frame)}\n`);
-    if (data.length > MAX_LINE) {
-      this.#writeCount--;
-      throw new Error("Claude frame exceeds 25 MiB");
     }
     const previous = this.#serializedTail;
     let release!: () => void;
@@ -3404,6 +3396,11 @@ export class ClaudeManagedRunnerProcess {
     await previous;
     try {
       await child.ready;
+      if (typeof input === "function" && (child !== this.#child || this.#closed))
+        throw new Error("Claude worker changed before write");
+      const frame = typeof input === "function" ? input() : input;
+      const data = Buffer.from(`${JSON.stringify(frame)}\n`);
+      if (data.length > MAX_LINE) throw new Error("Claude frame exceeds 25 MiB");
       if (frame.type === "user" && this.#verifyPendingDispatch) {
         const verify = this.#verifyPendingDispatch;
         this.#verifyPendingDispatch = undefined;
@@ -3473,11 +3470,23 @@ export class ClaudeManagedRunnerProcess {
     }
   }
 
-  async #writeInteraction(frame: JsonObject): Promise<void> {
+  async #writeInteraction(
+    prepare: (deferCommit: (commit: () => void) => void) => JsonObject,
+    beforeDispatch?: () => void,
+  ): Promise<void> {
+    let dispatched = false;
+    let commit: (() => void) | undefined;
     try {
-      await this.#write(frame);
+      await this.#write(
+        () => prepare((apply) => (commit = apply)),
+        () => {
+          beforeDispatch?.();
+          dispatched = true;
+          commit?.();
+        },
+      );
     } catch (error) {
-      this.#fail(`Claude control write failed: ${errorMessage(error)}`);
+      if (dispatched) this.#fail(`Claude control write failed: ${errorMessage(error)}`);
       throw error;
     }
   }
@@ -3533,6 +3542,7 @@ export class ClaudeManagedRunnerProcess {
   async #requestControl(
     request: { subtype: string; [key: string]: unknown },
     timeoutMs?: number,
+    beforeWrite?: () => void,
   ): Promise<Record<string, unknown>> {
     if (!this.#child || !this.state.initialized || this.#controls.size >= 8)
       throw new Error("Claude control unavailable");
@@ -3552,7 +3562,7 @@ export class ClaudeManagedRunnerProcess {
     // Observe early transport failures even when the pipe write has not settled.
     void response.catch(() => undefined);
     try {
-      await this.#write({ type: "control_request", request_id: requestId, request });
+      await this.#write({ type: "control_request", request_id: requestId, request }, beforeWrite);
       return await response;
     } catch (error) {
       const pending = this.#controls.get(requestId);
@@ -3591,12 +3601,13 @@ export class ClaudeManagedRunnerProcess {
     this.#controls.clear();
   }
 
-  #notify(): void {
+  #notify(deferPublish?: boolean): void {
     this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
       this.#fail("claude-steering-start-unconfirmed"),
     );
     try {
-      this.onSnapshot(this.snapshot());
+      if (deferPublish) this.onSnapshot(this.snapshot(), true);
+      else this.onSnapshot(this.snapshot());
     } catch (error) {
       if (this.state.status !== "outcome-unknown") {
         this.state.fail(errorMessage(error));

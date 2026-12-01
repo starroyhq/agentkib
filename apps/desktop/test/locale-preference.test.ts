@@ -1,8 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { preferenceSnapshot, writePreference } from "../../../packages/backend/src/preferences";
+import {
+  preferenceSnapshot,
+  writePreference,
+  writePreferences,
+} from "../../../packages/backend/src/preferences";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -26,4 +30,31 @@ describe("locale preference", () => {
       effective_locale: "zh-Hant",
     });
   });
+
+  it.each(['{"theme_preference":', '["unexpected schema"]'])(
+    "does not replace saved preferences when the previous object cannot be read",
+    (broken) => {
+      const dataDir = mkdtempSync(path.join(tmpdir(), "agentkib-locale-"));
+      roots.push(dataDir);
+      const file = path.join(dataDir, "preferences.json");
+      writeFileSync(file, broken);
+      expect(preferenceSnapshot(dataDir, {}).locale_preference).toBe("system");
+      let replaced = false;
+      expect(() =>
+        writePreferences(dataDir, { locale_preference: "ja-JP" }, () => {
+          replaced = true;
+        }),
+      ).toThrow("invalid_saved_configuration");
+      expect(replaced).toBe(false);
+      expect(readFileSync(file, "utf8")).toBe(broken);
+
+      writeFileSync(file, '{"theme_preference":"dark","future_setting":{"value":1}}');
+      writePreference(dataDir, "locale_preference", "ja-JP");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        theme_preference: "dark",
+        future_setting: { value: 1 },
+        locale_preference: "ja-JP",
+      });
+    },
+  );
 });

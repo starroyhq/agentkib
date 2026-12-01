@@ -138,7 +138,13 @@ async function fixture({
   const readers = new SessionReaders(
     store.sessions,
     commands,
-    { HOME: root, USERPROFILE: root, PATH: "", CODEX_HOME: path.join(root, "codex") },
+    {
+      HOME: root,
+      USERPROFILE: root,
+      PATH: "",
+      CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+      CODEX_HOME: path.join(root, "codex"),
+    },
     { profiles: () => [] },
   );
   cleanup.push(() => readers.close());
@@ -562,6 +568,7 @@ it("keeps the catalog version across normal polling and refreshes changed Git fa
   );
   const poll = { op: "catalog", ifCatalogVersion: first.catalogVersion };
   expect(f.receipts.touchCatalogObservation).toHaveBeenCalledWith(
+    f.peer,
     expect.arrayContaining([expect.objectContaining({ id: f.sessionId })]),
   );
   f.receipts.touchCatalogObservation.mockClear();
@@ -575,7 +582,7 @@ it("keeps the catalog version across normal polling and refreshes changed Git fa
   });
   expect(readIndex).not.toHaveBeenCalled();
   expect(readCheckouts).toHaveBeenCalledOnce();
-  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledExactlyOnceWith();
+  expect(f.receipts.touchCatalogObservation).toHaveBeenCalledExactlyOnceWith(f.peer);
 
   readCheckouts.mockClear();
   writeFileSync(head, "ref: refs/heads/topic\n");

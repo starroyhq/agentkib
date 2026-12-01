@@ -442,18 +442,34 @@ describe("native and platform memory", () => {
     expect(await screen.findByText("Updated index")).toBeVisible();
   });
 
+  it("keeps the native file count unknown until a read succeeds", async () => {
+    mocks.list
+      .mockRejectedValueOnce(
+        new Error("Error invoking remote method 'agentkib:memory:list': unavailable"),
+      )
+      .mockResolvedValue({ ...snapshot, files: [], total: 0 });
+    mount();
+
+    const alert = await screen.findByRole("alert");
+    expect(screen.getByText("— native files")).toBeVisible();
+    expect(screen.queryByText("0 native files")).toBeNull();
+    expect(alert).not.toHaveTextContent("Error invoking remote method");
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("0 native files")).toBeVisible();
+  });
+
   it("refreshes on focus and gives an error-only retry without discarding cached files", async () => {
     mount();
     await screen.findByRole("button", { name: /MEMORY.md/ });
     expect(screen.queryByRole("button", { name: tr("common.refresh") })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: tr("common.retry") })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     mocks.list.mockRejectedValueOnce(new Error("scan failed"));
     fireEvent(window, new Event("focus"));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(tr("memory.native.loadError"));
     expect(screen.getByText(record.content)).toBeVisible();
     expect(screen.getByRole("button", { name: /MEMORY.md/ })).toBeVisible();
-    fireEvent.click(within(alert).getByRole("button", { name: tr("common.retry") }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(mocks.list).toHaveBeenCalledTimes(3);
   });

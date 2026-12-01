@@ -25,6 +25,8 @@ export function useI18n() {
       formatDateTime: (value: string | Date) => formatDateTime(value, locale),
       formatRelativeTime: (value: string | Date) => formatRelativeTime(value, locale),
       localizeMessage: (message: unknown) => localizeMessage(message, tr),
+      localizeError: (message: unknown, defaultMessageKey: string) =>
+        localizeMessage(message, tr, defaultMessageKey),
     };
   }, [t, locale]);
 }

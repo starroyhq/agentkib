@@ -134,7 +134,7 @@ describe("Claude execution and terminal connection presentation", () => {
           body: copy.hostDisconnectedInfo,
         });
         const uncertain = { ...failed, notice: "uncertain" as const };
-        expect(claudeSessionBanner(uncertain)?.body).toBe(copy.connectionUnconfirmed);
+        expect(claudeSessionBanner(uncertain)?.body).toBe(expected);
         expect(sessionDisplayState(uncertain).reason).not.toBe(expected);
         const denied = {
           ...failed,
@@ -192,12 +192,8 @@ describe("Claude execution and terminal connection presentation", () => {
         fixture(locale, "claude-managed", "outcome-unknown", "Claude initialize timed out"),
         { ...managed, notice: "uncertain" as const },
       ]) {
-        expect(claudeSessionBanner(unconfirmed)).toEqual({
-          title: "",
-          body: copy.managedUnconfirmed,
-          reconcileOutcome: true,
-        });
-        expect(sessionBannerAtComposer(claudeSessionBanner(unconfirmed))).toBe(true);
+        expect(claudeSessionBanner(unconfirmed)).toBeNull();
+        expect(sessionBannerAtComposer(claudeSessionBanner(unconfirmed))).toBe(false);
         expect(sessionDisplayState(unconfirmed).continuation).not.toBe("idle");
         expect(copy.managedUnconfirmed).not.toContain("Claude process cleanup unconfirmed");
         expect(copy.managedUnconfirmed).not.toBe(copy.connectionUnconfirmed);
@@ -304,10 +300,11 @@ describe("Claude execution and terminal connection presentation", () => {
         { ...hostOffline, notice: "uncertain" as const },
       ]) {
         expect(claudeSessionBanner(unconfirmed)).toEqual({
-          title: unconfirmed.t.controlUnconfirmed,
-          body: copy.connectionUnconfirmed,
+          title: copy.hostDisconnected,
+          body: copy.hostDisconnectedInfo,
+          connection: true,
         });
-        expect(sessionDisplayState(unconfirmed).tone).toBe("warning");
+        expect(sessionDisplayState(unconfirmed).label).toBe("");
       }
       const gap = fixture(locale, "claude-follower", "unsupported", "claude-bridge-event-gap");
       expect(claudeSessionBanner(gap)).toEqual({ title: copy.connected, body: copy.gap });

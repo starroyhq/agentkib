@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode 
 import type { ConversationQuestionnaire } from "@agentkib/web-client";
 import { useDelayedBusy } from "./delayed-busy";
 import type { SessionSurface } from "./session-surface-copy";
+import type { InteractionOutcome } from "./interaction-outcomes";
+import { collapsedInteractionText } from "./interaction-items";
 import {
   answerProblem,
   interactionCardCopy,
@@ -34,6 +36,7 @@ export interface ApprovalDockItem {
   enabled: boolean;
   terminalOwned?: true;
   notice?: InteractionNotice;
+  outcome?: InteractionOutcome;
   risk?: { label: string; text: string };
 }
 export interface QuestionDockItem {
@@ -46,6 +49,7 @@ export interface QuestionDockItem {
   /** True only when the host declares `answerNotesVersion: 1`. */
   answerNotes?: boolean;
   notice?: InteractionNotice;
+  outcome?: InteractionOutcome;
   answerContext?: AnswerContext;
 }
 export type InteractionDockItem = ApprovalDockItem | QuestionDockItem;
@@ -468,7 +472,7 @@ function ApprovalCard({
   const showSending = useDelayedBusy(sending);
   const locked = !item.enabled || busy || sending;
   const choices = model.choices;
-  const showChoices = choices.length > 0 && item.notice?.tone !== "done";
+  const showChoices = choices.length > 0 && !item.outcome && item.notice?.tone !== "done";
   const choose = (choice: ApprovalChoice | undefined) => {
     if (choice && !choice.disabled && !locked) onChoose(choice);
   };
@@ -1068,7 +1072,9 @@ function QuestionCard({
   );
   // Observed terminal questions report allowCustom=false even though Claude Code offers a free-text option.
   const showCustomInput =
-    !!q && (q.allowCustom || !q.options.length || (!!item.terminalOwned && !answerable));
+    !item.outcome &&
+    !!q &&
+    (q.allowCustom || !q.options.length || (!!item.terminalOwned && !answerable));
   const textInput = showCustomInput && q && (
     <input
       id={inputId}
@@ -1100,7 +1106,7 @@ function QuestionCard({
     />
   );
   const browsingLockedPages = locked && questions.length > 1;
-  const optionsNode = q && (
+  const optionsNode = !item.outcome && q && (
     <QuestionOptions
       question={q}
       selected={ownValue(choices, q.id)}
@@ -1283,6 +1289,7 @@ function QuestionCard({
                   {t.nextQuestion}
                 </button>
               ) : (
+                !item.outcome &&
                 (q.multiSelect || questionHasPreview || typed.trim() || last || answered(q)) && (
                   <button
                     type="button"
@@ -1313,14 +1320,6 @@ function QuestionCard({
       )}
     </Frame>
   );
-}
-
-function collapsedText(item: InteractionDockItem, t: InteractionCardCopy) {
-  if (item.kind === "approval") return `${t.waitingApproval} · ${item.model.summary}`;
-  const first = Array.isArray(item.request.questions) ? item.request.questions[0] : undefined;
-  return first && typeof first.question === "string"
-    ? `${t.waitingAnswer} · ${first.question}`
-    : t.waitingAnswer;
 }
 
 /**
@@ -1431,7 +1430,7 @@ export function InteractionDock({
       <button
         type="button"
         aria-expanded={false}
-        aria-label={`${t.expand} · ${collapsedText(current, t)}`}
+        aria-label={`${t.expand} · ${collapsedInteractionText(current, t)}`}
         className="flex w-full max-w-3xl shrink-0 items-center gap-2 self-center rounded-xl border bg-background px-3 py-2 text-left text-sm shadow-sm transition-colors hover:bg-muted"
         onClick={() => setCollapsedWith(undefined)}
       >
@@ -1444,7 +1443,7 @@ export function InteractionDock({
         >
           <Icon name={current.kind === "approval" ? current.model.icon : "question"} />
         </span>
-        <span className="min-w-0 flex-1 truncate">{collapsedText(current, t)}</span>
+        <span className="min-w-0 flex-1 truncate">{collapsedInteractionText(current, t)}</span>
         {shown.length > 1 && (
           <span className="text-xs tabular-nums text-muted-foreground">
             {index + 1}/{shown.length}

@@ -172,9 +172,7 @@ describe("GlobalHome", () => {
     render(<GlobalHome {...props} />);
     const label = tr("home.addWorkspace");
     const addWorkspace = screen.getByRole("button", { name: label });
-    expect(addWorkspace).not.toHaveTextContent(label);
-    await user.hover(addWorkspace);
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
+    expect(addWorkspace).toHaveTextContent(label);
     addWorkspace.focus();
     await user.keyboard("{Enter}");
     expect(props.onAddWorkspace).toHaveBeenCalledTimes(1);
@@ -184,8 +182,8 @@ describe("GlobalHome", () => {
     expect(props.onAddRoot).toHaveBeenCalledTimes(1);
     expect(props.onAddWorkspace).toHaveBeenCalledTimes(1);
     await act(async () => {});
-    expect(screen.getByText(tr("home.addWorkspaceHint"))).toBeVisible();
-    expect(screen.getByText(tr("home.addScanRootHint"))).toBeVisible();
+    // Only the two labelled buttons: no explanatory sentences below them.
+    expect(screen.queryByText(/AgentKib/)).not.toBeInTheDocument();
   });
 
   it("locks all add actions until the request settles and exposes a recoverable error", async () => {

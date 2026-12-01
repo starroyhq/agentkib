@@ -17,7 +17,7 @@ export function McpRuntimeProbe({
   project?: string;
   onProbed: () => Promise<void>;
 }) {
-  const { tr, localizeMessage } = useI18n();
+  const { tr, localizeError } = useI18n();
   const active = useRef(true);
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -75,7 +75,7 @@ export function McpRuntimeProbe({
       {error !== undefined && (
         <p role="alert" className="flex items-start gap-1 text-xs text-destructive-text">
           <CircleAlert size={13} className="shrink-0" />
-          {localizeMessage(error)}
+          {localizeError(error, "errors.generic")}
         </p>
       )}
     </div>

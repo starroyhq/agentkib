@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { AgentMark, agentName } from "@agentkib/agent-identity";
 import { displaySessionTitle, sessionGroupLabels } from "@agentkib/session-catalog";
 import {
+  catalogCopy,
   formatSessionTime,
   hasSessionPinning,
   HomeSessionList,
@@ -80,6 +81,11 @@ export function SessionHome() {
           )
         ) : !attention || (catalogStatus === "loading" && !sessions.length) ? (
           <Placeholder label={t.loading} />
+        ) : catalogStatus === "error" && !sessions.length ? (
+          // A failed read is not "all caught up"; the bar above has the retry.
+          <p className="rounded-xl border border-border bg-card px-6 py-9 text-center text-sm font-semibold">
+            {catalogCopy[locale].catalogNotUpdated}
+          </p>
         ) : (
           <HomeSessionList
             locale={locale}

@@ -37,6 +37,8 @@ export interface ClaudeScheduledSession {
   runtimeBootId: string;
   revision: number;
   paused: boolean;
+  /** Durable work can be waiting behind a running turn and have no dispatchable next item. */
+  pending?: boolean;
   ownershipBlocked?: boolean;
   /**
    * When a continue armed after a usage limit is due (ms since the epoch). The backend resumes
@@ -67,6 +69,9 @@ type ScheduleRetry = { key: string; deviceId: string; delay: number; retryAt: nu
 const CLAUDE_SCHEDULE_REQUEST_MS = 20_000;
 const SCHEDULE_RETRY_INITIAL_MS = 5_000;
 const SCHEDULE_RETRY_MAX_MS = 120_000;
+const ACTIVE_SCAN_MS = 1_000;
+const IDLE_SCAN_MS = 30_000;
+const MIN_SCAN_INTERVAL_MS = 250;
 
 function scheduleRetryKey(session: ClaudeScheduledSession): string {
   // Recovery can rotate requestId and claim/release changes the live revision.
@@ -99,9 +104,13 @@ export class ClaudeHostScheduler {
   private retries = new Map<string, ScheduleRetry>();
   private changedDevices = new Set<string | undefined>();
   private releasedSessions = new Set<string>();
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   private flight?: Promise<void>;
   private sharedRuntimePrimary?: boolean;
+  private wakeRequested = false;
+  private lastScanStarted = -Infinity;
+  private hasPendingWork = false;
+  private nextQuotaAt = Infinity;
 
   constructor(
     private readonly invoke: (input: unknown) => Promise<unknown>,
@@ -109,20 +118,20 @@ export class ClaudeHostScheduler {
   ) {}
 
   setSharedRuntimePrimary(primary: boolean): void {
+    const promoted = primary && this.sharedRuntimePrimary === false;
     this.sharedRuntimePrimary = primary;
+    if (promoted) this.wake();
   }
 
   register(authority: ClaudeScheduleAuthority) {
     this.authorities.add(authority);
-    if (!this.timer) {
-      this.timer = setInterval(() => void this.tick(), 1000);
-      this.timer.unref();
-    }
+    if (!this.timer && !this.flight) this.arm(ACTIVE_SCAN_MS);
     return () => {
       this.authorities.delete(authority);
       if (!this.authorities.size) {
-        clearInterval(this.timer);
+        clearTimeout(this.timer);
         this.timer = undefined;
+        this.wakeRequested = false;
       }
     };
   }
@@ -130,13 +139,37 @@ export class ClaudeHostScheduler {
   authorizationChanged(deviceId?: string): void {
     if (!this.authorities.size) return;
     this.changedDevices.add(deviceId);
-    void this.tick();
+    this.wake();
   }
 
   sessionReleased(sessionId: string): void {
     if (!this.authorities.size) return;
     this.releasedSessions.add(sessionId);
-    void this.tick();
+    this.wake();
+  }
+
+  wake(): void {
+    if (!this.authorities.size || this.wakeRequested) return;
+    if (this.flight) {
+      this.wakeRequested = true;
+      return;
+    }
+    if (performance.now() < this.lastScanStarted + MIN_SCAN_INTERVAL_MS) {
+      this.wakeRequested = true;
+      this.arm(0);
+    } else void this.tick();
+  }
+
+  private arm(delay: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        void this.tick();
+      },
+      Math.max(delay, Math.ceil(this.lastScanStarted + MIN_SCAN_INTERVAL_MS - performance.now())),
+    );
+    this.timer.unref();
   }
 
   private applyRetryChanges(): void {
@@ -204,14 +237,35 @@ export class ClaudeHostScheduler {
     for (const [deviceId, inFlight] of this.pendingPairingEnds)
       if (!inFlight) void this.notifyPairingEnd(deviceId);
     if (this.flight) return this.flight;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.wakeRequested = false;
+    this.lastScanStarted = performance.now();
+    const started = Date.now();
     this.flight = this.run()
       .catch(() => {
-        // Runtime disconnection retains durable work; the replacement backend starts paused.
+        // A failed scan cannot establish that the queue is empty.
+        this.hasPendingWork = true;
       })
       .finally(() => {
         this.flight = undefined;
-        if (this.authorities.size && (this.changedDevices.size || this.releasedSessions.size))
-          void this.tick();
+        if (!this.authorities.size) return;
+        if (this.wakeRequested) {
+          this.wakeRequested = false;
+          this.wake();
+          return;
+        }
+        const interval =
+          this.hasPendingWork || this.pendingRecoveries.size || this.pendingPairingEnds.size
+            ? ACTIVE_SCAN_MS
+            : IDLE_SCAN_MS;
+        const now = Date.now();
+        this.arm(
+          Math.min(
+            Math.max(0, started + interval - now),
+            Math.max(ACTIVE_SCAN_MS, this.nextQuotaAt - now),
+          ),
+        );
       });
     return this.flight;
   }
@@ -295,14 +349,25 @@ export class ClaudeHostScheduler {
       ...(this.serialOnly ? { serialOnly: true } : {}),
     })) as {
       sessions?: ClaudeScheduledSession[];
+      skipped?: boolean;
+      serialQueueUnavailable?: boolean;
     };
-    if (!Array.isArray(result?.sessions)) return;
+    if (!Array.isArray(result?.sessions)) throw new Error("schedule-list-unavailable");
+    this.hasPendingWork = result.skipped === true || result.serialQueueUnavailable === true;
+    this.nextQuotaAt = Infinity;
     const reported = new Set(result.sessions.map(({ sessionId }) => sessionId));
     for (const id of this.retries.keys()) if (!reported.has(id)) this.retries.delete(id);
     for (const [id, session] of this.sessions)
       if (session.agent === "codex" && !reported.has(id)) this.sessions.delete(id);
     for (const session of result.sessions) {
       if (this.serialOnly && session.agent === undefined) continue;
+      this.hasPendingWork ||= session.pending === true || session.next !== null;
+      if (
+        this.sharedRuntimePrimary !== false &&
+        session.paused &&
+        typeof session.continueAt === "number"
+      )
+        this.nextQuotaAt = Math.min(this.nextQuotaAt, session.continueAt);
       const previous = this.sessions.get(session.sessionId);
       if (
         previous?.ownershipBlocked !== session.ownershipBlocked ||

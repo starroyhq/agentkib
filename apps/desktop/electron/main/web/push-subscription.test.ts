@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebAccessService } from "./service";
 import { RelayManager, type RemoteAccountBinding } from "./relay/manager";
+import type { HomeSession } from "@agentkib/session-catalog";
 import type { Access } from "@agentkib/web-client";
+import { PushNotifier } from "../push/notifier";
 import { NotificationPolicyStore } from "../push/policy";
 import type { PushInteractionProjection } from "../push/actions";
 import { ConversationHub } from "../conversation-hub";
@@ -35,7 +37,7 @@ const waitingSession = {
   title: "Synthetic waiting session",
   updated_at: "2026-11-24T00:00:00.000Z",
   continuation: { status: "awaiting-approval" },
-};
+} satisfies HomeSession;
 
 async function request<T = Record<string, unknown>>(path: string, body?: unknown) {
   const response = await fetch(origin + "/api/web/v1/" + path, {
@@ -163,6 +165,42 @@ it("projects only registered workspaces and primary sessions for a legacy activi
   expect([...activity!.work.keys()]).toEqual([waitingSession.id]);
 });
 
+it("retries a refused activity immediately after the same phone subscribes again", async () => {
+  await pairBoundPhone();
+  await request("push/subscribe", subscription);
+  nativeCalls.mockResolvedValue({
+    workspaces: [{ id: "fake-workspace", name: "Registered", path: directory }],
+    sessions: [],
+  });
+  const send = vi
+    .spyOn(relay, "pushSend")
+    .mockResolvedValueOnce({ delivered: false, error: "push_target_unavailable" })
+    .mockResolvedValue({ delivered: true });
+  const notifier = new PushNotifier({
+    targets: () => service.pushTargets(),
+    deviceId: () => service.pushDeviceId(),
+    send: (input) => service.pushSend(input),
+    activitySnapshot: (target, sessions) => service.notificationActivityForTarget(target, sessions),
+    activityDelayMs: 0,
+    tickMs: 60_000,
+  });
+  const unsubscribe = service.onPushChanged((target) => notifier.refresh(target));
+  try {
+    notifier.update([waitingSession]);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ event: "start" }));
+    notifier.refresh();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    expect((await request("push/subscribe", subscription)).status).toBe(200);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ event: "start" }));
+  } finally {
+    unsubscribe();
+    await notifier.stop();
+  }
+});
+
 it("lets an account-bound phone subscribe, keeps it with the pairing, and lets it stop", async () => {
   await pairBoundPhone();
   expect((await access()).data.push).toEqual({
@@ -202,18 +240,20 @@ it("lets an account-bound phone subscribe, keeps it with the pairing, and lets i
   const saved = JSON.parse(await readFile(join(directory, "web-access.json"), "utf8"));
   expect(saved.credentials[0].push).toMatchObject(subscription);
 
-  // The app subscribes on every launch; the same choices change nothing.
+  // The app subscribes on every launch. Retry without changing the action-token epoch.
   expect((await request("push/subscribe", subscription)).status).toBe(200);
-  expect(changed).toHaveBeenCalledOnce();
+  expect(changed).toHaveBeenCalledTimes(2);
+  expect(changed).toHaveBeenLastCalledWith(target);
   expect(service.pushTargets()[0].updatedAt).toBe(target.updatedAt);
+  expect(JSON.parse(await readFile(join(directory, "web-access.json"), "utf8"))).toEqual(saved);
   expect((await request("push/subscribe", { ...subscription, liveActivity: false })).status).toBe(
     200,
   );
-  expect(changed).toHaveBeenCalledTimes(2);
+  expect(changed).toHaveBeenCalledTimes(3);
   expect(service.pushTargets()[0].liveActivity).toBe(false);
 
   expect((await request("push/unsubscribe", {})).data).toEqual({ subscribed: false });
-  expect(changed).toHaveBeenCalledTimes(3);
+  expect(changed).toHaveBeenCalledTimes(4);
   expect(service.pushTargets()).toEqual([]);
   expect((await access()).data.push).toEqual({
     version: 1,

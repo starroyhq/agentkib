@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto";
 import {
+  accessSync,
+  type BigIntStats,
   chmodSync,
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -156,17 +160,108 @@ export function claudeRecordScope(record: ClaudeRecord | null) {
   );
 }
 
+type SavedRecord = { bytes: Buffer; file: BigIntStats; directory: string };
+const savedRecords = new Map<string, SavedRecord>();
+const SAVED_RECORD_BUDGET = 8 * 1024 * 1024;
+let savedRecordBytes = 0;
+
+function forgetSavedRecord(target: string): SavedRecord | undefined {
+  const saved = savedRecords.get(target);
+  if (saved) {
+    savedRecords.delete(target);
+    savedRecordBytes -= saved.bytes.length;
+  }
+  return saved;
+}
+
+function rememberSavedRecord(target: string, saved: SavedRecord): void {
+  forgetSavedRecord(target);
+  while (savedRecordBytes + saved.bytes.length > SAVED_RECORD_BUDGET || savedRecords.size >= 64)
+    forgetSavedRecord(savedRecords.keys().next().value!);
+  savedRecords.set(target, saved);
+  savedRecordBytes += saved.bytes.length;
+}
+
+function identityAndPermissions(info: BigIntStats): string {
+  return [info.dev, info.ino, info.mode, info.uid, info.gid].join(":");
+}
+
+function sameSavedFile(actual: BigIntStats, saved: BigIntStats): boolean {
+  return (
+    actual.isFile() &&
+    actual.dev === saved.dev &&
+    actual.ino === saved.ino &&
+    actual.size === saved.size &&
+    actual.mtimeNs === saved.mtimeNs &&
+    actual.mode === saved.mode &&
+    actual.uid === saved.uid &&
+    actual.gid === saved.gid
+  );
+}
+
+function writableDirectory(directory: string): string | undefined {
+  try {
+    const info = lstatSync(directory, { bigint: true });
+    if (!info.isDirectory()) return;
+    accessSync(directory, constants.W_OK | constants.X_OK);
+    return identityAndPermissions(info);
+  } catch {
+    return undefined;
+  }
+}
+
+function savedBytesStillMatch(target: string, current: BigIntStats, saved: SavedRecord): boolean {
+  if (!sameSavedFile(current, saved.file)) return false;
+  if (current.ctimeNs === saved.file.ctimeNs) return true;
+  // Reading a record reapplies its mode, which can advance ctime with no content change.
+  // Check the actual bytes before treating that as a repeat write.
+  try {
+    const fd = openSync(
+      target,
+      constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+    );
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      if (!sameSavedFile(before, current) || before.ctimeNs !== current.ctimeNs) return false;
+      const bytes = Buffer.allocUnsafe(saved.bytes.length + 1);
+      const count = readSync(fd, bytes, 0, bytes.length, 0);
+      if (count !== saved.bytes.length || !bytes.subarray(0, count).equals(saved.bytes))
+        return false;
+      const after = lstatSync(target, { bigint: true });
+      return sameSavedFile(after, before) && after.ctimeNs === before.ctimeNs;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Write the host snapshot atomically after the caller verifies the private directory. */
 export function writeClaudeRecord(
   target: string,
   record: ClaudeRecord,
   onReplaced?: (change: ManagedAttributionChange) => void,
 ): void {
+  const saved = forgetSavedRecord(target);
+  let current: BigIntStats | undefined;
   if (existsSync(target)) {
-    const info = lstatSync(target);
-    if (!info.isFile() || info.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
+    current = lstatSync(target, { bigint: true });
+    if (!current.isFile() || current.isSymbolicLink()) throw new Error("invalid-Claude-metadata");
   }
   const directory = path.dirname(target);
+  const bytes = Buffer.from(JSON.stringify(record));
+  if (
+    saved &&
+    current &&
+    !onReplaced &&
+    saved.bytes.equals(bytes) &&
+    writableDirectory(directory) === saved.directory &&
+    savedBytesStillMatch(target, current, saved)
+  ) {
+    rememberSavedRecord(target, { ...saved, file: current });
+    return;
+  }
   const nativeIds = [record.nativeId];
   if (onReplaced) {
     try {
@@ -179,6 +274,7 @@ export function writeClaudeRecord(
   const reportReplacement = () => onReplaced?.({ sessions: [record.id], nativeIds });
   const temporary = path.join(directory, `.${randomUUID()}.tmp`);
   let fd: number | undefined;
+  let written: BigIntStats | undefined;
   let replaced = false;
   try {
     fd = openSync(
@@ -186,8 +282,15 @@ export function writeClaudeRecord(
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
-    writeFileSync(fd, JSON.stringify(record));
+    writeFileSync(fd, bytes);
     fsyncSync(fd);
+    // Windows mode bits cannot establish that the ACL still allows replacing the record.
+    if (process.platform !== "win32" && bytes.length <= SAVED_RECORD_BUDGET)
+      try {
+        written = fstatSync(fd, { bigint: true });
+      } catch {
+        // Memoizing a write is optional; the normal durability path still runs.
+      }
     closeSync(fd);
     fd = undefined;
     renameSync(temporary, target);
@@ -216,6 +319,17 @@ export function writeClaudeRecord(
     throw error;
   }
   reportReplacement();
+  if (written) {
+    const parent = writableDirectory(directory);
+    if (!parent) return;
+    try {
+      const file = lstatSync(target, { bigint: true });
+      if (sameSavedFile(file, written))
+        rememberSavedRecord(target, { bytes, file, directory: parent });
+    } catch {
+      // The next request takes the ordinary write path if the replacement cannot be verified.
+    }
+  }
 }
 
 export function parseClaudeRecord(value: unknown, id: string): ClaudeRecord {

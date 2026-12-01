@@ -14,6 +14,7 @@ import { SessionStore, type NativeSession } from "../../../packages/backend/src/
 import {
   SESSION_AGENTS,
   type SessionAgent,
+  type SessionReaders,
   type NativeListing,
 } from "../../../packages/backend/src/session-readers";
 import {
@@ -23,15 +24,66 @@ import {
 import { localRuntimeRequestResult } from "../../../packages/backend/src/local-runtime-request-result";
 import { applyNativeCatalogListing } from "../../../packages/backend/src/session-catalog-index";
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
+import type { CatalogSourceChange } from "../../../packages/backend/src/session-catalog-watch";
+import type { NativeCatalogListing } from "../../../packages/backend/src/sessions/history-provider";
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import { Sql } from "../../../packages/backend/src/sql";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 
 const cleanup: Array<() => void> = [];
+const nativeChange = vi.hoisted(() => vi.fn<(changes: readonly CatalogSourceChange[]) => void>());
+vi.mock("../../../packages/backend/src/session-catalog-watch", () => ({
+  catalogWatchSources: () => [],
+  SessionCatalogWatch: class {
+    constructor(
+      _sources: readonly unknown[],
+      changed: (changes: readonly CatalogSourceChange[]) => void,
+    ) {
+      nativeChange.mockImplementation(changed);
+    }
+    close() {
+      nativeChange.mockReset();
+    }
+  },
+}));
 afterEach(() => {
   for (const close of cleanup.splice(0).reverse()) close();
   vi.useRealTimers();
 });
+it("reads the identity salt once per store and discards a rolled-back salt", () => {
+  const first = new DatabaseSync(":memory:");
+  const second = new DatabaseSync(":memory:");
+  cleanup.push(
+    () => first.close(),
+    () => second.close(),
+  );
+  migrateSharedSchema(first);
+  migrateSharedSchema(second);
+  const sql = new Sql(first);
+  const other = new Sql(second);
+  const saltQueries = (db: Sql) =>
+    db.one("SELECT value FROM schema_meta WHERE key='conversation_salt'");
+  const store = new SessionStore(sql, () => "/fixture");
+  const reads = vi.spyOn(sql, "one");
+  let rolledBack: string | undefined;
+  expect(() =>
+    sql.transaction(() => {
+      rolledBack = store.identitySalt();
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(saltQueries(sql)).toBeUndefined();
+  reads.mockClear();
+
+  const salt = store.identitySalt();
+  expect(salt).not.toBe(rolledBack);
+  for (let i = 0; i < 6_000; i++) store.id("codex", `thread-${i}`);
+  expect(reads).toHaveBeenCalledTimes(2); // Initial read and the committed insert.
+  expect(new SessionStore(sql, () => "/fixture").identitySalt()).toBe(salt);
+  const rebuilt = new SessionStore(other, () => "/fixture");
+  expect(rebuilt.identitySalt()).not.toBe(salt);
+});
+
 const native = (agent: SessionAgent, ref: string): NativeSession => ({
   native_ref: ref,
   agent,
@@ -49,6 +101,8 @@ function fixture(
   list: (agent: SessionAgent, workspace: string) => Promise<NativeListing>,
   sourceChanged = vi.fn(),
   metadataChanged = sourceChanged,
+  catalogListing?: SessionReaders["catalogListing"],
+  observeCatalog?: SessionReaders["observeCatalog"],
 ) {
   const db = new DatabaseSync(":memory:");
   migrateSharedSchema(db);
@@ -63,7 +117,11 @@ function fixture(
   let enabled = true;
   const index = new SessionIndex(
     store,
-    { list },
+    {
+      list,
+      ...(catalogListing && { env: {}, catalogListing }),
+      ...(observeCatalog && { catalogSweepAgents: () => ["codex"], observeCatalog }),
+    },
     () => enabled,
     undefined,
     undefined,
@@ -92,6 +150,251 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+describe("listener-driven directory refresh", () => {
+  const empty: NativeCatalogListing = { sessions: [], incomplete: false };
+  const change = (file: string) => nativeChange([{ agent: "codex", paths: [file] }]);
+
+  it("routes watcher hints and slow ticks through the observer without invalidating an unchanged catalog", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const metadata = vi.fn();
+    const fullListing = vi.fn<SessionReaders["catalogListing"]>().mockReturnValue(empty);
+    const observe = vi
+      .fn<SessionReaders["observeCatalog"]>()
+      .mockImplementation(async (_agent, _generation, roots) => ({
+        ...empty,
+        nativeRefs: [],
+        placement: { roots, directories: new Map() },
+      }));
+    const f = fixture(async () => empty, vi.fn(), metadata, fullListing, observe);
+    change("thread.jsonl");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      "codex",
+      expect.any(String),
+      expect.any(Array),
+      false,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(observe.mock.calls[1]?.[3]).toBe(true);
+    expect(fullListing).not.toHaveBeenCalled();
+    expect(metadata).not.toHaveBeenCalled();
+    f.index.close();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(observe).toHaveBeenCalledTimes(2);
+  });
+
+  it("rebaselines after discarding a result even if the workspace registry switches back", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const started = deferred<void>();
+    const result = deferred<NativeCatalogListing>();
+    const baseline = {
+      ...empty,
+      sessions: [{ ...native("codex", "new"), cwd: "/fixture/project", collection: null }],
+    };
+    const snapshots = new Set<string>();
+    const observe = vi
+      .fn<SessionReaders["observeCatalog"]>()
+      .mockImplementation(async (_agent, generation, roots) => {
+        const key = JSON.stringify([generation, roots]);
+        if (snapshots.has(key))
+          return { ...empty, nativeRefs: [], placement: { roots, directories: new Map() } };
+        snapshots.add(key);
+        if (snapshots.size > 1) return baseline;
+        started.resolve();
+        return result.promise;
+      });
+    const f = fixture(
+      async () => empty,
+      vi.fn(),
+      vi.fn(),
+      () => empty,
+      observe,
+    );
+
+    change("new.jsonl");
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(10);
+    f.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('temp','/fixture/temp','Temp','healthy',?)",
+      new Date().toISOString(),
+    );
+    result.resolve(baseline);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.store.list("workspace")).toHaveLength(0);
+    f.sql.run("DELETE FROM workspaces WHERE id='temp'");
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(observe.mock.calls[0]?.[2]).toEqual(observe.mock.calls[1]?.[2]);
+    expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["new"]);
+  });
+
+  it.each([
+    { name: "child receives after parent writes", childId: "zz-child", toParent: false },
+    { name: "child receives before parent writes", childId: "aa-child", toParent: false },
+    { name: "parent receives after child writes", childId: "aa-child", toParent: true },
+    { name: "parent receives before child writes", childId: "zz-child", toParent: true },
+  ] as const)(
+    "preserves activity and both workspace counts when $name",
+    ({ childId, toParent }) => {
+      const f = fixture(async () => empty);
+      const parent = "/fixture/project";
+      const child = "/fixture/project/nested";
+      const from = toParent ? childId : "workspace";
+      const to = toParent ? "workspace" : childId;
+      const fromPath = toParent ? child : parent;
+      const toPath = toParent ? parent : child;
+      f.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,?,?)",
+        childId,
+        child,
+        "Child",
+        "healthy",
+        new Date().toISOString(),
+      );
+      const original = {
+        ...native("codex", "moved"),
+        cwd: fromPath,
+        updated_at: "2024-11-30T12:00:00.000Z",
+        collection: null,
+      };
+      const resident = { ...native("codex", "resident"), cwd: toPath, collection: null };
+      f.store.sync(from, "codex", [original]);
+      f.store.sync(to, "codex", [resident]);
+      const activity = vi.fn();
+      f.store.observeIndexActivity(new Set(["codex"]), activity);
+      const result = applyNativeCatalogListing(
+        f.store,
+        "codex",
+        {
+          sessions: [
+            { ...original, cwd: toPath, updated_at: "2024-11-30T12:00:10.000Z" },
+            { ...resident, title: "renamed" },
+          ],
+          nativeRefs: ["moved", "resident"],
+          incomplete: false,
+        },
+        (rows) => rows,
+        {
+          roots: [
+            { id: childId, root: child },
+            { id: "workspace", root: parent },
+          ],
+          directories: new Map([[toPath, toPath]]),
+        },
+      );
+
+      const id = f.store.id("codex", "moved");
+      expect(result).toMatchObject({ rowsChanged: true });
+      expect(f.store.get(id)?.workspace_id).toBe(to);
+      expect(f.store.status(from)).toEqual([
+        expect.objectContaining({ agent: "codex", session_count: 0 }),
+      ]);
+      expect(f.store.status(to)).toEqual([
+        expect.objectContaining({ agent: "codex", session_count: 2 }),
+      ]);
+      expect(activity).toHaveBeenCalledExactlyOnceWith([id]);
+    },
+  );
+
+  function slowObservation() {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+    const started = deferred<void>();
+    const result = deferred<NativeCatalogListing>();
+    const catalogListing = vi
+      .fn<SessionReaders["catalogListing"]>()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return result.promise;
+      })
+      .mockReturnValue(empty);
+    const list = vi.fn(async () => empty);
+    const { index } = fixture(list, undefined, undefined, catalogListing);
+    change("first.jsonl");
+    return {
+      index,
+      catalogListing,
+      list,
+      started: started.promise,
+      finish: () => result.resolve(empty),
+    };
+  }
+
+  it("waits ten scan durations while coalescing changes and allowing a manual refresh", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(100);
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    change("second.jsonl");
+    change("third.jsonl");
+    change("second.jsonl");
+
+    await vi.advanceTimersByTimeAsync(400);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await f.index.refresh({ workspaceId: "workspace", force: true });
+    expect(f.list).toHaveBeenCalledTimes(SESSION_AGENTS.length);
+    await vi.advanceTimersByTimeAsync(599);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.catalogListing.mock.calls).toEqual([
+      ["codex", ["first.jsonl"]],
+      ["codex", ["second.jsonl", "third.jsonl"]],
+    ]);
+  });
+
+  it("does not carry an in-flight observation's cooldown across invalidation", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(100);
+    f.index.invalidate();
+    change("new-epoch.jsonl");
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.catalogListing.mock.calls).toEqual([
+      ["codex", ["first.jsonl"]],
+      ["codex", ["new-epoch.jsonl"]],
+    ]);
+  });
+
+  it("caps the delay after a five-second observation at thirty seconds", async () => {
+    const f = slowObservation();
+    await f.started;
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    change("queued.jsonl");
+
+    // Cap the cooldown at 30 seconds to avoid a long wait after a slow scan.
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.catalogListing).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["invalidate", "close"] as const)(
+    "cancels a queued observation on %s",
+    async (action) => {
+      const f = slowObservation();
+      await f.started;
+      await vi.advanceTimersByTimeAsync(100);
+      f.finish();
+      await vi.advanceTimersByTimeAsync(0);
+      change("queued.jsonl");
+      expect(vi.getTimerCount()).toBe(1);
+      f.index[action]();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.catalogListing).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 describe("cached directory refresh", () => {
   it("keeps a mixed Claude transcript batch from turning a readable source into a catalog failure", () => {

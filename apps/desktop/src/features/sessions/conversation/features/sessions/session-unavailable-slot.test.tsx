@@ -682,6 +682,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         expect.objectContaining({ endOwnedProcess: true, expectedRevision: 7 }),
       ),
     );
+    // The slot is checking after End process; the fork button comes back once that settles.
+    await waitFor(() => expect(screen.getByRole("button", { name: "另开分叉继续" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "另开分叉继续" }));
     expect(fork).toHaveBeenCalledOnce();
   });

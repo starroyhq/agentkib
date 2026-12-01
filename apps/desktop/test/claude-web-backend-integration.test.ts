@@ -4066,15 +4066,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             { text: "Keep this queued draft", status: "pending" },
           ],
         });
+        expect(state.sourceSessionId).toEqual(expect.any(String));
         expect(
           frames()
-            .filter((row) => row.type === "user")
+            .filter((row) => row.type === "user" && row.session_id === state.sourceSessionId)
             .map((row) => row.message.content),
-        ).toEqual([
-          "Start the Project Agent",
-          "The first Worker turn",
-          ...(userPaused ? ["Keep the Worker busy"] : []),
-        ]);
+        ).toEqual(["The first Worker turn", ...(userPaused ? ["Keep the Worker busy"] : [])]);
       },
     );
 

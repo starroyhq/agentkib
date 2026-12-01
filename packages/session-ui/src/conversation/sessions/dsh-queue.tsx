@@ -148,7 +148,9 @@ export function SessionSendQueue({
   if (!panel) return null;
   const paused =
     (queue?.paused === true || queue?.requiresResume === true) &&
-    queue.data.some((item) => item.status !== "dispatched") &&
+    (queue.data.some((item) => item.status !== "dispatched") ||
+      (live?.schedule?.reason === "scheduled-input-unconfirmed" &&
+        !live.schedule.requiresReconcile)) &&
     live?.schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed";
   const pauseAction = paused ? "resume" : "pause";

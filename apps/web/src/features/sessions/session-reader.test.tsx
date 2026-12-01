@@ -1,3 +1,4 @@
+import { SessionSendQueue } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -105,6 +106,7 @@ it.each([
     resume: false,
   },
   { reason: "scheduled-input-unconfirmed", reads: "pending", visible: true, resume: true },
+  { reason: "scheduled-input-unconfirmed", reads: "empty", visible: true, resume: true },
   {
     reason: "scheduled-input-unconfirmed",
     reads: "skipped",
@@ -174,6 +176,43 @@ it.each([
     }
   },
 );
+
+it("resumes a retired uncertain send from the empty queue panel", async () => {
+  const queue = vi.fn(async () => ({
+    sessionId: "first",
+    paused: true,
+    requiresResume: true,
+    data: [],
+  }));
+  const runSessionAction = vi.fn(async () => ({ accepted: true }));
+  const session = {
+    selected: "first",
+    locale: "en-US",
+    online: true,
+    controlReady: true,
+    busy: false,
+    access: {
+      status: "approved",
+      experimentalEnabled: true,
+      device: { id: "device", advancedControl: true, send: true },
+    },
+    live: {
+      sessionId: "first",
+      schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
+    },
+    capabilities: {
+      sessionId: "first",
+      features: { "queue-list": { available: true }, "queue-resume": { available: true } },
+    },
+    client: { sessionQueue: queue },
+    runSessionAction,
+  } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
+  render(<SessionSendQueue session={session} agent="devin" />);
+  const resume = await screen.findByRole("button", { name: "Resume" });
+  expect(resume).toBeEnabled();
+  await act(async () => fireEvent.click(resume));
+  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", undefined);
+});
 
 describe("conversation reading position", () => {
   it("shows the source of an observed DSH turn and removes the spinner when observation ends", () => {

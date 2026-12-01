@@ -4,7 +4,7 @@ import { AntigravityLocalRuntime } from "./antigravity-local-runtime";
 import type { SessionListingIssue } from "../../sessions/history-provider";
 import { pathIdentity } from "../../paths";
 import { readEventDocument, type DocumentSource } from "../../session-document-providers";
-import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
+import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
 
 export const PREFIX = "antigravity-local-v1-";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -34,15 +34,21 @@ export function preferLocalRecord(
 export class AntigravityLocalHistory {
   #local: AntigravityLocalStore;
   #runtime: AntigravityLocalRuntime;
+  /**
+   * Read-only browsing uses local files only (U150): no request to the App's local service and
+   * no daemon metadata read, unless the internal ACP switch is on. The connection code stays.
+   */
+  #native: boolean;
   constructor(env: NodeJS.ProcessEnv) {
     this.#local = new AntigravityLocalStore(env);
     this.#runtime = new AntigravityLocalRuntime(env);
+    this.#native = antigravityAcpEnabled(env);
   }
   async records(workspace: string, id?: string) {
     const listing = this.#local.list(workspace, id);
     const workspaceKey = pathIdentity(workspace);
     const issues: SessionListingIssue[] = [...(listing.issues ?? [])];
-    for (const surface of ["app", "ide"] as const) {
+    for (const surface of this.#native ? (["app", "ide"] as const) : []) {
       try {
         const live = this.#runtime.available(surface);
         if (!live) continue;
@@ -114,12 +120,42 @@ export class AntigravityLocalHistory {
           value.availability === "readable",
       );
   }
+  /**
+   * The local read still finds this record in this workspace and has no readable body for it,
+   * and nothing failed in the sources it depends on: its own surface, and the other surface
+   * when that one's summary proved the workspace. A failure in an unrelated surface does not
+   * hide an otherwise proven title-only record.
+   */
+  #titleOnly(record: AntigravityLocalRecord, workspace: string) {
+    const listing = this.#local.list(workspace, record.id);
+    const workspaceKey = pathIdentity(workspace);
+    const found = listing.records.find(
+      (value) =>
+        value.surface === record.surface &&
+        value.id === record.id &&
+        pathIdentity(value.workspace) === workspaceKey,
+    );
+    if (found?.availability !== "metadata-only") return false;
+    const sources = new Set([found.surface, found.evidenceSurface]);
+    return !listing.issues?.some((issue) => !issue.surface || sources.has(issue.surface));
+  }
+  /** Local pages; a session with only its title left reads as empty rather than failing. */
+  #localEvents(
+    record: AntigravityLocalRecord,
+    workspace: string,
+    cursor: string | null,
+    limit: number,
+  ) {
+    if (!this.#native && !cursor && this.#titleOnly(record, workspace))
+      return { events: [], next_cursor: null, warnings: [] };
+    return this.#local.events(record.surface, record.id, workspace, cursor, limit);
+  }
   async readDocument(ref: string, source: DocumentSource, workspace?: string) {
     if (!workspace) throw new Error("Antigravity local workspace is required");
     const record = await this.#resolveRecord(ref, workspace, false);
     let native;
     try {
-      native = await this.#runtime.documentEvents(record);
+      native = this.#native ? await this.#runtime.documentEvents(record) : null;
       if (native) await this.#verifyOwner(record, workspace);
     } catch {
       if (!this.#offlineReadable(record, workspace))
@@ -128,8 +164,7 @@ export class AntigravityLocalHistory {
     }
     return readEventDocument(
       source,
-      async (cursor, count) =>
-        native ?? this.#local.events(record.surface, record.id, workspace, cursor, count),
+      async (cursor, count) => native ?? this.#localEvents(record, workspace, cursor, count),
     );
   }
   async readEvents(
@@ -142,8 +177,8 @@ export class AntigravityLocalHistory {
     if (!workspace) throw new Error("Antigravity local workspace is required");
     const record = await this.#resolveRecord(ref, workspace, acpEnabled);
     const { surface, id } = record;
-    if (cursor?.startsWith("antigravity-local-v1-"))
-      return this.#local.events(surface, id, workspace, cursor, limit);
+    if (!this.#native || cursor?.startsWith("antigravity-local-v1-"))
+      return this.#localEvents(record, workspace, cursor, limit);
     try {
       const native = await this.#runtime.events(record, cursor, limit);
       if (native) {

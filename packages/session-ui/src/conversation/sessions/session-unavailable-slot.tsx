@@ -79,6 +79,19 @@ export function latestSessionSchedule(
   return liveSchedule ?? capSchedule;
 }
 
+export function showsPausedSessionQueue(schedule?: SessionSchedule, live?: Live) {
+  return (
+    schedule?.paused === true &&
+    schedule.reason !== "released" &&
+    live?.state?.lease.reason !== "takeover-unconfirmed" &&
+    !(
+      schedule.reason === "usage-limit" &&
+      !schedule.requiresReconcile &&
+      live?.usageLimit?.continueAt != null
+    )
+  );
+}
+
 export function isSessionCodexFollowUnavailable({
   sessionId,
   live,
@@ -115,7 +128,7 @@ export function SessionUnavailableSlot({
   client,
   online,
   controlReady,
-  hasPendingQueue = false,
+  hasPendingQueue,
   busy,
   locale,
   notice,
@@ -166,19 +179,13 @@ export function SessionUnavailableSlot({
   );
   const writerBlocked = isWriterUnconfirmed(selectedLive, capabilities, sessionId);
   const writerRecoverable = writerBlocked && (writerActions.canEnd || writerActions.canFork);
-  const usageLimitPause =
-    schedule?.reason === "usage-limit" &&
-    !schedule.requiresReconcile &&
-    selectedLive?.status === "idle" &&
-    selectedLive.usageLimit?.continueAt != null;
   const resumeFeature =
     capabilities?.sessionId === sessionId ? capabilities.features["queue-resume"] : undefined;
   const queuePaused =
-    schedule?.paused === true &&
-    hasPendingQueue &&
-    !usageLimitPause &&
-    schedule.reason !== "released" &&
-    selectedLive?.state?.lease.reason !== "takeover-unconfirmed";
+    showsPausedSessionQueue(schedule, selectedLive) &&
+    (hasPendingQueue !== false ||
+      schedule?.requiresReconcile ||
+      schedule?.reason === "scheduled-outcome-unknown");
   const codexUnavailable = isSessionCodexFollowUnavailable({
     sessionId,
     live: selectedLive,
@@ -250,7 +257,7 @@ export function SessionUnavailableSlot({
     />
   );
 
-  if (queuePaused) {
+  if (queuePaused && schedule) {
     const resumeUnblocked =
       !writerBlocked && !schedule.requiresReconcile && resumeFeature?.available === true;
     const resumeFailed = resumeUnblocked && resumeFailedRevision === scheduleScope;

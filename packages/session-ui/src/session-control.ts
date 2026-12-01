@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import { useCallback, useRef, useState, type RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -16,6 +16,7 @@ import {
   type Live,
   type ResolvedHistoryReference,
   type SessionCapabilities,
+  type SessionResource,
   type UserQuestionRequest,
   type WebClient,
 } from "@agentkib/web-client";
@@ -39,6 +40,7 @@ export interface OutcomeDraftItems {
 
 export interface OutcomeDraftPayload extends OutcomeDraftItems {
   attachmentIds: readonly string[];
+  onRefused?: () => void;
 }
 
 export interface PendingSend {
@@ -177,9 +179,17 @@ interface LastControlReceipt {
   observedActive: boolean;
 }
 
+type SendDraftContext = {
+  attachmentNames: string[];
+  attachmentFiles: File[];
+  resources: SessionResource[];
+  restore: () => boolean;
+};
 type ComposerSendDraft = {
   hasContext: boolean;
-  take: () => { restore: () => void; attachmentNames: string[] };
+  take: () => SendDraftContext;
+  restore: (context: SendDraftContext) => void;
+  focus: () => void;
 };
 
 export function useSendDraftRegistration() {
@@ -194,6 +204,48 @@ export function useSendDraftRegistration() {
   return { sendDraftVersion, registerSendDraft };
 }
 
+export function useRefusedSends(client: WebClient, selected: string, access?: Access) {
+  const [entries, setEntries] = useState<
+    { client: WebClient; sessionId: string; binding: string; preview: PendingSendPreview }[]
+  >([]);
+  const remove = (requestId: string) =>
+    setEntries((current) => current.filter(({ preview }) => preview.requestId !== requestId));
+  const keep = (
+    sessionId: string,
+    binding: string,
+    preview: PendingSendPreview,
+    restore: (focus: boolean) => boolean,
+  ) => {
+    if (restore(false)) return;
+    setEntries((current) =>
+      current.some((entry) => entry.preview.requestId === preview.requestId)
+        ? current
+        : [
+            ...current,
+            {
+              client,
+              sessionId,
+              binding,
+              preview: {
+                ...preview,
+                recover: () => {
+                  if (restore(true)) remove(preview.requestId);
+                },
+              },
+            },
+          ],
+    );
+  };
+  const reset = useCallback(() => setEntries([]), []);
+  const binding = capabilityAccessBinding(access);
+  const previews = entries.flatMap((entry) =>
+    entry.client === client && entry.sessionId === selected && entry.binding === binding
+      ? [entry.preview]
+      : [],
+  );
+  return { keep, reset, previews };
+}
+
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
   access?: Access;
@@ -205,6 +257,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   message: string;
   messageValue: RefObject<string>;
   sendDraftVersion: ReturnType<typeof useSendDraftRegistration>["sendDraftVersion"];
+  keepRefusedSend: ReturnType<typeof useRefusedSends>["keep"];
   sessions: ConversationSessionSummary[];
   page?: ConversationEventPage;
   accessRef: RefObject<Access | undefined>;
@@ -281,6 +334,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   message,
   messageValue,
   sendDraftVersion,
+  keepRefusedSend,
   sessions,
   page,
   accessRef,
@@ -498,24 +552,42 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setDraftText("");
       setHistoryReferences([]);
     }
-    const restoreDraft = () => {
+    const accessBinding = capabilityAccessBinding(access);
+    const restoreDraft = (focus: boolean) => {
       if (
-        generation.current !== g ||
         selection.current !== id ||
-        capabilityAccessBinding(accessRef.current) !== capabilityAccessBinding(access) ||
-        messageValue.current ||
-        historyReferencesValue.current.length ||
-        (sendDraftVersion.current?.draft?.hasContext &&
-          sendDraftVersion.current !== submittedDraftVersion)
+        excludedIds.current.has(id) ||
+        capabilityAccessBinding(accessRef.current) !== accessBinding
       )
         return false;
-      context?.restore();
+      const composer = sendDraftVersion.current?.draft;
+      if (
+        messageValue.current ||
+        historyReferencesValue.current.length ||
+        composer?.hasContext ||
+        (context && !composer)
+      ) {
+        if (focus) composer?.focus();
+        return false;
+      }
+      if (context) composer?.restore(context);
       setHistoryReferences(historyReferences);
       setDraftText(message || text);
-      setPendingSend(undefined);
+      if (focus) composer?.focus();
+      setNotice("notDispatched", undefined, "send");
       return true;
     };
-    let keepRefusedPreview = false;
+    const handleRefusal = identifiedPreview
+      ? () => {
+          if (capabilityAccessBinding(accessRef.current) !== accessBinding) return;
+          keepRefusedSend(
+            id,
+            accessBinding,
+            { ...identifiedPreview, attachmentNames: context?.attachmentNames },
+            restoreDraft,
+          );
+        }
+      : undefined;
     if (preview)
       setPendingSend({
         sessionId: id,
@@ -525,7 +597,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
       });
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
-        const accessBinding = capabilityAccessBinding(access);
         const checked = await verifyCapabilities();
         if (
           g !== generation.current ||
@@ -538,7 +609,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           (extra.resourceIds?.length && !checked?.features.context?.available) ||
           (extra.requiresGoal && !canSubmitGoalDraft(checked))
         ) {
-          if (blocksOutcome(id, kind)) {
+          if (!detachInput && blocksOutcome(id, kind)) {
             if (g === generation.current && selection.current === id) {
               refreshRequired.current = true;
               setControlReady(false);
@@ -564,6 +635,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
                 resourceSelections: extra?.resourceSelections ?? [],
                 historyReferences,
+                onRefused: handleRefusal,
               },
               identifiedPreview,
             );
@@ -641,7 +713,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);
-      if (scope && e instanceof ApiError && e.controlOutcome === "not-dispatched") {
+      const refused = e instanceof ApiError && e.controlOutcome === "not-dispatched";
+      if (refused && e.code !== "access_ended") handleRefusal?.();
+      if (scope && refused) {
         try {
           forgetPending(scope, requestId);
           if (durableScope.current === scope) durablePending.current = readPending(scope);
@@ -655,19 +729,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         } else {
           setControlReady(false);
           refreshRequired.current = true;
-          if (e instanceof ApiError && e.controlOutcome === "not-dispatched") {
-            if (identifiedPreview && !restoreDraft()) {
-              keepRefusedPreview = true;
-              setPendingSend({
-                ...identifiedPreview,
-                sessionId: id,
-                requestId,
-                attachmentNames: context?.attachmentNames,
-                recover: () => {
-                  if (restoreDraft()) setNotice("notDispatched", undefined, "send");
-                },
-              });
-            }
+          if (refused) {
             setNotice(
               "notDispatched",
               sessionControlRefusalReason(
@@ -688,7 +750,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
     } finally {
       activeReceipts.current.delete(requestId);
-      if (g === generation.current && !keepRefusedPreview) setPendingSend(undefined);
+      if (g === generation.current) setPendingSend(undefined);
       mutating.current = false;
       setBusy(false);
     }

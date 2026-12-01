@@ -2,6 +2,7 @@ import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
   useSendDraftRegistration,
+  useRefusedSends,
   type OutcomeDraftItems,
   type PendingSend,
   isWaitingForOwnerAcknowledgement,
@@ -501,6 +502,11 @@ export function useSessionController<Words extends ControllerWords>(
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
   const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
+  const {
+    keep: keepRefusedSend,
+    reset: resetRefusedSends,
+    previews: refusedSends,
+  } = useRefusedSends(client, selected, access);
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -738,6 +744,7 @@ export function useSessionController<Words extends ControllerWords>(
     restoredDrafts.current.clear();
     setPendingOutcomes([]);
     resetOutcomeDrafts();
+    resetRefusedSends();
     resetInteractionOutcomes();
   }, [
     setLive,
@@ -754,6 +761,7 @@ export function useSessionController<Words extends ControllerWords>(
     desktop,
     setControlReady,
     resetOutcomeDrafts,
+    resetRefusedSends,
     resetInteractionOutcomes,
   ]);
   const clearEndedImageAccess = useCallback(() => {
@@ -1086,6 +1094,7 @@ export function useSessionController<Words extends ControllerWords>(
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
+            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1121,6 +1130,7 @@ export function useSessionController<Words extends ControllerWords>(
               if (
                 result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
                 draft &&
+                !draft.onRefused &&
                 draft.text &&
                 !messageValue.current
               )
@@ -2597,6 +2607,7 @@ export function useSessionController<Words extends ControllerWords>(
     message,
     messageValue,
     sendDraftVersion,
+    keepRefusedSend,
     sessions,
     page,
     accessRef,
@@ -2889,8 +2900,11 @@ export function useSessionController<Words extends ControllerWords>(
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
-    pendingSend,
-    pendingMessagePreviews: inputPreviews(selectedOutcomes, pendingScopeKey),
+    pendingSend: pendingSend ?? (refusedSends[0] && { ...refusedSends[0], sessionId: selected }),
+    pendingMessagePreviews: [
+      ...(inputPreviews(selectedOutcomes, pendingScopeKey) ?? []),
+      ...refusedSends,
+    ],
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,

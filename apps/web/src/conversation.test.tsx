@@ -871,7 +871,7 @@ describe("direct send draft", () => {
       view.result.current.control("send", undefined, undefined, undefined, undefined, {
         attachmentIds: ["staged-screenshot"],
       });
-    return { view, writes, send, perform };
+    return { view, writes, send, perform, client };
   }
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
@@ -916,6 +916,110 @@ describe("direct send draft", () => {
     expect(view.result.current.pendingSend).toBeUndefined();
     expect(writes).toHaveLength(1);
   });
+
+  it.each(["refused while away", "reconciled while away", "refused with a new draft"] as const)(
+    "keeps the original text, image and references (%s)",
+    async (mode) => {
+      const { client, send, writes, perform, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const restore = vi.fn(() => false);
+      const reattach = vi.fn();
+      const focus = vi.fn();
+      const files = [new File(["fixture"], "capture.png", { type: "image/png" })];
+      const reference = {
+        reference: {
+          sessionId: "first",
+          recordId: "source",
+          chunkId: "chunk",
+          sourceRevision: "fixture",
+          start: 0,
+          end: 18,
+          contentHash: "a".repeat(64),
+        },
+        title: null,
+        agent: "claude-code",
+        kind: "user",
+        toolName: null,
+        content: "Selected reference",
+      } satisfies Parameters<typeof view.result.current.setHistoryReferences>[0][number];
+      const draft = {
+        attachmentFiles: files,
+        attachmentNames: ["capture.png"],
+        resources: [],
+        restore,
+      };
+      const receipt = vi
+        .spyOn(client, "receipt")
+        .mockImplementation(async (requestId) => ({ found: false, requestId }));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: true,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setHistoryReferences([reference]);
+      });
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      if (mode === "refused with a new draft")
+        act(() => view.result.current.setMessage("New draft"));
+      else await act(async () => view.result.current.choose("second"));
+      await act(async () => {
+        response.reject(
+          mode === "reconciled while away"
+            ? new ApiError(504, "outcome_unknown", "unknown")
+            : new ApiError(409, "operation_unavailable", "not-dispatched"),
+        );
+        await sending;
+      });
+      if (mode === "reconciled while away") {
+        const { requestId } = writes[0];
+        receipt.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+        expect(receipt).toHaveBeenCalled();
+      }
+      if (mode === "refused with a new draft")
+        await act(async () => view.result.current.choose("second"));
+      expect(view.result.current.pendingSend).toBeUndefined();
+      await act(async () => view.result.current.choose("first"));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: false,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setMessage("New draft in original session");
+      });
+      expect(view.result.current.pendingSend).toMatchObject({
+        text: "First message after takeover",
+        attachmentNames: ["capture.png"],
+      });
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(view.result.current.message).toBe("New draft in original session");
+      expect(focus).toHaveBeenCalledOnce();
+      act(() => view.result.current.setMessage(""));
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(reattach).toHaveBeenCalledExactlyOnceWith(draft);
+      expect(view.result.current.message).toBe("First message after takeover");
+      expect(view.result.current.historyReferences).toEqual([reference]);
+      expect(view.result.current.pendingMessagePreviews).toHaveLength(0);
+      expect(writes).toHaveLength(1);
+    },
+  );
 
   it("restores an empty draft after a stale refusal and waits for an explicit retry", async () => {
     const { send, perform, view, writes } = await openIdleSession();

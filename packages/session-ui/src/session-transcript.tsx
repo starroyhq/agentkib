@@ -441,7 +441,7 @@ function MessageBlock({
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
-  recoverPending?: PendingSend;
+  recoverPending?: readonly PendingSend[];
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
@@ -542,9 +542,8 @@ function MessageBlock({
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
                     receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
                     recover={
-                      recoverPending?.requestId === group.events[0].id
-                        ? recoverPending?.recover
-                        : undefined
+                      recoverPending?.find((preview) => preview.requestId === group.events[0].id)
+                        ?.recover
                     }
                     labels={labels}
                     locale={locale}
@@ -904,7 +903,11 @@ export function SessionTranscript({
           <MessageBlock
             message={message}
             messageReceiptPhases={messageReceiptPhases}
-            recoverPending={pendingMessage}
+            recoverPending={
+              pendingMessage
+                ? [...(pendingMessagePreviews ?? []), pendingMessage]
+                : pendingMessagePreviews
+            }
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}

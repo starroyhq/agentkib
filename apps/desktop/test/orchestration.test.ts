@@ -1816,6 +1816,68 @@ describe("Project Agent supervision", () => {
     }
   });
 
+  const EIGHT_HOURS = 8 * 3_600_000;
+  /** The computer sleeps eight hours right after [at]. */
+  const sleepAfter = (at: number) => {
+    sleep.suspendedMs = (since) => (since <= now + at ? EIGHT_HOURS : 0);
+  };
+
+  it("shows the Project Agent only the awake time without progress after eight hours asleep", async () => {
+    const { lives, tick, read, list } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "asleep", workerProgress: "1", commands: [] });
+    try {
+      await tick(0);
+      await tick(100_000);
+      sleepAfter(100_000);
+      await tick(100_000 + EIGHT_HOURS + 20_000);
+      expect((await read()).noProgressForMs).toBe(120_000);
+      expect((await list()).noProgressForMs).toBe(120_000);
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
+
+  it("starts the offline grace after waking and reports only the awake offline time", async () => {
+    const { delivered, lives, tick, read } = await supervised();
+    lives.set(WORKER, { status: "disconnected", reason: "codex-disconnected" });
+    try {
+      await tick(0);
+      sleepAfter(0);
+      await tick(EIGHT_HOURS + 10_000);
+      expect(delivered).toEqual([]);
+      expect((await read()).offline).toMatchObject({ durationMs: 10_000 });
+      await tick(EIGHT_HOURS + 60_001);
+      expect(delivered).toEqual([expect.stringContaining("offline for 1m")]);
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
+
+  it("writes a long command's awake duration after eight hours asleep", async () => {
+    const { orchestration, delivered, lives, tick } = await supervised();
+    const live = {
+      executionMode: "codex-managed",
+      status: "running",
+      turnId: "working",
+      streamText: "",
+      commands: [{ id: "slept-tool", startedAt: now }],
+    };
+    lives.set(WORKER, live);
+    try {
+      await tick(0);
+      sleepAfter(0);
+      lives.set(WORKER, { ...live, revision: 25 });
+      await tick(EIGHT_HOURS + 1_200_001);
+      await tick(EIGHT_HOURS + 3_620_000);
+      lives.set(WORKER, { status: "idle" });
+      await tick(EIGHT_HOURS + 3_640_000);
+      await orchestration.laneTurnEnded(WORKER, "working", "completed");
+      expect(delivered).toEqual([expect.stringContaining("a command ran for at least 1h 00m.")]);
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
+
   it("still reports two hours awake without progress", async () => {
     const { delivered, lives, tick } = await supervised({ scope: { stallMinutes: 3 } });
     lives.set(WORKER, { status: "running", turnId: "awake", workerProgress: "1", commands: [] });
@@ -2387,6 +2449,42 @@ describe("Worker completion report identities", () => {
       }
     },
   );
+
+  it("starts the missing-terminal grace after waking from eight hours asleep", async () => {
+    const { lanes, lives } = host({
+      managed: async () => true,
+      observe: async () => ({ status: "idle", usageLimit: null }),
+      endedTurns: async () => [],
+    });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot", send);
+    const sessionId = await assignWorker(orchestration, "claude-other");
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+    expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(true);
+    lives.set(sessionId, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const start = Date.now();
+    try {
+      await orchestration.catchUp();
+      sleep.suspendedMs = (since) => (since <= start ? 8 * 3_600_000 : 0);
+      vi.setSystemTime(start + 8 * 3_600_000 + 1_000);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(start + 8 * 3_600_000 + 16_000);
+      await orchestration.catchUp();
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
 
   it("confirms a sparse Claude supervision sample against full live state before reporting once", async () => {
     const { lanes, lives } = host({

@@ -74,6 +74,15 @@ describe("computer sleep is not a stall", () => {
     activity.close();
   });
 
+  it("does not record the sleep as a stall when closing right after waking", () => {
+    const { activity, stalls, state } = harness();
+    state.wall += 2 * 60 * MINUTE;
+    state.mono += 2 * 60 * MINUTE;
+    activity.close();
+    expect(stalls()).toHaveLength(0);
+    expect(activity.suspendedMs(0)).toBe(2 * 60 * MINUTE);
+  });
+
   it("does not let a request right after waking report the sleep as a stall", () => {
     const { activity, stalls, state } = harness();
     state.wall += 2 * 60 * MINUTE;

@@ -276,7 +276,8 @@ export class LocalRuntimeActivity {
 
   close() {
     if (this.#closed) return;
-    this.#checkStall(this.#clock.monotonic());
+    const now = this.#clock.monotonic();
+    if (!this.#resumedFromSuspension(now)) this.#checkStall(now);
     this.#closed = true;
     this.#stopHeartbeat();
     this.#active.clear();

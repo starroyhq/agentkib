@@ -156,6 +156,11 @@ import {
   type WorkerLimit,
 } from "./orchestration-worker-state";
 
+/** Time awake since [since]: time the computer slept is neither waiting nor work. */
+function awakeMs(now: number, since: number): number {
+  return Math.max(0, now - since - localRuntimeSuspendedMs(since));
+}
+
 export type LaneEndedTurn = {
   turnId: string;
   outcome: string;
@@ -1244,7 +1249,7 @@ export class OrchestrationService {
                 const key = `${lane.id}:${missingTerminalTask}`;
                 const since = previousSamples.get(key) ?? checkedAt;
                 this.#missingTerminalSamples.set(key, since);
-                return checkedAt - since >= CATCH_UP_GRACE_MS;
+                return awakeMs(checkedAt, since) >= CATCH_UP_GRACE_MS;
               }),
               now,
             );
@@ -1349,7 +1354,7 @@ export class OrchestrationService {
     const lastOffline = before ? before.offline : this.#recordedOutage(lane);
     if (offline) {
       const since = lastOffline?.since ?? now;
-      const reported = lastOffline?.reported === true || now - since > OFFLINE_GRACE_MS;
+      const reported = lastOffline?.reported === true || awakeMs(now, since) > OFFLINE_GRACE_MS;
       watch.offline = {
         since,
         ...offline,
@@ -1359,12 +1364,12 @@ export class OrchestrationService {
       if (reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
-          `offline for ${elapsed(now - since)} (${offline.reason}).${
+          `offline for ${elapsed(awakeMs(now, since))} (${offline.reason}).${
             watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
           }`,
           {
             kind: "offline",
-            durationMs: now - since,
+            durationMs: awakeMs(now, since),
             requiresUser: watch.offline.userOnly,
             reasonCode: offline.reason,
           },
@@ -1431,8 +1436,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
-          continue;
+        const ran = awakeMs(now, since);
+        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1444,9 +1449,9 @@ export class OrchestrationService {
           laneId: lane.id,
           occurredAt: now,
           key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(now - since)}.`),
+          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
           reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: now - since }),
+          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
         });
       }
       watch.commands = { turnId, started };
@@ -1464,7 +1469,7 @@ export class OrchestrationService {
     const progress: Progress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
-    const duration = now - since - localRuntimeSuspendedMs(since);
+    const duration = awakeMs(now, since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -2343,7 +2348,7 @@ export class OrchestrationService {
       ...(offline
         ? {
             offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
+              durationMs: awakeMs(now, watch?.offline?.since ?? now),
               reason: offline.reason,
             },
           }
@@ -2358,7 +2363,7 @@ export class OrchestrationService {
       workerCommands(observed)?.length === 0 &&
       progress.signal === progressSignal(observed, turnId)
         ? {
-            noProgressForMs: Math.max(0, now - progress.since),
+            noProgressForMs: awakeMs(now, progress.since),
           }
         : {}),
     };
